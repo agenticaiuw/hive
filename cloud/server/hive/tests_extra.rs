@@ -46,7 +46,7 @@ fn message_queue_queues_while_working_cancels_and_drains_on_finish() {
 #[test]
 fn ask_owner_and_rule_scope_guard_behavior() {
     let hive = make_test_hive(); assert!(super::tool_schema::worker(&[]).iter().any(|t| t["name"] == "ask_owner"));
-    let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Build demo','mac',?,'done',?)", args!(json!({"folder":"/Users/you/demo_project"}).to_string(), now()));
+    let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Build demo; make Cmd+K a global shortcut here; minimal code; apply across all projects','mac',?,'done',?)", args!(json!({"folder":"/Users/you/demo_project"}).to_string(), now()));
     let tid = hive.add_task(req_id, &json!({"title":"Build demo","quote":"Build demo","nodes":["vm"],"mode":"direct"}));
     let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Build demo','working',?,?)", args!(tid, now(), now()));
     hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
@@ -348,7 +348,7 @@ fn session_naming_outbound_grants_and_native_task_gates() {
     let wnames: Vec<String> = super::tool_schema::worker(&[]).into_iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
     for ok_n in ["add_tasks", "end_tasks", "add_rule", "handoff"] { assert!(wnames.iter().any(|n| n == ok_n), "missing {ok_n}"); }
     for old_n in ["add_task", "end_task", "rule", "hand_off"] { assert!(!wnames.iter().any(|n| n == old_n), "stale {old_n}"); }
-    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Multi-ask prompt: fix tasks, no default dropdown, fix left sidebar','mac','{}','done',?)", args!(now()));
+    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Multi-ask prompt: fix tasks, no default dropdown, fix left sidebar, clean names','mac','{}','done',?)", args!(now()));
     let nt_tid = hive.add_task(nt_req, &json!({"title":"Session root","quote":"Multi-ask prompt: fix tasks, no default dropdown, fix left sidebar","nodes":["vm"],"mode":"direct"}));
     let nt_aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Session root','working',?,?)", args!(nt_tid, now(), now()));
     hive.db.run("update tasks set agent_id=? where id=?", args!(nt_aid, nt_tid));

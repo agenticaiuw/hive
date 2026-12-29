@@ -78,7 +78,7 @@ pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &
         .and_then(|s| s.strip_prefix("project:").map(String::from))
         .unwrap_or_default();
     let mut rows: Vec<Value> = hive.db
-        .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides, coalesce(exposures,0) as exposures, coalesce(acks,0) as acks, coalesce(last_ack,0) as last_ack, coalesce(enforcement_mode,'') as enforcement_mode, coalesce(verifier_kind,'') as verifier_kind, coalesce(verifier_config,'') as verifier_config, coalesce(rationale,'') as rationale, coalesce(origin_task_id,0) as origin_task_id, coalesce(failure_mode,'') as failure_mode, coalesce(tradeoff,'') as tradeoff from rules where active=1 order by id", &[])
+        .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides, coalesce(exposures,0) as exposures, coalesce(acks,0) as acks, coalesce(last_ack,0) as last_ack, coalesce(enforcement_mode,'') as enforcement_mode, coalesce(verifier_kind,'') as verifier_kind, coalesce(verifier_config,'') as verifier_config, coalesce(rationale,'') as rationale, coalesce(origin_task_id,0) as origin_task_id, coalesce(failure_mode,'') as failure_mode, coalesce(tradeoff,'') as tradeoff, coalesce(namespace,'') as namespace, coalesce(source_kind,'') as source_kind, coalesce(source_url,'') as source_url, coalesce(source_quote,'') as source_quote from rules where active=1 order by id", &[])
         .into_iter()
         .filter(|r| {
             let sc = r["scope"].as_str().unwrap_or("");
@@ -170,6 +170,82 @@ pub struct RuleRationale<'a> {
     pub tradeoff: &'a str,
     pub synthesis_note: &'a str,
     pub origin_task_id: i64,
+    pub namespace: &'a str,
+    pub source_kind: &'a str,
+    pub source_url: &'a str,
+    pub source_quote: &'a str,
+    pub enforce_provenance: bool,
+}
+
+fn collect_owner_prompt_corpus(hive: &Hive, task_id: i64, replaces: i64, include_global: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |txt: String| {
+        let t = txt.trim();
+        if !t.is_empty() { out.push(t.to_string()); }
+    };
+    if task_id > 0 {
+        if let Some(t) = hive.db.get("select request_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(quote,'') as quote, coalesce(mode,'') as mode from tasks where id=?", args!(task_id)) {
+            let (rid, root_id) = (t["request_id"].as_i64().unwrap_or(0), t["thread_root_id"].as_i64().unwrap_or(0));
+            if s(&t["mode"]) != "subagent" { push(s(&t["quote"])); }
+            if rid > 0 {
+                if let Some(r) = hive.db.get("select text, coalesce(node,'') as node, coalesce(context,'') as context from requests where id=?", args!(rid)) {
+                    let node = s(&r["node"]);
+                    if !node.starts_with("worker:") && !node.starts_with("monitor:") { push(s(&r["text"])); }
+                    if let Ok(ctx) = serde_json::from_str::<Value>(&s(&r["context"])) {
+                        let ptid = ctx["parent_task_id"].as_i64().unwrap_or(0);
+                        if ptid > 0 {
+                            for l in hive.db.all("select text from log where task_id=? and who='owner' order by id desc limit 80", args!(ptid)) { push(s(&l["text"])); }
+                            if let Some(pr) = hive.db.get("select r.text, coalesce(r.node,'') as node from tasks t join requests r on r.id=t.request_id where t.id=?", args!(ptid)) {
+                                let pnode = s(&pr["node"]);
+                                if !pnode.starts_with("worker:") && !pnode.starts_with("monitor:") { push(s(&pr["text"])); }
+                            }
+                        }
+                    }
+                }
+                for l in hive.db.all("select text from log where request_id=? and who='owner' order by id desc limit 80", args!(rid)) { push(s(&l["text"])); }
+            }
+            for l in hive.db.all("select text from log where (task_id=? or (?2>0 and task_id=?2)) and who='owner' order by id desc limit 100", args!(task_id, root_id)) { push(s(&l["text"])); }
+        }
+    }
+    if replaces > 0 {
+        if let Some(old) = hive.db.get("select coalesce(quote,'') as quote, coalesce(source_quote,'') as source_quote, coalesce(origin_task_id,0) as origin_task_id from rules where id=?", args!(replaces)) {
+            push(s(&old["source_quote"]));
+            push(s(&old["quote"]));
+            let otid = old["origin_task_id"].as_i64().unwrap_or(0);
+            if otid > 0 && otid != task_id {
+                for l in hive.db.all("select text from log where task_id=? and who='owner' order by id desc limit 40", args!(otid)) { push(s(&l["text"])); }
+            }
+        }
+    }
+    if include_global {
+        for l in hive.db.all("select text from log where who='owner' order by id desc limit 400", &[]) { push(s(&l["text"])); }
+        for r in hive.db.all("select text from requests where coalesce(node,'') not like 'worker:%' and coalesce(node,'') not like 'monitor:%' order by id desc limit 400", &[]) { push(s(&r["text"])); }
+    }
+    out
+}
+
+fn verify_rule_provenance(hive: &Hive, prov: &hive_protocol::rules::NormalizedProvenance, task_id: i64, replaces: i64) -> Result<(), String> {
+    if prov.source_kind == "system" { return Ok(()); }
+    let local = collect_owner_prompt_corpus(hive, task_id, replaces, false);
+    let matches_corpus = |corpus: &[String]| {
+        if prov.source_kind == "external_reference" {
+            hive_protocol::rules::external_reference_grounded_in_corpus(&prov.source_url, &prov.source_quote, corpus)
+        } else {
+            hive_protocol::rules::quote_grounded_in_corpus(&prov.source_quote, corpus)
+        }
+    };
+    if !local.is_empty() && matches_corpus(&local) { return Ok(()); }
+    let global = collect_owner_prompt_corpus(hive, task_id, replaces, true);
+    if global.is_empty() { return Ok(()); }
+    if matches_corpus(&global) { return Ok(()); }
+    if prov.source_kind == "external_reference" {
+        Err(format!(
+            "Ungrounded external reference rule: neither `source_url` ({}) nor `source_quote` appears in this session's or historical owner prompts. Cite the exact link or verbatim words the owner actually sent.",
+            prov.source_url
+        ))
+    } else {
+        Err("Ungrounded rule quote: `source_quote`/`quote` must be a verbatim excerpt from an actual owner prompt in this session or history, or set `source_kind: \"external_reference\"` with an explicit `source_url` (https://...) attributing the linked external source.".into())
+    }
 }
 
 fn rule_polarity(text: &str) -> (bool, bool) {
@@ -249,9 +325,15 @@ pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, rep
     add_rule_replacing_with_rationale(hive, text, quote, scope, replaces, RuleRationale::default())
 }
 pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64, meta: RuleRationale<'_>) -> Result<i64, String> {
-    let (text, quote) = (text.trim(), quote.trim());
-    if text.is_empty() || quote.is_empty() { return Err("give the rule and the owner's exact words".into()); }
+    let text = text.trim();
+    let prov = hive_protocol::rules::normalize_provenance(meta.source_kind, meta.source_url, quote, meta.source_quote, !meta.enforce_provenance)?;
+    let quote = prov.source_quote.as_str();
+    if text.is_empty() { return Err("give the rule and the owner's exact words".into()); }
+    let namespace = hive_protocol::rules::normalize_namespace(meta.namespace)?;
     let scope = validate_scope(hive, scope)?;
+    if meta.enforce_provenance {
+        verify_rule_provenance(hive, &prov, meta.origin_task_id, replaces)?;
+    }
     let active_conflict = check_rule_reversal_conflict(hive, &scope, text, replaces, meta.synthesis_note)?;
     let mode = hive_protocol::rules::infer_enforcement_mode(text, "");
     let (v_kind, v_cfg) = hive_protocol::rules::verifiers::compile_verifier_for_rule(text)
@@ -272,8 +354,8 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
             if is_duplicate_rule(&s(&row["text"]), text) {
                 let id = row["id"].as_i64().unwrap_or(0);
                 hive.db.run(
-                    "update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, origin_task_id=case when coalesce(origin_task_id,0)=0 and ?>0 then ? else origin_task_id end, at=? where id=?",
-                    args!(text, quote, mode, v_kind, v_cfg, eff_rat, eff_rat, fm, fm, tr, tr, meta.origin_task_id, meta.origin_task_id, now(), id),
+                    "update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, origin_task_id=case when coalesce(origin_task_id,0)=0 and ?>0 then ? else origin_task_id end, namespace=case when ?!='' then ? else namespace end, source_kind=case when ?!='' then ? else source_kind end, source_url=case when ?!='' then ? else source_url end, source_quote=?, at=? where id=?",
+                    args!(text, quote, mode, v_kind, v_cfg, eff_rat, eff_rat, fm, fm, tr, tr, meta.origin_task_id, meta.origin_task_id, namespace, namespace, prov.source_kind, prov.source_kind, prov.source_url, prov.source_url, prov.source_quote, now(), id),
                 );
                 hive.bump(); return Ok(id);
             }
@@ -281,8 +363,8 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
     }
     let ts = now();
     let rid = hive.db.run(
-        "insert into rules(text, quote, scope, enforcement_mode, verifier_kind, verifier_config, rationale, origin_task_id, failure_mode, tradeoff, at) values(?,?,?,?,?,?,?,?,?,?,?)",
-        args!(text, quote, scope, mode, v_kind, v_cfg, eff_rat, meta.origin_task_id, fm, tr, ts),
+        "insert into rules(text, quote, scope, enforcement_mode, verifier_kind, verifier_config, rationale, origin_task_id, failure_mode, tradeoff, namespace, source_kind, source_url, source_quote, at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        args!(text, quote, scope, mode, v_kind, v_cfg, eff_rat, meta.origin_task_id, fm, tr, namespace, prov.source_kind, prov.source_url, prov.source_quote, ts),
     );
     if rid <= 0 { return Err("Hive could not save this rule.".into()); }
     let supersede_target = if replaces > 0 && hive.db.get("select 1 from rules where id=?", args!(replaces)).is_some() {

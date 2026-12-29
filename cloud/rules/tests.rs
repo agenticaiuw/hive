@@ -547,6 +547,41 @@ fn tangible_viewable_outcomes_block_empty_hidden_and_hollow_meta_summaries() {
     assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", "Updated `ui-verify.mjs`, `mockup-verify.mjs`, and `scripts/verify-ci.sh`.", "", "--- a/x\n+++ b/x\n", "").is_none());
 }
 
+#[test]
+fn rule_provenance_grounding_and_design_namespace_grouping() {
+    assert_eq!(normalize_namespace("Design/Disclosures").unwrap(), "design/disclosures");
+    assert_eq!(normalize_namespace("").unwrap(), "");
+    assert!(normalize_namespace("/design/disclosures").is_err());
+    assert!(normalize_namespace("design//bad").is_err());
+    assert!(normalize_namespace("design/../escape").is_err());
+    assert!(normalize_namespace("a/b/c/d/e").is_err());
+    assert!(namespace_matches("design/disclosures", "design"));
+    assert!(namespace_matches("design/disclosures", "design/disclosures"));
+    assert!(!namespace_matches("design/disclosures", "design/charts"));
+
+    let corpus = vec![
+        "Most importantly a button should never be like that with a triangle and that’s so primitive".to_string(),
+        "also learn from https://x.com/gkurttech/status/2136014514784989589?s=20 for hive ui".to_string(),
+    ];
+    assert!(quote_grounded_in_corpus("a button should never be like that with a triangle... so primitive", &corpus));
+    assert!(!quote_grounded_in_corpus("never render unstyled show details links or routine status pills", &corpus));
+    assert!(external_reference_grounded_in_corpus("https://x.com/gkurttech/status/2136014514784989589", "from linked post", &corpus));
+    assert!(!external_reference_grounded_in_corpus("https://example.com/unrelated", "invented words", &corpus));
+
+    let p_owner = normalize_provenance("", "", "don't have details triangles", "", false).unwrap();
+    assert_eq!((p_owner.source_kind.as_str(), p_owner.source_url.as_str()), ("owner_prompt", ""));
+    assert!(normalize_provenance("external_reference", "", "ref", "", false).is_err());
+    assert!(normalize_provenance("owner_prompt", "https://example.com/a", "ref", "", false).is_err());
+    assert!(normalize_provenance("system", "", "internal", "", false).is_err());
+    assert_eq!(normalize_provenance("", "https://example.com/post", "shared post", "", false).unwrap().source_kind, "external_reference");
+
+    let design_rule = json!({"id": 700, "scope": "project:hive", "namespace": "design/disclosures", "text": "Strip primitive details triangle markers."});
+    let ext_rule = json!({"id": 701, "scope": "project:hive", "namespace": "design/external-deslop-ui", "source_kind": "external_reference", "source_url": "https://x.com/gkurttech/status/2136014514784989589", "text": "Reserve status pills for exceptions."});
+    assert_eq!(rule_category(&design_rule, "strip primitive details triangle markers."), "ui");
+    let formatted = format_rules_organized(&[design_rule, ext_rule]);
+    assert!(formatted.contains("[project:hive / design/disclosures]") && formatted.contains("[project:hive / design/external-deslop-ui]") && formatted.contains("[source: https://x.com/gkurttech/status/2136014514784989589]"), "got: {formatted}");
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]

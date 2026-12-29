@@ -766,12 +766,20 @@ impl Hive {
                 let sc = s(&r["scope"]);
                 let qt = { let v = s(&r["quote"]); if v.trim().is_empty() { fallback_quote.to_string() } else { v } };
                 if txt.trim().is_empty() || qt.trim().is_empty() { continue; }
+                let ns = { let v = s(&r["namespace"]); if !v.trim().is_empty() { v } else { s(&r["when"]["namespace"]) } };
+                let sk = { let v = s(&r["source_kind"]); if !v.trim().is_empty() { v } else { s(&r["when"]["source_kind"]) } };
+                let su = { let v = s(&r["source_url"]); if !v.trim().is_empty() { v } else { s(&r["when"]["source_url"]) } };
                 let meta = crate::db::rules_ops::RuleRationale {
                     rationale: &s(&r["rationale"]),
                     failure_mode: &s(&r["failure_mode"]),
                     tradeoff: &s(&r["tradeoff"]),
                     synthesis_note: &s(&r["synthesis_note"]),
                     origin_task_id,
+                    namespace: &ns,
+                    source_kind: &sk,
+                    source_url: &su,
+                    source_quote: &s(&r["source_quote"]),
+                    enforce_provenance: true,
                 };
                 match ops::add_rule_in_folder_with_rationale(self, &txt, &qt, &sc, folder, r["owner_confirmed_global"] == true, r["replaces"].as_i64().unwrap_or(0), meta) {
                     Ok((rid, _, note)) => {

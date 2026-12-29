@@ -213,7 +213,13 @@ impl Hive {
                 }
             }
             "rule" => match s(&a["action"]).trim() {
-                "" | "add" => ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &s(&a["folder"]), a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: a["origin_task_id"].as_i64().unwrap_or(0) }).map(|(r, _, note)| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); match note { Some(n) => format!("Saved as R{r}. {n}"), None => format!("Saved as R{r}.") } }),
+                "" | "add" => {
+                    let ns = { let v = s(&a["namespace"]); if !v.trim().is_empty() { v } else { s(&a["when"]["namespace"]) } };
+                    let sk = { let v = s(&a["source_kind"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_kind"]) } };
+                    let su = { let v = s(&a["source_url"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_url"]) } };
+                    let meta = crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: a["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&a["source_quote"]), enforce_provenance: true };
+                    ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &s(&a["folder"]), a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), meta).map(|(r, _, note)| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); match note { Some(n) => format!("Saved as R{r}. {n}"), None => format!("Saved as R{r}.") } })
+                }
                 "update" => ops::update_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0), a["text"].as_str(), a["scope"].as_str()).map(|v| { let rid = v["id"].as_i64().unwrap_or(0); ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]); format!("Updated R{rid}.") }),
                 "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0)).map(|_| "Deleted rule.".into()),
                 other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
@@ -1052,9 +1058,13 @@ impl Hive {
                 let site = { let v = s(&a["site"]); if !v.is_empty() { v } else { s(&ctx["site"]) } };
                 let app = { let v = s(&a["app"]); if !v.is_empty() { v } else { s(&ctx["app"]) } };
                 let query = s(&a["query"]).trim().to_ascii_lowercase();
+                let ns_filter = s(&a["namespace"]);
                 let mut rows = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
+                if !ns_filter.trim().is_empty() {
+                    rows.retain(|r| hive_protocol::rules::namespace_matches(&hive_protocol::rules::rule_namespace(r), &ns_filter));
+                }
                 if !query.is_empty() {
-                    rows.retain(|r| s(&r["text"]).to_ascii_lowercase().contains(&query) || s(&r["scope"]).to_ascii_lowercase().contains(&query));
+                    rows.retain(|r| s(&r["text"]).to_ascii_lowercase().contains(&query) || s(&r["scope"]).to_ascii_lowercase().contains(&query) || hive_protocol::rules::rule_namespace(r).contains(&query) || s(&r["source_url"]).to_ascii_lowercase().contains(&query));
                 }
                 return Ok(json!(ops::format_rules_organized(&rows)));
             }
@@ -1098,7 +1108,10 @@ impl Hive {
             "reinstall" => { self.require_node(task, "hive")?; return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message)); }
             "add_rule" => {
                 let folder = { let f = s(&a["folder"]); if !f.is_empty() { f } else { self.task_folder(task) } };
-                let meta = crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: task };
+                let ns = { let v = s(&a["namespace"]); if !v.trim().is_empty() { v } else { s(&a["when"]["namespace"]) } };
+                let sk = { let v = s(&a["source_kind"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_kind"]) } };
+                let su = { let v = s(&a["source_url"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_url"]) } };
+                let meta = crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: task, namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&a["source_quote"]), enforce_provenance: true };
                 let (rid, _, note) = ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &folder, a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), meta)?;
                 ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
                 return Ok(json!(match note { Some(n) => format!("Saved as R{rid}. {n}"), None => format!("Saved as R{rid}.") }));

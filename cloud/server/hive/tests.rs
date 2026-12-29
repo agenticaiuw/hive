@@ -719,7 +719,7 @@ fn active_orchestrator_supervision_telemetry_and_provider_strictness() {
         0,
     )
     .unwrap();
-    let rid = hive.db.run("insert into requests(at,node,agent,text,reply,status) values(?,'dashboard','','Long preceding request body','Orchestrator prior answer','planned')", args!(now()));
+    let rid = hive.db.run("insert into requests(at,node,agent,text,reply,status) values(?,'dashboard','','Long preceding request body; check workers','Orchestrator prior answer','planned')", args!(now()));
     let tid = hive.add_task(rid, &json!({"title":"Task A","project":"hive","nodes":["vm"]}));
     assert!(hive
         .tool_inner("report_progress", &json!({"phase":"working","summary":"Running tests","blocker":""}), 1, tid)

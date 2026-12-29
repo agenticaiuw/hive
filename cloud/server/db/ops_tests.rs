@@ -8,7 +8,7 @@ fn dedups_replaces_rescopes_and_organizes_rules() {
     assert_eq!(r1, add_rule(&hive, "Keep Hive harness lean and clean!", "keep it lean", "folder:/repo/hive").unwrap());
     let r2 = add_rule(&hive, "Always answer questions right away", "answer right away", "").unwrap();
     hive.db.run("update rules set hits=12, exposures=12, acks=5, failure_mode='Owner waited on slow preamble' where id=?", args!(r2));
-    let r3 = add_rule_replacing_with_rationale(&hive, "Always answer the owner's questions first", "answer first", "", r2, RuleRationale { rationale: "Direct Q&A first", failure_mode: "Slow preamble", tradeoff: "Brief answer", synthesis_note: "", origin_task_id: 99 }).unwrap();
+    let r3 = add_rule_replacing_with_rationale(&hive, "Always answer the owner's questions first", "answer first", "", r2, RuleRationale { rationale: "Direct Q&A first", failure_mode: "Slow preamble", tradeoff: "Brief answer", synthesis_note: "", origin_task_id: 99, ..Default::default() }).unwrap();
     assert_ne!(r2, r3, "add_rule_replacing must append non-destructively instead of overwriting in-place");
     let old_r2 = hive.db.get("select active, archived_at, superseded_by, failure_mode from rules where id=?", args!(r2)).unwrap();
     assert_eq!((old_r2["active"].as_i64(), old_r2["archived_at"].as_i64().unwrap_or(0) > 0, old_r2["superseded_by"].as_i64(), old_r2["failure_mode"].as_str()), (Some(0), true, Some(r3), Some("Owner waited on slow preamble")));
@@ -197,4 +197,93 @@ fn machine_agnostic_project_scoping_symmetric_rules_for_and_startup_backfill() {
         assert!(!list.iter().any(|r| r["id"] == r_opt), "{label} leaked unrelated hive rule");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn add_rule_enforces_verbatim_provenance_external_links_and_design_namespaces() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    let ts = now();
+    let req = hive.db.run(
+        "insert into requests(text, node, context, status, at) values(?, 'mac', ?, 'direct', ?)",
+        args!(
+            "Just don't have the details triangles on buttons; also learn from https://x.com/gkurttech/status/2136014514784989589 for Hive UI",
+            json!({"folder": "/Users/you/hive", "project": "hive"}).to_string(),
+            ts
+        ),
+    );
+    let tid = hive.db.run(
+        "insert into tasks(request_id, project, title, quote, nodes, level, status, mode, at, updated) values(?, 'hive', 'UI cleanup', 'details triangles', '[\"vm\"]', 'normal', 'working', 'direct', ?, ?)",
+        args!(req, ts, ts),
+    );
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?, 'codex', 'worker', 'UI', 'working', ?, ?)", args!(tid, ts, ts));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+
+    // 1. Fabricated owner quote not present in session/history prompts is rejected.
+    let fab_err = hive.tool_inner("add_rule", &json!({
+        "text": "Never use curved gradient charts or monospace nav controls",
+        "quote": "ban curved gradient charts and monospace nav controls",
+        "scope": "project:hive",
+        "namespace": "design/charts"
+    }), aid, tid).unwrap_err();
+    assert!(fab_err.contains("Ungrounded rule quote"), "expected ungrounded rejection, got: {fab_err}");
+
+    // 2. External reference without valid source_url is rejected.
+    let no_url_err = hive.tool_inner("add_rule", &json!({
+        "text": "Avoid routine status pills",
+        "quote": "learn from this post",
+        "source_kind": "external_reference",
+        "scope": "project:hive",
+        "namespace": "design/external-deslop-ui"
+    }), aid, tid).unwrap_err();
+    assert!(no_url_err.contains("source_url"), "expected missing source_url rejection, got: {no_url_err}");
+
+    // 3. Fabricated external reference (URL + quote absent from owner history) is rejected.
+    let fake_ext_err = hive.tool_inner("add_rule", &json!({
+        "text": "Use neon rainbow gradients everywhere",
+        "quote": "totally invented citation",
+        "source_kind": "external_reference",
+        "source_url": "https://example.com/never-shared-by-owner",
+        "scope": "project:hive"
+    }), aid, tid).unwrap_err();
+    assert!(fake_ext_err.contains("Ungrounded external reference"), "expected ungrounded external rejection, got: {fake_ext_err}");
+
+    // 4. Invalid namespace syntax is rejected.
+    let bad_ns_err = hive.tool_inner("add_rule", &json!({
+        "text": "No details triangles",
+        "quote": "don't have the details triangles",
+        "scope": "project:hive",
+        "namespace": "/design//../bad"
+    }), aid, tid).unwrap_err();
+    assert!(bad_ns_err.contains("namespace"), "expected namespace rejection, got: {bad_ns_err}");
+
+    // 5. Verbatim owner quote with design/disclosures namespace succeeds and stores provenance fields.
+    let ok_owner = s(&hive.tool_inner("add_rule", &json!({
+        "text": "Never render primitive <details> triangle markers on buttons",
+        "quote": "don't have the details triangles on buttons",
+        "scope": "project:hive",
+        "namespace": "design/disclosures"
+    }), aid, tid).unwrap());
+    assert!(ok_owner.starts_with("Saved as R"), "unexpected: {ok_owner}");
+
+    // 6. Grounded external reference (URL shared by owner) succeeds and attributes source_url.
+    let ok_ext = s(&hive.tool_inner("add_rule", &json!({
+        "text": "Avoid routine status pills and curved gradient charts",
+        "quote": "learn from https://x.com/gkurttech/status/2136014514784989589",
+        "source_kind": "external_reference",
+        "source_url": "https://x.com/gkurttech/status/2136014514784989589",
+        "scope": "project:hive",
+        "namespace": "design/external-deslop-ui"
+    }), aid, tid).unwrap());
+    assert!(ok_ext.starts_with("Saved as R"), "unexpected: {ok_ext}");
+
+    let rows = hive.db.all("select namespace, source_kind, source_url, source_quote from rules where active=1 order by id asc", &[]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0]["namespace"].as_str(), rows[0]["source_kind"].as_str(), rows[0]["source_url"].as_str(), rows[0]["source_quote"].as_str()), (Some("design/disclosures"), Some("owner_prompt"), Some(""), Some("don't have the details triangles on buttons")));
+    assert_eq!((rows[1]["namespace"].as_str(), rows[1]["source_kind"].as_str(), rows[1]["source_url"].as_str()), (Some("design/external-deslop-ui"), Some("external_reference"), Some("https://x.com/gkurttech/status/2136014514784989589")));
+
+    // 7. get_rules filters by namespace prefix (`design` -> both; `design/disclosures` -> only disclosure rule) and surfaces grouped headers + external source attribution.
+    let all_design = s(&hive.tool_inner("get_rules", &json!({"project": "hive", "namespace": "design"}), aid, tid).unwrap());
+    assert!(all_design.contains("[project:hive / design/disclosures]") && all_design.contains("[project:hive / design/external-deslop-ui]") && all_design.contains("[source: https://x.com/gkurttech/status/2136014514784989589]"), "got: {all_design}");
+    let only_disc = s(&hive.tool_inner("get_rules", &json!({"project": "hive", "namespace": "design/disclosures"}), aid, tid).unwrap());
+    assert!(only_disc.contains("triangle markers") && !only_disc.contains("routine status pills"), "got: {only_disc}");
 }

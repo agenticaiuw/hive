@@ -849,7 +849,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
 
     // #4045: durable rule cue injected in instructions & with_followup_rules without breaking owner prompt parsing; add_tasks.rules persists R<id>s.
     assert!(hive.instructions(&task_row).contains("Durable rule cue detected (from now on)"));
-    let fup = hive.with_followup_rules(&task_row, "", "Message from owner: From now on always run clippy before finishing");
+    let fup = { hive.log(aid, root, 0, "owner", "From now on always run clippy before finishing"); hive.with_followup_rules(&task_row, "", "Message from owner: From now on always run clippy before finishing") };
     assert!(fup.contains("[Durable rule cue detected (from now on):") && is_owner_followup_turn(&fup));
     assert_eq!(extract_substantive_owner_prompt(&fup, true), Some("From now on always run clippy before finishing".into()));
     let add_r: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({
@@ -1275,7 +1275,7 @@ fn rule_rationale_jit_injection_writes_rationale_and_lead_subagent_split() {
     let hive = Hive::new(Db::open(":memory:"), state.clone(), Some(repo.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
     let ts = now();
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
-    let req = hive.db.run("insert into requests(text,node,context,status,at) values('Update prompts','vm',?,'direct',?)", args!(json!({"folder": repo.to_string_lossy(), "project": "hive"}).to_string(), ts));
+    let req = hive.db.run("insert into requests(text,node,context,status,at) values('Update prompts and keep prompt short','vm',?,'direct',?)", args!(json!({"folder": repo.to_string_lossy(), "project": "hive"}).to_string(), ts));
     let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive','Update prompts','Update prompts','[\"vm\"]','normal','working',?,'direct',?,?)", args!(req, aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
 

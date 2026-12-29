@@ -21,10 +21,19 @@ pub fn format_rule_with_why(r: &Value) -> String {
         let fm = crate::str_val(&r["failure_mode"]);
         if !fm.trim().is_empty() { fm } else { crate::str_val(&r["rationale"]) }
     };
+    let src = {
+        let sk = crate::str_val(&r["source_kind"]);
+        let su = crate::str_val(&r["source_url"]);
+        if sk.trim() == "external_reference" && !su.trim().is_empty() {
+            format!(" [source: {}]", su.trim())
+        } else {
+            String::new()
+        }
+    };
     if why.trim().is_empty() {
-        format!("- R{} {text}", r["id"])
+        format!("- R{} {text}{src}", r["id"])
     } else {
-        format!("- R{} {text} (why: {})", r["id"], crate::short(why.trim(), 140))
+        format!("- R{} {text}{src} (why: {})", r["id"], crate::short(why.trim(), 140))
     }
 }
 
@@ -33,7 +42,9 @@ pub fn format_rules_organized(rows: &[Value]) -> String {
     for r in rows {
         if !r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty() { continue; }
         let sc = crate::str_val(&r["scope"]);
-        let label = match sc.trim() { "" => "global".into(), v => v.into() };
+        let base = match sc.trim() { "" => "global".into(), v => v.to_string() };
+        let ns = provenance::rule_namespace(r);
+        let label = if ns.is_empty() { base } else { format!("{base} / {ns}") };
         let line = format_rule_with_why(r);
         if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) { list.push(line); } else { groups.push((label, vec![line])); }
     }
@@ -263,6 +274,8 @@ pub fn rule_category(r: &Value, low: &str) -> &'static str {
     if let Some(c) = rule_when_obj(r).as_ref().and_then(|o| o.get("category")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         return match c { "ui" => "ui", "mac_control" => "mac_control", "comms" => "comms", "video" => "video", _ => "" };
     }
+    let ns = provenance::rule_namespace(r);
+    if ns == "design" || ns.starts_with("design/") { return "ui"; }
     if !r["scope"].as_str().unwrap_or("").trim().is_empty() { return ""; }
     if ["dark-mode", "hig", "ellips", "overflow", "three-dot", "dropdown", "popover", "scrim", "backdrop", "middle-dot", "keyboard shortcut", "viewport", "subtractive", "filler subtitles", "master-detail", "pointing-hand", "cursor: pointer", "pill/badge"].iter().any(|k| low.contains(k)) { return "ui"; }
     if ["mac computer control", "virtual display", "codex computer use"].iter().any(|k| low.contains(k)) { return "mac_control"; }
@@ -414,6 +427,7 @@ pub mod compiler;
 pub mod copy_verifiers;
 pub mod mac_gui;
 pub mod outcome_verifiers;
+pub mod provenance;
 pub mod rationale;
 pub mod verifiers;
 pub use bloat::*;
@@ -421,6 +435,7 @@ pub use compiler::*;
 pub use guards::*;
 pub use mac_gui::*;
 pub use outbound::*;
+pub use provenance::*;
 
 #[path = "../audit.rs"]
 mod audit;

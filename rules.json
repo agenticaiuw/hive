@@ -285,7 +285,7 @@
       "id": "hive.no-primitive-disclosure-triangles",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Never render primitive <details>/<summary> triangle markers or unstyled Show details / Technical details labels in Hive UI.",
+      "summary": "Never render primitive default <details>/<summary> triangle markers (▸/▶) on buttons or disclosure controls in Hive UI.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
         "diff_glob": "product-design/web/*.{html,css,js}|product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"
