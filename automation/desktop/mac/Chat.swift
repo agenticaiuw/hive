@@ -1138,6 +1138,27 @@ struct StepsView: View {
         return (t.isEmpty || IdeStore.isRawJSONPayload(t) || low.hasPrefix("<!doctype html") || low.hasPrefix("<html")) ? "" : IdeStore.stripTrailingEndTurn(t)
     }
     private func hasBody(_ s: ChatEntry) -> Bool { !s.stepInput.isEmpty || !displayOutput(s.stepOutput).isEmpty || (!s.detail.isEmpty && !IdeStore.isRawJSONPayload(s.detail)) }
+    static func coalesceSteps(_ raw: [ChatEntry]) -> [ChatEntry] {
+        var out: [ChatEntry] = []
+        let norm = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        for st in raw {
+            let k = norm(st.stepKind), t = norm(st.text), inp = norm(st.stepInput)
+            let hit = !t.isEmpty ? out.lastIndex(where: { p in
+                norm(p.stepKind) == k && norm(p.text) == t && (p.stepBadge == "running" || norm(p.stepInput) == inp || p.stepInput.isEmpty || inp.isEmpty) && (p.at == 0 || st.at == 0 || abs(st.at - p.at) <= 30_000)
+            }) : nil
+            if let idx = hit {
+                var prev = out[idx]
+                if !st.stepInput.isEmpty { prev.stepInput = st.stepInput }
+                if !st.stepOutput.isEmpty { prev.stepOutput = st.stepOutput }
+                if !st.stepDiff.isEmpty { prev.stepDiff = st.stepDiff }
+                if !st.detail.isEmpty { prev.detail = st.detail }
+                prev.stepAdded = max(prev.stepAdded, st.stepAdded); prev.stepRemoved = max(prev.stepRemoved, st.stepRemoved)
+                if st.stepBadge != "running" || prev.stepBadge.isEmpty { prev.stepBadge = st.stepBadge }
+                prev.at = max(prev.at, st.at); out[idx] = prev
+            } else { out.append(st) }
+        }
+        return out
+    }
     @ViewBuilder private func terminalText(_ raw: String, fallbackColor: Color = Ink.muted) -> some View {
         Text(TraceCraftHelpers.renderAnsiTerminalOutput(raw, projectSlug: projectSlug, baseDir: baseDir))
             .font(mono(11.5)).foregroundStyle(fallbackColor).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -1178,20 +1199,21 @@ struct StepsView: View {
             let cleanOut = displayOutput(step.stepOutput)
             if !cleanOut.isEmpty { VStack(alignment: .leading, spacing: 3) { Text("Output").font(inter(10.5, .semibold)).foregroundStyle(Ink.faint); terminalText(cleanOut) } }
             if step.stepInput.isEmpty && cleanOut.isEmpty && !step.detail.isEmpty && !IdeStore.isRawJSONPayload(step.detail) { terminalText(step.detail, fallbackColor: Ink.faint) }
-        }.padding(.leading, 12).padding(.vertical, 3).overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
+        }.padding(.leading, 16).padding(.vertical, 3)
     }
     var body: some View {
-        let single = steps.count == 1
+        let list = Self.coalesceSteps(steps)
+        let single = list.count == 1
         VStack(alignment: .leading, spacing: 6) {
-            if single { stepRow(steps[0], expandable: hasBody(steps[0]), expanded: open) { open.toggle() } }
+            if single, let first = list.first { stepRow(first, expandable: hasBody(first), expanded: open) { open.toggle() } }
             else {
                 Button { open.toggle() } label: {
-                    HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0)); Text(TraceCraftHelpers.summarizeStepGroup(steps)).font(inter(12.5, .medium)); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
+                    HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0)); Text(TraceCraftHelpers.summarizeStepGroup(list)).font(inter(12.5, .medium)); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor()
             }
             if open {
                 VStack(alignment: .leading, spacing: 7) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                    ForEach(Array(list.enumerated()), id: \.offset) { index, step in
                         VStack(alignment: .leading, spacing: 4) {
                             if !single { stepRow(step, expandable: hasBody(step), expanded: openSteps.contains(index)) { if openSteps.contains(index) { openSteps.remove(index) } else { openSteps.insert(index) } } }
                             if hasBody(step) && (single || openSteps.contains(index)) { stepBody(step) }

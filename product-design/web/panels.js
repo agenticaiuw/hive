@@ -337,25 +337,102 @@ export function syncViewedOutcomeRev(viewedMap, taskId, detail, itemUpdated = 0)
   return st;
 }
 
+const _canonStepVal = v => {
+  if (v && typeof v === 'object') {
+    if (Array.isArray(v)) return `[${v.map(_canonStepVal).join(',')}]`;
+    return `{${Object.keys(v).filter(k => !k.startsWith('_')).sort().map(k => `${k}=${_canonStepVal(v[k])}`).join(',')}}`;
+  }
+  return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : String(v ?? '');
+};
+const _RUN_STEP_RE = /^(?:inprogress|in_progress|running|pending|started|working)$/i;
+export function coalesceOutcomeSteps(rawSteps, stepInfo) {
+  const src = Array.isArray(rawSteps) ? rawSteps : [], out = [], metas = [], byId = new Map();
+  const inspect = st => {
+    const who = String(st?.who || '').trim().toLowerCase(), raw = String(st?.text || '').trim();
+    const subScope = Number(st?.subagent_task_id || 0) > 0 ? `t:${Number(st.subagent_task_id)}` : String(st?.subagent_name || '').trim().toLowerCase();
+    const info = stepInfo ? stepInfo(st) : null;
+    let rich = raw.length + String(st?.diff || '').length + String(st?.file_path || '').length * 4 + ((Number(st?.added) || 0) + (Number(st?.removed) || 0)) * 8 + String(info?.output || '').length * 2;
+    if (raw.startsWith('{')) {
+      try {
+        const o = JSON.parse(raw);
+        const callId = [o.id, o.call_id, o.tool_call_id].map(x => String(x || '').trim()).find(Boolean) || '';
+        const running = _RUN_STEP_RE.test(String(o.status || '').trim());
+        rich += [o.output, o.result, o.summary, o.text].reduce((n, x) => n + String(x || '').trim().length, 0) * 2 + (running ? 0 : 10000);
+        const tool = [o.tool, o.name, o.type].map(x => String(x || '').trim().toLowerCase()).find(Boolean) || who;
+        const argObj = o.arguments ?? o.args ?? o.parameters;
+        const target = argObj != null ? _canonStepVal(argObj) : ([o.command, o.path, o.file_path, o.label].map(x => String(x || '').trim()).find(Boolean) || String(info?.label || '').trim().toLowerCase());
+        return { subScope, callId, sig: `${who}|${tool}|${target}`, running, rich };
+      } catch {}
+    }
+    const lbl = String(info?.label || raw).replace(/\s+/g, ' ').trim().toLowerCase();
+    return { subScope, callId: '', sig: `${who}|${lbl}`, running: false, rich };
+  };
+  const merge = (oldSt, newSt, om, nm) => {
+    const pickNew = (om.running && !nm.running) || (om.running === nm.running && nm.rich >= om.rich);
+    const w = { ...(pickNew ? newSt : oldSt) }, l = pickNew ? oldSt : newSt;
+    for (const k of ['subagent_name', 'source', 'file_path', 'diff']) if (!String(w[k] || '').trim() && String(l[k] || '').trim()) w[k] = l[k];
+    for (const k of ['subagent_task_id', 'added', 'removed']) if (!(Number(w[k]) > 0) && Number(l[k]) > 0) w[k] = l[k];
+    const at = Math.max(Number(w.at || 0), Number(l.at || 0)); if (at > 0) w.at = at;
+    return [w, pickNew];
+  };
+  for (const st of src) {
+    if (!st) continue;
+    const m = inspect(st);
+    if (st.who === 'subagent') { out.push(st); metas.push(m); continue; }
+    const idKey = m.callId ? `${m.subScope}|${m.callId}` : '';
+    if (idKey && byId.has(idKey)) {
+      const idx = byId.get(idKey), [w, picked] = merge(out[idx], st, metas[idx], m);
+      out[idx] = w; if (picked) metas[idx] = m; continue;
+    }
+    let dupIdx = -1;
+    for (let i = out.length - 1; i >= Math.max(0, out.length - 4); i--) {
+      if (out[i].who !== 'subagent' && metas[i].subScope === m.subScope && metas[i].sig === m.sig && (metas[i].running || i + 1 === out.length)) { dupIdx = i; break; }
+    }
+    if (dupIdx >= 0) {
+      const [w, picked] = merge(out[dupIdx], st, metas[dupIdx], m);
+      out[dupIdx] = w; if (idKey) byId.set(idKey, dupIdx); if (picked) metas[dupIdx] = m; continue;
+    }
+    if (idKey) byId.set(idKey, out.length);
+    out.push(st); metas.push(m);
+  }
+  return out;
+}
+
+if (typeof globalThis !== 'undefined' && !globalThis.__hiveSubmitOwnerTask) {
+  globalThis.__hiveSubmitOwnerTask = async (btn, tid, mode) => {
+    const form = btn?.closest?.('.owner-reply-box'), ta = form?.querySelector?.('textarea'), note = String(ta?.value || '').trim();
+    if (mode === 'reply' && !note) { ta?.focus?.(); return; }
+    const statusEl = form?.querySelector?.('.owner-reply-status'), btns = form ? [...form.querySelectorAll('button')] : [];
+    btns.forEach(b => { b.disabled = true; });
+    if (statusEl) statusEl.textContent = mode === 'complete' ? 'Completing…' : 'Sending…';
+    try {
+      const ep = mode === 'complete' ? `/api/tasks/${tid}/complete` : `/api/tasks/${tid}/message`;
+      const payload = mode === 'complete' ? (note ? { outcome: note } : {}) : { text: note };
+      const r = await fetch(ep, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
+      if (ta) ta.value = '';
+      const unb = Array.isArray(j.unblocked) ? j.unblocked.length : 0;
+      if (statusEl) statusEl.textContent = mode === 'complete' ? (unb ? `Done — unblocked ${unb} ${unb === 1 ? 'task' : 'tasks'}.` : 'Marked done.') : 'Reply sent.';
+      globalThis.window?.fetchPanelTaskOutcome?.(tid, true);
+      globalThis.window?.tick?.();
+    } catch (e) {
+      if (statusEl) statusEl.textContent = e?.message || 'Could not save.';
+    } finally { btns.forEach(b => { b.disabled = false; }); }
+  };
+}
+
 export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null, revView = null, baseDir = '', project = '' }) {
   const mdOpts = { baseDir: baseDir || '', project: project || String(inspected?.project || '') };
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
+  const isOwnerTask = String(inspected?.assignee || '').toLowerCase() === 'owner', isOwnerPending = isOwnerTask && !isDone && inspected.status !== 'dropped';
   const detSub = (!isDone && det?.active_subagent && (!det.active_subagent.status || isSubWorking(det.active_subagent))) ? det.active_subagent : null;
   const modelSub = !isDone ? activeBackingSubagent(inspected, { allTasks: pTasks, subagents }) : null;
   const backingSub = detSub
-    ? {
-        id: Number(detSub.task_id || detSub.id || modelSub?.id || 0),
-        subId: String(detSub.id || (Number(detSub.task_id) > 0 ? `task-${detSub.task_id}` : '') || modelSub?.subId || ''),
-        name: String(detSub.name || modelSub?.name || 'Subagent').trim() || 'Subagent',
-        status: String(detSub.status || 'working'),
-        activity: String(detSub.activity || detSub.progress || detSub.summary || modelSub?.activity || '').trim(),
-        model: String(detSub.model || modelSub?.model || '').trim(),
-        effort: String(detSub.effort || modelSub?.effort || '').trim(),
-        updated: Number(detSub.updated || modelSub?.updated || 0),
-      }
+    ? { id: Number(detSub.task_id || detSub.id || modelSub?.id || 0), subId: String(detSub.id || (Number(detSub.task_id) > 0 ? `task-${detSub.task_id}` : '') || modelSub?.subId || ''), name: String(detSub.name || modelSub?.name || 'Subagent').trim() || 'Subagent', status: String(detSub.status || 'working'), activity: String(detSub.activity || detSub.progress || detSub.summary || modelSub?.activity || '').trim(), model: String(detSub.model || modelSub?.model || '').trim(), effort: String(detSub.effort || modelSub?.effort || '').trim(), updated: Number(detSub.updated || modelSub?.updated || 0) }
     : modelSub;
   const isDelegatedWorking = Boolean(backingSub && !isDone);
-  const stLbl = isDelegatedWorking ? 'In progress' : (isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Up next' : (inspected.status === 'idle' ? 'Paused' : 'Queued')))));
+  const stLbl = isOwnerPending ? (inspected.status === 'waiting_on' ? 'Up next' : 'Your turn') : (isDelegatedWorking ? 'In progress' : (isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Up next' : (inspected.status === 'idle' ? 'Paused' : 'Queued'))))));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
   const mac = typeof navigator === 'undefined' || /Mac|iPhone|iPad/.test(navigator.platform || ''), listenKey = mac ? '⌘L' : 'Ctrl+L';
   const revState = resolveOutcomeRevisionView(det, revView), archivedRev = (!revState.showAll && revState.displayed && !revState.displayed.is_current) ? revState.displayed : null;
@@ -407,7 +484,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const recalledHtml = recalled.length
     ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:var(--t-meta);color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
     : '';
-  const rawSteps = Array.isArray(det?.steps) ? det.steps : [], isSubWork = s => /^(working|running|active|in_progress|inprogress)$/i.test(String(s || '')), isGenSub = s => /^(|completed|inprogress|in_progress|running|working|done|pending|closed|stopped)$/i.test(String(s || '').trim()), normSP = s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 64), isTmpId = id => /^(toolu_|call_|sub-)/.test(String(id || ''));
+  const rawSteps = coalesceOutcomeSteps(Array.isArray(det?.steps) ? det.steps : [], stepInfo), isSubWork = s => /^(working|running|active|in_progress|inprogress)$/i.test(String(s || '')), isGenSub = s => /^(|completed|inprogress|in_progress|running|working|done|pending|closed|stopped)$/i.test(String(s || '').trim()), normSP = s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 64), isTmpId = id => /^(toolu_|call_|sub-)/.test(String(id || ''));
   const steps = [], subIdx = new Map(), foldedSubs = [];
   for (const st of rawSteps) {
     if (st.who !== 'subagent') { steps.push({ st, sub: null }); continue; }
@@ -458,11 +535,16 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     return m && /\.[a-z0-9]{1,8}$/i.test(m[1]) ? m[1].replace(/[.,;:)]+$/, '') : '';
   };
   const stepsOpenAttr = (isDelegatedWorking || inspected.status === 'working') && !bodyText && !fullHtml && !fullDiff ? ' open' : '';
+  const primarySubNames = new Set([...activeSubs.map(e => String(e?.name || '').trim().toLowerCase()), String(det?.active_subagent?.name || '').trim().toLowerCase()].filter(Boolean));
+  const distinctSubNames = new Set(steps.filter(x => !x.sub && x.st?.source === 'subagent' && x.st?.subagent_name).map(x => String(x.st.subagent_name).trim().toLowerCase()).filter(Boolean));
   const stepsHtml = steps.length
-    ? `<details class="task-drawer"${stepsOpenAttr}><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }) => {
+    ? `<details class="task-drawer"${stepsOpenAttr}><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }, idx) => {
         const info = sub ? { kind: 'subagent', label: `Subagent: ${sub.name}${sub.summary ? ` — ${sub.summary}` : ''}`, badge: isSubWork(sub.status) ? 'working' : (sub.status === 'error' ? 'error' : ''), added: 0, removed: 0, input: sub.prompt, output: sub.summary, detail: '' } : (stepInfo ? stepInfo(st) : { kind: 'tool', label: st.text || st.who || '', added: 0, removed: 0, input: '', output: '', detail: '' });
         const hasBody = Boolean(info.input || info.output || info.detail), bdg = sub && (isSubWork(sub.status) || sub.status === 'error') ? `<i class="pill ${isSubWork(sub.status) ? 'working' : 'needs'}" style="margin-left:6px">${esc(isSubWork(sub.status) ? 'Working' : 'Error')}</i>` : '';
-        const srcLbl = (!sub && st.source === 'subagent' && st.subagent_name) ? `<span class="v5-meta" style="margin-left:6px;flex:none">${esc(st.subagent_name)}</span>` : '';
+        const rawSubNm = (!sub && st.source === 'subagent') ? String(st.subagent_name || '').trim() : '', lowSubNm = rawSubNm.toLowerCase();
+        const prevSubNm = (idx > 0 && !steps[idx - 1].sub && steps[idx - 1].st?.source === 'subagent') ? String(steps[idx - 1].st.subagent_name || '').trim().toLowerCase() : '';
+        const showSubLbl = Boolean(rawSubNm && distinctSubNames.size > 1 && !primarySubNames.has(lowSubNm) && lowSubNm !== prevSubNm);
+        const srcLbl = showSubLbl ? `<span class="v5-meta" style="margin-left:6px;flex:none">${esc(rawSubNm)}</span>` : '';
         const stat = (info.added > 0 ? `<span class="step-add">+${info.added}</span>` : '') + (info.removed > 0 ? `<span class="step-del">-${info.removed}</span>` : '');
         const when = (sub?.at || st.at) ? `<small style="color:var(--faint);margin-left:auto;flex:none">${esc(ago(now, sub?.at || st.at))}</small>` : '';
         const fp = sub ? '' : stepFilePath(st, info);
@@ -492,18 +574,36 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
         : ''));
   const hasChoiceSel = Boolean(ownInlineDec && Number.isInteger(selectedOptionIndex) && ownInlineDec.clarify?.options?.[selectedOptionIndex]);
   const jumpDecisionHtml = srClarify ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('structured-review')?.scrollIntoView({behavior:'smooth',block:'center'})">↓ Review fields</button>` : (ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '');
+  const cleanOwnerTxt = v => { const s = stripB(v).trim(); return (!s || /^(?:\[(?:ready|unblocked|done)\]|prerequisite #|new task #|starting…|completed by owner)/i.test(s)) ? '' : s; };
+  const ownerBlocked = isOwnerPending ? (() => {
+    const map = new Map(), selfId = Number(inspected.id);
+    const taskDepIds = t => { const ids = parseDependsOn(t); if (typeof t?.depends_on_json === 'string' && t.depends_on_json.trim().startsWith('[')) { try { for (const x of JSON.parse(t.depends_on_json)) { const n = Number(x); if (n > 0 && !ids.includes(n)) ids.push(n); } } catch {} } return ids; };
+    for (const t of pTasks) { const id = Number(t?.id || 0); if (id > 0 && id !== selfId && t.status !== 'done' && t.status !== 'dropped' && taskDepIds(t).includes(selfId)) map.set(id, { id, title: String(t.title || `Task #${id}`).trim(), status: String(t.status || 'waiting_on') }); }
+    for (const b of Array.isArray(det?.blocked_tasks) ? det.blocked_tasks : []) { const id = Number(b?.id || 0); if (id > 0 && id !== selfId && b.status !== 'done' && b.status !== 'dropped' && !map.has(id)) map.set(id, { id, title: String(b.title || `Task #${id}`).trim(), status: String(b.status || 'waiting_on') }); }
+    return [...map.values()].sort((a, b) => a.id - b.id);
+  })() : [];
+  const ownerActionHtml = (isOwnerPending && !archivedRev) ? (() => {
+    const rawQ = cleanOwnerTxt(fullQuote), qUse = rawQ && rawQ.toLowerCase() !== String(inspected.title || '').trim().toLowerCase() ? rawQ : '';
+    const cands = [['What’s needed', cleanOwnerTxt(fullNeed)], ['Context', cleanOwnerTxt(fullWhy)], ['Request', qUse], ['Latest update', cleanOwnerTxt(fullOutcome) || cleanOwnerTxt(inspected.progress)], ['Context', cleanOwnerTxt(det?.latest_context)]];
+    const secs = [], seen = [];
+    for (const [lbl, txt] of cands) { if (txt && !isDupW(txt, seen)) { secs.push([secs.length ? lbl : 'What’s needed', txt]); seen.push(txt); if (secs.length >= 2) break; } }
+    const ctxHtml = secs.length ? secs.map(([l, m]) => lblSec(l, m)).join('') : `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">What’s needed</div><p style="margin:0;color:var(--muted);font-size:var(--t-body);line-height:1.5">${ownerBlocked.length ? `Waiting on your review or go-ahead to unblock the ${ownerBlocked.length === 1 ? 'task' : 'tasks'} below. Reply below or click Mark done when ready.` : 'Waiting on your action. Reply below or click Mark done when finished.'}</p></div>`;
+    const blkHtml = ownerBlocked.length ? `<div class="owner-blocked-list"><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Blocking ${ownerBlocked.length} ${ownerBlocked.length === 1 ? 'task' : 'tasks'}</div><div style="border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden">${ownerBlocked.map((b, i) => `<button type="button" class="owner-blocked-row" onclick="openPanelTask(${b.id})" style="width:100%;display:flex;align-items:center;gap:8px;padding:9px 12px;background:none;border:0${i ? ';border-top:1px solid var(--line)' : ''};color:var(--fg);cursor:pointer;text-align:left"><span style="color:var(--honey);flex:none">◷</span><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--t-body);font-weight:500">${esc(b.title)}</span><span class="v5-meta" style="flex:none">${esc(b.status === 'waiting_on' ? 'Up next' : b.status === 'working' ? 'In progress' : 'Queued')}</span></button>`).join('')}</div></div>` : '';
+    const replyHtml = `<div class="owner-reply-box" style="display:grid;gap:8px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)"><textarea rows="2" placeholder="Reply, leave a decision note, or mark done…" aria-label="Reply to owner task" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:var(--t-body) var(--sans);resize:vertical"></textarea><div style="display:flex;align-items:center;gap:8px"><span class="owner-reply-status" style="font-size:var(--t-meta);color:var(--muted);margin-right:auto"></span><button type="button" class="btn" onclick="window.__hiveSubmitOwnerTask?.(this,${inspected.id},'reply')">Send reply</button><button type="button" class="btn primary" onclick="window.__hiveSubmitOwnerTask?.(this,${inspected.id},'complete')">${ownerBlocked.length ? 'Mark done &amp; unblock' : 'Mark done'}</button></div></div>`;
+    return `${ctxHtml}${blkHtml}${replyHtml}`;
+  })() : '';
   const skelHtml = '<div class="task-ws-skel" aria-busy="true" aria-label="Loading outcome"><div class="task-ws-skel-line w85"></div><div class="task-ws-skel-line w100"></div><div class="task-ws-skel-line w70"></div><div class="task-ws-skel-line w92"></div></div>';
-  const showSkel = Boolean(loading && stale);
-  const loadNote = showSkel ? skelHtml
+  const showSkel = Boolean(loading && stale && !isOwnerPending);
+  const loadNote = isOwnerPending ? '' : (showSkel ? skelHtml
     : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : (inspected.status === 'waiting_on' && blockingDeps.length ? '' : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Up next — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`))) : '');
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : (inspected.status === 'waiting_on' && blockingDeps.length ? '' : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Up next — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`))) : ''));
   const timing = formatHonestTiming(inspected, det, now || Date.now(), { delegatedWorking: isDelegatedWorking });
   const timingTxt = [timing.activeText, (!isNeeds && !isDelegatedWorking && inspected.status !== 'waiting_on' && inspected.status !== 'working') ? timing.waitText : ''].filter(Boolean).join(' — ');
   const latestStepAt = steps.length ? Number(steps[steps.length - 1]?.st?.at || 0) : 0;
   const latestActivityAt = Math.max(Number(inspected.updated || 0), Number(backingSub?.updated || 0), latestStepAt);
   const agoTxt = latestActivityAt ? String(ago(now, latestActivityAt) || '').trim() : '';
   const metaLeft = [
-    `<span class="task-ws-st${isDone ? ' is-done' : (isDelegatedWorking || inspected.status === 'working' ? ' is-work' : (isNeeds ? ' is-wait' : ''))}">${esc(stLbl)}</span>`,
+    `<span class="task-ws-st${isDone ? ' is-done' : (isDelegatedWorking || inspected.status === 'working' ? ' is-work' : ((isNeeds || (isOwnerPending && inspected.status !== 'waiting_on')) ? ' is-wait' : ''))}">${esc(stLbl)}</span>`,
     timingTxt ? `<span>${esc(timingTxt)}</span>` : '',
     agoTxt ? `<span>${esc(agoTxt)}</span>` : '',
   ].filter(Boolean).join('');
@@ -518,7 +618,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     + `<button type="button" onclick="${(isDone || isNeeds) ? `toggleKeepUnreadTask(${inspected.id})` : `markDone(this,${inspected.id})`};this.closest('details').open=false">${statusActLbl}</button>`;
   const headActs = `<div class="task-ws-acts"><span class="task-ws-acts-inline">${inlineActs}</span><details class="ov-menu task-ws-acts-menu"><summary aria-label="Task actions">•••</summary><div class="ov-pop">${menuActs}</div></details></div>`;
   const metaRight = jumpDecisionHtml ? `<span class="task-ws-meta-r">${jumpDecisionHtml}</span>` : '';
-  const bodyHtml = `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${(!showSkel && bodyText) ? renderRichOutcomeHtml(bodyText, esc, mdOpts) : ''}${loadNote}${diffSec(fullDiff)}`;
+  const bodyHtml = ownerActionHtml ? `${ownerActionHtml}${frameSec(fullHtml, archivedRev, inspected.title)}${diffSec(fullDiff)}` : `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${(!showSkel && bodyText) ? renderRichOutcomeHtml(bodyText, esc, mdOpts) : ''}${loadNote}${diffSec(fullDiff)}`;
   return `<div class="task-ws">
     <div class="task-ws-header">
       <div class="task-ws-head"><h1 class="task-ws-title">${esc(inspected.title)}</h1>${headActs}</div>
@@ -532,7 +632,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     ${inlineDecHtml}
     ${recalledHtml}
     ${stepsHtml}
-    ${fullQuote && fullQuote.trim() !== (inspected.title || '').trim() ? `<details style="margin-top:4px;border-top:1px solid var(--line);padding-top:10px"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">Original instruction</summary><div class="msg" style="margin-top:8px;font-size:var(--t-body);color:var(--muted)">${esc(fullQuote)}</div></details>` : ''}
+    ${!isOwnerPending && fullQuote && fullQuote.trim() !== (inspected.title || '').trim() ? `<details style="margin-top:4px;border-top:1px solid var(--line);padding-top:10px"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">Original instruction</summary><div class="msg" style="margin-top:8px;font-size:var(--t-body);color:var(--muted)">${esc(fullQuote)}</div></details>` : ''}
   </div>`;
 }
 

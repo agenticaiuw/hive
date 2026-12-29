@@ -1,4 +1,5 @@
 // Prompt-centric Hive v2 chronological timeline renderer, synthesizer, and lazy trace normalizer.
+// @synthesis: pure task-centric Prompt Timeline — removed Lead prose reply rendering so items show only Owner prompt -> Derived tasks -> Collapsible trace (#4822).
 import { isNeedsError, renderOwnerMessagePartsHtml } from './chat.js';
 import { cleanLabel, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, isTaskInProgress, activeBackingSubagent, waitingBlockerLabel, taskStatusIconHtml, formatTaskDurationCompact, statusIconHtml, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, fileTypeIconSvg } from './calm-rail-v5-model.js';
 import { renderAnsiAndFileLinksHtml, summarizeStepGroup, formatThoughtSummary, parseFileLineTarget } from './trace-craft.js';
@@ -198,7 +199,7 @@ export const normalizeTimelineData = (raw, fallbackTasks = [], fallbackSubs = []
   return { hasMore: hasServer && Boolean(raw.has_more), nextBeforeAt: hasServer ? Number(raw.next_before_at || 0) : 0, prompts: merged, synthesized: !hasServer };
 };
 
-export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks = [], subagents = [], projects = [], fallbackLogs = [], optimisticPrompts = [], projectSlug = '', expandedTraces = null, expandedSteps = null, expandedReplies = null, traceCache = null, loading = false, loadingOlder = false, now = Date.now(), renderMd = null, esc }) {
+export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks = [], subagents = [], projects = [], fallbackLogs = [], optimisticPrompts = [], projectSlug = '', expandedTraces = null, expandedSteps = null, traceCache = null, loading = false, loadingOlder = false, now = Date.now(), esc }) {
   const pool = allTasks.length ? allTasks : tasks, ctx = { allTasks: pool, subagents, projects }, data = normalizeTimelineData(timeline, tasks, subagents, fallbackLogs, ctx, optimisticPrompts);
   if (loading && !data.prompts.length) return '<div class="v5-flat-empty"><span class="v5-muted">Loading prompts…</span></div>';
   if (!data.prompts.length) return '<div class="v5-flat-empty"><span class="v5-muted">No prompts in this session yet.</span></div>';
@@ -257,13 +258,7 @@ export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks
       }
       traceHtml = `<div class="v5-tl-trace"><button type="button" class="v5-tl-trace-btn${isOpen ? ' is-open' : ''}" data-v5-trace-toggle="${esc(pid)}" aria-expanded="${isOpen}">${isOpen ? CHEV_D : CHEV_R}<span>${esc(lbl)}</span></button>${bodyHtml}</div>`;
     }
-    const replies = Array.isArray(p.replies) ? p.replies.filter(r => r && (String(r.text || '').trim() || (Array.isArray(r.attachments) && r.attachments.length))) : [];
-    const repliesHtml = replies.length ? `<div class="v5-tl-replies">${replies.map((r, ri) => {
-      const rid = String(r.id || `${pid}:r${ri}`), rp = parsePromptContent(r.text || '', r.attachments || []), isLong = Boolean(rp.body && (rp.body.length > 220 || rp.body.split('\n').length > 3)), isExp = Boolean(expandedReplies?.has?.(rid));
-      const rBody = rp.body ? `<div class="v5-tl-reply-body${renderMd ? ' md-rich' : ''}${isLong && !isExp ? ' is-clamped' : ''}">${renderMd ? renderMd(rp.body, esc, { project: projectSlug }) : esc(rp.body)}</div>` : '';
-      return `<div class="v5-tl-reply" data-v5-reply-id="${esc(rid)}"><div class="v5-tl-reply-head"><span class="v5-tl-reply-who">Lead</span><span class="v5-meta">${esc(ago(now, r.at, ' ago'))}</span></div>${rBody}${isLong ? `<button type="button" class="v5-ghost-link v5-tl-reply-more" data-v5-reply-toggle="${esc(rid)}" aria-expanded="${isExp}">${isExp ? 'Show less' : 'Show more'}</button>` : ''}${renderAttachmentsHtml(rp.atts, esc)}</div>`;
-    }).join('')}</div>` : '';
-    return `<article class="v5-tl-group${isCross ? ' is-cross' : ''}${p._optimistic ? ' is-optimistic' : ''}" data-v5-prompt-id="${esc(pid)}">${headHtml}${fuHtml}${bodyHtml}${attsHtml}${tasksHtml}${traceHtml}${repliesHtml}</article>`;
+    return `<article class="v5-tl-group${isCross ? ' is-cross' : ''}${p._optimistic ? ' is-optimistic' : ''}" data-v5-prompt-id="${esc(pid)}">${headHtml}${fuHtml}${bodyHtml}${attsHtml}${tasksHtml}${traceHtml}</article>`;
   }).join('');
   return `<div class="v5-tl-list">${loadMoreHtml}${groupsHtml}</div>`;
 }

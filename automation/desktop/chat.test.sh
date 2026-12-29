@@ -8,7 +8,7 @@ for f in automation/desktop/mac/*.swift; do
     sed '/^@main$/d' "$f" > "$testdir/$(basename "$f")"
 done
 cat > "$testdir/ChatTests.swift" <<'SWIFT'
-import AppKit
+import AppKit; import Combine
 import Foundation
 import SQLite3
 import SwiftUI
@@ -1121,15 +1121,15 @@ struct ChatTests {
         precondition(CalmRailModel.compactDurationSummary(for: durOpen, now: nowDur) == "~22m" && CalmRailModel.rowMeta(for: durOpen, now: nowDur).durationText == "~22m", "#4371 open task must show ~22m")
         precondition(CalmRailModel.compactDurationSummary(for: durWork, now: nowDur) == "4m / ~22m" && CalmRailModel.rowMeta(for: durWork, now: nowDur).durationText == "4m / ~22m", "#4371 working task must show elapsed / ~est")
         precondition(CalmRailModel.compactDurationSummary(for: durDone, now: nowDur) == "Took 6m" && CalmRailModel.rowMeta(for: durDone, now: nowDur).durationText == "Took 6m", "#4371 done task must show actual duration")
-        // #4273 & #4274 Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
+        // #4273/#4274/#4845 Direct 1-hop follow-up threads (never merge cousins sharing absent threadRootId or 2-hop chains)
         let thRoot = TaskItem(id: 7000, title: "Ship v3", status: "done", project: "hive", need: "", updated: 100, mode: "checklist", reviewedAt: 200, threadRootId: 7000)
         let thC1 = TaskItem(id: 7001, title: "Ship v3.1", status: "done", project: "hive", need: "", updated: 200, mode: "checklist", reviewedAt: 300, followsUpId: 7000, threadRootId: 7000)
-        var thC2 = TaskItem(id: 7002, title: "Ship v3.2", status: "done", project: "hive", need: "", updated: 300, mode: "checklist", reviewedAt: 0, followsUpId: 7001, threadRootId: 7000)
+        var thC2 = TaskItem(id: 7002, title: "Ship v3.2", status: "done", project: "hive", need: "", updated: 300, mode: "checklist", reviewedAt: 0, followsUpId: 7000, threadRootId: 7000)
         let thActive = CalmRailModel.groupFollowUpThreads([thRoot, thC1, thC2])
         precondition(thActive.count == 1 && thActive[0].parent.id == 7000 && thActive[0].children.map(\.id) == [7001, 7002] && thActive[0].rolledGlyph == .unreadDone && thActive[0].expanded, "#4274 unread follow-up child must roll up unreadDone and auto-expand")
         thC2.reviewedAt = 400
-        let thCollapsed = CalmRailModel.groupFollowUpThreads([thRoot, thC1, thC2])
-        precondition(thCollapsed[0].rolledGlyph == .readDone && !thCollapsed[0].expanded, "#4274 all read-done thread must collapse by default")
+        let thCollapsed = CalmRailModel.groupFollowUpThreads([thRoot, thC1, thC2]), thGC = TaskItem(id: 7003, title: "Ship v3.1b", status: "done", project: "hive", need: "", updated: 400, mode: "checklist", reviewedAt: 450, followsUpId: 7001, threadRootId: 7000), thSep = CalmRailModel.groupFollowUpThreads([TaskItem(id: 4500, title: "Landing", status: "done", project: "bm", need: "", updated: 10, mode: "checklist", followsUpId: 4400, threadRootId: 3666), TaskItem(id: 4628, title: "Sign in", status: "done", project: "bm", need: "", updated: 20, mode: "checklist", followsUpId: 4554, threadRootId: 3666), TaskItem(id: 4753, title: "Sign in fix", status: "done", project: "bm", need: "", updated: 30, mode: "checklist", followsUpId: 4628, threadRootId: 3666)])
+        precondition(thCollapsed[0].rolledGlyph == .readDone && !thCollapsed[0].expanded && CalmRailModel.groupFollowUpThreads([thRoot, thC1, thGC]).count == 2 && thSep.count == 2 && thSep[0].children.isEmpty && thSep[1].parent.id == 4628 && thSep[1].children.map(\.id) == [4753], "#4274/#4845 collapse read-done, cap at 1-hop, and never lump cousins sharing absent threadRootId")
         // #4185 Unified single Send composer chip for structured review & detach
         let chipStore = IdeStore(defaults: defaults, startPolling: false)
         precondition(chipStore.activeClarifyChip(for: tStruct)?.label == "✓ 5 choices selected", "#4185 structured review must attach removable choices chip to unified Send composer")
@@ -1420,8 +1420,8 @@ struct ChatTests {
         let _ = SelectableDiffTextView(lines: ["@@ -1 +1 @@", "-old", "+new"], onQuote: { _ in })
         // #4736 Defensive deduplication of Earlier updates + #4738 Per-file scannable diff parsing/collapse
         let fileIdDupRevs = TaskOutcomeRevision.parseList([
-            ["id": 601, "rev": 1, "at": Int64(100), "status": "done", "outcome": "Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R468].", "is_current": false],
-            ["id": 0, "rev": 2, "at": Int64(200), "status": "done", "outcome": "Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R469].", "is_current": true]
+            ["id": 601, "rev": 1, "at": Int64(100), "status": "done", "outcome": "Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R12].", "is_current": false],
+            ["id": 0, "rev": 2, "at": Int64(200), "status": "done", "outcome": "Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R13].", "is_current": true]
         ])
         let dedupFileId = TaskOutcomeRevision.deduplicateHistory(fileIdDupRevs)
         precondition(dedupFileId.count == 1 && dedupFileId[0].rev == 1 && dedupFileId[0].outcome.contains("18877"), "#4736 must suppress file-ID/SHA/rule-only duplicate revision")
@@ -1433,9 +1433,9 @@ struct ChatTests {
         let dedupNear = TaskOutcomeRevision.deduplicateHistory(nearDupRevs)
         let dedupResolved = TaskOutcomeWorkspaceView.resolveDisplayedRevision(history: nearDupRevs, pinnedRev: nil, showAll: false)
         precondition(dedupNear.count == 2 && dedupNear.map(\.rev) == [1, 2] && dedupNear[0].id == 701 && dedupNear[1].id == 0 && dedupResolved.history.count == 2, "#4736 must suppress #4720 near-duplicate rewordings while keeping distinct revisions and renumbering")
-        let multiFileDiff = "diff --git a/a.swift b/a.swift\n@@ -1 +1,2 @@\n-oldA\n+newA1\n+newA2\ndiff --git a/b.py b/b.py\n@@ -1,2 +1 @@\n-oldB1\n-oldB2\n+newB\ndiff --git a/c.ts b/c.ts\n@@ -1 +1 @@\n-oldC\n+newC\ndiff --git a/d.rs b/d.rs\n@@ -1 +1 @@\n-oldD\n+newD"
+        let multiFileDiff = "diff --git a/a.swift b/a.swift\nindex 111..222 100644\n--- a/a.swift\n+++ b/a.swift\n@@ -1 +1,2 @@\n-oldA\n+newA1\n+newA2\n@@ -20 +20 @@\n ctx\ndiff --git a/b.py b/b.py\n@@ -1,2 +1 @@\n-oldB1\n-oldB2\n+newB\ndiff --git a/c.ts b/c.ts\n@@ -1 +1 @@\n-oldC\n+newC\ndiff --git a/d.rs b/d.rs\n@@ -1 +1 @@\n-oldD\n+newD"
         let multiDiffSecs = DiffParser.split(multiFileDiff), diffStats = DiffOutcomeView.summaryStats(for: multiDiffSecs), defClosed = DiffOutcomeView.defaultCollapsedIds(for: multiDiffSecs)
-        precondition(multiDiffSecs.count == 4 && diffStats.files == 4 && diffStats.added == 5 && diffStats.removed == 5 && defClosed == Set([2, 3]), "#4738 must parse per-file stats and auto-collapse after first 2 files on 4-file diffs")
+        precondition(!DiffOutcomeView.defaultChangesExpanded && multiDiffSecs.count == 4 && diffStats.files == 4 && diffStats.added == 5 && diffStats.removed == 5 && defClosed == Set([0, 1, 2, 3]) && multiDiffSecs[0].lines == ["-oldA", "+newA1", "+newA2", "⋯", " ctx"], "#4738/#4847/#4851 must collapse Changes & per-file diffs by default, strip git plumbing headers, replace 2nd+ hunks with ⋯, and keep accurate stats")
         // #4742/#4743/#4747 Mac declutter, clean inline file links, duration suppression, and owner inline prompt rendering
         precondition(CalmRailTaskRowView.restingDisplayLabel(right: "8h", glyph: .readDone) == "8h" && CalmRailTaskRowView.restingDisplayLabel(right: "", glyph: .running) == "Running" && CalmRailTaskRowView.restingDisplayLabel(right: "Waiting", glyph: .waiting) == "Waiting", "#4742 resting row must show single timestamp or semantic label")
         precondition(TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 0s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 4s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("2s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("1s / ~15m") == "~15m" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 5s") == "Took 5s" && TaskOutcomeWorkspaceView.cleanDisplayDuration("4m / ~22m") == "4m / ~22m", "#4743 must suppress sub-5s duration noise")
@@ -1468,6 +1468,21 @@ struct ChatTests {
         let work5 = (1...5).map { TaskItem(id: 47870 + $0, title: "W\($0)", status: "working", project: "hive", need: "", updated: Int64(100 + $0), mode: "checklist", agentId: 91) }
         let subs2 = [SubagentItem(["id": "s1", "name": "S1", "status": "working", "task_id": 9001]), SubagentItem(["id": "s2", "name": "S2", "status": "working", "task_id": 9002])]
         precondition(CalmRailModel.inProgressTaskIds(from: work5, allTasks: work5, subagents: subs2, projects: []).count == 2, "#4787 In progress must cap 1:1 to active subagents count when subagents > 0")
+        // #4807/#4804/#4810/#4812/#4813: memoized rail cache, ProjectLookup, owner task composer, TZ headers, older done pagination, update progress label
+        let perfStore = IdeStore(defaults: defaults, startPolling: false)
+        perfStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/tmp/hive", leadAgentId: 91, doneCount: 40)]
+        perfStore.tasks = work5 + [TaskItem(id: 48101, title: "Sign form", status: "open", project: "hive", need: "", updated: 500, assignee: "owner")]
+        precondition(perfStore.cachedFolderProjects.count == 1 && perfStore.cachedFolderProjects.first?.slug == "hive" && perfStore.cachedActiveSubagentMap.isEmpty, "#4807 cachedFolderProjects & activeSubagentMap must derive and memoize cleanly")
+        perfStore.olderDoneTasksByProject["hive"] = [TaskItem(id: 48131, title: "Archived Done", status: "done", project: "hive", need: "", updated: 50, reviewedAt: 0)]
+        perfStore.selectedChat = 48131
+        precondition(perfStore.task?.id == 48131 && perfStore.olderDoneTasks(for: "hive").map(\.id) == [48131], "#4813 olderDoneTasks must resolve for Done pagination and task detail fallback")
+        perfStore.markPanelTaskReadImmediately(48131, persist: false, nowMs: 1000)
+        precondition((perfStore.olderDoneTask(id: 48131)?.reviewedAt ?? 0) > 0, "#4813 markPanelTaskReadImmediately must update loaded older done task")
+        precondition(IdeStore.updateInstallProgressLabel(detail: "Building and notarizing newest local Hive update…") == "Building local update…" && IdeStore.updateInstallProgressLabel(detail: "[phase 2/5] Compiling") == "Building local update…" && IdeStore.updateInstallProgressLabel(detail: "Downloading Hive abc1234…") == "Downloading update…", "#4804 updateInstallProgressLabel must distinguish local build vs download")
+        // #4831 local-only drafts with zero root IdeStore objectWillChange on keystrokes
+        var owcCount = 0; let owcSub = perfStore.objectWillChange.sink { _ in owcCount += 1 }; perfStore.setSessionDraftSilently("chat:new", "hello fast typing"); perfStore.draftBinding(for: "task:48101").wrappedValue = "task fast typing"
+        precondition(owcCount == 0 && perfStore.input == "hello fast typing" && perfStore.draft(for: "task:48101") == "task fast typing" && perfStore.draftSaveTasks.isEmpty && perfStore.dirtyDraftKeys.isEmpty, "#4831 typing drafts must be 100% local with zero objectWillChange or server sync")
+        let prevRev = perfStore.draftSyncRev; perfStore.appendDictatedText("dictated", forKey: "task:48101"); precondition(perfStore.draftSyncRev != prevRev && perfStore.draft(for: "task:48101").contains("dictated") && owcCount > 0); _ = owcSub
         let _ = LazyCard { EmptyView() }; let _ = FlatHairlineList { EmptyView() }; let _ = Spinner()
         print("PASS: all Mac HiveIDE unit tests (including Hive v2 dynamic tabs, flat hairline lists, R645 clean core nav, Files scope/tree/deliverables, #4321 node online, #4419/#4420 VoiceEngine, and all prior regression suites)")
     }

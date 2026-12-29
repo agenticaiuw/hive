@@ -114,7 +114,10 @@ const server = http.createServer((req, res) => {
     '/api/tasks/101/outcome': { ...FIXTURE_TASKS[1], thread_chain: [], follow_ups: [], controls: [], recalled: [], steps: [] },
     '/api/tasks/102/outcome': { ...FIXTURE_TASKS[2], thread_chain: [FIXTURE_TASKS[1], FIXTURE_TASKS[2]], follow_ups: [], controls: [],
       recalled: [{ kind: 'rule', id: 1, title: 'Use Inter and obsidian palette', changed_to: 'Applied obsidian blue tokens', source: 'influence' }],
-      steps: [{ id: 1, at: now - 15000, who: 'files', text: JSON.stringify({ path: '/opt/hive/cloud/rules/mod.rs', kind: 'edit', added: 10, removed: 4 }) }] },
+      steps: [
+        { id: 1, at: now - 15000, who: 'files', text: JSON.stringify({ path: '/opt/hive/cloud/rules/mod.rs', kind: 'edit', added: 10, removed: 4 }) },
+        { id: 2, at: now - 12000, who: 'command', text: 'cargo test\nPASS 12 tests' },
+      ] },
     '/api/tasks/106': {
       log: [
         { id: 1, at: now - 9000, task_id: 106, who: 'owner', text: 'Check the release preview.\n\nAttachment: /files/501-preview.png' },
@@ -141,12 +144,16 @@ const server = http.createServer((req, res) => {
           { id: 106, title: 'Ship release notes', status: 'needs', updated: now - 2000, unread: false, active_subagent_id: '', active_subagent_name: '' },
           { id: 107, title: 'Verify mobile navigation drawer', status: 'working', updated: now - 1500, unread: false, active_subagent_id: 'sub-run-1', active_subagent_name: 'UI Auditor' },
         ],
+        replies: [{ id: 'legacy-r1', at: now - 5000, text: 'Legacy lead prose that must never render' }],
         trace_summary: { steps: 2, subagents: 1, thinking: 1, has_trace: true },
       }],
     },
     '/api/prompts/p-106/trace': {
       thinking: [{ id: 'th-1', text: 'Checking dark obsidian contrast across desktop, tablet, and mobile.' }],
-      steps: [{ id: 'st-1', tool: 'edit', path: 'product-design/web/calm-rail-v5.css', added: 8, removed: 2, duration_ms: 12, status: 'done' }],
+      steps: [
+        { id: 'st-1', tool: 'edit', path: 'product-design/web/calm-rail-v5.css', added: 8, removed: 2, duration_ms: 12, status: 'done' },
+        { id: 'st-2', tool: 'bash', command: 'cargo test', output: 'test result: ok. 12 passed', duration_ms: 42, status: 'done' },
+      ],
       subagents: [{ id: 'sub-run-1', name: 'UI Auditor', status: 'working', model: 'Gemini', effort: 'high' }],
     },
   };
@@ -223,7 +230,8 @@ try {
     if (/[·¶§]/.test(n.textContent)) middleDots.push(n.textContent.trim().slice(0, 60));
     if (EMOJI_RE.test(n.textContent)) emojiIcons.push(n.textContent.trim().slice(0, 60));
   }
-  const uppercaseLabels = [], coloredLeftBorders = [], decorativeGradients = [], chromaticGlows = [], pulsingDots = [], fontSizeSet = new Set();
+  const uppercaseLabels = [], coloredLeftBorders = [], stepLeftBorders = [], leadReplyBlocks = [], decorativeGradients = [], chromaticGlows = [], pulsingDots = [], fontSizeSet = new Set();
+  const STEP_OUT_SEL = '.step-box,.step-detail,.step-row,.v5-tl-step,.v5-tl-step-out,.v5-tl-think,.v5-tl-think-body,.v5-thought-block,.v5-thought-body,.task-drawer-body pre,[class*="v5-tl-"]:not(.v5-tl-img-btn),[class*="v5-step-"]';
   for (const el of els) {
     const s = getComputedStyle(el);
     if (s.textTransform === 'uppercase' && !el.matches('kbd,.kbd,.cu-kbd,.kb-kbd,.lp-kbd')) {
@@ -232,7 +240,10 @@ try {
       if (hasDirect && txt.length > 4) uppercaseLabels.push(tagCls(el) + ':' + txt.slice(0, 28));
     }
     const blw = parseFloat(s.borderLeftWidth) || 0, btw = parseFloat(s.borderTopWidth) || 0;
-    if (blw >= 2 && blw > btw && s.borderLeftStyle !== 'none' && isChromatic(parseRgb(s.borderLeftColor))) coloredLeftBorders.push(tagCls(el));
+    const blRgb = parseRgb(s.borderLeftColor), blVis = blw >= 1 && s.borderLeftStyle !== 'none' && (!blRgb || blRgb[3] >= 0.05);
+    if (blw >= 2 && blw > btw && blVis) coloredLeftBorders.push(tagCls(el));
+    if (blVis && el.matches(STEP_OUT_SEL)) stepLeftBorders.push(tagCls(el) + ':' + blw + 'px');
+    if (el.matches('.v5-tl-replies,.v5-tl-reply')) leadReplyBlocks.push(tagCls(el));
     if ((el.tagName !== 'INPUT' || el.type !== 'range') && /(?:^|[^-])(?:linear|radial|conic)-gradient\\(/i.test(s.backgroundImage || '')) decorativeGradients.push(tagCls(el));
     if (s.boxShadow && s.boxShadow !== 'none' && !el.matches(':focus,:focus-visible,:focus-within')) {
       for (const m of s.boxShadow.matchAll(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/g)) {
@@ -318,7 +329,7 @@ try {
   const subReplyForms = [...document.querySelectorAll('#v5-rpanel #v5-sub-reply-form,#v5-rpanel .v5-sub-reply-form,#v5-rpanel [aria-label*="Reply to subagent" i],#v5-rpanel [placeholder*="Reply to subagent" i]')].filter(vis).length;
   const mobileClutter = ${mobile} ? [...document.querySelectorAll('[data-v5-cmd="1"],.v5-sub-bar .v5-hdr-sub')].filter(vis).length : 0;
   const readToggleViolations = [...document.querySelectorAll('[data-v5-toggle-read]')].filter(vis).filter(el => !/mark (?:read|unread)/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || ''))).length;
-  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, sidebarProjDots, openAgentBtns, subReplyForms, mobileClutter, readToggleViolations, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter, detailsMarkers, showDetailsBtns, routineBadges, svgChartViolations, monoControls, nestedModals };
+  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, stepLeftBorders, leadReplyBlocks, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, sidebarProjDots, openAgentBtns, subReplyForms, mobileClutter, readToggleViolations, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter, detailsMarkers, showDetailsBtns, routineBadges, svgChartViolations, monoControls, nestedModals };
 })()`;
 
   const waitReady = async (selector, timeoutMs = 4000) => {
@@ -363,7 +374,9 @@ try {
         [r.middleDots.length, `separator leak (·/¶/§): ${r.middleDots.join(', ')}`],
         [r.emojiIcons.length, `emoji/sparkle UI icon: ${r.emojiIcons.join(', ')}`],
         [r.uppercaseLabels.length, `uppercase label(s): ${r.uppercaseLabels.join(', ')}`],
-        [r.coloredLeftBorders.length, `colored left border(s): ${r.coloredLeftBorders.join(', ')}`],
+        [r.coloredLeftBorders.length, `left-border stripe(s): ${r.coloredLeftBorders.join(', ')}`],
+        [r.stepLeftBorders?.length, `step/timeline/output left border(s): ${r.stepLeftBorders.join(', ')}`],
+        [r.leadReplyBlocks?.length, `Lead prose reply block(s) in Prompt Timeline: ${r.leadReplyBlocks.join(', ')}`],
         [r.decorativeGradients.length, `decorative gradient(s): ${r.decorativeGradients.join(', ')}`],
         [r.chromaticGlows.length, `chromatic shadow glow(s): ${r.chromaticGlows.join(', ')}`],
         [r.pulsingDots.length, `pulsing dot(s): ${r.pulsingDots.join(', ')}`],
@@ -447,6 +460,13 @@ try {
   await waitReady('.ev-shot');
   const lbRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
     const noReply = !document.querySelector('#v5-task-reply'), noSessBtn = !document.querySelector('[data-v5-sesstasks]'), hasComposer = Boolean(document.querySelector('#v5-session-composer'));
+    // Expand Activity & logs and any step details to deterministically verify zero left borders on .step-box / .step-detail / pre outputs (#4821).
+    for (const d of document.querySelectorAll('details.task-drawer')) { d.open = true; }
+    for (const d of document.querySelectorAll('details.task-drawer details')) { d.open = true; }
+    await new Promise(r => setTimeout(r, 80));
+    const stepBorderViolations = [...document.querySelectorAll('.step-box,.step-detail,.step-row,.task-drawer-body pre')].filter(el => {
+      const s = getComputedStyle(el); return s.display !== 'none' && s.borderLeftStyle !== 'none' && (parseFloat(s.borderLeftWidth) || 0) >= 1;
+    }).map(el => el.className || el.tagName);
     document.querySelector('.ev-shot')?.click();
     await new Promise(r => setTimeout(r, 150));
     const opened = window.__hiveLightboxState?.();
@@ -463,9 +483,10 @@ try {
     document.querySelector('#lb-stage')?.click();
     await new Promise(r => setTimeout(r, 80));
     const closed = window.__hiveLightboxState?.();
-    return { noReply, noSessBtn, hasComposer, opened, zoomed, pctText, nativeSt, resetSt, closed };
+    return { noReply, noSessBtn, hasComposer, stepBorderViolations, opened, zoomed, pctText, nativeSt, resetSt, closed };
   })()` })).result?.value;
   if (!lbRes?.noReply || !lbRes?.hasComposer) failures.push(`interactive: #task=102 must show #v5-session-composer without legacy #v5-task-reply (${JSON.stringify(lbRes)})`);
+  if (lbRes?.stepBorderViolations?.length) failures.push(`interactive: #task=102 expanded Activity & logs step output has forbidden left border (${lbRes.stepBorderViolations.join(', ')})`);
   if (!lbRes?.noSessBtn) failures.push('interactive: #task=102 must not render data-v5-sesstasks');
   if (!lbRes?.opened?.open) failures.push('interactive: clicking .ev-shot did not open #img-lightbox');
   if (!(lbRes?.zoomed?.zoom > 1.2) || !lbRes?.pctText?.includes('%')) failures.push(`interactive: lightbox zoom-in failed (${JSON.stringify(lbRes?.zoomed)}, ${lbRes?.pctText})`);
@@ -480,12 +501,17 @@ try {
     const noLegacyTopSub = !document.querySelector('[data-v5-atab-sess="subagents"]') && !document.querySelector('[data-v5-atab-sess="live"]');
     const noStandaloneLogs = !document.querySelector('[data-v5-atab-sess="logs"]');
     const noViewUnread = !document.querySelector('[data-v5-view-unread]') && ![...document.querySelectorAll('button,a')].some(el => /^view unread$/i.test((el.innerText || '').trim()));
+    const noLeadReplies = !document.querySelector('.v5-tl-replies,.v5-tl-reply') && !(document.querySelector('.v5-tl-list')?.innerText || '').includes('Legacy lead prose');
     const hasPromptsDefault = Boolean(document.querySelector('[data-v5-atfilt="prompts"].on'));
     document.querySelector('[data-v5-trace-toggle="p-106"]')?.click();
     await new Promise(r => setTimeout(r, 200));
+    document.querySelector('[data-v5-step-toggle="p-106:st-2"]')?.click();
+    await new Promise(r => setTimeout(r, 80));
+    const stepOutEl = document.querySelector('.v5-tl-step-out');
+    const stepOutNoLeftBorder = Boolean(stepOutEl && (parseFloat(getComputedStyle(stepOutEl).borderLeftWidth) || 0) === 0);
     const stepFile = document.querySelector('.v5-tl-step-file');
     const stepVerb = stepFile?.querySelector('.v5-tl-step-verb'), stepIco = stepFile?.querySelector('.v5-ft-ico');
-    const traceExpanded = Boolean(document.querySelector('.v5-tl-think-body') && stepVerb && stepIco && (stepVerb.compareDocumentPosition(stepIco) & 4));
+    const traceExpanded = Boolean(document.querySelector('.v5-tl-think-body') && stepVerb && stepIco && (stepVerb.compareDocumentPosition(stepIco) & 4) && stepOutNoLeftBorder);
     document.querySelector('[data-v5-rpanel-toggle]')?.click();
     await new Promise(r => setTimeout(r, 200));
     const tabCount = document.querySelectorAll('#v5-rpanel [data-v5-rp-tab-id]').length;
@@ -500,9 +526,9 @@ try {
     await new Promise(r => setTimeout(r, 250));
     const fhead = document.querySelector('#v5-rpanel .v5-rp-fhead-compact');
     const compactFileHead = Boolean(fhead && document.querySelector('#v5-rpanel .v5-rp-fmenu') && fhead.getBoundingClientRect().height <= 54);
-    return { noLegacyTopSub, noStandaloneLogs, noViewUnread, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher && launcherSubtitles === 0 && !dupNewTabHeading, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') && subNoReplyForm, compactFileHead };
+    return { noLegacyTopSub, noStandaloneLogs, noViewUnread, noLeadReplies, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher && launcherSubtitles === 0 && !dupNewTabHeading, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') && subNoReplyForm, compactFileHead };
   })()` })).result?.value;
-  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.noViewUnread || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript || !agRes?.compactFileHead) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
+  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.noViewUnread || !agRes?.noLeadReplies || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript || !agRes?.compactFileHead) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);

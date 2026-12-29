@@ -438,3 +438,142 @@ export function createOutboxController({ storage, api, tick, optimisticPromptsBy
   const decorate = (html, scopeKey, esc) => decorateOutboxPromptsHtml(html, outbox.list(scopeKey), esc);
   return { outbox, list: sk => outbox.list(sk), flush, enqueuePrompt, discard, onMatched, decorate };
 }
+
+/** Per-project cursor pagination for older completed tasks (#4813). */
+export function createOlderDoneController({ api, onRender } = {}) {
+  const tasksByProject = new Map(), loading = new Set(), hasMoreByProject = new Map(), nextBeforeByProject = new Map(), nextBeforeIdByProject = new Map(), totalByProject = new Map(), byId = new Map();
+  let mergedSrc = null, mergedVal = null, rev = 0, mergedRev = -1;
+  const keyOf = slug => String(slug || '').trim().toLowerCase();
+  const getTasks = slug => tasksByProject.get(keyOf(slug)) || [];
+  const getTaskById = id => byId.get(Number(id) || 0) || null;
+  const mergeState = state => {
+    if (!state || !byId.size) return state;
+    if (mergedSrc === state && mergedRev === rev) return mergedVal;
+    const base = Array.isArray(state.tasks) ? state.tasks : [], seen = new Set(base.map(t => Number(t?.id || 0)).filter(Boolean)), extras = [];
+    for (const t of byId.values()) { const tid = Number(t?.id || 0); if (tid > 0 && !seen.has(tid)) { seen.add(tid); extras.push(t); } }
+    mergedSrc = state; mergedRev = rev; mergedVal = extras.length ? { ...state, tasks: [...base, ...extras] } : state;
+    return mergedVal;
+  };
+  const getFooterMeta = (slug, state, loadedDoneCount) => {
+    const k = keyOf(slug); if (!k) return null;
+    const projMeta = (state?.projects || []).find(p => keyOf(p?.slug) === k);
+    const totalDone = Math.max(Number(projMeta?.done_count || 0), Number(totalByProject.get(k) || 0));
+    const explicitMore = hasMoreByProject.has(k) ? hasMoreByProject.get(k) : null;
+    const canLoad = explicitMore === true || (explicitMore !== false && totalDone > loadedDoneCount);
+    return canLoad ? { slug: projMeta?.slug || slug, loading: loading.has(k), remaining: Math.max(0, totalDone - loadedDoneCount) } : null;
+  };
+  const loadMore = async (slug, currentDoneTasks = [], { limit = 30 } = {}) => {
+    const rawSlug = String(slug || '').trim(), k = keyOf(rawSlug);
+    if (!k || loading.has(k) || typeof api !== 'function') return false;
+    let before = Number(nextBeforeByProject.get(k) || 0), beforeId = Number(nextBeforeIdByProject.get(k) || 0);
+    for (const t of [...(currentDoneTasks || []), ...getTasks(k)]) {
+      const ts = Number(t?.updated || t?.at || 0), tid = Number(t?.id || 0);
+      if (ts > 0 && (!before || ts < before || (ts === before && tid > 0 && (!beforeId || tid < beforeId)))) { before = ts; beforeId = tid; }
+    }
+    loading.add(k); onRender?.(true);
+    try {
+      const qs = new URLSearchParams({ limit: String(limit) });
+      if (before > 0) qs.set('before_updated', String(before));
+      if (beforeId > 0) qs.set('before_id', String(beforeId));
+      const r = await api(`/api/projects/${encodeURIComponent(rawSlug)}/done?${qs.toString()}`);
+      const incoming = Array.isArray(r?.tasks) ? r.tasks : [];
+      const cur = tasksByProject.get(k) || [], idxById = new Map(cur.map((t, i) => [Number(t?.id || 0), i])), next = [...cur];
+      for (const t of incoming) {
+        const tid = Number(t?.id || 0); if (!(tid > 0)) continue;
+        byId.set(tid, t);
+        if (idxById.has(tid)) next[idxById.get(tid)] = t; else { idxById.set(tid, next.length); next.push(t); }
+      }
+      tasksByProject.set(k, next);
+      hasMoreByProject.set(k, Boolean(r?.has_more));
+      if (Number(r?.next_before_updated || 0) > 0) nextBeforeByProject.set(k, Number(r.next_before_updated));
+      if (Number(r?.next_before_id || 0) > 0) nextBeforeIdByProject.set(k, Number(r.next_before_id));
+      if (Number(r?.total_done || 0) > 0) totalByProject.set(k, Number(r.total_done));
+      rev++; return incoming.length > 0;
+    } catch { return false; }
+    finally { loading.delete(k); onRender?.(true); }
+  };
+  return { getTasks, getTaskById, mergeState, getFooterMeta, loadMore, isLoading: slug => loading.has(keyOf(slug)) };
+}
+
+export function decorateOlderDoneHtml(html, meta, esc = s => String(s ?? '')) {
+  if (!html || !meta) return html;
+  const lbl = meta.loading
+    ? '<i class="spin" aria-hidden="true" style="margin-right:6px"></i>Loading older completed tasks…'
+    : esc(meta.remaining > 0 ? `Show older completed tasks (${meta.remaining} more)` : 'Load older completed tasks');
+  const btn = `<button type="button" class="v5-srow v5-older-done-btn" data-v5-load-older-done="${esc(meta.slug)}"${meta.loading ? ' disabled aria-busy="true"' : ''} style="justify-content:center;color:var(--muted);font-size:var(--t-meta);font-weight:500">${lbl}</button>`;
+  return html.replace(/(<section class="v5-grp"><div class="v5-flat-list">[\s\S]*?)(<\/div><\/section>)/, `$1${btn}$2`);
+}
+
+export function isTouchMobileDevice(win = globalThis) {
+  if (!win) return false;
+  if (win.matchMedia?.('(pointer: coarse)')?.matches) return true;
+  return Boolean((('ontouchstart' in win) || (win.navigator?.maxTouchPoints || 0) > 0) && (Number(win.innerWidth) || 0) <= 900);
+}
+export const isComposerInputEl = el => Boolean(el && (el.tagName === 'TEXTAREA' || el.classList?.contains?.('v5-comp-editor') || el.isContentEditable || el.getAttribute?.('contenteditable') === 'true'));
+export function syncMobileComposerAttrs(doc = globalThis.document, win = globalThis) {
+  if (!doc?.querySelectorAll) return;
+  const hint = isTouchMobileDevice(win) ? 'enter' : 'send';
+  for (const el of doc.querySelectorAll('.v5-comp-editor, #prompt, #v5-root textarea, .sr-textarea')) if (el.getAttribute?.('enterkeyhint') !== hint) el.setAttribute?.('enterkeyhint', hint);
+}
+export function syncVisualViewport({ win = globalThis, doc = globalThis.document, resetScroll = false, revealFocused = false } = {}) {
+  const rootEl = doc?.documentElement; if (!win || !rootEl) return null;
+  const vv = win.visualViewport, innerH = Number(win.innerHeight) || Number(rootEl.clientHeight) || 0, h = vv && Number(vv.height) > 0 ? Math.round(vv.height) : innerH, top = vv ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0, kbInset = innerH > 0 && h > 0 ? Math.max(0, Math.round(innerH - h - top)) : 0, kbOpen = kbInset > 60, prev = rootEl._v5Vv || (rootEl._v5Vv = {});
+  if (rootEl.style?.setProperty) {
+    for (const [k, v] of [...(h > 0 ? [['--vv-h', `${h}px`]] : []), ['--vv-top', `${top}px`], ['--kb-inset', `${kbInset}px`]]) if (prev[k] !== v) { rootEl.style.setProperty(k, v); prev[k] = v; }
+  }
+  if (prev.kb !== kbOpen) { rootEl.classList?.toggle?.('hive-kb-open', kbOpen); prev.kb = kbOpen; }
+  const ae = doc.activeElement, allowReset = resetScroll === true || (resetScroll === 'ifKeyboard' && (kbOpen || isComposerInputEl(ae)));
+  if (allowReset && ((Number(win.scrollY) || 0) > 0 || (Number(win.scrollX) || 0) > 0 || top > 0)) try { win.scrollTo?.(0, 0); } catch {}
+  if (revealFocused && isComposerInputEl(ae)) try { (ae.closest?.('.v5-composer-dock, #ask') || ae).scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); } catch {}
+  return { height: h, offsetTop: top, kbInset };
+}
+let vvTimers = [];
+export function bindVisualViewport(win = globalThis, doc = globalThis.document) {
+  if (!win || !doc || doc.__hiveVvBound) return;
+  doc.__hiveVvBound = true;
+  const run = (reveal = true) => {
+    for (const t of vvTimers) clearTimeout(t);
+    vvTimers = []; syncVisualViewport({ win, doc, resetScroll: true, revealFocused: reveal });
+    if (typeof setTimeout === 'function') for (const ms of [80, 250]) vvTimers.push(setTimeout(() => syncVisualViewport({ win, doc, resetScroll: true, revealFocused: reveal }), ms));
+  };
+  win.__hiveSyncViewport = () => run(true);
+  win.visualViewport?.addEventListener?.('resize', () => syncVisualViewport({ win, doc, revealFocused: true }), { passive: true });
+  win.visualViewport?.addEventListener?.('scroll', () => syncVisualViewport({ win, doc, resetScroll: 'ifKeyboard' }), { passive: true });
+  win.addEventListener?.('resize', () => syncVisualViewport({ win, doc, revealFocused: true }), { passive: true });
+  win.addEventListener?.('pageshow', () => run(true));
+  win.addEventListener?.('focus', () => run(true));
+  doc.addEventListener?.('visibilitychange', () => { if (!doc.hidden) run(true); });
+  doc.addEventListener?.('focusin', e => { if (isComposerInputEl(e?.target)) { syncMobileComposerAttrs(doc, win); run(true); } });
+  doc.addEventListener?.('focusout', e => { if (isComposerInputEl(e?.target) && typeof setTimeout === 'function') setTimeout(() => syncVisualViewport({ win, doc }), 80); });
+  syncVisualViewport({ win, doc });
+}
+export async function uploadAttachmentWithProgress(item, { api, onProgress } = {}) {
+  if (!item) return '';
+  if (item.path) return item.path;
+  const nodeParam = isTouchMobileDevice() || (typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '')) ? '&node=mobile' : '';
+  const url = `/api/files?name=${encodeURIComponent(item.name || 'Attachment')}${nodeParam}`;
+  if (typeof XMLHttpRequest === 'function') {
+    return await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest(); item._xhr = xhr;
+      xhr.open('POST', url, true); xhr.setRequestHeader?.('content-type', item.file?.type || 'application/octet-stream');
+      if (xhr.upload) xhr.upload.onprogress = ev => onProgress?.(ev?.lengthComputable && ev.total > 0 ? Math.min(99, Math.max(0, Math.round((ev.loaded / ev.total) * 100))) : null);
+      xhr.onload = () => { item._xhr = null; let r = {}; try { r = JSON.parse(xhr.responseText || '{}'); } catch {} (xhr.status >= 200 && xhr.status < 300 && r?.path) ? resolve(r.path) : reject(new Error(r?.error || `Could not upload ${item.name} (${xhr.status || 'error'})`)); };
+      xhr.onerror = () => { item._xhr = null; reject(new Error(`Could not upload ${item.name}`)); };
+      xhr.onabort = () => { item._xhr = null; reject(new Error('Upload cancelled')); };
+      xhr.send(item.file);
+    });
+  }
+  onProgress?.(null);
+  const data = item.file?.data || await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result || '').split(',')[1] || ''); r.onerror = () => reject(new Error(`Could not read ${item.name}`)); r.readAsDataURL(item.file); });
+  const res = await api(url, { data });
+  if (!res?.path) throw new Error(`Could not upload ${item.name}`);
+  return res.path;
+}
+export const decorateAttChipHtml = (html, item, idx, target, esc) => {
+  if (!item || (!item.preview && item.uploadState !== 'uploading' && item.uploadState !== 'error')) return html;
+  const tAttr = target !== 'session' ? ` data-v5-att-target="${esc(target)}"` : '', thumb = item.preview ? `<img class="v5-att-thumb" src="${esc(item.preview)}" alt="">` : '';
+  const pctTxt = typeof item.progress === 'number' ? `Uploading ${item.progress}%` : 'Uploading…';
+  const prog = item.uploadState === 'uploading' ? `<span class="v5-att-prog" role="status"><span class="v5-att-bar"><i style="width:${typeof item.progress === 'number' ? item.progress : 35}%"></i></span><span>${esc(pctTxt)}</span></span>` : (item.uploadState === 'error' ? `<span class="v5-att-err">Failed</span><button type="button" class="v5-att-retry" data-v5-att-retry="${idx}"${tAttr}>Retry</button>` : '');
+  const cls = item.uploadState === 'uploading' ? ' v5-att-chip is-uploading' : (item.uploadState === 'error' ? ' v5-att-chip is-upload-err' : ' v5-att-chip');
+  return html.replace(/^(<span class="[^"]*)/, `$1${cls}`).replace('>', `>${thumb}`).replace('<button type="button" class="att-x"', `${prog}<button type="button" class="att-x"`);
+};

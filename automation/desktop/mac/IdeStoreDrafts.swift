@@ -59,6 +59,16 @@ extension IdeStore {
         }
         return out
     }
+    static func inlineTokenSignature(_ s: String) -> String {
+        guard s.unicodeScalars.contains(where: { $0.value >= 0xE000 && $0.value <= 0xE00B }) else { return "" }
+        var out = ""
+        ChatTextView.scanEncoded(s, onToken: { ch, raw in out.append(ch); out.append(raw); out.append("\u{1F}") }, onText: { _ in })
+        return out
+    }
+    func notifyExternalDraftChange() {
+        draftExternalSeq &+= 1
+        draftSyncRev &+= 1
+    }
     func clearDraftAlias(_ alias: String, ts: Int64, syncRemote: Bool, persistImmediately: Bool = false) {
         let a = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !a.isEmpty else { return }
@@ -67,26 +77,11 @@ extension IdeStore {
         uiDrafts.removeValue(forKey: a)
         if ts > (uiDraftTimestamps[a] ?? 0) { uiDraftTimestamps[a] = ts }
         knownServerDraftKeys.remove(a)
-        let effectiveTs = uiDraftTimestamps[a] ?? ts
-        if syncRemote && syncSelection {
-            dirtyDraftKeys.insert(a)
-        } else {
-            dirtyDraftKeys.remove(a)
-        }
+        dirtyDraftKeys.remove(a)
         if persistImmediately {
             persistDraftsToDefaultsNow()
         } else {
             scheduleDraftDefaultsPersist()
-        }
-        guard syncRemote && syncSelection else { return }
-        Task {
-            if await api("POST", "/api/drafts", body: ["key": a, "text": "", "client_ts": effectiveTs], idempotent: true, silent: true) != nil {
-                if (uiDraftTimestamps[a] ?? 0) <= effectiveTs {
-                    dirtyDraftKeys.remove(a)
-                    knownServerDraftKeys.remove(a)
-                    defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
-                }
-            }
         }
     }
     func pruneStaleDraftAliases() {
@@ -126,16 +121,21 @@ extension IdeStore {
             get: { self.draft(for: key) },
             set: { next in
                 guard self.draft(for: key) != next else { return }
-                self.saveDraft(key, next)
-                if key.hasPrefix("task:") { self.objectWillChange.send() }
+                self.saveDraftSilently(key, next)
             }
         )
     }
     func appendDictatedText(_ words: String, forKey key: String? = nil) {
         let targetKey = (key?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? activeDraftKey
-        if !targetKey.hasPrefix("task:") && targetKey == sessionDraftKey { VoiceEngine.append(words, to: &input); return }
-        var cur = draft(for: targetKey); VoiceEngine.append(words, to: &cur); saveDraft(targetKey, cur)
-        if targetKey.hasPrefix("task:") { objectWillChange.send() }
+        if !targetKey.hasPrefix("task:") && targetKey == sessionDraftKey {
+            suppressingInputNotify = true
+            VoiceEngine.append(words, to: &input)
+            suppressingInputNotify = false
+            notifyExternalDraftChange()
+            return
+        }
+        var cur = draft(for: targetKey); VoiceEngine.append(words, to: &cur); saveDraftSilently(targetKey, cur)
+        notifyExternalDraftChange()
     }
     func draft(for key: String) -> String { uiDrafts[key] ?? "" }
     func files(for key: String) -> [URL] { draftFiles[key] ?? [] }
@@ -156,7 +156,7 @@ extension IdeStore {
         return out
     }
     func persistDraftsToDefaultsNow() {
-        defaults.set(mergedPersistedDrafts(), forKey: "hive.ui_drafts"); defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts"); defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        defaults.set(mergedPersistedDrafts(), forKey: "hive.ui_drafts"); defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
     }
     func persistDraftFiles() { defaults.set(mergedPersistedDraftFiles(), forKey: "hive.ui_draft_files") }
     func setDraftFiles(_ urls: [URL], forKey key: String) {
@@ -187,53 +187,41 @@ extension IdeStore {
         return !v.isEmpty ? "v\(v)" : (!b.isEmpty ? "build \(b)" : "local")
     }
     func loadActiveDraft() {
-        suppressingDraftSave = true
-        input = draft(for: sessionDraftKey)
-        suppressingDraftSave = false
+        let next = draft(for: sessionDraftKey)
+        let changed = (input != next)
+        suppressingDraftSave = true; suppressingInputNotify = true
+        input = next
+        suppressingInputNotify = false; suppressingDraftSave = false
+        if changed { notifyExternalDraftChange() }
     }
     func clearDraftNow(_ key: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
-        let allKeys = draftAliasKeys(for: k)
-        var keysToSync: [String] = []
-        for dk in allKeys {
-            let hadLocal = !(uiDrafts[dk] ?? "").isEmpty || dirtyDraftKeys.contains(dk)
-            let isActiveChatAlias = (page == .chat && selectedChat != nil && dk == "chat:\(selectedChat!)")
-            let shouldSync = dk == k || hadLocal || knownServerDraftKeys.contains(dk) || dk.hasPrefix("session:") || isActiveChatAlias
+        var clearedAny = false
+        for dk in draftAliasKeys(for: k) {
+            if !(uiDrafts[dk] ?? "").isEmpty { clearedAny = true }
             draftSaveTasks[dk]?.cancel()
             draftSaveTasks.removeValue(forKey: dk)
             uiDrafts.removeValue(forKey: dk)
             uiDraftTimestamps[dk] = ts
             knownServerDraftKeys.remove(dk)
-            if shouldSync {
-                dirtyDraftKeys.insert(dk)
-                keysToSync.append(dk)
-            }
+            dirtyDraftKeys.remove(dk)
         }
         persistDraftsToDefaultsNow()
-        guard syncSelection else { return }
-        for dk in keysToSync {
-            Task {
-                if await api("POST", "/api/drafts", body: ["key": dk, "text": "", "client_ts": ts], idempotent: true, silent: dk != k) != nil {
-                    if (uiDraftTimestamps[dk] ?? 0) <= ts {
-                        dirtyDraftKeys.remove(dk)
-                        knownServerDraftKeys.remove(dk)
-                        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
-                    }
-                }
-            }
-        }
+        if clearedAny { notifyExternalDraftChange() }
     }
     func restoreFailedDraft(_ raw: String, forKey key: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if !k.hasPrefix("task:") && sessionDraftKey == k {
+            suppressingInputNotify = true
             input = Composer.mergeRestoredDraft(raw, current: input)
+            suppressingInputNotify = false
         } else {
-            saveDraft(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
-            if k.hasPrefix("task:") || k.hasPrefix("project:") { objectWillChange.send() }
+            saveDraftSilently(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
         }
+        notifyExternalDraftChange()
         persistDraftsToDefaultsNow()
     }
     @discardableResult
@@ -247,10 +235,10 @@ extension IdeStore {
         DurableOutboxStore.shared.markInFlight(clientMsgId, draftKey: k, raw: raw, files: batch)
         for key in ([k] + extraDraftKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && $0 != k }) {
             draftSaveTasks[key]?.cancel(); draftSaveTasks.removeValue(forKey: key); uiDrafts.removeValue(forKey: key)
-            if !key.hasPrefix("task:") && sessionDraftKey == key { suppressingDraftSave = true; input = ""; suppressingDraftSave = false }
+            if !key.hasPrefix("task:") && sessionDraftKey == key { suppressingDraftSave = true; suppressingInputNotify = true; input = ""; suppressingInputNotify = false; suppressingDraftSave = false }
             if !batch.isEmpty, var cur = self.draftFiles[key] { cur.removeAll { batch.contains($0) }; if cur.isEmpty { self.draftFiles.removeValue(forKey: key) } else { self.draftFiles[key] = cur } }
         }
-        if k.hasPrefix("task:") || k.hasPrefix("project:") { objectWillChange.send() }
+        notifyExternalDraftChange()
         return clientMsgId
     }
     func finishOptimisticSend(clientMsgId: String, draftKey: String, extraDraftKeys: [String] = [], raw: String, draftFiles batch: [URL], ok: Bool) {
@@ -346,36 +334,36 @@ extension IdeStore {
             self.persistDraftsToDefaultsNow()
         }
         draftDefaultsPersistWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
     }
-    func saveDraft(_ key: String, _ text: String) {
+    /// Local-only O(1) draft write for live typing: zero server HTTP, zero `allTasks` alias scans, zero root `objectWillChange`.
+    func saveDraftSilently(_ key: String, _ text: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if DurableOutboxStore.shared.hasInFlightDraft(forKey: k) { uiDrafts.removeValue(forKey: k); return }
-            clearDraftNow(k); return
-        }
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
-        uiDrafts[k] = text; uiDraftTimestamps[k] = ts
-        for alias in draftAliasKeys(for: k) where alias != k {
-            let hadLocal = !(uiDrafts[alias] ?? "").isEmpty || dirtyDraftKeys.contains(alias)
-            let shouldClearRemote = hadLocal || knownServerDraftKeys.contains(alias)
-            clearDraftAlias(alias, ts: ts, syncRemote: shouldClearRemote, persistImmediately: false)
-        }
-        guard syncSelection else { scheduleDraftDefaultsPersist(); return }
-        // Keep local-only inline attachment tokens (images/files/folders/elements) in local UserDefaults without leaking raw PUA paths to Web drafts.
-        let hasLocalInline = text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart) || text.contains(ChatTextView.elemStart) || text.contains(ChatTextView.followUpStart)
-        guard !hasLocalInline else { scheduleDraftDefaultsPersist(); return }
-        dirtyDraftKeys.insert(k)
-        scheduleDraftDefaultsPersist()
-        draftSaveTasks[k]?.cancel()
-        draftSaveTasks[k] = Task {
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            if await api("POST", "/api/drafts", body: ["key": k, "text": text, "client_ts": ts], idempotent: true) != nil {
-                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k); knownServerDraftKeys.insert(k); scheduleDraftDefaultsPersist() }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            uiDrafts.removeValue(forKey: k)
+            if !DurableOutboxStore.shared.hasInFlightDraft(forKey: k) {
+                uiDraftTimestamps[k] = ts
+                scheduleDraftDefaultsPersist()
             }
+            return
         }
+        uiDrafts[k] = text
+        uiDraftTimestamps[k] = ts
+        scheduleDraftDefaultsPersist()
+    }
+    func setSessionDraftSilently(_ key: String, _ text: String) {
+        suppressingDraftSave = true
+        suppressingInputNotify = true
+        input = text
+        suppressingInputNotify = false
+        suppressingDraftSave = false
+        saveDraftSilently(key, text)
+    }
+    func saveDraft(_ key: String, _ text: String) {
+        saveDraftSilently(key, text)
+        draftExternalSeq &+= 1
     }
     static func deepMergeJSON(_ base: [String: Any], with patch: [String: Any]) -> [String: Any] {
         var out = base
@@ -422,17 +410,10 @@ extension IdeStore {
         }
     }
     func flushDirtyDrafts() async {
-        guard syncSelection, !dirtyDraftKeys.isEmpty else { return }
-        for k in Array(dirtyDraftKeys) {
-            let txt = uiDrafts[k] ?? ""
-            let hasLocalInline = txt.contains(ChatTextView.imgStart) || txt.contains(ChatTextView.fileStart) || txt.contains(ChatTextView.folderStart) || txt.contains(ChatTextView.elemStart) || txt.contains(ChatTextView.followUpStart)
-            if hasLocalInline { dirtyDraftKeys.remove(k); continue }
-            let ts = uiDraftTimestamps[k] ?? Int64(Date().timeIntervalSince1970 * 1000)
-            if await api("POST", "/api/drafts", body: ["key": k, "text": txt, "client_ts": ts], idempotent: true) != nil {
-                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k) }
-            }
+        if !dirtyDraftKeys.isEmpty {
+            dirtyDraftKeys.removeAll()
+            defaults.removeObject(forKey: "hive.dirty_draft_keys")
         }
-        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
         if DurableOutboxStore.shared.hasPending { await drainDurableOutbox() }
     }
 

@@ -44,8 +44,10 @@ enum CalmRailRoute: Equatable {
         return "Agent session"
     }
 
-    static func buildProjectAgents(_ rows: [TaskItem], projects: [ProjectItem] = [], allTasks: [TaskItem] = [], subagents: [SubagentItem] = []) -> (agents: [CalmRailAgentSession], taskCount: Int) {
+    static func buildProjectAgents(_ rows: [TaskItem], projects: [ProjectItem] = [], allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], lookup: ProjectLookup? = nil, backedMap: [Int: SubagentItem]? = nil) -> (agents: [CalmRailAgentSession], taskCount: Int) {
         let agentRows = rows.filter { !$0.isOwnerTask && !$0.isSubagentTask }, pool = allTasks.isEmpty ? rows : allTasks
+        let pl = lookup ?? projectLookup(for: projects)
+        let backed = backedMap ?? activeSubagentTaskMap(allTasks: pool, subagents: subagents, projects: projects, lookup: pl)
         var order: [String] = []
         var buckets: [String: [TaskItem]] = [:]
         for t in agentRows {
@@ -59,14 +61,14 @@ enum CalmRailRoute: Equatable {
             let list = IdeStore.sortPanelTasks(rawList)
             let rep = list.first { $0.countsAsWaiting } ?? list.first { $0.status == "working" } ?? list[0]
             let w = list.filter { $0.countsAsWaiting }.count
-            let visible = filterVisibleSessionTasks(list, allTasks: pool, subagents: subagents, projects: projects)
-            let wk = visible.filter { isTaskInProgress($0, allTasks: pool, subagents: subagents, projects: projects) }.count
+            let visible = filterVisibleSessionTasks(list, allTasks: pool, subagents: subagents, projects: projects, backedMap: backed)
+            let wk = inProgressTaskIds(from: visible, allTasks: pool, subagents: subagents, projects: projects, backedMap: backed).count
             let act = wk
             let dn = list.filter { $0.status == "done" }.count
             let unrd = list.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
             let err = list.contains { $0.status == "needs" && !$0.isPausedNonOwner && $0.effectiveNeedsIsError }
             let view = list.contains { $0.hasView }
-            let slug = canonicalProjectSlug(rep.project, projects: projects)
+            let slug = canonicalProjectSlug(rep.project, lookup: pl)
             let latest = list.reduce(rep.updated) { max($0, $1.updated) }
             let lastOutcomeAt = list.reduce(Int64(0)) { max($0, $1.effectiveOutcomeAt) }
             let createdAt = list.compactMap { $0.at > 0 ? $0.at : nil }.min() ?? 0
@@ -212,9 +214,9 @@ struct CalmRailV5RootView: View {
     @State var overlayPendingAttachments: [PendingAttachmentItem] = []
     @State var focusToken = 0
 
-    var folderProjectsList: [CalmRailProjectSummary] { CalmRailModel.buildFolderProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected, subagents: s.subagents) }
-    var standaloneSessionsList: [CalmRailAgentSession] { CalmRailModel.buildStandaloneSessions(tasks: s.allTasks, projects: s.projects, subagents: s.subagents) }
-    var projectsList: [CalmRailProjectSummary] { CalmRailModel.buildProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected, subagents: s.subagents) }
+    var folderProjectsList: [CalmRailProjectSummary] { s.cachedFolderProjects }
+    var standaloneSessionsList: [CalmRailAgentSession] { s.cachedStandaloneSessions }
+    var projectsList: [CalmRailProjectSummary] { s.cachedProjectsList }
     var viewsList: [CalmRailViewCollection] { CalmRailModel.buildViews(objects: s.objects, facts: s.facts, now: s.now) }
     var activeProjectSlug: String? {
         switch route {
@@ -242,8 +244,7 @@ struct CalmRailV5RootView: View {
             let fb = s.allTasks.first(where: { $0.id == fid && !$0.isOwnerTask }) ?? (s.loadedTask?.id == fid && s.loadedTask?.isOwnerTask == false ? s.loadedTask : nil) ?? s.task
             return list.first(where: { $0.id == fid }) ?? list.first(where: { $0.status == "needs" }) ?? list.first(where: { $0.status == "working" }) ?? list.first ?? fb
         case .task(let tid):
-            guard let item = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) ?? s.task, !item.isOwnerTask else { return nil }
-            return item
+            return s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) ?? s.task
         default: return nil
         }
     }
@@ -744,11 +745,15 @@ struct CalmRailV5RootView: View {
         }
     }
 
-    var leftRail: some View {
+    private func computeLeftRailWaitCount() -> Int {
         let allTasks = s.allTasks
-        let projs = CalmRailModel.buildFolderProjects(tasks: allTasks, projects: s.projects, vmConnected: s.vmConnected, subagents: s.subagents)
-        let sessions = CalmRailModel.buildStandaloneSessions(tasks: allTasks, projects: s.projects, subagents: s.subagents)
-        let waitN = allTasks.filter { $0.countsAsWaiting && $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && (!$0.isOwnerTask || $0.isActionableOwnerTask) }.count
+        return allTasks.filter { $0.countsAsWaiting && $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && (!$0.isOwnerTask || $0.isActionableOwnerTask) }.count
+    }
+
+    var leftRail: some View {
+        let projs = s.cachedFolderProjects
+        let sessions = s.cachedStandaloneSessions
+        let waitN = s.cachedLeftRailWaitCount { computeLeftRailWaitCount() }
         let curProjectSlug = activeProjectSlug
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -855,7 +860,7 @@ struct CalmRailV5RootView: View {
                     Button { installFirst ? s.installMacApp() : s.restartToApplyMacUpdate() } label: {
                         HStack(spacing: 8) {
                             if s.macUpdateInstalling { Spinner() } else { Image(systemName: installFailed ? "exclamationmark.triangle" : (installFirst ? "arrow.down.circle" : "arrow.clockwise.circle")).font(.system(size: 13)).foregroundStyle(fg) }
-                            Text(s.macUpdateInstalling ? "Installing…" : (installFirst ? "Install to Update" : "Restart to Update")).font(Ink.bodyFont(.medium)).foregroundStyle(fg).lineLimit(1)
+                            Text(s.macUpdateInstalling ? IdeStore.updateInstallProgressLabel(detail: s.macUpdateDetail) : (installFirst ? "Install to Update" : "Restart to Update")).font(Ink.bodyFont(.medium)).foregroundStyle(fg).lineLimit(1)
                             Spacer(minLength: 4)
                             if installFailed { Text("Failed").font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert.opacity(0.85)) }
                         }.padding(.horizontal, 9).frame(height: 31)

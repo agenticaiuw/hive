@@ -112,10 +112,15 @@ const sourceLabel = t => {
   return hit ? hit[1] : t?.agent_role === 'external' || t?.mode === 'external' ? 'External' : t?.mode === 'direct' ? 'Direct' : 'Hive';
 };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const tzHeaders = () => {
+  const h = { 'X-Hive-Tz-Offset': String(-new Date().getTimezoneOffset() || 0) };
+  try { const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; if (tz) h['X-Hive-Tz'] = tz; } catch {}
+  return h;
+};
 async function api(path, body, method, opts = {}) {
   const m = method || (body ? 'POST' : 'GET');
   const run = async () => {
-    const r = await fetch(path, { method: m, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: opts.signal });
+    const r = await fetch(path, { method: m, headers: { ...tzHeaders(), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: opts.signal });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `Hive answered ${r.status}`);
     return j;
@@ -1415,7 +1420,7 @@ async function tick() {
   const wasOffline = !!offline, reqGen = waitingGuard.gen();
   let notModified = false;
   try {
-    const res = await fetch('/api/state?view=dashboard', { headers: stateEtag ? { 'If-None-Match': stateEtag } : {} });
+    const res = await fetch('/api/state?view=dashboard', { headers: { ...tzHeaders(), ...(stateEtag ? { 'If-None-Match': stateEtag } : {}) } });
     if (res.status === 304) {
       state.now = Date.now(); offline = ''; notModified = true;
       flushPendingViewState(api); v5?.flushOutbox?.();

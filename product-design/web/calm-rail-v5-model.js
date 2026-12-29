@@ -40,7 +40,7 @@ export function isSecondaryProjectSubagent(t, projects = []) {
   if (!t || t.assignee === 'owner' || isHealthyExternalProjectTask(t)) return false;
   const canon = canonicalProjectSlug(t.project, projects);
   if (!isNamedProject(canon)) return false;
-  const proj = (projects || []).find(p => String(p?.slug || '').toLowerCase() === canon.toLowerCase());
+  const proj = getProjectLookup(projects).metaByLowSlug.get(canon.toLowerCase());
   if (!proj) return false;
   const leadAid = Number(proj.lead_agent_id || 0), leadTid = Number(proj.lead_task_id || 0);
   const aid = Number(t.agent_id || 0), tid = Number(t.id || 0);
@@ -106,40 +106,65 @@ export function stableSessionTitle(tasks = []) {
 const normFsPath = s => String(s || '').trim().replace(/^folder:/i, '').replace(/\\/g, '/').replace(/\/+$/, '');
 const isPathLike = s => /^(?:\/|~\/|[a-zA-Z]:\/)/.test(s) || s.includes('/');
 
+let modelCacheEpoch = 1, modelCacheEpochScheduled = false;
+const bumpModelCacheEpoch = () => {
+  if (modelCacheEpochScheduled) return;
+  modelCacheEpochScheduled = true;
+  const bump = () => { modelCacheEpoch++; modelCacheEpochScheduled = false; };
+  if (typeof queueMicrotask === 'function') queueMicrotask(bump);
+  else Promise.resolve().then(bump);
+};
+const EMPTY_ARR_KEY = [];
+const projectLookupCache = new WeakMap();
+function getProjectLookup(projects) {
+  const list = Array.isArray(projects) && projects.length ? projects : EMPTY_ARR_KEY;
+  const hit = projectLookupCache.get(list);
+  if (hit && hit.epoch === modelCacheEpoch && hit.len === list.length) return hit;
+  bumpModelCacheEpoch();
+  const exactMap = new Map(), metaByLowSlug = new Map(), pathEntries = [], folderEntries = [];
+  for (const p of list) {
+    const slug = String(p?.slug || '').trim(); if (!slug) continue;
+    const ls = slug.toLowerCase();
+    if (!metaByLowSlug.has(ls)) metaByLowSlug.set(ls, p);
+    if (!exactMap.has(ls)) exactMap.set(ls, slug);
+    const nm = String(p?.name || p?.title || '').trim().toLowerCase();
+    if (nm && !exactMap.has(nm)) exactMap.set(nm, slug);
+    const hasFolder = Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
+    const pBases = [];
+    for (const cand of [p?.path, p?.vm_path, p?.vmPath]) {
+      const pp = normFsPath(cand).toLowerCase();
+      if (!pp) continue;
+      if (!exactMap.has(pp)) exactMap.set(pp, slug);
+      pathEntries.push([pp, slug]);
+      const base = pp.split('/').filter(Boolean).pop();
+      if (base) pBases.push(base);
+    }
+    if (hasFolder) folderEntries.push({ slug, lowSlug: ls, pBases });
+  }
+  const entry = { epoch: modelCacheEpoch, len: list.length, exactMap, metaByLowSlug, pathEntries, folderEntries };
+  projectLookupCache.set(list, entry);
+  return entry;
+}
+
 export function canonicalProjectSlug(raw, projects = []) {
   const trimmed = String(raw || '').trim();
   if (isStandaloneSlug(trimmed)) return '';
-  const low = trimmed.toLowerCase(), normPath = normFsPath(trimmed), normLow = normPath.toLowerCase(), list = projects || [];
-  for (const p of list) {
-    const slug = String(p?.slug || '').trim(); if (!slug) continue;
-    if (slug.toLowerCase() === low) return slug;
-    const nm = String(p?.name || p?.title || '').trim();
-    if (nm && nm.toLowerCase() === low) return slug;
-    for (const cand of [p?.path, p?.vm_path, p?.vmPath]) {
-      const pp = normFsPath(cand);
-      if (pp && pp.toLowerCase() === normLow) return slug;
-    }
-  }
+  const pl = getProjectLookup(projects), low = trimmed.toLowerCase();
+  const normPath = normFsPath(trimmed), normLow = normPath.toLowerCase();
+  const exact = pl.exactMap.get(low) || (normLow ? pl.exactMap.get(normLow) : '');
+  if (exact) return exact;
   if (isPathLike(normPath)) {
     let bestSub = null, bestLen = 0;
-    for (const p of list) {
-      const slug = String(p?.slug || '').trim(); if (!slug) continue;
-      for (const cand of [p?.path, p?.vm_path, p?.vmPath]) {
-        const pp = normFsPath(cand).toLowerCase();
-        if (pp && normLow.startsWith(`${pp}/`) && pp.length > bestLen) { bestSub = slug; bestLen = pp.length; }
-      }
+    for (const [pp, slug] of pl.pathEntries) {
+      if (normLow.startsWith(`${pp}/`) && pp.length > bestLen) { bestSub = slug; bestLen = pp.length; }
     }
     if (bestSub) return bestSub;
     const base = normPath.split('/').filter(Boolean).pop()?.toLowerCase() || '';
     if (base) {
       const baseSlug = base.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
       const matches = [];
-      for (const p of list) {
-        const slug = String(p?.slug || '').trim();
-        const hasFolder = Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
-        if (!slug || !hasFolder) continue;
-        const pBases = [p?.path, p?.vm_path, p?.vmPath].map(x => normFsPath(x).split('/').filter(Boolean).pop()?.toLowerCase()).filter(Boolean);
-        if (slug.toLowerCase() === base || slug.toLowerCase() === baseSlug || pBases.includes(base)) matches.push(slug);
+      for (const f of pl.folderEntries) {
+        if (f.lowSlug === base || f.lowSlug === baseSlug || f.pBases.includes(base)) matches.push(f.slug);
       }
       if (matches.length === 1) return matches[0];
     }
@@ -584,26 +609,78 @@ const toBacking = (x, isTask) => isTask
   ? { id: Number(x?.id || 0), subId: Number(x?.agent_id) > 0 ? `agent-${x.agent_id}` : `task-${x.id}`, name: cleanLabel(x?.session_title || x?.title || ''), status: String(x?.status || 'working'), activity: String(x?.progress || x?.outcome || '').trim(), model: String(x?.agent_model || '').trim(), effort: String(x?.agent_effort || '').trim(), updated: Number(x?.updated || x?.at || 0) }
   : { id: Number(x?.task_id || 0), subId: String(x?.id || (Number(x?.task_id) > 0 ? `task-${x.task_id}` : '')), name: cleanLabel(x?.name || x?.prompt || ''), status: String(x?.status || 'working'), activity: String(x?.activity || x?.summary || '').trim(), model: String(x?.model || '').trim(), effort: String(x?.effort || '').trim(), updated: Number(x?.updated || 0) };
 const subKeyOf = (x, isTask) => { const tid = Number(isTask ? x?.id : x?.task_id) || 0; return tid > 0 ? `t:${tid}` : `s:${String(x?.id || '').trim()}`; };
-const pickPrimaryTaskId = (sub, isTask, allTasks) => {
-  const selfId = Number(isTask ? sub?.id : sub?.task_id) || 0, byId = new Map((allTasks || []).filter(x => Number(x?.id) > 0).map(x => [Number(x.id), x]));
-  const canBack = x => Boolean(x && Number(x.id) !== selfId && !isTaskDone(x) && x.status !== 'dropped' && x.status !== 'needs');
-  for (const id of parseSubagentTargetTaskIds(sub)) if (!allTasks.length || canBack(byId.get(id))) return id;
-  if (selfId > 0) { const w = (allTasks || []).filter(x => x?.status === 'waiting_on' && canBack(x) && parseTaskDependsOnIds(x).includes(selfId)).sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0)); if (w.length) return Number(w[0].id); }
-  return 0;
-};
+const backingCacheByTasks = new WeakMap();
+function getBackingCache(allTasks, subagents, projects) {
+  const tList = Array.isArray(allTasks) && allTasks.length ? allTasks : EMPTY_ARR_KEY;
+  const sList = Array.isArray(subagents) && subagents.length ? subagents : EMPTY_ARR_KEY;
+  const pList = Array.isArray(projects) && projects.length ? projects : EMPTY_ARR_KEY;
+  let bySubs = backingCacheByTasks.get(tList);
+  if (!bySubs) { bySubs = new WeakMap(); backingCacheByTasks.set(tList, bySubs); }
+  const hit = bySubs.get(sList);
+  if (hit && hit.epoch === modelCacheEpoch && hit.pList === pList && hit.tLen === tList.length && hit.sLen === sList.length && hit.pLen === pList.length && hit.workingSnap.every(([o, st]) => o.status === st)) {
+    return hit;
+  }
+  bumpModelCacheEpoch();
+  const byId = new Map(), waitingByDep = new Map(), workingSubTasks = [], workingSnap = [];
+  const isSubTask = x => Boolean(x && (isSub(x, pList) || Number(x.parent_task_id || 0) > 0 || x.agent_role === 'subagent' || x.mode === 'subagent'));
+  const canBack = (x, selfId) => Boolean(x && Number(x.id) !== selfId && !isTaskDone(x) && x.status !== 'dropped' && x.status !== 'needs');
+  for (const x of tList) {
+    const id = Number(x?.id || 0);
+    if (id > 0) byId.set(id, x);
+    if (x?.status === 'waiting_on' && !isTaskDone(x)) {
+      for (const did of parseTaskDependsOnIds(x)) {
+        let arr = waitingByDep.get(did);
+        if (!arr) { arr = []; waitingByDep.set(did, arr); }
+        arr.push(x);
+      }
+    }
+    if (x?.status === 'working' && isSubTask(x)) { workingSubTasks.push(x); workingSnap.push([x, x.status]); }
+  }
+  for (const arr of waitingByDep.values()) if (arr.length > 1) arr.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+  const pickPrimary = (sub, isTask) => {
+    const selfId = Number(isTask ? sub?.id : sub?.task_id) || 0;
+    for (const id of parseSubagentTargetTaskIds(sub)) if (!tList.length || canBack(byId.get(id), selfId)) return id;
+    if (selfId > 0) {
+      const w = waitingByDep.get(selfId);
+      if (w) for (const x of w) if (canBack(x, selfId)) return Number(x.id);
+    }
+    return 0;
+  };
+  const claimedSubs = new Set(), claimedTasks = new Set(), map = new Map(), unclaimedBySelfId = new Map();
+  const register = (item, isTask) => {
+    const sk = subKeyOf(item, isTask);
+    if (claimedSubs.has(sk)) return;
+    const pid = pickPrimary(item, isTask);
+    if (pid > 0) {
+      if (claimedTasks.has(pid)) return;
+      claimedSubs.add(sk); claimedTasks.add(pid);
+      map.set(pid, toBacking(item, isTask));
+    } else {
+      const selfId = Number(isTask ? item?.id : item?.task_id) || 0;
+      if (selfId > 0 && !unclaimedBySelfId.has(selfId)) unclaimedBySelfId.set(selfId, toBacking(item, isTask));
+    }
+  };
+  for (const s of sList) {
+    if (!s) continue;
+    workingSnap.push([s, s.status]);
+    if (isSubWorking(s)) register(s, false);
+  }
+  for (const d of workingSubTasks) register(d, true);
+  const entry = { epoch: modelCacheEpoch, pList, tLen: tList.length, sLen: sList.length, pLen: pList.length, byId, map, unclaimedBySelfId, workingSnap, sessionInProg: new Map() };
+  bySubs.set(sList, entry);
+  return entry;
+}
 export function activeBackingSubagent(t, ctx = null) {
   if (!t || isTaskDone(t) || t.status === 'dropped' || t.status === 'needs') return null;
   const tid = Number(t.id || 0), { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
-  const isSubTask = x => Boolean(x && (isSub(x, projects) || Number(x.parent_task_id || 0) > 0 || x.agent_role === 'subagent' || x.mode === 'subagent'));
-  const claimedSubs = new Set(), claimedTasks = new Set();
-  const check = (item, isTask) => {
-    const sk = subKeyOf(item, isTask); if (claimedSubs.has(sk)) return false;
-    const pid = pickPrimaryTaskId(item, isTask, allTasks);
-    if (pid > 0) { if (claimedTasks.has(pid)) return false; claimedSubs.add(sk); claimedTasks.add(pid); return pid === tid; }
-    return t.status === 'waiting_on' && parseTaskDependsOnIds(t).includes(Number(isTask ? item.id : item.task_id) || 0);
-  };
-  for (const s of subagents || []) if (isSubWorking(s) && check(s, false)) return toBacking(s, false);
-  for (const d of allTasks || []) if (d && Number(d.id) !== tid && d.status === 'working' && isSubTask(d) && check(d, true)) return toBacking(d, true);
+  const cache = getBackingCache(allTasks, subagents, projects);
+  const hit = tid > 0 ? cache.map.get(tid) : null;
+  if (hit) return hit;
+  if (t.status === 'waiting_on' && cache.unclaimedBySelfId.size) {
+    for (const did of parseTaskDependsOnIds(t)) {
+      if (did !== tid && cache.unclaimedBySelfId.has(did)) return cache.unclaimedBySelfId.get(did);
+    }
+  }
   return null;
 }
 export const isSubagentBackedWorking = (t, ctx = null) => Boolean(activeBackingSubagent(t, ctx));
@@ -615,11 +692,10 @@ export function waitingBlockerLabel(t, ctx = null) {
     return nm ? `Running: ${nm}` : 'Subagent working';
   }
   if (t.status !== 'waiting_on') return '';
-  const { allTasks } = normalizeTaskCtx(ctx);
+  const { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
   const depIds = parseTaskDependsOnIds(t);
   const depTitles = Array.isArray(t.depends_on_titles) ? t.depends_on_titles : [];
-  const byId = new Map();
-  for (const x of allTasks) if (x && Number(x.id) > 0) byId.set(Number(x.id), x);
+  const byId = getBackingCache(allTasks, subagents, projects).byId;
   for (let i = 0; i < depIds.length; i++) {
     const did = depIds[i], dep = byId.get(did);
     if (dep && dep.status === 'done') continue;
@@ -687,15 +763,25 @@ const isSubTaskItem = (x, p = []) => Boolean(x && (isSub(x, p) || +x.parent_task
 function sessionInProgressIdSet(t, ctx = null) {
   const { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
   if (!t || !allTasks.length || t.assignee === 'owner' || isSubTaskItem(t, projects)) return null;
+  const cache = getBackingCache(allTasks, subagents, projects);
   const cp = canonicalProjectSlug(t.project, projects), tk = sessionGroupKey(t);
-  const raw = allTasks.filter(x => x && x.status !== 'dropped' && x.assignee !== 'owner' && !isSubTaskItem(x, projects) && (isNamedProject(cp) ? canonicalProjectSlug(x.project, projects) === cp : (!isNamedProject(canonicalProjectSlug(x.project, projects)) && sessionGroupKey(x) === tk)));
-  if (!raw.some(x => +x.id === +t.id)) return null;
-  const sIds = new Set(raw.map(x => +x.id).filter(Boolean)), subKeys = new Set((subagents || []).filter(isSubWorking).map(s => subKeyOf(s, false)));
-  for (const d of allTasks) if (d?.status === 'working' && isSubTaskItem(d, projects) && (isNamedProject(cp) ? canonicalProjectSlug(d.project, projects) === cp : (sIds.has(+d.parent_task_id || +d.effective_parent_task_id) || sessionGroupKey(d) === tk))) subKeys.add(subKeyOf(d, true));
-  const cap = Math.max(1, subKeys.size), cand = filterVisibleSessionTasks(raw, ctx).filter(x => !isTaskDone(x) && x.status !== 'dropped' && x.status !== 'needs' && (x.status === 'working' || isSubagentBackedWorking(x, ctx)));
-  if (cand.length <= cap) return null;
-  cand.sort((a, b) => (+isSubagentBackedWorking(b, ctx) - +isSubagentBackedWorking(a, ctx)) || (+(b.status === 'working') - +(a.status === 'working')) || (Math.max(+b.updated || 0, +b.started_at || 0, +b.at || 0) - Math.max(+a.updated || 0, +a.started_at || 0, +a.at || 0)) || ((+b.id || 0) - (+a.id || 0)));
-  return new Set(cand.slice(0, cap).map(x => +x.id));
+  const scopeKey = isNamedProject(cp) ? `p:${cp}` : `s:${tk}`;
+  let rec = cache.sessionInProg.get(scopeKey);
+  if (!rec) {
+    const raw = allTasks.filter(x => x && x.status !== 'dropped' && x.assignee !== 'owner' && !isSubTaskItem(x, projects) && (isNamedProject(cp) ? canonicalProjectSlug(x.project, projects) === cp : (!isNamedProject(canonicalProjectSlug(x.project, projects)) && sessionGroupKey(x) === tk)));
+    const sIds = new Set(raw.map(x => +x.id).filter(Boolean));
+    const subKeys = new Set((subagents || []).filter(isSubWorking).map(s => subKeyOf(s, false)));
+    for (const d of allTasks) if (d?.status === 'working' && isSubTaskItem(d, projects) && (isNamedProject(cp) ? canonicalProjectSlug(d.project, projects) === cp : (sIds.has(+d.parent_task_id || +d.effective_parent_task_id) || sessionGroupKey(d) === tk))) subKeys.add(subKeyOf(d, true));
+    const cap = Math.max(1, subKeys.size), cand = filterVisibleSessionTasks(raw, ctx).filter(x => !isTaskDone(x) && x.status !== 'dropped' && x.status !== 'needs' && (x.status === 'working' || isSubagentBackedWorking(x, ctx)));
+    let capSet = null;
+    if (cand.length > cap) {
+      cand.sort((a, b) => (+isSubagentBackedWorking(b, ctx) - +isSubagentBackedWorking(a, ctx)) || (+(b.status === 'working') - +(a.status === 'working')) || (Math.max(+b.updated || 0, +b.started_at || 0, +b.at || 0) - Math.max(+a.updated || 0, +a.started_at || 0, +a.at || 0)) || ((+b.id || 0) - (+a.id || 0)));
+      capSet = new Set(cand.slice(0, cap).map(x => +x.id));
+    }
+    rec = { sIds, capSet };
+    cache.sessionInProg.set(scopeKey, rec);
+  }
+  return rec.sIds.has(+t.id) ? rec.capSet : null;
 }
 export const isTaskInProgress = (t, ctx = null) => Boolean(t && !isTaskDone(t) && t.status !== 'dropped' && t.status !== 'needs' && ((sessionInProgressIdSet(t, ctx)?.has(Number(t.id))) ?? (t.status === 'working' || isSubagentBackedWorking(t, ctx))));
 export const isTaskNotStarted = (t, ctx = null) => Boolean(t && t.status !== 'dropped' && !isTaskDone(t) && !isTaskInProgress(t, ctx));
@@ -746,22 +832,19 @@ export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = []
   if (!list.length) return [];
   const ctx = { allTasks: allTasks.length ? allTasks : list, subagents, projects };
   const byId = new Map(list.map(t => [Number(t.id), t]));
-  const resolveRootKey = t => {
-    const tr = Number(t?.thread_root_id || 0);
-    if (tr > 0) return tr;
-    let cur = t, guard = 0;
-    while (cur && Number(cur.follows_up_id || 0) > 0 && guard++ < 16) {
-      const parentId = Number(cur.follows_up_id);
-      const p = byId.get(parentId);
-      if (!p) return parentId;
-      if (Number(p.thread_root_id || 0) > 0) return Number(p.thread_root_id);
-      cur = p;
+  // Strict direct 1-hop grouping: attach `t` to visible root `r` only when `t.follows_up_id == r.id`,
+  // `r` is present in `list`, and `r` is not itself attached as a child (#4845).
+  const attachedParent = new Map(), hasChildren = new Set();
+  for (const t of [...list].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0))) {
+    const tid = Number(t.id) || 0, pid = Number(t.follows_up_id || 0);
+    if (tid > 0 && pid > 0 && pid !== tid && byId.has(pid) && !attachedParent.has(pid) && !hasChildren.has(tid)) {
+      attachedParent.set(tid, pid);
+      hasChildren.add(pid);
     }
-    return Number(cur?.id || t?.id || 0);
-  };
+  }
   const groups = new Map(), order = [];
   for (const t of list) {
-    const rk = resolveRootKey(t);
+    const tid = Number(t.id) || 0, rk = attachedParent.get(tid) ?? tid;
     if (!groups.has(rk)) { groups.set(rk, []); order.push(rk); }
     groups.get(rk).push(t);
   }
@@ -769,10 +852,10 @@ export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = []
     const raw = groups.get(rootKey);
     if (raw.length === 1) {
       const only = raw[0];
-      return { rootKey, parent: only, children: [], rolledStatusKind: threadStatusKind(only, ctx), rolledTask: only, defaultExpanded: false, expanded: false };
+      return { rootKey: Number(only.id) || rootKey, parent: only, children: [], rolledStatusKind: threadStatusKind(only, ctx), rolledTask: only, defaultExpanded: false, expanded: false };
     }
     const byIdAsc = [...raw].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
-    const parent = byIdAsc.find(x => Number(x.id) === rootKey) || byIdAsc[0];
+    const parent = byId.get(rootKey) || byIdAsc[0];
     const children = byIdAsc.filter(x => Number(x.id) !== Number(parent.id));
     let rolledTask = parent, bestRank = threadStatusRank(parent, ctx);
     for (const c of children) {

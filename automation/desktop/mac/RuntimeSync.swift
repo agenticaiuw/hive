@@ -190,6 +190,13 @@ extension IdeStore {
         return defaultDetail
     }
 
+    nonisolated static func updateInstallProgressLabel(detail: String) -> String {
+        let low = detail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.hasPrefix("building") || low.hasPrefix("[phase ") { return "Building local update…" }
+        if low.hasPrefix("downloading") || low.contains("falling back to github release") { return "Downloading update…" }
+        return "Installing…"
+    }
+
     nonisolated static func writeUpdateBuildLog(_ output: String, to logPath: String) {
         let dir = (logPath as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -332,7 +339,10 @@ extension IdeStore {
         if !stagedPending || !Self.sameGitSha(Self.acceptedStagedFallbackSha, checkoutSha) { Self.acceptedStagedFallbackSha = nil }
         let phase = Self.macUpdatePhase(staleOnDisk: stale, stagedPending: stagedPending, newerSourceAvailable: newerLocalSource || localCheckoutNewer || remoteAvailable)
         let oldAvailable = macUpdateAvailable, oldRestart = macUpdateNeedsRestart, oldStaged = macUpdateStaged, oldDetail = macUpdateDetail
-        macUpdateAvailable = phase == .available; macUpdateStaged = stagedPending && phase == .readyToRestart; macUpdateNeedsRestart = phase == .readyToRestart
+        let nextAvailable = phase == .available, nextStaged = stagedPending && phase == .readyToRestart, nextRestart = phase == .readyToRestart
+        if macUpdateAvailable != nextAvailable { macUpdateAvailable = nextAvailable }
+        if macUpdateStaged != nextStaged { macUpdateStaged = nextStaged }
+        if macUpdateNeedsRestart != nextRestart { macUpdateNeedsRestart = nextRestart }
         let defaultDetail: String
         if phase == .readyToRestart {
             Self.lastInstallError = nil
@@ -342,7 +352,8 @@ extension IdeStore {
         else if newerLocalSource { let fmt = DateFormatter(); fmt.dateFormat = "h:mm a"; defaultDetail = "New build ready (\(fmt.string(from: sourceDate ?? Date()))) — installs without restarting" }
         else { Self.lastInstallError = nil; defaultDetail = "Up to date" }
         if !(macUpdateInstalling && phase == .available && !macUpdateDetail.isEmpty) {
-            macUpdateDetail = Self.effectiveUpdateDetail(phase: phase, defaultDetail: defaultDetail, lastInstallError: Self.lastInstallError)
+            let nextDetail = Self.effectiveUpdateDetail(phase: phase, defaultDetail: defaultDetail, lastInstallError: Self.lastInstallError)
+            if macUpdateDetail != nextDetail { macUpdateDetail = nextDetail }
         }
         if oldAvailable != macUpdateAvailable || oldRestart != macUpdateNeedsRestart || oldStaged != macUpdateStaged || oldDetail != macUpdateDetail { NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
         return (runDate, diskDate, pendingDate, runSha, readySha, baselineDate, stale, stagedPending, newerLocalSource, localCheckoutNewer, remoteAvailable, remoteSha)
@@ -552,7 +563,7 @@ extension IdeStore {
                     Self.localCheckoutSha = localInfo.headSha; Self.localCheckoutIsAncestor = headAncReady; Self.localCheckoutAncestorTargetSha = readySha
                     Self.localCheckoutDirtyMacSwift = localInfo.dirty; Self.localCheckoutDirtyMacSwiftDate = localInfo.dirtyDate; Self.localCheckoutRepoDirty = localInfo.repoDirty; Self.lastLocalCheckoutCheck = Date()
                     let msg: String? = switch choice { case .buildLocal: "Building and notarizing newest local Hive update (Hive will stay open)…"; case .stageLocalApp: "Installing newest local Hive build in background (Hive will stay open)…"; case .staged: "Local repo is mid-edit; installing last verified staged update…"; case .downloadRemote(let r): "Downloading Hive \(r.prefix(7)) in background (Hive will stay open)…"; case .none: nil }
-                    if let msg { self?.macUpdateDetail = msg; self?.flash(msg) }
+                    if let msg { self?.macUpdateDetail = msg; self?.flash(msg); NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
                 }
             }
             let effectiveMinDate = max(minDate, (localDirtyDate ?? .distantPast).addingTimeInterval(10))
@@ -561,7 +572,7 @@ extension IdeStore {
             case .buildLocal:
                 let buildErr = Self.runLocalFastBuild(home: home, repoDir: repoDir, pkg: pkg, pending: pending, minDate: effectiveMinDate) { [weak self] phase in
                     let store = self
-                    Task { @MainActor in store?.macUpdateDetail = phase; store?.flash(phase); NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
+                    Task { @MainActor in guard store?.macUpdateDetail != phase else { return }; store?.macUpdateDetail = phase; store?.flash(phase); NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
                 }
                 if let buildErr {
                     let postInfo = Self.inspectLocalCheckout(repoDir: repoDir)

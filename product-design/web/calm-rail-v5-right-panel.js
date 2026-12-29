@@ -663,7 +663,7 @@ export function renderRightPanelHtml({
   }
   const fullBtn = `<button type="button" class="v5-qbtn v5-rp-x${fullscreen ? ' on' : ''}" data-v5-rpanel-full="1" aria-pressed="${Boolean(fullscreen)}" aria-label="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}" title="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}">${fullscreen ? RP_IC.collapse : RP_IC.expand}</button>`;
   const panelCls = `v5-rpanel${fullscreen ? ' is-fullscreen v5-rp-full' : ''}`;
-  return `<div class="v5-rp-scrim" data-v5-rpanel-close="backdrop"></div><aside id="v5-rpanel" class="${panelCls}" aria-label="Inspector panel"><div class="v5-rp-resizer" data-v5-rp-resizer="1" aria-hidden="true"></div><header class="v5-rp-head">${tabsHtml}<div class="v5-rp-hacts">${fullBtn}<button type="button" class="v5-qbtn v5-rp-x" data-v5-rpanel-close="btn" aria-label="Close panel" title="Close panel">${RP_IC.close}</button></div></header><div class="v5-rp-body">${body}</div></aside>`;
+  return `<div class="v5-rp-scrim" data-v5-rpanel-close="backdrop"></div><aside id="v5-rpanel" class="${panelCls}" aria-label="Inspector panel"><div class="v5-rp-resizer" data-v5-rp-resizer="1" aria-hidden="true"></div><header class="v5-rp-head">${tabsHtml}<div class="v5-rp-hacts">${fullBtn}</div></header><div class="v5-rp-body">${body}</div></aside>`;
 }
 
 export function createRightPanelController({

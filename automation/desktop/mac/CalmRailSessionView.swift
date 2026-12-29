@@ -50,27 +50,28 @@ private struct SessionTimelineScrollWrapper<Content: View>: View {
     @State private var lastTimelineTailId = ""
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
-        let go = {
+        DispatchQueue.main.async {
             if animated { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("v5-prompt-timeline-bottom", anchor: .bottom) } }
             else { proxy.scrollTo("v5-prompt-timeline-bottom", anchor: .bottom) }
         }
-        DispatchQueue.main.async { go() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { go() }
     }
 
     private func syncScroll(_ proxy: ScrollViewProxy, items: [PromptTimelineItem], force: Bool = false, animated: Bool = false) {
         guard isPromptsTab, !items.isEmpty else { return }
         let newTail = items.last?.id ?? ""
-        if force || scrolledTimelineScope != timelineScopeKey || newTail != lastTimelineTailId {
+        if force || scrolledTimelineScope != timelineScopeKey {
             scrolledTimelineScope = timelineScopeKey
             lastTimelineTailId = newTail
             scrollToBottom(proxy, animated: animated)
+        } else if newTail != lastTimelineTailId {
+            lastTimelineTailId = newTail
         }
     }
 
     var body: some View {
-        let items = isPromptsTab ? tl.prompts(forScope: timelineScopeKey, fallbackTasks: fallbackTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, taskId: taskId, isProjectScoped: isProjectScoped) : []
-        let tailSig = "\(timelineScopeKey)|\(items.last?.id ?? "")|\(items.count > 0 ? 1 : 0)"
+        let needsFallback = tl.byScope[timelineScopeKey]?.prompts.isEmpty ?? true
+        let items = isPromptsTab ? tl.prompts(forScope: timelineScopeKey, fallbackTasks: needsFallback ? fallbackTasks : [], allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, taskId: taskId, isProjectScoped: isProjectScoped) : []
+        let tailSig = "\(timelineScopeKey)|\(items.last?.id ?? "")|\(items.isEmpty ? 0 : 1)"
         ScrollViewReader { proxy in
             content()
                 .onAppear { syncScroll(proxy, items: items, force: true) }
@@ -82,11 +83,16 @@ private struct SessionTimelineScrollWrapper<Content: View>: View {
                     syncScroll(proxy, items: items, force: true)
                 }
                 .onChange(of: tailSig) { _, _ in
-                    let initialForScope = scrolledTimelineScope != timelineScopeKey
-                    syncScroll(proxy, items: items, animated: !initialForScope)
+                    guard scrolledTimelineScope != timelineScopeKey else {
+                        let newTail = items.last?.id ?? ""
+                        if newTail != lastTimelineTailId { lastTimelineTailId = newTail }
+                        return
+                    }
+                    syncScroll(proxy, items: items, animated: false)
                 }
                 .onReceive(tl.$optimisticScrollSeq.dropFirst()) { _ in
                     guard isPromptsTab else { return }
+                    lastTimelineTailId = items.last?.id ?? lastTimelineTailId
                     scrollToBottom(proxy, animated: true)
                 }
         }
@@ -189,18 +195,33 @@ extension CalmRailV5RootView {
         let activeSubs = sortedSubs.filter(\.isWorking), ownerWaitingSubs = sortedSubs.filter(\.isOwnerWaiting)
         let projItem = s.projects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
         let rt = CalmRailModel.sessionRuntimeStatus(for: item, tasks: sessTasks, activeSubsCount: activeSubs.count, project: projItem, vmConnected: s.vmConnected)
-        let visible = CalmRailModel.filterVisibleSessionTasks(sessTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects), scopeKey = isNamedProjectLead ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? "")"
-        let inProgIds = CalmRailModel.inProgressTaskIds(from: visible, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects)
+        let backedMap = CalmRailModel.activeSubagentTaskMap(allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects)
+        let visible = CalmRailModel.filterVisibleSessionTasks(sessTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, backedMap: backedMap), scopeKey = isNamedProjectLead ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? "")"
+        let inProgIds = CalmRailModel.inProgressTaskIds(from: visible, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, backedMap: backedMap)
         let nsT = visible.filter { !inProgIds.contains($0.id) && !CalmRailModel.isTaskDone($0) && $0.status != "dropped" } + ownerTasks.filter { $0.status != "dropped" && !CalmRailModel.isTaskDone($0) }
         let ipT = visible.filter { inProgIds.contains($0.id) }
-        let dnT = visible.filter { CalmRailModel.isTaskDone($0) } + ownerTasks.filter { CalmRailModel.isTaskDone($0) }, unT = visible.filter { CalmRailModel.isTaskUnreadDone($0) }
+        let baseDnT = visible.filter { CalmRailModel.isTaskDone($0) } + ownerTasks.filter { CalmRailModel.isTaskDone($0) }
+        let olderDoneExtra: [TaskItem] = {
+            guard isNamedProjectLead, !slug.isEmpty else { return [] }
+            let extras = s.olderDoneTasks(for: slug)
+            guard !extras.isEmpty else { return [] }
+            let existingIds = Set(baseDnT.map(\.id))
+            return extras.filter { !existingIds.contains($0.id) }
+        }()
+        let dnT = olderDoneExtra.isEmpty ? baseDnT : (baseDnT + olderDoneExtra)
+        let unT = dnT.filter { !$0.isOwnerTask && CalmRailModel.isTaskUnreadDone($0) }
         let unreadCnt = max(unT.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
+        let doneKey = slug.lowercased(), loadedDoneCount = dnT.filter { !$0.isOwnerTask }.count
+        let serverTotalDone = max(projItem?.doneCount ?? 0, s.olderDoneTotalByProject[doneKey] ?? 0)
+        let serverHasMore = s.olderDoneHasMore[doneKey], isLoadingOlderDone = s.loadingOlderDone.contains(doneKey)
+        let canLoadOlderDone = isNamedProjectLead && !slug.isEmpty && (serverHasMore == true || (serverHasMore != false && serverTotalDone > loadedDoneCount))
+        let remainingOlderDone = max(0, serverTotalDone - loadedDoneCount)
         let isXfer = item != nil && transferringId == item?.id
         let filterTabs = CalmRailModel.taskFilterTabs(notStarted: nsT.count, inProgress: ipT.count, unread: unT.count, done: dnT.count, includePrompts: true)
         let eff = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
         let filtered = eff == "not_started" ? nsT : (eff == "in_progress" ? ipT : dnT)
         let ordered = eff == "done" ? CalmRailModel.sortDoneTasks(filtered) : filtered
-        let groups = CalmRailModel.groupFollowUpThreads(ordered, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, expandedSet: expandedThreads, collapsedSet: collapsedThreads, defaultExpandAll: eff == "not_started" || eff == "in_progress")
+        let groups = CalmRailModel.groupFollowUpThreads(ordered, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, expandedSet: expandedThreads, collapsedSet: collapsedThreads, defaultExpandAll: eff == "not_started" || eff == "in_progress", backedMap: backedMap, inProgIds: inProgIds)
         let mutedRt = isXfer ? (transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText) : (rt.location.isEmpty ? rt.label : rt.location)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -270,6 +291,21 @@ extension CalmRailV5RootView {
                                         Button { taskVisibleLimit += 60 } label: {
                                             HStack { Spacer(); Text("Show more (\(groups.count - taskVisibleLimit) remaining)").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer() }.frame(minHeight: 40).contentShape(Rectangle())
                                         }.buttonStyle(HandPlain()).handCursor()
+                                    }
+                                    if eff == "done" && canLoadOlderDone {
+                                        Hair()
+                                        Button {
+                                            taskVisibleLimit = max(taskVisibleLimit, groups.count + 40)
+                                            s.fetchOlderDoneTasks(projectSlug: slug, currentDoneTasks: dnT)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Spacer()
+                                                if isLoadingOlderDone { Spinner() }
+                                                Text(isLoadingOlderDone ? "Loading older completed tasks…" : (remainingOlderDone > 0 ? "Show older completed tasks (\(remainingOlderDone) more)" : "Load older completed tasks"))
+                                                    .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                                Spacer()
+                                            }.frame(minHeight: 40).contentShape(Rectangle())
+                                        }.buttonStyle(HandPlain()).handCursor().disabled(isLoadingOlderDone)
                                     }
                                 }
                             }

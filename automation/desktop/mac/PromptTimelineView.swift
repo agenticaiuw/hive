@@ -252,7 +252,8 @@ struct PromptTimelineData: Equatable {
         return PromptTimelineData(project: project, taskId: taskId, hasMore: hasMore, nextBeforeAt: nextBeforeAt, prompts: prompts)
     }
     @MainActor static func synthesize(tasks: [TaskItem], allTasks: [TaskItem], subagents: [SubagentItem], projects: [ProjectItem]) -> [PromptTimelineItem] {
-        let raw = tasks.filter { $0.status != "dropped" && !$0.isOwnerTask && !$0.isSubagentTask }, vis = CalmRailModel.filterVisibleSessionTasks(raw, allTasks: allTasks, subagents: subagents, projects: projects), list = vis.isEmpty ? raw : vis
+        let backed = CalmRailModel.activeSubagentTaskMap(allTasks: allTasks, subagents: subagents, projects: projects)
+        let raw = tasks.filter { $0.status != "dropped" && !$0.isOwnerTask && !$0.isSubagentTask }, vis = CalmRailModel.filterVisibleSessionTasks(raw, allTasks: allTasks, subagents: subagents, projects: projects, backedMap: backed), list = vis.isEmpty ? raw : vis
         guard !list.isEmpty else { return [] }
         var order: [String] = [], buckets: [String: [TaskItem]] = [:]
         for t in list {
@@ -267,7 +268,7 @@ struct PromptTimelineData: Equatable {
             let qTxt = ord.lazy.map { $0.quote.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
             let fallbackTxt = CalmRailModel.cleanTitle(ord[0].title.isEmpty ? ord[0].displayTitle : ord[0].title)
             let mapped = ord.map { t -> PromptTimelineTask in
-                let b = CalmRailModel.activeBackingSubagentItem(for: t, allTasks: allTasks, subagents: subagents, projects: projects)
+                let b = CalmRailModel.activeBackingSubagentItem(for: t, backedMap: backed)
                 return PromptTimelineTask(id: t.id, title: t.title.isEmpty ? t.displayTitle : t.title, status: t.status, updated: t.updated > 0 ? t.updated : t.at, unread: CalmRailModel.isTaskUnreadDone(t), activeSubagentId: b?.id ?? "", activeSubagentName: b?.name ?? "")
             }
             return PromptTimelineItem(id: "syn:\(k)", at: at, text: qTxt ?? (fallbackTxt.isEmpty ? "Prompt" : fallbackTxt), who: "owner", senderName: "", senderProject: "", senderTaskId: 0, attachments: [], tasks: mapped, traceSummary: .empty)
@@ -391,7 +392,10 @@ struct PromptTraceData: Equatable {
     }
     func reconcileOptimistic(scope: String, serverPrompts: [PromptTimelineItem]) {
         guard var arr = optimisticByScope[scope], !arr.isEmpty else { return }
-        arr.removeAll { Self.matchesAnyServerPrompt($0, in: serverPrompts) }; if arr.isEmpty { optimisticByScope.removeValue(forKey: scope) } else { optimisticByScope[scope] = arr }
+        let before = arr.count
+        arr.removeAll { Self.matchesAnyServerPrompt($0, in: serverPrompts) }
+        guard arr.count != before else { return }
+        if arr.isEmpty { optimisticByScope.removeValue(forKey: scope) } else { optimisticByScope[scope] = arr }
     }
     func prompts(forScope scope: String, fallbackTasks: [TaskItem], allTasks: [TaskItem], subagents: [SubagentItem], projects: [ProjectItem], taskId: Int? = nil, isProjectScoped: Bool = false) -> [PromptTimelineItem] {
         let server = byScope[scope]?.prompts ?? []
@@ -414,11 +418,16 @@ extension IdeStore {
         let tl = PromptTimelineStore.shared; if !silent && tl.loadingScopes.contains(scope) { return }; if !silent { tl.loadingScopes.insert(scope) }
         let base = !slug.isEmpty ? "/api/projects/\(Self.encodedProjectSlugPathSegment(slug))/timeline" : "/api/tasks/\(taskId ?? 0)/timeline"
         Task {
-            defer { tl.loadingScopes.remove(scope) }
+            defer { if tl.loadingScopes.contains(scope) { tl.loadingScopes.remove(scope) } }
             guard let res = await api("GET", beforeAt > 0 ? "\(base)?before_at=\(beforeAt)" : base, timeout: 20, idempotent: true, silent: true) as? [String: Any] else { return }
             let p = PromptTimelineData.parse(res)
-            if beforeAt > 0, let cur = tl.byScope[scope] { var seen = Set(p.prompts.map(\.id)); tl.byScope[scope] = PromptTimelineData(project: p.project, taskId: p.taskId, hasMore: p.hasMore, nextBeforeAt: p.nextBeforeAt, prompts: p.prompts + cur.prompts.filter { seen.insert($0.id).inserted }) }
-            else { tl.byScope[scope] = p }
+            if beforeAt > 0, let cur = tl.byScope[scope] {
+                var seen = Set(p.prompts.map(\.id))
+                let merged = PromptTimelineData(project: p.project, taskId: p.taskId, hasMore: p.hasMore, nextBeforeAt: p.nextBeforeAt, prompts: p.prompts + cur.prompts.filter { seen.insert($0.id).inserted })
+                if tl.byScope[scope] != merged { tl.byScope[scope] = merged }
+            } else if tl.byScope[scope] != p {
+                tl.byScope[scope] = p
+            }
             tl.reconcileOptimistic(scope: scope, serverPrompts: tl.byScope[scope]?.prompts ?? [])
         }
     }
@@ -431,34 +440,34 @@ extension IdeStore {
     }
 }
 
-// @synthesis: Flat borderless prompt timeline on Ink.bg with clickable image/diff/followup support and 3-line Lead reply clamping (R669/R673).
+// @synthesis: Flat borderless task-centric prompt timeline on Ink.bg with clickable image/diff/followup support and zero Lead prose replies (#4822).
 struct PromptTimelineView: View {
     @ObservedObject var s: IdeStore; @ObservedObject private var tl = PromptTimelineStore.shared
     let projectSlug: String; let taskId: Int?; let projectLabel: String; let sortedSubs: [SubagentItem]
     let onOpenTask: (Int) -> Void; let onOpenProject: (String) -> Void; let onOpenAgentTask: (Int) -> Void
     @State private var expandedTraces: Set<String> = []; @State private var expandedThinking: Set<String> = []
-    @State private var expandedGroups: Set<String> = []; @State private var expandedStepOutputs: Set<String> = []; @State private var expandedReplies: Set<String> = []
+    @State private var expandedGroups: Set<String> = []; @State private var expandedStepOutputs: Set<String> = []
     private var scopeKey: String { PromptTimelineStore.scopeKey(projectSlug: projectSlug, taskId: taskId) }
     private var localBaseDir: String? { projectSlug.isEmpty ? nil : s.resolvedProjectBaseDir(slug: projectSlug) }
     private func relTime(_ ms: Int64) -> String { guard ms > 0 else { return "" }; let a = IdeStore.ago(s.now, ms); return (a.isEmpty || a == "now" || a.hasSuffix("ago") || a.contains(" ")) ? a : "\(a) ago" }
 
-    private func liveTaskMeta(_ pt: PromptTimelineTask) -> (glyph: TaskStatusGlyph, badge: String, isAlert: Bool, isReadDone: Bool, time: String) {
-        let live = s.allTasks.first { $0.id == pt.id }, st = live?.status ?? pt.status
-        let subW = live.map { CalmRailModel.isSubagentBackedWorking($0, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) } ?? !pt.activeSubagentId.isEmpty
+    private func liveTaskMeta(_ pt: PromptTimelineTask, tasksById: [Int: TaskItem], backedMap: [Int: SubagentItem]) -> (glyph: TaskStatusGlyph, badge: String, isAlert: Bool, isReadDone: Bool, time: String) {
+        let live = tasksById[pt.id], st = live?.status ?? pt.status
+        let subW = live.map { CalmRailModel.isSubagentBackedWorking($0, backedMap: backedMap) } ?? !pt.activeSubagentId.isEmpty
         let done = live.map(CalmRailModel.isTaskDone) ?? (st == "done"), unread = live.map(CalmRailModel.isTaskUnreadDone) ?? (done && pt.unread), err = live.map { $0.status == "needs" && $0.effectiveNeedsIsError } ?? false
         let glyph: TaskStatusGlyph = (st == "working" || subW) ? .running : (st == "needs" ? (err ? .error : .waiting) : (done ? (unread ? .unreadDone : .readDone) : (st == "waiting_on" ? .dependency : .idle)))
         let badge = (st == "working" || subW) ? "Running" : (st == "needs" ? (err ? "Needs attention" : "Waiting") : (st == "waiting_on" ? "Waiting" : ((st == "open" || st == "queued") ? "Queued" : "")))
         return (glyph, badge, err, done && !unread, (live?.updated ?? pt.updated) > 0 ? IdeStore.ago(s.now, live?.updated ?? pt.updated) : "")
     }
 
-    private func resolveFollowup(for p: PromptTimelineItem, parsedTitle: String) -> (id: Int, title: String) {
+    private func resolveFollowup(for p: PromptTimelineItem, parsedTitle: String, tasksById: [Int: TaskItem]) -> (id: Int, title: String) {
         var tid = p.followupTaskId, title = CalmRailModel.cleanTitle(!p.followupTaskTitle.isEmpty ? p.followupTaskTitle : parsedTitle)
         if tid <= 0 && !title.isEmpty {
             let nf = title.lowercased()
             if let hit = s.allTasks.reversed().first(where: { let ct = CalmRailModel.cleanTitle($0.title).lowercased(); return !ct.isEmpty && (ct == nf || (nf.count >= 14 && (ct.contains(nf) || nf.contains(ct)))) }) {
                 tid = hit.id; let ct = CalmRailModel.cleanTitle(hit.title); if !ct.isEmpty { title = ct }
             }
-        } else if tid > 0 && title.isEmpty, let live = s.allTasks.first(where: { $0.id == tid }) { let ct = CalmRailModel.cleanTitle(live.title); title = ct.isEmpty ? "Task #\(tid)" : ct }
+        } else if tid > 0 && title.isEmpty, let live = tasksById[tid] { let ct = CalmRailModel.cleanTitle(live.title); title = ct.isEmpty ? "Task #\(tid)" : ct }
         return (tid, title)
     }
 
@@ -469,10 +478,35 @@ struct PromptTimelineView: View {
         return s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && (gk != nil ? $0.groupKey == gk : $0.id == tid) }
     }
 
+    private var scopedTaskSig: String {
+        let all = s.allTasks
+        if !projectSlug.isEmpty {
+            let pl = CalmRailModel.projectLookup(for: s.projects)
+            let canon = CalmRailModel.canonicalProjectSlug(projectSlug, lookup: pl)
+            var cnt = 0; var maxUpd: Int64 = 0
+            for t in all where t.status != "dropped" && CalmRailModel.canonicalProjectSlug(t.project, lookup: pl) == canon {
+                cnt += 1; if t.updated > maxUpd { maxUpd = t.updated }
+            }
+            return "\(scopeKey)|\(cnt)|\(maxUpd)"
+        }
+        if let tid = taskId, tid > 0 {
+            let gk = all.first(where: { $0.id == tid })?.groupKey
+            var cnt = 0; var maxUpd: Int64 = 0
+            for t in all where t.status != "dropped" && (gk != nil ? t.groupKey == gk : t.id == tid) {
+                cnt += 1; if t.updated > maxUpd { maxUpd = t.updated }
+            }
+            return "\(scopeKey)|\(cnt)|\(maxUpd)"
+        }
+        return scopeKey
+    }
+
     var body: some View {
         let data = tl.byScope[scopeKey], loading = tl.loadingScopes.contains(scopeKey)
-        let prompts = tl.prompts(forScope: scopeKey, fallbackTasks: fallbackTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, taskId: taskId, isProjectScoped: !projectSlug.isEmpty)
-        let sig = "\(scopeKey)|\(s.allTasks.count)|\(s.allTasks.map(\.updated).max() ?? 0)"
+        let backedMap = CalmRailModel.activeSubagentTaskMap(allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects)
+        let tasksById = Dictionary(s.allTasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let fbTasks = (data?.prompts.isEmpty ?? true) ? fallbackTasks : []
+        let prompts = tl.prompts(forScope: scopeKey, fallbackTasks: fbTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, taskId: taskId, isProjectScoped: !projectSlug.isEmpty)
+        let sig = scopedTaskSig
         VStack(alignment: .leading, spacing: 0) {
             if let data, data.hasMore, data.nextBeforeAt > 0 {
                 Button { s.fetchPromptTimeline(projectSlug: projectSlug, taskId: taskId, beforeAt: data.nextBeforeAt) } label: {
@@ -486,7 +520,7 @@ struct PromptTimelineView: View {
             } else {
                 ForEach(Array(prompts.enumerated()), id: \.element.id) { idx, p in
                     if idx > 0 { Hair().opacity(0.75) }
-                    promptBlock(p)
+                    promptBlock(p, tasksById: tasksById, backedMap: backedMap)
                         .padding(.top, idx > 0 ? 18 : 4)
                         .padding(.bottom, 16)
                 }
@@ -525,11 +559,11 @@ struct PromptTimelineView: View {
         }
     }
 
-    @ViewBuilder private func promptDerivedTasks(_ tasks: [PromptTimelineTask]) -> some View {
+    @ViewBuilder private func promptDerivedTasks(_ tasks: [PromptTimelineTask], tasksById: [Int: TaskItem], backedMap: [Int: SubagentItem]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(tasks) { pt in
-                let m = liveTaskMeta(pt)
-                let live = s.allTasks.first { $0.id == pt.id }
+                let m = liveTaskMeta(pt, tasksById: tasksById, backedMap: backedMap)
+                let live = tasksById[pt.id]
                 let isDone = live.map(CalmRailModel.isTaskDone) ?? (pt.status == "done")
                 let isUnread = live.map(CalmRailModel.isTaskUnreadDone) ?? (isDone && pt.unread)
                 let ttl = CalmRailModel.cleanTitle(pt.title)
@@ -555,39 +589,11 @@ struct PromptTimelineView: View {
         }
     }
 
-    @ViewBuilder private func promptReplies(_ p: PromptTimelineItem) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(p.replies) { rep in
-                let repClean = PromptTimelineItem.cleanContent(rep.text, extractFollowup: false)
-                let rKey = "\(p.id):\(rep.id)"
-                let rOpen = expandedReplies.contains(rKey)
-                let needsClamp = repClean.text.count > 220 || repClean.text.components(separatedBy: "\n").count > 3
-                let ts = relTime(rep.at)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("Lead").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint)
-                        Spacer()
-                        if !ts.isEmpty { Text(ts).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
-                    }
-                    if !repClean.text.isEmpty {
-                        Text(Prose.inline(repClean.text)).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(rOpen ? nil : 3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                            .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir); return .handled })
-                        if needsClamp {
-                            Button(rOpen ? "Show less" : "Show more") { if rOpen { expandedReplies.remove(rKey) } else { expandedReplies.insert(rKey) } }
-                                .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                        }
-                    }
-                    imageStrip(repClean.attachments.filter(\.isImage))
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func promptBlock(_ p: PromptTimelineItem) -> some View {
-        let isLive = !p.isOptimistic && p.tasks.contains { liveTaskMeta($0).glyph == .running }
+    @ViewBuilder private func promptBlock(_ p: PromptTimelineItem, tasksById: [Int: TaskItem], backedMap: [Int: SubagentItem]) -> some View {
+        let isLive = !p.isOptimistic && p.tasks.contains { liveTaskMeta($0, tasksById: tasksById, backedMap: backedMap).glyph == .running }
         let traceOpen = expandedTraces.contains(p.id)
         let cleaned = PromptTimelineItem.cleanContent(p.text, existingAttachments: p.attachments)
-        let fu = resolveFollowup(for: p, parsedTitle: cleaned.followupTitle)
+        let fu = resolveFollowup(for: p, parsedTitle: cleaned.followupTitle, tasksById: tasksById)
         let imgAtts = cleaned.attachments.filter(\.isImage)
         let fileAtts = cleaned.attachments.filter { !$0.isImage }
         let ownerRaw = p.isHandoff ? "" : PromptTimelineItem.ownerInlineRaw(text: p.text, attachments: p.attachments, followupTaskId: fu.id, followupTitle: fu.title)
@@ -625,8 +631,7 @@ struct PromptTimelineView: View {
                     OwnerInlineMessageView(raw: ownerRaw, taskId: fu.id, onOpenTask: onOpenTask)
                 }
             }
-            if !p.tasks.isEmpty { promptDerivedTasks(p.tasks) }
-            if !p.replies.isEmpty { promptReplies(p) }
+            if !p.tasks.isEmpty { promptDerivedTasks(p.tasks, tasksById: tasksById, backedMap: backedMap) }
             if p.traceSummary.hasTrace || isLive {
                 VStack(alignment: .leading, spacing: 6) {
                     Button {

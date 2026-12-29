@@ -73,70 +73,22 @@ extension IdeStore {
                 if wasPrefetch { pumpOutcomePrefetchQueue() }
             }
             guard let r = await api("GET", "/api/tasks/\(id)/outcome", timeout: 5, idempotent: true, silent: isPrefetch) as? [String: Any] else { fetchFailed = true; return }
-            let parseThread: ([[String: Any]]) -> [TaskThreadItem] = { arr in
-                arr.compactMap { m in
-                    let tid = (m["id"] as? NSNumber)?.intValue ?? 0
-                    guard tid > 0 else { return nil }
-                    return TaskThreadItem(
-                        id: tid,
-                        title: m["title"] as? String ?? "",
-                        status: m["status"] as? String ?? "",
-                        updated: (m["updated"] as? NSNumber)?.int64Value ?? 0,
-                        outcome: m["outcome"] as? String ?? ""
-                    )
-                }
-            }
+            let parseThread: ([[String: Any]]) -> [TaskThreadItem] = { $0.compactMap { m in
+                let tid = (m["id"] as? NSNumber)?.intValue ?? 0; guard tid > 0 else { return nil }
+                return TaskThreadItem(id: tid, title: m["title"] as? String ?? "", status: m["status"] as? String ?? "", updated: (m["updated"] as? NSNumber)?.int64Value ?? 0, outcome: m["outcome"] as? String ?? "")
+            } }
             let recalledRows: [TaskRecalledItem] = (r["recalled"] as? [[String: Any]] ?? []).map { m in
-                TaskRecalledItem(
-                    kind: m["kind"] as? String ?? "rule",
-                    itemId: (m["id"] as? NSNumber)?.intValue ?? 0,
-                    title: m["title"] as? String ?? "",
-                    detail: m["detail"] as? String ?? "",
-                    quote: m["quote"] as? String ?? "",
-                    defaultAction: m["default_action"] as? String ?? "",
-                    changedTo: m["changed_to"] as? String ?? "",
-                    createdAt: (m["created_at"] as? NSNumber)?.int64Value ?? 0,
-                    source: m["source"] as? String ?? "recalled"
-                )
+                TaskRecalledItem(kind: m["kind"] as? String ?? "rule", itemId: (m["id"] as? NSNumber)?.intValue ?? 0, title: m["title"] as? String ?? "", detail: m["detail"] as? String ?? "", quote: m["quote"] as? String ?? "", defaultAction: m["default_action"] as? String ?? "", changedTo: m["changed_to"] as? String ?? "", createdAt: (m["created_at"] as? NSNumber)?.int64Value ?? 0, source: m["source"] as? String ?? "recalled")
             }
+            let stringify: (Any?) -> String = { ($0 as? Bool).map { $0 ? "true" : "false" } ?? ($0 as? NSNumber)?.stringValue ?? ($0 as? String ?? "") }
             let controlRows: [TaskSettingControl] = (r["controls"] as? [[String: Any]] ?? []).map { m in
-                let tv = m["target_value"]
-                let uv = m["undo_value"]
-                let cur = m["current"]
-                let stringify: (Any?) -> String = { v in
-                    if let b = v as? Bool { return b ? "true" : "false" }
-                    if let n = v as? NSNumber { return n.stringValue }
-                    return v as? String ?? ""
-                }
-                let extraStr: String = {
-                    if let e = m["extra"] as? [String: Any], !e.isEmpty, let s = safeJSONString(e) { return s }
-                    return ""
-                }()
-                return TaskSettingControl(
-                    key: m["key"] as? String ?? "",
-                    title: m["title"] as? String ?? "",
-                    detail: m["detail"] as? String ?? "",
-                    consequence: m["consequence"] as? String ?? "",
-                    section: m["section"] as? String ?? "general",
-                    kind: m["kind"] as? String ?? "toggle",
-                    currentText: stringify(cur),
-                    targetValue: stringify(tv),
-                    undoValue: stringify(uv),
-                    active: (m["active"] as? Bool) ?? false,
-                    buttonLabel: m["button_label"] as? String ?? "Apply",
-                    extraJson: extraStr
-                )
+                let extraStr = (m["extra"] as? [String: Any]).flatMap { !$0.isEmpty ? safeJSONString($0) : nil } ?? ""
+                return TaskSettingControl(key: m["key"] as? String ?? "", title: m["title"] as? String ?? "", detail: m["detail"] as? String ?? "", consequence: m["consequence"] as? String ?? "", section: m["section"] as? String ?? "general", kind: m["kind"] as? String ?? "toggle", currentText: stringify(m["current"]), targetValue: stringify(m["target_value"]), undoValue: stringify(m["undo_value"]), active: (m["active"] as? Bool) ?? false, buttonLabel: m["button_label"] as? String ?? "Apply", extraJson: extraStr)
             }
             let stepRows: [TaskLogStep] = (r["steps"] as? [[String: Any]] ?? []).map { m in
-                TaskLogStep(
-                    id: (m["id"] as? NSNumber)?.intValue ?? 0, at: (m["at"] as? NSNumber)?.int64Value ?? 0,
-                    who: m["who"] as? String ?? "tool", text: m["text"] as? String ?? "",
-                    subagentName: m["subagent_name"] as? String ?? "", source: m["source"] as? String ?? "",
-                    filePath: m["file_path"] as? String ?? m["path"] as? String ?? "",
-                    diff: m["diff"] as? String ?? m["patch"] as? String ?? "",
-                    added: (m["added"] as? NSNumber)?.intValue ?? 0, removed: (m["removed"] as? NSNumber)?.intValue ?? 0
-                )
+                TaskLogStep(id: (m["id"] as? NSNumber)?.intValue ?? 0, at: (m["at"] as? NSNumber)?.int64Value ?? 0, who: m["who"] as? String ?? "tool", text: m["text"] as? String ?? "", subagentName: m["subagent_name"] as? String ?? "", source: m["source"] as? String ?? "", filePath: m["file_path"] as? String ?? m["path"] as? String ?? "", diff: m["diff"] as? String ?? m["patch"] as? String ?? "", added: (m["added"] as? NSNumber)?.intValue ?? 0, removed: (m["removed"] as? NSNumber)?.intValue ?? 0)
             }
+            OwnerTaskOutcomeCache.update(taskId: id, from: r)
             taskOutcomes[id] = TaskOutcomeDetail(
                 id: id,
                 title: r["title"] as? String ?? "",
@@ -544,32 +496,8 @@ extension IdeStore {
         else { AntigravityBridge.markInboxDirty(agentName: agent) }
         return ok
     }
-    nonisolated static func newSessionRequestBody(
-        prompt: String,
-        project: String,
-        folder: String,
-        provider: String,
-        model: String,
-        effort: String,
-        mode: String,
-        onMac: Bool,
-        workspaceTransferred: Bool,
-        clientMsgId: String,
-        auditPlan: [String: Any]? = nil
-    ) -> [String: Any] {
-        var sb: [String: Any] = [
-            "prompt": prompt,
-            "folder": folder,
-            "project": project,
-            "provider": provider,
-            "model": model,
-            "effort": effort,
-            "node": "mac",
-            "edit_on_device": onMac,
-            "workspace_transferred": workspaceTransferred,
-            "nodes": onMac ? ["vm", "mac"] : ["vm"],
-            "client_msg_id": clientMsgId,
-        ]
+    nonisolated static func newSessionRequestBody(prompt: String, project: String, folder: String, provider: String, model: String, effort: String, mode: String, onMac: Bool, workspaceTransferred: Bool, clientMsgId: String, auditPlan: [String: Any]? = nil) -> [String: Any] {
+        var sb: [String: Any] = ["prompt": prompt, "folder": folder, "project": project, "provider": provider, "model": model, "effort": effort, "node": "mac", "edit_on_device": onMac, "workspace_transferred": workspaceTransferred, "nodes": onMac ? ["vm", "mac"] : ["vm"], "client_msg_id": clientMsgId]
         if mode == "plan" { sb["mode"] = "plan" }
         if let auditPlan { sb["audit_plan"] = auditPlan }
         return sb
@@ -800,42 +728,22 @@ extension IdeStore {
     func setIndexLifeContinuous(_ enabled: Bool) {
         Task { _ = await api("POST", "/api/index-life/config", body: ["enabled": enabled]); refreshState() }
     }
+    private var macPasswordKeychainQuery: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.personal-agent.authentication", kSecAttrAccount as String: "mac"] }
     func refreshMacPasswordStatus() {
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.personal-agent.authentication",
-            kSecAttrAccount as String: "mac",
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        var q = macPasswordKeychainQuery; q[kSecMatchLimit as String] = kSecMatchLimitOne
         let saved = SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
         if saved != macPasswordSaved { macPasswordSaved = saved }
     }
     func saveMacPassword(_ pw: String) -> Bool {
-        let data = Data(pw.utf8)
-        guard !data.isEmpty else { return false }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.personal-agent.authentication",
-            kSecAttrAccount as String: "mac",
-        ]
+        let data = Data(pw.utf8); guard !data.isEmpty else { return false }
+        let query = macPasswordKeychainQuery
         var st = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if st == errSecItemNotFound {
-            var add = query; add[kSecValueData as String] = data
-            st = SecItemAdd(add as CFDictionary, nil)
-        }
+        if st == errSecItemNotFound { var add = query; add[kSecValueData as String] = data; st = SecItemAdd(add as CFDictionary, nil) }
         refreshMacPasswordStatus()
         if st == errSecSuccess { flash("Saved Mac password in Keychain."); return true }
         flash("Couldn’t save Mac password (status \(st))."); return false
     }
-    func deleteMacPassword() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.personal-agent.authentication",
-            kSecAttrAccount as String: "mac",
-        ]
-        _ = SecItemDelete(query as CFDictionary)
-        refreshMacPasswordStatus(); flash("Removed Mac password from Keychain.")
-    }
+    func deleteMacPassword() { _ = SecItemDelete(macPasswordKeychainQuery as CFDictionary); refreshMacPasswordStatus(); flash("Removed Mac password from Keychain.") }
     func addCredential(site: String, username: String, password: String) async -> Bool {
         guard await api("POST", "/api/credentials", body: ["site": site, "username": username, "password": password]) != nil else { return false }
         flash("Saved login for \(site)")
@@ -1003,43 +911,26 @@ extension IdeStore {
         return slug.addingPercentEncoding(withAllowedCharacters: allowed) ?? slug
     }
     func archiveProject(slug: String, title: String = "", hasTasks: Bool = false, confirm: Bool = true) {
-        let rawSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawSlug.isEmpty else { return }
+        let rawSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines); guard !rawSlug.isEmpty else { return }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = cleanTitle.isEmpty ? CalmRailModel.projectLabel(for: rawSlug, projects: projects) : cleanTitle
-        if hasTasks && confirm {
-            pendingArchiveProject = (rawSlug, label, hasTasks)
-            return
-        }
+        if hasTasks && confirm { pendingArchiveProject = (rawSlug, label, hasTasks); return }
         pendingArchiveProject = nil
-        let prevProjects = projects
-        let canon = CalmRailModel.canonicalProjectSlug(rawSlug, projects: prevProjects)
+        let projIdx = FastProjectIndex(projects: projects), canon = projIdx.canonicalSlug(rawSlug)
         let matchesProject: (String) -> Bool = { candidate in
-            let c = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !c.isEmpty else { return false }
+            let c = candidate.trimmingCharacters(in: .whitespacesAndNewlines); guard !c.isEmpty else { return false }
             if c.caseInsensitiveCompare(rawSlug) == .orderedSame || c.caseInsensitiveCompare(canon) == .orderedSame { return true }
-            let resolved = CalmRailModel.canonicalProjectSlug(c, projects: prevProjects)
+            let resolved = projIdx.canonicalSlug(c)
             return !resolved.isEmpty && (resolved.caseInsensitiveCompare(rawSlug) == .orderedSame || resolved.caseInsensitiveCompare(canon) == .orderedSame)
         }
-        let viewingArchived = matchesProject(selectedProject)
-            || (loadedTask.map { matchesProject($0.project) } ?? false)
-            || (task.map { matchesProject($0.project) } ?? false)
+        let viewingArchived = matchesProject(selectedProject) || (loadedTask.map { matchesProject($0.project) } ?? false) || (task.map { matchesProject($0.project) } ?? false)
         projects.removeAll { $0.slug.caseInsensitiveCompare(rawSlug) == .orderedSame || $0.slug.caseInsensitiveCompare(canon) == .orderedSame }
         tasks.removeAll { matchesProject($0.project) }
-        if viewingArchived {
-            loadedTask = nil
-            selectedProject = ""
-            openHive()
-        }
-        lastArchivedProjectSlug = canon.isEmpty ? rawSlug : canon
-        archivedProjectSeq += 1
-        flash("Archived \(label).")
+        if viewingArchived { loadedTask = nil; selectedProject = ""; openHive() }
+        lastArchivedProjectSlug = canon.isEmpty ? rawSlug : canon; archivedProjectSeq += 1; flash("Archived \(label).")
         guard syncSelection else { return }
         let enc = Self.encodedProjectSlugPathSegment(rawSlug)
-        Task {
-            _ = await api("POST", "/api/projects/\(enc)/archive", body: ["slug": rawSlug])
-            refreshState()
-        }
+        Task { _ = await api("POST", "/api/projects/\(enc)/archive", body: ["slug": rawSlug]); refreshState() }
     }
     func rebindSessionFolder(_ t: TaskItem) {
         guard t.id > 0 else { return }
@@ -1412,44 +1303,52 @@ extension IdeStore {
             }
         }
     }
+    func completeOwnerTask(_ item: TaskItem, note: String = "", onDone: ((Bool) -> Void)? = nil) {
+        guard item.id > 0 else { onDone?(false); return }
+        let clean = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let res = await api("POST", "/api/tasks/\(item.id)/complete", body: clean.isEmpty ? [:] : ["outcome": clean], timeout: 20, idempotent: true) as? [String: Any]
+            let ok = res != nil && (res?["ok"] as? Bool != false)
+            let unblocked = (res?["unblocked"] as? [Any])?.count ?? 0
+            flash(ok ? (unblocked > 0 ? "Marked done — unblocked \(unblocked) \(unblocked == 1 ? "task" : "tasks")." : "Marked done.") : "Couldn’t complete task.")
+            refreshState(); fetchTaskOutcome(item.id, force: true); onDone?(ok)
+        }
+    }
+    func replyToOwnerTask(_ item: TaskItem, text: String, onDone: ((Bool) -> Void)? = nil) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard item.id > 0, !clean.isEmpty else { onDone?(false); return }
+        let projIdx = FastProjectIndex(projects: projects), canon = projIdx.canonicalSlug(item.project)
+        let leadTaskId = item.agentId > 0 ? item.id : (projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame })?.leadTaskId ?? 0)
+        let targetId = leadTaskId > 0 ? leadTaskId : item.id, cmid = UUID().uuidString
+        var body: [String: Any] = ["text": clean, "client_msg_id": cmid]
+        if targetId != item.id { body["follows_up_task_id"] = item.id }
+        Task {
+            let ok = await api("POST", "/api/tasks/\(targetId)/message", body: body, timeout: 25, idempotent: true) != nil
+            flash(ok ? "Sent reply." : "Couldn’t send reply.")
+            refreshState(); fetchTaskOutcome(item.id, force: true); onDone?(ok)
+        }
+    }
     func markAllDoneTasksRead(projectSlug: String? = nil, agentId: Int? = nil, taskIds: [Int]? = nil, nowMs: Int64? = nil) {
+        let projIdx = FastProjectIndex(projects: projects)
         let cleanProj = (projectSlug ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let canonProj = cleanProj.isEmpty ? "" : CalmRailModel.canonicalProjectSlug(cleanProj, projects: projects)
-        let aid = agentId ?? 0
-        let idSet = taskIds.map { Set($0) }
-        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+        let canonProj = cleanProj.isEmpty ? "" : projIdx.canonicalSlug(cleanProj)
+        let aid = agentId ?? 0, idSet = taskIds.map { Set($0) }, wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
         var markedIds: [Int] = [], maxTs = now
         for i in tasks.indices {
-            let t = tasks[i]
-            guard t.status == "done", Self.isPanelTaskUnread(t) else { continue }
-            let matched: Bool = {
-                if let idSet, idSet.contains(t.id) { return true }
-                if idSet != nil && canonProj.isEmpty && aid <= 0 { return false }
-                if !canonProj.isEmpty && CalmRailModel.canonicalProjectSlug(t.project, projects: projects).caseInsensitiveCompare(canonProj) != .orderedSame { return false }
-                if aid > 0 && t.agentId != aid { return false }
-                return true
-            }()
+            let t = tasks[i]; guard t.status == "done", Self.isPanelTaskUnread(t) else { continue }
+            let matched = (idSet?.contains(t.id) == true) || ((idSet == nil || !canonProj.isEmpty || aid > 0) && (canonProj.isEmpty || projIdx.canonicalSlug(t.project).caseInsensitiveCompare(canonProj) == .orderedSame) && (aid <= 0 || t.agentId == aid))
             guard matched else { continue }
-            let ts = max(t.updated, now) > 0 ? max(t.updated, now) : max(wall, 1)
-            maxTs = max(maxTs, ts)
+            let ts = max(t.updated, now) > 0 ? max(t.updated, now) : max(wall, 1); maxTs = max(maxTs, ts)
             tasks[i].reviewedAt = ts; tasks[i].checkedAt = max(tasks[i].checkedAt, ts); tasks[i].unreadUpdates = 0
-            if loadedTask?.id == t.id {
-                loadedTask?.reviewedAt = ts; loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts); loadedTask?.unreadUpdates = 0
-            }
-            optimisticUnreadAt.removeValue(forKey: t.id)
-            optimisticReadAt[t.id] = (ts, wall)
-            markedIds.append(t.id)
+            if loadedTask?.id == t.id { loadedTask?.reviewedAt = ts; loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts); loadedTask?.unreadUpdates = 0 }
+            optimisticUnreadAt.removeValue(forKey: t.id); optimisticReadAt[t.id] = (ts, wall); markedIds.append(t.id)
         }
         if !canonProj.isEmpty {
-            for i in projects.indices where projects[i].slug.caseInsensitiveCompare(canonProj) == .orderedSame {
-                if aid <= 0 || projects[i].leadAgentId == aid {
-                    projects[i].unreadDoneCount = 0
-                    optimisticProjectReadAllAt[canonProj.lowercased()] = (maxTs, wall)
-                }
+            for i in projects.indices where projects[i].slug.caseInsensitiveCompare(canonProj) == .orderedSame && (aid <= 0 || projects[i].leadAgentId == aid) {
+                projects[i].unreadDoneCount = 0; optimisticProjectReadAllAt[canonProj.lowercased()] = (maxTs, wall)
             }
         } else if aid <= 0 && idSet == nil {
-            optimisticProjectReadAllAt["*"] = (maxTs, wall)
-            for i in projects.indices { projects[i].unreadDoneCount = 0 }
+            optimisticProjectReadAllAt["*"] = (maxTs, wall); for i in projects.indices { projects[i].unreadDoneCount = 0 }
         }
         guard syncSelection else { return }
         var body: [String: Any] = [:]
@@ -1463,9 +1362,7 @@ extension IdeStore {
                 let count = (res?["updated"] as? NSNumber)?.intValue ?? localCount
                 if count > 0 { flash("Marked \(count) completed \(count == 1 ? "task" : "tasks") read") }
             } else if !markedIds.isEmpty {
-                for tid in markedIds.prefix(60) {
-                    _ = await api("POST", "/api/tasks/\(tid)/review", body: ["reviewed": true], timeout: 10, idempotent: true, silent: true)
-                }
+                for tid in markedIds.prefix(60) { _ = await api("POST", "/api/tasks/\(tid)/review", body: ["reviewed": true], timeout: 10, idempotent: true, silent: true) }
                 flash("Marked \(localCount) completed \(localCount == 1 ? "task" : "tasks") read")
             }
             refreshState()

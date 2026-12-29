@@ -298,6 +298,11 @@ final class VoiceEngine: ObservableObject {
         let sampleCount, sampleRate: Int; let durationSeconds: Double; let peak: Int32; let rms: Double
         let activeSamples, speechFrames, maxSpeechRun: Int; let noiseFloorRms, p90FrameRms, maxFrameRms: Double
     }
+    struct InputDeviceInfo: Equatable, Sendable {
+        let id: AudioDeviceID; let name: String; let isVirtual, isMuted: Bool; let volume: Float?
+        var isZeroVolume: Bool { volume.map { $0 <= 0.005 } ?? false }
+    }
+    enum DeadMicDecision: Equatable { case ok, retry, fail }
     private nonisolated static let sharedWarm = WarmParakeetWorker()
     private nonisolated static let escapeSnapshotLock = NSLock()
     private nonisolated(unsafe) static var _immediateEscapeCancelActive = false
@@ -328,6 +333,7 @@ final class VoiceEngine: ObservableObject {
     private var speechTask: SFSpeechRecognitionTask?, speechFinish: (@MainActor (String?) -> Void)?, activeTimeouts: [DispatchWorkItem] = []
     private var escLocalMon: Any?, escGlobalMon: Any?, escArmedAt: TimeInterval = 0, escArmedEventTimestamp: TimeInterval = -1, maxSessionPeakDB: Float = -160, minSessionAvgDB: Float = 0
     private var escClearTask: Task<Void, Never>?, installing = false, autoSubmitQuickBar = false, composerDraftKey: String? = nil
+    private(set) var noticeIsInputIssue = false
     private var stopping = false { didSet { syncEscapeState() } }
     var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
     var isActive: Bool { target != nil || phase != .idle }
@@ -355,11 +361,7 @@ final class VoiceEngine: ObservableObject {
     }
     private func scheduleTransientPhaseAutoReset() {
         statusDismissTask?.cancel(); statusDismissTask = nil
-        let delay: Double? = switch phase {
-        case .notice: 6.0
-        case .retry: 10.0
-        default: nil
-        }
+        let delay: Double? = switch phase { case .notice: noticeIsInputIssue ? 9.0 : 6.0; case .retry: 10.0; default: nil }
         guard let delay else { return }
         let gen = sessionGeneration
         statusDismissTask = Task { [weak self] in
@@ -450,27 +452,18 @@ final class VoiceEngine: ObservableObject {
     private func pruneOldRecordings(keeping: Set<String> = []) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: recordingsDir, includingPropertiesForKeys: nil) else { return }
-        let wavs = files.filter { $0.lastPathComponent.hasPrefix("rec-") && $0.pathExtension == "wav" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-        for old in wavs.dropFirst(25) where !keeping.contains(old.path) {
-            try? fm.removeItem(at: old)
-        }
+        let wavs = files.filter { $0.lastPathComponent.hasPrefix("rec-") && $0.pathExtension == "wav" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        for old in wavs.dropFirst(25) where !keeping.contains(old.path) { try? fm.removeItem(at: old) }
     }
 
     /// Detect if this running Hive.app bundle was replaced/unlinked on disk (which makes macOS `tccd` fail
     /// `proc_pidpath_audittoken` with ENOENT and causes CoreAudio to silently deliver all-zero mic audio).
     nonisolated static func isExecutableStaleOnDisk() -> Bool {
         var buf = [CChar](repeating: 0, count: 4096)
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let len = buf.withUnsafeMutableBytes { ptr -> Int32 in
-            guard let base = ptr.baseAddress else { return 0 }
-            return hiveProcPidPath(pid, base, UInt32(4095))
-        }
+        let len = buf.withUnsafeMutableBytes { $0.baseAddress.map { hiveProcPidPath(ProcessInfo.processInfo.processIdentifier, $0, 4095) } ?? 0 }
         guard len > 0 else { return true }
-        let livePath = String(cString: buf)
-        if !FileManager.default.fileExists(atPath: livePath) { return true }
-        if livePath.contains(".Hive.app.staging") || livePath.contains("/.Trash/") { return true }
-        return false
+        let p = String(cString: buf)
+        return !FileManager.default.fileExists(atPath: p) || p.contains(".Hive.app.staging") || p.contains("/.Trash/")
     }
 
     func relaunchInstalledApp() {
@@ -479,23 +472,14 @@ final class VoiceEngine: ObservableObject {
         p.arguments = ["-c", "nohup /bin/sh -c 'sleep 0.4; /usr/bin/open \"/Applications/Hive.app\"' </dev/null >/dev/null 2>&1 &"]
         try? p.run(); AppDelegate.quitCompletely()
     }
-
-    func recoverPendingOnLaunch() {
-        recoverPendingRecordingIfAny()
-    }
-
-    func warmup() {
-        if localReady { warm.warmup() }
-        recoverPendingRecordingIfAny()
-    }
+    func recoverPendingOnLaunch() { recoverPendingRecordingIfAny() }
+    func warmup() { if localReady { warm.warmup() }; recoverPendingRecordingIfAny() }
 
     private func recoverPendingRecordingIfAny() {
         let fm = FileManager.default
         var candidatePath: String?
         for marker in [recoveryMarkerURL, activeMarkerURL] {
-            if let p = try? String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
-                candidatePath = candidatePath ?? p
-            }
+            if let p = try? String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty { candidatePath = candidatePath ?? p }
             try? fm.removeItem(at: marker)
         }
         setDictatingLock(false)
@@ -507,14 +491,11 @@ final class VoiceEngine: ObservableObject {
             guard let self else { return }
             let words = (await self.runTranscription(wav: wav, stats: stats)).text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !words.isEmpty else { return }
-            self.lastTranscript = words
-            self.saveTranscript(words, target: .superwhisper)
-            let ok = self.copy(words)
+            self.lastTranscript = words; self.saveTranscript(words, target: .superwhisper)
+            let ok = self.copy(words), msg = ok ? "Recovered dictation (copied)" : "Recovered dictation (saved)"
             if self.target == nil {
-                self.target = .superwhisper
-                if self.pill == nil { self.pill = VoicePillPanel() }
-                self.pill?.show(for: .done(ok ? "Recovered dictation (copied)" : "Recovered dictation (saved)"))
-                self.finish(ok ? "Recovered dictation (copied)" : "Recovered dictation (saved)")
+                self.target = .superwhisper; if self.pill == nil { self.pill = VoicePillPanel() }
+                self.pill?.show(for: .done(msg)); self.finish(msg)
             }
         }
     }
@@ -572,7 +553,11 @@ final class VoiceEngine: ObservableObject {
             guard let wav else { self.resetToIdle(); return }
             let stats = await Self.loadWavAudioStats(wav)
             guard !Task.isCancelled, self.sessionGeneration == gen else { return }
-            if Self.isSilentAudio(stats) { self.handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: false, silent: true); return }
+            if Self.isSilentAudio(stats) {
+                let info: InputDeviceInfo? = (stats.peak == 0 && stats.sampleCount >= 16_000) ? await Task.detached(priority: .userInitiated) { Self.currentInputDeviceInfo() }.value : nil
+                guard !Task.isCancelled, self.sessionGeneration == gen else { return }
+                self.handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: false, silent: true, allowAlert: true, inputInfo: info); return
+            }
             if self.phase != .transcribing { self.phase = .transcribing }
             await self.transcribe(destination, wav: wav, generation: gen, stats: stats)
         }
@@ -587,7 +572,7 @@ final class VoiceEngine: ObservableObject {
     private func resetToIdle() {
         sessionGeneration &+= 1; statusDismissTask?.cancel(); statusDismissTask = nil; deliverTask?.cancel(); deliverTask = nil; stopping = false
         removeEscMonitors(); escClearTask?.cancel(); escClearTask = nil; escArmedUntil = nil; escArmedAt = 0; escArmedEventTimestamp = -1; autoSubmitQuickBar = false
-        meterTask?.cancel(); meterTask = nil; micLevel = 0; maxSessionPeakDB = -160; minSessionAvgDB = 0; activeWavURL = nil; composerDraftKey = nil
+        meterTask?.cancel(); meterTask = nil; micLevel = 0; maxSessionPeakDB = -160; minSessionAvgDB = 0; activeWavURL = nil; composerDraftKey = nil; noticeIsInputIssue = false
         try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false); target = nil; phase = .idle; pill?.hide()
         MacWakeWordListener.shared.resumeAfterDictation()
     }
@@ -598,20 +583,15 @@ final class VoiceEngine: ObservableObject {
     private func start(generation: UInt64) async {
         guard !Task.isCancelled, sessionGeneration == generation else { return }
         if Self.isExecutableStaleOnDisk() { phase = .relaunchNeeded; return }
-        let wakeWasActive = MacWakeWordListener.shared.active
-        MacWakeWordListener.shared.pauseForDictation()
-        if wakeWasActive {
+        if MacWakeWordListener.shared.pauseForDictation() {
             // Give CoreAudio a moment to finish releasing CADefaultDeviceAggregate before opening BuiltInMicrophoneDevice.
             try? await Task.sleep(for: .milliseconds(160)); guard !Task.isCancelled, sessionGeneration == generation else { return }
         }
         let store = IdeStore.shared
         // Fast path: start recording immediately using cached settings when local Parakeet is installed.
         var status = store.voiceSettings
-        if localReady, status.runOn != "vm" {
-            Task { _ = await store.loadVoiceSettings() }; warm.warmup()
-        } else {
-            status = await store.loadVoiceSettings(); guard !Task.isCancelled, sessionGeneration == generation else { return }
-        }
+        if localReady, status.runOn != "vm" { Task { _ = await store.loadVoiceSettings() }; warm.warmup() }
+        else { status = await store.loadVoiceSettings(); guard !Task.isCancelled, sessionGeneration == generation else { return } }
         settings = status
         guard let selected = status.route(local: localReady, server: store.node != nil) else {
             phase = installing ? .installing : .notice(status.runOn == "vm" ? "Server voice not set up" : "Voice model needed"); return
@@ -626,44 +606,102 @@ final class VoiceEngine: ObservableObject {
         guard !Task.isCancelled, sessionGeneration == generation else { return }
         guard allowed else { phase = .micDenied; return }
         try? FileManager.default.createDirectory(at: recordingsDir, withIntermediateDirectories: true)
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let wav = recordingsDir.appendingPathComponent("rec-\(nowMs).wav")
-        let format = [AVFormatIDKey: Int(kAudioFormatLinearPCM), AVSampleRateKey: 16000,
-                      AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16]
-        guard let mic = try? AVAudioRecorder(url: wav, settings: format), mic.prepareToRecord(), mic.record() else {
-            try? FileManager.default.removeItem(at: wav)
-            phase = .notice("Couldn’t start mic")
-            return
-        }
-        mic.isMeteringEnabled = true
-        recorder = mic
-        activeWavURL = wav
+        let wav = recordingsDir.appendingPathComponent("rec-\(Int64(Date().timeIntervalSince1970 * 1000)).wav")
+        guard let mic = makeRecorder(for: wav) else { try? FileManager.default.removeItem(at: wav); phase = .notice("Couldn’t start mic"); return }
+        recorder = mic; activeWavURL = wav; noticeIsInputIssue = false
         try? wav.path.write(to: activeMarkerURL, atomically: true, encoding: .utf8)
-        setDictatingLock(true)
-        pruneOldRecordings(keeping: [wav.path])
-        phase = .listening(Date())
-        startLiveMicWatchdog(mic: mic, wav: wav)
+        setDictatingLock(true); pruneOldRecordings(keeping: [wav.path]); phase = .listening(Date())
+        startLiveMicWatchdog(mic: mic, wav: wav, generation: generation)
     }
 
-    /// Live 200ms metering + 1.8s dead-mic watchdog: catches CoreAudio TCC silent-zero streams immediately.
-    private func startLiveMicWatchdog(mic: AVAudioRecorder, wav: URL) {
+    private func makeRecorder(for wav: URL) -> AVAudioRecorder? {
+        let fmt = [AVFormatIDKey: Int(kAudioFormatLinearPCM), AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16]
+        guard let mic = try? AVAudioRecorder(url: wav, settings: fmt), mic.prepareToRecord(), mic.record() else { return nil }
+        mic.isMeteringEnabled = true; return mic
+    }
+
+    nonisolated static func audioProp<T>(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, elem: AudioObjectPropertyElement = kAudioObjectPropertyElementMain, into val: inout T) -> Bool {
+        var a = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: elem), sz = UInt32(MemoryLayout<T>.size)
+        guard AudioObjectHasProperty(id, &a) else { return false }
+        return withUnsafeMutablePointer(to: &val) { AudioObjectGetPropertyData(id, &a, 0, nil, &sz, $0) == noErr }
+    }
+
+    nonisolated static func currentInputDeviceInfo() -> InputDeviceInfo? {
+        var defID = AudioDeviceID(0)
+        guard audioProp(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, into: &defID), defID != 0 else { return nil }
+        var nameRef: Unmanaged<CFString>?; let name = audioProp(defID, kAudioObjectPropertyName, into: &nameRef) ? (nameRef?.takeRetainedValue() as String? ?? "") : ""
+        var tr: UInt32 = 0; _ = audioProp(defID, kAudioDevicePropertyTransportType, into: &tr)
+        let isVirt = tr == kAudioDeviceTransportTypeVirtual || tr == kAudioDeviceTransportTypeAggregate
+        let inS = kAudioDevicePropertyScopeInput, main = kAudioObjectPropertyElementMain
+        var mVal: UInt32 = 0
+        let hasMute = audioProp(defID, kAudioDevicePropertyMute, scope: inS, elem: main, into: &mVal) || audioProp(defID, kAudioDevicePropertyMute, scope: inS, elem: 1, into: &mVal)
+        var vol: Float32 = -1
+        let hasVol = audioProp(defID, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope: inS, elem: main, into: &vol)
+            || audioProp(defID, kAudioDevicePropertyVolumeScalar, scope: inS, elem: main, into: &vol)
+            || audioProp(defID, kAudioDevicePropertyVolumeScalar, scope: inS, elem: 1, into: &vol)
+        return InputDeviceInfo(id: defID, name: name, isVirtual: isVirt, isMuted: hasMute && mVal != 0, volume: hasVol ? vol : nil)
+    }
+
+    nonisolated static func deadMicNotice(for info: InputDeviceInfo?) -> String {
+        guard let info, !info.name.isEmpty else { return "No audio from mic — check Input / Mic Settings" }
+        if info.isMuted || info.isZeroVolume { return "\(info.name) is muted (0% input)" }
+        return info.isVirtual ? "No audio from \(info.name) (virtual) — check Input / Mic Settings" : "No audio from \(info.name) — check Input / Mic Settings"
+    }
+
+    nonisolated static func deadMicWatchdogDecision(ticks: Int, retried: Bool, maxPeakDB: Float, wavPeak: Int32) -> DeadMicDecision {
+        guard maxPeakDB <= -115 && wavPeak == 0 else { return .ok }
+        if !retried && ticks == 5 { return .retry }
+        return (retried && ticks == 7) ? .fail : .ok
+    }
+
+    private static func playDeadMicAlert() { if NSSound(named: "Basso")?.play() != true { NSSound.beep() } }
+
+    private func failDeadMic(curMic: AVAudioRecorder?, inputInfo: InputDeviceInfo?) {
+        curMic?.stop(); if curMic == nil || recorder === curMic { recorder = nil }; micLevel = 0
+        try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false); Self.playDeadMicAlert()
+        if Self.isExecutableStaleOnDisk() { phase = .relaunchNeeded }
+        else { noticeIsInputIssue = true; phase = .notice(Self.deadMicNotice(for: inputInfo)) }
+    }
+
+    /// Live 200ms metering + dead-mic watchdog: auto-recovers once at 1.0s, alerts audibly + names input device if still dead at +1.4s.
+    private func startLiveMicWatchdog(mic: AVAudioRecorder, wav: URL, generation: UInt64) {
         meterTask?.cancel(); maxSessionPeakDB = -160; minSessionAvgDB = 0
         meterTask = Task { [weak self] in
-            var ticks = 0
+            var curMic = mic, curWav = wav, ticks = 0, retried = false
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(200))
-                guard !Task.isCancelled, let self, self.recorder === mic else { return }
-                mic.updateMeters()
-                let db = mic.peakPower(forChannel: 0), avg = mic.averagePower(forChannel: 0)
+                guard !Task.isCancelled, let self, self.sessionGeneration == generation, !self.stopping, self.recorder === curMic else { return }
+                curMic.updateMeters()
+                let db = curMic.peakPower(forChannel: 0), avg = curMic.averagePower(forChannel: 0)
                 if db > self.maxSessionPeakDB { self.maxSessionPeakDB = db }
                 if self.minSessionAvgDB >= 0 || avg < self.minSessionAvgDB { self.minSessionAvgDB = avg }
-                self.micLevel = max(0, min(1, (db + 60) / 55))
-                ticks += 1
-                if ticks == 9 && self.maxSessionPeakDB <= -115, Self.wavAudioStats(wavURL: wav).peak == 0 {
-                    mic.stop(); self.recorder = nil; self.micLevel = 0
-                    try? FileManager.default.removeItem(at: self.activeMarkerURL); self.setDictatingLock(false)
-                    self.phase = Self.isExecutableStaleOnDisk() ? .relaunchNeeded : .notice("Mic delivered silence — check Input / Mic Settings")
-                    return
+                self.micLevel = max(0, min(1, (db + 60) / 55)); ticks += 1
+                guard ((!retried && ticks == 5) || (retried && ticks == 7)), self.maxSessionPeakDB <= -115 else { continue }
+                if !retried && Self.isExecutableStaleOnDisk() { self.failDeadMic(curMic: curMic, inputInfo: nil); return }
+                switch Self.deadMicWatchdogDecision(ticks: ticks, retried: retried, maxPeakDB: self.maxSessionPeakDB, wavPeak: Self.wavAudioStats(wavURL: curWav).peak) {
+                case .ok: continue
+                case .retry:
+                    retried = true; ticks = 0; let prevWav = curWav
+                    curMic.stop(); if self.recorder === curMic { self.recorder = nil }
+                    _ = MacWakeWordListener.shared.pauseForDictation()
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled, self.sessionGeneration == generation, !self.stopping, self.isListening else { return }
+                    let nextWav = self.recordingsDir.appendingPathComponent("rec-\(Int64(Date().timeIntervalSince1970 * 1000)).wav")
+                    guard let nextMic = self.makeRecorder(for: nextWav) else {
+                        try? FileManager.default.removeItem(at: nextWav)
+                        let info = await Task.detached(priority: .userInitiated) { Self.currentInputDeviceInfo() }.value
+                        guard !Task.isCancelled, self.sessionGeneration == generation else { return }
+                        self.failDeadMic(curMic: nil, inputInfo: info); return
+                    }
+                    curMic = nextMic; curWav = nextWav; self.recorder = nextMic; self.activeWavURL = nextWav
+                    self.maxSessionPeakDB = -160; self.minSessionAvgDB = 0
+                    try? nextWav.path.write(to: self.activeMarkerURL, atomically: true, encoding: .utf8)
+                    if Self.wavAudioStats(wavURL: prevWav).peak == 0 { try? FileManager.default.removeItem(at: prevWav) }
+                case .fail:
+                    curMic.stop(); if self.recorder === curMic { self.recorder = nil }
+                    let info = await Task.detached(priority: .userInitiated) { Self.currentInputDeviceInfo() }.value
+                    guard !Task.isCancelled, self.sessionGeneration == generation else { return }
+                    self.failDeadMic(curMic: nil, inputInfo: info); return
                 }
             }
         }
@@ -852,13 +890,26 @@ final class VoiceEngine: ObservableObject {
         }
     }
 
-    private func handleEmptyTranscript(wav: URL, destination: Target, stats: AudioStats, failed: Bool, silent: Bool) {
+    private func handleEmptyTranscript(wav: URL, destination: Target, stats: AudioStats, failed: Bool, silent: Bool, allowAlert: Bool = false, inputInfo: InputDeviceInfo? = nil) {
         process = nil; try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false)
         if stats.peak == 0 && stats.sampleCount >= 16_000 {
-            phase = Self.isExecutableStaleOnDisk() ? .relaunchNeeded : .notice("Mic delivered digital silence — check Mic Settings"); return
+            if allowAlert { Self.playDeadMicAlert() }
+            if Self.isExecutableStaleOnDisk() { phase = .relaunchNeeded }
+            else {
+                noticeIsInputIssue = true; phase = .notice(Self.deadMicNotice(for: inputInfo))
+                if inputInfo == nil {
+                    let gen = sessionGeneration
+                    Task { [weak self] in
+                        let live = await Task.detached(priority: .utility) { Self.currentInputDeviceInfo() }.value
+                        guard let self, self.sessionGeneration == gen, case .notice = self.phase, self.noticeIsInputIssue else { return }
+                        self.phase = .notice(Self.deadMicNotice(for: live))
+                    }
+                }
+            }
+            return
         }
-        if !silent && failed && stats.sampleCount >= 9_600 { phase = .retry(wav, destination) }
-        else { if stats.sampleCount < 9_600 { try? FileManager.default.removeItem(at: wav) }; resetToIdle() }
+        if !silent && failed && (stats.sampleCount >= 9_600 || stats.durationSeconds >= 0.6) { phase = .retry(wav, destination) }
+        else { if stats.sampleCount < 9_600 && stats.durationSeconds < 0.6 { try? FileManager.default.removeItem(at: wav) }; resetToIdle() }
     }
 
     @discardableResult
@@ -884,7 +935,7 @@ final class VoiceEngine: ObservableObject {
         stopping = false; target = destination; activeWavURL = wav
         let stats = await Self.loadWavAudioStats(wav)
         guard !Task.isCancelled, sessionGeneration == gen else { return }
-        if Self.isSilentAudio(stats) { handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: false, silent: true); return }
+        if Self.isSilentAudio(stats) { handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: false, silent: true, allowAlert: false); return }
         phase = .transcribing
         let job: Task<Void, Never> = Task { [weak self] in _ = await self?.transcribe(destination, wav: wav, generation: gen, stats: stats, maxBudgetOverride: maxBudgetOverride, persistHistory: persistHistory, customBackend: backend) }
         work = job; await job.value
@@ -898,7 +949,7 @@ final class VoiceEngine: ObservableObject {
             stats = await Task.detached(priority: .userInitiated) { Self.wavAudioStats(wavURL: wav) }.value
             guard !Task.isCancelled, sessionGeneration == generation else { return }
         }
-        if Self.isSilentAudio(stats) { handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: false, silent: true); return }
+        if Self.isSilentAudio(stats) { handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: false, silent: true, allowAlert: customBackend == nil && persistHistory); return }
         let budget = max(0.05, maxBudgetOverride ?? Self.overallTranscriptionBudget(durationSeconds: stats.durationSeconds))
         final class TimeoutFlag: @unchecked Sendable { let lock = NSLock(); var fired = false; var didFire: Bool { lock.withLock { fired } }; func mark() { lock.withLock { fired = true } } }
         let tf = TimeoutFlag()
@@ -948,7 +999,12 @@ final class VoiceEngine: ObservableObject {
 
     func openMicSettings() {
         if target == .quickBar { QuickBar.shared.hide() } else { cancel() }
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(url) }
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
+    }
+    func openInputSettings() {
+        if target == .quickBar { QuickBar.shared.hide() } else { cancel() }
+        if let u = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension"), NSWorkspace.shared.open(u) { return }
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(u) }
     }
 
     func installLocal(for requested: Target? = nil) {
@@ -970,57 +1026,29 @@ final class VoiceEngine: ObservableObject {
     }
 
     private static func canPasteIntoFrontApp() -> Bool {
-        let sys = AXUIElementCreateSystemWide()
-        var raw: CFTypeRef?
-        if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
-           let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() {
+        func ax(_ el: AXUIElement, _ attr: String) -> CFTypeRef? { var v: CFTypeRef?; return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil }
+        if let raw = ax(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID() {
             let el = raw as! AXUIElement
-            var roleRef: CFTypeRef?
-            let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success ? roleRef as? String : nil) ?? ""
-            if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(role) { return true }
+            if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains((ax(el, kAXRoleAttribute) as? String) ?? "") { return true }
             var settable: DarwinBoolean = false
-            if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue { return true }
-            var editableRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &editableRef) == .success && editableRef != nil { return true }
+            if (AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue) || ax(el, "AXEditableAncestor") != nil { return true }
         }
         // Electron/Chromium/WebView apps (Antigravity, VS Code, Chrome) return -25204/-25212 for AX focused element,
         // so fall back to the frontmost app's Edit -> Paste (⌘V) menu state (enabled when pasteable, disabled on Finder/read-only pages).
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return true }
-        let appEl = AXUIElementCreateApplication(pid)
-        var mb: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &mb) == .success,
-              let mb, CFGetTypeID(mb) == AXUIElementGetTypeID() else { return true }
-        var menus: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(mb as! AXUIElement, kAXChildrenAttribute as CFString, &menus) == .success,
-              let bar = menus as? [AXUIElement] else { return true }
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let mb = ax(AXUIElementCreateApplication(pid), kAXMenuBarAttribute), CFGetTypeID(mb) == AXUIElementGetTypeID(),
+              let bar = ax(mb as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] else { return true }
         for m in bar {
-            var sub: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(m, kAXChildrenAttribute as CFString, &sub) == .success,
-                  let menu = (sub as? [AXUIElement])?.first else { continue }
-            var items: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute as CFString, &items) == .success,
-                  let arr = items as? [AXUIElement] else { continue }
-            for it in arr {
-                var cmd: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(it, kAXMenuItemCmdCharAttribute as CFString, &cmd) == .success,
-                      (cmd as? String)?.uppercased() == "V" else { continue }
-                var mods: CFTypeRef?
-                _ = AXUIElementCopyAttributeValue(it, kAXMenuItemCmdModifiersAttribute as CFString, &mods)
-                if ((mods as? Int) ?? 0) != 0 { continue }
-                var en: CFTypeRef?
-                if AXUIElementCopyAttributeValue(it, kAXEnabledAttribute as CFString, &en) == .success, let ok = en as? Bool {
-                    return ok
-                }
+            guard let menu = (ax(m, kAXChildrenAttribute) as? [AXUIElement])?.first, let arr = ax(menu, kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            for it in arr where (ax(it, kAXMenuItemCmdCharAttribute) as? String)?.uppercased() == "V" && ((ax(it, kAXMenuItemCmdModifiersAttribute) as? Int) ?? 0) == 0 {
+                if let ok = ax(it, kAXEnabledAttribute) as? Bool { return ok }
             }
         }
         return true
     }
 
     private func deliver(_ words: String) {
-        guard settings.autoPaste, AXIsProcessTrusted() else {
-            copyManually(words)
-            return
-        }
+        guard settings.autoPaste, AXIsProcessTrusted() else { copyManually(words); return }
         let board = NSPasteboard.general
         let saved: [NSPasteboardItem] = settings.copyClipboard ? [] : (board.pasteboardItems ?? []).map { item in
             let snap = NSPasteboardItem()
@@ -1029,28 +1057,20 @@ final class VoiceEngine: ObservableObject {
         }
         // Populate pasteboard first so macOS enables Edit -> Paste even if the clipboard started empty.
         guard copy(words) else { return }
-        guard Self.canPasteIntoFrontApp() else {
-            finish("Copied to clipboard")
-            return
-        }
+        guard Self.canPasteIntoFrontApp() else { finish("Copied to clipboard"); return }
         if !settings.copyClipboard {
             let count = board.changeCount
             // Keep transcript on clipboard for 15s (not 0.7s) so manual ⌘V always rescues it if an app drops synthetic paste.
             DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) {
-                guard board.changeCount == count else { return }
-                board.clearContents()
-                if !saved.isEmpty { board.writeObjects(saved) }
+                guard board.changeCount == count else { return }; board.clearContents(); if !saved.isEmpty { board.writeObjects(saved) }
             }
         }
-        let label = settings.copyClipboard ? "Pasted & copied" : "Pasted", gen = sessionGeneration
-        finish(label)
+        let gen = sessionGeneration; finish(settings.copyClipboard ? "Pasted & copied" : "Pasted")
         // Brief 45ms pasteboard settle so Chromium/Electron/Antigravity textboxes always read the new clipboard before ⌘V.
         deliverTask?.cancel()
         deliverTask = Task {
-            try? await Task.sleep(for: .milliseconds(45))
-            guard !Task.isCancelled, self.sessionGeneration == gen else { return }
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+            try? await Task.sleep(for: .milliseconds(45)); guard !Task.isCancelled, self.sessionGeneration == gen else { return }
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true), let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
                 down.flags = .maskCommand; up.flags = .maskCommand
                 down.post(tap: .cghidEventTap); try? await Task.sleep(for: .milliseconds(15)); up.post(tap: .cghidEventTap)
             }
@@ -1078,23 +1098,16 @@ final class VoiceEngine: ObservableObject {
 struct VoiceMic: View {
     let target: VoiceEngine.Target
     @ObservedObject private var voice = VoiceEngine.shared
-
     var body: some View {
         let active = voice.target == target
         if active && (voice.phase == .transcribing || voice.phase == .starting) {
             Button { voice.cancelTranscription() } label: { Spinner().frame(width: 30, height: 30).contentShape(Rectangle()) }
                 .buttonStyle(HandPlain()).handCursor().help("Cancel transcription (Esc)")
         } else {
-            let listening = active && isListening
-            IconButton(icon: listening ? "stop.circle.fill" : "mic", help: listening ? "Stop dictation" : "Dictate", on: listening) {
-                voice.toggle(target)
-            }.disabled(active && voice.phase == .installing)
+            let listening = active && voice.isListening
+            IconButton(icon: listening ? "stop.circle.fill" : "mic", help: listening ? "Stop dictation" : "Dictate", on: listening) { voice.toggle(target) }
+                .disabled(active && voice.phase == .installing)
         }
-    }
-
-    private var isListening: Bool {
-        if case .listening = voice.phase { return true }
-        return false
     }
 }
 
@@ -1162,12 +1175,13 @@ struct VoiceStatus: View {
                     Button("Relaunch") { voice.relaunchInstalledApp() }.foregroundStyle(Ink.honey).fixedSize()
                 case .notice(let note):
                     Text(note).foregroundStyle(Ink.muted)
-                    if !voice.localReady {
+                    if !voice.noticeIsInputIssue && !voice.localReady {
                         Button(pill ? "Download" : "Download (~640 MB)") { voice.installLocal() }
                             .help("Download local voice model (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
                     }
-                    Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
-                        .foregroundStyle(Ink.honey).fixedSize()
+                    Button(voice.noticeIsInputIssue ? (pill ? "Input Settings" : "Sound Input") : (pill ? "Settings" : "Voice Settings")) {
+                        if voice.noticeIsInputIssue { voice.openInputSettings() } else { voice.openSettings() }
+                    }.foregroundStyle(Ink.honey).fixedSize()
                 case .done(let label):
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
                     Text(label).fixedSize()
@@ -1242,6 +1256,7 @@ private final class VoicePillPanel: QuickBarPanel, VoiceOverlayExemptPanel {
         case .transcribing: NSSize(width: min(244, bounds.width - 32), height: 44)
         case .listening, .retry: NSSize(width: min(286, bounds.width - 32), height: 44)
         case .done(let label): NSSize(width: min(label.count > 20 ? 280 : 215, bounds.width - 32), height: 44)
+        case .notice(let note): NSSize(width: min(max(370, CGFloat(note.count) * 7.2 + 150), min(580, bounds.width - 32)), height: 46)
         default: NSSize(width: min(370, bounds.width - 32), height: 46)
         }
     }
@@ -1295,9 +1310,12 @@ final class MacWakeWordListener: ObservableObject {
         requestAndStart()
     }
 
-    func pauseForDictation() {
-        resumeWork?.cancel(); resumeWork = nil; guard enabled else { return }
-        pausedForDictation = true; stopEngine()
+    @discardableResult
+    func pauseForDictation() -> Bool {
+        resumeWork?.cancel(); resumeWork = nil
+        let hadAudio = active || tapInstalled || engine.isRunning
+        guard enabled || hadAudio else { return false }
+        pausedForDictation = true; stopEngine(); return hadAudio
     }
 
     func resumeAfterDictation() {
@@ -1345,33 +1363,29 @@ final class MacWakeWordListener: ObservableObject {
     private func stopEngine() {
         cancelTaskOnly(); configRestartWork?.cancel(); configRestartWork = nil
         if let obs = configObserver { NotificationCenter.default.removeObserver(obs); configObserver = nil }
+        let hadAudio = tapInstalled || engine.isRunning || active
         if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
-        if engine.isRunning { engine.stop() }; engine.reset(); active = false
+        if engine.isRunning { engine.stop() }
+        engine.reset(); if hadAudio { engine = AVAudioEngine() }
+        active = false
     }
 
     /// Avoid switching Bluetooth/AirPods headphones out of A2DP stereo into mono HFP call mode:
     /// when the system default input is Bluetooth, route wake-word listening to the Mac's built-in mic instead.
     private static func preferredBuiltInInputIfDefaultIsBluetooth() -> AudioDeviceID? {
-        var defID = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var defAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &defAddr, 0, nil, &size, &defID) == noErr, defID != 0 else { return nil }
-        var transport: UInt32 = 0
-        var tSize = UInt32(MemoryLayout<UInt32>.size)
-        var tAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(defID, &tAddr, 0, nil, &tSize, &transport) == noErr else { return nil }
-        guard transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else { return nil }
-        var devAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var listSize: UInt32 = 0
+        var defID = AudioDeviceID(0), transport: UInt32 = 0
+        guard VoiceEngine.audioProp(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, into: &defID), defID != 0,
+              VoiceEngine.audioProp(defID, kAudioDevicePropertyTransportType, into: &transport),
+              transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else { return nil }
+        var devAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain), listSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devAddr, 0, nil, &listSize) == noErr, listSize > 0 else { return nil }
         var devs = [AudioDeviceID](repeating: 0, count: Int(listSize) / MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devAddr, 0, nil, &listSize, &devs) == noErr else { return nil }
         for d in devs {
-            var dt: UInt32 = 0; var dts = UInt32(MemoryLayout<UInt32>.size)
-            guard AudioObjectGetPropertyData(d, &tAddr, 0, nil, &dts, &dt) == noErr, dt == kAudioDeviceTransportTypeBuiltIn else { continue }
-            var streamAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
-            var sSize: UInt32 = 0
-            if AudioObjectGetPropertyDataSize(d, &streamAddr, 0, nil, &sSize) == noErr, sSize > 0 { return d }
+            var dt: UInt32 = 0
+            guard VoiceEngine.audioProp(d, kAudioDevicePropertyTransportType, into: &dt), dt == kAudioDeviceTransportTypeBuiltIn else { continue }
+            var sAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain), sSize: UInt32 = 0
+            if AudioObjectGetPropertyDataSize(d, &sAddr, 0, nil, &sSize) == noErr, sSize > 0 { return d }
         }
         return nil
     }

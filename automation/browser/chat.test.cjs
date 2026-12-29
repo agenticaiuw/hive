@@ -339,7 +339,7 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
   const idxHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
   const appCss = fs.readFileSync(path.join(__dirname, '../../product-design/web/app.css'), 'utf8');
   assert.ok(idxHtml.includes('class="tab back-arrow"') && !idxHtml.includes('← Hive'), 'Session top-left must show a single back arrow instead of redundant Hive logo/text');
-  assert.ok(appCss.includes('.step-box { display:flex; flex-direction:column; gap:6px; padding:4px 0 4px 10px; margin-left:6px; border-left:2px solid var(--line); background:transparent; }'), 'Activity & logs expanded step details must sit flat on canvas without card boxes');
+  assert.ok(appCss.includes('.step-box { display:flex; flex-direction:column; gap:6px; padding:4px 0 4px 16px; margin-left:6px; background:transparent; }') && !/\.step-(?:box|detail)\b[^{]*\{[^}]*border-left\s*:\s*[1-9]/i.test(appCss), 'Activity & logs expanded step details must sit flat on canvas with zero left border');
   const vm = require('node:vm');
   const { queuedStripHtml, createReadAloudController } = await import('../../product-design/web/panels.js');
   const stopWsHtml = taskOutcomeWorkspaceHtml({ inspected: { id: 99, title: 'Refactor', status: 'done', updated: 100 }, det: { outcome: 'Done', updated: 100 }, ttsSpeaking: true, hasCanvas: false, kept: false, now: 120, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc });

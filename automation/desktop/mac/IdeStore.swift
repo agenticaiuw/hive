@@ -29,6 +29,9 @@ final class IdeStore: ObservableObject {
     @Published var objects: [ObjectItem] = []
     @Published var reconnecting = false
     @Published private var remoteSubagents: [SubagentItem] = []
+    let derivedCache = IdeDerivedCache()
+    @Published var olderDoneTasksByProject: [String: [TaskItem]] = [:]; @Published var loadingOlderDone: Set<String> = []; @Published var olderDoneHasMore: [String: Bool] = [:]
+    var olderDoneNextBefore: [String: Int64] = [:]; var olderDoneTotalByProject: [String: Int] = [:]
     func children(of parent: TaskItem) -> [TaskItem] {
         let ids = Set(tasks.lazy.filter { $0.groupKey == parent.groupKey }.map(\.id))
         return tasks.filter { $0.status != "dropped" && ids.contains($0.parentTaskId) }
@@ -41,20 +44,7 @@ final class IdeStore: ObservableObject {
               sub.needsKind != "parent", sub.needsKind != "harness" else { return sub }
         return SubagentItem(id: sub.id, kind: sub.kind, name: sub.name, status: sub.status, prompt: sub.prompt, summary: sub.summary, activity: sub.activity, device: sub.device, model: sub.model, effort: sub.effort, taskId: sub.taskId, updated: sub.updated, hasHistory: sub.hasHistory, needsKind: "paused", needsIsError: sub.needsIsError, why: sub.why, need: sub.need, humanRequired: false, hasPendingApproval: false, targetTaskIds: sub.targetTaskIds)
     }
-    var subagents: [SubagentItem] {
-        guard let task else { return SubagentItem.sorted(remoteSubagents.map(Self.sanitizedSubagent)) }
-        // Local transcripts skip the server chat response. The board still has the child tasks.
-        let known = Set(remoteSubagents.map(\.taskId))
-        return SubagentItem.sorted(remoteSubagents.map(Self.sanitizedSubagent) + children(of: task).filter { !known.contains($0.id) }.map {
-            let hasContext = !$0.why.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !$0.need.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.hasPendingApproval
-            let isEmptyPaused = $0.status == "needs" && !hasContext && !$0.effectiveNeedsIsError
-            return SubagentItem(["id":"task:\($0.id)", "kind":"child_task", "task_id":$0.id, "name":$0.title,
-                          "status":$0.status, "prompt":$0.quote, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel,
-                          "needs_kind":(isEmptyPaused && $0.needsKind.isEmpty) ? "paused" : $0.needsKind,
-                          "needs_is_error":$0.effectiveNeedsIsError, "why":$0.why, "need":$0.need,
-                          "human_required":($0.isOwnerWaitingTask && !isEmptyPaused)])
-        })
-    }
+    var subagents: [SubagentItem] { computeCachedSubagents(remote: remoteSubagents) }
     enum RightPanelTab: String, Equatable { case subagents, files, changes, browser, terminal }
     @Published var rightPanelOpen = false {
         didSet {
@@ -147,6 +137,9 @@ final class IdeStore: ObservableObject {
     @Published var draftFiles: [String: [URL]] = [:]
     var draftSaveTasks: [String: Task<Void, Never>] = [:]
     var suppressingDraftSave = false
+    @Published var draftSyncRev: Int = 0
+    var draftExternalSeq: Int = 0
+    var suppressingInputNotify = false
     var stateEtag = ""
     private var lastNowPublish: Date = .distantPast
     var kbViewTab = "people"
@@ -166,7 +159,7 @@ final class IdeStore: ObservableObject {
     @Published var buildChanges: [String] = []
     var attachedPath = ""
     var transferredWorkspaces: [String: String] = [:]
-    @Published var localSessions: [Int: LocalSession] = [:]
+    @Published var localSessions: [Int: LocalSession] = [:] { didSet { derivedCache.localRev &+= 1 } }
     var local: LocalSession? { selectedChat.flatMap { localSessions[$0] } }
     nonisolated static func isVmConnected(nodeServer: String, statusServer: String, serverOnline: Bool, nodes: [NodeItem], now: Int64) -> Bool {
         guard serverOnline else { return false }
@@ -193,10 +186,15 @@ final class IdeStore: ObservableObject {
     @Published var loadingQuotas = false
     @Published var activeAppSlug: String? = nil
     @Published var authCodes: [String: String] = [:]
-    @Published var input = "" {
+    var input = "" {
         didSet {
             guard !suppressingDraftSave, input != oldValue else { return }
             saveDraft(sessionDraftKey, input)
+            if !suppressingInputNotify {
+                let emptyFlip = input.isEmpty != oldValue.isEmpty
+                    || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if emptyFlip || Self.inlineTokenSignature(input) != Self.inlineTokenSignature(oldValue) { draftSyncRev &+= 1 }
+            }
         }
     }
     var draftDefaultsPersistWork: DispatchWorkItem?
@@ -371,42 +369,10 @@ final class IdeStore: ObservableObject {
             }
             draftFiles = restored
         }
-        suppressingDraftSave = true; input = uiDrafts[sessionDraftKey] ?? ""; suppressingDraftSave = false
+        suppressingDraftSave = true; suppressingInputNotify = true; input = uiDrafts[sessionDraftKey] ?? ""; suppressingInputNotify = false; suppressingDraftSave = false
         guard startPolling else { return }
         refreshMacUpdateAvailability()
         installPowerObservers()
-        Task {
-            if let resp = await api("GET", "/api/drafts?with_ts=1") as? [String: Any],
-               let remote = resp["drafts"] as? [String: String] {
-                let rTs = (resp["ts"] as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]
-                let rCleared = (resp["cleared"] as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]
-                for (k, v) in remote where !v.isEmpty { knownServerDraftKeys.insert(k) }
-                for (k, clearedAt) in rCleared {
-                    for ak in draftAliasKeys(for: k) where clearedAt > (uiDraftTimestamps[ak] ?? 0) {
-                        uiDrafts.removeValue(forKey: ak)
-                        uiDraftTimestamps[ak] = clearedAt
-                        if sessionDraftKey == ak && !input.isEmpty { loadActiveDraft() }
-                    }
-                }
-                for (k, v) in remote where !v.isEmpty {
-                    let aliases = draftAliasKeys(for: k)
-                    if aliases.contains(where: { !(uiDrafts[$0] ?? "").isEmpty }) { continue }
-                    let maxLocalTs = aliases.map { uiDraftTimestamps[$0] ?? 0 }.max() ?? 0
-                    let maxRemoteCleared = aliases.map { rCleared[$0] ?? 0 }.max() ?? 0
-                    let remoteTs = rTs[k] ?? 0
-                    if maxRemoteCleared > 0 && remoteTs <= maxRemoteCleared { continue }
-                    if maxLocalTs > 0 && remoteTs <= maxLocalTs { continue }
-                    uiDrafts[k] = v
-                    if remoteTs > 0 { uiDraftTimestamps[k] = remoteTs }
-                }
-                pruneStaleDraftAliases()
-                defaults.set(uiDrafts, forKey: "hive.ui_drafts")
-                defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-                if input.isEmpty, let restored = uiDrafts[sessionDraftKey], !restored.isEmpty {
-                    loadActiveDraft()
-                }
-            }
-        }
         Task {
             let revision = selectionRevision
             let response = await api("GET", "/api/memory?tier=profile&key=chat.selection") as? [String: Any]
@@ -504,6 +470,8 @@ final class IdeStore: ObservableObject {
         guard let n = node, let url = URL(string: n.base + path) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method; req.setValue("Bearer \(n.token)", forHTTPHeaderField: "Authorization")
+        req.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-Hive-Tz")
+        req.setValue("\(TimeZone.current.secondsFromGMT() / 60)", forHTTPHeaderField: "X-Hive-Tz-Offset")
         return req
     }
 
@@ -749,10 +717,9 @@ final class IdeStore: ObservableObject {
         let st = Self.config("status")
         stateFailures = ok ? 0 : stateFailures + 1
         if (stateFailures < 4) != serverOnline { serverOnline = stateFailures < 4 }
-        if ok && (!pendingViewState.isEmpty || !dirtyDraftKeys.isEmpty || DurableOutboxStore.shared.hasPending) {
+        if ok && (!pendingViewState.isEmpty || DurableOutboxStore.shared.hasPending) {
             Task {
                 await flushPendingViewState()
-                await flushDirtyDrafts()
                 await drainDurableOutbox()
             }
         }
@@ -842,13 +809,16 @@ final class IdeStore: ObservableObject {
             if !canon.isEmpty { optimisticProjectReadAllAt.removeValue(forKey: canon) }
             tasks[idx].reviewedAt = 0
             if !wasUnread { adjustProjectUnreadDoneCount(for: tasks[idx], delta: 1) }
-        }
+        } else { updateOlderDoneReadState(taskId: taskId, reviewedAt: 0) }
     }
     func markPanelTaskReadImmediately(_ taskId: Int, persist: Bool = true, nowMs: Int64? = nil) {
-        guard taskId > 0, let idx = tasks.firstIndex(where: { $0.id == taskId }), Self.isPanelTaskUnread(tasks[idx]) else { return }
-        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), srvBase = max(tasks[idx].updated, now), ts = srvBase > 0 ? srvBase : max(wall, 1)
-        tasks[idx].reviewedAt = ts; tasks[idx].checkedAt = max(tasks[idx].checkedAt, ts); tasks[idx].unreadUpdates = 0
-        adjustProjectUnreadDoneCount(for: tasks[idx], delta: -1)
+        guard taskId > 0 else { return }
+        let idx = tasks.firstIndex(where: { $0.id == taskId }), targetTask = idx.map { tasks[$0] } ?? olderDoneTask(id: taskId)
+        guard let targetTask, Self.isPanelTaskUnread(targetTask) else { return }
+        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), srvBase = max(targetTask.updated, now), ts = srvBase > 0 ? srvBase : max(wall, 1)
+        if let idx { tasks[idx].reviewedAt = ts; tasks[idx].checkedAt = max(tasks[idx].checkedAt, ts); tasks[idx].unreadUpdates = 0 }
+        else { updateOlderDoneReadState(taskId: taskId, reviewedAt: ts) }
+        adjustProjectUnreadDoneCount(for: targetTask, delta: -1)
         if loadedTask?.id == taskId { loadedTask?.reviewedAt = ts; loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts); loadedTask?.unreadUpdates = 0 }
         optimisticUnreadAt.removeValue(forKey: taskId); optimisticReadAt[taskId] = (ts, wall)
         guard persist, syncSelection else { return }
@@ -1438,9 +1408,9 @@ final class IdeStore: ObservableObject {
     }
 }
 extension IdeStore {
-    var allTasks: [TaskItem] { tasks + localSessions.values.map(\.task) }
+    var allTasks: [TaskItem] { cachedAllTasks }
     var sessions: [BoardSession] { BoardSession.grouped(allTasks) }
-    var task: TaskItem? { selectedChat.flatMap { id in localSessions[id]?.task ?? tasks.first { $0.id == id } ?? (loadedTask?.id == id ? loadedTask : nil) } }
+    var task: TaskItem? { selectedChat.flatMap { id in localSessions[id]?.task ?? tasks.first { $0.id == id } ?? (loadedTask?.id == id ? loadedTask : nil) ?? olderDoneTask(id: id) } }
     var inFolder: Bool { page == .chat && runTarget == "local" }
     var folderTitle: String { (activeCwd as NSString).lastPathComponent }
     var tccNotice: Bool { (tccStale || tccMissing) && !tccDismissed }

@@ -909,10 +909,10 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   assert.ok(!h1Unread.includes('data-v5-mark-all-read="1"'), 'Mark all read must stay hidden when fewer than 2 unread items exist');
   assert.ok(h1Unread.includes('data-v5-task-menu="601"') && h1Unread.includes('data-v5-task-menu="602"') && h1Unread.includes('data-v5-toggle-read="601"') && h1Unread.includes('>Mark read<') && h1Unread.includes('>Mark unread<') && !h1Unread.includes('data-v5-atfilt="unread"'), 'Done rows expose explicit Mark read/Mark unread hover toggle + ••• menu');
 
-  // 3. #4273 & #4274: Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
+  // 3. #4273/#4274/#4845: Direct 1-hop Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
   const tV3 = { id: 700, agent_id: 10, project: 'hive', title: 'Ship v3', status: 'done', mode: 'checklist', thread_root_id: 700, updated: now - 4000, reviewed_at: now - 3000 };
   const tV31 = { id: 701, agent_id: 10, project: 'hive', title: 'Ship v3.1', status: 'done', mode: 'checklist', follows_up_id: 700, thread_root_id: 700, updated: now - 3000, reviewed_at: now - 2000 };
-  const tV32 = { id: 702, agent_id: 10, project: 'hive', title: 'Ship v3.2', status: 'done', mode: 'checklist', follows_up_id: 701, thread_root_id: 700, updated: now - 2000, reviewed_at: 0 };
+  const tV32 = { id: 702, agent_id: 10, project: 'hive', title: 'Ship v3.2', status: 'done', mode: 'checklist', follows_up_id: 700, thread_root_id: 700, updated: now - 2000, reviewed_at: 0 };
   const threadsActive = groupFollowUpThreads([tV3, tV31, tV32]);
   assert.equal(threadsActive.length, 1);
   assert.equal(threadsActive[0].parent.id, 700);
