@@ -35,7 +35,7 @@ build_safari() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bid_prefix}.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive</string><key>CFBundleDisplayName</key><string>Hive</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>${sbld}</string><key>CFBundleShortVersionString</key><string>${sver}</string><key>MinimumOSVersion</key><string>18.0</string><key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
-  cp automation/browser/*.js automation/browser/*.html automation/browser/*.png product-design/web/chat.js product-design/inter.woff2 "$dest/"
+  cp automation/browser/*.js automation/browser/*.html automation/browser/*.png product-design/inter.woff2 "$dest/"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
 m = json.loads(Path('automation/browser/manifest.json').read_text())
@@ -58,7 +58,7 @@ build_appstore() {
   as_id=${HIVE_APPSTORE_BUNDLE_ID:-app.hive.ios}
   build=${HIVE_APPSTORE_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
   as_ver=${HIVE_APPSTORE_VERSION:-1.0.$build}
-  version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/p2p.rs 2>/dev/null || echo dev)
+  version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser cloud/p2p.rs 2>/dev/null || echo dev)
   if [ "$sim_mode" = 1 ]; then
     as_out=target/HiveAppStore-sim; sdk=iphonesimulator; target=arm64-apple-ios18.0-simulator; safari_mode=appstore-sim
   else
@@ -347,7 +347,7 @@ fi
 
 write_scheme
 project="-project automation/phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser product-design/web/chat.js cloud/p2p.rs 2>/dev/null || echo dev)
+version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser cloud/p2p.rs 2>/dev/null || echo dev)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
 dress() {

@@ -1,6 +1,6 @@
 // Toolbar popup: ask Hive about the current page, manage site rules, pair via HTTPS/HTTP, and open the dashboard.
 import { api, conf, directFetch, joinLocal, reconnectLocal, serverLabel } from './hive.js';
-import { MAX_ATTACHMENT, sendsOnEnter } from './chat.js';
+import { MAX_ATTACHMENT, sendsOnEnter } from './chat-utils.js';
 const $ = (id) => document.getElementById(id);
 const DRAFT_KEY = 'popupDraft', DRAFT_FILES_KEY = 'popupDraftFiles', LAST_ASK_KEY = 'popupLastAsk', MAX_DRAFT_BYTES = 2 * 1024 * 1024;
 

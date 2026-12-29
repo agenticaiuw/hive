@@ -1472,3 +1472,10 @@ test('Safari tab.id renumbering, shared-window active orphan adoption, durable i
     void reapForced;
   } finally { if (release) release(); hk.dispose(); }
 });
+
+test('chat-utils.js decouples popup.js from product-design/web/chat.js', async () => {
+  const { MAX_ATTACHMENT, sendsOnEnter } = await import('./chat-utils.js');
+  assert.equal(MAX_ATTACHMENT, 25 * 1024 * 1024);
+  assert.deepEqual([sendsOnEnter({ key: 'Enter' }), sendsOnEnter({ key: 'Enter', shiftKey: true }), sendsOnEnter({ key: 'Enter', isComposing: true }), sendsOnEnter({ key: 'a' })], [true, false, false, false]);
+  assert.ok(code('popup.js').includes("from './chat-utils.js'") && !code('popup.js').includes("from './chat.js'"));
+});

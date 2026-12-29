@@ -175,7 +175,7 @@ jobs:
             approved -t open --context context:primary-signature "$d" && xcrun stapler validate "$d"
           done
           rm -rf "$v" check.log
-      - run: cp product-design/web/chat.js product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md'
+      - run: cp product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'upload-guard.test.cjs' 'SPECS.md'
       - uses: actions/upload-artifact@v7
         with: { name: mac, path: out }
   windows:

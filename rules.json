@@ -47,7 +47,7 @@
       "summary": "Keep Hive's own app UI aligned with obsidian dark + crisp blue (#5B9BF8) and Inter tokens (scoped strictly to Hive's own UI, not user projects).",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift|automation/desktop/windows/*.cs"
+        "diff_glob": "product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift|automation/desktop/windows/*.cs"
       },
       "check": {
         "kind": "diff_ban",
@@ -109,7 +109,7 @@
       "summary": "Confirmation buttons must state their exact verb+target consequence, never bare OK/Confirm/Proceed.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/Approvals*.swift|automation/desktop/windows/*.cs|cloud/server/db/approvals.rs|product-design/web/*.{html,js}"
+        "diff_glob": "automation/desktop/mac/Approvals*.swift|automation/desktop/windows/*.cs|cloud/server/db/approvals.rs|product-design/web/*.{html,js}|product-design/app/src/**/*.{ts,svelte}"
       },
       "check": {
         "kind": "diff_ban",
@@ -125,7 +125,7 @@
       "summary": "Keep modules cohesive (<=1,500 LOC, warn >1,000 LOC) and never add lint or dead_code suppressions.",
       "when": {
         "events": ["pre_tool", "stop", "pre_commit", "ci"],
-        "diff_glob": "**/*.{rs,swift,cs,kt,js,mjs,cjs,ts,tsx,py}"
+        "diff_glob": "**/*.{rs,swift,cs,kt,js,mjs,cjs,ts,tsx,svelte,py}"
       },
       "check": {
         "kind": "file_budget",
@@ -155,7 +155,7 @@
       "summary": "Verify dark-mode luminance, Inter font, zero yellow accents, and zero overflow across mobile, tablet, and desktop viewports.",
       "when": {
         "events": ["stop", "ci"],
-        "diff_glob": "product-design/web/**/*.{html,css,js}|product-design/tokens.json"
+        "diff_glob": "product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|product-design/tokens.json"
       },
       "check": {
         "kind": "ui_dom",
@@ -330,7 +330,7 @@
       "summary": "Never render primitive default <details>/<summary> triangle markers (▸/▶) on buttons or disclosure controls in Hive UI.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/*.{html,css,js}|product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"
+        "diff_glob": "product-design/web/*.{html,css,js,ts,svelte}|product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|automation/desktop/mac/*.swift"
       },
       "check": {
         "kind": "diff_ban",
@@ -344,7 +344,7 @@
       "summary": "Maintain ONE canonical Unified Calm Rail UI (3 tabs: Not started, In progress, Done); never reintroduce Unread tab, View unread, Your tasks, or Classic/Focus layout toggles.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/calm-rail*.{html,js}|automation/desktop/mac/CalmRail*.swift"
+        "diff_glob": "product-design/web/calm-rail*.{html,js}|product-design/app/src/**/*.{ts,svelte}|automation/desktop/mac/CalmRail*.swift"
       },
       "check": {
         "kind": "diff_ban",
@@ -358,7 +358,7 @@
       "summary": "Keep Approval Cards minimal (no Always allow) and keep all file links inline inside Task Outcomes (no InteractiveDeliverablesBar).",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/*.swift|product-design/web/calm-rail*.js"
+        "diff_glob": "automation/desktop/mac/*.swift|product-design/web/calm-rail*.js|product-design/app/src/**/*.{ts,svelte}"
       },
       "check": {
         "kind": "diff_ban",
