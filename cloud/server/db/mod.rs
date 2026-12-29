@@ -185,17 +185,18 @@ pub(crate) const POST_ALTER_MIGRATIONS: &[&str] = &[
     "create index if not exists log_request_id on log(request_id, id)",
     "create index if not exists tasks_agent_id on tasks(agent_id, id)",
     "create index if not exists calls_at on calls(at)",
-    "create table if not exists immune_meta_classes(id integer primary key, slug text unique not null, title text not null, category text default '', root_invariant text not null default '', prevention_playbook text default '', recurrence_count integer default 0, member_count integer default 0, created integer not null default 0, updated integer not null default 0)",
-    "create table if not exists bug_class_links(bug_class_id integer primary key, meta_class_id integer default 0, origin_project text default '', promotion_stage text default 'prose', exposures integer default 0, catches integer default 0, false_positives integer default 0, recurrences integer default 0, precision_ema real default 1.0, last_triggered_at integer default 0, updated integer not null default 0)",
-    "create table if not exists immune_guards(id integer primary key, bug_class_id integer default 0, meta_class_id integer default 0, engine text not null default 'regex', scope text default '', path_glob text default '', tool_glob text default '', pattern text not null default '', fix_hint text default '', severity text not null default 'warn', stage text not null default 'shadow', enabled integer default 1, fp_count integer default 0, catch_count integer default 0, verified_clean_repos integer default 0, precision_ema real default 1.0, created integer not null default 0, updated integer not null default 0)",
-    "create table if not exists immune_events(id integer primary key, at integer not null default 0, bug_class_id integer default 0, meta_class_id integer default 0, guard_id integer default 0, harness text default '', session_key text default '', task_id integer default 0, event_kind text not null default 'injected', detail text default '')",
-    "create index if not exists immune_guards_active_scope on immune_guards(enabled, stage, scope)",
-    "create index if not exists bug_class_links_meta_stage on bug_class_links(meta_class_id, promotion_stage)",
-    "create index if not exists immune_events_meta_at on immune_events(meta_class_id, at desc)",
-    "create index if not exists immune_events_guard_at on immune_events(guard_id, at desc)",
+    "drop index if exists immune_guards_active_scope",
+    "drop index if exists bug_class_links_meta_stage",
+    "drop index if exists immune_events_meta_at",
+    "drop index if exists immune_events_guard_at",
+    "drop table if exists immune_events",
+    "drop table if exists immune_guards",
+    "drop table if exists bug_class_links",
+    "drop table if exists immune_meta_classes",
     "create table if not exists semantic_embeddings(entity_kind text not null, entity_id text not null, project text not null default '', content_hash text not null, model_id text not null, dims integer not null, scale real not null, vec_blob blob not null, updated_at integer not null default 0, primary key(entity_kind, entity_id))",
     "create index if not exists semantic_embeddings_kind_proj on semantic_embeddings(entity_kind, project, updated_at desc)",
     "create index if not exists semantic_embeddings_model_kind on semantic_embeddings(model_id, entity_kind)",
+    "delete from semantic_embeddings where entity_kind='bug_class' and entity_id like 'meta:%'",
 ];
 
 impl Db {
@@ -822,7 +823,6 @@ pub mod brief;
 pub mod builtin_apps;
 pub mod catchup_view;
 pub mod embeddings;
-pub mod immune;
 pub mod kb_view;
 pub mod manager;
 pub mod manager_autopsy;
@@ -931,19 +931,30 @@ mod tests {
                  create table rules(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
                  insert into projects(slug,title,updated) values('alpha-app','AlphaApp',1798000000000);
                  insert into requests(id,at,node,agent,text,context,status,reply) values(40,1795286527,'mac','','Legacy owner prompt','{\"project\":\"AlphaApp\"}','planned','');
-                 insert into tasks(id,request_id,project,title,quote,status,at,updated) values(10,40,'alpha-app','Legacy task','Legacy owner prompt','done',1795286527,1795286600);",
+                 insert into tasks(id,request_id,project,title,quote,status,at,updated) values(10,40,'alpha-app','Legacy task','Legacy owner prompt','done',1795286527,1795286600);
+                 create table immune_meta_classes(id integer primary key, slug text);
+                 create table bug_class_links(bug_class_id integer primary key, meta_class_id integer);
+                 create table immune_guards(id integer primary key, pattern text);
+                 create table immune_events(id integer primary key, guard_id integer);
+                 create index immune_guards_active_scope on immune_guards(id);
+                 create table semantic_embeddings(entity_kind text not null, entity_id text not null, project text not null default '', content_hash text not null, model_id text not null, dims integer not null, scale real not null, vec_blob blob not null, updated_at integer not null default 0, primary key(entity_kind, entity_id));
+                 insert into semantic_embeddings values('bug_class','meta:1','','h','m',4,1.0,x'00',1),('bug_class','obj:2','','h','m',4,1.0,x'00',1);",
             ).unwrap();
         }
         let db = Db::open(&db_path.to_string_lossy());
         let row = db.get("select at, project from requests where id=40", &[]).unwrap();
         assert_eq!(row["project"].as_str(), Some("alpha-app"));
         assert_eq!(row["at"].as_i64(), Some(1795286527000));
-        for idx in ["requests_project_at", "tasks_agent_thread", "requests_agent_id", "requests_at_id", "log_agent_who_id", "messages_kind_to_task", "messages_kind_from_task", "immune_guards_active_scope", "bug_class_links_meta_stage", "immune_events_meta_at", "immune_events_guard_at", "semantic_embeddings_kind_proj", "semantic_embeddings_model_kind"] {
+        for idx in ["requests_project_at", "tasks_agent_thread", "requests_agent_id", "requests_at_id", "log_agent_who_id", "messages_kind_to_task", "messages_kind_from_task", "semantic_embeddings_kind_proj", "semantic_embeddings_model_kind"] {
             assert!(db.get("select 1 from sqlite_master where type='index' and name=?", args!(idx)).is_some(), "missing post-ALTER index {idx}");
         }
-        for tbl in ["immune_meta_classes", "bug_class_links", "immune_guards", "immune_events", "semantic_embeddings"] {
-            assert!(db.get("select 1 from sqlite_master where type='table' and name=?", args!(tbl)).is_some(), "missing additive table {tbl}");
+        assert!(db.get("select 1 from sqlite_master where type='table' and name='semantic_embeddings'", &[]).is_some(), "missing semantic_embeddings");
+        for tbl in ["immune_meta_classes", "bug_class_links", "immune_guards", "immune_events"] {
+            assert!(db.get("select 1 from sqlite_master where type='table' and name=?", args!(tbl)).is_none(), "legacy table {tbl} should be dropped");
         }
+        assert!(db.get("select 1 from sqlite_master where type='index' and name='immune_guards_active_scope'", &[]).is_none());
+        assert!(db.get("select 1 from semantic_embeddings where entity_id='meta:1'", &[]).is_none());
+        assert!(db.get("select 1 from semantic_embeddings where entity_id='obj:2'", &[]).is_some());
         drop(db);
         // Re-opening after migration must remain idempotent.
         let db2 = Db::open(&db_path.to_string_lossy());

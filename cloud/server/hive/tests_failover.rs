@@ -711,17 +711,13 @@ fn restart_skips_delegated_owner_message_and_lead_yields_cleanly_to_running_suba
 }
 
 #[test]
-fn start_tasks_blocks_cross_project_global_css_bug_classes_and_unverified_immune_guards() {
+fn start_tasks_blocks_cross_project_global_css_bug_classes() {
     let hive = make_test_hive();
     let ts = now();
-    // Seed an unrelated global CSS bug_class and an unverified global immune_guard, plus a matching project bug_class.
+    // Seed an unrelated global CSS bug_class plus a matching project bug_class.
     let _ = crate::ops::put_object(&hive, &json!({
         "kind": "bug_class", "scope": "", "status": "open", "title": "Global CSS overflow pill class",
         "data": {"invariant": "Fix CSS overflow in web/app.css", "category": "ui", "detection_pattern": "overflow:hidden", "prevention_guard": "CSS test", "paths": ["web/app.css"], "applies_globally": true}
-    })).unwrap();
-    let _ = crate::ops::put_object(&hive, &json!({
-        "kind": "immune_guard", "scope": "", "status": "active", "title": "Unverified global guard",
-        "data": {"stage": "pre_tool", "mode": "block", "pattern": "render", "fix_hint": "unrelated", "fp_count": 1, "verified_clean_repos": 0}
     })).unwrap();
     let _ = crate::ops::put_object(&hive, &json!({
         "kind": "bug_class", "scope": "project:video-studio", "status": "open", "title": "Audio frame sync drift",
@@ -738,7 +734,6 @@ fn start_tasks_blocks_cross_project_global_css_bug_classes_and_unverified_immune
     let bcs = started["bug_classes"].as_array().cloned().unwrap_or_default();
     assert_eq!(bcs.len(), 1, "only project-matching bug class should attach: {started}");
     assert_eq!(bcs[0]["title"], json!("Audio frame sync drift"));
-    assert!(started.get("immune_guards").is_none(), "unverified global immune_guards must not leak into video task: {started}");
     assert!(serde_json::to_string(&bcs).unwrap().len() <= 1200);
 }
 

@@ -9,13 +9,41 @@ use std::collections::HashSet;
 
 impl Hive {
     pub(crate) fn augment_bug_class_schemas(tools: &mut [Value]) {
-        hive_protocol::rules::immune::augment_bug_class_schemas(tools);
+        hive_protocol::rules::augment_bug_class_schemas(tools);
     }
     pub(crate) fn validate_bug_class_pattern(raw: &str) -> Option<String> {
-        hive_protocol::rules::immune::validate_immune_pattern(raw).map(|(p, _)| p)
+        let t = raw.trim();
+        if t.len() < 5 || t.len() > 240 { return None; }
+        let body = t.strip_prefix("(?i)").unwrap_or(t).trim();
+        if body.len() < 5 || (body.chars().filter(|&c| c == ' ').count() >= 10 && !body.contains('|')) { return None; }
+        let branches: Vec<&str> = body.split('|').filter(|b| !b.trim().is_empty()).collect();
+        if branches.is_empty() || branches.len() > 12 { return None; }
+        let has_anchor = |b: &str| {
+            let stripped: String = b.chars().filter(|&x| !matches!(x, '*' | '?' | '^' | '$')).collect();
+            stripped.trim().len() >= 4
+                && stripped.split(|x: char| !x.is_alphanumeric() && x != '_').any(|w| {
+                    w.len() >= 4
+                        && !matches!(
+                            w.to_ascii_lowercase().as_str(),
+                            "error" | "errors" | "warning" | "todo" | "fixme" | "return" | "const"
+                                | "function" | "import" | "export" | "struct" | "class" | "async"
+                                | "await" | "true" | "false" | "null" | "none" | "self" | "this" | "string"
+                        )
+                })
+        };
+        branches.iter().all(|b| has_anchor(b)).then(|| t.to_string())
     }
     pub(crate) fn line_matches_bug_pattern(line: &str, pat: &str) -> bool {
-        hive_protocol::rules::immune::text_matches_pattern(line, pat, "")
+        let (ci, body) = pat.strip_prefix("(?i)").map_or((false, pat), |r| (true, r));
+        let hay = if ci { std::borrow::Cow::Owned(line.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(line) };
+        body.split('|').filter(|b| !b.is_empty()).any(|rb| {
+            let b = if ci { std::borrow::Cow::Owned(rb.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(rb) };
+            if !b.contains('*') { return hay.contains(b.as_ref()); }
+            let mut rest = hay.as_ref();
+            b.split('*').filter(|p| !p.is_empty()).all(|p| {
+                rest.find(p).is_some_and(|i| { rest = &rest[i + p.len()..]; true })
+            })
+        })
     }
     pub(crate) fn is_bug_fix_task_text(title: &str, quote: &str, outcome: &str) -> bool {
         if hive_protocol::rules::verifiers::detect_single_instance_defect(title, quote).is_some() { return true; }
@@ -128,12 +156,6 @@ impl Hive {
         let saved = match eid { Some(id) => ops::update_object(self, id, &pay)?, None => ops::put_object(self, &pay)? };
         let mut out = json!({"id":saved["id"],"scope":saved["scope"],"title":saved["title"],"deduplicated":eid.is_some(),"object":saved});
         let oid = out["id"].as_i64().unwrap_or(0);
-        if oid > 0 {
-            let imm = crate::db::immune::sync_bug_class_into_immune(self, oid, &s(&saved["title"]), &data, &eff_sc, &eff_cmd, origin_tid);
-            if imm["guard_id"].as_i64().unwrap_or(0) > 0 || imm["meta_class_id"].as_i64().unwrap_or(0) > 0 {
-                out["immune"] = imm;
-            }
-        }
         if auto_sweep && oid > 0 && (out["scope"] == "global" || glob) { let sw = self.sweep_sibling_projects_for_bug_class(oid, ctx_proj, ctx_dir); if sw["scanned_projects"].as_u64().unwrap_or(0) > 0 { out["sweep"] = sw; } }
         Ok(out)
     }
@@ -377,22 +399,20 @@ impl Hive {
         (!pl.is_empty() && sc.eq_ignore_ascii_case(&format!("project:{pl}")))
             || (!fc.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&fc, v) || (!pl.is_empty() && hive_protocol::infer_project(v).eq_ignore_ascii_case(&pl))))
     }
-    /// Strict domain-gated bug-class + immune selection for `start_tasks` & `spawn_subagent`:
-    /// never dumps unrelated cross-project `scope='global'` bug classes or unverified global `immune_guards`.
-    /// Caps combined output to `<= max_items` (2) and `<= max_bytes` (1200 bytes).
-    pub(crate) fn strict_domain_bug_classes_and_immune(
+    /// Strict domain-gated bug-class selection for `start_tasks` & `spawn_subagent`:
+    /// never dumps unrelated cross-project `scope='global'` bug classes.
+    /// Caps output to `<= max_items` (2) and `<= max_bytes` (1200 bytes).
+    pub(crate) fn strict_domain_bug_classes(
         &self,
         proj: &str,
         folder: &str,
         paths: &[String],
         ctx: &[String],
-        root_task: i64,
         max_items: usize,
         max_bytes: usize,
-    ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    ) -> Vec<Value> {
         let raw_bcs = self.matching_bug_classes_for_paths(proj, folder, paths, ctx, 8);
         let mut kept_bcs: Vec<Value> = Vec::new();
-        let mut kept_bc_ids: HashSet<i64> = HashSet::new();
         let mut used_bytes = 0usize;
         for bc in raw_bcs {
             if kept_bcs.len() >= max_items { break; }
@@ -414,59 +434,9 @@ impl Hive {
             if used_bytes + item_bytes > max_bytes && !kept_bcs.is_empty() { break; }
             if used_bytes + item_bytes > max_bytes { continue; }
             used_bytes += item_bytes;
-            if let Some(id) = bc["id"].as_i64().filter(|&n| n > 0) { kept_bc_ids.insert(id); }
             kept_bcs.push(compact);
         }
-        let norm_paths: Vec<String> = paths.iter().map(|p| hive_protocol::normalize_rel_path(p)).filter(|p| !p.is_empty()).collect();
-        let (raw_metas, raw_guards) = crate::db::immune::matching_immune_context(self, proj, folder, paths, ctx, "native", root_task, 4);
-        let mut kept_guards: Vec<Value> = Vec::new();
-        let mut linked_meta_ids: HashSet<i64> = HashSet::new();
-        for g in raw_guards {
-            if kept_guards.len() >= max_items { break; }
-            let verified_blocking = s(&g["stage"]) == "blocking"
-                && g["fp_count"].as_i64().unwrap_or(0) == 0
-                && g["verified_clean_repos"].as_i64().unwrap_or(0) >= 1;
-            if !verified_blocking { continue; }
-            let sc = s(&g["scope"]);
-            let pg = s(&g["path_glob"]);
-            let exact_scope = Self::scope_explicitly_matches_project(&sc, proj, folder);
-            let literal_path = !norm_paths.is_empty() && !pg.trim().is_empty() && pg.trim() != "*"
-                && norm_paths.iter().any(|p| hive_protocol::rules::glob_matches(&pg, p));
-            if !exact_scope && !literal_path { continue; }
-            let compact = json!({
-                "id": g["id"],
-                "title": short(&s(&g["title"]), 72),
-                "stage": g["stage"],
-                "scope": sc,
-                "fix_hint": short(&s(&g["fix_hint"]), 120),
-            });
-            let item_bytes = compact.to_string().len();
-            if used_bytes + item_bytes > max_bytes { break; }
-            used_bytes += item_bytes;
-            if let Some(mid) = g["meta_class_id"].as_i64().filter(|&n| n > 0) { linked_meta_ids.insert(mid); }
-            kept_guards.push(compact);
-        }
-        for &bid in &kept_bc_ids {
-            if let Some(mid) = self.db.get("select meta_class_id from bug_class_links where bug_class_id=? and meta_class_id>0", args!(bid)).and_then(|r| r["meta_class_id"].as_i64()) {
-                linked_meta_ids.insert(mid);
-            }
-        }
-        let mut kept_metas: Vec<Value> = Vec::new();
-        for m in raw_metas {
-            if kept_metas.len() >= max_items { break; }
-            let mid = m["id"].as_i64().unwrap_or(0);
-            if mid <= 0 || !linked_meta_ids.contains(&mid) { continue; }
-            let compact = json!({
-                "id": mid,
-                "title": short(&s(&m["title"]), 72),
-                "root_invariant": short(&s(&m["root_invariant"]), 140),
-            });
-            let item_bytes = compact.to_string().len();
-            if used_bytes + item_bytes > max_bytes { break; }
-            used_bytes += item_bytes;
-            kept_metas.push(compact);
-        }
-        (kept_bcs, kept_metas, kept_guards)
+        kept_bcs
     }
     pub(crate) fn attach_bug_classes_to_start_tasks(&self, agent: i64, root_task: i64, resp: &mut Value) {
         let Some(arr) = resp["started"].as_array() else { return };
@@ -489,10 +459,8 @@ impl Hive {
                 }
             }
         }
-        let (bc, imm_metas, imm_guards) = self.strict_domain_bug_classes_and_immune(&proj, &folder, &all_paths, &ctx, root_task, 2, 1200);
+        let bc = self.strict_domain_bug_classes(&proj, &folder, &all_paths, &ctx, 2, 1200);
         if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
-        if !imm_metas.is_empty() { resp["immune_meta_classes"] = json!(imm_metas); }
-        if !imm_guards.is_empty() { resp["immune_guards"] = json!(imm_guards); }
         let rats = self.collect_writes_rationale(agent, root_task, &proj, &folder, &writes);
         if !rats.is_empty() { resp["file_rationale"] = json!(rats); }
         self.attach_generalization_context(&proj, &folder, &pairs, resp);

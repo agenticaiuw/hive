@@ -1211,7 +1211,7 @@ impl Hive {
                 if !sub_paths.iter().any(|x| x == &p) { sub_paths.push(p); }
             }
         }
-        let (sub_bcs, sub_metas, sub_guards) = self.strict_domain_bug_classes_and_immune(&parent_proj, &folder_norm, &sub_paths, &[title.trim().to_string(), prompt.trim().to_string()], task, 2, 1200);
+        let sub_bcs = self.strict_domain_bug_classes(&parent_proj, &folder_norm, &sub_paths, &[title.trim().to_string(), prompt.trim().to_string()], 2, 1200);
         let mut eff_prompt = prompt.trim().to_string();
         if !sub_bcs.is_empty() {
             let lines: Vec<String> = sub_bcs.iter().map(|b| {
@@ -1220,13 +1220,6 @@ impl Hive {
                 format!("- {}: {}{gs}", short(&s(&b["title"]), 72), short(&s(&b["invariant"]), 160))
             }).collect();
             eff_prompt.push_str(&format!("\n\n[Inherited bug-class invariants for these files/scope:\n{}\n]", lines.join("\n")));
-        }
-        if !sub_metas.is_empty() || !sub_guards.is_empty() {
-            let mut ilines: Vec<String> = sub_metas.iter().map(|m| format!("- Meta-class {}: {}", short(&s(&m["title"]), 64), short(&s(&m["root_invariant"]), 120))).collect();
-            for g in sub_guards.iter().take(3) {
-                ilines.push(format!("- Active {} guard ({}): {}", s(&g["stage"]), short(&s(&g["title"]), 56), short(&s(&g["fix_hint"]), 100)));
-            }
-            eff_prompt.push_str(&format!("\n\n[Immune meta-classes & active guards:\n{}\n]", short(&ilines.join("\n"), 500)));
         }
         if sub_mode == "write" && Self::is_bug_fix_task_text(title.trim(), prompt.trim(), "") && !prompt.to_ascii_lowercase().contains("bug_class") {
             eff_prompt.push_str("\n\n[Bug-class gate: closing bug-fix target tasks with code edits requires `bug_class` (`title`, `invariant`, `category`, `detection_pattern` or `population_audit_cmd`, `prevention_guard`) or concrete `not_a_bug_class_reason` on `end_tasks(done=true)`.]");
@@ -1280,8 +1273,6 @@ impl Hive {
         };
         let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "mode": sub_mode, "writes": writes, "reads": reads, "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "backing_task_id": target_tasks.first().copied().unwrap_or(0), "active_subagents": new_active, "queued_subagents": new_queued, "active_writers": pools_after.running_writers, "active_readers": pools_after.running_readers, "max_writers": super::scheduler::MAX_CONCURRENT_WRITERS, "max_readers": super::scheduler::MAX_CONCURRENT_READERS, "max_concurrent": pool_cap, "file_rationale": sub_rats, "note": note});
         if !sub_bcs.is_empty() { resp["bug_classes"] = json!(sub_bcs); }
-        if !sub_metas.is_empty() { resp["immune_meta_classes"] = json!(sub_metas); }
-        if !sub_guards.is_empty() { resp["immune_guards"] = json!(sub_guards); }
         if !verify_cmd.is_empty() { resp["verify_cmd"] = json!(verify_cmd); }
         if !auto_deps.is_empty() { resp["auto_depends_on"] = json!(auto_deps); resp["auto_wired_reason"] = json!(format!("Overlapping footprint with {}", auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", "))); }
         if !s(&started["execution_target"]).is_empty() { resp["execution_target"] = started["execution_target"].clone(); }

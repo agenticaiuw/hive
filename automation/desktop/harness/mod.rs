@@ -47,7 +47,6 @@ pub(super) fn dirty_file_count(folder: &str) -> usize {
 }
 pub mod hook_state;
 mod approvals;
-mod immune;
 mod post_edit;
 mod retention;
 pub mod read_set;
@@ -67,11 +66,7 @@ pub mod connect {
         if Path::new("/Applications/Hive.app/Contents/MacOS/hive").exists() { return "/Applications/Hive.app/Contents/MacOS/hive".into(); }
         std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "hive".into())
     }
-    pub fn run(target: &str) -> Result<String, String> {
-        let mut out = connect_in(&home()?, &hive_bin(), target)?;
-        if let Some(msg) = super::immune::sync_workspace_guards_on_connect() { out.push('\n'); out.push_str(&msg); }
-        Ok(out)
-    }
+    pub fn run(target: &str) -> Result<String, String> { connect_in(&home()?, &hive_bin(), target) }
     pub fn auto() { if let Ok(h) = home() { auto_in(&h, &hive_bin()); } }
     pub fn detect_json() -> String { home().map(|h| serde_json::to_string(&detect_in(&h)).unwrap_or_else(|_| "[]".into())).unwrap_or_else(|_| "[]".into()) }
     fn auto_in(home: &Path, bin: &str) { for h in detect_in(home) { if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || !h["hooks"].as_bool().unwrap_or(false)) { if let Some(id) = h["id"].as_str() { let _ = connect_in(home, bin, id); } } } }
@@ -654,13 +649,6 @@ pub mod hook {
                     if let Ok(rid) = v.rule_id.trim_start_matches('R').parse::<i64>() { send_telemetry(hive, &[rid], "check", session, &v.message, false); }
                     return Some(deny_pretool(agy, format!("Blocked by compiled rule [{}]: {}", v.rule_id, v.message)));
                 }
-                if is_edit || !cmd_s.is_empty() {
-                    match super::immune::on_pre_tool(&state_path, hive, &mut seen, harness, session, &folder, &project, is_edit, target, &tname, cmd_s, &added_txt, PRETOOL_CACHE_TTL) {
-                        Err(msg) => return Some(deny_pretool(agy, msg)),
-                        Ok(Some(n)) => notes.push(n),
-                        Ok(None) => {}
-                    }
-                }
                 let (mut hits, mut rids, mut matched) = (Vec::new(), Vec::new(), match_jit_rules(rows, target, &tname, cmd_s, &dom_s));
                 if is_edit { matched.extend(hive_protocol::rules::workspace_pins(rows, if target.is_empty() { &folder } else { target }, "before_edit", "")); }
                 for r in matched {
@@ -691,7 +679,6 @@ pub mod hook {
             if ok && super::post_edit::is_post_edit_tool(&tname.to_ascii_lowercase()) {
                 let pe_files = super::post_edit::post_edit_paths(e, tname, &folder);
                 notes.extend(super::post_edit::check_edited_files(&folder, &pe_files));
-                notes.extend(super::immune::on_post_tool(&state_path, hive, harness, session, &folder, &project, &pe_files, PRETOOL_CACHE_TTL));
                 if !folder.is_empty() { let _ = crate::checkpoints::snapshot(Path::new(&folder), session, &format!("after {tname}")); }
             }
             return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
@@ -771,7 +758,15 @@ pub mod hook {
                         if !cviols.is_empty() { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Compiled Hive rule checks failed:\n{}\nFix before stopping.", cviols.iter().take(4).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n"))})); }
                     }
                 }
-                if let Some(msg) = super::immune::on_stop(&state_path, hive, harness, session, &folder, &project, &base_head, &touched, PRETOOL_CACHE_TTL) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); }
+                if !touched.is_empty() {
+                    let repo_dir = Path::new(&folder);
+                    let scoped: Vec<String> = touched.iter().map(|p| hive_protocol::rules::rationale::normalize_repo_rel(repo_dir, p)).filter(|p| !p.is_empty()).collect();
+                    let repo_viols = hive_protocol::rules::verifiers::check_repo_rules_json_scoped(repo_dir, &base_head, &scoped);
+                    if !repo_viols.is_empty() {
+                        let msg = repo_viols.iter().take(4).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
+                        return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Repo `rules.json` checks failed:\n{msg}\nFix before stopping.")}));
+                    }
+                }
                 if !touched.is_empty() { if let Some(msg) = bloat_report_scoped(&folder, &base_head, &[], &touched) { if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
                 if !touched.is_empty() { if let Some(w) = hive_protocol::rules::rationale::check_diff_reversal(Path::new(&folder), &touched, &base_head) { let msg = w.format_message(); if !seen.mark_once(&format!("diffrev:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
                 if let Some(reason) = super::post_edit::check_scoped_commit_stop(&state_path, session, &folder) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})); }
@@ -794,7 +789,6 @@ pub mod hook {
             if !delegated { if let Some(c) = conflict { return emit(agy, out_event, &c); } }
             let ss_prompt = e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim();
             let init_ids = inject_rules(&mut out, &raw_rs, ("session_start", &folder, ss_prompt, true), (reachable, hive, session), &mut seen, &[]);
-            if let Some(im) = super::immune::on_session_start(&state_path, hive, &mut seen, harness, session, &folder, &project, PRETOOL_CACHE_TTL) { out += &format!("{im}\n"); }
             let c = super::read_set::format_contracts(&rs_path, &folder, 900);
             if !c.is_empty() { out += &format!("{c}\n"); }
             if delegated {
@@ -1481,6 +1475,21 @@ pub mod hook {
             assert!(is_heavy_tool_or_cmd("bash", "swift build") && is_heavy_tool_or_cmd("run_command", "python3 scripts/train.py") && is_heavy_tool_or_cmd("spawn_subagent", "") && !is_heavy_tool_or_cmd("bash", "cat Cargo.toml"));
             let sub = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"sub-empty","rootConversationId":"t2-s","workspacePaths":[]}), "antigravity", "SessionStart", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
             assert!(sub.contains("R5 [folder:") && sub.contains("Scoped workspace rule") && rule_urls.borrow().last().is_some_and(|u| u.contains(&urlencode(&canonical_folder(&dir_s)))));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        #[test] fn stop_hook_blocks_repo_rules_json_violation_scoped() {
+            let dir = std::env::temp_dir().join(format!("hive-stop-rjson-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(dir.join("src")).unwrap();
+            let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
+            let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(a).status().unwrap().success());
+            std::fs::write(dir.join("rules.json"), r#"{"version":1,"rules":[{"id":"no-ban","severity":"block","summary":"No banned token","when":{"events":["stop"],"diff_glob":"**/*.rs"},"check":{"kind":"diff_ban","added_literals":["FORBIDDEN_TOKEN"]}}]}"#).unwrap();
+            std::fs::write(dir.join("src/a.rs"), "pub fn ok() {}\n").unwrap();
+            git(&["init", "-q"]); git(&["add", "."]); git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+            std::fs::write(dir.join("src/a.rs"), "pub fn ok() { let _ = \"FORBIDDEN_TOKEN\"; }\n").unwrap();
+            hook_state::record_touched(&seen.with_file_name("hook-state.json"), "rj-1", &[(dir.join("src/a.rs").to_string_lossy().into(), 1)]);
+            let hive = |_m: &str, _p: &str, _: Option<&Value>| Ok(json!([]));
+            let res = handle_with_seen(&json!({"hook_event_name":"Stop","session_id":"rj-1","cwd":&dir_s}), "claude", "Stop", &hive, Some(&seen)).unwrap();
+            assert!(res["decision"] == "block" && res["reason"].as_str().unwrap().contains("no-ban") && res["reason"].as_str().unwrap().contains("rules.json"));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

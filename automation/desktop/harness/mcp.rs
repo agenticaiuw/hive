@@ -75,7 +75,7 @@ pub(super) fn tools() -> Vec<Value> {
         tool("vitals", "Inspect live Hive system vitals across VM, Mac, DB, quotas, and cloud health (read-only).", json!({"refresh":{"type":"boolean","description":"Force fresh probe bypassing short server cache (default false)"}}), &[]),
         tool("reinstall", "Test, build, and restart Hive Server from any node.", json!({"pull":{"type":"boolean","description":"Pull origin/main before building when clean on main (default true)."}}), &[]),
     ];
-    hive_protocol::rules::immune::augment_bug_class_schemas(&mut out);
+    hive_protocol::rules::augment_bug_class_schemas(&mut out);
     out
 }
 

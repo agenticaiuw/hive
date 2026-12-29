@@ -1145,3 +1145,16 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
     assert!(idx.is_some(), "post-ALTER migration must create requests_project_at index on upgraded DB");
     std::fs::remove_dir_all(state_dir).ok();
 }
+
+#[test]
+fn retired_immune_endpoints_return_200_tombstones() {
+    let (hive, state) = test_hive("immune-tombstone", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let r_get = handle(&hive, req("GET", "/api/immune/bundle", &[("project", "hive")], &[("authorization", &auth)], &[], "127.0.0.1"));
+    let v_get: Value = serde_json::from_slice(&r_get.body).unwrap();
+    assert_eq!((r_get.status, v_get["guards"].clone(), v_get["retired"].as_bool()), (200, json!([]), Some(true)));
+    let r_post = handle(&hive, req("POST", "/api/immune/events", &[], &[("authorization", &auth)], br#"{"event_kind":"caught"}"#, "127.0.0.1"));
+    let v_post: Value = serde_json::from_slice(&r_post.body).unwrap();
+    assert_eq!((r_post.status, v_post["ok"].as_bool(), v_post["retired"].as_bool()), (200, Some(true), Some(true)));
+    std::fs::remove_dir_all(state).ok();
+}

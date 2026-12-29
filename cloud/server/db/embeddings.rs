@@ -467,15 +467,6 @@ pub fn index_object_row(db: &Db, row: &Value) {
     let _ = upsert_embedding(db, ENTITY_MEMORY, &eid, &proj, &text);
 }
 
-pub fn index_immune_meta_class(db: &Db, id: i64, title: &str, category: &str, root_invariant: &str, playbook: &str) {
-    if id <= 0 {
-        return;
-    }
-    let eid = format!("meta:{id}");
-    let text = format!("{title}. {root_invariant} {category} {playbook}");
-    let _ = upsert_embedding(db, ENTITY_BUG_CLASS, &eid, "", &text);
-}
-
 pub fn index_rule_row(db: &Db, row: &Value) {
     let id = row["id"].as_i64().unwrap_or(0);
     if id <= 0 {
@@ -647,7 +638,7 @@ pub fn backfill_selective_corpus(
         }
     }
 
-    // 2. bug_class: objects(kind='bug_class') + immune_meta_classes.
+    // 2. bug_class: objects(kind='bug_class').
     for r in db.all(
         "select id, scope, title, data_json from objects where kind='bug_class' and status not in ('deleted','archived') order by id desc limit 2000",
         &[],
@@ -661,16 +652,6 @@ pub fn backfill_selective_corpus(
         let layers = d["stack_layers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
         let text = format!("{}. {} {} {} {} {layers}", s(&r["title"]), s(&d["invariant"]), s(&d["category"]), s(&d["upstream_source"]), s(&d["prevention_guard"]));
         push_if_dirty(ENTITY_BUG_CLASS, format!("obj:{id}"), proj, text);
-    }
-    for m in db.all(
-        "select id, title, coalesce(category,'') as category, coalesce(root_invariant,'') as root_invariant, coalesce(prevention_playbook,'') as prevention_playbook from immune_meta_classes order by id desc limit 500",
-        &[],
-    ) {
-        let id = m["id"].as_i64().unwrap_or(0);
-        if id > 0 {
-            let text = format!("{}. {} {} {}", s(&m["title"]), s(&m["root_invariant"]), s(&m["category"]), s(&m["prevention_playbook"]));
-            push_if_dirty(ENTITY_BUG_CLASS, format!("meta:{id}"), String::new(), text);
-        }
     }
 
     // 3. memory: active memory rows + eligible structured knowledge objects.
@@ -742,7 +723,7 @@ pub fn backfill_selective_corpus(
         }
     }
 
-    // @synthesis: prioritize smallest high-leverage immune/rule corpora then round-robin interleave
+    // @synthesis: prioritize smallest high-leverage bug_class/rule corpora then round-robin interleave
     // memory, task_summary, and owner_prompt (newest first) so all 5 entity kinds become live-searchable
     // within seconds of startup without starving behind thousands of historical prompts.
     let mut queue: Vec<PendingEmbedItem> =
@@ -958,13 +939,6 @@ fn resolve_entity_preview(db: &Db, kind: &str, entity_id: &str) -> String {
         if let Ok(id) = id_s.parse::<i64>() {
             return db.get("select title, kind from objects where id=?", args!(id))
                 .map(|r| short(&format!("[{}] {}", s(&r["kind"]), s(&r["title"])), 180))
-                .unwrap_or_default();
-        }
-    }
-    if let Some(id_s) = entity_id.strip_prefix("meta:") {
-        if let Ok(id) = id_s.parse::<i64>() {
-            return db.get("select title, root_invariant from immune_meta_classes where id=?", args!(id))
-                .map(|r| short(&format!("{}: {}", s(&r["title"]), s(&r["root_invariant"])), 180))
                 .unwrap_or_default();
         }
     }

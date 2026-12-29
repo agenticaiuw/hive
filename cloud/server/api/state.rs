@@ -1298,8 +1298,6 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
         let (proj, folder) = hive.task_project_and_folder(ids[0]);
         let bc = hive.matching_bug_classes_for_project(&proj, &folder, &texts, 5);
         if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
-        let (imm_metas, _) = crate::db::immune::matching_immune_context(hive, &proj, &folder, &[], &texts, "external", ids[0], 3);
-        if !imm_metas.is_empty() { resp["immune_meta_classes"] = json!(imm_metas); }
         let pairs: Vec<(String, String)> = items.iter().filter_map(|it| { let t = s(&it["title"]); (!t.trim().is_empty()).then(|| (t, s(&it["quote"]))) }).collect();
         hive.attach_generalization_context(&proj, &folder, &pairs, &mut resp);
         Res::json(&resp)
@@ -1313,8 +1311,6 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
             let (proj, folder) = hive.task_project_and_folder(id);
             let bc = hive.matching_bug_classes_for_project(&proj, &folder, &texts, 5);
             if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
-            let (imm_metas, _) = crate::db::immune::matching_immune_context(hive, &proj, &folder, &[], &texts, "external", id, 3);
-            if !imm_metas.is_empty() { resp["immune_meta_classes"] = json!(imm_metas); }
             hive.attach_generalization_context(&proj, &folder, &[(s(&b["title"]), s(&b["quote"]))], &mut resp);
             resp
         }), 400)
@@ -1364,7 +1360,7 @@ pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {
             let item = &v["started"][0];
             hive.log(0, tid, 0, "tool-item", &json!({"tool": "start_tasks", "status": "completed", "arguments": {"task": tid, "estimated_mins": item["estimated_mins"]}}).to_string());
             let mut resp = json!({"ok": true, "task": tid, "started_at": item["started_at"], "estimated_mins": item["estimated_mins"], "elapsed_mins": item["elapsed_mins"]});
-            for k in ["bug_classes", "immune_meta_classes", "immune_guards", "project_lineage", "generalization_protocol", "file_rationale"] {
+            for k in ["bug_classes", "project_lineage", "generalization_protocol", "file_rationale"] {
                 if !v[k].is_null() { resp[k] = v[k].clone(); }
             }
             Res::json(&resp)

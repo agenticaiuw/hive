@@ -128,7 +128,7 @@ fn zero_keyword_overlap_paraphrase_lift_across_bug_classes_memory_rules_and_hist
     let hive = test_hive();
     let ts = now();
 
-    // 1. Bug classes & immune meta-class clustering: ZERO shared keywords between
+    // 1. Bug-class paraphrase recall: ZERO shared keywords between
     // "Double borders on cards" and "Nested outline strokes on modal".
     let bc1 = hive
         .upsert_bug_class(
@@ -147,7 +147,7 @@ fn zero_keyword_overlap_paraphrase_lift_across_bug_classes_memory_rules_and_hist
             false,
         )
         .unwrap();
-    let bc2 = hive
+    let _bc2 = hive
         .upsert_bug_class(
             &json!({
                 "title": "Nested outline strokes on modal",
@@ -181,11 +181,6 @@ fn zero_keyword_overlap_paraphrase_lift_across_bug_classes_memory_rules_and_hist
             false,
         )
         .unwrap();
-    let cons = crate::db::immune::consolidate_immune_memory(&hive);
-    assert!(cons["meta_classes_total"].as_i64().unwrap_or(0) >= 1, "cons={cons}");
-    let m1 = hive.db.get("select meta_class_id from bug_class_links where bug_class_id=?", args!(bc1["id"].as_i64().unwrap())).unwrap()["meta_class_id"].as_i64().unwrap();
-    let m2 = hive.db.get("select meta_class_id from bug_class_links where bug_class_id=?", args!(bc2["id"].as_i64().unwrap())).unwrap()["meta_class_id"].as_i64().unwrap();
-    assert!(m1 > 0 && m1 == m2, "paraphrased bug classes must cluster into the same meta_class: m1={m1}, m2={m2}");
 
     let matched = hive.matching_bug_classes_for_paths("hive", "", &[], &["nested outline strokes on modal".into()], 3);
     assert!(
