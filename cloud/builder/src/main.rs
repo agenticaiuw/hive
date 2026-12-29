@@ -268,6 +268,19 @@ fn build_fetch_refspecs(sha: &str, ref_name: &str, pr_number: i64) -> Vec<String
     specs
 }
 
+fn build_fetch_remotes(origin_url: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let trimmed = origin_url.trim();
+    if !trimmed.is_empty() {
+        let is_ssh = trimmed.starts_with("git@") || trimmed.starts_with("ssh://");
+        out.push((trimmed.to_string(), is_ssh));
+        if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+            out.push((format!("https://github.com/{rest}"), false));
+        }
+    }
+    out
+}
+
 fn commit_exists_in(dir: &Path, sha: &str) -> bool {
     Command::new("git")
         .args(["-C", &dir.to_string_lossy(), "cat-file", "-e", &format!("{sha}^{{commit}}")])
@@ -316,9 +329,6 @@ fn clone_isolated_commit(
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        let https_url = origin_url
-            .strip_prefix("git@github.com:")
-            .map(|rest| format!("https://github.com/{rest}"));
         let ssh_cmd = std::env::var("GIT_SSH_COMMAND").unwrap_or_else(|_| {
             if Path::new("/root/.ssh/hive-github").exists() {
                 "ssh -i /root/.ssh/hive-github -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new".into()
@@ -329,11 +339,9 @@ fn clone_isolated_commit(
         let git_envs = [("GIT_SSH_COMMAND", ssh_cmd.as_str())];
         let stage_str = stage_dir.to_string_lossy().to_string();
         let refspecs = build_fetch_refspecs(sha, ref_name, pr_number);
-        let remotes: Vec<(&str, &[(&str, &str)])> = match https_url.as_deref() {
-            Some(hu) => vec![("origin", &git_envs), (hu, &[])],
-            None => vec![("origin", &git_envs)],
-        };
-        'fetch_remotes: for (remote, renv) in remotes {
+        let remotes = build_fetch_remotes(&origin_url);
+        'fetch_remotes: for (remote, use_ssh) in &remotes {
+            let renv: &[(&str, &str)] = if *use_ssh { &git_envs } else { &[] };
             for spec in &refspecs {
                 let _ = run_cmd_captured("git", &["-C", &stage_str, "fetch", "--quiet", remote, spec], stage_dir, renv, log_buf);
                 if commit_exists_in(stage_dir, sha) {
@@ -919,6 +927,21 @@ mod tests {
         assert_eq!(
             build_fetch_refspecs("deadbeef", "refs/pull/42/merge", 42),
             vec!["+refs/pull/42/head:refs/remotes/origin/pr-42", "refs/heads/main", "deadbeef"]
+        );
+    }
+
+    #[test]
+    fn build_fetch_remotes_uses_real_origin_url_not_local_clone_alias() {
+        assert_eq!(
+            build_fetch_remotes("https://github.com/agenticaiuw/hive.git"),
+            vec![("https://github.com/agenticaiuw/hive.git".to_string(), false)]
+        );
+        assert_eq!(
+            build_fetch_remotes("git@github.com:agenticaiuw/hive.git"),
+            vec![
+                ("git@github.com:agenticaiuw/hive.git".to_string(), true),
+                ("https://github.com/agenticaiuw/hive.git".to_string(), false),
+            ]
         );
     }
 }
