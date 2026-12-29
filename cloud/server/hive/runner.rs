@@ -206,6 +206,7 @@ pub struct StreamParser {
     session: String,
     bash: HashMap<String, String>,
     subagents: HashMap<String, String>,
+    started_steps: std::collections::HashSet<String>,
     step_seq: u64,
 }
 
@@ -505,52 +506,46 @@ impl StreamParser {
                             let sum = ["summary", "output", "response", "text", "message"].iter().map(|k| text_of(&res[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
                             out.push(Ev::Log("subagent", json!({"id":cid,"tool":if tname.is_empty() { stype_raw } else { tname },"name":name,"status":st,"prompt":prompt,"summary":short(sum.trim(), 360)}).to_string()));
                         }
-                    } else if matches!(state.as_str(), "DONE" | "ERROR") {
+                    } else if !matches!(state.as_str(), "DONE" | "ERROR") {
+                        let tool_key = if !tname.is_empty() { tname.as_str() } else { stype_raw.as_str() };
+                        if tool_key == "run_command" {
+                            let step_id = ["step_id", "id"].iter().map(|k| s(&su[*k])).find(|v| !v.is_empty()).unwrap_or_else(|| format!("run_command-{}", su["step_index"].as_i64().unwrap_or(self.step_seq as i64 + 1)));
+                            let cmd = ["CommandLine", "command", "toolSummary"].iter().map(|k| s(&args[*k])).chain(["command", "CommandLine", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                            if !cmd.is_empty() && self.started_steps.insert(step_id.clone()) {
+                                out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":{"command":short(&cmd, 600)},"status":"inProgress"}).to_string()));
+                            }
+                        }
+                    } else {
                         let tool_key = if !tname.is_empty() { tname.as_str() } else { stype_raw.as_str() };
                         self.step_seq += 1;
-                        let step_id = ["step_id", "id"].iter().map(|k| s(&su[*k])).find(|v| !v.is_empty())
-                            .unwrap_or_else(|| format!("{tool_key}-{}", su["step_index"].as_i64().unwrap_or(self.step_seq as i64)));
+                        let step_id = ["step_id", "id"].iter().map(|k| s(&su[*k])).find(|v| !v.is_empty()).unwrap_or_else(|| format!("{tool_key}-{}", su["step_index"].as_i64().unwrap_or(self.step_seq as i64)));
+                        self.started_steps.remove(&step_id);
                         let is_err = state == "ERROR" || su["exit_code"].as_i64().is_some_and(|c| c != 0) || res["error"].is_object();
-                        let raw_out = ["output", "stdout", "result", "text"].iter().map(|k| text_of(&res[*k]))
-                            .chain(std::iter::once(s(&res["error"]["message"])))
-                            .find(|v| !v.trim().is_empty()).unwrap_or_default();
+                        let raw_out = ["output", "stdout", "result", "text"].iter().map(|k| text_of(&res[*k])).chain(std::iter::once(s(&res["error"]["message"]))).find(|v| !v.trim().is_empty()).unwrap_or_default();
                         match tool_key {
                             "run_command" => {
-                                let cmd = ["CommandLine", "command", "toolSummary"].iter().map(|k| s(&args[*k]))
-                                    .chain(["command", "CommandLine", "summary", "title"].iter().map(|k| s(&su[*k])))
-                                    .find(|v| !v.trim().is_empty()).unwrap_or_default();
-                                if !cmd.is_empty() {
+                                let cmd = ["CommandLine", "command", "toolSummary"].iter().map(|k| s(&args[*k])).chain(["command", "CommandLine", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                let is_bg = raw_out.contains("Tool is running as a background task");
+                                if is_bg && !cmd.is_empty() {
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":{"command":short(&cmd, 600)},"output":short(&raw_out, 2000),"status":"inProgress"}).to_string()));
+                                } else if !cmd.is_empty() {
                                     let body = if raw_out.is_empty() { format!("$ {}", short(&cmd, 600)) } else { format!("$ {}\n{}", short(&cmd, 600), short(&raw_out, 12_000)) };
                                     out.push(Ev::Command { text: body, failed: is_err });
                                 } else {
-                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":args,"output":short(&raw_out, 12_000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":args,"output":short(&raw_out, 12_000),"status":if is_err { "failed" } else if is_bg { "inProgress" } else { "completed" }}).to_string()));
                                 }
                             }
                             tk if hive_protocol::edit_diff::is_edit_tool(tk) => {
-                                let path = ["Path", "path", "TargetFile", "AbsolutePath", "file_path", "notebook_path"].iter().map(|k| s(&args[*k]))
-                                    .chain(["path", "Path", "TargetFile", "AbsolutePath", "summary", "title"].iter().map(|k| s(&su[*k])))
-                                    .find(|v| !v.trim().is_empty())
-                                    .unwrap_or_else(|| { let p = hive_protocol::edit_diff::extract_edit_path(args); if !p.is_empty() { p } else { hive_protocol::edit_diff::extract_edit_path(su) } });
+                                let path = ["Path", "path", "TargetFile", "AbsolutePath", "file_path", "notebook_path"].iter().map(|k| s(&args[*k])).chain(["path", "Path", "TargetFile", "AbsolutePath", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_else(|| { let p = hive_protocol::edit_diff::extract_edit_path(args); if !p.is_empty() { p } else { hive_protocol::edit_diff::extract_edit_path(su) } });
                                 let low_tk = tk.to_ascii_lowercase();
                                 let kind = if low_tk.starts_with("write") || low_tk.ends_with("_put_file") || low_tk == "create_file" { "create" } else { "edit" };
                                 let (mut diff, mut add, mut rem) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&path, args, kind == "create", &raw_out);
-                                if diff.is_empty() || (add == 0 && rem == 0) {
-                                    for fb in [res, su] {
-                                        let (fd, fa, fr) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&path, fb, kind == "create", &raw_out);
-                                        if diff.is_empty() && !fd.is_empty() { diff = fd; }
-                                        if add == 0 && rem == 0 && (fa > 0 || fr > 0) { add = fa; rem = fr; }
-                                    }
-                                }
-                                if !path.is_empty() {
-                                    out.push(Ev::Log("files", json!({"path": path, "file_path": path, "kind": kind, "added": add, "removed": rem, "diff": diff, "output": short(&raw_out, 2000)}).to_string()));
-                                } else {
-                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tk,"arguments":{"added":add,"removed":rem,"diff":diff},"added":add,"removed":rem,"diff":diff,"output":short(&raw_out, 2000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
-                                }
+                                if diff.is_empty() || (add == 0 && rem == 0) { for fb in [res, su] { let (fd, fa, fr) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&path, fb, kind == "create", &raw_out); if diff.is_empty() && !fd.is_empty() { diff = fd; } if add == 0 && rem == 0 && (fa > 0 || fr > 0) { add = fa; rem = fr; } } }
+                                if !path.is_empty() { out.push(Ev::Log("files", json!({"path": path, "file_path": path, "kind": kind, "added": add, "removed": rem, "diff": diff, "output": short(&raw_out, 2000)}).to_string())); }
+                                else { out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tk,"arguments":{"added":add,"removed":rem,"diff":diff},"added":add,"removed":rem,"diff":diff,"output":short(&raw_out, 2000),"status":if is_err { "failed" } else { "completed" }}).to_string())); }
                             }
                             "read_file" | "view_file" | "search_web" | "grep_search" | "find_by_name" | "list_dir" => {
-                                let target = ["Path", "path", "file_path", "query", "Query", "Pattern", "SearchPath", "DirectoryPath", "summary", "title"].iter().map(|k| s(&args[*k]))
-                                    .chain(["path", "query", "summary", "title"].iter().map(|k| s(&su[*k])))
-                                    .find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                let target = ["Path", "path", "file_path", "query", "Query", "Pattern", "SearchPath", "DirectoryPath", "summary", "title"].iter().map(|k| s(&args[*k])).chain(["path", "query", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_default();
                                 let mut arg_obj = serde_json::Map::new();
                                 if !target.is_empty() { arg_obj.insert("path".into(), json!(short(&target, 240))); }
                                 if let Some(sl) = args["StartLine"].as_i64() { arg_obj.insert("start_line".into(), json!(sl)); }
@@ -558,19 +553,13 @@ impl StreamParser {
                                 out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tool_key,"arguments":Value::Object(arg_obj),"output":short(&raw_out, 6000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
                             }
                             "thinking" | "thought" => {
-                                let t = ["thinking", "thought", "text", "message"]
-                                    .into_iter()
-                                    .map(|k| text_of(&su[k]))
-                                    .find(|v| !v.trim().is_empty())
-                                    .unwrap_or_default();
-                                if !t.is_empty() {
-                                    out.push(Ev::Log("thinking", t));
-                                }
+                                let t = ["thinking", "thought", "text", "message"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                if !t.is_empty() { out.push(Ev::Log("thinking", t)); }
                             }
                             _ => {
                                 let thought = ["thinking", "thought"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
                                 if !thought.is_empty() { out.push(Ev::Log("thinking", thought)); }
-                                if stype == "tool" && !tname.is_empty() && tname != "call_mcp_tool" && tname != "finish" {
+                                if stype == "tool" && !tname.is_empty() && !matches!(tname.as_str(), "call_mcp_tool" | "finish" | "update_steps" | "update_focus") {
                                     out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tname,"arguments":args,"output":short(&raw_out, 6000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
                                 } else if !stype.contains("tool") && !stype.contains("command") && !stype.contains("file") {
                                     let resp = ["response", "assistant_response", "message", "text"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();

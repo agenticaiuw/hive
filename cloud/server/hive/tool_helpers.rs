@@ -1384,15 +1384,18 @@ impl Hive {
 
     pub(crate) fn check_audit_recommendation_waiting_gate(title: &str, quote: &str, outcome: &str, has_follow_up_options: bool) -> Result<(), String> {
         if has_follow_up_options { return Ok(()); }
-        let task_low = format!("{title} {quote}").to_ascii_lowercase();
-        const AUDIT_CUES: &[&str] = &["audit", "research", "investigat", "review", "evaluat", "diagnos", "analyz", "analys", "assess", "recommend", "propos", "survey", "inspect", "discover", "report", "check why", "find why", "root cause", "triage", "compare", "benchmark", "prune", "dead", "legacy", "unused", "cleanup", "clean up", "orphan", "inventory", "duplicate", "bloat"];
-        if !AUDIT_CUES.iter().any(|cue| task_low.contains(cue)) { return Ok(()); }
-        let out_low = outcome.to_ascii_lowercase();
+        let (task_low, out_low) = (format!("{title} {quote}").to_ascii_lowercase(), outcome.to_ascii_lowercase());
         let vis_low = out_low.split("<details").next().unwrap_or(&out_low);
         const ZERO_ACTION: &[&str] = &["no action required", "no follow-up needed", "no followup needed", "no follow up needed", "no further action", "no changes needed", "no action needed", "no fix needed", "nothing to clean", "nothing to prune", "nothing to remove", "nothing to delete", "no issues found", "no defect found", "no defects found", "all clean", "already clean"];
         if ZERO_ACTION.iter().any(|p| vis_low.contains(p)) { return Ok(()); }
-        const READ_ONLY: &[&str] = &["read-only", "read only", "zero edits", "no edits", "no files modified", "no changes made", "audit only", "discovery only", "nothing deleted", "nothing removed", "not yet deleted", "not yet removed", "not yet pruned", "none touched"];
         const EXECUTED_IN: &[&str] = &["fixed in", "implemented in", "shipped in", "patched in", "resolved in", "deleted in", "removed in", "pruned in", "cleaned up in", "cleaned in", "purged in", "remediated in", "already fixed", "all fixed"];
+        let has_opt_pair = (vis_low.contains("option a") && vis_low.contains("option b")) || (vis_low.contains("proposal a") && vis_low.contains("proposal b")) || (vis_low.contains("option 1") && vis_low.contains("option 2"));
+        if has_opt_pair && !EXECUTED_IN.iter().any(|p| vis_low.contains(p)) && !outcome.contains("hive://task/") {
+            return Err("Owner-decision UI gate: outcome presents multiple options (Option A/B/C or Proposal A/B) without surfacing a structured Waiting on you decision card. Pause with `end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` (or `ask_owner`) so the owner gets interactive HCI choices and a live notification instead of a silent Done closure.".into());
+        }
+        const AUDIT_CUES: &[&str] = &["audit", "research", "investigat", "review", "evaluat", "diagnos", "analyz", "analys", "assess", "recommend", "propos", "mockup", "survey", "inspect", "discover", "report", "check why", "find why", "root cause", "triage", "compare", "benchmark", "prune", "dead", "legacy", "unused", "cleanup", "clean up", "orphan", "inventory", "duplicate", "bloat"];
+        if !AUDIT_CUES.iter().any(|cue| task_low.contains(cue)) { return Ok(()); }
+        const READ_ONLY: &[&str] = &["read-only", "read only", "zero edits", "no edits", "no files modified", "no changes made", "audit only", "discovery only", "nothing deleted", "nothing removed", "not yet deleted", "not yet removed", "not yet pruned", "none touched"];
         let is_read_only = READ_ONLY.iter().any(|p| out_low.contains(p));
         if !is_read_only && EXECUTED_IN.iter().any(|p| vis_low.contains(p)) { return Ok(()); }
         const TIERED: &[&str] = &["risk tier", "tier 1 (", "tier 1:", "tier 2 (", "tier 2:", "tier 3", "verify clients first", "verify callers first", "verify before deleting", "verify before removing", "safe to delete", "safe to remove", "safe to prune", "zero-risk dead"];

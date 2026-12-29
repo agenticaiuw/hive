@@ -1313,10 +1313,9 @@ final class IdeStore: ObservableObject {
             line = cleaned.isEmpty ? "" : "Thinking: \(cleaned)"
         case "tool-item":
             if let v = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any], !v.isEmpty {
-                line = "Running: \(stepDetail(v).label)"
-            } else {
-                line = cleaned
-            }
+                let tn = (v["tool"] as? String ?? v["name"] as? String ?? "").lowercased()
+                line = ["update_steps", "update_focus"].contains(tn) ? "" : "Running: \(stepDetail(v).label)"
+            } else { line = cleaned }
         case "command":
             let first = text.split(separator: "\n").first.map(String.init) ?? ""
             line = compact(first).isEmpty ? "" : "Running: \(compact(first))"
@@ -1339,7 +1338,9 @@ final class IdeStore: ObservableObject {
         if let args = v["arguments"] as? [String: Any], !args.isEmpty {
             let pairs = args.keys.sorted().compactMap { k -> String? in
                 guard let val = args[k] else { return nil }
-                let s = "\(val)".replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+                let s: String
+                if let str = val as? String { s = str.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces) }
+                else if let num = val as? NSNumber { s = num.stringValue } else { return nil }
                 return s.isEmpty ? nil : "\(k)=\(s.prefix(40))"
             }
             if !pairs.isEmpty { argSummary = "(\(pairs.prefix(3).joined(separator: ", ")))" }

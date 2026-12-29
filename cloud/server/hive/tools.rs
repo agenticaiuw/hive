@@ -1111,14 +1111,20 @@ impl Hive {
                         return Err(format!("Task #{tid} is not a checklist item of this session; use `end_turn` to close the session itself."));
                     }
                     let owner_agent = if (is_assigned_target || is_same_named_project_authorized) && row_aid > 0 { row_aid } else { agent };
-                    if item["done"] == true {
+                    let fu_needs_owner = item["done"] == true && item["follow_up"].as_object().is_some_and(|fu| fu.get("options").and_then(Value::as_array).is_some_and(|a| a.len() >= 2) || fu.get("fields").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
+                    if fu_needs_owner {
+                        let (mut promoted, fu) = (item.clone(), &item["follow_up"]);
+                        promoted["done"] = json!(false); promoted["status"] = json!("waiting_for_owner");
+                        let why_s = s(&fu["why"]);
+                        promoted["need"] = json!(s(&fu["question"])); promoted["why"] = json!(if why_s.trim().is_empty() { "Owner choice needed before proceeding." } else { why_s.trim() });
+                        if fu["options"].is_array() { promoted["options"] = fu["options"].clone(); }
+                        if fu["fields"].is_array() { promoted["fields"] = fu["fields"].clone(); }
+                        closed.push(self.pause_checklist_task(owner_agent, tid, &row, &promoted, ts)?);
+                    } else if item["done"] == true {
                         let mut res = self.close_checklist_task_done(owner_agent, tid, &row, &item, ts, if is_assigned_target { task } else { 0 })?;
                         self.attach_checkpoint_reminder(agent, tid, &mut res);
-                        if is_assigned_target {
-                            self.log(agent, task, 0, "hive", &format!("Saved verified deliverable directly to assigned target task #{tid}."));
-                        } else if is_same_named_project_authorized && row_aid != agent {
-                            self.log(agent, task, 0, "hive", &format!("Reconciled same-project checklist task #{tid}."));
-                        }
+                        if is_assigned_target { self.log(agent, task, 0, "hive", &format!("Saved verified deliverable directly to assigned target task #{tid}.")); }
+                        else if is_same_named_project_authorized && row_aid != agent { self.log(agent, task, 0, "hive", &format!("Reconciled same-project checklist task #{tid}.")); }
                         closed.push(res);
                     } else if crate::db::outcome_diff::is_live_working_end_item(&item) {
                         closed.push(crate::db::outcome_diff::publish_worker_live_outcome(self, agent, task, tid, &item, ts)?);
@@ -1134,40 +1140,14 @@ impl Hive {
                 let nodes = if task > 0 { self.task_kinds(&task_row) } else { vec![] };
                 let req = if task > 0 { self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({})) } else { json!({}) };
                 let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
-                let folder = { let f = s(&a["folder"]); if !f.is_empty() { f } else { s(&ctx["folder"]) } };
-                let proj = { let p = s(&a["project"]); if !p.is_empty() { p } else { s(&task_row["project"]) } };
-                let site = { let v = s(&a["site"]); if !v.is_empty() { v } else { s(&ctx["site"]) } };
-                let app = { let v = s(&a["app"]); if !v.is_empty() { v } else { s(&ctx["app"]) } };
-                let query = s(&a["query"]).trim().to_ascii_lowercase();
-                let ns_filter = s(&a["namespace"]);
+                let (folder, proj, site, app) = ({ let f = s(&a["folder"]); if !f.is_empty() { f } else { s(&ctx["folder"]) } }, { let p = s(&a["project"]); if !p.is_empty() { p } else { s(&task_row["project"]) } }, { let v = s(&a["site"]); if !v.is_empty() { v } else { s(&ctx["site"]) } }, { let v = s(&a["app"]); if !v.is_empty() { v } else { s(&ctx["app"]) } });
+                let (query, ns_filter) = (s(&a["query"]).trim().to_ascii_lowercase(), s(&a["namespace"]));
                 let mut rows = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
-                if !ns_filter.trim().is_empty() {
-                    rows.retain(|r| hive_protocol::rules::namespace_matches(&hive_protocol::rules::rule_namespace(r), &ns_filter));
-                }
+                if !ns_filter.trim().is_empty() { rows.retain(|r| hive_protocol::rules::namespace_matches(&hive_protocol::rules::rule_namespace(r), &ns_filter)); }
                 if !query.is_empty() {
-                    let lex_ids: Vec<i64> = rows
-                        .iter()
-                        .filter(|r| {
-                            s(&r["text"]).to_ascii_lowercase().contains(&query)
-                                || s(&r["scope"]).to_ascii_lowercase().contains(&query)
-                                || hive_protocol::rules::rule_namespace(r).contains(&query)
-                                || s(&r["source_url"]).to_ascii_lowercase().contains(&query)
-                        })
-                        .filter_map(|r| r["id"].as_i64())
-                        .collect();
+                    let lex_ids: Vec<i64> = rows.iter().filter(|r| s(&r["text"]).to_ascii_lowercase().contains(&query) || s(&r["scope"]).to_ascii_lowercase().contains(&query) || hive_protocol::rules::rule_namespace(r).contains(&query) || s(&r["source_url"]).to_ascii_lowercase().contains(&query)).filter_map(|r| r["id"].as_i64()).collect();
                     let min_sim = crate::db::embeddings::default_min_sim(&self.db);
-                    let sem_ids: Vec<i64> = crate::db::embeddings::search_embeddings(
-                        &self.db,
-                        &query,
-                        &[hive_protocol::embeddings::ENTITY_RULE],
-                        &proj,
-                        true,
-                        30,
-                        min_sim,
-                    )
-                    .into_iter()
-                    .filter_map(|h| h.entity_id.strip_prefix("rule:")?.parse::<i64>().ok())
-                    .collect();
+                    let sem_ids: Vec<i64> = crate::db::embeddings::search_embeddings(&self.db, &query, &[hive_protocol::embeddings::ENTITY_RULE], &proj, true, 30, min_sim).into_iter().filter_map(|h| h.entity_id.strip_prefix("rule:")?.parse::<i64>().ok()).collect();
                     let fused = hive_protocol::embeddings::rrf_fuse(&[(&lex_ids, 1.0), (&sem_ids, 0.9)], 60.0);
                     let rank: std::collections::HashMap<i64, usize> = fused.into_iter().enumerate().map(|(i, (id, _))| (id, i)).collect();
                     rows.retain(|r| r["id"].as_i64().is_some_and(|id| rank.contains_key(&id)));

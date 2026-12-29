@@ -1190,8 +1190,15 @@ extension ChatEntry {
             let inp = cleanArgLines(args, omit: ["html"])
             return (ChatEntry(id: id, who: "tool", text: lbl, detail: [inp, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "tool", stepBadge: badge, stepInput: String(inp.prefix(500)), stepOutput: outText), key)
         }
+        if ["update_steps", "update_focus"].contains(low) { return nil }
         let inp = cleanArgLines(args)
-        let firstVal = args.keys.sorted().first.flatMap { args[$0] }.map { "\($0)".replacingOccurrences(of: "\n", with: " ").prefix(48) }
+        let firstVal = args.keys.sorted().compactMap { k -> String? in
+            guard let v = args[k] else { return nil }
+            if let s = v as? String { let t = s.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces); return t.isEmpty ? nil : String(t.prefix(48)) }
+            if let n = v as? NSNumber { return n.stringValue }
+            return nil
+        }.first
+        if name.isEmpty && firstVal == nil && outText.isEmpty { return nil }
         let lbl = firstVal.map { "\(name): \($0)" } ?? (name.isEmpty ? "Step" : name)
         return (ChatEntry(id: id, who: "tool", text: String(lbl.prefix(120)), detail: [inp, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "tool", stepBadge: badge, stepInput: String(inp.prefix(500)), stepOutput: outText), key)
     }
