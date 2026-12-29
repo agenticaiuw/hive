@@ -242,7 +242,11 @@ fn batch_subagent_resume_respects_concurrency_cap_and_dismiss_drops_paused() {
     assert_eq!((st_ro, res_ro["started"].as_i64(), res_ro["queued"].as_i64()), (200, Some(1), Some(0)));
     let _ = hive.pause_task(ro_tid);
 
-    // Stop resumed stub runners cleanly, then put 3 subagents back into `needs` and test selective + bulk dismiss-paused.
+    // Stop resumed stub runners cleanly (keep queued sub_ids[3..6] out of the drain path first),
+    // then put sub_ids[0..3] back into `needs` and test selective + bulk dismiss-paused.
+    for &id in &sub_ids[3..6] {
+        hive.db.run("update tasks set status='done', updated=2 where id=?", args!(id));
+    }
     for &id in &sub_ids[0..3] { let _ = hive.pause_task(id); }
     for &id in &sub_ids[0..3] {
         hive.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error' where id=?", args!(id));

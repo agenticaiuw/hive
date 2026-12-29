@@ -685,6 +685,16 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
     return closed;
   } finally { reaping = false; }
 }
+const isLocalhostUrl = (raw) => /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.localhost)(?::\d+)?(?:[/?#]|$)/i.test(String(raw || '').trim());
+const checkBrowserJsUploadGuard = (tabUrl, code) => {
+  if (isLocalhostUrl(tabUrl)) return null;
+  const src = String(code || '');
+  if (/\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?![a-z0-9.-])/i.test(src)) return 'Refused to run browser_js on a non-localhost tab referencing localhost/127.0.0.1/[::1]: cross-origin localhost bridge access is blocked.';
+  if (/\bfile:\/\//i.test(src)) return 'Refused to run browser_js on a non-localhost tab referencing file://: local filesystem access is blocked.';
+  if (/\bshowOpenFilePicker\b/.test(src)) return 'Refused to run browser_js referencing showOpenFilePicker: OS file pickers are blocked on non-localhost tabs.';
+  if (/(?:input\s*\[\s*type\s*=\s*["']?file["']?\s*\]|\.type\s*=\s*["']file["']|setAttribute\s*\(\s*["']type["']\s*,\s*["']file["']\s*\))/i.test(src) && /(?:\.click\s*\(|\[\s*["']click["']\s*\]\s*\(|new\s+MouseEvent\s*\(\s*["']click["'])/i.test(src)) return 'Refused to run browser_js invoking .click() on input[type=file]: OS file pickers are blocked on non-localhost tabs.';
+  return null;
+};
 const RUN = {
   browser_tabs: async () => {
     await detectOrphanedAgentTabs();
@@ -778,12 +788,19 @@ const RUN = {
   },
   browser_click: async ({ tab, i, _task_id, task_id, taskId, _agent_id, agent_id, agentId }) => {
     const id = await requireAgentTab(tab, 'browser_click', { taskId: Number(_task_id || task_id || taskId || 0) || 0, agentId: Number(_agent_id || agent_id || agentId || 0) || 0 });
-    return inTab(id, (i) => {
+    const out = await inTab(id, (i) => {
       const el = document.querySelector(`[data-hive="${i}"]`); if (!el) return `There's no element ${i} now: read the page again.`;
+      const isFile = (n) => Boolean(n && String(n.tagName || '').toUpperCase() === 'INPUT' && String(n.type || n.getAttribute?.('type') || '').toLowerCase() === 'file');
+      const lbl = String(el.tagName || '').toUpperCase() === 'LABEL' ? el : el.closest?.('label');
+      const forId = lbl ? (lbl.htmlFor || lbl.getAttribute?.('for') || '') : '';
+      const lblTarget = lbl ? (lbl.control || (forId ? document.getElementById?.(forId) : null) || lbl.querySelector?.('input[type="file"]')) : null;
+      if (isFile(el) || isFile(lblTarget)) return { error: 'Refused to click a file input or label targeting <input type="file">: OS file pickers are blocked for background browser agents.' };
       if (document.hasFocus()) el.scrollIntoView({ block: 'center' });
       for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
       el.click(); return 'Clicked.';
     }, [i]);
+    if (out && typeof out === 'object' && out.error) throw new Error(String(out.error));
+    return out;
   },
   browser_type: async ({ tab, i, text, enter, _task_id, task_id, taskId, _agent_id, agent_id, agentId }) => {
     const id = await requireAgentTab(tab, 'browser_type', { taskId: Number(_task_id || task_id || taskId || 0) || 0, agentId: Number(_agent_id || agent_id || agentId || 0) || 0 });
@@ -827,6 +844,10 @@ const RUN = {
   },
   browser_js: async ({ tab, code, _task_id, task_id, taskId, _agent_id, agent_id, agentId }) => {
     const id = await requireAgentTab(tab, 'browser_js', { taskId: Number(_task_id || task_id || taskId || 0) || 0, agentId: Number(_agent_id || agent_id || agentId || 0) || 0 });
+    const cur = typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(id).catch(() => null) : null;
+    const tabUrl = String(cur?.url || cur?.pendingUrl || agentTabs.get(id)?.url || '');
+    const blocked = checkBrowserJsUploadGuard(tabUrl, code);
+    if (blocked) throw new Error(blocked);
     const v = await runJs(id, code);
     return v === undefined ? 'Done (no value).' : typeof v === 'string' ? v : JSON.stringify(v, null, 1);
   },

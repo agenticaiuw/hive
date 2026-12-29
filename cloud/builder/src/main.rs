@@ -595,21 +595,50 @@ ditto -c -k --keepParent out/Hive.app out/app.zip
 codesign -f -s "$id" -o runtime --timestamp out/hive-server-macos
 cloud/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
 mkdir -p out/s && cp -R out/hive-server-macos "out/Hive Server.app" out/s/ && ditto -c -k out/s out/server.zip
-notarize() {{ xcrun notarytool submit "$1" --keychain-profile "{np}" --wait >"$2" 2>&1; cat "$2"; grep -q "status: Accepted" "$2"; }}
+notarize() {{
+  local attempt rc=1
+  for attempt in 1 2 3; do
+    rc=0
+    xcrun notarytool submit "$1" --keychain-profile "{np}" --wait >"$2" 2>&1 || rc=$?
+    cat "$2"
+    if [ "$rc" -eq 0 ] && grep -q "status: Accepted" "$2"; then return 0; fi
+    [ "$attempt" -lt 3 ] && sleep 10
+  done
+  return 1
+}}
+staple_retry() {{
+  local attempt
+  for attempt in 1 2 3 4; do
+    if xcrun stapler staple "$1"; then return 0; fi
+    [ "$attempt" -lt 4 ] && sleep 5
+  done
+  return 1
+}}
 notarize out/app.zip out/notary-app.log & p1=$!
 notarize out/server.zip out/notary-server.log & p2=$!
-wait "$p1" && wait "$p2"
-xcrun stapler staple out/Hive.app && ditto -c -k --keepParent out/Hive.app out/Hive-Mac.zip
-xcrun stapler staple "out/Hive Server.app" && ditto -c -k --keepParent "out/Hive Server.app" out/hive-server-macos.zip
+wait "$p1"
+wait "$p2"
+staple_retry out/Hive.app
+ditto -c -k --keepParent out/Hive.app out/Hive-Mac.zip
+staple_retry "out/Hive Server.app"
+ditto -c -k --keepParent "out/Hive Server.app" out/hive-server-macos.zip
 mkdmg() {{ for i in 1 2 3; do rm -f "$3" && hdiutil create -volname "$1" -srcfolder "$2" -format UDZO "$3" && return 0; sleep 3; done; return 1; }}
-mkdir -p out/sdmg && mv "out/Hive Server.app" out/sdmg/ && mkdmg "Install Hive Server" out/sdmg out/Hive-Server.dmg
-mkdir -p out/dmg && mv out/Hive.app out/dmg/ && mkdmg "Install Hive" out/dmg out/Hive-Mac.dmg
-codesign -f -s "$id" --timestamp out/Hive-Server.dmg && codesign -f -s "$id" --timestamp out/Hive-Mac.dmg
+mkdir -p out/sdmg
+mv "out/Hive Server.app" out/sdmg/
+mkdmg "Install Hive Server" out/sdmg out/Hive-Server.dmg
+mkdir -p out/dmg
+mv out/Hive.app out/dmg/
+mkdmg "Install Hive" out/dmg out/Hive-Mac.dmg
+codesign -f -s "$id" --timestamp out/Hive-Server.dmg
+codesign -f -s "$id" --timestamp out/Hive-Mac.dmg
 notarize out/Hive-Server.dmg out/notary-server-dmg.log & p1=$!
 notarize out/Hive-Mac.dmg out/notary-mac-dmg.log & p2=$!
-wait "$p1" && wait "$p2"
-xcrun stapler staple out/Hive-Server.dmg && xcrun stapler validate out/Hive-Server.dmg
-xcrun stapler staple out/Hive-Mac.dmg && xcrun stapler validate out/Hive-Mac.dmg
+wait "$p1"
+wait "$p2"
+staple_retry out/Hive-Server.dmg
+xcrun stapler validate out/Hive-Server.dmg
+staple_retry out/Hive-Mac.dmg
+xcrun stapler validate out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Server.dmg
 rm -rf out/app.zip out/server.zip out/notary-*.log out/s out/dmg out/sdmg

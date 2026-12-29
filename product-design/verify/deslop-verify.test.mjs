@@ -534,3 +534,65 @@ test('universal anti-clutter catches redundant row subtitles, sprawling decision
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('6 universal light/dark UX checks catch bare confirms, repeated row deletes, transparent modals, disabled pointer cursors, mobile kbd hints, raw JSON & AI buzzwords', async t => {
+  const badUxHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+    body { margin:0; background:#fff; color:#0f172a; font:14px system-ui,sans-serif; }
+    .modal-backdrop { position:fixed; inset:0; background:transparent; }
+    .modal { position:fixed; top:16px; left:16px; width:260px; padding:12px; background:rgba(255,255,255,0.45); }
+    button:disabled, [aria-disabled="true"] { cursor:pointer; opacity:0.5; }
+    .row { display:flex; justify-content:space-between; padding:6px 0; }
+  </style></head><body><main>
+    <p>Let us delve into this game-changing tapestry of seamless synergy and unlock the power of cutting-edge AI-powered tools to revolutionize your tasks and elevate your workflow.</p>
+    <div class="raw-leak">{"status": "ready", "retries": 3}</div>
+    <pre><code>{"safe_in_code": true, "ignored": 1}</code></pre>
+    <ul class="list"><li class="row"><span>A</span><button type="button">×</button></li><li class="row"><span>B</span><button type="button">✕</button></li><li class="row"><span>C</span><button type="button">Delete</button></li></ul>
+    <button type="button" disabled>Save draft</button><button type="button" aria-disabled="true">Publish</button>
+    <span class="hint">Shift+Enter for new line, Cmd+Enter to send</span><input type="text" placeholder="Press Enter to submit">
+    <div class="modal-backdrop"></div>
+    <div class="modal" role="dialog" aria-modal="true"><p>Delete project?</p><button type="button">Cancel</button><button type="button">Confirm</button></div>
+  </main></body></html>`;
+  const cleanLightUxHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+    body { margin:0; background:#f8fafc; color:#0f172a; font:14px system-ui,sans-serif; }
+    .modal-backdrop { position:fixed; inset:0; background:rgba(15,23,42,0.55); display:none; }
+    .modal { position:fixed; top:16px; left:16px; width:280px; padding:14px; background:#fff; }
+    button:not(:disabled) { cursor:pointer; } button:disabled, [aria-disabled="true"] { cursor:default; opacity:0.5; }
+    @media (max-width:768px) { .kbd-hint { display:none; } }
+    .row { display:flex; justify-content:space-between; padding:6px 0; cursor:pointer; }
+  </style></head><body><main>
+    <p>Manage workspace backups and review scheduled exports.</p><pre><code>{"status": "ready", "retries": 3}</code></pre>
+    <ul class="list"><li class="row" onclick="void 0"><span>A</span><span>Dec 18</span></li><li class="row" onclick="void 0"><span>B</span><span>Dec 19</span></li><li class="row" onclick="void 0"><span>C</span><span>Dec 20</span></li></ul>
+    <button type="button" disabled>Save draft</button><span class="kbd-hint">Shift+Enter for new line</span>
+    <div class="modal" role="dialog" aria-modal="true"><p>Delete project?</p><button type="button">Cancel</button><button type="button">Delete project</button></div>
+  </main></body></html>`;
+  const exemptHtml = `<!doctype html><html><head><style>\n/* @rule-exempt */\nbutton:disabled { cursor:pointer; }\n</style></head><body>\n<!-- @rule-exempt -->\n<p>Let us delve into this game-changing fixture.</p>\n<!-- @rule-exempt -->\n<div>{"a": 1, "b": 2}</div>\n<dialog open style="background:#fff">\n<!-- @rule-exempt -->\n<button type="button">OK</button></dialog></body></html>`;
+
+  const stCodes = new Set(auditStaticSource(badUxHtml, 'bad-ux.html').violations.map(v => v.code));
+  for (const code of ['bare-confirm-label', 'repeated-row-delete', 'transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(stCodes.has(code), `missing static ${code}: ${[...stCodes]}`);
+  assert.deepEqual(auditStaticSource(cleanLightUxHtml, 'clean-light-ux.html').violations, []);
+  assert.deepEqual(auditStaticSource(exemptHtml, 'exempt-ux.html').violations, []);
+  assert.equal(auditStaticSource(badUxHtml, 'bad-ux.html', { disableAntiSlop: true }).skipped, true);
+  const prevEnv = process.env.HIVE_ANTI_SLOP;
+  try { process.env.HIVE_ANTI_SLOP = '0'; assert.equal(auditStaticSource(badUxHtml, 'bad-ux.html').skipped, true); } finally { if (prevEnv === undefined) delete process.env.HIVE_ANTI_SLOP; else process.env.HIVE_ANTI_SLOP = prevEnv; }
+
+  const badSwift = `import SwiftUI\nstruct ConfirmDialogView: View {\n@State var show = true\nvar body: some View {\nVStack { Text("Unlock the power of your workspace"); Text("{\\"status\\": \\"ok\\", \\"count\\": 2}") }\n.alert("Delete item?", isPresented: $show) { Button("OK") { } }\n}}`;
+  const cleanSwift = `import SwiftUI\nstruct InlineAuthRow: View {\nvar body: some View {\nHStack { Text("Paste sign-in code"); Button("Submit") { } }\n.alert("Delete item?", isPresented: .constant(false)) { Button("Delete item") { } }\n}}`;
+  const swBadCodes = new Set(auditStaticSource(badSwift, 'ConfirmDialogView.swift').violations.map(v => v.code));
+  for (const code of ['bare-confirm-label', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(swBadCodes.has(code), `missing Swift ${code}: ${[...swBadCodes]}`);
+  assert.deepEqual(auditStaticSource(cleanSwift, 'InlineAuthRow.swift').violations, []);
+
+  const chrome = findChrome();
+  if (!chrome) return t.skip('headless Chromium not installed');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-ux6-dom-'));
+  try {
+    const badPath = path.join(tmp, 'bad-ux.html'), cleanPath = path.join(tmp, 'clean-light-ux.html');
+    fs.writeFileSync(badPath, badUxHtml); fs.writeFileSync(cleanPath, cleanLightUxHtml);
+    const deskCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome, width: 1280, height: 800 })).violations.map(v => v.code));
+    for (const code of ['bare-confirm-label', 'repeated-row-delete', 'transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(deskCodes.has(code), `missing desktop DOM ${code}: ${[...deskCodes]}`);
+    assert.ok(!deskCodes.has('mobile-keyboard-hint'));
+    const mobCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome, width: 390, height: 844, mobile: true })).violations.map(v => v.code));
+    assert.ok(mobCodes.has('mobile-keyboard-hint'), `missing mobile-keyboard-hint: ${[...mobCodes]}`);
+    assert.deepEqual((await auditDeslopUrl(cleanPath, { chromePath: chrome, width: 1280, height: 800 })).violations, []);
+    assert.deepEqual((await auditDeslopUrl(cleanPath, { chromePath: chrome, width: 390, height: 844, mobile: true })).violations, []);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

@@ -1105,8 +1105,11 @@ fn render_timeline(hive: &Hive, sc: &Scope, limit: usize, before_at: i64) -> Val
 mod timeline_perf_and_sender_tests {
     use super::*;
     use crate::{db::Db, hive::Engine};
+    static TIMELINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn system_recovery_messages_never_render_as_owner_and_timeline_cache_invalidates_on_bump() {
+        let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("hive-tl-cache-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
         let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
@@ -1142,6 +1145,7 @@ mod timeline_perf_and_sender_tests {
 
     #[test]
     fn derived_add_tasks_never_synthesize_fake_owner_prompts_and_attach_to_preceding_prompt() {
+        let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("hive-tl-no-fake-you-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
         let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());

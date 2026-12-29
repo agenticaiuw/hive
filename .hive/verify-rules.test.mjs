@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkCoreGates, checkCorePurity, checkNoHardcodedPersonalRuleIds, checkVisualClutterInvariants } from './verify-rules.mjs';
+import { checkCoreGates, checkCorePurity, checkNoHardcodedPersonalRuleIds, checkProductInvariants, checkUpgradePurity, checkVisualClutterInvariants } from './verify-rules.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERIFY = path.join(ROOT, '.hive/verify-rules.mjs');
@@ -20,6 +20,17 @@ test('core rules.json passes schema and core-vs-personal purity checks', () => {
   assert.deepEqual(checkCorePurity(doc), []);
   assert.deepEqual(checkCoreGates(), []);
   assert.deepEqual(checkVisualClutterInvariants(), []);
+  assert.deepEqual(checkProductInvariants(), []);
+  const secretRule = doc.rules.find(r => r.id === 'hive.no-secrets-or-ssn-in-diff');
+  const fbRule = doc.rules.find(r => r.id === 'hive.no-hardcoded-feedback-repo');
+  assert.ok(secretRule && fbRule, 'rules.json must include hive.no-secrets-or-ssn-in-diff and hive.no-hardcoded-feedback-repo');
+  const secRes = secretRule.check.added_regexes.map(r => new RegExp(r, 'i'));
+  for (const leak of ['sk-ant-' + 'api03-' + 'A1b2C3d4E5f6G7h8I9j0', 'sk-' + 'proj-' + 'A1b2C3d4E5f6G7h8I9j0', 'gh' + 'p_' + 'a1B2c3D4e5F6g7H8i9J0k1L2', 'AK' + 'IA' + '1234567890ABCDEF', '123-' + '45-' + '6789']) {
+    assert.ok(secRes.some(re => re.test(leak)), `secret/SSN regex must match synthetic leak`);
+  }
+  for (const benign of ['000-45-6789', '666-45-6789', '901-45-6789', '123-00-6789', '123-45-0000', '55b30c09-6dcb-4235-a633-64e528e0c3f2', 'sk-ant-api03-short']) {
+    assert.ok(!secRes.some(re => re.test(benign)), `secret/SSN regex must not match benign string ${benign}`);
+  }
 });
 
 test('checkCorePurity allows universal deslop-verify checks and rejects maintainer taste defaults & raw personal IDs', () => {
@@ -111,8 +122,38 @@ test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_e
   assert.ok(errs.some(e => e.includes('vitals.rs')), `expected vitals violation: ${errs}`);
 });
 
+test('checkUpgradePurity and checkProductInvariants catch regressions on mock fixtures while passing clean fixtures', () => {
+  const cleanUpgrade = {
+    'cloud/server/db/ops.rs': 'pub fn report_feedback() { let repo = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
+    'cloud/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
+    'cloud/server/hive/gates.rs': 'pub fn check_completion_gates() {}',
+    'cloud/rules/copy_verifiers.rs': 'pub fn check_raw_utc_timestamps() {}',
+    'cloud/rules/compiler.rs': 'pub const KINDS: &[&str] = &["cmd_guard", "diff_ban", "schema_eval"];',
+    'cloud/rules/verifiers.rs': 'pub fn check_html_surface() {}',
+  };
+  assert.deepEqual(checkUpgradePurity(rel => cleanUpgrade[rel] || ''), []);
+  const dirtyUpgrade = {
+    'cloud/server/db/ops.rs': 'args(["issue", "create", "--repo", "agenticaiuw/hive"])',
+    'cloud/server/hive/tool_helpers.rs': 'if self.has_active_verifier_kind("no_n_layer_prose") { check_n_layer_framing(&out); }',
+    'cloud/server/hive/gates.rs': 'check_no_n_layer_prose(text)',
+    'cloud/rules/copy_verifiers.rs': 'pub fn check_no_n_layer_prose(text: &str) -> Option<String> { None }',
+    'cloud/rules/compiler.rs': 'const KINDS: &[&str] = &["no_n_layer_prose", "no_yellow_accent", "no_middle_dot"];',
+    'cloud/rules/verifiers.rs': 'pub fn is_worktree_cmd() {} pub fn hex_is_banned_yellow() {} pub fn check_n_layer_framing() {}',
+  };
+  const upErrs = checkUpgradePurity(rel => dirtyUpgrade[rel] || '');
+  for (const needle of ['ops.rs', 'tool_helpers.rs', 'gates.rs', 'copy_verifiers.rs', 'compiler.rs', 'verifiers.rs']) {
+    assert.ok(upErrs.some(e => e.includes(needle)), `expected checkUpgradePurity hit for ${needle}: ${upErrs}`);
+  }
+  const brokenProd = checkProductInvariants(rel => ({
+    'automation/desktop/mac/Chat.swift': 'Text("You")',
+    'automation/desktop/mac/RuntimeSync.swift': 'func installMacApp() { NSApp.terminate(nil) } func restartToApplyMacUpdate() {}',
+    'automation/browser/worker.js': 'chrome.windows.update(1, { focused: true })',
+  }[rel] || ''));
+  assert.ok(brokenProd.some(e => e.includes('DurableOutbox.swift')) && brokenProd.some(e => e.includes('Chat.swift')) && brokenProd.some(e => e.includes('RuntimeSync.swift')) && brokenProd.some(e => e.includes('worker.js')));
+});
+
 test('verify-rules CLI core invariant flags all exit 0 cleanly', () => {
-  for (const flag of ['--check-core-purity', '--check-core-gates', '--check-subagent-parity', '--check-tangible-outcomes', '--check-say-it-once', '--check-visual-clutter', '--check-eval-suite']) {
+  for (const flag of ['--check-core-purity', '--check-core-gates', '--check-product-invariants', '--check-subagent-parity', '--check-tangible-outcomes', '--check-say-it-once', '--check-visual-clutter', '--check-eval-suite']) {
     const out = execFileSync(process.execPath, [VERIFY, flag], { cwd: ROOT, encoding: 'utf8' });
     assert.match(out, /^PASS:/, `${flag} output: ${out}`);
   }

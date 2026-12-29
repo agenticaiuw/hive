@@ -561,38 +561,82 @@ export function checkCoreGates(readFn = readRel) {
   return errs;
 }
 
+export function checkProductInvariants(readFn = readRel) {
+  const errs = [];
+  const must = (rel, re, msg) => { if (!re.test(String(readFn(rel) || ''))) errs.push(`[hive.product-invariants] ${rel}: ${msg}`); };
+  const mustNot = (rel, re, msg) => { if (re.test(String(readFn(rel) || ''))) errs.push(`[hive.product-invariants] ${rel}: ${msg}`); };
+  // 1. Offline durable outbox (Mac + Web)
+  must('automation/desktop/mac/DurableOutbox.swift', /class DurableOutboxStore[\s\S]*mac-outbox\.json[\s\S]*options:\s*\.atomic/, 'missing atomic DurableOutboxStore persistence');
+  must('product-design/web/calm-rail-v5-tabs.js', /export function createLocalOutbox\b/, 'missing Web createLocalOutbox');
+  must('product-design/web/index.html', /flushOutbox/, 'missing reconnect outbox flush');
+  // 2. Voice WAV preservation across crash/shutdown/chunking
+  must('automation/desktop/mac/VoiceEngine.swift', /recoverPendingRecordingIfAny[\s\S]*recoveryMarkerURL[\s\S]*activeMarkerURL/, 'missing VoiceEngine WAV recovery/preservation markers');
+  must('automation/desktop/mac/VoiceChunker.swift', /func planWavChunks\b[\s\S]*func extractSingleChunk\b/, 'missing VoiceChunker lossless WAV chunking');
+  // 3. No "You" sender bubble labels in chat bubbles & no fabricated owner-prompt subject headers
+  must('automation/desktop/mac/Chat.swift', /OwnerInlineMessageView/, 'missing OwnerInlineMessageView');
+  mustNot('automation/desktop/mac/Chat.swift', /Text\("You"\)/, 'forbidden "You" sender label in owner chat bubble');
+  mustNot('product-design/web/chat.js', />You</, 'forbidden "You" sender label in Web chat bubble');
+  for (const rel of ['automation/desktop/mac/Chat.swift', 'automation/desktop/mac/PromptTimelineView.swift', 'product-design/web/chat.js', 'product-design/web/calm-rail-v5-timeline.js']) {
+    mustNot(rel, /\b(?:v5-tl-subject|OwnerSubjectHeader|promptSubjectHeader|fabricatedSubject)\b/, 'forbidden fabricated subject header above owner prompt');
+  }
+  // 4. Single sticky project nav tabs (Web + Mac)
+  must('product-design/web/calm-rail-v5.css', /\.v5-sub-bar\s*\{[^}]*position\s*:\s*sticky[^}]*top\s*:\s*0/, 'missing sticky .v5-sub-bar project header');
+  must('product-design/web/calm-rail-v5-right-panel.js', /namedSlug\s*\?\s*filterCtrl\b/, 'named projects must pin filter tabs directly in sticky header without redundant title bar');
+  must('automation/desktop/mac/CalmRailSessionView.swift', /quietFilterTab\("Prompts"[\s\S]{0,2600}\.frame\(height:\s*48\)\s*Hair\(\)/, 'Mac project view must pin filter tabs in single top header bar');
+  // 5. Dedicated Safari isolation + localhost/file-picker upload guard
+  must('automation/browser/worker.js', /shouldUseDedicatedAgentWindow[\s\S]*createDedicatedSafariTab[\s\S]*hiveAgentWindowId/, 'missing dedicated Safari isolation');
+  must('automation/browser/worker.js', /isLocalhostUrl[\s\S]*showOpenFilePicker[\s\S]*Refused to click a file input/, 'missing browser_js/browser_click upload guard');
+  mustNot('automation/browser/worker.js', /chrome\.windows\??\.update\b|tabs\.update\([^)]*active:\s*true/, 'forbidden focus/tab activation in browser worker');
+  // 6. Safe atomic updater (Mac app + package.sh + RuntimeSync)
+  must('automation/desktop/mac/HiveIDE.swift', /replaceItemAt\([\s\S]*\.usingNewMetadataOnly/, 'missing atomic replaceItemAt self-installer');
+  must('automation/desktop/package.sh', /replaceItemAt[\s\S]*usingNewMetadataOnly/, 'missing atomic replaceItemAt in package.sh');
+  mustNot('automation/desktop/package.sh', /open -g -n /, 'forbidden duplicate-instance launch (open -g -n) in package.sh');
+  const rsInstall = (String(readFn('automation/desktop/mac/RuntimeSync.swift') || '').match(/func installMacApp\(\)[\s\S]*?func restartToApplyMacUpdate\(\)/)?.[0]) || '';
+  if (/\b(?:quitCompletely|NSApp\.terminate)\b/.test(rsInstall)) errs.push('[hive.product-invariants] automation/desktop/mac/RuntimeSync.swift: installMacApp() must stage safely without terminating the active app');
+  return errs;
+}
+
+export function checkUpgradePurity(readFn = readRel) {
+  const errs = [];
+  const prod = rel => String(readFn(rel) || '').split('#[cfg(test)]')[0];
+  if (/"agenticaiuw\/hive"|\"--repo\"\s*,\s*\"[a-z0-9_.-]+\/[a-z0-9_.-]+\"/i.test(prod('cloud/server/db/ops.rs'))) {
+    errs.push('[hive.upgrade-purity] cloud/server/db/ops.rs: hardcoded upstream feedback repository slug must be removed');
+  }
+  for (const rel of ['cloud/server/hive/tool_helpers.rs', 'cloud/server/hive/gates.rs']) {
+    if (/\b(?:no_n_layer_prose|check_n_layer_framing|check_no_n_layer_prose)\b/.test(prod(rel))) {
+      errs.push(`[hive.upgrade-purity] ${rel}: personal no_n_layer_prose/check_n_layer_framing gate must be removed from core server`);
+    }
+  }
+  if (/pub fn check_no_n_layer_prose\b/.test(prod('cloud/rules/copy_verifiers.rs'))) {
+    errs.push('[hive.upgrade-purity] cloud/rules/copy_verifiers.rs: personal check_no_n_layer_prose must be removed from core rules');
+  }
+  if (/\b(?:no_n_layer_prose|no_yellow_accent|no_middle_dot|ban_yellow_hex|is_worktree_cmd)\b/.test(prod('cloud/rules/compiler.rs'))) {
+    errs.push('[hive.upgrade-purity] cloud/rules/compiler.rs: bespoke personal verifier kinds must be removed from core rule compiler');
+  }
+  if (/pub fn (?:is_worktree_cmd|hex_is_banned_yellow|check_n_layer_framing)\b/.test(prod('cloud/rules/verifiers.rs'))) {
+    errs.push('[hive.upgrade-purity] cloud/rules/verifiers.rs: personal worktree/yellow/n-layer primitives must be removed from core verifiers');
+  }
+  return errs;
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  for (const [flag, fn, lbl] of [
+  const checkFlags = [
     ['--check-eval-suite', checkEvalSuiteInvariants, 'Harness eval suite'],
     ['--check-visual-clutter', checkVisualClutterInvariants, 'Visual clutter static'],
     ['--check-tangible-outcomes', checkTangibleOutcomeInvariants, 'Tangible task outcomes'],
     ['--check-core-purity', () => checkCorePurity(), 'Core rule-tier purity'],
     ['--check-core-gates', checkCoreGates, 'Core vs personal server gates'],
-  ]) {
-    if (args.includes(flag)) {
+    ['--check-product-invariants', () => checkProductInvariants(), 'Hive product'],
+    ['--check-say-it-once', checkSayItOnceInvariants, 'Say-It-Once'],
+    ['--check-subagent-parity', checkSubagentParityInvariants, '1:1 subagent parity'],
+  ].filter(([flag]) => args.includes(flag));
+  if (checkFlags.length) {
+    for (const [, fn, lbl] of checkFlags) {
       const errs = fn();
       if (errs.length) { console.error(`FAIL (${errs.length}):\n  - ${errs.join('\n  - ')}`); process.exit(1); }
       console.log(`PASS: ${lbl} invariants verified.`);
-      return;
     }
-  }
-  if (args.includes('--check-say-it-once')) {
-    const errs = checkSayItOnceInvariants();
-    if (errs.length) {
-      console.error(`FAIL (${errs.length} say-it-once violation(s)):\n  - ${errs.join('\n  - ')}`);
-      process.exit(1);
-    }
-    console.log('PASS: Say-It-Once invariants verified.');
-    return;
-  }
-  if (args.includes('--check-subagent-parity')) {
-    const errs = checkSubagentParityInvariants();
-    if (errs.length) {
-      console.error(`FAIL (${errs.length} subagent parity violation(s)):\n  - ${errs.join('\n  - ')}`);
-      process.exit(1);
-    }
-    console.log('PASS: 1:1 subagent parity invariants verified.');
     return;
   }
   if (args.includes('--install-hooks')) {

@@ -37,7 +37,19 @@ const CONTAINER_TAGS = new Set(['div', 'section', 'article', 'aside', 'main', 'n
 const CARD_CLASS_RE = /\b(?:card|panel|box|tile|sheet|modal|dialog|row|list-row|item-card|approval-card|summary-card)\b/i;
 const PILL_CLASS_RE = /\b(?:badge|pill|tag|chip)\b/i;
 const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u2728\u2B50\u26A1\u2705\u274C\u274E\u26A0\u2764\uFE0F]/u;
+const BARE_CONFIRM_RE = /^(?:ok|confirm|proceed|yes|submit)$/i, ROW_DELETE_BTN_RE = /^(?:[×✕✖]|delete|remove)$/i;
+const RAW_JSON_UI_RE = /\{\s*"[^"\n]{1,60}"\s*:\s*(?:"[^"\n]*"|-?\d+(?:\.\d+)?|true|false|null|\[|\{)\s*,\s*"[^"\n]{1,60}"\s*:/;
+const AI_BUZZWORD_RE = /\b(?:delve\s+into|tapestry\s+of|unlock\s+the\s+power\s+of|revolutionize\s+your|seamless\s+synergy|elevate\s+your\s+workflow|game-changing|cutting-edge\s+ai-powered)\b/i;
 const normGrp = g => (!g || g === 'all') ? 'all' : g === 'ornamentation' ? 'style-pack' : g;
+function parseCssBgAlpha(body) {
+  const m = String(body || '').match(/(?:^|;)\s*background(?:-color)?\s*:\s*([^;}\n]+)/i), val = m?.[1]?.trim() || '';
+  if (!val || /gradient\(/i.test(val) || /\bvar\s*\(/i.test(val)) return null;
+  if (/(?:^|\s)transparent(?:\s|!|$)/i.test(val)) return 0;
+  const rgba = val.match(/rgba?\(\s*\d+\s*[,\s]\s*\d+\s*[,\s]\s*\d+\s*[,/]\s*([\d.]+)(%?)\s*\)/i);
+  if (rgba) return rgba[2] === '%' ? Number(rgba[1]) / 100 : Number(rgba[1]);
+  const hx = val.match(/#([0-9a-f]{8}|[0-9a-f]{4})\b/i)?.[1];
+  return hx ? parseInt(hx.length === 8 ? hx.slice(6, 8) : hx[3] + hx[3], 16) / 255 : null;
+}
 
 export function isAntiSlopDisabled(opts = {}, env = process.env) {
   if (opts.disableAntiSlop === true || opts.profile?.anti_slop === false) return true;
@@ -75,7 +87,7 @@ function rgbInBand([r, g, b], band) {
 
 export function buildDeslopDomExpression(opts = {}) {
   const profile = resolveProfile(opts);
-  const cfg = { maxCardWords: opts.maxCardWords ?? 90, maxSectionWords: opts.maxSectionWords ?? 140, maxCardElements: opts.maxCardElements ?? 18, maxCardPills: opts.maxCardPills ?? 4, maxViewportControls: opts.maxViewportControls ?? 45, maxCardBorderedBoxes: opts.maxCardBorderedBoxes ?? 5, maxRowLines: opts.maxRowLines ?? 3, badgeRatioThreshold: opts.badgeRatioThreshold ?? 0.5, profile };
+  const cfg = { maxCardWords: opts.maxCardWords ?? 90, maxSectionWords: opts.maxSectionWords ?? 140, maxCardElements: opts.maxCardElements ?? 18, maxCardPills: opts.maxCardPills ?? 4, maxViewportControls: opts.maxViewportControls ?? 45, maxCardBorderedBoxes: opts.maxCardBorderedBoxes ?? 5, maxRowLines: opts.maxRowLines ?? 3, badgeRatioThreshold: opts.badgeRatioThreshold ?? 0.5, viewportWidth: opts.width ?? null, profile };
   return `(() => {
     const CFG = ${JSON.stringify(cfg)}, PROF = CFG.profile || {};
     const parseRgb = c => { const m = String(c || '').match(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
@@ -239,6 +251,36 @@ export function buildDeslopDomExpression(opts = {}) {
       const acts = [...row.querySelectorAll('a,button')].filter(visOpaque);
       if (acts.length === 1 && row.getBoundingClientRect().width > 180 && acts[0].getBoundingClientRect().width / row.getBoundingClientRect().width < 0.3) nonClickableRows.push(tagCls(row));
     }
+    const isDomExempt = el => { if (!el) return false; if (el.closest?.('[data-rule-exempt]')) return true; for (let s = el.previousSibling; s; s = s.previousSibling) { if (s.nodeType === 8 && /@rule-exempt\\b/i.test(s.nodeValue || '')) return true; if (s.nodeType === 1 || (s.nodeType === 3 && s.textContent.trim())) break; } return false; };
+    const BARE_CONF_DOM_RE = /^(?:ok|confirm|proceed|yes|submit)$/i, ROW_DEL_DOM_RE = /^(?:[×✕✖]|delete|remove)$/i;
+    const CONF_SCOPE = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal="true"],.modal,.v5-modal,.confirm-card,.confirm-modal,.confirm-dialog,.confirm-acts,.modal-actions,[data-confirm-modal]';
+    const bareConfirmLabels = els.filter(el => !isDomExempt(el) && el.matches('button,[role=button],input[type=submit],input[type=button]') && (el.closest(CONF_SCOPE) || el.matches('[data-confirm],[data-act="go"],.confirm-btn'))).map(btn => ({ el: tagCls(btn), label: (btn.tagName === 'INPUT' ? (btn.value || '') : (btn.innerText || btn.textContent || '')).replace(/\\s+/g, ' ').trim() })).filter(x => BARE_CONF_DOM_RE.test(x.label));
+    const repeatedRowDeletes = [];
+    for (const lg of els.filter(el => !isDomExempt(el) && el.matches('ul,ol,tbody,.list,.rows,[role=list],.v5-flat-list,table') && !(el.tagName === 'TABLE' && el.querySelector('tbody')))) {
+      const rows = [...lg.children].filter(ch => visOpaque(ch) && ch.matches('li,tr,.row,.list-row,.v5-srow,.item,[role=listitem],[role=row],div'));
+      const delRows = rows.length >= 3 ? rows.filter(r => !isDomExempt(r) && [...r.querySelectorAll('button,[role=button]')].some(b => { if (!visOpaque(b) || b.closest('[role=menu],.ov-pop')) return false; const txt = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim(), aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim(); return ROW_DEL_DOM_RE.test(txt) || (/^(?:delete|remove)\\b/i.test(aria) && (!txt || /^[×✕✖🗑]$/.test(txt))); })).length : 0;
+      if (delRows >= 3) repeatedRowDeletes.push({ el: tagCls(lg), count: delRows, total: rows.length });
+    }
+    const elIdCls = el => (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''), transparentModals = [];
+    for (const el of els.filter(el => !isDomExempt(el) && el.matches('dialog[open],[role=dialog],[role=alertdialog],[aria-modal="true"],.modal,.v5-modal,.confirm-card,.confirm-modal,.confirm-dialog') && !/lightbox|\\blb\\b/i.test(elIdCls(el)))) {
+      const s = getComputedStyle(el), bg = parseRgb(s.backgroundColor), alpha = bg ? bg[3] : 0;
+      if (alpha < 0.85 && (!s.backgroundImage || s.backgroundImage === 'none')) {
+        const r = el.getBoundingClientRect(), hasOpaqueChild = r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.9 && [...el.children].some(ch => { if (!visOpaque(ch)) return false; const cb = parseRgb(getComputedStyle(ch).backgroundColor); return cb && cb[3] >= 0.85; });
+        if (!hasOpaqueChild) transparentModals.push({ el: tagCls(el), alpha: +alpha.toFixed(2), reason: 'surface' });
+        else if (alpha < 0.15 && (!s.backdropFilter || s.backdropFilter === 'none')) transparentModals.push({ el: tagCls(el), alpha: +alpha.toFixed(2), reason: 'scrim' });
+      }
+    }
+    for (const el of els.filter(el => !isDomExempt(el) && el.matches('.backdrop,.v5-backdrop,.modal-backdrop,.confirm-scrim,.dialog-backdrop,.scrim,.v5-scrim,[data-backdrop],[data-scrim]') && !/ctx|context-?menu|menu-scrim|popover-scrim/i.test(elIdCls(el)))) {
+      const s = getComputedStyle(el), r = el.getBoundingClientRect(), bg = parseRgb(s.backgroundColor), alpha = bg ? bg[3] : 0;
+      if ((s.position === 'fixed' || s.position === 'absolute') && r.width >= innerWidth * 0.7 && r.height >= innerHeight * 0.7 && alpha < 0.15 && (!s.backdropFilter || s.backdropFilter === 'none')) transparentModals.push({ el: tagCls(el), alpha: +alpha.toFixed(2), reason: 'scrim' });
+    }
+    const disabledPointerCursors = els.filter(el => !isDomExempt(el) && el.matches('button:disabled,input[type=button]:disabled,input[type=submit]:disabled,button[aria-disabled="true"],[role=button][aria-disabled="true"]') && getComputedStyle(el).cursor === 'pointer').map(tagCls);
+    const MOBILE_KBD_RE = /\\b(?:shift\\s*\\+\\s*enter|press\\s+enter|cmd\\s*\\+\\s*enter|command\\s*\\+\\s*enter|ctrl\\s*\\+\\s*enter|enter\\s+to\\s+send|shift\\s*\\+\\s*return)\\b|⌘\\s*\\+?\\s*enter/i;
+    const RAW_JSON_DOM_RE = /\\{\\s*"[^"\\n]{1,60}"\\s*:\\s*(?:"[^"\\n]*"|-?\\d+(?:\\.\\d+)?|true|false|null|\\[|\\{)\\s*,\\s*"[^"\\n]{1,60}"\\s*:/;
+    const AI_BUZZ_DOM_RE = /\\b(?:delve\\s+into|tapestry\\s+of|unlock\\s+the\\s+power\\s+of|revolutionize\\s+your|seamless\\s+synergy|elevate\\s+your\\s+workflow|game-changing|cutting-edge\\s+ai-powered)\\b/i;
+    const isMobileVp = Math.min(window.innerWidth || 9999, window.visualViewport?.width || 9999, CFG.viewportWidth || 9999) <= 768;
+    const mobileKeyboardHints = isMobileVp ? els.filter(el => el.matches('input,textarea') && !isDomExempt(el)).map(el => { const hm = String(el.placeholder || '').match(MOBILE_KBD_RE); return hm ? tagCls(el) + ':' + hm[0] : ''; }).filter(Boolean) : [];
+    const rawJsonInUi = [], aiBuzzwordCopy = [];
 
     // Style-pack metrics (enforced only when enabled in profile)
     const bgLum = +relLum(parseRgb(getComputedStyle(document.body).backgroundColor) || [255, 255, 255, 1]).toFixed(4);
@@ -254,6 +296,12 @@ export function buildDeslopDomExpression(opts = {}) {
       const t = n.textContent || '';
       if (EMOJI_DOM_RE.test(t)) emojiIcons.push(tagCls(p) + ':' + t.trim().slice(0, 32));
       if (/[¶§]/.test(t) || /\\s[·|]\\s/.test(t)) unusualGlyphs.push(tagCls(p) + ':' + t.trim().slice(0, 32));
+      if (!isDomExempt(p) && !p.closest('textarea')) {
+        if (isMobileVp) { const km = t.match(MOBILE_KBD_RE); if (km) mobileKeyboardHints.push(tagCls(p) + ':' + km[0]); }
+        if (RAW_JSON_DOM_RE.test(t)) rawJsonInUi.push(tagCls(p) + ':' + t.trim().slice(0, 48));
+        const bm = t.match(AI_BUZZ_DOM_RE);
+        if (bm) aiBuzzwordCopy.push(tagCls(p) + ':' + bm[0]);
+      }
     }
     const bands = Array.isArray(PROF.banned_hue_bands) ? PROF.banned_hue_bands : [];
     for (const el of els) {
@@ -279,9 +327,9 @@ export function buildDeslopDomExpression(opts = {}) {
     }
     return {
       nestedBorders, borderClutterCards, coloredLeftBorders, cornerMismatches,
-      denseCards, crowdedCards, excessivePillContainers, viewportControls, multiLabelInputs, rowClutter, routineBadgeLists, duplicateAdjacent, redundantRowSubtitles, sprawlingDecisionOptions,
+      denseCards, crowdedCards, excessivePillContainers, viewportControls, multiLabelInputs, rowClutter, routineBadgeLists, duplicateAdjacent, redundantRowSubtitles, sprawlingDecisionOptions, repeatedRowDeletes, rawJsonInUi, aiBuzzwordCopy,
       overflow, severeOverlaps, clippedTexts, raggedAlignments, unalignedNumbers, weightShifts, fadeTraps,
-      nestedModals: visibleModals > 1, visibleModals, stackedToasts, nonClickableRows,
+      nestedModals: visibleModals > 1, visibleModals, stackedToasts, nonClickableRows, bareConfirmLabels, transparentModals, disabledPointerCursors, mobileKeyboardHints,
       bgLum, bannedHueHits, rawSelects, unusualGlyphs, uppercaseEyebrows, decorativeGradients, gridBackgrounds,
       chromaticGlows, bezelChrome, pulsingDots, emojiIcons, sparkleIcons, svgChartViolations, buttonArrows,
       zeroPaddedMarkers, primaryButtons, fontSizes: [...fontSizeSet].sort((a, b) => a - b), monoControls, unstyledScrollbars, cfg: CFG,
@@ -307,6 +355,9 @@ export function collectDomViolations(m, group = 'all', opts = {}) {
     if (m.duplicateAdjacent?.length) add('anti-slop', 'density', 'duplicate-adjacent-content', `duplicate adjacent headings/metrics: ${m.duplicateAdjacent.slice(0, 4).map(x => `"${x.text}"`).join(', ')}`);
     if (m.redundantRowSubtitles?.length) add('anti-slop', 'density', 'redundant-row-subtitle', `redundant row subtitle(s): ${m.redundantRowSubtitles.slice(0, 4).map(x => `${x.el}(${x.reason}:"${x.text}")`).join(', ')}`);
     if (m.sprawlingDecisionOptions?.length) add('anti-slop', 'density', 'sprawling-decision-options', `sprawling multi-line decision option(s): ${m.sprawlingDecisionOptions.slice(0, 4).map(x => `${x.el}(${x.words}w,${x.height}px,${x.lines}L)`).join(', ')}`);
+    if (m.repeatedRowDeletes?.length) add('anti-slop', 'density', 'repeated-row-delete', `repeated inline row delete buttons (>=3 rows): ${m.repeatedRowDeletes.slice(0, 4).map(x => `${x.el}(${x.count}/${x.total})`).join(', ')}`);
+    if (m.rawJsonInUi?.length) add('anti-slop', 'density', 'raw-json-in-ui', `raw JSON object rendered outside <pre>/<code>: ${m.rawJsonInUi.slice(0, 4).join(', ')}`);
+    if (m.aiBuzzwordCopy?.length) add('anti-slop', 'density', 'ai-buzzword-copy', `AI-slop marketing buzzword in UI copy: ${m.aiBuzzwordCopy.slice(0, 4).join(', ')}`);
     if (m.overflow > 1) add('anti-slop', 'layout-geometry', 'horizontal-overflow', `horizontal viewport overflow ${m.overflow}px`);
     if (m.severeOverlaps?.length) add('anti-slop', 'layout-geometry', 'severe-overlap', `severe element overlap(s): ${m.severeOverlaps.slice(0, 4).join('; ')}`);
     if (m.clippedTexts?.length) add('anti-slop', 'layout-geometry', 'clipped-text', `off-screen/clipped text: ${m.clippedTexts.slice(0, 4).join(', ')}`);
@@ -317,6 +368,10 @@ export function collectDomViolations(m, group = 'all', opts = {}) {
     if (m.nestedModals) add('anti-slop', 'interaction', 'nested-modals', `${m.visibleModals} modal dialogs open simultaneously`);
     if (m.stackedToasts >= 2) add('anti-slop', 'interaction', 'stacked-toasts', `${m.stackedToasts} simultaneous toast notifications stacked`);
     if (m.nonClickableRows?.length) add('anti-slop', 'interaction', 'non-clickable-row', `non-clickable list row(s): ${m.nonClickableRows.slice(0, 4).join(', ')}`);
+    if (m.bareConfirmLabels?.length) add('anti-slop', 'interaction', 'bare-confirm-label', `bare confirm button label without Verb+Target: ${m.bareConfirmLabels.slice(0, 4).map(x => `${x.el}("${x.label}")`).join(', ')}`);
+    if (m.transparentModals?.length) add('anti-slop', 'interaction', 'transparent-modal-backdrop', `transparent/low-alpha modal surface or scrim: ${m.transparentModals.slice(0, 4).map(x => `${x.el}(${x.reason},a=${x.alpha})`).join(', ')}`);
+    if (m.disabledPointerCursors?.length) add('anti-slop', 'interaction', 'disabled-pointer-cursor', `disabled control using cursor:pointer: ${m.disabledPointerCursors.slice(0, 4).join(', ')}`);
+    if (m.mobileKeyboardHints?.length) add('anti-slop', 'interaction', 'mobile-keyboard-hint', `desktop keyboard shortcut hint visible on mobile viewport (<=768px): ${m.mobileKeyboardHints.slice(0, 4).join(', ')}`);
   }
   if (p.max_bg_luminance != null && m.bgLum > p.max_bg_luminance) add('style-pack', 'style-pack', 'bg-luminance-cap', `bg luminance ${m.bgLum} > ${p.max_bg_luminance}`);
   if (p.banned_hue_bands?.length && m.bannedHueHits?.length) add('style-pack', 'style-pack', 'banned-color-hue', `banned hue color(s): ${m.bannedHueHits.slice(0, 5).join(', ')}`);
@@ -509,9 +564,10 @@ function auditSwiftStatic(source, filename, opts, p) {
   }
   if (p.anti_slop) {
     const maxPills = opts.maxCardPills ?? 4, maxWords = opts.maxStaticCardWords ?? 110;
-    const walk = (n, bAnc, mAnc) => {
+    const walk = (n, bAnc, mAnc, cAnc) => {
       const bordered = /\.(?:stroke|strokeBorder)\s*\(/.test(n.tail) || /\.border\s*\(\s*(?!Color\.clear\b)/.test(n.tail);
       const modal = /\.(?:sheet|fullScreenCover|popover)\s*\(/.test(n.tail + ' ' + n.head);
+      const confirmModal = /\.(?:sheet|fullScreenCover|popover|alert|confirmationDialog)\s*\(|\b(?:ModalBackdrop|ConfirmModal|ConfirmDialog|ConfirmSheet)\b/i.test(n.head);
       if (bordered && bAnc.length) add('anti-slop', 'nested-borders', 'nested-border-depth', n.line, `nested bordered SwiftUI container depth=${bAnc.length + 1}`);
       if (modal && mAnc.length) add('anti-slop', 'interaction', 'nested-modals', n.line, 'nested SwiftUI modal inside open modal');
       const slice = clean.slice(n.start, n.end);
@@ -521,14 +577,17 @@ function auditSwiftStatic(source, filename, opts, p) {
       }
       let own = slice.slice(1);
       for (let i = n.children.length - 1; i >= 0; i--) { const ch = n.children[i]; own = own.slice(0, ch.start - n.start - 1) + ' '.repeat(ch.end - ch.start + 1) + own.slice(ch.end - n.start); }
+      if (confirmModal || cAnc) for (const bm of own.matchAll(/\bButton\s*\(\s*"(OK|Ok|Confirm|Proceed|Yes|Submit)"/g)) add('anti-slop', 'interaction', 'bare-confirm-label', lineAt(n.start + 1 + bm.index), `bare SwiftUI modal confirm Button("${bm[1]}") without Verb+Target`);
       const texts = [...own.matchAll(/\bText\s*\(\s*"([^"\n]{3,80})"\s*\)/g)];
       for (let i = 1; i < texts.length; i++) if (texts[i][1].trim().toLowerCase() === texts[i - 1][1].trim().toLowerCase() && !/\b(?:if|else|switch|case|ForEach|struct|func)\b/.test(own.slice(texts[i - 1].index + texts[i - 1][0].length, texts[i].index))) add('anti-slop', 'density', 'duplicate-adjacent-content', lineAt(n.start + 1 + texts[i].index), `duplicate adjacent SwiftUI Text("${texts[i][1]}")`);
-      for (const ch of n.children) walk(ch, bordered ? [...bAnc, n] : bAnc, modal ? [...mAnc, n] : mAnc);
+      for (const ch of n.children) walk(ch, bordered ? [...bAnc, n] : bAnc, modal ? [...mAnc, n] : mAnc, confirmModal || cAnc);
     };
-    walk(root, [], []);
+    walk(root, [], [], false);
+    for (const m of clean.matchAll(/\bconfirmLabel\s*[:=]\s*"(OK|Ok|Confirm|Proceed|Yes|Submit)"/g)) add('anti-slop', 'interaction', 'bare-confirm-label', lineAt(m.index), `bare SwiftUI confirmLabel "${m[1]}" without Verb+Target`);
     for (const m of clean.matchAll(/\.overlay\s*\(\s*alignment\s*:\s*\.leading\s*\)\s*\{\s*Rectangle\s*\(\s*\)/g)) add('anti-slop', 'nested-borders', 'colored-left-border', lineAt(m.index), 'leading vertical Rectangle left-border accent bar');
     for (const m of clean.matchAll(/\.opacity\s*\(\s*0(?:\.0+)?\s*\)(?:[\s\S]{0,80}?\.animation\s*\()/g)) add('anti-slop', 'layout-geometry', 'scroll-fade-trap', lineAt(m.index), 'static .opacity(0) paired with .animation(...) fade trap');
     for (const m of clean.matchAll(/\bText\s*\(\s*"([^"]{240,})"\s*\)/g)) { const w = m[1].trim().split(/\s+/).filter(Boolean).length; if (w > maxWords) add('anti-slop', 'density', 'card-word-bloat', lineAt(m.index), `SwiftUI Text literal has ${w} words (>${maxWords})`); }
+    for (const m of clean.matchAll(/\b(?:Text|Label)\s*\(\s*"((?:[^"\\\n]|\\.)+)"\s*\)/g)) { const lit = m[1].replace(/\\"/g, '"'), bm = lit.match(AI_BUZZWORD_RE); if (RAW_JSON_UI_RE.test(lit)) add('anti-slop', 'density', 'raw-json-in-ui', lineAt(m.index), `raw JSON in SwiftUI (${lit.slice(0, 48)})`); if (bm) add('anti-slop', 'density', 'ai-buzzword-copy', lineAt(m.index), `AI buzzword ("${bm[0]}")`); }
   }
   if (p.max_bg_luminance != null) for (const m of clean.matchAll(/\.preferredColorScheme\s*\(\s*\.light\s*\)/g)) add('style-pack', 'style-pack', 'bg-luminance-cap', lineAt(m.index), 'light color scheme banned by profile');
   if (p.banned_hue_bands?.length) {
@@ -556,7 +615,17 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
   const borderedClasses = extractBorderedCssClasses(cssSegs.map(s => s.text).join('\n'));
   for (const seg of cssSegs) {
     const css = seg.text.replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '));
-    if (p.anti_slop) for (const m of css.matchAll(/border-left\s*:\s*([2-9]|\d{2,})px\s+solid\s+([^;}\n]+)/gi)) if (!/^(?:transparent|inherit|currentcolor|var\(--(?:border|hairline|line|divider))/i.test(m[2].trim())) add('anti-slop', 'nested-borders', 'colored-left-border', lineAt(seg.baseOffset + m.index), `thick left-border accent bar (${m[0].trim()})`);
+    if (p.anti_slop) {
+      for (const m of css.matchAll(/border-left\s*:\s*([2-9]|\d{2,})px\s+solid\s+([^;}\n]+)/gi)) if (!/^(?:transparent|inherit|currentcolor|var\(--(?:border|hairline|line|divider))/i.test(m[2].trim())) add('anti-slop', 'nested-borders', 'colored-left-border', lineAt(seg.baseOffset + m.index), `thick left-border accent bar (${m[0].trim()})`);
+      for (const rm of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+        const sel = rm[1], body = rm[2], ruleLine = lineAt(seg.baseOffset + rm.index + (sel.match(/^\s*/)?.[0].length || 0)), selParts = sel.split(',').map(s => s.trim()).filter(Boolean), bgAlpha = parseCssBgAlpha(body);
+        if (/(?:^|;)\s*cursor\s*:\s*pointer\b/i.test(body) && selParts.some(sp => /(?::disabled|\[disabled\b|\[aria-disabled\s*=\s*["']?true["']?\])/i.test(sp.replace(/:not\([^)]*\)/gi, '')))) add('anti-slop', 'interaction', 'disabled-pointer-cursor', ruleLine, `disabled selector sets cursor:pointer (${sel.trim().slice(0, 60)})`);
+        if (bgAlpha !== null) {
+          if (selParts.some(sp => !/lightbox|\blb\b|::backdrop|ctx|menu/i.test(sp) && /(?:^|[\s>+~])(?:dialog|\.(?:modal|v5-modal|confirm-card|confirm-modal|confirm-dialog)|\[role\s*=\s*["']?(?:alert)?dialog["']?\])(?![a-z0-9_-])/i.test(sp)) && bgAlpha < 0.85) add('anti-slop', 'interaction', 'transparent-modal-backdrop', ruleLine, `modal surface low-alpha background (alpha=${bgAlpha.toFixed(2)})`);
+          else if (selParts.some(sp => !/ctx|menu/i.test(sp) && /(?:::backdrop|\.(?:modal-backdrop|v5-backdrop|confirm-scrim|dialog-backdrop))(?![a-z0-9_-])/i.test(sp)) && bgAlpha < 0.15 && !/backdrop-filter\s*:\s*blur/i.test(body)) add('anti-slop', 'interaction', 'transparent-modal-backdrop', ruleLine, `modal scrim transparent (alpha=${bgAlpha.toFixed(2)})`);
+        }
+      }
+    }
     if (p.max_bg_luminance != null) {
       for (const m of css.matchAll(/prefers-color-scheme\s*:\s*light/gi)) add('style-pack', 'style-pack', 'bg-luminance-cap', lineAt(seg.baseOffset + m.index), 'prefers-color-scheme: light banned by profile');
       for (const m of css.matchAll(/(?:^|[}\s])(?:body|html|:root)\s*\{([^}]+)\}/gi)) { const bgM = m[1].match(/background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,8})\b/i), rgb = bgM && parseHexRgb(bgM[1]); if (rgb && rgbLum(rgb) > p.max_bg_luminance) add('style-pack', 'style-pack', 'bg-luminance-cap', lineAt(seg.baseOffset + m.index), `light root background ${bgM[1]} > ${p.max_bg_luminance}`); }
@@ -574,37 +643,54 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
     }
   }
 
+  if (p.anti_slop && !/\.css$/i.test(filename)) for (const m of source.matchAll(/\bconfirmLabel\s*[:=]\s*["'`](OK|Ok|Confirm|Proceed|Yes|Submit)["'`]/g)) add('anti-slop', 'interaction', 'bare-confirm-label', lineAt(m.index), `bare confirmLabel "${m[1]}" without Verb+Target`);
   if (!/\.css$/i.test(filename) && (!/\.(?:js|mjs|ts)$/i.test(filename) || /<[a-zA-Z][a-zA-Z0-9-]*[\s>]/.test(source))) {
+    const isCodeFile = /\.(?:js|mjs|ts)$/i.test(filename);
     const markup = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, m => m.replace(/[^\n]/g, ' ')).replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, m => m.replace(/[^\n]/g, ' ')).replace(/<!--[\s\S]*?-->/g, m => m.replace(/[^\n]/g, ' '));
     const stack = [], maxCardPills = opts.maxCardPills ?? 4;
     for (const m of markup.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*?)(\/?)>/g)) {
       const isClose = m[1] === '/', tag = m[2].toLowerCase(), attrs = m[3] || '', selfClose = m[4] === '/' || VOID_TAGS.has(tag);
       if (isClose) {
         for (let i = stack.length - 1; i >= 0; i--) if (stack[i].tag === tag) {
-          const popped = stack.splice(i)[0];
+          const popped = stack.splice(i)[0], innerSlice = markup.slice(popped.startIdx, m.index);
           if (p.anti_slop && popped.isCard) {
-            const textOnly = markup.slice(popped.startIdx, m.index).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-            const words = textOnly ? textOnly.split(' ').length : 0;
+            const textOnly = innerSlice.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), words = textOnly ? textOnly.split(' ').length : 0;
             if (words > (opts.maxStaticCardWords ?? 110)) add('anti-slop', 'density', 'card-word-bloat', popped.line, `<${popped.label}> has ${words} words`);
             if (popped.leafCount > (opts.maxCardElements ?? 18)) add('anti-slop', 'density', 'card-element-bloat', popped.line, `<${popped.label}> has ${popped.leafCount} child elements`);
             if (popped.pillCount > maxCardPills) add('anti-slop', 'density', 'excessive-pills', popped.line, `<${popped.label}> has ${popped.pillCount} pill/badge elements (>${maxCardPills})`);
           }
+          if (p.anti_slop && popped.tag === 'button' && !/\$\{/.test(innerSlice)) {
+            const bTxt = innerSlice.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            if ((popped.isConfirmBtn || stack.some(x => x.inConfirmSurface)) && BARE_CONFIRM_RE.test(bTxt)) add('anti-slop', 'interaction', 'bare-confirm-label', popped.line, `bare modal/confirm button "${bTxt}" without Verb+Target`);
+            if (!popped.isHidden && !stack.some(x => x.isMenu) && (ROW_DELETE_BTN_RE.test(bTxt) || (/^(?:delete|remove)\b/i.test(popped.aria) && (!bTxt || /^[×✕✖🗑]$/.test(bTxt))))) { const rowAnc = [...stack].reverse().find(x => x.isListRow); if (rowAnc) rowAnc.hasDelBtn = true; }
+          }
+          if (p.anti_slop && popped.isListRow && popped.hasDelBtn) { const listAnc = [...stack].reverse().find(x => x.isListContainer); if (listAnc) listAnc.delRows++; }
+          if (p.anti_slop && popped.isListContainer && popped.delRows >= 3) add('anti-slop', 'density', 'repeated-row-delete', popped.line, `<${popped.label}> shows inline delete buttons on ${popped.delRows} sibling rows (>=3)`);
           break;
         }
         continue;
       }
-      const tagLine = lineAt(m.index), cls = getAttr(attrs, 'class') || getAttr(attrs, 'className'), label = tag + (cls ? '.' + cls.trim().split(/\s+/)[0] : '');
-      if (p.ban_native_select && tag === 'select' && !isHiddenFormOrUtilityControl(attrs, sourceLines, tagLine)) add('style-pack', 'style-pack', 'raw-select', tagLine, 'native <select> element banned by profile');
+      const tagLine = lineAt(m.index), cls = getAttr(attrs, 'class') || getAttr(attrs, 'className'), label = tag + (cls ? '.' + cls.trim().split(/\s+/)[0] : ''), styleAttr = getAttr(attrs, 'style'), isHidden = isHiddenFormOrUtilityControl(attrs, sourceLines, tagLine);
+      if (p.ban_native_select && tag === 'select' && !isHidden) add('style-pack', 'style-pack', 'raw-select', tagLine, 'native <select> element banned by profile');
       if (p.anti_slop && isStaticScrollFadeTrap(tag, attrs, sourceLines, tagLine)) add('anti-slop', 'layout-geometry', 'scroll-fade-trap', tagLine, `inline opacity:0 content (<${tag}>)`);
       for (const anc of stack) { if (anc.isCard && !CONTAINER_TAGS.has(tag)) anc.leafCount++; if (anc.isCard && PILL_CLASS_RE.test(cls)) anc.pillCount++; }
-      const isBordered = (CONTAINER_TAGS.has(tag) || tag === 'span' || tag === 'p') && elementHasInlineFullBorder(attrs, borderedClasses);
-      const clsList = cls ? cls.trim().split(/\s+/) : [];
-      const isModal = tag === 'dialog' || /\brole\s*=\s*["']dialog["']/i.test(attrs) || clsList.some(c => c === 'v5-modal' || c === 'modal');
+      const isBordered = (CONTAINER_TAGS.has(tag) || tag === 'span' || tag === 'p') && elementHasInlineFullBorder(attrs, borderedClasses), clsList = cls ? cls.trim().split(/\s+/) : [];
+      const isModal = tag === 'dialog' || /\brole\s*=\s*["'](?:alert)?dialog["']/i.test(attrs) || clsList.some(c => /^(?:v5-modal|modal|confirm-(?:card|modal|dialog))$/.test(c));
+      const inConfirmSurface = isModal || /\b(?:confirm-acts|modal-actions)\b/i.test(cls) || /\b(?:aria-modal\s*=\s*["']true["']|data-confirm-modal)\b/i.test(attrs), isConfirmBtn = /\b(?:data-confirm|data-act\s*=\s*["']go["'])\b/i.test(attrs) || clsList.includes('confirm-btn');
+      if (p.anti_slop && tag === 'input' && /\btype\s*=\s*["']?(?:submit|button)["']?/i.test(attrs) && (isConfirmBtn || stack.some(x => x.inConfirmSurface))) { const val = getAttr(attrs, 'value').trim(); if (val && !/\$\{/.test(val) && BARE_CONFIRM_RE.test(val)) add('anti-slop', 'interaction', 'bare-confirm-label', tagLine, `bare modal/confirm input "${val}" without Verb+Target`); }
+      if (p.anti_slop && (tag === 'button' || tag === 'input') && /(?:^|\s)disabled(?:\s*=|\s|$)|\baria-disabled\s*=\s*["']?true["']?/i.test(attrs) && /(?:^|;)\s*cursor\s*:\s*pointer\b/i.test(styleAttr)) add('anti-slop', 'interaction', 'disabled-pointer-cursor', tagLine, `disabled <${tag}> sets inline cursor:pointer`);
+      if (p.anti_slop && isModal && !/lightbox|\blb\b/i.test(`${getAttr(attrs, 'id')} ${cls}`)) { const a = parseCssBgAlpha(styleAttr); if (a !== null && a < 0.85) add('anti-slop', 'interaction', 'transparent-modal-backdrop', tagLine, `<${label}> transparent/low-alpha inline background (alpha=${a.toFixed(2)})`); }
       if (p.anti_slop && isBordered) { const bAnc = stack.filter(x => x.isBordered); if (bAnc.length) add('anti-slop', 'nested-borders', 'nested-border-depth', tagLine, `nested bordered container depth=${bAnc.length + 1}: ${[...bAnc.map(x => x.label), label].join(' > ')}`); }
       if (p.anti_slop && isModal && stack.some(x => x.isModal)) add('anti-slop', 'interaction', 'nested-modals', tagLine, `nested modal <${label}> inside open modal`);
-      if (!selfClose) stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, isCard: (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard), leafCount: 0, pillCount: 0 });
+      if (!selfClose) stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, inConfirmSurface, isConfirmBtn, isHidden, aria: getAttr(attrs, 'aria-label') || getAttr(attrs, 'title'), isMenu: /\brole\s*=\s*["']menu["']/i.test(attrs) || clsList.includes('ov-pop'), isListContainer: !isCodeFile && (tag === 'ul' || tag === 'ol' || tag === 'tbody' || clsList.some(c => c === 'list' || c === 'rows' || c === 'v5-flat-list')), isListRow: !isCodeFile && (tag === 'li' || tag === 'tr' || clsList.some(c => c === 'row' || c === 'list-row' || c === 'v5-srow')), hasDelBtn: false, delRows: 0, isCard: (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard), leafCount: 0, pillCount: 0 });
     }
     if (p.anti_slop) {
+      if (!isCodeFile) for (const tm of markup.replace(/<(pre|code)\b[^>]*>[\s\S]*?<\/\1>/gi, m => m.replace(/[^\n]/g, ' ')).matchAll(/>([^<]+)</g)) {
+        const txt = tm[1], bm = txt.match(AI_BUZZWORD_RE);
+        if (!txt.trim() || /\$\{/.test(txt)) continue;
+        if (RAW_JSON_UI_RE.test(txt)) add('anti-slop', 'density', 'raw-json-in-ui', lineAt(tm.index + 1), `raw JSON in UI (${txt.trim().slice(0, 48)})`);
+        if (bm) add('anti-slop', 'density', 'ai-buzzword-copy', lineAt(tm.index + 1), `AI buzzword ("${bm[0]}")`);
+      }
       let prevH = null;
       for (const m of markup.matchAll(/<(h[1-6])\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
         const txt = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), norm = txt.toLowerCase();

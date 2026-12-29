@@ -52,8 +52,7 @@ node -e 'const html = require("fs").readFileSync("product-design/web/index.html"
 echo "==> [2/8] Privacy, browser extension, headless browser, mockup & structural unit tests"
 node --test \
   .github/privacy.test.mjs \
-  automation/browser/browser.test.cjs \
-  automation/browser/chat.test.cjs \
+  automation/browser/*.test.cjs \
   product-design/verify/*.test.mjs \
   .hive/*.test.mjs \
   product-design/web/*.test.mjs \
@@ -68,6 +67,7 @@ node .hive/verify-rules.mjs --check-visual-clutter
 node .hive/verify-rules.mjs --check-eval-suite
 node .hive/verify-rules.mjs --check-core-gates
 node .hive/verify-rules.mjs --check-core-purity
+node .hive/verify-rules.mjs --check-product-invariants
 
 echo "==> [4/8] Mac static guards, workflow/CI tests & package.sh syntax check"
 bash automation/desktop/chat_static.test.sh

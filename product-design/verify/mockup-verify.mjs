@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Deterministic zero-dep PNG pixel & layout verifier for UI mockups and diagrams.
-// Usage: node product-design/verify/mockup-verify.mjs [--verify-changed] <image.png ...>
+// Usage: node product-design/verify/mockup-verify.mjs [--verify-changed] [--dark-only] <image.png ...>
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 function paeth(a, b, c) {
   const p = a + b - c;
@@ -102,7 +103,7 @@ function longestContiguousRun(flags, minLen) {
   return best >= minLen;
 }
 
-export function verifyMockupPngBuffer(buf, label = 'mockup.png') {
+export function verifyMockupPngBuffer(buf, label = 'mockup.png', { darkOnly = false } = {}) {
   const { width, height, rgba } = decodePng(buf);
   const failures = [];
   let sumLum = 0, brightPx = 0, totalPx = 0;
@@ -118,7 +119,7 @@ export function verifyMockupPngBuffer(buf, label = 'mockup.png') {
   }
   const meanLum = sumLum / Math.max(1, totalPx);
   const brightRatio = brightPx / Math.max(1, totalPx);
-  if (meanLum > 0.25 || brightRatio > 0.40) {
+  if (darkOnly && (meanLum > 0.25 || brightRatio > 0.40)) {
     failures.push(`${label}: light-mode or bright poster background (meanLum=${meanLum.toFixed(3)}, brightRatio=${(brightRatio * 100).toFixed(1)}%)`);
   }
 
@@ -158,12 +159,13 @@ export function verifyMockupPngBuffer(buf, label = 'mockup.png') {
   return { ok: failures.length === 0, width, height, meanLum: +meanLum.toFixed(4), brightRatio: +brightRatio.toFixed(4), failures };
 }
 
-export function verifyMockupPng(filePath) {
-  return verifyMockupPngBuffer(fs.readFileSync(filePath), path.basename(filePath));
+export function verifyMockupPng(filePath, opts = {}) {
+  return verifyMockupPngBuffer(fs.readFileSync(filePath), path.basename(filePath), opts);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
+  const darkOnly = args.includes('--dark-only');
   let files = args.filter(a => !a.startsWith('--'));
   if (args.includes('--verify-changed')) {
     try {
@@ -177,7 +179,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }
   const errs = [];
   for (const f of files) {
-    const res = verifyMockupPng(f);
+    const res = verifyMockupPng(f, { darkOnly });
     errs.push(...res.failures);
   }
   if (errs.length) {

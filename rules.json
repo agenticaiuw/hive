@@ -393,6 +393,56 @@
       }
     },
     {
+      "id": "hive.no-secrets-or-ssn-in-diff",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Never commit API keys (Anthropic, OpenAI, GitHub PAT, AWS access key) or US Social Security Numbers in diffs.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"]
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_regexes": [
+          "sk-ant-api03-[A-Za-z0-9_-]{16,}",
+          "sk-proj-[A-Za-z0-9_-]{16,}",
+          "ghp_[A-Za-z0-9]{20,}",
+          "\\bAKIA[0-9A-Z]{16}\\b",
+          "(?<![0-9-])(?!000|666|9\\d\\d)\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}(?![0-9-])"
+        ]
+      }
+    },
+    {
+      "id": "hive.no-hardcoded-feedback-repo",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Never hardcode an upstream GitHub repository slug in report_feedback; configure it via environment or user settings.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "cloud/server/db/ops.rs"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["\"agenticaiuw/hive\""],
+        "added_regexes": [
+          "\"--repo\"\\s*,\\s*\"[a-z0-9_.-]+/[a-z0-9_.-]+\""
+        ]
+      }
+    },
+    {
+      "id": "hive.product-invariants",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Enforce durable Hive product invariants (offline outbox, voice WAV preservation, clean sender bubbles, sticky project nav tabs, Safari isolation/upload guard, safe atomic updater).",
+      "when": {
+        "events": ["pre_commit", "ci"],
+        "diff_glob": "product-design/web/**|automation/desktop/**|automation/browser/worker.js|.hive/verify-rules.mjs"
+      },
+      "check": {
+        "kind": "command",
+        "cmd": "node .hive/verify-rules.mjs --check-product-invariants"
+      }
+    },
+    {
       "id": "hive.bitter-lesson-general-mechanisms",
       "severity": "guide",
       "exempt_tag": false,
