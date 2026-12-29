@@ -702,7 +702,7 @@ pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     let prohib = is_prohib_rule(&low);
     if prohib && (low.contains("git worktree") || low.contains("worktree")) { return Some(("cmd_guard", json!({"deny_patterns": ["git worktree add", "git worktree move", "git worktree repair"]}))); }
     if low.contains("dark-mode only") || low.contains("strictly dark mode") || (low.contains("dark mode") && (low.contains("no light") || low.contains("ban light") || low.contains("never shift between dark mode and light"))) { return Some(("css_dark_mode", json!({"max_bg_luminance": 0.055}))); }
-    if prohib && (low.contains("middle-dot") || low.contains("middle dot")) { return Some(("diff_ban", json!({"literals": [" · "], "path_glob": "**/*.{css,html,htm,jsx,tsx,swift,vue,svelte}"}))); }
+    if prohib && (low.contains("middle-dot") || low.contains("middle dot")) { return Some(("diff_ban", json!({"literals": [" · "], "path_glob": "**/*.{css,html,htm,js,mjs,jsx,ts,tsx,swift,vue,svelte,py}"}))); }
     if prohib && (low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os"))) {
         let mut pats = vec!["<select", "NSPopUpButton"];
         if low.contains(".sheet(") { pats.push(".sheet("); }

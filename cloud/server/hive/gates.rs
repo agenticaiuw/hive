@@ -583,7 +583,7 @@ impl Hive {
             for r in &rules_list {
                 let cmd = s(&r["check_cmd"]);
                 if cmd.trim().is_empty() { continue; }
-                if !hive_protocol::rules::when_matches(r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().any(|f| hive_protocol::rules::when_matches(r, "Stop", f, &prompt_low)) { continue; }
+                if !hive_protocol::rules::when_matches(r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().chain(edited_files.iter()).any(|f| hive_protocol::rules::when_matches(r, "Stop", f, &prompt_low)) { continue; }
                 let rid = r["id"].as_i64().unwrap_or(0);
                 match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
                     Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); ops::record_telemetry_event(self, task, agent, "check_cmd", "check", &[rid], &[], cmd.trim()); }
@@ -603,12 +603,14 @@ impl Hive {
         // Skip bloat/diff/verifier checks for internal workers that made zero edits/commits in the repo
         // (prevents unrelated concurrent commits or dirty edits in a shared checkout from blocking read-only or non-code tasks).
         // External CLI sessions do not stream file-edit events into `self.evidence`, so keep diff gates active for them.
+        let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0;
+        let bloat_scope: Vec<String> = edited_files.iter().map(|p| Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())).collect();
+        if !remote_external_folder && (ever_edited || edited || is_external) && (!bloat_scope.is_empty() || (!is_subagent && is_git)) {
+            let comp_viols = hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope);
+            if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
+        }
         let run_diff_gates = !remote_external_folder && is_git && (ever_edited || edited || is_external);
         if run_diff_gates {
-            let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0;
-            let bloat_scope: Vec<String> = edited_files.iter().map(|p| {
-                Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())
-            }).collect();
             let repo_viols = if !bloat_scope.is_empty() {
                 hive_protocol::rules::verifiers::check_repo_rules_json_scoped(&cwd, base_ref, &bloat_scope)
             } else if is_subagent {
@@ -620,8 +622,6 @@ impl Hive {
                 let msg = repo_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
                 return Err(("rules.json verifier failed", format!("Repo `rules.json` checks failed:\n{msg}\nFix these issues, verify, and end again.")));
             }
-            let comp_viols = if !bloat_scope.is_empty() || !is_subagent { hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope) } else { vec![] };
-            if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
             let bloat_err = if !is_external && !bloat_scope.is_empty() {
                 hive_protocol::rules::bloat_report_scoped(&cwd_str, base_ref, &[], &bloat_scope)
             } else if !is_external && is_subagent {

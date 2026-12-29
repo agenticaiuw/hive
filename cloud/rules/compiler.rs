@@ -437,13 +437,17 @@ fn manifest_adds(line: &str, pkg: &str) -> bool {
     let (low, pl) = (line.trim().to_ascii_lowercase(), pkg.trim().to_ascii_lowercase());
     !low.is_empty() && !pl.is_empty() && !low.starts_with('#') && !low.starts_with("//") && (low.starts_with(&format!("\"{pl}\"")) || low.starts_with(&format!("{pl} ")) || low.starts_with(&format!("{pl}=")) || low.starts_with(&format!("{pl}==")) || low.starts_with(&format!("{pl}>=")) || low.contains(&format!("\"{pl}\":")))
 }
+fn is_test_or_verifier_path(file: &str) -> bool {
+    let low = file.to_ascii_lowercase();
+    low.contains(".test.") || low.contains("_test.") || low.contains(".spec.") || low.contains("-verify.") || low.ends_with("style-pack-checks.mjs")
+}
 fn check_line_match(chk: &CompiledCheck, file: &str, ln: usize, line: &str) -> Option<VerifierViolation> {
     let (rid, low) = (format!("R{}", chk.rule_id), line.to_ascii_lowercase());
     if line.contains(&format!("@rule-exempt:{rid}")) { return None; }
     let mk = |msg: String| Some(VerifierViolation { rule_id: rid.clone(), file: file.into(), line: ln, message: msg });
     match &chk.kind {
         CompiledCheckKind::DependencyBan { packages } if is_manifest(file) => packages.iter().find(|p| manifest_adds(line, p)).and_then(|p| mk(format!("Compiled dependency_ban blocked `{p}` ({})", chk.summary))),
-        CompiledCheckKind::DiffBan { literals, path_glob } if glob_hit(path_glob, file) => literals.iter().find(|l| low.contains(&l.to_ascii_lowercase())).and_then(|l| mk(format!("Compiled diff_ban matched `{l}` ({})", chk.summary))),
+        CompiledCheckKind::DiffBan { literals, path_glob } if !is_test_or_verifier_path(file) && glob_hit(path_glob, file) => literals.iter().find(|l| low.contains(&l.to_ascii_lowercase())).and_then(|l| mk(format!("Compiled diff_ban matched `{l}` ({})", chk.summary))),
         CompiledCheckKind::DomAssert { forbidden_tags, forbidden_css, path_glob, .. } if glob_hit(path_glob, file) => forbidden_tags.iter().chain(forbidden_css.iter()).find(|x| low.contains(&x.to_ascii_lowercase())).and_then(|x| mk(format!("Compiled dom_assert blocked `{x}` ({})", chk.summary))),
         _ => None,
     }
@@ -474,10 +478,17 @@ fn route_sig(line: &str) -> Option<String> {
     None
 }
 pub fn evaluate_diff_checks(checks: &[CompiledCheck], repo_dir: &Path, base_ref: &str, scoped: &[String]) -> Vec<VerifierViolation> {
-    if checks.is_empty() || !repo_dir.is_dir() { return vec![]; }
+    if checks.is_empty() || (!repo_dir.is_dir() && scoped.is_empty()) { return vec![]; }
     let dir_s = repo_dir.to_string_lossy();
     let scope_set = (!scoped.is_empty()).then(|| { let (nf, cf) = (crate::normalize_rel_path(&dir_s), crate::normalize_rel_path(&crate::canonical_folder(&dir_s))); scoped.iter().map(|p| super::bloat::norm_scope_rel(&nf, &cf, p)).filter(|p| !p.is_empty()).collect::<HashSet<_>>() });
-    let added: Vec<_> = git_added_lines(repo_dir, base_ref).into_iter().filter(|(f, _, _)| scope_set.as_ref().is_none_or(|s| s.contains(&crate::normalize_rel_path(f)))).collect();
+    let mut added: Vec<_> = if repo_dir.is_dir() { git_added_lines(repo_dir, base_ref).into_iter().filter(|(f, _, _)| scope_set.as_ref().is_none_or(|s| s.contains(&crate::normalize_rel_path(f)))).collect() } else { vec![] };
+    let seen_git: HashSet<String> = added.iter().map(|(f, _, _)| crate::normalize_rel_path(f)).collect();
+    for sp in scoped {
+        let p = if Path::new(sp).is_absolute() { Path::new(sp).to_path_buf() } else { repo_dir.join(sp) };
+        let norm = crate::normalize_rel_path(sp);
+        if seen_git.contains(&norm) || !p.is_file() || std::fs::metadata(&p).map(|m| m.len()).unwrap_or(u64::MAX) > 262_144 { continue; }
+        if let Ok(body) = std::fs::read_to_string(&p) { for (i, l) in body.lines().enumerate() { added.push((sp.clone(), i + 1, l.to_string())); } }
+    }
     if added.is_empty() { return vec![]; }
     let mut viols = Vec::new();
     for chk in checks {
@@ -529,5 +540,15 @@ mod compiler_regression_tests {
         ];
         let ms = compile_taste_manifesto(&starve_rules, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS);
         assert!(ms.rule_ids.contains(&1) && ms.rule_ids.contains(&2) && ms.rule_ids.contains(&3) && ms.rule_ids.contains(&4), "standing rules must never be starved out: ids={:?}", ms.rule_ids);
+        let dir = std::env::temp_dir().join(format!("hive-mid-dot-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let stage = dir.join("stage.js");
+        let _ = std::fs::write(&stage, "const label = '$0 Free · Open Source · Self-Hosted';\n");
+        let (vk, vc) = super::super::verifiers::compile_verifier_for_rule("Never concatenate labels with middle-dot separators").unwrap();
+        let checks = compile_rule_checks(&[json!({"id": 316, "text": "No middle dots", "verifier_kind": vk, "verifier_config": vc.to_string()})]);
+        let viols = evaluate_diff_checks(&checks, &dir, "HEAD", &[stage.to_string_lossy().into_owned()]);
+        assert!(!viols.is_empty(), "non-git visual render script with middle dot must be caught");
+        assert!(evaluate_pretool_checks(&checks, "ui/foo.test.mjs", "edit_file", "", "const x = 'A · B';").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
