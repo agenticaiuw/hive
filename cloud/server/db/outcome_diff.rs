@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn dedups_file_id_churn_and_near_duplicates_while_keeping_distinct_revisions() {
         let r = |id, st, need, out, cur| json!({"id":id,"status":st,"need":need,"outcome":out,"outcome_html":"","outcome_diff":"","is_current":cur});
-        let (r1, r2, r3) = (r(1, "done", "", "Fixed layout and attached ![shot](/api/files/18874-ui.png) in a1b2c3d [R437].", false), r(2, "done", "", "Fixed layout and attached ![shot](/api/files/18877-ui.png) in 9f8e7d6.", false), r(3, "done", "", "Rebuilt sidebar layout, verified dark-mode spacing, and shipped release commit c8180231.", true));
+        let (r1, r2, r3) = (r(1, "done", "", "Fixed layout and attached ![shot](/api/files/18874-ui.png) in a1b2c3d [R12].", false), r(2, "done", "", "Fixed layout and attached ![shot](/api/files/18877-ui.png) in 9f8e7d6.", false), r(3, "done", "", "Rebuilt sidebar layout, verified dark-mode spacing, and shipped release commit c8180231.", true));
         let d_file = deduplicate_outcome_history(vec![r1, r2]);
         assert_eq!((d_file.len(), d_file[0]["id"].as_i64(), d_file[0]["rev"].as_i64()), (1, Some(2), Some(1)));
         let (sim_a, sim_b) = (r(10, "done", "", "Updated catchup deduplication scoring and added unit tests for outcome history.", false), r(11, "done", "", "Updated catchup deduplication scoring, added unit tests for outcome history, and tagged sha deadbeef.", true));

@@ -536,6 +536,30 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
     assert_eq!(cm.deduped_count, 1);
     assert_eq!(verifiers::compile_verifier_for_rule("Never mention unexplained raw internal task, rule, or memory numbers in owner-facing replies or outcomes.").unwrap().0, "schema_eval");
     assert_eq!(verifiers::compile_verifier_for_rule("Never close a task with a hollow or empty outcome that gives the owner nothing concrete to view; render tangible, inspectable deliverables.").unwrap().0, "schema_eval");
+    // Dynamic compilation of owner local-timezone / never-UTC rules into check_raw_utc_timestamps.
+    let (tz_rule_a, tz_rule_b) = ("Never report timestamps, timelines, or ETAs in UTC; always display times in the local timezone of the device the owner is currently accessing from.", "Always display dates and times in the owner's current device timezone rather than raw UTC.");
+    assert_eq!((verifiers::compile_verifier_for_rule(tz_rule_a), verifiers::compile_verifier_for_rule(tz_rule_b)), (Some(("schema_eval", json!({"fn": "check_raw_utc_timestamps"}))), Some(("schema_eval", json!({"fn": "check_raw_utc_timestamps"})))));
+    assert!(is_compiled_rule(&json!({"id": 12, "scope": "", "text": tz_rule_a})) && verifiers::compile_verifier_for_rule("Store SQLite columns as UTC epoch milliseconds.").is_none() && verifiers::compile_verifier_for_rule("Always keep keyboard shortcuts consistent.").is_none());
+    for bad in ["No change since 10:09 UTC", "Pinned from 13:30-14:40 UTC", "Synced at 2026-12-29T10:09:00Z", "Starts at 4 PM GMT"] { assert!(verifiers::eval_schema_check("check_raw_utc_timestamps", bad, Some("America/Chicago (UTC-6)"), Some(-360)).is_some()); }
+    for ok in ["No change since 4:09 AM CST", "America/Chicago (UTC-6)", "Raw log `10:09 UTC` and https://example.com/2026-12-29T10:09:00Z"] { assert!(verifiers::eval_schema_check("check_raw_utc_timestamps", ok, Some("America/Chicago (UTC-6)"), Some(-360)).is_none()); }
+    assert!(verifiers::eval_schema_check("check_raw_utc_timestamps", "No change since 10:09 UTC", Some("Europe/London (UTC)"), Some(0)).is_none());
+}
+#[test]
+fn compiled_verifiers_all_have_runtime_handlers_and_no_n_layer_prose_enforces_r328() {
+    let extract = |src: &str, needle: &str| -> Vec<String> { let (mut out, mut p) = (Vec::new(), 0); while let Some(i) = src[p..].find(needle) { let s = p + i + needle.len(); if let Some(e) = src[s..].find('"') { let v = &src[s..s + e]; if !out.iter().any(|x| x == v) { out.push(v.into()); } p = s + e + 1; } else { break; } } out };
+    let (v_src, c_src) = (include_str!("verifiers.rs"), include_str!("compiler.rs"));
+    let v_body = &v_src[v_src.find("pub fn compile_verifier_for_rule").unwrap()..v_src.find("pub fn load_rules_json").unwrap()];
+    let c_body = &c_src[c_src.find("pub fn compile_verifier_metadata").unwrap()..c_src.find("pub const IMPLEMENTED_VERIFIER_KINDS").unwrap()];
+    let (kinds, fns) = ([extract(v_body, "Some((\""), extract(c_body, "Some((\"")].concat(), [extract(v_body, "\"fn\": \""), extract(c_body, "\"fn\": \"")].concat());
+    assert!(kinds.len() >= 12 && fns.len() >= 4, "kinds={kinds:?} fns={fns:?}");
+    for k in &kinds { assert!(IMPLEMENTED_VERIFIER_KINDS.contains(&k.as_str()), "unimplemented ghost verifier_kind: {k}"); }
+    for f in &fns { assert!(IMPLEMENTED_SCHEMA_EVAL_FNS.contains(&f.as_str()), "unimplemented ghost schema_eval fn: {f}"); }
+    for k in IMPLEMENTED_VERIFIER_KINDS { assert!(is_runtime_enforced_verifier(k, &if *k == "schema_eval" { json!({"fn": IMPLEMENTED_SCHEMA_EVAL_FNS[0]}) } else { json!({}) })); }
+    for ghost in [json!({"id": 901, "scope": "", "verifier_kind": "require_ui_screenshot", "text": "Always capture a fresh screenshot of visual changes."}), json!({"id": 902, "scope": "", "verifier_kind": "ghost_verifier", "text": "Always verify end-to-end user flow."}), json!({"id": 903, "scope": "", "verifier_kind": "schema_eval", "verifier_config": r#"{"fn":"ghost_fn"}"#, "text": "Always summarize tradeoffs clearly."})] { assert!(!is_compiled_rule(&ghost) && compile_taste_manifesto(&[ghost.clone()], "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&ghost["id"].as_i64().unwrap()), "ghost retired: {ghost}"); }
+    let r328 = "Never frame proposals, architectures, or designs as arbitrary 3-layer, 4-layer, or N-layer taxonomies — describe concrete mechanisms directly.";
+    assert!(verifiers::compile_verifier_for_rule(r328) == Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))) && is_compiled_rule(&json!({"id": 328, "scope": "", "text": r328})) && verifiers::compile_verifier_for_rule("Always attach a screenshot before marking UI done.").is_none());
+    for bad in ["Tier 1 — Fast\nTier 2 — Deep\nTier 3 — Manual", "Layer 1 parses input and Layer 2 stores it.", "Pillar 1: Speed\nPillar 2: Craft", "Tier-1 and Tier-2 queues", "We built a 3-layer architecture.", "Use a 4-tier rollout.", "Three-tier design.", "Split into 3 tiers.", "Avoid N-layer framing.", "Multi-pillar roadmap."] { assert!(verifiers::check_no_n_layer_prose(bad).is_some(), "expected rejection for {bad:?}"); }
+    for ok in ["Available on the free tier.", "Configured the layer 2 switch VLAN.", "An layer typo or plan tier.", "Code `Tier 1`, `Tier 2`, and `3-layer`.", "```md\nTier 1\nTier 2\n3-layer\n```", "Docs [guide](https://example.com/3-tier-plan) and https://example.com/layer-1/layer-2."] { assert!(verifiers::check_no_n_layer_prose(ok).is_none(), "false positive on {ok:?}"); }
 }
 
 #[test]

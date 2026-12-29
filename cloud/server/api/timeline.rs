@@ -1,5 +1,5 @@
-//! Prompt-centric Timeline, Historical Backfill Query, Lead Replies, Per-Prompt Trace/Thinking (`R620`, `R653`, `R349`, `R667`, `R669`), and Project Terminal API.
-// @synthesis: replaced global-limit timeline scans and eager per-prompt git diff enrichment from a67cbae5 with indexed zero-truncation project queries, messages owner_steer/queued_owner recovery, clean wrapper unwrapping, and paginated lazy trace summaries (#4627)
+//! Prompt-centric Timeline, Historical Backfill Query, Per-Prompt Trace/Thinking, and Project Terminal API.
+// @synthesis: replaced global-limit timeline scans and eager per-prompt git diff enrichment from a67cbae5 with indexed zero-truncation project queries, messages owner_steer/queued_owner recovery, clean wrapper unwrapping, paginated lazy trace summaries (#4627), and pure task-centric zero Lead prose replies (#4822)
 use super::s;
 use crate::{args, hive::{project_lead, Hive}, http::{Req, Res}};
 use hive_protocol::short;
@@ -44,7 +44,6 @@ struct Prompt {
     anchor_log_id: i64,
     anchor_task_id: i64,
     derived: Vec<usize>,
-    replies: Vec<(i64, i64, String)>,
 }
 #[derive(Default)]
 struct Trace {
@@ -506,9 +505,9 @@ fn finish_scope(hive: &Hive, project: String, task_id: i64, lead_agent_id: i64, 
     requests.sort_by_key(|r| (norm_ts(r["at"].as_i64().unwrap_or(0)), r["id"].as_i64().unwrap_or(0)));
     for r in &requests { if let Some(id) = r["id"].as_i64().filter(|&n| n > 0) { all_rids.insert(id); } }
 
-    // Fetch ONLY prompt/reply/handoff log rows via compact exact-IN indexed queries (~12 owner/agent/handoff
+    // Fetch ONLY prompt/handoff log rows via compact exact-IN indexed queries (~11 owner/handoff
     // `who` strings) plus a tiny `log_who_id` range scan for `worker #*` (~400 rows DB-wide), avoiding N*M seeks.
-    let mut prompt_whos: Vec<String> = vec!["owner".into(), "agent".into(), "handoff".into()];
+    let mut prompt_whos: Vec<String> = vec!["owner".into(), "handoff".into()];
     for w in hive.db.all("select distinct who from log where who>='owner ' and who<'owner!'", &[]) {
         let sw = s(&w["who"]);
         if !sw.is_empty() && !prompt_whos.contains(&sw) { prompt_whos.push(sw); }
@@ -726,7 +725,7 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
     };
     let mk = |id: String, num_id: i64, at: i64, text: String, who: &'static str, sn: String, sp: String, stid: i64, fuid: i64, fut: String, atts: Vec<Value>, rid: i64, lid: i64, tid: i64| Prompt {
         id, num_id, at: norm_ts(at), clean_key: norm(&text), text, who, sender_name: sn, sender_project: sp, sender_task_id: stid,
-        followup_task_id: fuid, followup_task_title: fut, attachments: atts, request_id: rid, anchor_log_id: lid, anchor_task_id: tid, derived: vec![], replies: vec![],
+        followup_task_id: fuid, followup_task_title: fut, attachments: atts, request_id: rid, anchor_log_id: lid, anchor_task_id: tid, derived: vec![],
     };
 
     // 1. Historical & live requests.
@@ -830,21 +829,6 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         }
     }
     ps.sort_by(|a, b| (a.at, a.num_id, &a.id).cmp(&(b.at, b.num_id, &b.id)));
-    let shared_rids = compute_shared_rids(sc, ps.len());
-
-    // 5. Attach Lead Agent replies (`who='agent'`) to each prompt.
-    for row in &sc.prompt_logs {
-        if s(&row["who"]) != "agent" { continue; }
-        let (lid, at, rid, raw) = (row["id"].as_i64().unwrap_or(0), norm_ts(row["at"].as_i64().unwrap_or(0)), row["request_id"].as_i64().unwrap_or(0), s(&row["text"]).trim().to_string());
-        if raw.is_empty() || (raw.starts_with('{') && raw.ends_with('}')) || is_chatter(&raw.to_ascii_lowercase()) { continue; }
-        let slot = rid_prompt_slot(&ps, &shared_rids, rid, at).or_else(|| ts_slot(&ps, at, 2_000));
-        if let Some(pi) = slot {
-            let nt = norm(&raw);
-            if !ps[pi].replies.iter().any(|(_, _, x)| norm(x) == nt) && ps[pi].replies.len() < 8 {
-                ps[pi].replies.push((lid, at, short(&raw, 4000)));
-            }
-        }
-    }
     ps
 }
 
@@ -1061,9 +1045,8 @@ fn render_timeline(hive: &Hive, sc: &Scope, limit: usize, before_at: i64) -> Val
             let (sid, snm) = sub_by_target.get(&tid).cloned().unwrap_or_default();
             json!({"id": tid, "title": s(&t["title"]), "status": st, "updated": norm_ts(t["updated"].as_i64().unwrap_or_else(|| task_ts(t))), "unread": unread, "active_subagent_id": sid, "active_subagent_name": snm})
         }).collect();
-        let replies: Vec<Value> = p.replies.iter().map(|(id, at, text)| json!({"id": id, "at": at, "text": text})).collect();
         let (scnt, ucnt, tcnt, tdur) = (tr.steps.len(), tr.sub_ord.len(), tr.thinking.len(), tr.thinking.iter().map(|(_, _, d)| *d).sum::<i64>());
-        json!({"id": p.id, "at": p.at, "text": p.text, "who": p.who, "sender_name": p.sender_name, "sender_project": p.sender_project, "sender_task_id": p.sender_task_id, "followup_task_id": p.followup_task_id, "followup_task_title": p.followup_task_title, "attachments": p.attachments, "tasks": tasks, "replies": replies, "trace_summary": {"steps": scnt, "subagents": ucnt, "thinking": tcnt, "thinking_duration_ms": tdur, "has_trace": scnt + ucnt + tcnt > 0}})
+        json!({"id": p.id, "at": p.at, "text": p.text, "who": p.who, "sender_name": p.sender_name, "sender_project": p.sender_project, "sender_task_id": p.sender_task_id, "followup_task_id": p.followup_task_id, "followup_task_title": p.followup_task_title, "attachments": p.attachments, "tasks": tasks, "replies": [], "trace_summary": {"steps": scnt, "subagents": ucnt, "thinking": tcnt, "thinking_duration_ms": tdur, "has_trace": scnt + ucnt + tcnt > 0}})
     }).collect();
     json!({"project": sc.project, "task_id": sc.task_id, "lead_agent_id": sc.lead_agent_id, "total_prompts": total_prompts, "has_more": has_more, "next_before_at": next_before_at, "prompts": prompts})
 }

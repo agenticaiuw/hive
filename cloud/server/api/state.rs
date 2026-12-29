@@ -35,6 +35,17 @@ pub(super) fn shift_state_cache_timestamp_for_test(hive: &Hive, delta_ms: i64) {
 }
 pub(super) fn handle_autonomy(hive: &Hive) -> Res { Res::json(&json!({"autonomy_mode": ops::autonomy_mode(hive), "approval_policies": ops::approval_policies(hive)})) }
 
+/// Returns the owner's last synced live device timezone `(iana, offset_mins, label)`.
+pub fn owner_timezone_info(hive: &Hive) -> Option<(String, i32, String)> { hive.owner_timezone_info() }
+
+fn header_ci<'a>(req: &'a Req, name: &str) -> Option<&'a str> {
+    req.headers.get(name).or_else(|| req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)).map(String::as_str)
+}
+
+fn sync_owner_timezone_from_req(hive: &Hive, req: &Req) {
+    hive.sync_owner_timezone(header_ci(req, "x-hive-tz"), header_ci(req, "x-hive-tz-offset"));
+}
+
 fn lookup_state_cache(cache_key: &StateCacheKey, ver: u64, waiter_req_at: Option<i64>) -> Option<(String, Arc<[u8]>, Option<Arc<[u8]>>)> {
     let cur = now();
     let g = STATE_CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().ok()?;
@@ -439,6 +450,7 @@ fn is_system_service_task(task: &Value, raw_session_title: &str) -> bool {
 }
 
 pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
+    sync_owner_timezone_from_req(hive, req);
     let etag = format!("\"sp-{}\"", hive.state_ver());
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }
     let extra_ids: Vec<i64> = req.q("ids").split(',').filter_map(|x| x.trim().parse::<i64>().ok()).filter(|&n| n > 0).take(12).collect();
@@ -479,6 +491,7 @@ pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
 }
 
 pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
+    sync_owner_timezone_from_req(hive, req);
     let (dash, refs, full_objs) = (req.q("view") == "dashboard", req.q("include_refs") == "1", req.q("full_objects") == "1");
     let (ver, phone_on) = (hive.state_ver(), hive_phone::connected());
     let etag = format!("\"s-{ver}-{}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs), usize::from(phone_on));
@@ -721,9 +734,10 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         if let Some(title) = a["title"].as_str().filter(|t| t.chars().count() > TITLE_CAP) { a["title"] = json!(hive_protocol::short(title, TITLE_CAP)); }
     }
     let always_on = cached_always_on_agents(hive, dash, cacheable);
+    let owner_tz = owner_timezone_info(hive).map(|(iana, offset_mins, label)| json!({"iana": iana, "offset_mins": offset_mins, "label": label})).unwrap_or(Value::Null);
     let objs = |kind: &str, st: &str, lim: i64, full: bool| -> Vec<Value> { ops::list_objects(hive, kind, "", st, "", lim).into_iter().map(|o| compact_state_object(o, full)).collect() };
     let body = serde_json::to_vec(&json!({
-        "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": projects_list, "locks": hive.locks(), "now": ts,
+        "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": projects_list, "locks": hive.locks(), "now": ts, "owner_tz": owner_tz,
         "always_on_agents": always_on, "specialists": crate::db::specialists::list_specialists(hive),
         "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
         "tasks": tasks, "approvals": pending_approvals, "auto_allows": objs("approval_allow", "open", 40, false), "approval_policies": ops::approval_policies(hive), "autonomy_mode": ops::autonomy_mode(hive),
@@ -1374,6 +1388,13 @@ mod fix_tests {
         let tasks = v["tasks"].as_array().unwrap();
         assert_eq!(tasks.iter().filter(|t| t["agent_id"].as_i64() == Some(aid) && t["is_session_root"] != true && t["status"] == "working").count(), 4);
         assert_eq!((tasks.iter().find(|t| t["id"].as_i64() == Some(ow_open)).unwrap()["human_required"].as_bool(), tasks.iter().find(|t| t["id"].as_i64() == Some(ow_blk)).unwrap()["human_required"].as_bool()), (Some(true), Some(false)));
+        let mk_tz = |tz: &str, off: &str, inm: Option<&str>| { let mut h: HashMap<String, String> = [("authorization".into(), format!("Bearer {tok}")), ("x-hive-tz".into(), tz.into()), ("x-hive-tz-offset".into(), off.into())].into(); if let Some(e) = inm { h.insert("if-none-match".into(), e.into()); } Req { method: "GET".into(), path: "/api/state".into(), query: HashMap::new(), headers: h, body: vec![], peer: "127.0.0.1".into() } };
+        let r1 = handle_state(&hive, &mk_tz("America/Chicago", "-360", None));
+        let et1 = r1.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).unwrap().1.clone();
+        assert_eq!(serde_json::from_slice::<Value>(&r1.body).unwrap()["owner_tz"], json!({"iana": "America/Chicago", "offset_mins": -360, "label": "America/Chicago (UTC-6)"}));
+        assert_eq!(handle_state(&hive, &mk_tz("America/Chicago", "-360", Some(&et1))).status, 304);
+        let r3 = handle_state(&hive, &mk_tz("Asia/Taipei", "480", Some(&et1)));
+        assert_eq!((r3.status, &serde_json::from_slice::<Value>(&r3.body).unwrap()["owner_tz"]), (200, &json!({"iana": "Asia/Taipei", "offset_mins": 480, "label": "Asia/Taipei (UTC+8)"})));
         std::fs::remove_dir_all(dir).ok();
     }
 }

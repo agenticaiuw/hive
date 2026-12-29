@@ -259,6 +259,23 @@ fn warm_worker_pool_reuses_agy_homes_scrubs_tokens_refreshes_on_home_change_and_
     assert!(l3.path().join(".new-dotfile").symlink_metadata().is_ok());
     drop(l3);
 
+    // Wiping a pooled slot while leased (e.g., external hygiene) must NOT leave an unlinked ghost dir after Drop;
+    // the next acquire must detect missing symlinks (like .gemini/antigravity-cli OAuth dir) and re-seed cleanly.
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    std::fs::write(home.join(".gemini/antigravity-cli/antigravity-oauth-token"), "tok").unwrap();
+    let (l4, _) = pool.acquire_agy_home(&env, "tok4", Some("http://127.0.0.1:8790/mcp/tok4")).unwrap();
+    let l4 = l4.unwrap();
+    let p4 = l4.path().to_path_buf();
+    std::fs::remove_dir_all(&p4).unwrap();
+    drop(l4);
+    assert!(!p4.join(".gemini/antigravity").exists(), "Drop must not recreate an empty shell inside a wiped slot");
+    let (l5, _) = pool.acquire_agy_home(&env, "tok5", Some("http://127.0.0.1:8790/mcp/tok5")).unwrap();
+    let l5 = l5.unwrap();
+    #[cfg(unix)]
+    assert!(l5.path().join(".gemini/antigravity-cli").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()), "re-seeded slot must symlink .gemini/antigravity-cli");
+    assert!(l5.path().join(".gemini/antigravity-cli/antigravity-oauth-token").is_file());
+    drop(l5);
+
     // Content-addressed schema cache & build env cache hit on second call, and orphan slots are cleaned.
     let s1 = pool.cached_schema("end", r#"{"type":"object"}"#).unwrap();
     let s2 = pool.cached_schema("end", r#"{"type":"object"}"#).unwrap();

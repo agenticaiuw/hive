@@ -672,22 +672,42 @@ impl Hive {
         }
     }
 
-    /// Auto-recovers provider/model errors (API 400 thread reset, intra/cross-provider quota failover,
-    /// and transient/quota backoff auto-resume for `/goal` tasks and child subagents) without owner clicks.
+    /// Auto-recovers provider/model errors (stale/missing conversation thread, API 400 thread reset,
+    /// intra/cross-provider quota failover, and transient/quota backoff auto-resume) without owner clicks.
     pub(super) fn try_recover_turn_error(self: &Arc<Self>, agent: i64, task: i64, is_goal: bool, why: &str) -> bool {
         let low_err = why.to_ascii_lowercase();
-        let bad_turn_state = low_err.contains("invalid_argument")
+        let has_thread = self.db.get("select thread from agents where id=?", args!(agent)).is_some_and(|r| !s(&r["thread"]).is_empty());
+        let missing_thread = has_thread
+            && ((low_err.contains("conversation") && low_err.contains("not found"))
+                || low_err.contains("thread not found")
+                || low_err.contains("session not found")
+                || low_err.contains("no conversation found")
+                || low_err.contains("unknown thread"));
+        let bad_turn_state = missing_thread
+            || low_err.contains("invalid_argument")
             || low_err.contains("code 400")
             || low_err.contains("thought_signature")
-            || (why.contains("ActiveTurnOutputSchemaMismatch")
-                && self.db.get("select thread from agents where id=?", args!(agent)).is_some_and(|r| !s(&r["thread"]).is_empty()));
+            || (why.contains("ActiveTurnOutputSchemaMismatch") && has_thread);
         if bad_turn_state {
             self.db.run("update agents set thread=NULL where id=?", args!(agent));
             let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
             let cap = if is_goal { 6 } else { 2 };
             if n <= cap {
+                let last_input = self.db.get(
+                    "select text from log where agent_id=? and who in ('model input','owner') and at>=? order by id desc limit 1",
+                    args!(agent, now() - 600_000),
+                ).map(|r| s(&r["text"]).trim().to_string()).filter(|t| !t.is_empty());
+                let mut retry_msg = if missing_thread {
+                    "Your previous provider conversation thread expired (`conversation not found`). You are now in a fresh thread — inspect saved Hive tasks/objects/memory/files and handle the prompt below cleanly without duplicating already-saved work.".to_string()
+                } else {
+                    "Your previous provider turn hit an API 400 / invalid-argument or thread-schema error (often from a large parallel tool batch or context limit). You are now in a fresh thread — inspect what you already saved in Hive (`objects`/`memory`/files) and continue right where you left off in smaller batches (≤4 tool calls per turn) without duplicating saved items.".to_string()
+                };
+                if let Some(inp) = last_input {
+                    retry_msg.push_str("\n\nPrompt to handle now:\n");
+                    retry_msg.push_str(&short(&inp, 6000));
+                }
                 self.log(agent, task, 0, "hive", &format!("Provider rejected turn state ({}) — auto-recovering cleanly in a fresh thread (attempt {n}/{cap}).", short(why, 120)));
-                self.spawn_turn(agent, "Your previous provider turn hit an API 400 / invalid-argument or thread-schema error (often from a large parallel tool batch or context limit). You are now in a fresh thread — inspect what you already saved in Hive (`objects`/`memory`/files) and continue right where you left off in smaller batches (≤4 tool calls per turn) without duplicating saved items.".into());
+                self.spawn_turn(agent, retry_msg);
                 return true;
             }
         }

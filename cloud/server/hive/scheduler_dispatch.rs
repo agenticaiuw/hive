@@ -123,90 +123,50 @@ impl Hive {
     }
 
     pub(crate) fn resolve_thread_root_id(&self, follows_up_id: i64) -> i64 {
-        if follows_up_id <= 0 { return 0; }
-        let mut cur = follows_up_id;
-        let mut visited = std::collections::HashSet::with_capacity(8);
-        visited.insert(cur);
-        for _ in 0..32 {
-            let Some(row) = self.db.get(
-                "select id, coalesce(follows_up_id,0) as fu, coalesce(thread_root_id,0) as root from tasks where id=?",
-                args!(cur),
-            ) else { break; };
-            let root = row["root"].as_i64().unwrap_or(0);
-            let fu = row["fu"].as_i64().unwrap_or(0);
-            let next = if root > 0 && root != cur && !visited.contains(&root) {
-                root
-            } else if fu > 0 && fu != cur && !visited.contains(&fu) {
-                fu
-            } else {
-                0
-            };
-            if next <= 0 { break; }
-            visited.insert(next);
-            cur = next;
-        }
-        cur
+        // Direct 1-hop parent grouping only — never walk transitive multi-hop ancestors into a mega-thread (#4845).
+        follows_up_id.max(0)
     }
 
     pub(crate) fn resolve_followup_task_id(&self, request_id: i64, agent_id: i64, text: &str) -> i64 {
+        // Match ONLY explicit quoted `> Follow up on “<Title>”` / `> Follow up on "<Title>"` lines;
+        // never fuzzily match prose mentions, generic blockquotes, or version tags (#4845).
+        let mut quoted_titles: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let Some(after_gt) = line.trim().strip_prefix('>') else { continue; };
+            let inner = after_gt.trim();
+            let Some(pfx) = inner.get(.."follow up on ".len()) else { continue; };
+            if !pfx.eq_ignore_ascii_case("follow up on ") { continue; }
+            let rest = inner["follow up on ".len()..].trim();
+            let extracted = rest
+                .strip_prefix('“').and_then(|r| r.strip_suffix('”'))
+                .or_else(|| rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+                .map(|r| r.trim().to_ascii_lowercase());
+            if let Some(t) = extracted.filter(|t| !t.is_empty()) {
+                quoted_titles.push(t);
+            }
+        }
+        if quoted_titles.is_empty() { return 0; }
         let rows = if agent_id > 0 {
             self.db.all(
-                "select id, title, status, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where (agent_id=? or (request_id=? and request_id>0)) and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
+                "select id, title from tasks where (agent_id=? or (request_id=? and request_id>0)) and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
                 args!(agent_id, request_id),
             )
         } else if request_id > 0 {
             self.db.all(
-                "select id, title, status, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where request_id=? and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
+                "select id, title from tasks where request_id=? and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
                 args!(request_id),
             )
         } else {
             return 0;
         };
         if rows.is_empty() { return 0; }
-        // 1. Explicit `Follow up on “Title”` or `Follow up on "Title"` quote line.
-        for line in text.lines() {
-            let trimmed = line.trim().trim_start_matches('>').trim();
-            let tlow = trimmed.to_ascii_lowercase();
-            if let Some(idx) = tlow.find("follow up on ") {
-                let raw_t = trimmed[idx + "follow up on ".len()..]
-                    .trim()
-                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '`'))
-                    .trim()
-                    .to_ascii_lowercase();
-                if raw_t.len() >= 6 {
-                    if let Some(hit) = rows.iter().find(|r| {
-                        let rt = s(&r["title"]).trim().to_ascii_lowercase();
-                        !rt.is_empty() && (rt == raw_t || rt.contains(&raw_t) || raw_t.contains(&rt))
-                    }) {
-                        return hit["id"].as_i64().unwrap_or(0);
-                    }
-                }
+        for raw_t in &quoted_titles {
+            if let Some(hit) = rows.iter().find(|r| s(&r["title"]).trim().to_ascii_lowercase() == *raw_t) {
+                return hit["id"].as_i64().unwrap_or(0);
             }
-        }
-        // 2. Quoted text (`> ...`) matching a waiting (`needs`) or completed checklist task's title/why/need/outcome.
-        let quoted_lines: Vec<String> = text.lines()
-            .filter_map(|l| l.trim().strip_prefix('>').map(|r| r.trim().to_ascii_lowercase()))
-            .filter(|q| q.len() >= 18)
-            .collect();
-        if !quoted_lines.is_empty() {
-            for prefer_needs in [true, false] {
-                for r in &rows {
-                    if prefer_needs && s(&r["status"]) != "needs" { continue; }
-                    let hay = format!("{}\n{}\n{}\n{}", s(&r["title"]), s(&r["why"]), s(&r["need"]), s(&r["outcome"])).to_ascii_lowercase();
-                    if quoted_lines.iter().any(|q| {
-                        let needle = match q.char_indices().nth(80) { Some((i, _)) => &q[..i], None => q.as_str() };
-                        hay.contains(needle)
-                    }) {
-                        return r["id"].as_i64().unwrap_or(0);
-                    }
-                }
-            }
-        }
-        // 3. Semantic sub-version title matching (e.g. `v3.1` / `v3.2` / `v3.3` -> `v3` in same session).
-        let parent_tags = extract_subversion_parent_tags(text);
-        if !parent_tags.is_empty() {
-            for tag in &parent_tags {
-                if let Some(hit) = rows.iter().rev().find(|r| title_has_version_tag(&s(&r["title"]), tag)) {
+            let trunc = raw_t.strip_suffix('…').or_else(|| raw_t.strip_suffix("...")).map(str::trim);
+            if let Some(pfx) = trunc.filter(|p| p.chars().count() >= 12) {
+                if let Some(hit) = rows.iter().find(|r| s(&r["title"]).trim().to_ascii_lowercase().starts_with(pfx)) {
                     return hit["id"].as_i64().unwrap_or(0);
                 }
             }
@@ -245,7 +205,10 @@ impl Hive {
         if trimmed.is_empty() { return Err("Give a message to queue.".into()); }
         let task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
         let aid = task["agent_id"].as_i64().unwrap_or(0);
-        let follows_up_task_id = self.validate_follows_up_task_id(aid, task["request_id"].as_i64().unwrap_or(0), &s(&task["project"]), follows_up_task_id);
+        let mut follows_up_task_id = self.validate_follows_up_task_id(aid, task["request_id"].as_i64().unwrap_or(0), &s(&task["project"]), follows_up_task_id);
+        if follows_up_task_id <= 0 && !trimmed.starts_with("Clarification selected:") {
+            follows_up_task_id = self.validate_follows_up_task_id(aid, task["request_id"].as_i64().unwrap_or(0), &s(&task["project"]), self.resolve_followup_task_id(task["request_id"].as_i64().unwrap_or(0), aid, trimmed));
+        }
         let a = (aid > 0).then(|| self.db.get("select * from agents where id=?", args!(aid))).flatten();
         let active_worker = a.as_ref().is_some_and(|ag| {
             let role = s(&ag["role"]);
@@ -334,14 +297,15 @@ impl Hive {
         }
         let mut ids = Vec::with_capacity(rows.len());
         let mut msgs = Vec::with_capacity(rows.len());
-        let mut last_fu = 0i64;
+        let mut fus = Vec::with_capacity(rows.len());
         for r in &rows {
             let id = r["id"].as_i64().unwrap_or(0);
             if id > 0 { ids.push(id); }
             let txt = s(&r["text"]);
-            if !txt.trim().is_empty() { msgs.push(txt.trim().to_string()); }
-            let fu = r["from_task"].as_i64().unwrap_or(0);
-            if fu > 0 { last_fu = fu; }
+            if !txt.trim().is_empty() {
+                msgs.push(txt.trim().to_string());
+                fus.push(r["from_task"].as_i64().unwrap_or(0));
+            }
         }
         for id in &ids {
             self.db.run("update messages set seen=1 where id=?", args!(*id));
@@ -349,9 +313,10 @@ impl Hive {
         if msgs.is_empty() {
             return None;
         }
-        if last_fu > 0 && agent > 0 {
-            let valid_fu = self.validate_fu_for_task(agent, task_id, last_fu);
-            if valid_fu > 0 { self.with_evidence_mut(agent, |ev| ev.pending_follows_up = valid_fu); }
+        if agent > 0 {
+            let batch_fu = uniform_followup_id(&fus);
+            let valid_fu = if batch_fu > 0 { self.validate_fu_for_task(agent, task_id, batch_fu) } else { 0 };
+            self.with_evidence_mut(agent, |ev| ev.pending_follows_up = valid_fu);
         }
         self.bump();
         Some(format!(
@@ -383,14 +348,15 @@ impl Hive {
         }
         let mut ids = Vec::with_capacity(rows.len());
         let mut texts = Vec::with_capacity(rows.len());
-        let mut last_fu = 0i64;
+        let mut fus = Vec::with_capacity(rows.len());
         for r in &rows {
             let id = r["id"].as_i64().unwrap_or(0);
             if id > 0 { ids.push(id); }
             let txt = s(&r["text"]);
-            if !txt.trim().is_empty() { texts.push(txt.trim().to_string()); }
-            let fu = r["from_task"].as_i64().unwrap_or(0);
-            if fu > 0 { last_fu = fu; }
+            if !txt.trim().is_empty() {
+                texts.push(txt.trim().to_string());
+                fus.push(r["from_task"].as_i64().unwrap_or(0));
+            }
         }
         if texts.is_empty() {
             for id in &ids {
@@ -413,11 +379,12 @@ impl Hive {
         self.last.lock().unwrap().remove(&agent);
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
-        let valid_fu = self.validate_fu_for_task(agent, if task_id > 0 { task_id } else { root_tid }, last_fu);
+        let batch_fu = uniform_followup_id(&fus);
+        let valid_fu = if batch_fu > 0 { self.validate_fu_for_task(agent, if task_id > 0 { task_id } else { root_tid }, batch_fu) } else { 0 };
         self.with_evidence_mut(agent, |ev| {
             ev.gate_rejections = 0;
             ev.last_gate_tag.clear();
-            if valid_fu > 0 { ev.pending_follows_up = valid_fu; }
+            ev.pending_follows_up = valid_fu;
         });
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
         self.log(agent, task_id, 0, "hive", "Interrupted Lead turn to deliver urgent owner message immediately (child subagents untouched).");
@@ -550,7 +517,7 @@ impl Hive {
         );
         if rows.is_empty() { return false; }
         let (mut steer_ids, mut queued_owner_ids, mut event_ids, mut empty_ids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut steer_msgs, mut owner_msgs, mut event_msgs, mut last_fu) = (Vec::new(), Vec::new(), Vec::new(), 0i64);
+        let (mut steer_msgs, mut owner_msgs, mut event_msgs, mut owner_fus) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for r in &rows {
             let mid = r["id"].as_i64().unwrap_or(0);
             let txt = s(&r["text"]);
@@ -563,14 +530,12 @@ impl Hive {
                 "owner_steer" => {
                     if mid > 0 { steer_ids.push(mid); }
                     steer_msgs.push(trimmed.to_string());
-                    let fu = r["from_task"].as_i64().unwrap_or(0);
-                    if fu > 0 { last_fu = fu; }
+                    owner_fus.push(r["from_task"].as_i64().unwrap_or(0));
                 }
                 "queued_owner" => {
                     if mid > 0 { queued_owner_ids.push(mid); }
                     owner_msgs.push(trimmed.to_string());
-                    let fu = r["from_task"].as_i64().unwrap_or(0);
-                    if fu > 0 { last_fu = fu; }
+                    owner_fus.push(r["from_task"].as_i64().unwrap_or(0));
                 }
                 _ => {
                     if mid > 0 { event_ids.push(mid); }
@@ -609,7 +574,7 @@ impl Hive {
                 0,
                 &combined.join("\n\n"),
                 "owner",
-                last_fu,
+                uniform_followup_id(&owner_fus),
                 DispatchOpts {
                     desktop_delivered: false,
                     skip_dedup: true,
@@ -692,12 +657,12 @@ impl Hive {
         if let Some(old_tid) = redirected_from { self.log(agent_opt.unwrap_or(0), task_id, req_id, "hive", &format!("Routed owner message from dropped subagent #{old_tid} to parent Lead task #{task_id}.")); }
         let proj = s(&task["project"]);
         let follows_up_task_id = self.validate_follows_up_task_id(agent_opt.unwrap_or(0), req_id, &proj, follows_up_task_id);
+        let mut explicit_fu = 0i64;
         if from == "owner" {
             self.reset_spin_breaker(task_id);
-            let explicit = if follows_up_task_id > 0 { follows_up_task_id } else if text.starts_with("Clarification selected:") { 0 } else { self.validate_follows_up_task_id(agent_opt.unwrap_or(0), req_id, &proj, self.resolve_followup_task_id(req_id, agent_opt.unwrap_or(0), text)) };
-            if explicit > 0 {
-                if let Some(aid) = agent_opt { self.with_evidence_mut(aid, |ev| ev.pending_follows_up = explicit); }
-                if explicit != task_id { if let Some(ft) = self.db.get("select * from tasks where id=?", args!(explicit)) { let fa = ft["agent_id"].as_i64(); if fa == agent_opt || fa.is_none() || (req_id > 0 && ft["request_id"].as_i64() == Some(req_id)) { task_id = explicit; task = ft; if fa.is_some() { agent_opt = fa; } self.reset_spin_breaker(task_id); } } }
+            explicit_fu = if follows_up_task_id > 0 { follows_up_task_id } else if text.starts_with("Clarification selected:") { 0 } else { self.validate_follows_up_task_id(agent_opt.unwrap_or(0), req_id, &proj, self.resolve_followup_task_id(req_id, agent_opt.unwrap_or(0), text)) };
+            if explicit_fu > 0 && explicit_fu != task_id {
+                if let Some(ft) = self.db.get("select * from tasks where id=?", args!(explicit_fu)) { let fa = ft["agent_id"].as_i64(); if fa == agent_opt || fa.is_none() || (req_id > 0 && ft["request_id"].as_i64() == Some(req_id)) { task_id = explicit_fu; task = ft; if fa.is_some() { agent_opt = fa; } self.reset_spin_breaker(task_id); } }
             }
         } else if let Err(reason) = self.check_spin_breaker(task_id) {
             self.trip_spin_breaker(agent_opt.unwrap_or(0), task_id, &reason);
@@ -750,14 +715,14 @@ impl Hive {
                         let sid = if opts.existing_msg_ids.len() == 1 && opts.existing_msg_ids[0] > 0 {
                             let mid = opts.existing_msg_ids[0];
                             self.db.run(
-                                "update messages set kind='owner_steer', seen=0, at=? where id=?",
-                                args!(ts, mid),
+                                "update messages set kind='owner_steer', from_task=?, seen=0, at=? where id=?",
+                                args!(explicit_fu, ts, mid),
                             );
                             mid
                         } else {
                             self.db.run(
                                 "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,'owner_steer',1,?,0)",
-                                args!(ts, follows_up_task_id, agent, task_id, text.trim()),
+                                args!(ts, explicit_fu, agent, task_id, text.trim()),
                             )
                         };
                         ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
@@ -811,6 +776,7 @@ impl Hive {
                 self.db.run(sql, args!(ts, task_id));
             }
             if from == "owner" {
+                self.with_evidence_mut(agent, |ev| ev.pending_follows_up = explicit_fu);
                 if !is_done_item {
                     self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
                 }
@@ -822,7 +788,8 @@ impl Hive {
                 return Ok(DispatchOutcome::Delivered);
             }
             let reminder = if from == "owner" { self.prepare_owner_redirect_reminder(agent, task_id, ts) } else { String::new() };
-            let msg_text = format!("From {from} about task #{task_id}: {text}{reminder}");
+            let tz_note = if from == "owner" { self.owner_device_clock_line().map(|c| format!("\n[{c}]")).unwrap_or_default() } else { String::new() };
+            let msg_text = format!("From {from} about task #{task_id}: {text}{reminder}{tz_note}");
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
             self.mark_delivered_msg_ids(opts.existing_msg_ids);
             self.bump();
@@ -848,7 +815,7 @@ impl Hive {
             if busy && !is_done_item {
                 if !is_ck { self.db.run("update tasks set status='queued', updated=? where id=?", args!(ts, task_id)); }
                 if opts.existing_msg_ids.is_empty() {
-                    let (kind, fu, body) = if from == "owner" { ("owner_steer", follows_up_task_id, text.trim().to_string()) } else { ("queued_event", 0, format!("[{from}] {}", text.trim())) };
+                    let (kind, fu, body) = if from == "owner" { ("owner_steer", explicit_fu, text.trim().to_string()) } else { ("queued_event", 0, format!("[{from}] {}", text.trim())) };
                     self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,?,1,?,0)", args!(ts, fu, agent, task_id, kind, body));
                 }
                 self.bump();
@@ -867,12 +834,12 @@ impl Hive {
                 }
                 let sid = if opts.existing_msg_ids.len() == 1 && opts.existing_msg_ids[0] > 0 {
                     let mid = opts.existing_msg_ids[0];
-                    self.db.run("update messages set kind='owner_steer', seen=0, at=? where id=?", args!(ts, mid));
+                    self.db.run("update messages set kind='owner_steer', from_task=?, seen=0, at=? where id=?", args!(explicit_fu, ts, mid));
                     mid
                 } else if opts.existing_msg_ids.is_empty() {
                     self.db.run(
                         "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,'owner_steer',1,?,0)",
-                        args!(ts, follows_up_task_id, agent, task_id, text.trim()),
+                        args!(ts, explicit_fu, agent, task_id, text.trim()),
                     )
                 } else {
                     0
@@ -903,7 +870,7 @@ impl Hive {
         self.bump();
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
-        self.with_evidence_mut(agent, |ev| { ev.gate_rejections = 0; ev.last_gate_tag.clear(); });
+        self.with_evidence_mut(agent, |ev| { ev.gate_rejections = 0; ev.last_gate_tag.clear(); ev.pending_follows_up = explicit_fu; });
         let reminder = if from == "owner" { self.prepare_owner_redirect_reminder(agent, task_id, ts) } else { String::new() };
         let hdr = if opts.urgent_banner && from == "owner" { "[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]\n" } else { "" };
         let prompt = if is_ck && root_tid > 0 && root_tid != task_id { format!("{hdr}Message from {from} about task #{task_id}: {text}{reminder}") } else { format!("{hdr}Message from {from}: {text}{reminder}") };
@@ -984,39 +951,92 @@ impl Hive {
         self.bump();
         Ok(json!({"ok":true,"provider":canon_prov,"model":stored_m,"effort":effort,"resumed":resume_mode > 0}))
     }
-}
-
-fn is_version_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '.'
-}
-
-fn version_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !is_version_token_char(c))
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.trim_end_matches('.').to_ascii_lowercase())
-        .filter(|tok| !tok.is_empty())
-        .collect()
-}
-
-fn extract_subversion_parent_tags(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for tok in version_tokens(text) {
-        let Some(rest) = tok.strip_prefix('v') else { continue; };
-        let parts: Vec<&str> = rest.split('.').collect();
-        if parts.len() < 2 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
-            continue;
-        }
-        for len in (1..parts.len()).rev() {
-            let tag = format!("v{}", parts[..len].join("."));
-            if !out.contains(&tag) { out.push(tag); }
-        }
+    pub fn owner_timezone_info(&self) -> Option<(String, i32, String)> {
+        let raw = self.db.get("select data_json from objects where kind='hive_config' and scope='owner_tz' and status!='deleted' order by id desc limit 1", &[]).map(|r| s(&r["data_json"]))?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let off = v["owner_tz_offset_mins"].as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| (-720..=840).contains(n))?;
+        let iana = s(&v["owner_tz_iana"]).trim().to_string();
+        Some((iana.clone(), off, format_tz_label(&iana, off)))
     }
-    out
+    pub(crate) fn sync_owner_timezone(&self, raw_iana: Option<&str>, raw_offset: Option<&str>) -> bool {
+        let (ri, ro) = (raw_iana.map(str::trim).filter(|v| !v.is_empty()), raw_offset.map(str::trim).filter(|v| !v.is_empty()));
+        if ri.is_none() && ro.is_none() { return false; }
+        let iana = match ri { Some(v) => match validate_iana_tz(v) { Some(ok) => Some(ok), None => return false }, None => None };
+        let off = match ro {
+            Some(v) => match parse_tz_offset_mins(v) { Some(ok) => ok, None => return false },
+            None => match iana.as_deref() { Some(t) if matches!(t.to_ascii_uppercase().as_str(), "UTC" | "GMT" | "ETC/UTC" | "ETC/GMT") => 0, _ => return false },
+        };
+        let ex = self.db.get("select id, data_json from objects where kind='hive_config' and scope='owner_tz' and status!='deleted' order by id desc limit 1", &[]);
+        let prev = ex.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).and_then(|v| Some((s(&v["owner_tz_iana"]), i32::try_from(v["owner_tz_offset_mins"].as_i64()?).ok()?)));
+        let next_iana = match iana { Some(tz) => tz, None => match &prev { Some((pi, po)) if *po == off => pi.clone(), _ => String::new() } };
+        if prev.as_ref().is_some_and(|(pi, po)| *pi == next_iana && *po == off) { return false; }
+        let (ts, data) = (now(), json!({"owner_tz_iana": next_iana, "owner_tz_offset_mins": off, "owner_tz_updated_at": now()}).to_string());
+        if let Some(id) = ex.and_then(|r| r["id"].as_i64()).filter(|&n| n > 0) { self.db.run("update objects set data_json=?, updated=? where id=?", args!(data, ts, id)); }
+        else { self.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('hive_config','owner_tz','open','Owner Device Timezone',?,?,?)", args!(data, ts, ts)); }
+        self.bump(); true
+    }
+    pub(crate) fn owner_device_clock_line(&self) -> Option<String> { let (iana, off, _) = self.owner_timezone_info()?; Some(format_owner_device_clock_at(&iana, off, now())) }
+    pub(crate) fn has_active_schema_eval_rule(&self, fn_name: &str) -> bool {
+        self.db.get("select 1 from rules where active=1 and lower(coalesce(verifier_kind,''))='schema_eval' and instr(coalesce(verifier_config,''), ?)>0 limit 1", args!(fn_name)).is_some()
+            || self.db.all("select text from rules where active=1 and trim(coalesce(verifier_kind,''))=''", &[]).into_iter().any(|r| hive_protocol::rules::verifiers::compile_verifier_for_rule(&s(&r["text"])).is_some_and(|(k, c)| k == "schema_eval" && c["fn"].as_str() == Some(fn_name)))
+    }
+    pub(crate) fn check_raw_utc_rule(&self, text: &str) -> Result<(), String> {
+        if text.trim().is_empty() || !self.has_active_schema_eval_rule("check_raw_utc_timestamps") { return Ok(()); }
+        let tz = self.owner_timezone_info();
+        let (lbl, off) = tz.as_ref().map_or((None, None), |(_, o, l)| (Some(l.as_str()), Some(*o)));
+        hive_protocol::rules::verifiers::eval_schema_check("check_raw_utc_timestamps", text, lbl, off).map_or(Ok(()), Err)
+    }
 }
 
-fn title_has_version_tag(title: &str, tag: &str) -> bool {
-    let want = tag.to_ascii_lowercase();
-    version_tokens(title).into_iter().any(|tok| tok == want)
+fn validate_iana_tz(raw: &str) -> Option<String> { let t = raw.trim(); (!t.is_empty() && t.len() <= 64 && !t.contains("..") && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'+' | b'-' | b'.'))).then(|| t.to_string()) }
+fn parse_tz_offset_mins(raw: &str) -> Option<i32> { raw.trim().parse::<i32>().ok().filter(|v| (-720..=840).contains(v)) }
+fn format_utc_offset(off: i32) -> String { if off == 0 { "UTC".into() } else { let (sg, a) = (if off > 0 { '+' } else { '-' }, off.unsigned_abs()); if a % 60 == 0 { format!("UTC{sg}{}", a / 60) } else { format!("UTC{sg}{}:{:02}", a / 60, a % 60) } } }
+fn format_tz_label(iana: &str, off: i32) -> String { let (o, tz) = (format_utc_offset(off), iana.trim()); if tz.is_empty() || tz.eq_ignore_ascii_case(&o) { o } else { format!("{tz} ({o})") } }
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468; let era = if z >= 0 { z } else { z - 146_096 } / 146_097; let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153; let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    (yoe as i64 + era * 400 + i64::from(m <= 2), m as u32, d as u32)
+}
+pub(crate) fn format_owner_device_clock_at(iana: &str, off: i32, now_ms: i64) -> String {
+    let secs = now_ms.div_euclid(1000) + i64::from(off) * 60;
+    let ((y, mo, d), sod) = (civil_from_days(secs.div_euclid(86_400)), secs.rem_euclid(86_400));
+    let (hh, mm, o, tz) = (sod / 3600, (sod % 3600) / 60, format_utc_offset(off), iana.trim());
+    if tz.is_empty() || tz.eq_ignore_ascii_case(&o) { format!("Owner device time: {y:04}-{mo:02}-{d:02} {hh:02}:{mm:02} {o}") } else { format!("Owner device time: {y:04}-{mo:02}-{d:02} {hh:02}:{mm:02} {o} ({tz})") }
+}
+
+fn uniform_followup_id(fus: &[i64]) -> i64 {
+    let Some(&first) = fus.first() else { return 0; };
+    if first > 0 && fus.iter().all(|&f| f == first) { first } else { 0 }
+}
+
+#[cfg(test)]
+mod owner_tz_tests {
+    use super::*;
+    #[test]
+    fn owner_timezone_sync_clock_injection_and_compiled_utc_gate_respect_d019_purity() {
+        let dir = std::env::temp_dir().join(format!("hive-tz-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        assert_eq!((format_owner_device_clock_at("America/Chicago", -360, 1_798_547_400_000), format_owner_device_clock_at("America/Chicago", -360, 1_709_255_700_000), format_owner_device_clock_at("Asia/Kolkata", 330, 1_798_574_400_000)), ("Owner device time: 2026-12-29 06:30 UTC-6 (America/Chicago)".into(), "Owner device time: 2024-02-29 19:15 UTC-6 (America/Chicago)".into(), "Owner device time: 2026-12-30 01:30 UTC+5:30 (Asia/Kolkata)".into()));
+        assert!(!hive.sync_owner_timezone(Some("America/Chicago; bad"), Some("-360")) && !hive.sync_owner_timezone(Some("America/Chicago"), Some("999")) && hive.owner_timezone_info().is_none() && hive.sync_owner_timezone(Some("America/Chicago"), Some("-360")));
+        let (ver1, upd1) = (hive.state_ver(), hive.db.get("select updated from objects where kind='hive_config' and scope='owner_tz'", &[]).unwrap()["updated"].as_i64().unwrap());
+        assert_eq!((hive.owner_timezone_info(), hive.sync_owner_timezone(Some("America/Chicago"), Some("-360")), hive.state_ver()), (Some(("America/Chicago".into(), -360, "America/Chicago (UTC-6)".into())), false, ver1));
+        assert_eq!(hive.db.get("select updated from objects where kind='hive_config' and scope='owner_tz'", &[]).unwrap()["updated"].as_i64().unwrap(), upd1);
+        let req = hive.db.run("insert into requests(text,node,context,status,at) values('Check status','mac','{}','done',1)", &[]);
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',1,1)", &[]);
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','Check status','Check status','working',?,'checklist',1,1)", args!(req, aid));
+        let trow = hive.db.get("select * from tasks where id=?", args!(tid)).unwrap();
+        let fup = hive.with_followup_rules(&trow, "", "Message from owner: What time did the run finish?");
+        assert!(hive.instructions(&trow).contains("UTC-6 (America/Chicago)") && fup.contains("[Owner device time:") && crate::hive::gates::is_owner_followup_turn(&fup) && crate::hive::gates::extract_substantive_owner_prompt(&fup, true) == Some("What time did the run finish?".into()));
+        assert!(hive.check_raw_utc_rule("No change since 10:09 UTC.").is_ok());
+        let r631 = "Never report timestamps, timelines, or ETAs in UTC; always display times in the local timezone of the device the owner is currently accessing from.";
+        hive.db.run("insert into rules(text,quote,scope,active,at) values(?,?,?,1,1)", args!(r631, r631, ""));
+        assert_eq!(hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": "No change since 10:09 UTC."})).unwrap_err().0, "raw utc timestamp");
+        assert!(hive.check_deferred_work_tracked(aid, tid, "No change since 10:09 UTC.").unwrap_err().contains("America/Chicago (UTC-6)") && hive.prepare_pause_outcome(tid, "", "Last ping at 10:09 UTC.", "Retry?", false).unwrap_err().contains("America/Chicago (UTC-6)") && hive.check_raw_utc_rule("No change since 4:09 AM CST.").is_ok());
+        assert!(hive.sync_owner_timezone(Some("Europe/London"), Some("0")) && hive.state_ver() > ver1 && hive.check_raw_utc_rule("No change since 10:09 UTC.").is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
@@ -1028,21 +1048,25 @@ mod followup_thread_tests {
         let hive = Hive::new(crate::db::Db::open(":memory:"), std::env::temp_dir(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
         let idx = hive.db.get("select name from sqlite_master where type='index' and name='tasks_agent_thread'", &[]);
         assert!(idx.is_some(), "tasks_agent_thread(agent_id, thread_root_id, id) index must exist");
-        assert_eq!(extract_subversion_parent_tags("v3.1 Float unread items"), vec!["v3"]);
-        assert_eq!(extract_subversion_parent_tags("Polish (V3.2.1): hover check"), vec!["v3.2", "v3"]);
-        assert!(title_has_version_tag("Unify Done tab (v3)", "v3"));
-        assert!(!title_has_version_tag("v3.1 Float unread items", "v3"));
+        assert_eq!((uniform_followup_id(&[]), uniform_followup_id(&[10]), uniform_followup_id(&[10, 10]), uniform_followup_id(&[10, 0]), uniform_followup_id(&[10, 20])), (0, 10, 10, 0, 0));
 
         let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','hive','idle',1,1)", &[]);
         let other_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','other','idle',1,1)", &[]);
-        let root_id = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(1,'hive','Calm Rail mockup v3','q','done',?,'checklist',1,1)", args!(aid));
-        let other_root = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(2,'other','Other app v3','q','done',?,'checklist',1,1)", args!(other_aid));
-        assert_eq!(hive.resolve_followup_task_id(1, aid, "v3.1 Float unread items\nowner quote"), root_id);
-        assert_ne!(hive.resolve_followup_task_id(1, aid, "v3.1 Float unread items"), other_root);
+        let root_id = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated) values(1,'hive','Calm Rail mockup v3','q','done',?,'checklist','Rendered dark sidebar layout cleanly',1,1)", args!(aid));
+        let _other_root = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(2,'other','Other app v3','q','done',?,'checklist',1,1)", args!(other_aid));
+        // Only explicit `> Follow up on “<Title>”` / `> Follow up on "<Title>"` matches; prose, blockquotes, and version tags return 0 (#4845).
+        assert_eq!(hive.resolve_followup_task_id(1, aid, "> Follow up on “Calm Rail mockup v3”\n\nPolish spacing"), root_id);
+        assert_eq!(hive.resolve_followup_task_id(1, aid, "> Follow up on \"Calm Rail mockup v3\"\n\nPolish spacing"), root_id);
+        assert_eq!(hive.resolve_followup_task_id(1, aid, "> Follow up on “Calm Rail mockup...”\n\nPolish"), root_id);
+        assert_eq!(hive.resolve_followup_task_id(1, aid, "v3.1 Float unread items\nowner quote"), 0);
+        assert_eq!(hive.resolve_followup_task_id(1, aid, "Can we follow up on Calm Rail mockup v3?"), 0);
+        assert_eq!(hive.resolve_followup_task_id(1, aid, "> Rendered dark sidebar layout cleanly\n\nMake another page"), 0);
 
         let hop1 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,follows_up_id,thread_root_id,at,updated) values(1,'hive','v3.1 step','q','done',?,'checklist',?,0,2,2)", args!(aid, root_id));
         let hop2 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,follows_up_id,thread_root_id,at,updated) values(1,'hive','v3.2 step','q','done',?,'checklist',?,?,3,3)", args!(aid, hop1, hop1));
-        assert_eq!(hive.resolve_thread_root_id(hop1), root_id, "direct child must resolve earliest root ancestor");
-        assert_eq!(hive.resolve_thread_root_id(hop2), root_id, "multi-hop chain must walk back to earliest root ancestor");
+        assert_eq!(hive.resolve_thread_root_id(0), 0); // @rule-exempt:immune-67
+        assert_eq!(hive.resolve_thread_root_id(root_id), root_id); // @rule-exempt:immune-67
+        assert_eq!(hive.resolve_thread_root_id(hop1), hop1, "1-hop follow-up on hop1 must group under hop1, not walk back to root_id"); // @rule-exempt:immune-67
+        assert_eq!(hive.resolve_thread_root_id(hop2), hop2, "1-hop follow-up on hop2 must group strictly under hop2"); // @rule-exempt:immune-67
     }
 }

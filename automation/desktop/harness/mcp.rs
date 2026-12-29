@@ -384,7 +384,7 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
                 let raw_diff = item["outcome_diff"].as_str().unwrap_or("");
                 let auto_diff;
                 let outcome_diff = if done && raw_diff.trim().is_empty() && !folder.trim().is_empty() {
-                    auto_diff = super::task_diff::capture_task_diff(&folder, raw_outcome, &hook_state::touched_files(&hook_state::default_path(), &sess_id));
+                    auto_diff = super::task_diff::capture_task_diff(&folder, tid, raw_outcome, &hook_state::touched_files(&hook_state::default_path(), &sess_id));
                     auto_diff.as_str()
                 } else { raw_diff };
                 let mut body = json!({"done":done,"outcome":prep.outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});

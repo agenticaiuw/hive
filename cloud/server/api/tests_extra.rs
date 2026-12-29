@@ -949,7 +949,7 @@ fn prompt_timeline_surfaces_lead_replies_followup_links_images_real_senders_and_
     assert_eq!(p1["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![t1]);
     assert!(p1["replies"].as_array().unwrap().is_empty());
     assert_eq!(p2["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![t2]);
-    assert_eq!(s(&p2["replies"][0]["text"]), "Filters and polish are live.");
+    assert!(p2["replies"].as_array().unwrap().is_empty(), "Prompt Timeline must omit Lead prose replies");
 
     assert_eq!((p3["followup_task_id"].as_i64(), s(&p3["followup_task_title"]).as_str(), s(&p3["text"]).as_str()), (Some(t2), "Add timeline filters", "Please add edge-case coverage"));
     assert_eq!(s(&p4["text"]), "Check header alignment");
@@ -1097,7 +1097,7 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
     assert_eq!(ps[0]["tasks"][0]["id"].as_i64(), Some(t1));
     assert_eq!(s(&ps[1]["text"]), "Keep the single-column layout");
     assert_eq!(ps[1]["at"].as_i64(), Some(ts - 80_000), "dedup must preserve earliest original timestamp");
-    assert_eq!(s(&ps[1]["replies"][0]["text"]), "Single-column layout preserved.");
+    assert!(ps[1]["replies"].as_array().unwrap().is_empty(), "Prompt Timeline must omit Lead prose replies");
     assert_eq!(s(&ps[2]["id"]), format!("msg:{m_only}"));
     assert_eq!(s(&ps[2]["text"]), "Put no reviews yet into reviews (0)");
 

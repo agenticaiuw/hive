@@ -751,7 +751,10 @@ impl Hive {
                 let folder = self.task_folder(task);
                 let mut specs: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
                 if specs.is_empty() && !s(&a["title"]).trim().is_empty() {
-                    specs.push(json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"], "assignee": a["assignee"], "due_at": a["due_at"], "estimated_mins": a["estimated_mins"], "writes": a["writes"], "reads": a["reads"]}));
+                    let mut one = json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"], "assignee": a["assignee"], "due_at": a["due_at"], "estimated_mins": a["estimated_mins"], "writes": a["writes"], "reads": a["reads"]});
+                    if let Some(w) = a.get("why") { one["why"] = w.clone(); }
+                    if let Some(n) = a.get("need") { one["need"] = n.clone(); }
+                    specs.push(one);
                 }
                 if specs.is_empty() { return Err("Give `title` or non-empty `tasks` array for add_tasks.".into()); }
                 let fallback_quote = specs.first().map(|sp| s(&sp["quote"])).filter(|q| !q.trim().is_empty()).unwrap_or_else(|| s(&parent["quote"]));
@@ -791,7 +794,16 @@ impl Hive {
                     }
                     let quote = s(&spec["quote"]).trim().to_string();
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
-                    if assignee == "owner" { self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote}"))?; }
+                    let why_t = s(&spec["why"]).trim().to_string();
+                    let need_t = s(&spec["need"]).trim().to_string();
+                    if assignee == "owner" {
+                        self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote} {why_t} {need_t}"))?;
+                        let explicit_ctx = spec.get("why").is_some() || spec.get("need").is_some();
+                        let has_ctx = why_t.chars().count() >= 10 || need_t.chars().count() >= 10 || (!explicit_ctx && quote.chars().count() >= 10);
+                        if !has_ctx {
+                            return Err("Owner tasks (`assignee='owner'`) require a non-empty `why` or `need` (>= 10 chars) explaining concretely what the owner needs to review, decide, or approve.".into());
+                        }
+                    }
                     if quote.is_empty() {
                         return Err("Each task in `add_tasks` requires a non-empty verbatim `quote` from the owner's prompt. Record 1 task per distinct owner ask and use `spawn_subagent` for internal parallel workstreams.".into());
                     }
@@ -871,13 +883,17 @@ impl Hive {
                     let dep_primary = dep_ids.first().copied().unwrap_or(0);
                     let dep_json = if dep_ids.is_empty() { String::new() } else { serde_json::to_string(&dep_ids).unwrap_or_default() };
                     let unmet_dep = dep_ids.iter().any(|&did| self.db.get("select status from tasks where id=?", args!(did)).is_none_or(|r| s(&r["status"]) != "done"));
-                    let mut follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, spec["follows_up_id"].as_i64().unwrap_or(0));
-                    if follows_up_id <= 0 && pending_fu > 0 { follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, pending_fu); }
-                    if follows_up_id <= 0 && dep_primary > 0 && !unmet_dep { follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, dep_primary); }
-                    if follows_up_id <= 0 { follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &format!("{title}\n{quote}"))); }
+                    let req_id_p = parent["request_id"].as_i64().unwrap_or(0);
+                    let explicit_none = spec.get("follows_up_id").and_then(Value::as_i64) == Some(0);
+                    let mut follows_up_id = self.validate_follows_up_task_id(agent, req_id_p, &parent_proj, spec["follows_up_id"].as_i64().unwrap_or(0));
+                    if follows_up_id <= 0 && !explicit_none { follows_up_id = self.validate_follows_up_task_id(agent, req_id_p, &parent_proj, self.resolve_followup_task_id(req_id_p, agent, &quote)); }
+                    if follows_up_id <= 0 && !explicit_none && pending_fu > 0 { follows_up_id = self.validate_follows_up_task_id(agent, req_id_p, &parent_proj, pending_fu); }
                     let thread_root_id = self.resolve_thread_root_id(follows_up_id);
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
-                    if assignee == "owner" { self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote}"))?; }
+                    let init_why = s(&spec["why"]).trim().to_string();
+                    let raw_need = s(&spec["need"]).trim().to_string();
+                    let init_need = if !raw_need.is_empty() { raw_need } else if assignee == "owner" && init_why.is_empty() && !quote.is_empty() { quote.clone() } else { String::new() };
+                    if assignee == "owner" { self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote} {init_why} {init_need}"))?; }
                     let mut exclude_ids = if adopt_root_available { vec![task] } else { vec![] };
                     if replaces_id > 0 { exclude_ids.push(replaces_id); }
                     if let Some(dup) = self.find_recent_duplicate_task(agent, assignee, (&title, &quote), (&exclude_ids, &batch_ids), 10_000) {
@@ -954,6 +970,9 @@ impl Hive {
                         }
                         (new_tid, init_status)
                     };
+                    if !init_why.is_empty() || !init_need.is_empty() {
+                        self.db.run("update tasks set why=nullif(?,''), need=nullif(?,'') where id=?", args!(init_why.as_str(), init_need.as_str(), tid));
+                    }
                     self.save_task_footprint_with_auto((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads), &auto_deps);
                     self.serialize_deferred_waiting_after(tid, &defer_after_new);
                     if !writes.is_empty() || !reads.is_empty() { batch_fps.insert(tid, (writes.clone(), reads.clone())); }
@@ -965,6 +984,8 @@ impl Hive {
                         }
                     }
                     let mut entry = json!({"id": tid, "title": title, "status": eff_status, "assignee": assignee});
+                    if !init_why.is_empty() { entry["why"] = json!(init_why); }
+                    if !init_need.is_empty() { entry["need"] = json!(init_need); }
                     if adopt_here { entry["adopted_root"] = json!(true); }
                     if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); if raw_est > 0 && est_mins != raw_est { entry["raw_estimated_mins"] = json!(raw_est); } }
                     if due_at > 0 { entry["due_at"] = json!(due_at); }

@@ -158,6 +158,11 @@ fn backtick_tokens(s: &str) -> Vec<String> {
 }
 fn str_arr(v: &Value, k: &str) -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).or_else(|| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| vec![s.into()])).unwrap_or_default() }
 fn is_prohib(low: &str) -> bool { ["never ", "do not ", "don't ", "must not ", "must never ", "forbid", "prohibit", "ban ", "no "].iter().any(|p| low.contains(p)) }
+fn has_ascii_word(hay: &str, word: &str) -> bool {
+    let (b, mut pos) = (hay.as_bytes(), 0usize);
+    while let Some(rel) = hay[pos..].find(word) { let (s, e) = (pos + rel, pos + rel + word.len()); if (s == 0 || !b[s - 1].is_ascii_alphanumeric()) && (e == b.len() || !b[e].is_ascii_alphanumeric()) { return true; } pos = s + 1; }
+    false
+}
 fn dep_ban_pkgs(text: &str, low: &str) -> Vec<String> {
     if !is_prohib(low) || !["dependency", "dependencies", "package ", " crate", "npm install", "cargo add", "pip install", "external library", "external crate"].iter().any(|k| low.contains(k)) { return vec![]; }
     let mut pkgs: Vec<String> = backtick_tokens(text).into_iter().filter(|t| !t.contains(' ') && !t.ends_with(".sh") && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'/' | b'.'))).collect();
@@ -245,6 +250,9 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     if (low.contains("hollow or empty outcome") || low.contains("nothing concrete to view") || low.contains("tangible, inspectable deliverables")) && low.contains("outcome") {
         return Some(("schema_eval", json!({"fn": "check_tangible_outcome_structure"})));
     }
+    if has_ascii_word(&low, "utc") && (["local timezone", "local time zone", "device timezone", "device time zone", "instead of utc", "rather than raw utc", "rather than utc", "not in utc"].iter().any(|p| low.contains(p)) || (is_prohib(&low) && ["timestamp", "timeline", "eta", "time"].iter().any(|t| low.contains(t)))) {
+        return Some(("schema_eval", json!({"fn": "check_raw_utc_timestamps"})));
+    }
     if low.contains("personal project names") && low.contains("privacy.test.mjs") {
         return Some(("command", json!({"cmd": "node --test .github/privacy.test.mjs"})));
     }
@@ -267,6 +275,9 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     }
     None
 }
+pub const IMPLEMENTED_VERIFIER_KINDS: &[&str] = &["cmd_guard", "dependency_ban", "diff_ban", "no_yellow_accent", "no_middle_dot", "route_unique", "dom_assert", "css_dark_mode", "no_native_dropdown", "no_n_layer_prose", "schema_eval", "ui_dom", "mockup_pixel", "ast_structure", "command"];
+pub const IMPLEMENTED_SCHEMA_EVAL_FNS: &[&str] = &["check_buried_decision_prose", "check_unexplained_internal_ids", "check_tangible_outcome_structure", "check_raw_utc_timestamps"];
+pub fn is_runtime_enforced_verifier(kind: &str, cfg: &Value) -> bool { let k = kind.trim(); IMPLEMENTED_VERIFIER_KINDS.contains(&k) && (k != "schema_eval" || cfg["fn"].as_str().is_some_and(|f| IMPLEMENTED_SCHEMA_EVAL_FNS.contains(&f.trim()))) }
 fn compile_rule_status(r: &Value, w: Option<&serde_json::Map<String, Value>>) -> (Option<CompiledCheck>, bool) {
     if r["noisy"] == true { return (None, false); }
     let has_cmd = !r["check_cmd"].as_str().unwrap_or("").trim().is_empty();
@@ -277,7 +288,8 @@ fn compile_rule_status(r: &Value, w: Option<&serde_json::Map<String, Value>>) ->
     let pg = || w.and_then(|o| o.get("path_glob").or_else(|| o.get("diff_glob"))).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*");
     if has_exp_kind {
         let cfg = if let Some(c) = exp_obj { Value::Object(c.clone()) } else if let Some(raw) = r["verifier_config"].as_str().filter(|s| !s.trim().is_empty()) { serde_json::from_str(raw).unwrap_or_else(|_| json!({})) } else { w.cloned().map(Value::Object).unwrap_or_else(|| json!({})) };
-        return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), exp_kind, &cfg), true);
+        let chk = check_from_kind(rid, &compact_rule_text(text, 140), pg(), exp_kind, &cfg);
+        return (chk.clone(), chk.is_some() || is_runtime_enforced_verifier(exp_kind, &cfg) || has_cmd);
     }
     if let Some(o) = w {
         for (k, ck) in [("cmd_guard", "cmd_guard"), ("ban_dependency", "dependency_ban"), ("diff_ban", "diff_ban")] {
@@ -294,7 +306,8 @@ fn compile_rule_status(r: &Value, w: Option<&serde_json::Map<String, Value>>) ->
     }
     if !text.is_empty() {
         if let Some((k, c)) = compile_verifier_for_rule(text) {
-            return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), k, &c), true);
+            let chk = check_from_kind(rid, &compact_rule_text(text, 140), pg(), k, &c);
+            return (chk.clone(), chk.is_some() || is_runtime_enforced_verifier(k, &c) || has_cmd);
         }
     }
     (None, has_cmd)

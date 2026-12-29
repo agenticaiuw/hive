@@ -14,7 +14,7 @@ const RULES_PATH = path.join(ROOT, 'rules.json');
 
 function execGit(args, opts = {}) {
   try {
-    return execSync(`git ${args}`, { cwd: opts.cwd || process.cwd(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return execSync(`git ${args}`, { cwd: opts.cwd || process.cwd(), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {
     return '';
   }
@@ -197,10 +197,11 @@ async function runDiffChecks(doc, eventName, diffData, opts = {}) {
   const failures = [];
   const warnings = [];
   const exemptions = [];
-  if (['stop', 'pre_commit', 'ci'].includes(eventName)) {
+  if (['stop', 'pre_commit', 'pre_push', 'ci'].includes(eventName)) {
     const rev = checkDiffReversalOscillation(diffData);
     failures.push(...rev.failures);
     warnings.push(...rev.warnings);
+    failures.push(...checkNoHardcodedPersonalRuleIds(diffData));
     if (diffData.files.some(f => /^(?:product-design\/web\/|automation\/desktop\/mac\/)/.test(f))) failures.push(...checkVisualClutterInvariants());
     if (diffData.files.some(f => f === '.hive/evals/harness_eval_suite.json')) failures.push(...checkEvalSuiteInvariants());
   }
@@ -452,6 +453,9 @@ export function checkVisualClutterInvariants() {
     [['product-design/web/calm-rail-v5-right-panel.js', 'product-design/web/calm-rail-v5.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
     [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-actions/, 'forbidden legacy Reply to subagent composer'],
     [['product-design/web/calm-rail-v5-timeline.js', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
+    [['product-design/web/app.css', 'product-design/web/calm-rail-v5.css'], /\.(?:step-box|step-detail|v5-tl-step(?:-out)?|v5-tl-think-body|v5-thought-body)\b[^{]*\{[^}]*border(?:-left)?\s*:\s*(?!0(?:\b|;|px\b)|none\b)/i, 'forbidden border-left/border on expanded step or thought output CSS rule (#4821)'],
+    [['automation/desktop/mac/Chat.swift', 'automation/desktop/mac/CalmRailRightPanel.swift', 'automation/desktop/mac/PromptTimelineView.swift', 'automation/desktop/mac/TaskOutcomes.swift'], /overlay\s*\(\s*alignment\s*:\s*\.leading\s*\)\s*\{\s*Rectangle\s*\(\s*\)/, 'forbidden vertical leading Rectangle border bar on Mac step/timeline output (#4821)'],
+    [['product-design/web/calm-rail-v5-timeline.js'], /v5-tl-replies|v5-tl-reply\b/, 'forbidden Lead prose reply rendering in Prompt Timeline (#4822)'],
   ].flatMap(([rels, rx, msg]) => rels.filter(r => rx.test(readRel(r))).map(r => `[hive.visual-clutter] ${r}: ${msg}`));
 }
 
@@ -464,6 +468,24 @@ const PERSONAL_RULE_IDS = new Set([
   'hive.mockup-pixel-hygiene',
   'hive.no-native-dropdowns-or-sheets',
 ]);
+
+const PERSONAL_RULE_ID_EXT_RE = /\.(?:rs|swift|js|mjs|cjs|ts|css|html|sh|md)$/i;
+const PERSONAL_RULE_ID_RE = /\bR(?:[2-9]\d{2}|1\d{3})\b/g;
+
+export function checkNoHardcodedPersonalRuleIds(diffData) {
+  const errs = [];
+  for (const row of diffData?.added || []) {
+    const file = String(row?.file || '').replace(/\\/g, '/');
+    if (!file || file === '.hive/decisions.jsonl' || !PERSONAL_RULE_ID_EXT_RE.test(file)) continue;
+    const text = String(row?.text || '');
+    if (text.includes('@rule-exempt:hive.no-personal-rule-ids')) continue;
+    const hits = [...new Set(text.match(PERSONAL_RULE_ID_RE) || [])];
+    if (hits.length) {
+      errs.push(`[hive.no-personal-rule-ids] ${file}:${row.line || 0} — hardcoded personal rule ID (${hits.join(', ')}) must not appear in open-source code/tests; describe the invariant generically or use synthetic tokens (R1..R99 / R123) in parser fixtures.`);
+    }
+  }
+  return errs;
+}
 
 export function checkCorePurity(doc = loadRules()) {
   const errs = [];

@@ -1282,6 +1282,14 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.after_turn(a400_aid, a400_tid, "completed", Some("INVALID_ARGUMENT (code 400): Request contains an invalid argument."));
     assert_ne!(s(&hive.db.get("select coalesce(thread,'') as t from agents where id=?", args!(a400_aid)).unwrap()["t"]), "corrupt-thr", "400 recovery must clear corrupted provider thread");
     assert!(hive.db.all("select text from log where task_id=? and who='hive'", args!(a400_tid)).iter().any(|r| s(&r["text"]).contains("auto-recovering cleanly in a fresh thread")));
+    // Missing/expired provider conversation ("conversation \"...\" not found") clears stale thread and retries with the owner's prompt intact.
+    let miss_tid = hive.add_task(p_req, &json!({"title":"Missing conversation recovery","quote":"fix mobile schedule","nodes":["vm"]}));
+    let miss_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,thread,at,updated) values(?,'agy','worker','BuckyLead','working','d5a726b2-dead',1,1)", args!(miss_tid));
+    hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(miss_aid, miss_tid));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'model input','Fix the mobile schedule page clutter immediately')", args!(crate::db::now(), miss_aid, miss_tid));
+    hive.after_turn(miss_aid, miss_tid, "completed", Some("conversation \"d5a726b2-dead\" not found"));
+    assert_ne!(s(&hive.db.get("select coalesce(thread,'') as t from agents where id=?", args!(miss_aid)).unwrap()["t"]), "d5a726b2-dead", "missing conversation recovery must clear expired thread UUID");
+    assert!(hive.db.all("select text from log where agent_id=? and who='model input'", args!(miss_aid)).iter().any(|r| s(&r["text"]).contains("Fix the mobile schedule page clutter immediately") && s(&r["text"]).contains("conversation not found")));
     // Direct VM sessions still attach connected browser/mac nodes even when caller passes nodes:["vm"] (#884).
     hive.db.run("insert or replace into nodes(id,kind,name,tools,seen) values('br-1','browser','Safari','[]',?),('mac-1','mac','Mac','[]',?)", args!(crate::db::now(), crate::db::now()));
     let vm_s = hive.start_direct_session(&json!({"prompt":"Download APNs cert","nodes":["vm"]})).unwrap();

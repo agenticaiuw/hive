@@ -131,6 +131,7 @@ cat >/usr/local/sbin/hive-disk-hygiene.sh <<'EOF'
 set -uo pipefail
 in_use() {
   local p="$1" b pid f; b="$(basename "$p")"
+  [[ "$b" == "agy-home-pool" ]] && return 0
   [[ "$b" =~ ^agy-home-([0-9]+) ]] && kill -0 "${BASH_REMATCH[1]}" 2>/dev/null && return 0
   for f in /proc/[0-9]*/environ; do
     [ -r "$f" ] || continue
@@ -168,8 +169,8 @@ trim_sccache() {
   done < <(find "$dir" -type f -mmin +1 -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n)
   find "$dir" -mindepth 1 -type d -empty -delete 2>/dev/null || true
 }
-# Tier 1: leaked agy-home-*/hive-* (>60m, excluding active PIDs), schemas (>60m), CLI logs (>2d), VNC log cap (10MB), journald 150M, sccache cap (SCCACHE_CACHE_SIZE).
-while IFS= read -r -d '' d; do in_use "$d" || rm -rf -- "$d" 2>/dev/null || true; done < <(find /tmp /var/lib/hive -maxdepth 1 -mindepth 1 -type d -name 'agy-home-*' -mmin +60 -print0 2>/dev/null)
+# Tier 1: leaked agy-home-*/hive-* (>60m, excluding active PIDs and warm agy-home-pool), schemas (>60m), CLI logs (>2d), VNC log cap (10MB), journald 150M, sccache cap (SCCACHE_CACHE_SIZE).
+while IFS= read -r -d '' d; do in_use "$d" || rm -rf -- "$d" 2>/dev/null || true; done < <(find /tmp /var/lib/hive -maxdepth 1 -mindepth 1 -type d -name 'agy-home-*' ! -name 'agy-home-pool' -mmin +60 -print0 2>/dev/null)
 while IFS= read -r -d '' p; do in_use "$p" || rm -rf -- "$p" 2>/dev/null || true; done < <(find /tmp -maxdepth 1 -mindepth 1 -name 'hive-*' -mmin +60 -print0 2>/dev/null)
 find /tmp /var/lib/hive -maxdepth 1 -type f \( -name 'end-schema-*.json' -o -name 'plan-schema-*.json' \) -mmin +60 -delete 2>/dev/null || true
 for d in /root/.claude/debug /root/.codex/log /root/.gemini/antigravity/logs /root/.gemini/antigravity-cli/logs /home/ubuntu/.cache/hive /var/log/hive; do [ -d "$d" ] && find "$d" -type f -mtime +2 -delete 2>/dev/null || true; done

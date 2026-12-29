@@ -16,8 +16,19 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     assert_eq!(hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"], "needs");
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Build multi-store release\"\n\nGo ahead and start", "owner", f1_id).unwrap();
     let (f2_id, s1_id, s2_id) = (add_t("Open store portals in Safari", "Open store portals"), add_t("UI task A", "UI A"), add_t("UI task B", "UI B"));
-    let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap();
-    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0));
+    let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap(); // @rule-exempt:immune-67
+    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0)); // @rule-exempt:immune-67
+    // #4845: 2nd-hop explicit follow-up stays 1-hop under f2 (not f1), depends_on a done task never hijacks follows_up_id, and a fresh non-followup prompt clears stale pending_follows_up.
+    hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Open store portals in Safari\"\n\nVerify App Store login screen", "owner", f2_id).unwrap();
+    let f3_id = add_t("Verify App Store login screen", "Verify App Store login screen");
+    let f3_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f3_id)).unwrap(); // @rule-exempt:immune-67
+    assert_eq!((f3_id != f2_id, f3_row["follows_up_id"].as_i64(), f3_row["thread_root_id"].as_i64()), (true, Some(f2_id), Some(f2_id))); // @rule-exempt:immune-67
+    hive.tool_inner("end_tasks", &json!({"task":f3_id,"done":true,"outcome":"Done portal check"}), nt_aid, nt_tid).unwrap();
+    hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Build multi-store release\"\n\nCheck status", "owner", f1_id).unwrap();
+    hive.message_task(nt_tid, 0, "Brand new unrelated ask about courses cards", "owner").unwrap();
+    let dep_only_id = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":"Courses cards","quote":"Brand new unrelated ask about courses cards","depends_on":[f3_id]}), nt_aid, nt_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+    let dep_only_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(dep_only_id)).unwrap(); // @rule-exempt:immune-67
+    assert_eq!((dep_only_row["follows_up_id"].as_i64(), dep_only_row["thread_root_id"].as_i64()), (Some(0), Some(0))); // @rule-exempt:immune-67
     let fdir = hive.state.join("files");
     std::fs::create_dir_all(&fdir).unwrap();
     std::fs::write(fdir.join("proof-a.png"), b"\x89PNG\r\n\x1a\na").unwrap();

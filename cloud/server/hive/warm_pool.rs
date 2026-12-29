@@ -29,7 +29,9 @@ impl AgyHomeLease { pub fn path(&self) -> &Path { &self.path } }
 impl Drop for AgyHomeLease {
     fn drop(&mut self) {
         if let Some((ref inner, sid)) = self.pool {
-            let _ = write_mcp_configs(&self.path, r#"{"mcpServers":{}}"#);
+            if self.path.join(".gemini").join("antigravity").is_dir() {
+                let _ = write_mcp_configs(&self.path, r#"{"mcpServers":{}}"#);
+            }
             if let Ok(mut s) = inner.slots.lock() { if let Some(slot) = s.iter_mut().find(|x| x.id == sid) { slot.in_use = false; } }
         } else { let _ = std::fs::remove_dir_all(&self.path); }
     }
@@ -79,6 +81,27 @@ fn link_except(src: &Path, dst: &Path, skip: &[&str]) {
     }
     #[cfg(not(unix))]
     let _ = (src, skip);
+}
+fn slot_links_intact(real: &Path, slot: &Path) -> bool {
+    if !slot.join(".gemini").join("antigravity").is_dir() { return false; }
+    #[cfg(unix)]
+    {
+        if real.join(".config").exists() && !slot.join(".config").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            return false;
+        }
+        if let Ok(rd) = std::fs::read_dir(real.join(".gemini")) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                if matches!(name.to_string_lossy().as_ref(), "antigravity" | "config") { continue; }
+                if !slot.join(".gemini").join(&name).symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    return false;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = real;
+    true
 }
 fn seed_skeleton(real: &Path, dst: &Path) {
     let _ = std::fs::remove_dir_all(dst);
@@ -141,7 +164,7 @@ impl WarmWorkerPool {
             let mut slots = self.inner.slots.lock().unwrap();
             if let Some(s) = slots.iter_mut().find(|x| !x.in_use) {
                 s.in_use = true;
-                let stale = s.home_fp != fp || !s.path.join(".gemini").join("antigravity").is_dir();
+                let stale = s.home_fp != fp || !slot_links_intact(&real, &s.path);
                 s.home_fp = fp;
                 Some((s.id, s.path.clone(), stale, true))
             } else if slots.len() < self.inner.max_slots {

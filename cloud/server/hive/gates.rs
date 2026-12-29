@@ -47,7 +47,7 @@ fn strip_owner_rule_header(text: &str) -> &str {
         for header in ["[Active owner rules you MUST obey on this turn:", "[Relevant owner rules for this follow-up:"] {
             if body.starts_with(header) { if let Some((_, rest)) = body.split_once("\n]\n") { body = rest.trim(); } }
         }
-        if ["[Durable rule cue detected ", "[Recurring workflow preference noticed ", "[Recurring owner workflow directive noticed ", "[URGENT LIVE OWNER MESSAGE"].iter().any(|p| body.starts_with(p)) { if let Some((_, rest)) = body.split_once("]\n") { body = rest.trim(); } }
+        if ["[Owner device time: ", "[Durable rule cue detected ", "[Recurring workflow preference noticed ", "[Recurring owner workflow directive noticed ", "[URGENT LIVE OWNER MESSAGE"].iter().any(|p| body.starts_with(p)) { if let Some((_, rest)) = body.split_once("]\n") { body = rest.trim(); } }
         if body.starts_with("Context rolled over cleanly") { if let Some((_, rest)) = body.split_once("\n\n").or_else(|| body.split_once('\n')) { body = rest.trim(); } }
         if body == prev { break; }
     }
@@ -190,6 +190,7 @@ impl Hive {
         prompt_tags.push(if is_subagent { "subagent".into() } else { "lead".into() });
         let mut t = format!("{}\n\nTask #{} {}\nOwner words: \"{}\"\nRequest (from {}): {}\n", self.prompt_for("worker", &prompt_tags), task["id"], s(&task["title"]), s(&task["quote"]), s(&req["node"]), s(&req["text"]));
         if !proj.is_empty() { t += &format!("Project: {proj}\n"); }
+        if let Some(clk) = self.owner_device_clock_line() { t += &format!("{clk}\n"); }
         let mut fups: Vec<(String, String)> = self.db.all("select who,text from log where task_id=? and who in ('owner','orchestrator') order by id", args!(task["id"].clone()))
             .into_iter().map(|e| (if e["who"] == "owner" { "Owner" } else { "Orchestrator" }.to_string(), s(&e["text"]))).collect();
         // Keep newest follow-ups completely intact (never silently drop the tail of the latest owner turn when history is long).
@@ -432,9 +433,10 @@ impl Hive {
                 .map(|cue| format!("[Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) and confirm the saved R<id>.]"))
                 .or_else(|| self.recurring_workflow_preference_hint(body, task["agent_id"].as_i64().unwrap_or(0), task["id"].as_i64().unwrap_or(0), &folder, &proj).map(|h| format!("[{h}]")))
         }).flatten();
-        let vitals_alert = self.vitals_alerts_only_brief();
-        if add_lines.is_empty() && cue_note.is_none() && vitals_alert.is_empty() { return text.to_string(); }
+        let (vitals_alert, clock_line) = (self.vitals_alerts_only_brief(), self.owner_device_clock_line());
+        if add_lines.is_empty() && cue_note.is_none() && vitals_alert.is_empty() && clock_line.is_none() { return text.to_string(); }
         let mut prefix = Vec::new();
+        if let Some(clk) = clock_line { prefix.push(format!("[{clk}]")); }
         if !vitals_alert.is_empty() { prefix.push(vitals_alert); }
         if let Some(c) = cue_note { prefix.push(c); }
         if !add_lines.is_empty() {
@@ -812,6 +814,7 @@ impl Hive {
             all_assigned_done = !assigned.is_empty();
         }
         self.check_end_turn_copy_gates(task, &outcome_txt, &s(&end["reply"]))?;
+        self.check_compiled_prose_rules(task, &outcome_txt).and_then(|()| self.check_compiled_prose_rules(task, &s(&end["reply"])))?;
         let ctrl_json = end.get("setting_controls").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|a| serde_json::to_string(a).ok()).unwrap_or_else(|| s(&end["controls_json"]));
         if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), &ctrl_json) { return Err(("tangible deliverable required", err)); }
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
@@ -1004,11 +1007,18 @@ impl Hive {
         Ok(())
     }
 
+    pub(crate) fn check_compiled_prose_rules(&self, task: i64, text: &str) -> Result<(), (&'static str, String)> {
+        if text.trim().is_empty() { return Ok(()); } self.check_raw_utc_rule(text).map_err(|e| ("raw utc timestamp", e))?;
+        let rules = (task > 0).then(|| self.db.get("select * from tasks where id=?", args!(task))).flatten().map_or_else(|| self.db.all("select text, coalesce(verifier_kind,'') as verifier_kind from rules where active=1 and trim(coalesce(scope,''))=''", &[]), |tr| { let ctx: Value = self.db.get("select context from requests where id=?", args!(tr["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({})); ops::rules_for(self, &self.task_kinds(&tr), &s(&ctx["site"]), &s(&ctx["app"]), &s(&ctx["folder"]), &s(&tr["project"])) });
+        if rules.iter().any(|r| { let k = s(&r["verifier_kind"]); k.eq_ignore_ascii_case("no_n_layer_prose") || (k.trim().is_empty() && hive_protocol::rules::verifiers::compile_verifier_for_rule(&s(&r["text"])).is_some_and(|(ck, _)| ck == "no_n_layer_prose")) }) { if let Some(err) = hive_protocol::rules::verifiers::check_no_n_layer_prose(text) { return Err(("n-layer taxonomy framing", err)); } }
+        Ok(())
+    }
     /// Reject `done=true` outcomes that dump deferred / "noted for later" / future-roadmap prose
     /// without registering matching tracked Hive tasks (typically via `add_tasks(..., depends_on=[...])`).
     pub(crate) fn check_deferred_work_tracked(&self, agent: i64, tid: i64, outcome: &str) -> Result<(), String> {
         let title = if tid > 0 { self.db.get("select title from tasks where id=?", args!(tid)).map(|r| s(&r["title"])).unwrap_or_default() } else { String::new() };
         self.check_recycled_outcome_images(tid, &title, outcome)?;
+        self.check_compiled_prose_rules(tid, outcome).map_err(|(_, e)| e)?;
         let items = hive_protocol::rules::verifiers::extract_untracked_deferred_items(outcome);
         if items.is_empty() { return Ok(()); }
         let sig_tokens = |text: &str| -> std::collections::HashSet<String> {
@@ -1066,6 +1076,7 @@ impl Hive {
         let eff = if new_trim.is_empty() { ex_trim } else { new_trim };
         let has_saved_rich = has_rich_attachment || ex_rich || archived_rich || ex_trim.len() >= 400;
         if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(eff, &prompt_txt, has_saved_rich) { return Err(err); }
+        self.check_compiled_prose_rules(tid, &format!("{new_trim}\n{prompt_txt}")).map_err(|(_, e)| e)?;
         Ok(new_trim.to_string())
     }
 
@@ -1316,6 +1327,7 @@ impl Hive {
                 let ev_now = self.current_evidence(agent);
                 let pt = e["task"].as_i64().filter(|&n| n > 0).or_else(|| e["already_paused_checklist"].as_i64().filter(|&n| n > 0));
                 gate_untracked_pause(e, &ev_now, pt.is_some_and(is_older_target)).map(Err)
+                    .or_else(|| self.check_compiled_prose_rules(task, &format!("{}\n{}\n{}", s(&e["why"]), s(&e["need"]), s(&e["reply"]))).err().map(Err))
             } else { None }
         });
         match (end, gate) {
@@ -1475,6 +1487,9 @@ mod recycled_image_tests {
         let t_vis = mk_t("alpha", "Capture screenshot of sidebar", "capture screenshot of sidebar", "working");
         let (_, align_err) = hive.check_completion_gates(aid, t_vis, &json!({"done": true, "outcome": "Updated sidebar layout."})).unwrap_err();
         assert!(align_err.contains("NEVER recycle a screenshot from another task"), "got: {align_err}");
+        assert!(hive.check_compiled_prose_rules(t_vis, "Tier 1 — Fast\nTier 2 — Deep\nTier 3 — Manual").is_ok());
+        hive.db.run("insert into rules(scope,text,active,at) values('project:alpha','Never frame proposals as arbitrary 3-layer, 4-layer, or N-layer taxonomies.',1,1)", &[]);
+        assert!(hive.tool_inner("end_tasks", &json!({"task": t_vis, "done": true, "outcome": "Tier 1 — Fast\nTier 2 — Deep\nTier 3 — Manual"}), aid, t1).unwrap_err().contains("N-layer") && hive.check_completion_gates(aid, t_vis, &json!({"done": true, "outcome": "Updated sidebar layout.", "reply": "Uses a 3-layer architecture."})).unwrap_err().0 == "n-layer taxonomy framing" && hive.tool_inner("ask_owner", &json!({"task": t_vis, "question": "Proceed?", "grounded_in": "Tier 1 — A\nTier 2 — B", "options": [{"label": "Yes"}, {"label": "No"}]}), aid, t_vis).unwrap_err().contains("N-layer") && hive.check_compiled_prose_rules(t_vis, "Uses free tier with `Tier 1` and `Tier 2` keys.").is_ok() && hive.check_compiled_prose_rules(t_beta, "Tier 1 — Fast\nTier 2 — Deep").is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
 }
