@@ -1,0 +1,120 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import App from '../App.svelte';
+import DevInspectorPane from './inspector/DevInspectorPane.svelte';
+import TaskDetailView from './inspector/TaskDetailView.svelte';
+import FullFileDiffViewer from './right-panel/FullFileDiffViewer.svelte';
+import RightPanel from './right-panel/RightPanel.svelte';
+import PromptTimeline from './views/PromptTimeline.svelte';
+import { createHiveStore } from '../lib/stores/hive.svelte.js';
+import { createRightPanelStore, LAUNCHER_ITEMS, supportsRightSidebar } from '../lib/stores/rightPanel.svelte.js';
+import type { DevInspectorData, TaskOutcome } from '../lib/types/hive.js';
+import { mergeFileWithInlineDiff, sortProjectFilesGitFirst } from '../lib/utils/diff.js';
+import { computeWallClockMs, formatWallClockElapsed } from '../lib/utils/format.js';
+
+const TRIANGLE_RE = /[\u25B8\u25BE\u25B6\u25BC\u25BA\u25C4]/;
+
+describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
+  beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); vi.restoreAllMocks(); });
+
+  it('isolates right sidebar state per project and renders zero right sidebar on Home/Add-ons/Settings', () => {
+    const rp = createRightPanelStore(localStorage), store = createHiveStore();
+    store.setStateForTest({ projects: [{ slug: 'alpha', name: 'Alpha' }, { slug: 'beta', name: 'Beta' }], tasks: [{ id: 1, title: 'Build alpha', project: 'alpha', status: 'done', updated: 1000, reviewed_at: 0 }], subagents: [], approvals: [] });
+    expect([supportsRightSidebar('home', ''), supportsRightSidebar('addons', 'alpha'), supportsRightSidebar('settings', 'alpha'), supportsRightSidebar('project', 'alpha')]).toEqual([false, false, false, true]);
+    rp.openFile('alpha', { path: 'src/a.ts' }); rp.openTerminal('alpha'); rp.openBrowser('beta', 'http://localhost:3000'); rp.setOpen('beta', false);
+    expect(rp.getState('alpha').tabs.map((t) => t.kind)).toEqual(['file', 'terminal']);
+    expect(rp.getState('beta').tabs.map((t) => t.kind)).toEqual(['browser']);
+    expect([rp.isOpen('project', 'alpha'), rp.isOpen('project', 'beta'), rp.isOpen('home', 'alpha')]).toEqual([true, false, false]);
+    expect(LAUNCHER_ITEMS.map((i) => i.label)).toEqual(['Open File', 'Terminal', 'Browser', 'Subagents']);
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
+    expect(host.querySelector('[data-right-panel]')).toBeNull();
+    expect(host.querySelector('[data-toggle-right-panel]')).toBeNull();
+    store.openProject('alpha'); flushSync();
+    expect(host.querySelector('[data-right-panel="alpha"]')).not.toBeNull();
+    rp.openNewTab('alpha'); flushSync();
+    const launcherLabels = [...host.querySelectorAll('[data-launcher-item]')].map((el) => el.textContent?.trim());
+    expect(launcherLabels).toEqual(['Open File', 'Terminal', 'Browser', 'Subagents']);
+    store.openProject('beta'); flushSync();
+    expect(host.querySelector('[data-right-panel]')).toBeNull();
+    store.route = 'settings'; flushSync();
+    expect(host.querySelector('[data-right-panel]')).toBeNull();
+    unmount(app);
+  });
+
+  it('enforces Depth 0 consumer calm vs Depth 1 DevInspector, InfluenceDrawer actions, and decluttered ActivityTimeline', () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const now = 1_700_000_600_000;
+    const outcome: TaskOutcome = {
+      id: 42, title: 'Ship inspector', status: 'done', outcome: 'Updated layout cleanly.\n\n![Preview](/api/files/preview.png)\n\n```diff\n-old\n+new\n```',
+      outcome_diff: '--- a/src/ui.svelte\n+++ b/src/ui.svelte\n@@ -1 +1 @@\n-old\n+new\n', started_at: now - 180_000, completed_at: now, updated: now,
+      influences: [{ kind: 'rule', id: 7, title: 'Dark canvas only', scope: 'project:demo', default_action: 'Used light card', changed_to: 'Kept flat obsidian #0e0f12' }],
+      normalized_steps: [
+        { id: 'b1', who: 'tool-item', tool: 'add_tasks', label: 'add_tasks', status: 'ok', at: now - 120_000 },
+        { id: 's1', kind: 'edit', verb: 'Edited', path: 'src/ui.svelte', target: 'src/ui.svelte', status: 'ok', added: 1, removed: 1, diff: '@@ -1 +1 @@\n-old\n+new', at: now - 90_000 },
+        { id: 's2', kind: 'command', verb: 'Ran', target: 'npm test', status: 'ok', output: 'All 12 tests passed', at: now - 60_000 },
+      ],
+    };
+    const openedFiles: string[] = [], host = document.createElement('div'); document.body.appendChild(host);
+    const c0 = mount(TaskDetailView, { target: host, props: { task: { id: 42, title: 'Ship inspector', status: 'done' }, outcome, devMode: false, now, onback: vi.fn(), onopenfile: (o: { path: string }) => openedFiles.push(o.path), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn() } });
+    flushSync();
+    expect(host.querySelector('[data-open-dev-inspector]')).toBeNull();
+    expect(host.querySelector('[data-outcome-card]')?.textContent).not.toContain('-old');
+    expect(host.querySelector('[data-outcome-card] img')?.getAttribute('src')).toBe('/api/files/preview.png');
+    expect(host.querySelector('[data-activity-list]')).toBeNull();
+    const chip = host.querySelector<HTMLButtonElement>('[data-influence-chip]')!;
+    expect(chip.textContent).toContain('Adjusted by 1 rule & memory'); chip.click(); flushSync();
+    expect(host.querySelector('[data-influence-drawer]')?.textContent).toContain('Would have: Used light card');
+    expect(host.querySelector('[data-influence-drawer]')?.textContent).toContain('Changed to: Kept flat obsidian #0e0f12');
+    host.querySelector<HTMLButtonElement>('[data-influence-override="rule:7"]')!.click(); flushSync();
+    expect(fetchSpy).toHaveBeenCalledWith('/api/rules/7/override', expect.objectContaining({ method: 'POST' }));
+    host.querySelector<HTMLButtonElement>('[data-open-edited-file="src/ui.svelte"]')!.click();
+    expect(openedFiles).toEqual(['src/ui.svelte']);
+    host.querySelector<HTMLButtonElement>('[data-activity-toggle]')!.click(); flushSync();
+    const listText = host.querySelector('[data-activity-list]')?.textContent ?? '';
+    expect(listText).not.toContain('add_tasks'); expect(listText).not.toContain('✓'); expect(listText).not.toContain('Output');
+    expect(host.querySelector('[data-step-output="s2"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-step-id="s2"]')!.click(); flushSync();
+    expect(host.querySelector('[data-step-output="s2"]')?.textContent).toContain('All 12 tests passed');
+    expect(TRIANGLE_RE.test(host.textContent ?? '')).toBe(false); unmount(c0);
+
+    const c1 = mount(TaskDetailView, { target: host, props: { task: { id: 42, title: 'Ship inspector', status: 'done' }, outcome, devMode: true, now, onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn() } });
+    flushSync(); expect(host.querySelector('[data-open-dev-inspector]')).not.toBeNull(); unmount(c1);
+    const devData: DevInspectorData = { task_id: 42, token_usage: { total: 1200, input: 900, output: 300, cached: 400 }, guards: [{ id: 1, kind: 'gate', status: 'passed', label: 'diff-check' }], routing: { provider: 'codex', model: 'gpt-5', reason: 'full rigor' }, autonomy: { autonomy_mode: 'balanced', approval_policies: [{ tool: 'git', action: 'push', allow: false }] } };
+    const insp = mount(DevInspectorPane, { target: host, props: { taskId: 42, initialData: devData } }); flushSync();
+    expect(host.textContent).toContain('Context Window'); expect(host.textContent).toContain('Hooks & Guards'); expect(host.textContent).toContain('Routing & Failover'); expect(host.textContent).toContain('Autonomy Policy'); unmount(insp);
+  });
+
+  it('renders full scrollable file with always-on Cursor-style inline diff highlights, git-first sorting, and zero diff-only toggle', () => {
+    const merged = mergeFileWithInlineDiff('const a = 1;\nconst b = 20;\nconst c = 3;\n', '@@ -1,3 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 20;\n const c = 3;\n');
+    expect([merged.hasDiff, merged.added, merged.removed, merged.hunkRowIndices]).toEqual([true, 1, 1, [1]]);
+    expect(merged.lines.map((l) => [l.kind, l.oldLn, l.newLn])).toEqual([['ctx', 1, 1], ['del', 2, null], ['add', null, 2], ['ctx', 3, 3]]);
+    const sorted = sortProjectFilesGitFirst([{ path: 'src/clean.ts', name: 'clean.ts' }, { path: 'src/z-mod.ts', name: 'z-mod.ts', git_status: 'modified', added: 4, removed: 1 }]);
+    expect(sorted.map((f) => f.path)).toEqual(['src/z-mod.ts', 'src/clean.ts']);
+    const host = document.createElement('div'); document.body.appendChild(host); const quotes: unknown[] = [];
+    const fv = mount(FullFileDiffViewer, { target: host, props: { path: 'src/app.ts', initialData: { path: 'src/app.ts', name: 'app.ts', kind: 'code', content: 'const a = 1;\nconst b = 20;\nconst c = 3;\n', diff: '@@ -1,3 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 20;\n const c = 3;\n' }, onquote: (q: unknown) => quotes.push(q) } });
+    flushSync();
+    expect(host.querySelectorAll('.code-line.is-add').length).toBe(1); expect(host.querySelectorAll('.code-line.is-del').length).toBe(1);
+    expect(host.querySelectorAll('.code-line').length).toBe(4); expect(host.textContent).not.toContain('Diffs only');
+    host.querySelector<HTMLButtonElement>('.code-line.is-add .line-quote')!.click();
+    expect(quotes[0]).toMatchObject({ kind: 'file-line', path: 'src/app.ts', line: 2 }); unmount(fv);
+    const rp = createRightPanelStore(localStorage); rp.openFiles('alpha');
+    const panel = mount(RightPanel, { target: host, props: { projectSlug: 'alpha', panel: rp.getState('alpha'), subagents: [], devMode: false, initialFiles: sorted, onnewtab: vi.fn(), onactivate: vi.fn(), onclose: vi.fn(), onresize: vi.fn(), onlaunch: vi.fn(), onopenfile: vi.fn(), onfocussubagent: vi.fn(), onquote: vi.fn() } });
+    flushSync(); expect(host.querySelector('[data-file-entry]')?.getAttribute('data-file-entry')).toBe('src/z-mod.ts');
+    expect(host.querySelector('[data-git-badge="M"]')).not.toBeNull(); unmount(panel);
+  });
+
+  it('computes wall-clock elapsed from started_at -> now, omits You labels & triangles, and uses right-click only for read/unread', () => {
+    const now = 1_700_000_600_000;
+    const activeTask = { id: 9, title: 'Sync workspace', status: 'working', started_at: now - 305_000, active_ms: 12_000 };
+    expect(computeWallClockMs(activeTask, now)).toBe(305_000);
+    expect(formatWallClockElapsed(activeTask, now)).toBe('5m 5s');
+    const host = document.createElement('div'); document.body.appendChild(host); const menus: unknown[] = [];
+    const tl = mount(PromptTimeline, { target: host, props: { prompts: [{ id: 'p1', at: now - 60_000, text: 'Ship calmer dashboard', tasks: [{ id: 10, title: 'Update header', status: 'done', updated: now - 30_000, reviewed_at: 0 }] }], tasks: [{ id: 10, title: 'Update header', status: 'done', updated: now - 30_000, reviewed_at: 0 }], now, onopentask: vi.fn(), onopenfile: vi.fn(), oncontextmenu: (m: unknown) => menus.push(m) } });
+    flushSync();
+    expect(host.textContent).not.toMatch(/\bYou\b/); expect(host.textContent).not.toContain('Mark unread'); expect(host.textContent).not.toContain('•••');
+    expect(TRIANGLE_RE.test(host.textContent ?? '')).toBe(false);
+    host.querySelector<HTMLButtonElement>('[data-task-row="10"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 50 }));
+    expect(menus[0]).toMatchObject({ taskId: 10, isUnread: true }); unmount(tl);
+  });
+});

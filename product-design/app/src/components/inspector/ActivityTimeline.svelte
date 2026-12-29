@@ -1,0 +1,25 @@
+<script lang="ts">
+  import type { NormalizedStep } from '../../lib/types/hive.js';
+  import ChevronIcon from '../shared/ChevronIcon.svelte';
+  import FileTypeIcon from '../shared/FileTypeIcon.svelte';
+  let { steps, defaultOpen = false, onopenfile }: { steps: NormalizedStep[]; defaultOpen?: boolean; onopenfile: (opts: { path: string; diff?: string }) => void } = $props();
+  let open = $state(false), synced = false, expanded = $state<Record<string, boolean>>({});
+  $effect(() => { if (!synced) { open = defaultOpen; synced = true; } });
+  const fmtMs = (ms?: number): string => (!ms || ms <= 0 ? '' : ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1).replace(/\.0$/, '')}s`);
+</script>
+{#if steps.length > 0}
+  <section class="drawer" data-activity-drawer="1">
+    <button type="button" class="drawer-toggle" aria-expanded={open} data-activity-toggle="1" onclick={() => { open = !open; }}><span>Activity</span><ChevronIcon rotated={open} /></button>
+    {#if open}
+      <div class="flat-list" data-activity-list="1">
+        {#each steps as st (st.id)}
+          <button type="button" class="step-row" data-step-id={st.id} data-step-status={st.status} aria-expanded={st.output ? Boolean(expanded[st.id]) : undefined} onclick={() => (st.path ? onopenfile({ path: st.path, diff: st.diff }) : st.output ? (expanded = { ...expanded, [st.id]: !expanded[st.id] }) : null)}>
+            <span class="step-main"><span class="step-verb">{st.verb}</span>{#if st.path}<FileTypeIcon path={st.path} />{/if}<code class="step-path">{st.path || st.target}</code></span>
+            <span class="row-end tabular">{#if st.added > 0}<span class="diff-add">+{st.added}</span>{/if}{#if st.removed > 0}<span class="diff-del">-{st.removed}</span>{/if}{#if st.status === 'running'}<span style="color:var(--accent)">Running</span>{:else if st.status === 'error'}<span class="diff-del">Failed</span>{:else if st.duration_ms}<span>{fmtMs(st.duration_ms)}</span>{/if}</span>
+          </button>
+          {#if st.output && expanded[st.id]}<pre class="step-out" data-step-output={st.id}>{st.output}</pre>{/if}
+        {/each}
+      </div>
+    {/if}
+  </section>
+{/if}
