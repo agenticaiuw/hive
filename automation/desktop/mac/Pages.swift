@@ -486,7 +486,7 @@ struct DevicesPage: View {
     @State private var voice = IdeStore.shared.voiceSettings; @State private var savingVoice = false; @State private var revealPair = false; @State private var showChanges = false; @State private var showPairQr = false
     @State private var showAddLogin = false; @State private var credQuery = ""; @State private var loginSite = ""; @State private var loginUser = ""; @State private var loginPass = ""
     @State private var savingLogin = false; @State private var showMacPw = false; @State private var macPw = ""
-    private func navRow(_ sym: String, _ title: String, _ detail: String = "", badge: String = "", action: @escaping () -> Void) -> some View {
+    private func navRow(_ sym: String, _ title: String, _ detail: String = "", badge: String = "", accentBadge: String = "", action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: sym).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
@@ -497,6 +497,7 @@ struct DevicesPage: View {
                     }
                 }
                 Spacer()
+                if !accentBadge.isEmpty { Tag(text: accentBadge, color: Ink.honey, fill: Ink.honeyBg) }
                 if !badge.isEmpty { Tag(text: badge) }
                 Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
             }.padding(.horizontal, 14).padding(.vertical, 12).contentShape(Rectangle())
@@ -572,7 +573,8 @@ struct DevicesPage: View {
                     if ov == .autopilot {
                         AutopilotOverlayContent(s: s)
                     } else {
-                        EmbeddedSingleKBView(tab: ov.rawValue, version: s.kbViewRev)
+                        let kbFocus = ov == .rules ? (s.proposedRulesCount > 0 ? "proposed" : (s.triageClustersCount > 0 ? "triage" : "")) : ""
+                        EmbeddedSingleKBView(tab: ov.rawValue, focus: kbFocus, version: s.kbViewRev)
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
             } else {
@@ -828,7 +830,8 @@ struct DevicesPage: View {
                     SectionLabel(text: "Agent Rules, Context & Playbooks").padding(.leading, -6)
                     Card {
                         let ruleCount = s.rules.filter { !$0.isExtension }.count
-                        navRow("checklist", "Agent Rules", badge: ruleCount > 0 ? "\(ruleCount)" : "") { s.settingsOverlay = .rules }
+                        let reviewCount = s.proposedRulesCount + s.triageClustersCount
+                        navRow("checklist", "Agent Rules", badge: reviewCount == 0 && ruleCount > 0 ? "\(ruleCount)" : "", accentBadge: reviewCount > 0 ? "\(reviewCount) to review" : "") { s.settingsOverlay = .rules }
                         Hair()
                         navRow("doc.text", "Context Summary") { s.settingsOverlay = .brief }
                         Hair()

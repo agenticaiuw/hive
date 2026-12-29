@@ -12,6 +12,8 @@ struct ParsedDashboardState {
     let nodes: [NodeItem]?
     let planning: Bool
     let planningFolders: Set<String>
+    let proposedRulesCount: Int?
+    let triageClustersCount: Int?
     let now: Int64
 }
 
@@ -172,6 +174,9 @@ extension IdeStore {
         }
         let planning = (v["planning"] as? Bool) ?? false
         let planningFolders = Set((v["planning_folders"] as? [String]) ?? [])
+        let rrc = v["rules_review_counts"] as? [String: Any]
+        let proposedRulesCount = rrc.map { ($0["proposed"] as? NSNumber)?.intValue ?? 0 }
+        let triageClustersCount = rrc.map { ($0["triage"] as? NSNumber)?.intValue ?? 0 }
         let now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
         return ParsedDashboardState(
             rules: rules,
@@ -185,6 +190,8 @@ extension IdeStore {
             nodes: nodes,
             planning: planning,
             planningFolders: planningFolders,
+            proposedRulesCount: proposedRulesCount,
+            triageClustersCount: triageClustersCount,
             now: now
         )
     }

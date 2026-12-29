@@ -1180,3 +1180,77 @@ test('Activity & logs coalesces duplicate running+done tool steps and omits repe
   assert.equal((multiHtml.match(/Beta Worker/g) || []).length, 1, 'Beta Worker shown when speaker changes');
 });
 
+test('Settings Rules & Vault review badge, framed hive-kit direct actions, and glass-box Proposed/Triage UI', async () => {
+  const base = { settingsTab: 'rules', accountList: [], sources: [], ago: () => 'now', esc };
+  const noRev = devicesPageHtml({ ...base, state: { nodes: [], rules: [{ id: 1, text: 'Keep calm' }], rules_review_counts: { proposed: 0, triage: 0 } } });
+  assert.ok(noRev.includes('Agent Rules (1)') && !noRev.includes('to review') && !noRev.includes('<dialog') && !noRev.includes('Standing instructions'));
+  const withRev = devicesPageHtml({ ...base, state: { nodes: [], rules: [{ id: 1, text: 'Keep calm' }], rules_review_counts: { proposed: 2, triage: 1 } } });
+  assert.ok(withRev.includes('3 to review') && withRev.includes('var(--accent,#5b9bf8)') && withRev.includes("openSettingsSubView('kb','Agent Rules','rules','proposed')") && !withRev.includes('<dialog') && !/#(?:eab308|eab354|facc15|fbbf24|fde047|f59e0b|ffd700)/i.test(withRev));
+  const triOnly = devicesPageHtml({ ...base, state: { nodes: [], rules: [], rules_review_counts: { proposed: 0, triage: 2 } } });
+  assert.ok(triOnly.includes('2 to review') && triOnly.includes("openSettingsSubView('kb','Agent Rules','rules','triage')"));
+  const kbSub = devicesPageHtml({ ...base, state: { nodes: [] }, settingsSubView: { kind: 'kb', title: 'Agent Rules', tab: 'rules', focus: 'proposed' } });
+  assert.ok(kbSub.includes('/api/knowledge/view?tab=rules&chrome=single&focus=proposed') && !kbSub.includes('<dialog'));
+
+  const kitSrc = fs.readFileSync(new URL('./hive-kit.html', import.meta.url), 'utf8');
+  const sdkCode = kitSrc.match(/<script id="hive-sdk">([\s\S]*?)<\/script>/)[1].replace('/*hive*/{}', '{"home":"/api/knowledge"}');
+  const runSdk = ({ native = false } = {}) => {
+    const calls = { fetch: [], post: [], native: [] };
+    const win = { webkit: native ? { messageHandlers: { hive: { postMessage: m => calls.native.push(m) } } } : undefined };
+    const ctx = {
+      window: win, parent: { postMessage: m => calls.post.push(m) }, location: { href: 'http://127.0.0.1/api/knowledge/view' },
+      localStorage: { getItem: () => '{}', setItem() {} },
+      document: { readyState: 'complete', addEventListener() {}, querySelectorAll: () => [], documentElement: {}, body: null },
+      MutationObserver: class { observe() {} }, addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+      fetch: (url, opts) => { calls.fetch.push({ url, body: JSON.parse(opts.body) }); return Promise.resolve({ ok: true, json: async () => ({ ok: true }) }); },
+    };
+    vm.runInNewContext(sdkCode, ctx);
+    return { hive: win.hive, calls };
+  };
+  const webFramed = runSdk({ native: false });
+  await webFramed.hive.action({ kind: 'dry_run_rule', id: 9, direct: true });
+  assert.equal(webFramed.calls.fetch.length, 1);
+  assert.equal(webFramed.calls.fetch[0].url, '/api/knowledge/action');
+  assert.equal(webFramed.calls.post.length, 0, 'framed direct action must fetch directly instead of postMessage');
+  await webFramed.hive.action({ kind: 'point', selector: '#x' });
+  assert.equal(webFramed.calls.post.length, 1, 'non-direct framed actions still bridge via parent.postMessage');
+  const macNative = runSdk({ native: true });
+  await macNative.hive.action({ kind: 'dry_run_rule', id: 9, direct: true });
+  assert.equal(macNative.calls.native.length, 1, 'Mac WKWebView native bridge must be preserved');
+  assert.equal(macNative.calls.fetch.length, 0);
+
+  const kbSrc = fs.readFileSync(new URL('./knowledge.html', import.meta.url), 'utf8');
+  assert.ok(!/<select\b/i.test(kbSrc), 'knowledge.html must have zero native <select>');
+  assert.ok(!/[▸▶]/.test(kbSrc), 'knowledge.html must have zero primitive triangle markers');
+  assert.ok(!/#(?:eab308|eab354|facc15|fbbf24|fde047|f59e0b|ffd700|d97706|ca8a04)\b/i.test(kbSrc), 'knowledge.html must have zero yellow hexes');
+  assert.ok(!/>(?:Confirm|OK|Proceed|Submit)<\/button>/i.test(kbSrc), 'knowledge.html must use Verb+Target button labels, never bare Confirm/OK');
+  for (const tok of [
+    'data-rf="proposed"', 'data-rf="triage"', '/api/knowledge/slice?tab=triage', 'data-draft="kb:prop:',
+    'Global (all projects)', 'File path filter', '<details class="kb-sub"', 'Diff literal ban', 'Command ban', 'Shell check',
+    'Copy rules.json snippet', '0 false positives across', 'Run dry-run', 'dry_run_rule', 'Activate rule', 'Activate despite matches',
+    'Save draft', 'edit_rule_proposal', 'Dismiss proposal', 'dismiss_rule_proposal', 'confirm_rule_proposal',
+    'resolve_triage_cluster', 'Merge &amp; archive duplicates', 'Keep all as-is', 'Narrow scope', 'Archive cluster',
+  ]) assert.ok(kbSrc.includes(tok), `knowledge.html missing required glass-box element: ${tok}`);
+  // Verify knowledge.html JS parses cleanly and renders Proposed + Triage states accurately
+  const kbJs = kbSrc.match(/<script>([\s\S]*?)<\/script>/)[1]
+    .replace('/*kb*/{}', JSON.stringify({
+      projects: [{ slug: 'hive', title: 'Hive', path: '/repo/hive' }],
+      rules: [], summary: { proposed_rules: 2, triage_clusters: 1 }, _deferred: { triage: true },
+      proposed_rules: [
+        { id: 11, text: 'Ban native select', scope: '', dry_run: { clean: true, commits_scanned: 10, files_scanned: 4, false_positive_count: 0 } },
+        { id: 12, text: 'Check lint', scope: 'folder:/repo/hive', check_cmd: 'npm test', dry_run: { clean: false, false_positive_count: 2, commits_scanned: 8, files_scanned: 3, matches: [{ commit: 'abc1234', file: 'web/a.html' }] } },
+      ],
+    }))
+    .replace("rawTab='/*kb_tab*/'", "rawTab='rules'").replace("singleMode=/*kb_single*/0", "singleMode=1").replace("open='/*kb_open*/'", "open='proposed'");
+  const els = {}, mkNode = () => ({ innerHTML: '', classList: { toggle() {} }, addEventListener() {}, style: {}, querySelectorAll: () => [] });
+  els.kb = mkNode(); els['kb-master'] = mkNode(); els['kb-detail'] = mkNode(); els['kb-note'] = mkNode(); els['kb-q'] = mkNode(); els['kb-bar'] = mkNode(); els['kb-tabs'] = mkNode();
+  const sliced = [];
+  vm.runInNewContext(kbJs, {
+    document: { getElementById: id => els[id] || null, activeElement: null, querySelectorAll: () => [] },
+    window: { hive: { draft: () => '' } }, navigator: { platform: 'MacIntel' }, location: { search: '' },
+    addEventListener() {}, fetch: u => { sliced.push(u); return Promise.resolve({ ok: true, json: async () => ({ triage_clusters: [] }) }); }, setTimeout, clearTimeout,
+  });
+  assert.ok(els['kb-master'].innerHTML.includes('Proposed (2)') && els['kb-master'].innerHTML.includes('Triage (1)') && els['kb-master'].innerHTML.includes('class="on" data-rf="proposed"'));
+  assert.ok(els['kb-detail'].innerHTML.includes('0 false positives across 10 commits &amp; 4 files') && els['kb-detail'].innerHTML.includes('data-draft="kb:prop:11:text"') && !els['kb-detail'].innerHTML.includes('<details class="kb-sub" open'));
+  assert.equal(sliced.length, 0, 'triage slice must stay lazy until Triage tab is selected');
+});
+

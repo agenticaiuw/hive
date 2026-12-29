@@ -21,6 +21,7 @@ final class IdeStore: ObservableObject {
     @Published var planning = false
     @Published var planningFolders: Set<String> = []
     @Published var rules: [RuleItem] = []
+    @Published var proposedRulesCount = 0; @Published var triageClustersCount = 0
     @Published var facts: [Fact] = []
     @Published var credentials: [SavedCredential] = []
     @Published var macPasswordSaved = false
@@ -667,6 +668,8 @@ final class IdeStore: ObservableObject {
                 if let next = p.objects, next != objects { objects = next }
                 if let next = p.apps, next != apps { apps = next }
                 if let next = p.nodes, next != nodes { nodes = next }
+                if let n = p.proposedRulesCount, n != proposedRulesCount { proposedRulesCount = n }
+                if let n = p.triageClustersCount, n != triageClustersCount { triageClustersCount = n }
                 if p.planning != planning { planning = p.planning }
                 if p.planningFolders != planningFolders { planningFolders = p.planningFolders }
                 if abs(p.now - now) >= 30_000 || now == 0 {

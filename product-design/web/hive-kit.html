@@ -82,7 +82,7 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
   const about = /*hive*/{}, native = window.webkit?.messageHandlers?.hive, framed = parent !== window;
   const home = about.home || (about.task ? `/api/tasks/${about.task}` : `/api/apps/${about.app}`);
   // Out through whoever hosts the page: Hive's Mac app, the dashboard around this frame, or (opened on its own) this view's own two endpoints.
-  const send = (type, body) => native ? native.postMessage({ type, body, sourceTask: about.task || 0 }) : framed ? parent.postMessage({ type: 'hive:' + type, body, sourceTask: about.task || 0 }, '*')
+  const send = (type, body) => native ? native.postMessage({ type, body, sourceTask: about.task || 0 }) : (framed && !(type === 'action' && body?.direct)) ? parent.postMessage({ type: 'hive:' + type, body, sourceTask: about.task || 0 }, '*')
     : type === 'openNative' && /^https?:/.test(body.target) ? open(body.target, '_blank', 'noopener')
     : type === 'draft' ? fetch('/api/drafts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
     : fetch(`${home}/${type === 'state' ? 'state' : 'action'}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
