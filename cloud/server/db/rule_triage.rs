@@ -10,9 +10,11 @@ struct TriageCacheEntry { state_ver: u64, fingerprint: String, clusters: Arc<Vec
 static TRIAGE_CACHE: OnceLock<Mutex<HashMap<TriageCacheKey, TriageCacheEntry>>> = OnceLock::new();
 static TRIAGE_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(test)]
-static TRIAGE_COMPUTE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRIAGE_COMPUTE_COUNTS: OnceLock<Mutex<HashMap<TriageCacheKey, u64>>> = OnceLock::new();
 #[cfg(test)]
-pub(crate) fn triage_compute_count_for_test() -> u64 { TRIAGE_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst) }
+pub(crate) fn triage_compute_count_for_test(hive: &Hive) -> u64 {
+    TRIAGE_COMPUTE_COUNTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key(hive)).copied().unwrap_or(0)
+}
 
 fn cache_key(hive: &Hive) -> TriageCacheKey { ((&hive.db as *const crate::db::Db) as usize, hive.state.clone()) }
 fn norm_rule_key(t: &str) -> String { t.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
@@ -47,7 +49,7 @@ fn group_indices<F: Fn(usize, usize) -> bool>(n: usize, cap: usize, linked: F) -
 
 fn compute_triage_clusters_uncached(hive: &Hive) -> Vec<Value> {
     #[cfg(test)]
-    TRIAGE_COMPUTE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    { *TRIAGE_COMPUTE_COUNTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner()).entry(cache_key(hive)).or_insert(0) += 1; }
     let ((_, acked), (backend, model_id, _)) = (load_acked(hive), embeddings::active_embedder_info(&hive.db));
     let is_onnx = backend == "onnx-minilm" || model_id == embeddings::MINILM_MODEL_ID;
     let (sim_t, rule_stored, mem_stored) = (if is_onnx { 0.72f32 } else { 0.78f32 }, embeddings::cached_entity_vectors(&hive.db, ENTITY_RULE, &model_id), embeddings::cached_entity_vectors(&hive.db, ENTITY_MEMORY, &model_id));

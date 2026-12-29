@@ -551,9 +551,9 @@ fn state_skips_triage_recompute_on_unrelated_bumps_caps_dashboard_done_outcomes_
         assert_eq!(res.status, 200);
         serde_json::from_slice(&res.body).unwrap()
     };
-    let c0 = crate::db::rule_triage::triage_compute_count_for_test();
+    let c0 = crate::db::rule_triage::triage_compute_count_for_test(&hive);
     let v1 = call(true);
-    let c1 = crate::db::rule_triage::triage_compute_count_for_test();
+    let c1 = crate::db::rule_triage::triage_compute_count_for_test(&hive);
     assert!(c1 > c0 && v1["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 1);
     // Dashboard view caps long already-reviewed done outcomes to 320 chars (`outcome_complete=false`),
     // while keeping unread done outcomes inline up to 4096 chars (`outcome_complete=true`) for instant open.
@@ -564,19 +564,19 @@ fn state_skips_triage_recompute_on_unrelated_bumps_caps_dashboard_done_outcomes_
     let v_full = call(false);
     let f_row = v_full["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_done)).unwrap();
     assert_eq!(f_row["outcome_complete"], json!(true));
-    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(), c1, "cached triage must not recompute across dashboard/full /api/state");
+    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(&hive), c1, "cached triage must not recompute across dashboard/full /api/state");
     // Unrelated task completion + hive.bump() immediately flips status='done' in /api/state WITHOUT re-running rule_triage clustering!
     hive.db.run("update tasks set status='done', outcome='Completed cleanly', completed_at=?, updated=? where id=?", args!(ts + 50, ts + 50, t_work));
     hive.bump();
     let v2 = call(true);
     let w_row = v2["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_work)).unwrap();
     assert_eq!((w_row["status"].as_str(), w_row["outcome_complete"].as_bool()), (Some("done"), Some(true)));
-    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(), c1, "unrelated task/log hive.bump() must NEVER re-run rule_triage clustering");
+    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(&hive), c1, "unrelated task/log hive.bump() must NEVER re-run rule_triage clustering");
     // Mutating a rule invalidates the triage fingerprint and recomputes accurately.
     hive.db.run("insert into rules(text,quote,scope,at,active,status) values('Prefer dark glass panels for modal sheets','q','',?,1,'active'),('Prefer dark glass panels for modal sheet','q','',?,1,'active')", args!(ts + 60, ts + 61));
     hive.bump();
     let v3 = call(true);
-    assert!(crate::db::rule_triage::triage_compute_count_for_test() > c1 && v3["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 2);
+    assert!(crate::db::rule_triage::triage_compute_count_for_test(&hive) > c1 && v3["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 2);
     std::fs::remove_dir_all(&dir).ok();
 }
 
