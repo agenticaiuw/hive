@@ -892,10 +892,9 @@ impl Hive {
         Ok(())
     }
 
-    pub(crate) fn check_compiled_prose_rules(&self, task: i64, text: &str) -> Result<(), (&'static str, String)> {
-        if text.trim().is_empty() { return Ok(()); } self.check_raw_utc_rule(text).map_err(|e| ("raw utc timestamp", e))?;
-        let rules = (task > 0).then(|| self.db.get("select * from tasks where id=?", args!(task))).flatten().map_or_else(|| self.db.all("select text, coalesce(verifier_kind,'') as verifier_kind from rules where active=1 and trim(coalesce(scope,''))=''", &[]), |tr| { let ctx: Value = self.db.get("select context from requests where id=?", args!(tr["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({})); ops::rules_for(self, &self.task_kinds(&tr), &s(&ctx["site"]), &s(&ctx["app"]), &s(&ctx["folder"]), &s(&tr["project"])) });
-        if rules.iter().any(|r| { let k = s(&r["verifier_kind"]); k.eq_ignore_ascii_case("no_n_layer_prose") || (k.trim().is_empty() && hive_protocol::rules::verifiers::compile_verifier_for_rule(&s(&r["text"])).is_some_and(|(ck, _)| ck == "no_n_layer_prose")) }) { if let Some(err) = hive_protocol::rules::verifiers::check_no_n_layer_prose(text) { return Err(("n-layer taxonomy framing", err)); } }
+    pub(crate) fn check_compiled_prose_rules(&self, _task: i64, text: &str) -> Result<(), (&'static str, String)> {
+        if text.trim().is_empty() { return Ok(()); }
+        self.check_raw_utc_rule(text).map_err(|e| ("raw utc timestamp", e))?;
         Ok(())
     }
     /// Reject `done=true` outcomes that dump deferred / "noted for later" / future-roadmap prose
@@ -1374,9 +1373,9 @@ mod recycled_image_tests {
         let t_vis = mk_t("alpha", "Capture screenshot of sidebar", "capture screenshot of sidebar", "working");
         let (_, align_err) = hive.check_completion_gates(aid, t_vis, &json!({"done": true, "outcome": "Updated sidebar layout."})).unwrap_err();
         assert!(align_err.contains("NEVER recycle a screenshot from another task"), "got: {align_err}");
-        assert!(hive.check_compiled_prose_rules(t_vis, "Tier 1 — Fast\nTier 2 — Deep\nTier 3 — Manual").is_ok());
-        hive.db.run("insert into rules(scope,text,active,at) values('project:alpha','Never frame proposals as arbitrary 3-layer, 4-layer, or N-layer taxonomies.',1,1)", &[]);
-        assert!(hive.tool_inner("end_tasks", &json!({"task": t_vis, "done": true, "outcome": "Tier 1 — Fast\nTier 2 — Deep\nTier 3 — Manual"}), aid, t1).unwrap_err().contains("N-layer") && hive.check_completion_gates(aid, t_vis, &json!({"done": true, "outcome": "Updated sidebar layout.", "reply": "Uses a 3-layer architecture."})).unwrap_err().0 == "n-layer taxonomy framing" && hive.tool_inner("ask_owner", &json!({"task": t_vis, "question": "Proceed?", "grounded_in": "Tier 1 — A\nTier 2 — B", "options": [{"label": "Yes"}, {"label": "No"}]}), aid, t_vis).unwrap_err().contains("N-layer") && hive.check_compiled_prose_rules(t_vis, "Uses free tier with `Tier 1` and `Tier 2` keys.").is_ok() && hive.check_compiled_prose_rules(t_beta, "Tier 1 — Fast\nTier 2 — Deep").is_ok());
+        assert!(hive.check_compiled_prose_rules(t_vis, "Completed at 10:09 UTC.").is_ok());
+        hive.db.run("insert into rules(scope,text,active,at) values('','Never report timestamps in UTC; always use the owner device local timezone.',1,1)", &[]);
+        assert!(hive.check_compiled_prose_rules(t_vis, "Completed at 10:09 UTC.").unwrap_err().0 == "raw utc timestamp" && hive.check_compiled_prose_rules(t_vis, "Completed at 4:09 AM CST (`10:09 UTC` in log).").is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
 }

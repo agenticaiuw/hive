@@ -96,7 +96,7 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
 
 test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_edit, guards, and vitals while passing clean core', () => {
   const cleanFiles = {
-    'cloud/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment(); has_active_verifier_kind("no_n_layer_prose");',
+    'cloud/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
     'cloud/server/hive/tools.rs': 'fn run_shell() {}',
     'automation/desktop/harness/mod.rs': 'fn hook() {}',
     'cloud/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',

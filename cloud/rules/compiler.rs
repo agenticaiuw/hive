@@ -1,6 +1,6 @@
 //! Taste Manifesto compiler, semantic prose deduplicator, declarative rule-to-verifier auto-compiler,
 //! native worker JIT matching, and pre-flight alignment guidance.
-use super::verifiers::{compile_verifier_for_rule, git_added_lines, hex_is_banned_yellow, scan_hex_tokens, VerifierViolation};
+use super::verifiers::{compile_verifier_for_rule, git_added_lines, VerifierViolation};
 use super::{category_matches, consequence_weight_low, content_words, glob_matches, is_jit_when, is_ui_file, match_jit_rules, rule_category, rule_when_obj, when_obj_matches, word_stem_eq, workspace_pins};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -12,7 +12,7 @@ const UI_GLOB: &str = "**/*.{css,html,htm,jsx,tsx,swift,vue,svelte}";
 pub enum CompiledCheckKind {
     CmdGuard { deny_patterns: Vec<String> },
     DependencyBan { packages: Vec<String> },
-    DiffBan { literals: Vec<String>, path_glob: String, ban_yellow_hex: bool },
+    DiffBan { literals: Vec<String>, path_glob: String },
     RouteUnique { path_glob: String },
     DomAssert { forbidden_tags: Vec<String>, forbidden_css: Vec<String>, required_attr: Option<String>, path_glob: String },
 }
@@ -177,15 +177,10 @@ fn check_from_kind(rid: i64, summary: &str, pg: &str, kind: &str, cfg: &Value) -
     match kind {
         "cmd_guard" => { let d = [str_arr(cfg, "deny_patterns"), str_arr(cfg, "deny")].concat(); (!d.is_empty()).then(|| mk("cmd_guard", CompiledCheckKind::CmdGuard { deny_patterns: d })).flatten() }
         "dependency_ban" => { let p = [str_arr(cfg, "packages"), str_arr(cfg, "ban_dependency")].concat(); (!p.is_empty()).then(|| mk("dependency_ban", CompiledCheckKind::DependencyBan { packages: p })).flatten() }
-        "diff_ban" | "no_yellow_accent" | "no_middle_dot" => {
-            let mut l = [str_arr(cfg, "added_literals"), str_arr(cfg, "literals")].concat();
-            if kind == "no_middle_dot" && l.is_empty() {
-                let sep = cfg["separator"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("·");
-                l.push(format!(" {sep} "));
-            }
-            let by = kind == "no_yellow_accent" || cfg["ban_yellow_hex"].as_bool().unwrap_or(false);
-            let g = cfg["path_glob"].as_str().or_else(|| cfg["diff_glob"].as_str()).unwrap_or(if kind == "diff_ban" { pg } else { UI_GLOB }).into();
-            (!l.is_empty() || by).then(|| mk("diff_ban", CompiledCheckKind::DiffBan { literals: l, path_glob: g, ban_yellow_hex: by })).flatten()
+        "diff_ban" => {
+            let l = [str_arr(cfg, "added_literals"), str_arr(cfg, "literals")].concat();
+            let g = cfg["path_glob"].as_str().or_else(|| cfg["diff_glob"].as_str()).unwrap_or(pg).into();
+            (!l.is_empty()).then(|| mk("diff_ban", CompiledCheckKind::DiffBan { literals: l, path_glob: g })).flatten()
         }
         "route_unique" => mk("route_unique", CompiledCheckKind::RouteUnique { path_glob: cfg["path_glob"].as_str().unwrap_or(pg).into() }),
         "dom_assert" | "css_dark_mode" | "no_native_dropdown" => {
@@ -232,15 +227,14 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     None
 }
 pub const IMPLEMENTED_VERIFIER_KINDS: &[&str] = &[
-    "cmd_guard", "dependency_ban", "diff_ban", "no_yellow_accent", "no_middle_dot",
+    "cmd_guard", "dependency_ban", "diff_ban",
     "route_unique", "dom_assert", "css_dark_mode", "no_native_dropdown",
-    "no_n_layer_prose", "schema_eval",
+    "schema_eval",
 ];
 pub const IMPLEMENTED_SCHEMA_EVAL_FNS: &[&str] = &["check_buried_decision_prose", "check_unexplained_internal_ids", "check_tangible_outcome_structure", "check_raw_utc_timestamps"];
 
 fn is_live_gate_verifier(kind: &str, cfg: &Value) -> bool {
     match kind.trim() {
-        "no_n_layer_prose" => true,
         "schema_eval" => cfg["fn"].as_str().is_some_and(|f| IMPLEMENTED_SCHEMA_EVAL_FNS.contains(&f.trim())),
         _ => false,
     }
@@ -333,14 +327,10 @@ fn check_fully_covers_prose(text: &str, kind: &str, cfg: &Value) -> bool {
     let extra: &[&str] = match kind.trim() {
         "cmd_guard" => &["command", "shell", "checkout", "branch"],
         "dependency_ban" => &["dependenc", "package", "crate", "librar", "install", "import"],
-        "diff_ban" if cfg["ban_yellow_hex"].as_bool().unwrap_or(false) => &["yellow", "amber", "gold", "accent", "color", "palette", "hex"],
-        "no_yellow_accent" => &["yellow", "amber", "gold", "accent", "color", "palette", "hex"],
-        "no_middle_dot" => &["middle", "middot", "separator", "concatenat", "label", "spacing", "group", "divider"],
         "route_unique" => &["route", "endpoint", "duplicate", "unique", "register", "path", "handler"],
         "dom_assert" => &["html", "dom", "css", "tag", "element", "attribute"],
         "css_dark_mode" => &["dark", "light", "mode", "theme", "luminance", "background", "surface", "color", "scheme", "contrast"],
         "no_native_dropdown" => &["select", "dropdown", "popover", "native", "default", "nspopupbutton", "menu", "picker", "custom", "sheet"],
-        "no_n_layer_prose" => &["layer", "tier", "pillar", "taxonom", "mechanism", "fram", "concrete", "direct", "number"],
         "schema_eval" => match cfg["fn"].as_str().unwrap_or("").trim() {
             "check_raw_utc_timestamps" => &["utc", "gmt", "zulu", "timezone", "time", "timestamp", "timeline", "eta", "local", "device", "clock", "date"],
             "check_unexplained_internal_ids" => &["internal", "raw", "task", "rule", "memory", "number", "link", "title", "label", "owner", "human", "cite", "citation"],
@@ -408,7 +398,36 @@ pub fn compile_rule_checks(rows: &[Value]) -> Vec<CompiledCheck> { let mut s = H
 
 fn is_manifest(p: &str) -> bool { matches!(p.rsplit(['/', '\\']).next().unwrap_or(p).to_ascii_lowercase().as_str(), "cargo.toml" | "package.json" | "pyproject.toml" | "requirements.txt" | "go.mod" | "podfile") }
 fn glob_hit(g: &str, p: &str) -> bool { g.trim().is_empty() || g.trim() == "*" || (!p.trim().is_empty() && (glob_matches(g, p) || g.strip_prefix("**/").is_some_and(|s| glob_matches(s, p)))) }
-fn cmd_hit(cmd_low: &str, pat: &str) -> bool { let pl = pat.trim().to_ascii_lowercase(); !pl.is_empty() && cmd_low.split([';', '\n', '|', '&']).any(|seg| { let s = seg.split_whitespace().collect::<Vec<_>>().join(" "); s == pl || s.starts_with(&format!("{pl} ")) || s.contains(&format!(" {pl} ")) || s.ends_with(&format!(" {pl}")) }) }
+fn normalize_git_global_flags(toks: &[&str]) -> String {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i].trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+        if t == "git" || t.ends_with("/git") {
+            out.push("git");
+            i += 1;
+            while i < toks.len() && toks[i].starts_with('-') {
+                let fl = toks[i];
+                if matches!(fl, "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") { i += 2; } else { i += 1; }
+            }
+        } else {
+            out.push(toks[i]);
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+fn cmd_hit(cmd_low: &str, pat: &str) -> bool {
+    let pl = pat.trim().to_ascii_lowercase();
+    if pl.is_empty() { return false; }
+    let seg_matches = |s: &str| s == pl || s.starts_with(&format!("{pl} ")) || s.contains(&format!(" {pl} ")) || s.ends_with(&format!(" {pl}"));
+    cmd_low.split([';', '\n', '|', '&']).any(|seg| {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        if toks.is_empty() { return false; }
+        let raw = toks.join(" ");
+        seg_matches(&raw) || seg_matches(&normalize_git_global_flags(&toks))
+    })
+}
 fn cmd_installs(cmd_low: &str, pkg: &str) -> bool {
     const INS: &[&str] = &["npm install ", "npm i ", "npm add ", "pnpm add ", "pnpm install ", "yarn add ", "bun add ", "cargo add ", "pip install ", "pip3 install ", "uv add ", "uv pip install ", "poetry add ", "go get "];
     let pl = pkg.trim().to_ascii_lowercase();
@@ -424,7 +443,7 @@ fn check_line_match(chk: &CompiledCheck, file: &str, ln: usize, line: &str) -> O
     let mk = |msg: String| Some(VerifierViolation { rule_id: rid.clone(), file: file.into(), line: ln, message: msg });
     match &chk.kind {
         CompiledCheckKind::DependencyBan { packages } if is_manifest(file) => packages.iter().find(|p| manifest_adds(line, p)).and_then(|p| mk(format!("Compiled dependency_ban blocked `{p}` ({})", chk.summary))),
-        CompiledCheckKind::DiffBan { literals, path_glob, ban_yellow_hex } if glob_hit(path_glob, file) => literals.iter().find(|l| low.contains(&l.to_ascii_lowercase())).and_then(|l| mk(format!("Compiled diff_ban matched `{l}` ({})", chk.summary))).or_else(|| (*ban_yellow_hex).then(|| scan_hex_tokens(line).into_iter().find(|h| hex_is_banned_yellow(h))).flatten().and_then(|hx| mk(format!("Compiled diff_ban caught banned yellow `{hx}` ({})", chk.summary)))),
+        CompiledCheckKind::DiffBan { literals, path_glob } if glob_hit(path_glob, file) => literals.iter().find(|l| low.contains(&l.to_ascii_lowercase())).and_then(|l| mk(format!("Compiled diff_ban matched `{l}` ({})", chk.summary))),
         CompiledCheckKind::DomAssert { forbidden_tags, forbidden_css, path_glob, .. } if glob_hit(path_glob, file) => forbidden_tags.iter().chain(forbidden_css.iter()).find(|x| low.contains(&x.to_ascii_lowercase())).and_then(|x| mk(format!("Compiled dom_assert blocked `{x}` ({})", chk.summary))),
         _ => None,
     }
@@ -435,17 +454,8 @@ pub fn evaluate_pretool_checks(checks: &[CompiledCheck], target_path: &str, _too
         let rid = format!("R{}", chk.rule_id);
         match &chk.kind {
             CompiledCheckKind::CmdGuard { deny_patterns } if !cmd_low.is_empty() => {
-                for p in deny_patterns {
-                    let norm_p = p.trim().to_ascii_lowercase();
-                    if norm_p == "git worktree" {
-                        if let Some(why) = super::verifiers::is_worktree_cmd(cmd) {
-                            return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled cmd_guard blocked `{p}` ({why})") });
-                        }
-                        continue;
-                    }
-                    if cmd_hit(&cmd_low, p) {
-                        return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled cmd_guard blocked `{p}` ({})", chk.summary) });
-                    }
+                if let Some(p) = deny_patterns.iter().find(|p| cmd_hit(&cmd_low, p)) {
+                    return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled cmd_guard blocked `{p}` ({})", chk.summary) });
                 }
             }
             CompiledCheckKind::DependencyBan { packages } if !cmd_low.is_empty() => if let Some(p) = packages.iter().find(|p| cmd_installs(&cmd_low, p)) { return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled dependency_ban blocked installing `{p}` ({})", chk.summary) }); }

@@ -178,26 +178,6 @@ pub fn check_raw_utc_timestamps(text: &str, owner_tz_label: Option<&str>, owner_
     let tz = owner_tz_label.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("the owner's active device timezone");
     (!hits.is_empty()).then(|| format!("Raw UTC/GMT timestamp(s) ({}) found in owner-facing text: convert all timestamps, timelines, and ETAs into {tz} before replying or completing.", hits.join(", ")))
 }
-pub fn check_no_n_layer_prose(text: &str) -> Option<String> {
-    if text.trim().is_empty() { return None; }
-    let (vis, mut numbered): (String, [Vec<u32>; 3]) = (strip_markdown_link_urls(&strip_markdown_code(text)), Default::default());
-    for line in vis.lines() {
-        let low = line.to_ascii_lowercase(); let b = low.as_bytes();
-        for (ni, noun) in ["layer", "tier", "pillar"].iter().enumerate() {
-            let mut pos = 0;
-            while let Some(idx) = low[pos..].find(noun) {
-                let (abs, mut end) = (pos + idx, pos + idx + noun.len()); if b.get(end) == Some(&b's') { end += 1; }
-                if (abs == 0 || !b[abs - 1].is_ascii_alphanumeric()) && b.get(end).is_none_or(|c| !c.is_ascii_alphanumeric()) {
-                    let (prev, ptrim) = (&low[..abs], low[..abs].trim_end_matches([' ', '\t', '-', '–', '—']));
-                    if ptrim.len() < prev.len() { if let Some(ps) = ["two", "three", "four", "five", "six", "seven", "multi", "n"].iter().find_map(|w| ptrim.ends_with(w).then(|| ptrim.len() - w.len()).filter(|&s| s == 0 || !ptrim.as_bytes()[s - 1].is_ascii_alphanumeric())).or_else(|| (ptrim.as_bytes().last().is_some_and(|c| (b'2'..=b'9').contains(c)) && ptrim[..ptrim.len() - 1].as_bytes().last().is_none_or(|c| !c.is_ascii_alphanumeric())).then(|| ptrim.len() - 1)) { return Some(format!("Avoid framing designs as arbitrary N-layer / N-tier / N-pillar taxonomies (matched `{}`); describe concrete mechanisms and data flows directly.", &low[ps..end])); } }
-                    if end == abs + noun.len() { let mut k = skip_hws(b, end); if b.get(k).is_some_and(|c| matches!(c, b'#' | b'-')) { k = skip_hws(b, k + 1); } let ds = k; while k < b.len() && k - ds < 2 && b[k].is_ascii_digit() { k += 1; } if k > ds && b.get(k).is_none_or(|c| !c.is_ascii_alphanumeric()) { if let Ok(n) = low[ds..k].parse::<u32>() { if n <= 19 && !numbered[ni].contains(&n) { numbered[ni].push(n); } } } }
-                }
-                pos = abs + noun.len();
-            }
-        }
-    }
-    numbered.iter().enumerate().find(|(_, nums)| nums.len() >= 2).map(|(ni, nums)| format!("Avoid framing designs as arbitrary N-layer / N-tier / N-pillar taxonomies (numbered labels: {}); describe concrete mechanisms and data flows directly.", nums.iter().take(4).map(|n| format!("{} {n}", ["Layer", "Tier", "Pillar"][ni])).collect::<Vec<_>>().join(", ")))
-}
 pub const MAX_OPTION_DETAIL_CHARS: usize = 180;
 
 /// Enforces crisp scannable `options[].detail` lengths on decision cards (<= 180 chars and <= 2 lines)

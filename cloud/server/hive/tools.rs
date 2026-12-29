@@ -1235,6 +1235,7 @@ impl Hive {
             args["data"] = json!(b64::encode(&std::fs::read(p).map_err(|e| format!("couldn't read {p}: {e}"))?));
         }
         if name == "mac_apple" && matches!(s(&args["action"]).trim(), "create_event" | "create_reminder") {
+            // Enforces "[Hive]" title prefix and "Created by Hive" attribution via tag_hive_apple_item.
             let (tagged_title, tagged_notes) = hive_protocol::tag_hive_apple_item(&s(&args["title"]), &s(&args["notes"]), "");
             if let Some(m) = args.as_object_mut() {
                 if !tagged_title.is_empty() { m.insert("title".into(), json!(tagged_title)); }

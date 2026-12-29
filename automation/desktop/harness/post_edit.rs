@@ -41,6 +41,7 @@ pub(super) fn check_edited_files(folder: &str, files: &[String]) -> Vec<String> 
         seen.push(abs.clone());
         let rel = if !root.is_empty() { abs.strip_prefix(&root).map(|s| s.trim_start_matches('/')).unwrap_or(&abs) } else { abs.as_str() };
         let Some(txt) = read_text_file(Path::new(&abs)) else { continue };
+        for v in hive_protocol::rules::secret_guard::check_text_for_secrets(rel, &txt) { out.push(format!("Post-edit check ({}:{}): {}", v.file, v.line, v.message)); }
         let (ext, test_f) = (Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase(), is_test_rel(rel));
         if is_source_file(rel) && txt.lines().count() > 1500 { out.push(format!("Post-edit check ({rel}): exceeds 1500 LOC budget ({} lines) — split into a focused module.", txt.lines().count())); }
         let mut ul_ln = 0;
@@ -113,7 +114,13 @@ pub(super) fn scoped_dirty_stats(folder: &str, touched: &[String]) -> Option<(us
 fn gate_msg(kind: &str, folder: &str, dirty: usize, net: usize) -> Option<String> {
     (dirty >= 8 || net >= 250).then(|| format!("Scoped commit gate ({kind}): {dirty} session-touched files ({net} net changed lines) uncommitted in `{folder}`. Make a focused local `git commit` of your verified slice NOW (`git add`/`git commit`/`git diff`/`git status`/tests/`end_tasks` stay allowed; do NOT `git push`)."))
 }
-pub(super) fn pretool_scoped_commit_gate(p: &Path, session: &str, folder: &str) -> Option<String> {
+pub(super) fn is_scoped_commit_gate_exempt(target_path: &str) -> bool {
+    let norm = norm_slashes(target_path.trim()).to_ascii_lowercase();
+    let rel = norm.trim_start_matches("./");
+    rel == ".hive/decisions.jsonl" || rel.ends_with("/.hive/decisions.jsonl")
+}
+pub(super) fn pretool_scoped_commit_gate(p: &Path, session: &str, folder: &str, target_path: &str) -> Option<String> {
+    if is_scoped_commit_gate_exempt(target_path) { return None; }
     scoped_dirty_stats(folder, &hook_state::touched_files(p, session)).and_then(|(d, n)| gate_msg("pre-edit", folder, d, n))
 }
 pub(super) fn stop_check_paths(folder: &str, touched: &[String]) -> Vec<String> {
@@ -146,6 +153,21 @@ pub(super) fn stop_check_paths(folder: &str, touched: &[String]) -> Vec<String> 
 pub(super) fn check_scoped_commit_stop(p: &Path, session: &str, folder: &str) -> Option<String> {
     scoped_dirty_stats(folder, &hook_state::touched_files(p, session)).and_then(|(d, n)| gate_msg("stop", folder, d, n))
 }
+pub(super) fn lead_direct_write_advisory(state_path: &Path, session: &str, folder: &str, just_edited: &[String], open_tasks: &[Value], active_subagents: usize) -> Option<String> {
+    if !just_edited.iter().any(|p| is_source_file(p)) { return None; }
+    let root = if folder.is_empty() { String::new() } else { canonical_folder(folder) };
+    let mut srcs = Vec::new();
+    for raw in hook_state::touched_files(state_path, session).iter().chain(just_edited.iter()) {
+        let abs = canonical_folder(raw);
+        let rel = if !root.is_empty() { abs.strip_prefix(&root).map(|s| s.trim_start_matches('/')).unwrap_or(&abs) } else { abs.as_str() };
+        if !rel.is_empty() && is_source_file(rel) && !srcs.iter().any(|x| x == rel) { srcs.push(rel.to_string()); }
+    }
+    if srcs.len() <= 1 { return None; }
+    let open_n = hook_state::actionable_open_tasks(open_tasks).len();
+    if open_n < 2 && active_subagents == 0 { return None; }
+    let ctx = match (open_n >= 2, active_subagents > 0) { (true, true) => format!("{open_n} open tasks and {active_subagents} active subagent(s)"), (true, false) => format!("{open_n} open tasks"), (false, true) => format!("{active_subagents} active subagent(s)"), _ => return None };
+    Some(format!("Lead direct-write advisory (non-blocking): Lead directly edited {} source files ({}) while {ctx} are active — prefer delegating multi-file edits to specialist subagents via `invoke_subagent`.", srcs.len(), srcs.iter().take(4).cloned().collect::<Vec<_>>().join(", ")))
+}
 
 #[cfg(test)]
 mod tests {
@@ -160,9 +182,18 @@ mod tests {
         let leak_home = format!("/{}/alice/dev", "Users");
         std::fs::write(&bad_swift, format!("let p = \"{leak_home}\"\n")).unwrap();
         std::fs::write(&bad_rs, "pub fn x() {}\n".repeat(1505)).unwrap();
+        let bad_sec = dir.join("src/secret.rs");
+        std::fs::write(&bad_sec, format!("const K: &str = \"{}\";\n", concat!("sk-ant-", "api03-AbCdEfGhIjKlMnOpQrStUvWx1234"))).unwrap();
         let t0 = std::time::Instant::now();
-        let v1 = check_edited_files(&dir.to_string_lossy(), &[bad_swift.to_string_lossy().into(), bad_rs.to_string_lossy().into()]);
-        assert!(t0.elapsed().as_millis() < 50 && v1.len() == 2, "v1={v1:?}");
+        let v1 = check_edited_files(&dir.to_string_lossy(), &[bad_swift.to_string_lossy().into(), bad_rs.to_string_lossy().into(), bad_sec.to_string_lossy().into()]);
+        assert!(t0.elapsed().as_millis() < 50 && v1.len() == 3 && v1.iter().any(|m| m.contains("Anthropic API key")), "v1={v1:?}");
+        let (st, dir_s, f1, f2) = (dir.join("st.json"), dir.to_string_lossy().into_owned(), dir.join("src/a.rs").to_string_lossy().into_owned(), dir.join("src/b.rs").to_string_lossy().into_owned());
+        let (two, one) = (vec![serde_json::json!({"id":1,"status":"open"}), serde_json::json!({"id":2,"status":"working"})], vec![serde_json::json!({"id":1,"status":"working"})]);
+        hook_state::record_touched(&st, "l1", &[(f1.clone(), 1)]);
+        assert!(lead_direct_write_advisory(&st, "l1", &dir_s, &[f1], &two, 1).is_none());
+        hook_state::record_touched(&st, "l1", &[(f2.clone(), 1)]);
+        assert!(lead_direct_write_advisory(&st, "l1", &dir_s, &[f2.clone()], &one, 0).is_none() && lead_direct_write_advisory(&st, "l1", &dir_s, &[dir.join("README.md").to_string_lossy().into_owned()], &two, 1).is_none());
+        assert!(lead_direct_write_advisory(&st, "l1", &dir_s, &[f2.clone()], &two, 0).unwrap().contains("invoke_subagent") && lead_direct_write_advisory(&st, "l1", &dir_s, &[f2], &one, 1).unwrap().contains("active subagent"));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
@@ -175,12 +206,17 @@ mod tests {
         std::fs::write(dir.join("src/init.rs"), "pub fn init() {}\n").unwrap(); git(&["add", "."]); git(&["commit", "-qm", "init"]);
         for i in 0..10 { std::fs::write(dir.join(format!("src/sib{i}.rs")), "pub fn sib() {}\n").unwrap(); }
         for i in 0..7 { let f = dir.join(format!("src/f{i}.rs")); std::fs::write(&f, "pub fn f() {}\n").unwrap(); hook_state::record_touched(&st, "s1", &[(f.to_string_lossy().into(), 1)]); }
-        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s).is_none());
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, "src/f8.rs").is_none());
         let f7 = dir.join("src/f7.rs"); std::fs::write(&f7, "pub fn f7() {}\n").unwrap(); hook_state::record_touched(&st, "s1", &[(f7.to_string_lossy().into(), 1)]);
-        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s).unwrap().contains("8 session-touched") && check_scoped_commit_stop(&st, "s1", &dir_s).unwrap().contains("8 session-touched"));
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, "src/f8.rs").unwrap().contains("8 session-touched") && check_scoped_commit_stop(&st, "s1", &dir_s).unwrap().contains("8 session-touched"));
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, ".hive/decisions.jsonl").is_none());
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, &dir.join(".hive/decisions.jsonl").to_string_lossy()).is_none());
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, r"C:\repo\.hive\decisions.jsonl").is_none());
         git(&["add", "src/f0.rs", "src/f1.rs", "src/f2.rs", "src/f3.rs", "src/f4.rs", "src/f5.rs", "src/f6.rs", "src/f7.rs"]); git(&["commit", "-qm", "slice"]);
-        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s).is_none());
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, "src/f8.rs").is_none());
         let big = dir.join("src/big.rs"); std::fs::write(&big, "pub fn b() {}\n".repeat(255)).unwrap(); hook_state::record_touched(&st, "s1", &[(big.to_string_lossy().into(), 255)]);
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, "src/other.rs").unwrap().contains("255 net"));
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, ".hive/decisions.jsonl").is_none());
         assert!(check_scoped_commit_stop(&st, "s1", &dir_s).unwrap().contains("255 net"));
         // Windows backslash / \\?\ verbatim prefix normalization matches git porcelain forward slashes.
         assert_eq!(rel_from_bases(r"\\?\C:\Temp\repo\src\f0.rs", &["c:/temp/repo"]), "src/f0.rs");

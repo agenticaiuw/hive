@@ -103,7 +103,7 @@ fn index_my_life_persists_durable_memory_dedups_health_gap_and_retires_legacy_pl
 }
 
 #[test]
-fn core_vs_personal_rule_separation_gates_personal_worktree_and_n_layer_rules_by_active_user_rules() {
+fn core_vs_personal_rule_separation_gates_personal_worktree_and_utc_rules_by_active_user_rules() {
     let state = std::env::temp_dir().join(format!("hive-rule-split-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(state.join("files")).unwrap();
@@ -114,19 +114,19 @@ fn core_vs_personal_rule_separation_gates_personal_worktree_and_n_layer_rules_by
     hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
     let cid1 = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Document architecture','Document architecture','working',?,'checklist',1,1)", args!(req, aid));
 
-    // Without personal rules active in DB, core Hive allows N-layer phrasing and does not hardcode git worktree bans.
-    let nlayer_out = "Documented the 3-tier architecture in `docs/arch.md` with clear data flows.";
-    assert!(hive.tool_inner("end_tasks", &json!({"task": cid1, "done": true, "outcome": nlayer_out}), aid, root).is_ok());
-    assert!(hive.check_end_turn_copy_gates(root, nlayer_out, "").is_ok());
+    // Without personal rules active in DB, core Hive allows UTC timestamps and does not hardcode git worktree bans.
+    let utc_out = "Documented the 3-tier sync schedule in `docs/arch.md` (last verified at 10:09 UTC).";
+    assert!(hive.tool_inner("end_tasks", &json!({"task": cid1, "done": true, "outcome": utc_out}), aid, root).is_ok());
+    assert!(hive.check_end_turn_copy_gates(root, utc_out, "").is_ok());
     let wt_err_without_rule = hive.tool_inner("shell", &json!({"cmd": "git worktree add ../wt main"}), aid, root).unwrap_err();
     assert!(!wt_err_without_rule.contains("Blocked command by compiled rule"), "unexpected worktree block without rule: {wt_err_without_rule}");
 
-    // Once user activates their personal no_n_layer_prose and git worktree rules, Hive enforces both deterministically.
-    crate::db::rules_ops::add_rule(&hive, "Never frame proposals as arbitrary 3-layer or 4-layer taxonomies.", "never frame as 3-layer", "").unwrap();
+    // Once user activates their personal local-timezone and git worktree rules, Hive enforces both deterministically.
+    crate::db::rules_ops::add_rule(&hive, "Never report timestamps, timelines, or ETAs in UTC; always display times in the local timezone of the device.", "never report timestamps in UTC", "").unwrap();
     crate::db::rules_ops::add_rule(&hive, "Never create or use Git worktrees in any project.", "never use git worktrees", "").unwrap();
     let cid2 = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Document caching','Document caching','working',?,'checklist',1,1)", args!(req, aid));
-    assert!(hive.tool_inner("end_tasks", &json!({"task": cid2, "done": true, "outcome": nlayer_out}), aid, root).unwrap_err().contains("N-layer"));
-    assert_eq!(hive.check_end_turn_copy_gates(root, nlayer_out, "").unwrap_err().0, "n-layer taxonomy framing");
+    assert!(hive.tool_inner("end_tasks", &json!({"task": cid2, "done": true, "outcome": utc_out}), aid, root).unwrap_err().contains("UTC"));
+    assert_eq!(hive.check_end_turn_copy_gates(root, utc_out, "").unwrap_err().0, "raw utc timestamp");
     let wt_err_with_rule = hive.tool_inner("shell", &json!({"cmd": "git -C /tmp/repo worktree add ../wt main"}), aid, root).unwrap_err();
     assert!(wt_err_with_rule.contains("Blocked command by compiled rule") && wt_err_with_rule.contains("git worktree"), "expected compiled cmd_guard block: {wt_err_with_rule}");
     let _ = std::fs::remove_dir_all(&state);

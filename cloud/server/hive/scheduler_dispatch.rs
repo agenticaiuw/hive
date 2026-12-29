@@ -1000,8 +1000,10 @@ impl Hive {
             || self.db.all("select text from rules where active=1 and trim(coalesce(verifier_kind,''))=''", &[]).into_iter().any(|r| hive_protocol::rules::verifiers::compile_verifier_for_rule(&s(&r["text"])).is_some_and(|(k, c)| k == "schema_eval" && c["fn"].as_str() == Some(fn_name)))
     }
     pub(crate) fn check_raw_utc_rule(&self, text: &str) -> Result<(), String> {
-        if text.trim().is_empty() || !self.has_active_schema_eval_rule("check_raw_utc_timestamps") { return Ok(()); }
+        if text.trim().is_empty() { return Ok(()); }
         let tz = self.owner_timezone_info();
+        let default_on = tz.as_ref().is_some_and(|(_, o, _)| *o != 0) && crate::db::settings_catalog::local_timezone_timestamps_enabled(self);
+        if !default_on && !self.has_active_schema_eval_rule("check_raw_utc_timestamps") { return Ok(()); }
         let (lbl, off) = tz.as_ref().map_or((None, None), |(_, o, l)| (Some(l.as_str()), Some(*o)));
         hive_protocol::rules::verifiers::eval_schema_check("check_raw_utc_timestamps", text, lbl, off).map_or(Ok(()), Err)
     }
@@ -1048,11 +1050,19 @@ mod owner_tz_tests {
         let trow = hive.db.get("select * from tasks where id=?", args!(tid)).unwrap();
         let fup = hive.with_followup_rules(&trow, "", "Message from owner: What time did the run finish?");
         assert!(hive.instructions(&trow).contains("UTC-6 (America/Chicago)") && fup.contains("[Owner device time:") && crate::hive::gates::is_owner_followup_turn(&fup) && crate::hive::gates::extract_substantive_owner_prompt(&fup, true) == Some("What time did the run finish?".into()));
+        // Default-on local-timezone enforcement when synced offset != 0 (no explicit rule needed).
+        assert!(hive.check_raw_utc_rule("No change since 10:09 UTC.").unwrap_err().contains("America/Chicago (UTC-6)"));
+        assert_eq!(hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": "No change since 10:09 UTC."})).unwrap_err().0, "raw utc timestamp");
+        assert!(hive.check_deferred_work_tracked(aid, tid, "No change since 10:09 UTC.").unwrap_err().contains("America/Chicago (UTC-6)") && hive.prepare_pause_outcome(tid, "", "Last ping at 10:09 UTC.", "Retry?", false).unwrap_err().contains("America/Chicago (UTC-6)") && hive.check_raw_utc_rule("No change since 4:09 AM CST.").is_ok());
+        // Settings opt-out disables default-on enforcement when no explicit compiled rule is active.
+        crate::db::settings_catalog::set_local_timezone_timestamps(&hive, false).unwrap();
         assert!(hive.check_raw_utc_rule("No change since 10:09 UTC.").is_ok());
+        // An explicit compiled rule still enforces even when the default setting is opted out.
         let r631 = "Never report timestamps, timelines, or ETAs in UTC; always display times in the local timezone of the device the owner is currently accessing from.";
         hive.db.run("insert into rules(text,quote,scope,active,at) values(?,?,?,1,1)", args!(r631, r631, ""));
         assert_eq!(hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": "No change since 10:09 UTC."})).unwrap_err().0, "raw utc timestamp");
-        assert!(hive.check_deferred_work_tracked(aid, tid, "No change since 10:09 UTC.").unwrap_err().contains("America/Chicago (UTC-6)") && hive.prepare_pause_outcome(tid, "", "Last ping at 10:09 UTC.", "Retry?", false).unwrap_err().contains("America/Chicago (UTC-6)") && hive.check_raw_utc_rule("No change since 4:09 AM CST.").is_ok());
+        assert!(hive.check_raw_utc_rule("No change since 4:09 AM CST.").is_ok());
+        crate::db::settings_catalog::set_local_timezone_timestamps(&hive, true).unwrap();
         assert!(hive.sync_owner_timezone(Some("Europe/London"), Some("0")) && hive.state_ver() > ver1 && hive.check_raw_utc_rule("No change since 10:09 UTC.").is_ok());
         std::fs::remove_dir_all(&dir).ok();
     }

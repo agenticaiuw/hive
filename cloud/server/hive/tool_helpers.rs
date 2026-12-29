@@ -416,9 +416,6 @@ impl Hive {
         } else {
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if self.has_active_verifier_kind("no_n_layer_prose") {
-                if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            }
             if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if parsed_follow_up.is_none() {
                 if let Some(err) = hive_protocol::rules::verifiers::check_buried_decision_prose(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
@@ -437,15 +434,7 @@ impl Hive {
             if let Err(err) = Self::check_audit_recommendation_waiting_gate(&s(&row["title"]), &s(&row["quote"]), &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
         }
         self.precheck_bug_class_for_task_done(agent, caller_aid, tid, row, item, &out, preserve_existing)?;
-        if preserve_existing {
-            let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
-            let prog = format!("[done] {}", short(summary_src, 240));
-            let new_updated = if existing_updated > 0 { existing_updated } else { ts };
-            let new_reviewed = if engaged_or_followup {
-                if s(&row["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
-            } else { existing_reviewed };
-            self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
-        } else {
+        if !preserve_existing {
             let mut img_urls = Vec::new();
             let mut scan = out.as_str();
             while let Some(i) = scan.find("](/api/files/") {
@@ -482,6 +471,22 @@ impl Hive {
                     }
                 }
             }
+        }
+        if item["manual"] != true {
+            let eff_aid = if caller_aid > 0 { caller_aid } else { agent };
+            let eff_tid = if caller_task_id > 0 { caller_task_id } else { tid };
+            let (v_out, v_html, v_diff) = if preserve_existing { (old_out.as_str(), old_html.as_str(), old_diff.as_str()) } else { (out.as_str(), out_html.as_str(), out_diff.as_str()) };
+            self.verify_subagent_acceptance_on_end_tasks((eff_aid, eff_tid, tid), row, (v_out, v_html, v_diff))?;
+        }
+        if preserve_existing {
+            let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
+            let prog = format!("[done] {}", short(summary_src, 240));
+            let new_updated = if existing_updated > 0 { existing_updated } else { ts };
+            let new_reviewed = if engaged_or_followup {
+                if s(&row["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
+            } else { existing_reviewed };
+            self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
+        } else {
             let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
             let prog = format!("[done] {}", short(summary_src, 240));
             let changed = i64::from(s(&row["status"]) != "done" || old_out.trim() != out.trim() || old_html.trim() != out_html.trim() || old_diff.trim() != out_diff.trim());
@@ -827,13 +832,9 @@ impl Hive {
         }
         (rules, mems)
     }
-    pub(super) fn has_active_verifier_kind(&self, kind: &str) -> bool {
-        self.db.get("select 1 from rules where active=1 and lower(coalesce(verifier_kind,''))=lower(?) limit 1", args!(kind)).is_some()
-    }
     pub(super) fn check_end_turn_copy_gates(&self, task: i64, outcome_txt: &str, reply_txt: &str) -> Result<(), (&'static str, String)> {
-        if self.has_active_verifier_kind("no_n_layer_prose") {
-            if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(outcome_txt) { return Err(("n-layer taxonomy framing", err)); }
-        }
+        if let Err(err) = self.check_raw_utc_rule(outcome_txt) { return Err(("raw utc timestamp", err)); }
+        if let Err(err) = self.check_raw_utc_rule(reply_txt) { return Err(("raw utc timestamp", err)); }
         if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(outcome_txt) { return Err(("raw internal id", err)); }
         if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(reply_txt) { return Err(("raw internal id", err)); }
         if ops::open_clarify_for(self, task).is_null() {
@@ -1163,6 +1164,7 @@ impl Hive {
     pub(super) fn spawn_subagent_exec(self: &Arc<Self>, agent: i64, task: i64, a: &Value, target_tasks: &[i64]) -> Result<Value, String> {
         let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
         if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for spawn_subagent.".into()); }
+        let acceptance = Self::parse_acceptance_criteria(&a["acceptance"])?;
         super::model_routing::validate_subagent_runtime(self, task, a)?;
         let grand_parent = self.db.get("select cast(coalesce(json_extract(pr.context,'$.parent_task_id'),0) as integer) as gp from tasks t join requests r on r.id=t.request_id left join tasks pt on pt.id=cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) left join requests pr on pr.id=pt.request_id where t.id=?", args!(task)).and_then(|r| r["gp"].as_i64()).unwrap_or(0);
         if grand_parent > 0 { return Err("Subagent nesting limit reached (max depth 2).".into()); }
@@ -1233,6 +1235,7 @@ impl Hive {
         for k in ["execution_target", "verify_cmd"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
         if !writes.is_empty() { req["writes"] = json!(writes); }
         if !reads.is_empty() { req["reads"] = json!(reads); }
+        if !acceptance.is_empty() { req["acceptance"] = json!(acceptance); }
         if a["auto_failover"].is_boolean() { req["auto_failover"] = a["auto_failover"].clone(); }
         if !a["edit_on_device"].is_null() { req["edit_on_device"] = a["edit_on_device"].clone(); }
         if !dep_ids.is_empty() { req["depends_on"] = json!(dep_ids); }
@@ -1274,6 +1277,7 @@ impl Hive {
         let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "mode": sub_mode, "writes": writes, "reads": reads, "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "backing_task_id": target_tasks.first().copied().unwrap_or(0), "active_subagents": new_active, "queued_subagents": new_queued, "active_writers": pools_after.running_writers, "active_readers": pools_after.running_readers, "max_writers": super::scheduler::MAX_CONCURRENT_WRITERS, "max_readers": super::scheduler::MAX_CONCURRENT_READERS, "max_concurrent": pool_cap, "file_rationale": sub_rats, "note": note});
         if !sub_bcs.is_empty() { resp["bug_classes"] = json!(sub_bcs); }
         if !verify_cmd.is_empty() { resp["verify_cmd"] = json!(verify_cmd); }
+        if !acceptance.is_empty() { resp["acceptance"] = json!(acceptance); }
         if !auto_deps.is_empty() { resp["auto_depends_on"] = json!(auto_deps); resp["auto_wired_reason"] = json!(format!("Overlapping footprint with {}", auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", "))); }
         if !s(&started["execution_target"]).is_empty() { resp["execution_target"] = started["execution_target"].clone(); }
         if started["auto_failover"].is_boolean() { resp["auto_failover"] = started["auto_failover"].clone(); }

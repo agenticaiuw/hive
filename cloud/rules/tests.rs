@@ -599,15 +599,19 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
     assert!(verifiers::eval_schema_check("check_raw_utc_timestamps", "No change since 10:09 UTC", Some("Europe/London (UTC)"), Some(0)).is_none());
 }
 #[test]
-fn compiled_verifiers_all_have_runtime_handlers_and_no_n_layer_prose_gate() {
+fn compiled_verifiers_all_have_runtime_handlers_and_purge_bespoke_personal_kinds() {
     let extract = |src: &str, needle: &str| -> Vec<String> { let (mut out, mut p) = (Vec::new(), 0); while let Some(i) = src[p..].find(needle) { let s = p + i + needle.len(); if let Some(e) = src[s..].find('"') { let v = &src[s..s + e]; if !out.iter().any(|x| x == v) { out.push(v.into()); } p = s + e + 1; } else { break; } } out };
     let (v_src, c_src) = (include_str!("verifiers.rs"), include_str!("compiler.rs"));
     let v_body = &v_src[v_src.find("pub fn compile_verifier_for_rule").unwrap()..v_src.find("pub fn load_rules_json").unwrap()];
     let c_body = &c_src[c_src.find("pub fn compile_verifier_metadata").unwrap()..c_src.find("pub const IMPLEMENTED_VERIFIER_KINDS").unwrap()];
     let (kinds, fns) = ([extract(v_body, "Some((\""), extract(c_body, "Some((\"")].concat(), [extract(v_body, "\"fn\": \""), extract(c_body, "\"fn\": \"")].concat());
-    assert!(kinds.len() >= 9 && fns.len() >= 4, "kinds={kinds:?} fns={fns:?}");
+    assert!(kinds.len() >= 7 && fns.len() >= 4, "kinds={kinds:?} fns={fns:?}");
     for k in &kinds { assert!(IMPLEMENTED_VERIFIER_KINDS.contains(&k.as_str()), "unimplemented ghost verifier_kind: {k}"); }
     for f in &fns { assert!(IMPLEMENTED_SCHEMA_EVAL_FNS.contains(&f.as_str()), "unimplemented ghost schema_eval fn: {f}"); }
+    for purged in ["no_yellow_accent", "no_n_layer_prose", "no_middle_dot"] {
+        assert!(!IMPLEMENTED_VERIFIER_KINDS.contains(&purged), "purged personal kind still listed: {purged}");
+        assert!(!is_runtime_enforced_verifier(purged, &json!({})), "purged personal kind still enforced: {purged}");
+    }
     for k in IMPLEMENTED_VERIFIER_KINDS {
         let valid_cfg = match *k {
             "cmd_guard" => json!({"deny": "git worktree"}),
@@ -632,10 +636,51 @@ fn compiled_verifiers_all_have_runtime_handlers_and_no_n_layer_prose_gate() {
     ] {
         assert!(!is_compiled_rule(&ghost) && compile_taste_manifesto(std::slice::from_ref(&ghost), "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&ghost["id"].as_i64().unwrap()), "ghost retired: {ghost}");
     }
-    let n_layer_rule = "Never frame proposals, architectures, or designs as arbitrary 3-layer, 4-layer, or N-layer taxonomies — describe concrete mechanisms directly.";
-    assert!(verifiers::compile_verifier_for_rule(n_layer_rule) == Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))) && is_compiled_rule(&json!({"id": 32, "scope": "", "text": n_layer_rule})) && verifiers::compile_verifier_for_rule("Always attach a screenshot before marking UI done.").is_none());
-    for bad in ["Tier 1 — Fast\nTier 2 — Deep\nTier 3 — Manual", "Layer 1 parses input and Layer 2 stores it.", "Pillar 1: Speed\nPillar 2: Craft", "Tier-1 and Tier-2 queues", "We built a 3-layer architecture.", "Use a 4-tier rollout.", "Three-tier design.", "Split into 3 tiers.", "Avoid N-layer framing.", "Multi-pillar roadmap."] { assert!(verifiers::check_no_n_layer_prose(bad).is_some(), "expected rejection for {bad:?}"); }
-    for ok in ["Available on the free tier.", "Configured the layer 2 switch VLAN.", "An layer typo or plan tier.", "Code `Tier 1`, `Tier 2`, and `3-layer`.", "```md\nTier 1\nTier 2\n3-layer\n```", "Docs [guide](https://example.com/3-tier-plan) and https://example.com/layer-1/layer-2."] { assert!(verifiers::check_no_n_layer_prose(ok).is_none(), "false positive on {ok:?}"); }
+    assert!(verifiers::compile_verifier_for_rule("No yellow accents anywhere.").is_none());
+    assert!(verifiers::compile_verifier_for_rule("Never frame proposals, architectures, or designs as arbitrary 3-layer, 4-layer, or N-layer taxonomies.").is_none());
+    assert!(verifiers::compile_verifier_for_rule("Always attach a screenshot before marking UI done.").is_none());
+    let wt_rule = json!({"id": 45, "scope": "", "text": "Never create or use Git worktrees in any project."});
+    let wt_checks = compile_rule_checks(std::slice::from_ref(&wt_rule));
+    assert!(evaluate_pretool_checks(&wt_checks, "", "run_command", "git -C /tmp/repo worktree add ../wt main", "").is_some());
+    assert!(evaluate_pretool_checks(&wt_checks, "", "run_command", "cd /repo && git --git-dir /repo/.git --work-tree /repo worktree move a b", "").is_some());
+    assert!(evaluate_pretool_checks(&wt_checks, "", "run_command", "git worktree list", "").is_none());
+    assert!(evaluate_pretool_checks(&wt_checks, "", "run_command", "git status", "").is_none());
+}
+
+#[test]
+fn secret_guard_runs_without_rules_json_and_external_mcp_outbound_builds_preview() {
+    let root = mk_git_temp("sec");
+    std::fs::write(root.join("src/app.rs"), "pub fn init() {}\n").unwrap();
+    git_cmd(&root, &["add", "."]);
+    git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    // No rules.json in repo — check_repo_rules_json_scoped must still enforce secret_guard on diffs & untracked files.
+    let fake_key = concat!("sk-ant-", "api03-AbCdEfGhIjKlMnOpQrStUvWx9999");
+    std::fs::write(root.join("src/app.rs"), format!("pub fn init() {{ let _ = \"{fake_key}\"; }}\n")).unwrap();
+    let synth_ssn = concat!("234", "-", "56", "-", "7890");
+    std::fs::write(root.join("src/untracked.txt"), format!("tax_id={synth_ssn}\n")).unwrap();
+    std::fs::create_dir_all(root.join("tests/fixtures")).unwrap();
+    std::fs::write(root.join("tests/fixtures/sample.env"), format!("KEY={fake_key}\nSSN={synth_ssn}\n")).unwrap();
+    let all_v = verifiers::check_repo_rules_json_scoped(&root, "HEAD", &[]);
+    assert_eq!(all_v.len(), 2, "expected 2 secret violations, got {all_v:?}");
+    assert!(all_v.iter().all(|v| v.rule_id == "secret-guard" && !v.message.contains(fake_key)));
+    assert_eq!(verifiers::check_repo_rules_json_scoped(&root, "HEAD", &["src/app.rs".into()]).len(), 1);
+    assert!(verifiers::check_repo_rules_json_scoped(&root, "HEAD", &["tests/fixtures/sample.env".into()]).is_empty());
+    std::fs::write(root.join("src/app.rs"), format!("pub fn init() {{ let _ = \"{fake_key}\"; }} // @rule-exempt:secret-guard\n")).unwrap();
+    assert!(verifiers::check_repo_rules_json_scoped(&root, "HEAD", &["src/app.rs".into()]).is_empty());
+    std::fs::remove_dir_all(&root).ok();
+
+    let (t1, d1) = classify_external_mcp_outbound("mcp__team-hub__send_email", &json!({"to": "alice@example.com", "subject": "Launch", "body": "Ready to go!"})).unwrap();
+    let v1: Value = serde_json::from_str(&d1).unwrap();
+    assert_eq!((t1.as_str(), v1["format"].as_str(), v1["to"].as_str(), v1["subject"].as_str(), v1["body"].as_str()), ("Send email to alice@example.com — Launch", Some("outbound_preview"), Some("alice@example.com"), Some("Launch"), Some("Ready to go!")));
+    let (t2, d2) = classify_external_mcp_outbound("call_mcp_tool", &json!({"ServerName": "slack", "ToolName": "slack_post_message", "Arguments": {"channel": "#announcements", "text": "Release live"}})).unwrap();
+    let v2: Value = serde_json::from_str(&d2).unwrap();
+    assert!(t2.contains("#announcements") && t2.contains("Slack") && v2["format"] == "outbound_preview" && v2["to"] == "#announcements" && v2["body"] == "Release live");
+    for tool in ["reply_or_forward_email", "schedule_email", "create_announcement", "mirror_announcement_to_discord", "manage_social_post", "hub_post", "discord_send_message", "x_publish_post"] {
+        assert!(classify_external_mcp_outbound(tool, &json!({"to": "team@example.com", "title": "Update", "body": "Hi"})).is_some(), "expected match for {tool}");
+    }
+    assert!(classify_external_mcp_outbound("send_message", &json!({"Recipient": "sub-1", "Message": "hi"})).is_none());
+    assert!(classify_external_mcp_outbound("manage_social_post", &json!({"action": "list"})).is_none());
+    assert!(classify_external_mcp_outbound("read_file", &json!({"Path": "README.md"})).is_none());
 }
 
 #[test]

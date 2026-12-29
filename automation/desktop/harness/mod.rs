@@ -602,7 +602,10 @@ pub mod hook {
                 }
                 hook_state::record_touched(&state_path, session, &files);
                 if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, session)) { return Some(deny_pretool(agy, msg)); }
-                if !delegated { if let Some(msg) = super::post_edit::pretool_scoped_commit_gate(&state_path, session, &folder) { return Some(deny_pretool(agy, msg)); } }
+                if !delegated {
+                    let gate_target = files.iter().map(|(p, _)| p.as_str()).find(|p| !super::post_edit::is_scoped_commit_gate_exempt(p)).unwrap_or(target);
+                    if let Some(msg) = super::post_edit::pretool_scoped_commit_gate(&state_path, session, &folder, gate_target) { return Some(deny_pretool(agy, msg)); }
+                }
                 super::approvals::observe_pre_edit(&state_path, &[session, raw_sid, root_session_id(e)], &folder, &files);
             }
             let base_t = norm_tool_base(e, &tname);
@@ -879,7 +882,7 @@ pub mod hook {
             if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(prompt, in_ws) { out += &format!("{pf}\n"); }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full && !already_init { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
-            if let Some(cn) = super::post_edit::pretool_scoped_commit_gate(&state_path, session, &folder) { out += &format!("{cn}\n"); }
+            if let Some(cn) = super::post_edit::pretool_scoped_commit_gate(&state_path, session, &folder, "") { out += &format!("{cn}\n"); }
             if let Some(rc) = hook_state::observe_prompt_rule_cue(&state_path, session, prompt) { out += &format!("{rc}\n"); }
             if reachable {
                 hook_state::record_prompt(&state_path, session, prompt); hook_state::set_flag_val(&state_path, session, "acted", false); hook_state::set_flag_val(&state_path, session, "paused_needs", false);

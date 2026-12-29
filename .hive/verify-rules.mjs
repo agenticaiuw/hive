@@ -529,9 +529,7 @@ export function checkCoreGates(readFn = readRel) {
   for (const fn of ['check_buried_decision_prose', 'check_unexplained_internal_ids', 'check_task_outcome_alignment']) {
     if (!helpers.includes(fn)) errs.push(`[hive.core-gates] cloud/server/hive/tool_helpers.rs: missing universal core gate ${fn}`);
   }
-  if (!/has_active_verifier_kind\("no_n_layer_prose"\)/.test(helpers)) {
-    errs.push('[hive.core-gates] cloud/server/hive/tool_helpers.rs: personal check_n_layer_framing must be gated by active user rule, not hardcoded for all users');
-  }
+  errs.push(...checkUpgradePurity(readFn));
   if (/\bis_worktree_cmd\s*\(/.test(tools)) {
     errs.push('[hive.core-gates] cloud/server/hive/tools.rs: personal is_worktree_cmd must not be hardcoded unconditionally; evaluate compiled user rules instead');
   }
