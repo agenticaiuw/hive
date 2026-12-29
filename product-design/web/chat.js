@@ -405,7 +405,7 @@ const DIFF_CHEV_SVG = `<svg class="diff-chev" width="11" height="11" viewBox="0 
 const DIFF_PLUMBING_RE = /^(?:diff --git |index |--- |\+\+\+ |old mode |new mode |new file mode |deleted file mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to )/;
 const diffSliceCache = new Map();
 let diffSliceSeq = 0;
-function registerDiffSlice(rawSlice) {
+export function registerDiffSlice(rawSlice) {
   const k = `ds:${++diffSliceSeq}`;
   diffSliceCache.set(k, rawSlice);
   if (diffSliceCache.size > 200) diffSliceCache.delete(diffSliceCache.keys().next().value);
@@ -971,16 +971,8 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
 
 export function stepInfo(r) {
   const tail = p => { const a = String(p || '').split(/[\\/]/).filter(Boolean); return a.length >= 2 ? `${a.at(-2)}/${a.at(-1)}` : a.at(-1) || ''; };
-  const lineCount = s => (typeof s === 'string' && s.length ? s.split('\n').length : 0);
-  const diffCounts = args => {
-    if (!args || typeof args !== 'object') return [0, 0];
-    if (Number(args.added) > 0 || Number(args.removed) > 0) return [Number(args.added) || 0, Number(args.removed) || 0];
-    const edits = Array.isArray(args.Edits) ? args.Edits : (Array.isArray(args.edits) ? args.edits : null);
-    if (edits) return edits.reduce(([a, rm], e) => [a + Math.max(lineCount(e?.Replacement), lineCount(e?.new_string)), rm + Math.max(lineCount(e?.Target), lineCount(e?.old_string))], [0, 0]);
-    const rm = Math.max(lineCount(args.Target), lineCount(args.old_string), lineCount(args.TargetContent));
-    const ad = Math.max(lineCount(args.Replacement), lineCount(args.new_string), lineCount(args.ReplacementContent), lineCount(args.Content), lineCount(args.content));
-    return [ad, rm];
-  };
+  const extractEdit = (p, a, fb, opts) => _tc?.extractEditStepDiff ? _tc.extractEditStepDiff(p, a, fb, opts) : { path: p || '', diff: String(a?.diff || fb?.diff || ''), added: Math.max(0, +(a?.added || fb?.added || 0)), removed: Math.max(0, +(a?.removed || fb?.removed || 0)) };
+  const isEditTool = n => _tc?.isEditToolName ? _tc.isEditToolName(n) : ['edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit', 'write', 'apply_patch', 'mac_put_file', 'windows_put_file'].includes(String(n || '').toLowerCase());
   const cleanArgs = (args, omit = []) => Object.keys(args || {}).sort().map(k => {
     if (omit.includes(k) || k.startsWith('_')) return '';
     const v = args[k];
@@ -997,37 +989,39 @@ export function stepInfo(r) {
       const v = JSON.parse(r.text);
       if (Array.isArray(v.changes) && v.changes.length) {
         const verb = k => ({ add: 'Created', create: 'Created', delete: 'Deleted', remove: 'Deleted', move: 'Moved' }[String(k || '').toLowerCase()] || 'Edited');
-        const add = v.changes.reduce((n, c) => n + (Number(c.added) || 0), 0);
-        const rem = v.changes.reduce((n, c) => n + (Number(c.removed) || 0), 0);
-        const paths = v.changes.map(c => c.path).filter(Boolean).join('\n');
-        return { key: v.id || null, kind: 'edit', label: v.changes.slice(0, 4).map(c => `${verb(c.kind)} ${tail(c.path)}`).join(', ') + (v.changes.length > 4 ? ` (+${v.changes.length - 4} more)` : ''), badge: '', added: add, removed: rem, input: paths, output: '', detail: paths };
+        const paths = v.changes.map(c => c.path).filter(Boolean).join('\n'), ex = extractEdit(v.changes[0]?.path || '', v, null, { output: v.output || '' });
+        return { key: v.id || null, kind: 'edit', label: v.changes.slice(0, 4).map(c => `${verb(c.kind)} ${tail(c.path)}`).join(', ') + (v.changes.length > 4 ? ` (+${v.changes.length - 4} more)` : ''), badge: '', added: ex.added, removed: ex.removed, diff: ex.diff, filePath: v.changes[0]?.path || ex.path || '', input: paths, output: '', detail: paths };
       }
-      const p = v.path || v.file_path || v.Path;
-      if (p) {
-        const [add, rem] = diffCounts(v);
-        const verb = ['add', 'create'].includes(String(v.kind || '').toLowerCase()) ? 'Created' : 'Edited';
-        const out = String(v.output || '').trim().slice(0, 12000);
-        return { key: null, kind: 'edit', label: `${verb} ${tail(p)}`, badge: '', added: add, removed: rem, input: p, output: out, detail: [p, out].filter(Boolean).join('\n') };
+      const p = v.path || v.file_path || v.Path || '';
+      const ex = extractEdit(p, v, v.arguments || v.args || null, { output: v.output || '', isCreate: ['add', 'create'].includes(String(v.kind || '').toLowerCase()) });
+      const fp = p || ex.path;
+      if (fp) {
+        const verb = ['add', 'create'].includes(String(v.kind || '').toLowerCase()) ? 'Created' : 'Edited', out = String(v.output || '').trim().slice(0, 12000);
+        return { key: null, kind: 'edit', label: `${verb} ${tail(fp)}`, badge: '', added: ex.added, removed: ex.removed, diff: ex.diff, filePath: fp, input: fp, output: out, detail: [fp, out].filter(Boolean).join('\n') };
       }
     } catch {}
-    const line = String(r.text || '').trim().split('\n')[0];
-    return { key: null, kind: 'edit', label: /^[\/~]/.test(line) ? `Edited ${tail(line)}` : line.slice(0, 140), badge: '', added: 0, removed: 0, input: /^[\/~]/.test(line) ? line : '', output: '', detail: /^[\/~]/.test(line) ? line : '' };
+    const line = String(r.text || '').trim().split('\n')[0], ex = extractEdit('', {}, null, { output: r.text || '' });
+    const fp = /^[\/~]/.test(line) ? line : (line.match(/^(?:Edited|Updated|Created|Wrote|Modified|Patched)\s+([^\s,]+)/i)?.[1] || '');
+    return { key: null, kind: 'edit', label: /^[\/~]/.test(line) ? `Edited ${tail(line)}` : line.slice(0, 140), badge: '', added: ex.added, removed: ex.removed, diff: ex.diff, filePath: fp, input: fp, output: '', detail: fp };
   }
   if (r.who === 'command') {
     const [first = '', ...rest] = String(r.text || '').split('\n');
     const output = rest.join('\n').trim().slice(0, 12000);
     return { key: null, kind: 'cmd', label: first.trim().slice(0, 180), badge: '', added: 0, removed: 0, input: first.trim(), output, detail: output };
   }
-  if (r.who === 'tool-item' || (r.who === 'tool' && String(r.text || '').trim().startsWith('{'))) try {
+  if (r.who === 'tool-item' || r.who === 'edit' || (r.who === 'tool' && String(r.text || '').trim().startsWith('{'))) try {
     const v = JSON.parse(r.text), name = String(v.tool || v.command || v.type || 'step'), low = name.toLowerCase();
-    const args = (v.arguments && typeof v.arguments === 'object') ? v.arguments : ((v.args && typeof v.args === 'object') ? v.args : {});
+    const rawArgs = v.arguments ?? v.args ?? v.parameters;
+    let args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
+    if (typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) try { const parsed = JSON.parse(rawArgs); if (parsed && typeof parsed === 'object') args = parsed; } catch {}
     const badge = v.status === 'failed' ? 'failed' : (v.status === 'inProgress' && !r._staleRunning) ? 'running' : '';
     const output = String(v.output || '').trim().slice(0, 12000);
     const pick = (...ks) => ks.map(k => String(args[k] ?? '').trim()).find(Boolean) || '';
-    if (['edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit', 'write'].includes(low)) {
-      const p = pick('Path', 'path', 'file_path', 'TargetFile'), [added, removed] = diffCounts(args);
-      const verb = low.startsWith('write') ? 'Wrote' : 'Edited';
-      return { key: v.id, kind: 'edit', label: p ? `${verb} ${tail(p)}` : `${verb} file`, badge, added, removed, input: p || cleanArgs(args), output, detail: [p, output].filter(Boolean).join('\n') };
+    if (r.who === 'edit' || isEditTool(name)) {
+      const isCreate = low.startsWith('write') || low.endsWith('_put_file') || low === 'create_file';
+      const ex = extractEdit(pick('Path', 'path', 'file_path', 'TargetFile', 'AbsolutePath'), args, v, { output, isCreate });
+      const p = ex.path, verb = isCreate ? 'Wrote' : (low === 'apply_patch' ? 'Patched' : 'Edited');
+      return { key: v.id, kind: 'edit', label: p ? `${verb} ${tail(p)}` : `${verb} file`, badge, added: ex.added, removed: ex.removed, diff: ex.diff, filePath: p, input: p || cleanArgs(args), output, detail: [p, output].filter(Boolean).join('\n') };
     }
     if (['read_file', 'view_file', 'read', 'grep_search', 'grep', 'find_by_name', 'glob', 'list_dir', 'search_web'].includes(low)) {
       const target = pick('Path', 'path', 'file_path', 'target', 'query', 'Query', 'Pattern', 'pattern', 'SearchPath', 'DirectoryPath');
@@ -1147,7 +1141,7 @@ export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSu
     if (!rawSub && (who === 'tool-item' || who === 'tool') && rawTxt.startsWith('{')) { try { const v = JSON.parse(rawTxt); if (LOG_SKIP_TOOLS.has(String(v.tool || v.command || v.type || '').toLowerCase())) continue; } catch {} }
     const st = stepInfoFn(row);
     if (!rawSub && (!st.label || isRawJsonBlob(st.label) || (st.label.startsWith('{') && clean && !clean(st.label)))) continue;
-    if (st.key && calls.has(st.key)) { Object.assign(calls.get(st.key), st); continue; }
+    if (st.key && calls.has(st.key)) { const prev = calls.get(st.key); Object.assign(prev, st, { added: Math.max(prev.added || 0, st.added || 0), removed: Math.max(prev.removed || 0, st.removed || 0), diff: st.diff || prev.diff || '', filePath: st.filePath || prev.filePath || '', input: st.input || prev.input || '', output: st.output || prev.output || '' }); continue; }
     const step = { ...st }; if (st.key) calls.set(st.key, step);
     if (!out.at(-1)?.steps) out.push({ id: row.id || out.length + 1, steps: [] });
     out.at(-1).steps.push(step);

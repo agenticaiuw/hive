@@ -1448,3 +1448,41 @@ test('Free-text follow-up keeps open question cards visible while option clicks 
     globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
   }
 });
+
+test('Prompt Timeline scroll stability: overlay restore, prepend offset preservation & bottom-pin on background poll', async () => {
+  const now = 1_777_000_000_000;
+  const st = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    projects: [{ slug: 'hive', name: 'Hive', path: '/tmp/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }],
+    tasks: [{ id: 1, agent_id: 10, project: 'hive', title: 'Audit scroll stability', status: 'working', updated: now - 1000 }],
+  };
+  await withFakeDom(async ({ clickAttr, getHtml }) => {
+    let scrollEl = null, curHeight = 1400, tlVer = 0;
+    const mkSc = () => ({ scrollTop: 0, clientHeight: 500, get scrollHeight() { return curHeight; }, classList: { contains: c => c === 'v5-agent-scroll' } });
+    const fakeRoot = globalThis.document.getElementById('v5-root');
+    const origSet = Object.getOwnPropertyDescriptor(fakeRoot, 'innerHTML').set;
+    Object.defineProperty(fakeRoot, 'innerHTML', { get: () => getHtml(), set(v) { origSet.call(this, v); curHeight = 1400 + (tlVer >= 2 ? 250 : 0) + (v.includes('Earlier prompt') ? 700 : 0); scrollEl = v.includes('v5-agent-scroll') ? mkSc() : null; } });
+    fakeRoot.querySelector = sel => (sel === '.v5-agent-scroll' ? scrollEl : null);
+    const ctl = createCalmRailV5Controller({
+      api: async url => {
+        if (url.includes('/timeline?before_at=')) return { project: 'hive', has_more: false, next_before_at: 0, prompts: [{ id: 'req:0', at: now - 600_000, who: 'owner', text: 'Earlier prompt', tasks: [], trace_summary: { has_trace: false } }] };
+        if (url === '/api/projects/hive/timeline') {
+          tlVer++;
+          return { project: 'hive', has_more: true, next_before_at: now - 120_000, prompts: [{ id: 'req:1', at: now - 120_000, who: 'owner', text: 'First', tasks: [], trace_summary: { has_trace: false } }, { id: 'req:2', at: now - 60_000, who: 'owner', text: 'Latest', tasks: [{ id: 1, title: 'Audit scroll stability', status: 'working', updated: now - 1000 }], trace_summary: { has_trace: true, steps: tlVer } }] };
+        }
+        return { ok: true, log: [], subagents: [] };
+      },
+      esc, byId: () => new Map(st.tasks.map(t => [t.id, t])), getState: () => st, renderSessionLogs: () => '', renderTaskOutcome: () => '<div>Detail</div>', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('hive'); await new Promise(r => setTimeout(r, 10));
+    assert.equal(scrollEl.scrollTop, 1400, 'initial load snaps Prompts to bottom');
+    ctl.openTaskOverlay(1); ctl.closeTaskOverlay();
+    assert.equal(scrollEl.scrollTop, 1400, 'closing task overlay from bottom restores bottom instead of 0');
+    scrollEl.scrollTop = 260; ctl.openTaskOverlay(1); ctl.closeTaskOverlay();
+    assert.equal(scrollEl.scrollTop, 260, 'closing task overlay restores exact scrolled-up scrollTop');
+    scrollEl.scrollTop = 1350; ctl.sync(); await new Promise(r => setTimeout(r, 10));
+    assert.equal(scrollEl.scrollTop, 1650, 'background poll while pinned near bottom stays pinned at new bottom');
+    scrollEl.scrollTop = 40; await clickAttr({ v5TlMore: '1' }); await new Promise(r => setTimeout(r, 10));
+    assert.equal(scrollEl.scrollTop, 740, 'loading earlier prompts preserves scroll offset by scrollHeight delta');
+  });
+});

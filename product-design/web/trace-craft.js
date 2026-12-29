@@ -80,6 +80,52 @@ export function summarizeStepGroup(steps) {
   return parts.length === 1 ? parts[0] : `${parts[0]}, ${parts[1][0].toLowerCase()}${parts[1].slice(1)}`;
 }
 
+const EDIT_TOOLS = new Set(['edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit', 'write', 'multiedit', 'notebookedit', 'apply_patch', 'mac_put_file', 'windows_put_file', 'vm_put_file', 'patch_file', 'create_file', 'update_file', 'file_change']);
+const OLD_K = ['Target', 'old_string', 'TargetContent', 'old_content', 'old_source', 'target'], NEW_K = ['Replacement', 'new_string', 'ReplacementContent', 'Content', 'content', 'CodeContent', 'code_content', 'new_source', 'new_content', 'replacement'], PATH_K = ['Path', 'path', 'file_path', 'TargetFile', 'AbsolutePath', 'notebook_path', 'file'], MULTI_K = ['Edits', 'edits', 'ReplacementChunks', 'replacement_chunks', 'chunks'];
+export const isEditToolName = raw => { const l = String(raw || '').trim().toLowerCase().split(/[:/.]/).pop() || ''; return EDIT_TOOLS.has(l.split('__').pop() || l); };
+export function countUnifiedDiffLines(raw) {
+  let added = 0, removed = 0;
+  for (const l of String(raw || '').replace(/\r\n/g, '\n').split('\n')) { if (!/^(?:\+\+\+|---|[*]{3} |diff --git |index |@@|\\ No newline)/.test(l)) { if (l.startsWith('+')) added++; else if (l.startsWith('-')) removed++; } }
+  return { added, removed };
+}
+const patchPathFrom = raw => { const m = String(raw || '').match(/^(?:\*\*\* (?:Update|Add|Delete) File: |\+\+\+ (?:b\/)?)([^\r\n]+)/m); return m && m[1].trim() !== '/dev/null' ? m[1].trim() : ''; };
+const parseOutCounts = raw => {
+  const tr = String(raw || '').trim(); if (!tr) return { added: 0, removed: 0 };
+  if (/(?:\*\*\* Begin Patch|(?:^|\n)@@ |\n\+\+\+ |^diff --git )/m.test(tr)) { const dc = countUnifiedDiffLines(tr); if (dc.added || dc.removed) return dc; }
+  const pm = tr.match(/(?:^|[\s(,])\+([0-9]+)(?:[\s/,]+-([0-9]+))?(?=$|[\s),]|line)/i); if (pm) return { added: +pm[1] || 0, removed: +(pm[2] || 0) || 0 };
+  const ins = tr.match(/(\d+)\s+insertion/i), del = tr.match(/(\d+)\s+deletion/i); return { added: ins ? +ins[1] : 0, removed: del ? +del[1] : 0 };
+};
+const splitL = s => { if (typeof s !== 'string' || !s) return []; const a = s.replace(/\r\n/g, '\n').split('\n'); if (a.length > 1 && a[a.length - 1] === '') a.pop(); return a; };
+const buildHunk = (o, n) => {
+  const ol = splitL(o), nl = splitL(n); if (!ol.length && !nl.length) return { lines: [], added: 0, removed: 0 };
+  let pre = 0, suf = 0; while (pre < ol.length && pre < nl.length && ol[pre] === nl[pre]) pre++; while (pre + suf < ol.length && pre + suf < nl.length && ol[ol.length - 1 - suf] === nl[nl.length - 1 - suf]) suf++;
+  const removed = Math.max(0, ol.length - pre - suf), added = Math.max(0, nl.length - pre - suf); if (!removed && !added) return { lines: [], added: 0, removed: 0 };
+  const cp = Math.max(0, pre - 3), oe = ol.length - suf, ne = nl.length - suf, cs = Math.min(3, suf);
+  return { lines: [`@@ -${cp + 1},${(oe - cp) + cs} +${cp + 1},${(ne - cp) + cs} @@`, ...ol.slice(cp, pre).map(l => ` ${l}`), ...ol.slice(pre, oe).map(l => `-${l}`), ...nl.slice(pre, ne).map(l => `+${l}`), ...ol.slice(oe, oe + cs).map(l => ` ${l}`)], added, removed };
+};
+export function extractEditStepDiff(rawPath, primary, fallback = null, { output = '', isCreate = false } = {}) {
+  const pickS = (o, ks) => ks.map(k => (typeof o?.[k] === 'string' ? o[k] : '')).find(Boolean) || '', pickN = (o, ks) => ks.map(k => Number(o?.[k] || 0)).find(n => Number.isFinite(n) && n > 0) || 0, srcs = [primary, fallback].filter(o => o && typeof o === 'object');
+  let path = String(rawPath || '').trim(); for (const o of srcs) if (!path) path = pickS(o, PATH_K).trim() || String(o?.changes?.[0]?.path || '').trim() || patchPathFrom(o?.diff || o?.patch || o?.unified_diff || o?.input);
+  const hp = path.replace(/^\.\//, '') || 'file';
+  const scan = o => {
+    const ea = pickN(o, ['added', 'lines_added', 'additions']), er = pickN(o, ['removed', 'lines_removed', 'deletions']), pickC = (a, r) => (ea || er) ? { added: ea, removed: er } : { added: a, removed: r };
+    const rawD = ['diff', 'patch', 'unified_diff'].map(k => (typeof o[k] === 'string' ? o[k].trim() : '')).find(Boolean) || (typeof o.input === 'string' && /(?:\*\*\* Begin Patch|(?:^|\n)@@ |\n\+\+\+ |^diff --git )/m.test(o.input) ? o.input.trim() : '');
+    if (rawD) { const dc = countUnifiedDiffLines(rawD); return { diff: rawD, ...pickC(dc.added, dc.removed) }; }
+    if (Array.isArray(o.changes) && o.changes.length) { let ps = [], ta = 0, tr = 0; for (const c of o.changes) { const r = scan(c); if (r.diff) ps.push(r.diff); ta += r.added; tr += r.removed; } if (ps.length || ta || tr) return { diff: ps.join('\n'), ...pickC(ta, tr) }; }
+    for (const mk of MULTI_K) {
+      let arr = Array.isArray(o[mk]) ? o[mk] : (typeof o[mk] === 'string' && o[mk].trim().startsWith('[') ? (() => { try { const j = JSON.parse(o[mk]); return Array.isArray(j) ? j : null; } catch { return null; } })() : null);
+      if (arr?.length) { let ls = [], ta = 0, tr = 0; for (const e of arr) { const h = buildHunk(pickS(e, OLD_K), pickS(e, NEW_K)); ls.push(...h.lines); ta += h.added; tr += h.removed; } if (ls.length || ea || er) return { diff: ls.length ? [`--- a/${hp}`, `+++ b/${hp}`, ...ls].join('\n') : '', ...pickC(ta, tr) }; }
+    }
+    const os = pickS(o, OLD_K), ns = pickS(o, NEW_K), h = buildHunk(os, ns);
+    if (h.lines.length) return { diff: [`--- ${(isCreate && !os) ? '/dev/null' : `a/${hp}`}`, `+++ b/${hp}`, ...h.lines].join('\n'), ...pickC(h.added, h.removed) };
+    return { diff: '', added: ea, removed: er };
+  };
+  let diff = '', added = 0, removed = 0;
+  for (const o of srcs) { const r = scan(o); if (!diff && r.diff) diff = r.diff; if (!added && !removed && (r.added || r.removed)) { added = r.added; removed = r.removed; } }
+  if (!added && !removed) for (const h of [output, primary?.output, fallback?.output]) { const oc = parseOutCounts(h); if (oc.added || oc.removed) { added = oc.added; removed = oc.removed; break; } }
+  return { path, diff, added, removed };
+}
+
 export function formatThoughtSummary(durationMs, live = false) {
   const ms = Number(durationMs || 0); if (!(ms > 0)) return 'Thinking';
   const sec = Math.max(1, Math.round(ms / 1000)), dur = sec < 60 ? `${sec}s` : (sec % 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 60)}m`);

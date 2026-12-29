@@ -1005,49 +1005,63 @@ struct CalmRailV5RootView: View {
         CalmRailZeroSubtitleRow(dot: dot, isRunning: isRunning, title: title, right: right, exception: exception, alert: alert, selected: selected, dimmed: dimmed, tap: tap)
     }
 
-    func centeredCanvas<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+    func centeredCanvas<C: View>(anchorBottom: Bool = false, @ViewBuilder _ content: () -> C) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) { content() }
                 .frame(maxWidth: CalmRailModel.readableColumnMaxWidth, alignment: .leading)
                 .padding(.horizontal, 28).padding(.top, 26).padding(.bottom, 56)
                 .frame(maxWidth: .infinity)
-        }.scrollIndicators(.never)
+        }.defaultScrollAnchor(anchorBottom ? .bottom : .top).scrollIndicators(.never)
+    }
+
+    @ViewBuilder var routeCanvas: some View {
+        switch route {
+        case .home: homeCanvas
+        case .project(let sl): projectCanvas(slug: sl)
+        case .agent(let key, let fid): agentCanvas(sessionKey: key, focusTaskId: fid)
+        case .task(let tid): taskCanvas(tid: tid)
+        case .addons: addonsCanvas
+        }
     }
 
     @ViewBuilder var mainCanvas: some View {
-        if let tid = overlayTaskId {
-            let backLbl: String = {
-                if route == .home { return "Home" }
-                if let sl = activeProjectSlug, CalmRailModel.isNamedProject(sl) { return CalmRailModel.projectLabel(for: sl, projects: s.projects) }
-                return activeSessionContext.item.map { CalmRailModel.cleanTitle($0.sessionTitle.isEmpty ? $0.displayTitle : $0.sessionTitle) } ?? "Back"
-            }()
-            TaskDetailOverlayCard(
-                tid: tid,
-                backLabel: backLbl,
-                s: s,
-                pendingQuote: $overlayPendingQuote,
-                pendingElement: $overlayPendingElement,
-                pendingAttachments: $overlayPendingAttachments,
-                focusToken: focusToken,
-                keptUnread: keepUnreadIds.contains(tid),
-                unreadNav: unreadNav.snapshot(tid: tid, tasks: s.allTasks, projects: s.projects),
-                onStepUnread: { stepUnread($0) },
-                onClose: { closeTaskOverlay() },
-                onQuote: addQuote,
-                onPickElement: addElement,
-                onSelectTask: { openTask($0) },
-                onToggleKeepUnread: { item in
-                    if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }
-                    else { keepUnreadIds.insert(item.id); s.setTaskReviewed(item, reviewed: false) }
-                }
-            )
-        } else {
-            switch route {
-            case .home: homeCanvas
-            case .project(let sl): projectCanvas(slug: sl)
-            case .agent(let key, let fid): agentCanvas(sessionKey: key, focusTaskId: fid)
-            case .task(let tid): taskCanvas(tid: tid)
-            case .addons: addonsCanvas
+        ZStack {
+            if case .task = route, overlayTaskId != nil {
+                Color.clear
+            } else {
+                routeCanvas
+                    .allowsHitTesting(overlayTaskId == nil)
+                    .accessibilityHidden(overlayTaskId != nil)
+                    .opacity(overlayTaskId == nil ? 1 : 0)
+            }
+            if let tid = overlayTaskId {
+                let backLbl: String = {
+                    if route == .home { return "Home" }
+                    if let sl = activeProjectSlug, CalmRailModel.isNamedProject(sl) { return CalmRailModel.projectLabel(for: sl, projects: s.projects) }
+                    return activeSessionContext.item.map { CalmRailModel.cleanTitle($0.sessionTitle.isEmpty ? $0.displayTitle : $0.sessionTitle) } ?? "Back"
+                }()
+                TaskDetailOverlayCard(
+                    tid: tid,
+                    backLabel: backLbl,
+                    s: s,
+                    pendingQuote: $overlayPendingQuote,
+                    pendingElement: $overlayPendingElement,
+                    pendingAttachments: $overlayPendingAttachments,
+                    focusToken: focusToken,
+                    keptUnread: keepUnreadIds.contains(tid),
+                    unreadNav: unreadNav.snapshot(tid: tid, tasks: s.allTasks, projects: s.projects),
+                    onStepUnread: { stepUnread($0) },
+                    onClose: { closeTaskOverlay() },
+                    onQuote: addQuote,
+                    onPickElement: addElement,
+                    onSelectTask: { openTask($0) },
+                    onToggleKeepUnread: { item in
+                        if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }
+                        else { keepUnreadIds.insert(item.id); s.setTaskReviewed(item, reviewed: false) }
+                    }
+                )
+                .background(Ink.bg)
+                .zIndex(1)
             }
         }
     }

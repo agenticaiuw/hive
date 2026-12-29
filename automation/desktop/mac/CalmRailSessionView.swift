@@ -46,8 +46,12 @@ private struct SessionTimelineScrollWrapper<Content: View>: View {
     let fallbackTasks: [TaskItem]
     let sortedSubs: [SubagentItem]
     @ViewBuilder let content: () -> Content
+    // scrolledTimelineScope locks ONLY once real server timeline prompts (never empty/fallback) have rendered.
     @State private var scrolledTimelineScope = ""
+    @State private var scrolledFallbackScope = ""
+    @State private var lastTimelineHeadId = ""
     @State private var lastTimelineTailId = ""
+    @State private var lastTimelineCount = 0
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
         DispatchQueue.main.async {
@@ -56,39 +60,62 @@ private struct SessionTimelineScrollWrapper<Content: View>: View {
         }
     }
 
-    private func syncScroll(_ proxy: ScrollViewProxy, items: [PromptTimelineItem], force: Bool = false, animated: Bool = false) {
+    private func scrollToAnchor(_ proxy: ScrollViewProxy, id: String) {
+        guard !id.isEmpty else { return }
+        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .top) }
+    }
+
+    private func syncScroll(_ proxy: ScrollViewProxy, items: [PromptTimelineItem], hasServerTimeline: Bool, force: Bool = false, animated: Bool = false) {
         guard isPromptsTab, !items.isEmpty else { return }
-        let newTail = items.last?.id ?? ""
-        if force || scrolledTimelineScope != timelineScopeKey {
-            scrolledTimelineScope = timelineScopeKey
-            lastTimelineTailId = newTail
+        let newHead = items.first?.id ?? "", newTail = items.last?.id ?? "", newCount = items.count
+        if hasServerTimeline {
+            if force || scrolledTimelineScope != timelineScopeKey {
+                scrolledTimelineScope = timelineScopeKey
+                scrolledFallbackScope = timelineScopeKey
+                lastTimelineHeadId = newHead; lastTimelineTailId = newTail; lastTimelineCount = newCount
+                scrollToBottom(proxy, animated: animated)
+                return
+            }
+            if !lastTimelineHeadId.isEmpty && !lastTimelineHeadId.hasPrefix("syn:") && newHead != lastTimelineHeadId && newCount > lastTimelineCount && items.contains(where: { $0.id == lastTimelineHeadId }) {
+                let anchorId = lastTimelineHeadId
+                lastTimelineHeadId = newHead; lastTimelineTailId = newTail; lastTimelineCount = newCount
+                scrollToAnchor(proxy, id: anchorId)
+                return
+            }
+            lastTimelineHeadId = newHead; lastTimelineTailId = newTail; lastTimelineCount = newCount
+            return
+        }
+        if force || scrolledFallbackScope != timelineScopeKey {
+            scrolledFallbackScope = timelineScopeKey
+            lastTimelineHeadId = newHead; lastTimelineTailId = newTail; lastTimelineCount = newCount
             scrollToBottom(proxy, animated: animated)
-        } else if newTail != lastTimelineTailId {
-            lastTimelineTailId = newTail
+        } else {
+            lastTimelineHeadId = newHead; lastTimelineTailId = newTail; lastTimelineCount = newCount
         }
     }
 
     var body: some View {
-        let needsFallback = tl.byScope[timelineScopeKey]?.prompts.isEmpty ?? true
-        let items = isPromptsTab ? tl.prompts(forScope: timelineScopeKey, fallbackTasks: needsFallback ? fallbackTasks : [], allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, taskId: taskId, isProjectScoped: isProjectScoped) : []
-        let tailSig = "\(timelineScopeKey)|\(items.last?.id ?? "")|\(items.isEmpty ? 0 : 1)"
+        let serverPrompts = tl.byScope[timelineScopeKey]?.prompts ?? []
+        let hasServerTimeline = !serverPrompts.isEmpty
+        let items = isPromptsTab ? tl.prompts(forScope: timelineScopeKey, fallbackTasks: hasServerTimeline ? [] : fallbackTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, taskId: taskId, isProjectScoped: isProjectScoped) : []
+        let tailSig = "\(timelineScopeKey)|\(hasServerTimeline ? 1 : 0)|\(items.first?.id ?? "")|\(items.last?.id ?? "")|\(items.count)"
         ScrollViewReader { proxy in
             content()
-                .onAppear { syncScroll(proxy, items: items, force: true) }
+                .onAppear { syncScroll(proxy, items: items, hasServerTimeline: hasServerTimeline, force: true) }
                 .onChange(of: isPromptsTab) { _, nowPrompts in
-                    if nowPrompts { scrolledTimelineScope = ""; syncScroll(proxy, items: items, force: true) }
+                    if nowPrompts {
+                        scrolledTimelineScope = ""; scrolledFallbackScope = ""
+                        lastTimelineHeadId = ""; lastTimelineTailId = ""; lastTimelineCount = 0
+                        syncScroll(proxy, items: items, hasServerTimeline: hasServerTimeline, force: true)
+                    }
                 }
                 .onChange(of: timelineScopeKey) { _, _ in
-                    scrolledTimelineScope = ""; lastTimelineTailId = ""
-                    syncScroll(proxy, items: items, force: true)
+                    scrolledTimelineScope = ""; scrolledFallbackScope = ""
+                    lastTimelineHeadId = ""; lastTimelineTailId = ""; lastTimelineCount = 0
+                    syncScroll(proxy, items: items, hasServerTimeline: hasServerTimeline, force: true)
                 }
                 .onChange(of: tailSig) { _, _ in
-                    guard scrolledTimelineScope != timelineScopeKey else {
-                        let newTail = items.last?.id ?? ""
-                        if newTail != lastTimelineTailId { lastTimelineTailId = newTail }
-                        return
-                    }
-                    syncScroll(proxy, items: items, animated: false)
+                    syncScroll(proxy, items: items, hasServerTimeline: hasServerTimeline, animated: false)
                 }
                 .onReceive(tl.$optimisticScrollSeq.dropFirst()) { _ in
                     guard isPromptsTab else { return }
@@ -269,13 +296,13 @@ extension CalmRailV5RootView {
             Hair()
             if item != nil || isNamedProjectLead {
                 let timelineScopeKey = PromptTimelineStore.scopeKey(projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id)
-                SessionTimelineScrollWrapper(
-                    s: s, timelineScopeKey: timelineScopeKey, isPromptsTab: eff == "prompts",
-                    isProjectScoped: isNamedProjectLead, taskId: item?.id, fallbackTasks: sessTasks, sortedSubs: sortedSubs
-                ) {
-                    centeredCanvas {
-                        VStack(alignment: .leading, spacing: 14) {
-                            if eff == "prompts" {
+                if eff == "prompts" {
+                    SessionTimelineScrollWrapper(
+                        s: s, timelineScopeKey: timelineScopeKey, isPromptsTab: true,
+                        isProjectScoped: isNamedProjectLead, taskId: item?.id, fallbackTasks: sessTasks, sortedSubs: sortedSubs
+                    ) {
+                        centeredCanvas(anchorBottom: true) {
+                            VStack(alignment: .leading, spacing: 14) {
                                 if !ownerWaitingSubs.isEmpty {
                                     FlatHairlineList { waitingSubagentBanner(ownerWaitingSubs, parentTaskId: item?.id ?? 0, slug: slug) }
                                 }
@@ -283,45 +310,51 @@ extension CalmRailV5RootView {
                                     s: s, projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id, projectLabel: isNamedProjectLead ? projLabel : agentTitle,
                                     sortedSubs: sortedSubs, onOpenTask: { openTask($0) }, onOpenProject: { openProject($0) }, onOpenAgentTask: { navigateToAgent(taskId: $0) }
                                 )
-                            } else {
-                                let shownGroups = Array(groups.prefix(taskVisibleLimit))
-                                LazyFlatHairlineList {
-                                    if !ownerWaitingSubs.isEmpty {
-                                        waitingSubagentBanner(ownerWaitingSubs, parentTaskId: item?.id ?? 0, slug: slug)
-                                        if !shownGroups.isEmpty { Hair() }
-                                    }
-                                    if groups.isEmpty && ownerWaitingSubs.isEmpty {
-                                        Text(CalmRailModel.taskFilterEmptyMessage(for: eff)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16)
-                                    }
-                                    ForEach(Array(shownGroups.enumerated()), id: \.element.id) { idx, grp in
-                                        if idx > 0 { Hair() }
-                                        CalmRailThreadGroupView(group: grp, s: s, sortedSubs: sortedSubs, keepUnreadIds: $keepUnreadIds, expandedThreads: $expandedThreads, collapsedThreads: $collapsedThreads, onOpenTask: { openTask($0) })
-                                    }
-                                    if groups.count > taskVisibleLimit {
-                                        Hair()
-                                        Button { taskVisibleLimit += 60 } label: {
-                                            HStack { Spacer(); Text("Show more (\(groups.count - taskVisibleLimit) remaining)").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer() }.frame(minHeight: 40).contentShape(Rectangle())
-                                        }.buttonStyle(HandPlain()).handCursor()
-                                    }
-                                    if eff == "done" && canLoadOlderDone {
-                                        Hair()
-                                        Button {
-                                            taskVisibleLimit = max(taskVisibleLimit, groups.count + 40)
-                                            s.fetchOlderDoneTasks(projectSlug: slug, currentDoneTasks: dnT)
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                Spacer()
-                                                if isLoadingOlderDone { Spinner() }
-                                                Text(isLoadingOlderDone ? "Loading older completed tasks…" : (remainingOlderDone > 0 ? "Show older completed tasks (\(remainingOlderDone) more)" : "Load older completed tasks"))
-                                                    .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                                Spacer()
-                                            }.frame(minHeight: 40).contentShape(Rectangle())
-                                        }.buttonStyle(HandPlain()).handCursor().disabled(isLoadingOlderDone)
-                                    }
+                            }
+                        }
+                    }
+                    .id("prompts-scroll:\(timelineScopeKey)")
+                } else {
+                    centeredCanvas(anchorBottom: false) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            let shownGroups = Array(groups.prefix(taskVisibleLimit))
+                            LazyFlatHairlineList {
+                                if !ownerWaitingSubs.isEmpty {
+                                    waitingSubagentBanner(ownerWaitingSubs, parentTaskId: item?.id ?? 0, slug: slug)
+                                    if !shownGroups.isEmpty { Hair() }
+                                }
+                                if groups.isEmpty && ownerWaitingSubs.isEmpty {
+                                    Text(CalmRailModel.taskFilterEmptyMessage(for: eff)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16)
+                                }
+                                ForEach(Array(shownGroups.enumerated()), id: \.element.id) { idx, grp in
+                                    if idx > 0 { Hair() }
+                                    CalmRailThreadGroupView(group: grp, s: s, sortedSubs: sortedSubs, keepUnreadIds: $keepUnreadIds, expandedThreads: $expandedThreads, collapsedThreads: $collapsedThreads, onOpenTask: { openTask($0) })
+                                }
+                                if groups.count > taskVisibleLimit {
+                                    Hair()
+                                    Button { taskVisibleLimit += 60 } label: {
+                                        HStack { Spacer(); Text("Show more (\(groups.count - taskVisibleLimit) remaining)").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer() }.frame(minHeight: 40).contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain()).handCursor()
+                                }
+                                if eff == "done" && canLoadOlderDone {
+                                    Hair()
+                                    Button {
+                                        taskVisibleLimit = max(taskVisibleLimit, groups.count + 40)
+                                        s.fetchOlderDoneTasks(projectSlug: slug, currentDoneTasks: dnT)
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Spacer()
+                                            if isLoadingOlderDone { Spinner() }
+                                            Text(isLoadingOlderDone ? "Loading older completed tasks…" : (remainingOlderDone > 0 ? "Show older completed tasks (\(remainingOlderDone) more)" : "Load older completed tasks"))
+                                                .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                            Spacer()
+                                        }.frame(minHeight: 40).contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain()).handCursor().disabled(isLoadingOlderDone)
                                 }
                             }
                         }
                     }
+                    .id("tasks-scroll:\(scopeKey):\(eff)")
                 }
             } else {
                 VStack(spacing: 10) { Spinner(); Text("Loading agent session…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)

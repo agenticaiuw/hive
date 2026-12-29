@@ -1114,3 +1114,21 @@ test('v2 Files fixes: cross-project file tab isolation, exclude non-repo scratch
     assert.ok(!homeWithOpenProp.includes('id="v5-rpanel"') && !homeWithOpenProp.includes('rpanel-open') && !homeWithOpenProp.includes('data-v5-rpanel-toggle="1"'), 'Home must suppress right sidebar even if rightPanel.open is true');
   } finally { globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.localStorage = origLS; }
 });
+
+test('Subagents right panel displays +added/-removed on Edited output/build_demo.py and opens inline diff on click', async () => {
+  const { stepGroupHtml } = await import('./panels.js');
+  const rows = [
+    { id: 1, who: 'command', text: '$ rm -f /tmp/work/blk_08.mp4' },
+    { id: 2, who: 'tool-item', text: JSON.stringify({ tool: 'edit_file', arguments: { Path: 'output/build_demo.py', Target: 'fps = 24\nbitrate = "4M"', Replacement: 'fps = 30\nbitrate = "8M"\naudio = "aac"' } }) },
+  ];
+  const folded = foldLogBlocks(rows, { steps: new Set(['command', 'tool-item', 'files']), rawSub: true });
+  const subHtml = folded.map(b => stepGroupHtml(b, { isOpen: true, esc })).join('');
+  const panelHtml = renderRightPanelHtml({
+    open: true, tab: 'subagent', projectSlug: 'demo',
+    subagents: [{ id: 'sub-demo', task_id: 90, name: 'Build Demo', status: 'working' }],
+    openSubId: 'sub-demo', openSubTranscript: { loading: false, name: 'Build Demo', rows, html: subHtml, subagent: { id: 'sub-demo', task_id: 90, status: 'working' } },
+    esc,
+  });
+  assert.ok(panelHtml.includes('Edited 1 file (+3 -2), ran 1 command') && panelHtml.includes('Edited output/build_demo.py'), 'Subagent step summary and row must include file name and +3 -2');
+  assert.ok(panelHtml.includes('v5-diff-stat-add">+3</span>') && panelHtml.includes('v5-diff-stat-del">-2</span>') && panelHtml.includes('data-v5-open-diff="output/build_demo.py"'));
+});

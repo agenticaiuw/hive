@@ -1,5 +1,5 @@
 // Shared HTML builders for Hive Web Settings/Devices, Add-ons/Marketplace, Approvals, and message timestamps.
-import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml, inlineDecisionCardHtml } from './chat.js';
+import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml, inlineDecisionCardHtml, registerDiffSlice } from './chat.js';
 import { hasStructuredReviewFields, structuredReviewHtml, activeBackingSubagent, isSubWorking, fileTypeIconSvg } from './calm-rail-v5.js';
 import { parseTaskDependsOnIds } from './calm-rail-v5-model.js';
 import { renderAnsiAndFileLinksHtml } from './trace-craft.js';
@@ -37,11 +37,25 @@ export function formatHonestTiming(task, det, now = Date.now(), { delegatedWorki
   return { activeText, waitText, paused };
 }
 
+const stepTargetPath = s => {
+  if (!s || (s.kind !== 'edit' && s.kind !== 'read')) return '';
+  const cand = String(s.filePath || String(s.input || '').split('\n')[0] || '').trim();
+  return (cand && !/:\/\//.test(cand) && !/\s/.test(cand) && (cand.includes('/') || /\.[a-z0-9]{1,10}$/i.test(cand))) ? cand : '';
+};
+const stepDiffAttrs = (s, fp, keepOverlay = false) => {
+  if (!fp) return '';
+  const dk = s.kind === 'edit' && s.diff ? registerDiffSlice(s.diff) : '';
+  return `data-v5-open-file="${fp}"${s.kind === 'edit' ? ` data-v5-open-diff="${fp}"` : ''}${dk ? ` data-v5-diff-key="${dk}"` : ''}${keepOverlay ? ' data-v5-keep-overlay="1"' : ''}`;
+};
 export function stepRowHtml(s, single, esc, mdOpts = {}) {
   const ico = { edit: '✎', read: '▤', cmd: '›_', agent: '↪', subagent: '◎', task: '✓', browser: '◈', tool: '⚙' }[s.kind || 'tool'] || '⚙';
-  const stat = (s.added > 0 ? `<span class="step-add">+${s.added}</span>` : '') + (s.removed > 0 ? `<span class="step-del">-${s.removed}</span>` : '');
+  const stat = (s.added > 0 ? `<span class="step-add v5-diff-stat-add">+${s.added}</span>` : '') + (s.removed > 0 ? `<span class="step-del v5-diff-stat-del">-${s.removed}</span>` : '');
   const bdg = s.badge ? `<span class="step-badge${s.badge === 'failed' || s.badge === 'error' ? ' err' : ''}">${esc(s.badge)}</span>` : '';
-  const head = single ? '' : `<div class="step-head${s.kind === 'cmd' ? ' cmd' : ''}"><span class="step-ico">${ico}</span><span>${esc(s.label)}</span>${stat}${bdg}</div>`;
+  const fp = stepTargetPath(s);
+  const lbl = fp
+    ? `<button type="button" class="v5-step-file-btn" ${stepDiffAttrs(s, esc(fp))} title="${esc(s.kind === 'edit' ? `Open ${fp} inline diff` : `Open ${fp}`)}">${fileTypeIconSvg(fp)}<span>${esc(s.label)}</span></button>`
+    : `<span class="step-ico">${ico}</span><span>${esc(s.label)}</span>`;
+  const head = single ? '' : `<div class="step-head${s.kind === 'cmd' ? ' cmd' : ''}">${lbl}${stat}${bdg}</div>`;
   const hasRich = Boolean(s.input || s.output);
   const inLbl = s.kind === 'agent' ? 'Sent input' : (s.kind === 'subagent' ? 'Brief' : (s.kind === 'task' ? 'Tasks' : 'Input'));
   const prose = ['agent', 'subagent', 'task'].includes(s.kind);
@@ -49,6 +63,19 @@ export function stepRowHtml(s, single, esc, mdOpts = {}) {
     ? `<div class="step-box">${s.input ? `<div><div class="step-sec-lbl">${inLbl}</div>${prose ? `<div class="step-prose">${esc(s.input)}</div>` : `<pre>${esc(s.input)}</pre>`}</div>` : ''}${s.output ? `<div><div class="step-sec-lbl">Output</div><pre>${renderAnsiAndFileLinksHtml(s.output, esc, mdOpts)}</pre></div>` : ''}</div>`
     : (s.detail ? `<pre class="step-detail">${renderAnsiAndFileLinksHtml(s.detail, esc, mdOpts)}</pre>` : '');
   return `<div class="step-row">${head}${body}</div>`;
+}
+export function stepGroupHtml(r, { isOpen = false, esc, stepOpts = {} } = {}) {
+  const list = Array.isArray(r?.steps) ? r.steps : []; if (!list.length) return '';
+  const single = list.length === 1, s0 = list[0];
+  if (single && !s0.detail && !s0.input && !s0.output) return stepRowHtml(s0, false, esc, stepOpts);
+  const body = list.map(s => stepRowHtml(s, single, esc, stepOpts)).join('');
+  let title = esc(r.summaryLabel || `${list.length} steps`);
+  if (single) {
+    const fp = stepTargetPath(s0), stat0 = (s0.added > 0 ? ` <span class="step-add v5-diff-stat-add">+${s0.added}</span>` : '') + (s0.removed > 0 ? ` <span class="step-del v5-diff-stat-del">-${s0.removed}</span>` : '');
+    const lbl0 = fp ? `<button type="button" class="v5-step-file-btn" ${stepDiffAttrs(s0, esc(fp))} title="${esc(s0.kind === 'edit' ? `Open ${fp} inline diff` : `Open ${fp}`)}">${fileTypeIconSvg(fp)}<span>${esc(s0.label)}</span></button>` : esc(s0.label);
+    title = `${lbl0}${stat0}`;
+  }
+  return `<details class="steps"${isOpen ? ' open' : ''} ontoggle="this.open?opened.add(${Number(r.id) || 0}):opened.delete(${Number(r.id) || 0})"><summary>${title}</summary>${body}</details>`;
 }
 
 export function formatMsgTime(ms) {
@@ -586,7 +613,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
         const when = (sub?.at || st.at) ? `<small style="color:var(--faint);margin-left:auto;flex:none">${esc(ago(now, sub?.at || st.at))}</small>` : '';
         const fp = sub ? '' : stepFilePath(st, info);
         const lblHtml = fp
-          ? `<button type="button" class="v5-step-file-btn" data-v5-open-file="${esc(fp)}" data-v5-keep-overlay="1" title="${esc(`Open ${fp}`)}">${fileTypeIconSvg(fp)}<span>${esc(info.label)}</span></button>`
+          ? `<button type="button" class="v5-step-file-btn" ${stepDiffAttrs(info, esc(fp), true)} title="${esc(`Open ${fp}`)}">${fileTypeIconSvg(fp)}<span>${esc(info.label)}</span></button>`
           : `<span>${esc(info.label)}</span>`;
         if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}">${lblHtml}${srcLbl}${bdg}${stat}${when}</div></div>`;
         return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none">${lblHtml}${srcLbl}${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;

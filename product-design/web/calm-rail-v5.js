@@ -16,19 +16,30 @@ export { createWebDraftStore } from './composer-inline.js';
 export function createCalmRailV5Controller(deps) {
   let market = null, root = null, filePicker = null, activeAttachTarget = 'session', markedVisitTaskId = 0, lastShellKey = '', lastOverlayKey = '', lastTaskLimitKey = '', lastRenderedShellHtml = '', scrolledTimelineKey = '', patchCache = new Map(), unreadNav = createUnreadReviewSession();
   const sessionLogs = new Map(), sessionSubs = new Map(), sessionLoading = new Set(), sessionPendingRefresh = new Set(), sessionLogsHtmlCache = new Map(), subTranscripts = new Map(), subTranscriptInFlight = new Set();
-  const timelineByScope = new Map(), optimisticPromptsByScope = new Map(), lastTimelineTailByScope = new Map(), timelineLoading = new Set(), timelineLoadingOlder = new Set(), expandedTraces = new Set(), expandedSteps = new Set(), expandedReplies = new Set(), traceCache = new Map();
+  const timelineByScope = new Map(), optimisticPromptsByScope = new Map(), lastTimelineTailByScope = new Map(), savedScrollByScope = new Map(), timelineLoading = new Set(), timelineLoadingOlder = new Set(), expandedTraces = new Set(), expandedSteps = new Set(), expandedReplies = new Set(), traceCache = new Map();
   const makeClientMsgId = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
   const setScopeOpt = (sk, list) => { if (list.length) optimisticPromptsByScope.set(sk, list); else optimisticPromptsByScope.delete(sk); };
   const pushOptimistic = (scopeKey, text, batch, cid, fu = null) => { const sk = String(scopeKey || '').trim(), optId = `opt:${cid}`; if (!sk) return optId; const list = optimisticPromptsByScope.get(sk) || []; list.push({ id: optId, client_msg_id: cid, at: Date.now(), text, who: 'owner', followup_task_id: fu?.id || 0, followup_task_title: fu?.title || '', attachments: (batch || []).map(it => ({ name: it.name || 'Attachment', url: it.preview || it.path || '', path: it.path || '', is_image: Boolean(it.isImage || it.preview) })), tasks: [], replies: [], trace_summary: { has_trace: false }, _optimistic: true, _batch: batch }); optimisticPromptsByScope.set(sk, list); return optId; };
   const dropOptimistic = (scopeKey, optId, revoke = false) => { const sk = String(scopeKey || '').trim(), list = optimisticPromptsByScope.get(sk) || []; setScopeOpt(sk, list.filter(p => { if (p.id !== optId) return true; if (revoke && p._batch) revokeComposerPreviews(p._batch); return false; })); };
   const reconcileOptimisticPrompts = (sk, serverPrompts = []) => { const list = optimisticPromptsByScope.get(sk) || []; if (!list.length) return false; const nowTs = Date.now(), next = list.filter(op => { const m = isOptimisticPromptMatched(op, serverPrompts); if (m) outboxCtl.onMatched(op); const prune = (!op._offlineQueued && (nowTs - Number(op.at || 0)) > 180_000) || m; if (prune && op._batch) revokeComposerPreviews(op._batch); return !prune; }); setScopeOpt(sk, next); return next.length !== list.length; };
+  const isPromptsView = () => ui.route === 'agent' && !ui.overlayTaskId && effectiveTaskFilter(ui.agentTaskFilter) === 'prompts';
+  const scrollScopeKey = () => ui.route === 'agent' ? `${filterScopeKey()}:${effectiveTaskFilter(ui.agentTaskFilter)}` : (ui.route === 'project' ? `${filterScopeKey()}:${effectiveTaskFilter(ui.projFilter)}` : `${ui.route}:${ui.viewId || ui.addonsTab || ''}`);
+  const isNearBottom = sc => !sc || Math.max(0, Number(sc.scrollHeight || 0) - Number(sc.scrollTop || 0) - Number(sc.clientHeight || 0)) <= 160;
+  const captureScrollState = (el = null) => {
+    if (ui.overlayTaskId > 0) return;
+    const sc = el || root?.querySelector?.('.v5-agent-scroll') || root?.querySelector?.('#v5-main');
+    if (!sc) return;
+    const top = Math.max(0, Number(sc.scrollTop || 0)), sh = Number(sc.scrollHeight || 0), ch = Number(sc.clientHeight || 0);
+    const fromBottom = Math.max(0, sh - top - ch);
+    savedScrollByScope.set(scrollScopeKey(), { top, fromBottom, atBottom: fromBottom <= 160 });
+  };
   const scrollTimelineToLatest = (force = false) => {
-    if (ui.route !== 'agent' || ui.overlayTaskId > 0 || effectiveTaskFilter(ui.agentTaskFilter) !== 'prompts') return;
+    if (!isPromptsView()) return;
     const sc = root?.querySelector?.('.v5-agent-scroll'); if (!sc) return;
-    const sk = filterScopeKey(), dist = Math.max(0, Number(sc.scrollHeight || 0) - Number(sc.scrollTop || 0) - Number(sc.clientHeight || 0));
-    if (!force && scrolledTimelineKey === sk && dist > 160) return;
-    sc.scrollTop = sc.scrollHeight; scrolledTimelineKey = sk;
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { const s2 = root?.querySelector?.('.v5-agent-scroll'); if (s2 && ui.route === 'agent' && !ui.overlayTaskId && effectiveTaskFilter(ui.agentTaskFilter) === 'prompts') s2.scrollTop = s2.scrollHeight; });
+    const sk = filterScopeKey();
+    if (!force && scrolledTimelineKey === sk && !isNearBottom(sc)) return;
+    sc.scrollTop = sc.scrollHeight; scrolledTimelineKey = sk; captureScrollState(sc);
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { const s2 = root?.querySelector?.('.v5-agent-scroll'); if (s2 && isPromptsView()) { s2.scrollTop = s2.scrollHeight; captureScrollState(s2); } });
   };
   const cachedLogsHtml = (cacheKey, rows, rep = null) => {
     if (!deps.renderSessionLogs) return '';
@@ -226,17 +237,23 @@ export function createCalmRailV5Controller(deps) {
       const inc = Array.isArray(r?.prompts) ? r.prompts : [], prev = timelineByScope.get(sk);
       if (beforeAt > 0 && Array.isArray(prev?.prompts)) {
         const seen = new Set(inc.map(x => String(x?.id || '')));
+        const activeTl = filterScopeKey() === sk && isPromptsView();
+        const scBefore = activeTl ? root?.querySelector?.('.v5-agent-scroll') : null;
+        const prevScrollHeight = scBefore ? Number(scBefore.scrollHeight || 0) : 0, prevScrollTop = scBefore ? Number(scBefore.scrollTop || 0) : 0;
         scrolledTimelineKey = sk;
         timelineByScope.set(sk, { ...prev, ...r, prompts: [...inc, ...prev.prompts.filter(x => !seen.has(String(x?.id || '')))] });
-        return render(true);
+        render(true, { preservePrepend: true });
+        const scAfter = activeTl ? root?.querySelector?.('.v5-agent-scroll') : null;
+        if (scAfter && prevScrollHeight > 0) { scAfter.scrollTop = prevScrollTop + Math.max(0, Number(scAfter.scrollHeight || 0) - prevScrollHeight); captureScrollState(scAfter); }
+        return;
       }
       const next = { ...(r || {}), prompts: inc, has_more: Boolean(r?.has_more), next_before_at: Number(r?.next_before_at || 0) };
       const changed = JSON.stringify(prev || null) !== JSON.stringify(next);
       const prunedOpt = reconcileOptimisticPrompts(sk, inc);
       const tailId = String(inc.at(-1)?.id || ''), prevTail = lastTimelineTailByScope.get(sk) || '';
       if (tailId) lastTimelineTailByScope.set(sk, tailId);
-      const sc0 = root?.querySelector?.('.v5-agent-scroll'), wasNearBottom = !sc0 || (Number(sc0.scrollHeight || 0) - Number(sc0.scrollTop || 0) - Number(sc0.clientHeight || 0)) <= 160;
-      const shouldSnap = Boolean(tailId && tailId !== prevTail && (scrolledTimelineKey !== sk || wasNearBottom));
+      const sc0 = root?.querySelector?.('.v5-agent-scroll'), wasNearBottom = isNearBottom(sc0);
+      const shouldSnap = Boolean(tailId && (!prev || (tailId !== prevTail && (scrolledTimelineKey !== sk || wasNearBottom))));
       timelineByScope.set(sk, next);
       if (changed || prunedOpt) render(false);
       if (shouldSnap && filterScopeKey() === sk) scrollTimelineToLatest(true);
@@ -334,6 +351,7 @@ export function createCalmRailV5Controller(deps) {
     leaveCurrentTask();
     scrolledTimelineKey = '';
     const st = deps.getState?.() || {}, canon = canonicalProjectSlug(rawSlug, st.projects || []);
+    savedScrollByScope.delete(`project:${canon || 'general'}:prompts`);
     ui.projectSlug = canon; ui.projQuery = ''; ui.taskLimit = 60; ui.drawerOpen = false; ui.ctxMenu = null;
     if (isNamedProject(canon)) {
       const lead = deriveProjectLead(canon, st);
@@ -361,6 +379,7 @@ export function createCalmRailV5Controller(deps) {
     ui.route = 'agent'; ui.agentKey = k; ui.agentRepId = Number(a?.rep?.id || repId || 0);
     ui.agentTab = 'tasks';
     if (a) ui.projectSlug = a.projectSlug;
+    savedScrollByScope.delete(`${isNamedProject(ui.projectSlug) ? `project:${ui.projectSlug}` : `agent:${k}`}:prompts`);
     ui.agentTaskFilter = loadSavedTaskFilter(isNamedProject(ui.projectSlug) ? `project:${ui.projectSlug}` : `agent:${k}`, filterMem);
     ui.taskLimit = 60; ui.openSubId = subId || ''; ui.drawerOpen = false; ui.ctxMenu = null;
     setHash(buildHash());
@@ -397,6 +416,7 @@ export function createCalmRailV5Controller(deps) {
 
   const openTaskOverlay = (id, keepSnap = false, opts = null) => {
     const num = +id || 0; if (!num) return;
+    if (!ui.overlayTaskId) captureScrollState();
     collapseApprovalUi(opts?.fromApproval || '');
     const st = getState(), tasks = st.tasks || [], projs = st.projects || [];
     if (!keepSnap || !unreadNav.isActive()) unreadNav.open(num, tasks, projs, { preferredProjectSlug: ui.route === 'home' ? '' : (ui.projectSlug || getActiveProject()), preferredAgentKey: ui.route === 'agent' ? ui.agentKey : '' });
@@ -410,7 +430,7 @@ export function createCalmRailV5Controller(deps) {
     const targetId = unreadNav.step(delta, tasks, projs); if (!targetId) return false;
     const target = tasks.find(x => +x.id === targetId), tSlug = target ? canonicalProjectSlug(target.project, projs) : '', tKey = target && target.assignee !== 'owner' ? sessionGroupKey(target) : '';
     if (ui.route !== 'home' && target && ((tSlug !== ui.projectSlug) || (!isNamedProject(tSlug) && tKey && tKey !== ui.agentKey))) {
-      scrolledTimelineKey = '';
+      scrolledTimelineKey = ''; savedScrollByScope.delete(`${isNamedProject(tSlug) ? `project:${tSlug}` : `agent:${tKey}`}:prompts`);
       ui.projectSlug = tSlug; ui.agentKey = tKey; ui.agentRepId = targetId; ui.openSubId = ''; ui.taskLimit = 60; ui.route = 'agent'; ui.agentTab = 'tasks';
       if (isNamedProject(tSlug)) { const lead = deriveProjectLead(tSlug, st); ui.agentKey = lead.leadAgent?.key || tKey; ui.agentRepId = Number(lead.leadAgent?.rep?.id || targetId); ui.agentTaskFilter = loadSavedTaskFilter(`project:${tSlug}`, filterMem); }
       else if (tKey) ui.agentTaskFilter = loadSavedTaskFilter(`agent:${tKey}`, filterMem);
@@ -626,6 +646,7 @@ export function createCalmRailV5Controller(deps) {
       }
     };
     root.addEventListener('pointerdown', setAttachFrom, { passive: true });
+    root.addEventListener('scroll', e => { const t = e.target; if (!ui.overlayTaskId && (t?.classList?.contains?.('v5-agent-scroll') || t?.id === 'v5-main')) captureScrollState(t); }, true);
     const onHoverPrefetch = e => { const r = e.target?.closest?.('[data-v5-task-row],[data-v5-task]'); const id = +(r?.dataset?.v5TaskRow || r?.dataset?.v5Task || 0); if (id) prefetch([deps.byId?.().get(id) || id]); };
     root.addEventListener('pointerenter', onHoverPrefetch, true); root.addEventListener('focusin', onHoverPrefetch);
     root.addEventListener('auxclick', e => { rightPanel.handleAuxClick(e); });
@@ -822,7 +843,7 @@ export function createCalmRailV5Controller(deps) {
       else if (d.v5Task || d.v5TaskRow) return openTask(d.v5Task || d.v5TaskRow);
       else if (d.v5Apr) ui.openAprId = ui.openAprId === d.v5Apr ? '' : d.v5Apr;
       else if (d.v5Pfilt) { ui.projFilter = effectiveTaskFilter(d.v5Pfilt); saveTaskFilter(`project:${ui.projectSlug || 'general'}`, ui.projFilter, filterMem); ui.taskLimit = 60; prefetch(collectPrefetchTaskIds(findAgent()?.tasks || [], 8)); }
-      else if (d.v5Atfilt) { scrolledTimelineKey = ''; ui.agentTaskFilter = effectiveTaskFilter(d.v5Atfilt); saveTaskFilter(filterScopeKey(), ui.agentTaskFilter, filterMem); ui.taskLimit = 60; const a = findAgent(); prefetch(collectPrefetchTaskIds(a?.tasks || [], 8)); if (ui.agentTaskFilter === 'prompts') loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug, repId: a?.rep?.id || ui.agentRepId, force: false }); else { const sc = root?.querySelector?.('.v5-agent-scroll'); if (sc) sc.scrollTop = 0; } }
+      else if (d.v5Atfilt) { scrolledTimelineKey = ''; ui.agentTaskFilter = effectiveTaskFilter(d.v5Atfilt); savedScrollByScope.delete(scrollScopeKey()); saveTaskFilter(filterScopeKey(), ui.agentTaskFilter, filterMem); ui.taskLimit = 60; const a = findAgent(); prefetch(collectPrefetchTaskIds(a?.tasks || [], 8)); if (ui.agentTaskFilter === 'prompts') loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug, repId: a?.rep?.id || ui.agentRepId, force: false }); else { const sc = root?.querySelector?.('.v5-agent-scroll'); if (sc) sc.scrollTop = 0; } }
       else if (d.v5MarkAllRead) return doMarkAllRead(d.v5MarProj || '', +d.v5MarAgent || 0, d.v5MarkAllRead === 'all');
       else if (d.v5MoreReview) ui.showAllReview = !ui.showAllReview;
       else if (d.v5MoreTasks) ui.taskLimit = (Number(ui.taskLimit) || 60) + 60;
@@ -1065,14 +1086,14 @@ export function createCalmRailV5Controller(deps) {
     const rpProps = rightPanel.getRenderProps();
     const shellKey = ui.overlayTaskId > 0 ? `task-canvas:${ui.overlayTaskId}` : (ui.route === 'task' ? `task:${ui.taskId}` : ui.route === 'agent' ? `agent:${ui.agentKey}:${ui.projectSlug}` : `${ui.route}:${ui.projectSlug}:${ui.viewId}`);
     const overlayKey = `${ui.overlayTaskId}`;
-    const sameShell = shellKey === lastShellKey && Boolean(root.querySelector('.v5-shell'));
+    const sameShellKey = shellKey === lastShellKey, sameShell = sameShellKey && Boolean(root.querySelector('.v5-shell'));
     const sameOverlay = overlayKey === lastOverlayKey;
     const isFocusedComposerId = fid === 'v5-session-inp' || fid === 'v5-compose-inp' || fid === 'v5-lead-start-inp';
     const keepComposerLive = !force && sameShell && isFocusedComposerId && Boolean(root.querySelector('.v5-composer-dock, #v5-home-composer'));
     if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || isFocusedComposerId || ['v5-decision-inp', 'v5-sub-reply-inp', 'v5-new-session-prompt', 'v5-new-session-folder', 'v5-browser-url', 'v5-files-q', 'v5-file-find-inp', 'v5-file-line-inp', 'v5-term-inp', 'v5-qopen-inp'].includes(fid))) || ui.ctxMenu)) return;
     const ss = fid && !isCompFocus ? ae.selectionStart : 0, se = fid && !isCompFocus ? ae.selectionEnd : 0;
     const bgScrollEl = root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
-    const bgTop = bgScrollEl?.scrollTop || 0;
+    const bgTop = bgScrollEl?.scrollTop || 0, bgAtBottom = Boolean(bgScrollEl && isNearBottom(bgScrollEl));
     const ovScrollEl = root.querySelector('.v5-task-ov-body');
     const ovTop = ovScrollEl?.scrollTop || 0;
     const st = getState(), projOpts = { preferredProjectSlug: ui.projectSlug, preferredAgentKey: ui.agentKey }, projects = deriveProjects(st, projOpts), fProjects = projects.filter(p => p.hasFolder === true), sSessions = deriveStandaloneSessions(st), views = deriveViews(st);
@@ -1190,17 +1211,18 @@ export function createCalmRailV5Controller(deps) {
       nextHtml = nextHtml.replace(new RegExp(`<span class="[^"]*v5-inline-chip"[^>]*data-v5-chip-key="att:${idx}"[^>]*>[\\s\\S]*?data-v5-att-rm="${idx}"${tPat}[^>]*>×<\\/button><\\/span>`, 'g'), m => decorateAttChipHtml(m, it, idx, tgt, deps.esc));
     });
     const maybeScrollTimelineInitial = () => {
-      if (ui.route === 'agent' && !ui.overlayTaskId && effectiveTaskFilter(ui.agentTaskFilter) === 'prompts' && scrolledTimelineKey !== tlScopeKey && nextHtml.includes('v5-tl-group')) scrollTimelineToLatest(true);
+      if (!opts.preservePrepend && isPromptsView() && scrolledTimelineKey !== tlScopeKey && nextHtml.includes('v5-tl-group')) scrollTimelineToLatest(true);
     };
     if (!opts.overlayOnly && !(force && fid) && lastRenderedShellHtml && nextHtml === lastRenderedShellHtml && Boolean(root.innerHTML)) {
       lastShellKey = shellKey; lastOverlayKey = overlayKey;
       maybeScrollTimelineInitial();
       return;
     }
-    const patchInner = (cacheKey, curEl, nxtEl, { scrollHost = null, keepDetails = false } = {}) => {
+    const patchInner = (cacheKey, curEl, nxtEl, { scrollHost = null, keepDetails = false, pinBottom = false } = {}) => {
       if (!curEl || !nxtEl) return false;
       const html = nxtEl.innerHTML;
       if (patchCache.get(cacheKey) === html) return false;
+      const wasAtBottom = Boolean(pinBottom && scrollHost && isNearBottom(scrollHost));
       const savedScroll = scrollHost ? scrollHost.scrollTop : 0;
       const openIdx = keepDetails && curEl.querySelectorAll
         ? [...curEl.querySelectorAll('details')].map((el, i) => (el.open ? i : -1)).filter(i => i >= 0)
@@ -1211,7 +1233,10 @@ export function createCalmRailV5Controller(deps) {
         const nextDets = curEl.querySelectorAll('details');
         for (const i of openIdx) if (nextDets[i]) nextDets[i].open = true;
       }
-      if (scrollHost && savedScroll > 0 && Math.abs(scrollHost.scrollTop - savedScroll) > 1) scrollHost.scrollTop = savedScroll;
+      if (scrollHost) {
+        if (wasAtBottom) { scrollHost.scrollTop = scrollHost.scrollHeight; captureScrollState(scrollHost); }
+        else if (savedScroll > 0 && Math.abs(scrollHost.scrollTop - savedScroll) > 1) scrollHost.scrollTop = savedScroll;
+      }
       return true;
     };
     const canTemplate = typeof document.createElement === 'function';
@@ -1268,9 +1293,13 @@ export function createCalmRailV5Controller(deps) {
       patchInner('sub-bar', root.querySelector('.v5-sub-bar'), tpl.content.querySelector('.v5-sub-bar'));
       const curAgentScroll = root.querySelector('.v5-agent-scroll'), nxtAgentScroll = tpl.content.querySelector('.v5-agent-scroll');
       if (curAgentScroll && nxtAgentScroll) {
+        const pinPrompts = isPromptsView() && !opts.preservePrepend, wasPinnedBottom = pinPrompts && isNearBottom(curAgentScroll);
         const curCanvas = curAgentScroll.querySelector('.v5-canvas, .v5-canvas-wide'), nxtCanvas = nxtAgentScroll.querySelector('.v5-canvas, .v5-canvas-wide');
-        if (curCanvas && nxtCanvas && curCanvas.className === nxtCanvas.className) { if (patchCache.get('bg-canvas') !== nxtCanvas.innerHTML && patchTimelineListInPlace(curCanvas, nxtCanvas)) patchCache.set('bg-canvas', nxtCanvas.innerHTML); else patchInner('bg-canvas', curCanvas, nxtCanvas, { scrollHost: curAgentScroll, keepDetails: true }); }
-        else patchInner('bg-scroll', curAgentScroll, nxtAgentScroll, { scrollHost: curAgentScroll, keepDetails: true });
+        if (curCanvas && nxtCanvas && curCanvas.className === nxtCanvas.className) {
+          if (patchCache.get('bg-canvas') !== nxtCanvas.innerHTML && patchTimelineListInPlace(curCanvas, nxtCanvas)) { patchCache.set('bg-canvas', nxtCanvas.innerHTML); if (wasPinnedBottom) { curAgentScroll.scrollTop = curAgentScroll.scrollHeight; captureScrollState(curAgentScroll); } }
+          else patchInner('bg-canvas', curCanvas, nxtCanvas, { scrollHost: curAgentScroll, keepDetails: true, pinBottom: pinPrompts });
+        }
+        else patchInner('bg-scroll', curAgentScroll, nxtAgentScroll, { scrollHost: curAgentScroll, keepDetails: true, pinBottom: pinPrompts });
         const curDock = root.querySelector('.v5-shell .v5-composer-dock'), nxtDock = tpl.content.querySelector('.v5-shell .v5-composer-dock');
         const bgFocused = Boolean(curDock && ['v5-session-inp', 'v5-lead-start-inp', 'v5-compose-inp'].includes(fid) && curDock.contains?.(ae));
         if (curDock && nxtDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtDock.outerHTML) { curDock.outerHTML = nxtDock.outerHTML; patchCache.set('bg-dock', nxtDock.outerHTML); } else if (bgFocused) syncChips(curDock, nxtDock, 'bg-dock', true); }
@@ -1345,7 +1374,20 @@ export function createCalmRailV5Controller(deps) {
       patchCache.set('ov-body', root.querySelector('.v5-task-ov-inner')?.innerHTML ?? root.querySelector('.v5-task-ov-body')?.innerHTML ?? '');
     }
     const nextBg = root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
-    if (nextBg && sameShell) nextBg.scrollTop = bgTop;
+    if (nextBg && !opts.preservePrepend) {
+      const pin = isPromptsView();
+      if (sameShellKey) nextBg.scrollTop = pin && bgAtBottom ? nextBg.scrollHeight : bgTop;
+      else if (!ui.overlayTaskId) {
+        const sk = scrollScopeKey(), saved = savedScrollByScope.get(sk);
+        if (saved) {
+          savedScrollByScope.delete(sk);
+          const toBottom = pin && saved.atBottom;
+          nextBg.scrollTop = toBottom ? nextBg.scrollHeight : saved.top;
+          if (pin) scrolledTimelineKey = tlScopeKey;
+          if (toBottom) scrollTimelineToLatest(true);
+        } else if (pin && nextHtml.includes('v5-tl-group')) scrolledTimelineKey = '';
+      }
+    }
     const nextOv = root.querySelector('.v5-task-ov-body');
     if (nextOv && sameOverlay) nextOv.scrollTop = ovTop;
     maybeScrollTimelineInitial();
@@ -1369,7 +1411,7 @@ export function createCalmRailV5Controller(deps) {
       const nextF = TASK_FILTER_IDS[filterShortcutIndex(e)];
       e.preventDefault(); e.stopPropagation?.();
       if (ui.route === 'project') { ui.projFilter = nextF; saveTaskFilter(`project:${ui.projectSlug || 'general'}`, nextF, filterMem); }
-      else { scrolledTimelineKey = ''; ui.agentTaskFilter = nextF; saveTaskFilter(filterScopeKey(), nextF, filterMem); if (nextF === 'prompts') loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug, repId: findAgent()?.rep?.id || ui.agentRepId, force: false }); else { const sc = root?.querySelector?.('.v5-agent-scroll'); if (sc) sc.scrollTop = 0; } }
+      else { scrolledTimelineKey = ''; ui.agentTaskFilter = nextF; savedScrollByScope.delete(scrollScopeKey()); saveTaskFilter(filterScopeKey(), nextF, filterMem); if (nextF === 'prompts') loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug, repId: findAgent()?.rep?.id || ui.agentRepId, force: false }); else { const sc = root?.querySelector?.('.v5-agent-scroll'); if (sc) sc.scrollTop = 0; } }
       ui.taskLimit = 60; render(true);
     }
     else if (e.key === 'Escape') {

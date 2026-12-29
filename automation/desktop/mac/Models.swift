@@ -1041,60 +1041,9 @@ extension ChatEntry {
         return segs.count >= 2 ? "\(segs[segs.count - 2])/\(segs[segs.count - 1])" : (segs.last ?? path)
     }
 
-    nonisolated static func synthesizeUnifiedDiff(path: String, args: [String: Any]) -> String {
-        if let raw = (args["diff"] as? String ?? args["patch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty { return raw }
-        let hdr = path.isEmpty ? "file" : path
-        func hunks(old: String, neu: String) -> [String] {
-            var out: [String] = []
-            let oldLines = old.isEmpty ? [] : old.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            let newLines = neu.isEmpty ? [] : neu.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            guard !oldLines.isEmpty || !newLines.isEmpty else { return [] }
-            out.append("@@ -1,\(oldLines.count) +1,\(newLines.count) @@")
-            out.append(contentsOf: oldLines.map { "-\($0)" }); out.append(contentsOf: newLines.map { "+\($0)" })
-            return out
-        }
-        var body: [String] = []
-        if let edits = (args["Edits"] ?? args["edits"]) as? [[String: Any]] {
-            for e in edits {
-                let o = (e["Target"] as? String ?? e["old_string"] as? String ?? ""), n = (e["Replacement"] as? String ?? e["new_string"] as? String ?? "")
-                body.append(contentsOf: hunks(old: o, neu: n))
-            }
-        } else {
-            let o = (args["Target"] as? String ?? args["old_string"] as? String ?? args["TargetContent"] as? String ?? "")
-            let n = (args["Replacement"] as? String ?? args["new_string"] as? String ?? args["ReplacementContent"] as? String ?? args["Content"] as? String ?? args["content"] as? String ?? "")
-            body.append(contentsOf: hunks(old: o, neu: n))
-        }
-        return body.isEmpty ? "" : (["--- a/\(hdr)", "+++ b/\(hdr)"] + body).joined(separator: "\n")
-    }
-
-    nonisolated static func diffCounts(fromDiff diff: String) -> (Int, Int) {
-        var a = 0, r = 0
-        for line in diff.components(separatedBy: "\n") {
-            if line.hasPrefix("+") && !line.hasPrefix("+++") { a += 1 }
-            else if line.hasPrefix("-") && !line.hasPrefix("---") { r += 1 }
-        }
-        return (a, r)
-    }
-
-    nonisolated private static func countDiffLines(_ args: [String: Any]) -> (Int, Int) {
-        let countLines: (Any?) -> Int = { raw in
-            guard let s = raw as? String, !s.isEmpty else { return 0 }
-            return s.components(separatedBy: "\n").count
-        }
-        if let a = (args["added"] as? NSNumber)?.intValue, let r = (args["removed"] as? NSNumber)?.intValue, (a > 0 || r > 0) {
-            return (a, r)
-        }
-        if let edits = (args["Edits"] ?? args["edits"]) as? [[String: Any]] {
-            return edits.reduce((0, 0)) { acc, e in
-                let old = max(countLines(e["Target"]), countLines(e["old_string"]))
-                let neu = max(countLines(e["Replacement"]), countLines(e["new_string"]))
-                return (acc.0 + neu, acc.1 + old)
-            }
-        }
-        let old = max(countLines(args["Target"]), max(countLines(args["old_string"]), countLines(args["TargetContent"])))
-        let neu = max(countLines(args["Replacement"]), max(countLines(args["new_string"]), max(countLines(args["ReplacementContent"]), max(countLines(args["Content"]), countLines(args["content"])))))
-        return (neu, old)
-    }
+    nonisolated static func synthesizeUnifiedDiff(path: String, args: [String: Any]) -> String { TraceCraftHelpers.extractEditDiff(path: path, args: args).diff }
+    nonisolated static func diffCounts(fromDiff diff: String) -> (Int, Int) { TraceCraftHelpers.countDiffLines(diff) }
+    nonisolated private static func countDiffLines(_ args: [String: Any]) -> (Int, Int) { let r = TraceCraftHelpers.extractEditDiff(path: "", args: args); return (r.added, r.removed) }
 
     nonisolated private static func cleanArgLines(_ args: [String: Any], omit: Set<String> = []) -> String {
         args.keys.sorted().compactMap { k -> String? in
@@ -1129,27 +1078,22 @@ extension ChatEntry {
                     }
                     let paths = changes.compactMap { $0["path"] as? String }.filter { !$0.isEmpty }
                     let more = changes.count > 4 ? " (+\(changes.count - 4) more)" : ""
-                    let add = changes.reduce(0) { $0 + (($1["added"] as? NSNumber)?.intValue ?? 0) }
-                    let rem = changes.reduce(0) { $0 + (($1["removed"] as? NSNumber)?.intValue ?? 0) }
-                    let diff = changes.compactMap { $0["diff"] as? String }.filter { !$0.isEmpty }.joined(separator: "\n")
-                    let dc = (add == 0 && rem == 0 && !diff.isEmpty) ? diffCounts(fromDiff: diff) : (add, rem)
-                    return (ChatEntry(id: id, who: "tool", text: labels.joined(separator: ", ") + more, detail: paths.joined(separator: "\n"), stepKind: "edit", stepInput: paths.joined(separator: "\n"), stepAdded: dc.0, stepRemoved: dc.1, stepDiff: diff), v["id"].map { "\($0)" })
+                    let ex = TraceCraftHelpers.extractEditDiff(path: paths.first ?? "", args: v, output: str(v, ["output"]))
+                    return (ChatEntry(id: id, who: "tool", text: labels.joined(separator: ", ") + more, detail: paths.joined(separator: "\n"), stepKind: "edit", stepInput: paths.joined(separator: "\n"), stepAdded: ex.added, stepRemoved: ex.removed, stepDiff: ex.diff), v["id"].map { "\($0)" })
                 }
-                let p = str(v, ["path", "file_path", "Path"])
+                let p = TraceCraftHelpers.extractEditPath(from: v)
                 if !p.isEmpty {
-                    let kind = str(v, ["kind"]).lowercased()
-                    let verb = (kind == "create" || kind == "add") ? "Created" : "Edited"
-                    let diff = str(v, ["diff", "patch"])
-                    var (add, rem) = countDiffLines(v)
-                    if add == 0 && rem == 0 && !diff.isEmpty { (add, rem) = diffCounts(fromDiff: diff) }
+                    let kind = str(v, ["kind"]).lowercased(), verb = (kind == "create" || kind == "add") ? "Created" : "Edited"
                     let fOut = String(str(v, ["output"]).prefix(12000))
-                    return (ChatEntry(id: id, who: "tool", text: "\(verb) \(shortTail(p))", detail: [p, fOut].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepInput: p, stepOutput: fOut, stepAdded: add, stepRemoved: rem, stepDiff: diff), nil)
+                    let ex = TraceCraftHelpers.extractEditDiff(path: p, args: v, fallback: v["arguments"] as? [String: Any], output: fOut, isCreate: kind == "create" || kind == "add")
+                    return (ChatEntry(id: id, who: "tool", text: "\(verb) \(shortTail(p))", detail: [p, fOut].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepInput: p, stepOutput: fOut, stepAdded: ex.added, stepRemoved: ex.removed, stepDiff: ex.diff), nil)
                 }
             }
             let first = String(text.split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if first.isEmpty { return nil }
+            let oc = TraceCraftHelpers.parseOutputCounts(text)
             let lbl = (first.hasPrefix("/") || first.hasPrefix("~")) ? "Edited \(shortTail(first))" : String(first.prefix(130))
-            return (ChatEntry(id: id, who: "tool", text: lbl, detail: first, stepKind: "edit", stepInput: first), nil)
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: first, stepKind: "edit", stepInput: first, stepAdded: oc.0, stepRemoved: oc.1), nil)
         }
         if who == "subagent" {
             let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
@@ -1173,19 +1117,19 @@ extension ChatEntry {
         }
         let name = str(v, ["tool", "command", "type"])
         let low = name.lowercased()
-        let args = (v["arguments"] as? [String: Any]) ?? [:]
+        let rawArgs = v["arguments"] ?? v["args"] ?? v["parameters"]
+        let args: [String: Any] = (rawArgs as? [String: Any]) ?? (rawArgs as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] } ?? [:]
         let status = str(v, ["status"])
         let badge = status == "failed" ? "failed" : status == "inProgress" ? "running" : ""
         let outText = String(str(v, ["output"]).prefix(12000))
         let key = v["id"].map { "\($0)" }
-        if ["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "edit", "write"].contains(low) {
-            let p = str(args, ["Path", "path", "file_path", "TargetFile"])
-            let diff = synthesizeUnifiedDiff(path: p, args: v["diff"] != nil ? v : args)
-            var (add, rem) = countDiffLines(v["added"] != nil ? v : args)
-            if add == 0 && rem == 0 && !diff.isEmpty { (add, rem) = diffCounts(fromDiff: diff) }
-            let verb = low.hasPrefix("write") ? "Wrote" : "Edited"
+        if who == "edit" || TraceCraftHelpers.isEditTool(name) {
+            let p = TraceCraftHelpers.extractEditPath(from: args, fallback: v)
+            let isCreate = low.hasPrefix("write") || low.hasSuffix("_put_file") || low == "create_file"
+            let ex = TraceCraftHelpers.extractEditDiff(path: p, args: args, fallback: v, output: outText, isCreate: isCreate)
+            let verb = isCreate ? "Wrote" : (low == "apply_patch" ? "Patched" : "Edited")
             let lbl = p.isEmpty ? "\(verb) file" : "\(verb) \(shortTail(p))"
-            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [p, outText].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepBadge: badge, stepInput: p, stepOutput: outText, stepAdded: add, stepRemoved: rem, stepDiff: diff), key)
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [p, outText].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepBadge: badge, stepInput: p, stepOutput: outText, stepAdded: ex.added, stepRemoved: ex.removed, stepDiff: ex.diff), key)
         }
         if ["read_file", "view_file", "read", "grep_search", "grep", "find_by_name", "glob", "list_dir", "search_web"].contains(low) {
             let target = str(args, ["Path", "path", "target", "query", "Query", "Pattern", "pattern", "SearchPath"])

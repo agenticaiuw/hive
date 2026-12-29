@@ -2,7 +2,7 @@
 // @synthesis: pure task-centric Prompt Timeline — removed Lead prose reply rendering so items show only Owner prompt -> Derived tasks -> Collapsible trace.
 import { isNeedsError, renderOwnerMessagePartsHtml, dedupeClarificationText } from './chat.js';
 import { cleanLabel, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, isTaskInProgress, activeBackingSubagent, waitingBlockerLabel, taskStatusIconHtml, formatTaskDurationCompact, statusIconHtml, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, fileTypeIconSvg } from './calm-rail-v5-model.js';
-import { renderAnsiAndFileLinksHtml, summarizeStepGroup, formatThoughtSummary, parseFileLineTarget } from './trace-craft.js';
+import { renderAnsiAndFileLinksHtml, summarizeStepGroup, formatThoughtSummary, parseFileLineTarget, extractEditStepDiff, isEditToolName } from './trace-craft.js';
 
 const ico = (b, sz = 13, sw = 1.8) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const CHEV_R = ico('<polyline points="9 18 15 12 9 6"/>'), CHEV_D = ico('<polyline points="6 9 12 15 18 9"/>');
@@ -113,7 +113,6 @@ export function extractStepFileInfo(step) {
   return m && isFile(m[2]) ? { filePath: m[2].replace(/[.,;:)]+$/, ''), verb: m[1].toLowerCase() } : { filePath: '', verb: '' };
 }
 
-const countDiffLines = d => { let added = 0, removed = 0; for (const l of String(d || '').split('\n')) { if (l.startsWith('+') && !l.startsWith('+++')) added++; else if (l.startsWith('-') && !l.startsWith('---')) removed++; } return { added, removed }; };
 const EDIT_VERB_RE = /^(?:edit(?:ed)?|write|wrote|patch(?:ed)?|create[d]?|update[d]?|modif(?:y|ied))$/i;
 function normalizeStep(raw, idx) {
   if (typeof raw === 'string') return { id: `s-${idx}`, label: raw.trim(), kind: 'tool', status: 'done', filePath: '', verb: '', added: 0, removed: 0, diff: '', durationMs: 0, output: '', detail: '' };
@@ -122,15 +121,13 @@ function normalizeStep(raw, idx) {
   const src = parsed && typeof parsed === 'object' ? { ...raw, ...parsed } : raw, args = src.arguments && typeof src.arguments === 'object' ? src.arguments : (src.args && typeof src.args === 'object' ? src.args : null);
   let cmd = String(src.command || args?.command || args?.CommandLine || '').trim(), output = String(src.output || '').trim();
   if (!cmd && src.who === 'command' && typeof src.text === 'string') { const lines = src.text.replace(/\r\n/g, '\n').split('\n'); cmd = lines[0].trim(); if (!output && lines.length > 1) output = lines.slice(1).join('\n').trim(); }
-  const tool = String(src.tool || src.name || src.kind || '').trim(), fi = extractStepFileInfo({ ...src, arguments: args }), firstCh = Array.isArray(src.changes) && src.changes.length ? src.changes[0] : null;
-  const rawDiff = String(src.diff || firstCh?.diff || args?.diff || args?.patch || '').trim();
-  const chAdd = Array.isArray(src.changes) ? src.changes.reduce((n, c) => n + Math.max(0, Number(c?.added || 0)), 0) : 0, chRem = Array.isArray(src.changes) ? src.changes.reduce((n, c) => n + Math.max(0, Number(c?.removed || 0)), 0) : 0;
-  let added = Math.max(0, Number(src.added || 0)) || chAdd, removed = Math.max(0, Number(src.removed || 0)) || chRem;
-  if (!added && !removed && rawDiff) ({ added, removed } = countDiffLines(rawDiff));
-  const ln = Number(src.line || args?.line || args?.StartLine || 0), openTarget = fi.filePath && ln > 0 && !/#L\d+|:\d+$/.test(fi.filePath) ? `${fi.filePath}#L${ln}` : fi.filePath;
-  const label = String(src.label || (cmd ? `exec ${cmd}` : (fi.filePath ? `${fi.verb} ${fi.filePath}` : (tool && args ? `${tool} ${JSON.stringify(args)}` : (src.text || tool || 'Step'))))).trim();
+  const tool = String(src.tool || src.name || src.kind || '').trim(), fi = extractStepFileInfo({ ...src, arguments: args });
+  const isEdit = src.who === 'files' || src.who === 'edit' || isEditToolName(tool) || EDIT_VERB_RE.test(fi.verb || '');
+  const ex = isEdit ? extractEditStepDiff(fi.filePath, args || src, src, { output, isCreate: /^(?:write|create)/i.test(tool || fi.verb || '') }) : { path: fi.filePath, diff: '', added: 0, removed: 0 };
+  const fp = fi.filePath || ex.path, ln = Number(src.line || args?.line || args?.StartLine || 0), openTarget = fp && ln > 0 && !/#L\d+|:\d+$/.test(fp) ? `${fp}#L${ln}` : fp;
+  const label = String(src.label || (cmd ? `exec ${cmd}` : (fp ? `${fi.verb || (isEdit ? 'edit' : 'file')} ${fp}` : (tool && args ? `${tool} ${JSON.stringify(args)}` : (src.text || tool || 'Step'))))).trim();
   if (!label || /^(?:end_turn|__end__|ui|set_view_state)$/i.test(tool)) return null;
-  return { id: String(src.id || `s-${idx}`), label, kind: cmd ? 'cmd' : (fi.filePath ? 'file' : (tool || 'tool')), status: String(src.status || (src.who === 'error' ? 'error' : (src.running ? 'working' : 'done'))).toLowerCase(), filePath: openTarget, verb: fi.verb, added, removed, diff: rawDiff, durationMs: Math.max(0, Number(src.duration_ms || src.durationMs || 0)), output, detail: String(src.detail || '').trim() };
+  return { id: String(src.id || `s-${idx}`), label, kind: cmd ? 'cmd' : (fp ? 'file' : (tool || 'tool')), status: String(src.status || (src.who === 'error' ? 'error' : (src.running ? 'working' : 'done'))).toLowerCase(), filePath: openTarget, verb: fi.verb || (isEdit ? 'edit' : ''), added: ex.added, removed: ex.removed, diff: ex.diff, durationMs: Math.max(0, Number(src.duration_ms || src.durationMs || 0)), output, detail: String(src.detail || '').trim() };
 }
 
 const canonSubId = (id, tid = 0) => Number(tid || 0) > 0 ? `task:${Number(tid)}` : (String(id || '').trim().match(/^(?:task[-:])?(\d+)$/i) ? `task:${Number(RegExp.$1)}` : String(id || '').trim());

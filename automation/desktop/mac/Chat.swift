@@ -1031,8 +1031,9 @@ struct StepsView: View {
     private func icon(for kind: String) -> String {
         ["edit": "pencil", "read": "doc.text", "cmd": "terminal", "agent": "arrow.turn.up.right", "subagent": "person.2", "task": "checklist", "browser": "globe"][kind] ?? "wrench"
     }
-    private func openFile(_ p: String) {
-        if IdeStore.shared.openFileTab(path: p, projectSlug: projectSlug, baseDir: baseDir) == nil { IdeStore.shared.openHiveTarget(p, projectSlug: projectSlug, baseDir: baseDir) }
+    private func openFile(_ p: String, diff: String = "", isEdit: Bool = false) {
+        let clean = diff.trimmingCharacters(in: .whitespacesAndNewlines)
+        if IdeStore.shared.openFileTab(path: p, projectSlug: projectSlug, baseDir: baseDir, inlineDiff: clean.isEmpty ? nil : clean, preferDiff: isEdit) == nil { IdeStore.shared.openHiveTarget(p, projectSlug: projectSlug, baseDir: baseDir) }
     }
     private func displayOutput(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), low = t.lowercased()
@@ -1069,14 +1070,14 @@ struct StepsView: View {
         let fp = TraceCraftHelpers.stepFilePath(for: step)
         HStack(spacing: 6) {
             if let fp {
-                Button { openFile(fp) } label: { HStack(spacing: 5) { FileTypeIcon(path: fp, size: 12); Text(step.text).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1) }.contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Open \(fp)")
+                Button { openFile(fp, diff: step.stepDiff, isEdit: step.stepKind == "edit") } label: { HStack(spacing: 5) { FileTypeIcon(path: fp, size: 12); Text(step.text).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1) }.contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Open \(fp)")
             } else {
                 Button { if expandable { toggle() } } label: {
                     HStack(spacing: 6) { Image(systemName: icon(for: step.stepKind)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Ink.muted); Text(step.text).font(step.stepKind == "cmd" ? mono(11.5) : inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1) }.contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).disabled(!expandable)
             }
-            if step.stepAdded > 0 { Text("+\(step.stepAdded)").font(mono(11)).foregroundStyle(Ink.good) }
-            if step.stepRemoved > 0 { Text("-\(step.stepRemoved)").font(mono(11)).foregroundStyle(Ink.alert) }
+            if step.stepAdded > 0 { Text("+\(step.stepAdded)").font(mono(11)).foregroundStyle(Ink.good).fixedSize() }
+            if step.stepRemoved > 0 { Text("-\(step.stepRemoved)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
             if !step.stepBadge.isEmpty { let err = step.stepBadge == "failed" || step.stepBadge == "error"; Tag(text: step.stepBadge, color: err ? Ink.alert : Ink.honey, fill: err ? Ink.alertBg : Ink.honeyBg).fixedSize() }
             Spacer(minLength: 0)
             if expandable && fp != nil {
@@ -1091,7 +1092,7 @@ struct StepsView: View {
                     Text(step.stepKind == "agent" ? "Sent input" : (step.stepKind == "subagent" ? "Brief" : (step.stepKind == "task" ? "Tasks" : "Input"))).font(inter(10.5, .semibold)).foregroundStyle(Ink.faint)
                     if step.stepKind == "edit" || step.stepKind == "read" {
                         let paths = step.stepInput.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                        ForEach(Array(paths.enumerated()), id: \.offset) { _, p in Button { openFile(p) } label: { Text(p).font(mono(11.5)).foregroundStyle(Ink.link).underline().lineLimit(1).truncationMode(.middle) }.buttonStyle(HandPlain()).handCursor().help("Open \(p)") }
+                        ForEach(Array(paths.enumerated()), id: \.offset) { _, p in Button { openFile(p, diff: step.stepDiff, isEdit: step.stepKind == "edit") } label: { Text(p).font(mono(11.5)).foregroundStyle(Ink.link).underline().lineLimit(1).truncationMode(.middle) }.buttonStyle(HandPlain()).handCursor().help("Open \(p)") }
                     } else {
                         Text(step.stepInput).font(["agent", "subagent", "task"].contains(step.stepKind) ? inter(12) : mono(11.5)).foregroundStyle(Ink.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }

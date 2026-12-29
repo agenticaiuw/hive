@@ -117,4 +117,33 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     host.querySelector<HTMLButtonElement>('[data-task-row="10"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 50 }));
     expect(menus[0]).toMatchObject({ taskId: 10, isUnread: true }); unmount(tl);
   });
+
+  it('extracts and renders +added/-removed line counts on Subagent edited file rows and opens inline diff on click', async () => {
+    const subRows = [
+      { id: 1, at: 1000, who: 'tool-item', text: JSON.stringify({ id: 'e1', tool: 'edit_file', status: 'completed', arguments: { Path: 'output/build_demo.py', Target: 'old1\nold2', Replacement: 'new1\nnew2\nnew3' } }) },
+      { id: 2, at: 1010, who: 'tool', text: JSON.stringify({ tool: 'edit_file', arguments: { Path: 'output/edits.py', Edits: [{ Target: 'a', Replacement: 'b\nc' }] } }) },
+      { id: 3, at: 1020, who: 'tool-item', text: JSON.stringify({ tool: 'write_file', arguments: { Path: 'output/created.py', Content: 'x\ny\nz\n' } }) },
+      { id: 4, at: 1030, who: 'files', text: JSON.stringify({ path: 'output/patched.py', diff: '@@ -1,2 +1 @@\n-d1\n-d2\n+a1\n' }) },
+    ];
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ log: subRows, cursor: 4 }), { status: 200 }));
+    const rp = createRightPanelStore(localStorage); rp.openSubagents('alpha');
+    const opened: Array<{ path: string; diff?: string }> = [], host = document.createElement('div'); document.body.appendChild(host);
+    const panel = mount(RightPanel, { target: host, props: { projectSlug: 'alpha', panel: rp.getState('alpha'), subagents: [{ id: 'sub-1', task_id: 77, name: 'Build Demo', status: 'working' }], devMode: false, onnewtab: vi.fn(), onactivate: vi.fn(), onclose: vi.fn(), onresize: vi.fn(), onlaunch: vi.fn(), onopenfile: (o: { path: string; diff?: string }) => opened.push(o), onfocussubagent: vi.fn(), onquote: vi.fn() } });
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-rp-subagents] .flat-row')!.click();
+    await new Promise((r) => setTimeout(r, 0)); flushSync();
+    const row1 = host.querySelector<HTMLButtonElement>('[data-step-id="1"]')!;
+    expect(row1.textContent).toContain('output/build_demo.py');
+    expect(row1.querySelector('.diff-add')?.textContent).toBe('+3');
+    expect(row1.querySelector('.diff-del')?.textContent).toBe('-2');
+    expect(host.querySelector('[data-step-id="2"] .diff-add')?.textContent).toBe('+2');
+    expect(host.querySelector('[data-step-id="2"] .diff-del')?.textContent).toBe('-1');
+    expect(host.querySelector('[data-step-id="3"] .diff-add')?.textContent).toBe('+3');
+    expect(host.querySelector('[data-step-id="4"] .diff-add')?.textContent).toBe('+1');
+    expect(host.querySelector('[data-step-id="4"] .diff-del')?.textContent).toBe('-2');
+    row1.click();
+    expect(opened[0]?.path).toBe('output/build_demo.py');
+    expect(opened[0]?.diff).toContain('+new3');
+    unmount(panel);
+  });
 });

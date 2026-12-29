@@ -1363,7 +1363,7 @@ final class IdeStore: ObservableObject {
             var text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             if ["agent", "done", "needs you", "worker", "hive"].contains(who) { text = stripTrailingEndTurn(text) }
             if text.isEmpty { continue }
-            if !who.hasPrefix("owner") && who != "influence" && who != "session input" && !["tool-item", "tool", "gate", "image", "command", "subagent", "files"].contains(who) {
+            if !who.hasPrefix("owner") && who != "influence" && who != "session input" && !["tool-item", "tool", "gate", "image", "command", "subagent", "files", "edit"].contains(who) {
                 if isRawJSONPayload(text) || (text.hasPrefix("{") && summary(text).isEmpty) { continue }
             }
             if who == "agent", let prev = out.last, prev.who == "agent", prev.text == text { continue }
@@ -1378,7 +1378,7 @@ final class IdeStore: ObservableObject {
                 }
                 continue
             }
-            guard ["tool-item", "tool", "gate", "command", "subagent", "files"].contains(who) else {
+            guard ["tool-item", "tool", "gate", "command", "subagent", "files", "edit"].contains(who) else {
                 var e = ChatEntry(id: rowId, who: who, text: text, originTask: row["task_id"] as? Int ?? 0, truncated: row["truncated"] as? Bool ?? false, at: (row["at"] as? NSNumber)?.int64Value ?? 0, delivery: row["delivery"] as? String ?? "", needsKind: (row["needs_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                 if e.inputLabel != nil { e.text = raw }
                 if !inTask, let tid = row["task_id"] as? Int, tid > 0 {
@@ -1394,8 +1394,8 @@ final class IdeStore: ObservableObject {
             if isRawJSONPayload(step.text) || (step.text.hasPrefix("{") && summary(step.text).isEmpty) { continue }
             if let key = parsed.key {
                 if let at = calls[key] {
-                    let prevId = out[at].id
-                    step = ChatEntry(id: prevId, who: step.who, text: step.text, task: step.task, tag: step.tag, detail: step.detail, stepKind: step.stepKind, stepBadge: step.stepBadge, stepInput: step.stepInput, stepOutput: step.stepOutput, stepAdded: step.stepAdded, stepRemoved: step.stepRemoved, originTask: step.originTask, truncated: step.truncated, at: step.at)
+                    let prev = out[at]
+                    step = ChatEntry(id: prev.id, who: step.who, text: step.text.isEmpty ? prev.text : step.text, task: step.task, tag: step.tag, detail: step.detail.isEmpty ? prev.detail : step.detail, stepKind: step.stepKind.isEmpty ? prev.stepKind : step.stepKind, stepBadge: step.stepBadge, stepInput: step.stepInput.isEmpty ? prev.stepInput : step.stepInput, stepOutput: step.stepOutput.isEmpty ? prev.stepOutput : step.stepOutput, stepAdded: max(prev.stepAdded, step.stepAdded), stepRemoved: max(prev.stepRemoved, step.stepRemoved), stepDiff: step.stepDiff.isEmpty ? prev.stepDiff : step.stepDiff, originTask: step.originTask, truncated: step.truncated, at: max(prev.at, step.at))
                     out[at] = step
                     continue
                 }

@@ -51,7 +51,7 @@
 <div id="outcome-pick-box" aria-hidden="true"></div><div id="outcome-pick-tag" aria-hidden="true"></div>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js'), import('./calm-rail-v5.js')]).then(([{ stripTrailingEndTurn, sessionContent, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, createImageLightboxController, foldLogBlocks, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, stepInfo, normalizeMemoryFacts, vaultSectionHtml, clarifyNeedsHtml, isNeedsError, clarifyKey, hasPendingApprovalFor, findProjectMeta, createOptimisticReadGuard, decorateTaskWorkspaceHtml, influenceMsgHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, showQuoteDialog, showGenerateMacAppDialog, createReadAloudController, showConfirmOverlay, showTtsDownloadPrompt, resolveHiveTarget, createFileViewerController }, { createCalmRailV5Controller, activeBackingSubagent, bindStructuredReviewHandlers, hasStructuredReviewFields, createOptimisticWaitingGuard, renderThoughtDisclosureHtml, syncMobileComposerAttrs, syncVisualViewport, shouldCollapseSubagentPrompt, renderSubagentPromptDisclosureHtml }]) => {
+Promise.all([import('./chat.js'), import('./panels.js'), import('./calm-rail-v5.js')]).then(([{ stripTrailingEndTurn, sessionContent, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, createImageLightboxController, foldLogBlocks, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, stepInfo, normalizeMemoryFacts, vaultSectionHtml, clarifyNeedsHtml, isNeedsError, clarifyKey, hasPendingApprovalFor, findProjectMeta, createOptimisticReadGuard, decorateTaskWorkspaceHtml, influenceMsgHtml }, { stepGroupHtml, formatMsgTime, approvalsHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, showQuoteDialog, showGenerateMacAppDialog, createReadAloudController, showConfirmOverlay, showTtsDownloadPrompt, resolveHiveTarget, createFileViewerController }, { createCalmRailV5Controller, activeBackingSubagent, bindStructuredReviewHandlers, hasStructuredReviewFields, createOptimisticWaitingGuard, renderThoughtDisclosureHtml, syncMobileComposerAttrs, syncVisualViewport, shouldCollapseSubagentPrompt, renderSubagentPromptDisclosureHtml }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator', 'orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
@@ -175,10 +175,8 @@ const note = msg => { const m = String(msg || '').trim(); if (m && typeof consol
 function message(r, sources, inSession = true) {
   if (r.thinking) return renderThoughtDisclosureHtml(r, esc);
   if (r.steps) {
-    const single = r.steps.length === 1, s0 = r.steps[0], stepProj = String(byId.get(r.task_id)?.project || (typeof v5 !== 'undefined' && v5?.isActive?.() ? v5.getActiveProject?.() : '') || '').trim(), stepOpts = stepProj ? { project: stepProj } : {};
-    if (single && !s0.detail && !s0.input && !s0.output) return stepRowHtml(s0, false, esc, stepOpts);
-    const body = r.steps.map(s => stepRowHtml(s, single, esc, stepOpts)).join(''), stat0 = single ? ((s0.added > 0 ? ` <span class="step-add">+${s0.added}</span>` : '') + (s0.removed > 0 ? ` <span class="step-del">-${s0.removed}</span>` : '')) : '', title = single ? `${esc(s0.label)}${stat0}` : esc(r.summaryLabel || `${r.steps.length} steps`);
-    return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
+    const stepProj = String(byId.get(r.task_id)?.project || (typeof v5 !== 'undefined' && v5?.isActive?.() ? v5.getActiveProject?.() : '') || '').trim();
+    return stepGroupHtml(r, { isOpen: opened.has(r.id), esc, stepOpts: stepProj ? { project: stepProj } : {} });
   }
   if (r.who === 'orchestrator') return '';
   const id = r.task_id || 0, src = sourceLabel(byId.get(id)), ext = !['Hive', 'Direct'].includes(src);

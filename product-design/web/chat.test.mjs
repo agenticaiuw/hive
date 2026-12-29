@@ -1275,3 +1275,33 @@ test('Clarification dedupe and zero default disclosure triangles across Mac, iOS
   }
 });
 
+test('Subagent edit steps extract and render +added/-removed badges and click-to-diff across all edit formats', async () => {
+  const { stepInfo, foldLogBlocks, lookupDiffSlice } = await import('./chat.js');
+  const { stepGroupHtml } = await import('./panels.js');
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const rows = [
+    { id: 1, who: 'tool-item', text: JSON.stringify({ id: 'c1', tool: 'edit_file', status: 'inProgress', arguments: { Path: 'output/build_demo.py', Target: 'ctx\nold1\nold2', Replacement: 'ctx\nnew1\nnew2\nnew3' } }) },
+    { id: 2, who: 'tool-item', text: JSON.stringify({ id: 'c1', tool: 'edit_file', status: 'completed', arguments: { Path: 'output/build_demo.py' } }) },
+    { id: 3, who: 'tool', text: JSON.stringify({ tool: 'edit_file', arguments: { Path: 'output/build_demo.py', Edits: [{ Target: 'a', Replacement: 'b\nc' }, { Target: 'x\ny', Replacement: 'z' }] } }) },
+    { id: 4, who: 'tool-item', text: JSON.stringify({ tool: 'write_file', arguments: { Path: 'output/new_script.py', Content: 'l1\nl2\nl3\nl4\n' } }) },
+    { id: 5, who: 'files', text: JSON.stringify({ path: 'output/build_demo.py', diff: '@@ -1 +1,2 @@\n-old\n+n1\n+n2\n' }) },
+    { id: 6, who: 'tool', text: JSON.stringify({ tool: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: output/build_demo.py\n@@\n-o1\n+n1\n+n2\n*** End Patch' } }) },
+    { id: 7, who: 'files', text: JSON.stringify({ path: 'output/build_demo.py', added: 0, removed: 0, output: 'Made 1 replacement in output/build_demo.py (+14/-3 lines).' }) },
+  ];
+  const sEdits = stepInfo(rows[2]), sWrite = stepInfo(rows[3]), sDiff = stepInfo(rows[4]), sPatch = stepInfo(rows[5]), sOut = stepInfo(rows[6]);
+  assert.deepEqual([sEdits.added, sEdits.removed], [3, 3]);
+  assert.deepEqual([sWrite.added, sWrite.removed], [4, 0]);
+  assert.deepEqual([sDiff.added, sDiff.removed], [2, 1]);
+  assert.deepEqual([sPatch.added, sPatch.removed, sPatch.filePath], [2, 1, 'output/build_demo.py']);
+  assert.deepEqual([sOut.added, sOut.removed], [14, 3]);
+  const folded = foldLogBlocks(rows, { steps: new Set(['tool', 'tool-item', 'files']), rawSub: true });
+  assert.equal(folded.length, 1);
+  assert.deepEqual([folded[0].steps[0].added, folded[0].steps[0].removed], [3, 2], 'coalescing running->done must preserve +3 -2 and inline diff');
+  assert.ok(folded[0].steps[0].diff.includes('+new3') && folded[0].summaryLabel.includes('+28 -10'));
+  const html = stepGroupHtml(folded[0], { isOpen: true, esc });
+  assert.ok(html.includes('Edited output/build_demo.py') && html.includes('step-add v5-diff-stat-add">+3</span>') && html.includes('step-del v5-diff-stat-del">-2</span>'));
+  assert.ok(html.includes('data-v5-open-diff="output/build_demo.py"') && html.includes('data-v5-diff-key="ds:'));
+  const dk = html.match(/data-v5-diff-key="(ds:\d+)"/)?.[1] || '';
+  assert.ok(lookupDiffSlice(dk).includes('+new3'), 'registered diff slice must open inline diff on click');
+});
+

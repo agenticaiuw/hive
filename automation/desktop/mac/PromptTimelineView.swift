@@ -332,8 +332,8 @@ struct PromptTraceStep: Identifiable, Equatable {
         let st = rawWho == "error" ? "error" : pick(d, ["status"]).lowercased(), durMs = (d["duration_ms"] as? NSNumber)?.intValue ?? 0
         let dur = ["working", "running", "inprogress", "in_progress"].contains(st) ? "running" : (durMs > 0 ? (durMs >= 1000 ? String(format: "%.1fs", Double(durMs) / 1000.0) : "\(durMs)ms") : "")
         let rawDiff = pick(d, ["diff", "patch"]), stepDiff = !rawDiff.isEmpty ? rawDiff : (!(parsed?.stepDiff.isEmpty ?? true) ? parsed!.stepDiff : (kind == "edit" ? ChatEntry.synthesizeUnifiedDiff(path: filePath, args: args) : ""))
-        var add: Int = (d["added"] as? NSNumber)?.intValue ?? (parsed?.stepAdded ?? 0)
-        var rem: Int = (d["removed"] as? NSNumber)?.intValue ?? (parsed?.stepRemoved ?? 0)
+        var add: Int = max((d["added"] as? NSNumber)?.intValue ?? 0, parsed?.stepAdded ?? 0)
+        var rem: Int = max((d["removed"] as? NSNumber)?.intValue ?? 0, parsed?.stepRemoved ?? 0)
         if add == 0 && rem == 0 && !stepDiff.isEmpty { let dc = ChatEntry.diffCounts(fromDiff: stepDiff); add = dc.0; rem = dc.1 }
         let at: Int64 = (d["at"] as? NSNumber)?.int64Value ?? 0
         return PromptTraceStep(id: rawId, label: label, filePath: filePath, kind: kind, output: cleanOut, status: st, durationText: dur, diff: stepDiff, added: add, removed: rem, at: at)

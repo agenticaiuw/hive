@@ -129,12 +129,77 @@ enum TraceCraftHelpers {
         }
         flush(); return out
     }
+    private static let editTools: Set<String> = ["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "edit", "write", "multiedit", "notebookedit", "apply_patch", "mac_put_file", "windows_put_file", "vm_put_file", "patch_file", "create_file", "update_file", "file_change"]
+    private static let oldKeys = ["Target", "old_string", "TargetContent", "old_content", "old_source", "target"], newKeys = ["Replacement", "new_string", "ReplacementContent", "Content", "content", "CodeContent", "code_content", "new_source", "new_content", "replacement"], pathKeys = ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "notebook_path", "file"]
+    private static let outStatRe = try? NSRegularExpression(pattern: #"(?:^|[\s(,])\+([0-9]+)(?:[\s/,]+-([0-9]+))?(?=$|[\s),]|line)"#, options: [.caseInsensitive])
+    private static let insDelRe = try? NSRegularExpression(pattern: #"(\d+)\s+insertion|(\d+)\s+deletion"#, options: [.caseInsensitive])
+
+    static func isEditTool(_ raw: String) -> Bool { let l = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), leaf = l.split(whereSeparator: { $0 == ":" || $0 == "/" || $0 == "." }).last.map(String.init) ?? l; return editTools.contains(leaf.components(separatedBy: "__").last ?? leaf) }
+    static func countDiffLines(_ raw: String) -> (Int, Int) {
+        raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n").reduce((0, 0)) { acc, l in
+            ["+++", "---", "*** ", "diff --git ", "index ", "@@", "\\ No newline"].contains(where: { l.hasPrefix($0) }) ? acc : (acc.0 + (l.hasPrefix("+") ? 1 : 0), acc.1 + (l.hasPrefix("-") ? 1 : 0))
+        }
+    }
+    static func parseOutputCounts(_ text: String) -> (Int, Int) {
+        let tr = text.trimmingCharacters(in: .whitespacesAndNewlines); guard !tr.isEmpty else { return (0, 0) }
+        if tr.contains("*** Begin Patch") || tr.contains("\n@@ ") || tr.hasPrefix("@@ ") || tr.contains("\n+++ ") { let dc = countDiffLines(tr); if dc.0 > 0 || dc.1 > 0 { return dc } }
+        let ns = tr as NSString
+        if let m = outStatRe?.firstMatch(in: tr, range: NSRange(location: 0, length: ns.length)), m.range(at: 1).location != NSNotFound {
+            let a = Int(ns.substring(with: m.range(at: 1))) ?? 0, r = m.range(at: 2).location != NSNotFound ? (Int(ns.substring(with: m.range(at: 2))) ?? 0) : 0
+            if a > 0 || r > 0 { return (a, r) }
+        }
+        var ins = 0, del = 0
+        for m in insDelRe?.matches(in: tr, range: NSRange(location: 0, length: ns.length)) ?? [] { if m.range(at: 1).location != NSNotFound { ins = Int(ns.substring(with: m.range(at: 1))) ?? ins }; if m.range(at: 2).location != NSNotFound { del = Int(ns.substring(with: m.range(at: 2))) ?? del } }
+        return (ins, del)
+    }
+    static func extractEditPath(from args: [String: Any], fallback: [String: Any]? = nil) -> String {
+        let pp: (String) -> String? = { $0.components(separatedBy: "\n").lazy.compactMap { l in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "+++ b/", "+++ "].first(where: { l.hasPrefix($0) }).map { String(l.dropFirst($0.count)).trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { !$0.isEmpty && $0 != "/dev/null" ? $0 : nil } }.first }
+        for d in [args, fallback].compactMap({ $0 }) {
+            if let s = pathKeys.compactMap({ (d[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) { return s }
+            if let s = ((d["changes"] as? [[String: Any]])?.first?["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
+            if let p = ["diff", "patch", "unified_diff", "input"].compactMap({ d[$0] as? String }).compactMap(pp).first { return p }
+        }
+        return ""
+    }
+    static func extractEditDiff(path: String, args: [String: Any], fallback: [String: Any]? = nil, output: String = "", isCreate: Bool = false) -> (diff: String, added: Int, removed: Int) {
+        let pickS: ([String: Any], [String]) -> String = { d, ks in ks.compactMap { d[$0] as? String }.first { !$0.isEmpty } ?? "" }
+        let pickN: ([String: Any], [String]) -> Int = { d, ks in ks.compactMap { (d[$0] as? NSNumber)?.intValue }.first { $0 > 0 } ?? 0 }
+        let splitL: (String) -> [String] = { s in guard !s.isEmpty else { return [] }; var ls = s.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n"); if ls.count > 1 && ls.last == "" { ls.removeLast() }; return ls }
+        func hunk(_ oldS: String, _ newS: String) -> ([String], Int, Int) {
+            let ol = splitL(oldS), nl = splitL(newS); guard !ol.isEmpty || !nl.isEmpty else { return ([], 0, 0) }
+            var pre = 0, suf = 0; while pre < ol.count && pre < nl.count && ol[pre] == nl[pre] { pre += 1 }; while pre + suf < ol.count && pre + suf < nl.count && ol[ol.count - 1 - suf] == nl[nl.count - 1 - suf] { suf += 1 }
+            let rem = max(0, ol.count - pre - suf), add = max(0, nl.count - pre - suf); guard rem > 0 || add > 0 else { return ([], 0, 0) }
+            let cp = max(0, pre - 3), oe = ol.count - suf, ne = nl.count - suf, cs = min(3, suf)
+            return (["@@ -\(cp + 1),\((oe - cp) + cs) +\(cp + 1),\((ne - cp) + cs) @@"] + ol[cp..<pre].map { " \($0)" } + ol[pre..<oe].map { "-\($0)" } + nl[pre..<ne].map { "+\($0)" } + ol[oe..<(oe + cs)].map { " \($0)" }, add, rem)
+        }
+        func scan(_ d: [String: Any]) -> (String, Int, Int) {
+            let ea = pickN(d, ["added", "lines_added", "additions"]), er = pickN(d, ["removed", "lines_removed", "deletions"])
+            if let raw = ["diff", "patch", "unified_diff"].compactMap({ (d[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) ?? (d["input"] as? String).flatMap({ ($0.contains("*** Begin Patch") || $0.contains("\n@@ ") || $0.hasPrefix("@@ ") || $0.contains("\n+++ ")) ? $0.trimmingCharacters(in: .whitespacesAndNewlines) : nil }) { let dc = countDiffLines(raw); return (raw, (ea > 0 || er > 0) ? ea : dc.0, (ea > 0 || er > 0) ? er : dc.1) }
+            if let arr = d["changes"] as? [[String: Any]], !arr.isEmpty { var ps: [String] = [], ta = 0, tr = 0; for c in arr { let r = scan(c); if !r.0.isEmpty { ps.append(r.0) }; ta += r.1; tr += r.2 }; if !ps.isEmpty || ta > 0 || tr > 0 { return (ps.joined(separator: "\n"), (ea > 0 || er > 0) ? ea : ta, (ea > 0 || er > 0) ? er : tr) } }
+            let hp = path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "file" : path.trimmingCharacters(in: .whitespacesAndNewlines)
+            for mk in ["Edits", "edits", "ReplacementChunks", "replacement_chunks", "chunks"] {
+                let arr: [[String: Any]]? = (d[mk] as? [[String: Any]]) ?? (d[mk] as? String).flatMap { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") ? (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]]) : nil }
+                if let arr, !arr.isEmpty { var body: [String] = [], ta = 0, tr = 0; for e in arr { let h = hunk(pickS(e, oldKeys), pickS(e, newKeys)); body += h.0; ta += h.1; tr += h.2 }; if !body.isEmpty || ea > 0 || er > 0 { return (body.isEmpty ? "" : (["--- a/\(hp)", "+++ b/\(hp)"] + body).joined(separator: "\n"), (ea > 0 || er > 0) ? ea : ta, (ea > 0 || er > 0) ? er : tr) } }
+            }
+            let o = pickS(d, oldKeys), n = pickS(d, newKeys), h = hunk(o, n)
+            if !h.0.isEmpty { return ((["--- \((isCreate && o.isEmpty) ? "/dev/null" : "a/\(hp)")", "+++ b/\(hp)"] + h.0).joined(separator: "\n"), (ea > 0 || er > 0) ? ea : h.1, (ea > 0 || er > 0) ? er : h.2) }
+            return ("", ea, er)
+        }
+        var bd = "", ba = 0, br = 0
+        for d in [args, fallback].compactMap({ $0 }) { let r = scan(d); if bd.isEmpty && !r.0.isEmpty { bd = r.0 }; if ba == 0 && br == 0 && (r.1 > 0 || r.2 > 0) { ba = r.1; br = r.2 } }
+        if ba == 0 && br == 0 { for h in [output, args["output"] as? String ?? "", fallback?["output"] as? String ?? ""] where !h.isEmpty { let oc = parseOutputCounts(h); if oc.0 > 0 || oc.1 > 0 { ba = oc.0; br = oc.1; break } } }
+        return (bd, ba, br)
+    }
+
     static func stepFilePath(for step: ChatEntry) -> String? {
-        guard step.stepKind == "edit" || step.stepKind == "read", let first = step.stepInput.split(separator: "\n", maxSplits: 1).first else { return nil }
-        let clean = first.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !clean.contains("://"), clean.count <= 320 else { return nil }
-        let ext = ((clean as NSString).lastPathComponent as NSString).pathExtension.lowercased()
-        return (clean.hasPrefix("/") || clean.hasPrefix("~") || clean.contains("/") || FileMentionLinker.isValidExtension(ext)) ? clean : nil
+        guard step.stepKind == "edit" || step.stepKind == "read" else { return nil }
+        let cand: String = step.stepInput.split(separator: "\n", maxSplits: 1).first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 } ?? {
+            let t = step.text.trimmingCharacters(in: .whitespacesAndNewlines), rest = ["Edited ", "Wrote ", "Created ", "Updated ", "Modified ", "Patched ", "Read ", "Viewed "].first(where: { t.hasPrefix($0) }).map { String(t.dropFirst($0.count)) } ?? ""
+            return rest.split(whereSeparator: { $0 == " " || $0 == "," }).first.map(String.init)?.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)")) ?? ""
+        }()
+        guard !cand.isEmpty, !cand.contains("://"), cand.count <= 320 else { return nil }
+        let ext = ((cand as NSString).lastPathComponent as NSString).pathExtension.lowercased()
+        return (cand.hasPrefix("/") || cand.hasPrefix("~") || cand.contains("/") || FileMentionLinker.isValidExtension(ext)) ? cand : nil
     }
     static func fileLineLinkURL(path: String, line: Int, projectSlug: String? = nil, baseDir: String? = nil) -> URL? {
         var clean = path.trimmingCharacters(in: .whitespacesAndNewlines); if clean.hasPrefix("./") && clean.count > 2 { clean = String(clean.dropFirst(2)) }
