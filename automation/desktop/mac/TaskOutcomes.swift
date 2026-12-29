@@ -1,9 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
-
 // MARK: - Unified Continuous-Selection Markdown (Headings, Lists, Code & Native NSTextTable) + Rich Multi-Format Task Outcomes
-
 enum UnifiedMarkdownBuilder {
     private static let bodyFont = NSFont(name: "Inter", size: 13.5) ?? NSFont.systemFont(ofSize: 13.5)
     private static let boldFont = NSFont(name: "Inter-SemiBold", size: 13.5) ?? NSFont.systemFont(ofSize: 13.5, weight: .semibold)
@@ -16,26 +14,22 @@ enum UnifiedMarkdownBuilder {
     private static let blockBg = NSColor(Ink.card)
     private static let headBg = NSColor(Ink.hover)
     private static let borderColor = NSColor(Ink.line)
-
     private static func isTableRow(_ line: String) -> Bool {
         let t = line.trimmingCharacters(in: .whitespaces)
         return t.hasPrefix("|") && t.hasSuffix("|") && t.filter({ $0 == "|" }).count >= 2
     }
-
     private static func isTableSep(_ line: String) -> Bool {
         let t = line.trimmingCharacters(in: .whitespaces)
         guard isTableRow(t) else { return false }
         let cells = t.trimmingCharacters(in: CharacterSet(charactersIn: "|")).components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
         return !cells.isEmpty && cells.allSatisfy { !$0.isEmpty && $0.allSatisfy({ $0 == "-" || $0 == ":" }) }
     }
-
     private static func splitCells(_ line: String) -> [String] {
         var t = line.trimmingCharacters(in: .whitespaces)
         if t.hasPrefix("|") { t.removeFirst() }
         if t.hasSuffix("|") { t.removeLast() }
         return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
     }
-
     private static func resolveLinkDestination(_ rawHref: String, baseDir: String?, projectSlug: String? = nil) -> URL? {
         var href = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
         if href.hasPrefix("<") && href.hasSuffix(">") && href.count > 2 {
@@ -69,7 +63,6 @@ enum UnifiedMarkdownBuilder {
         if let url = URL(string: href) { return url }
         return href.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
     }
-
     private static func styleLinksWithoutUnderline(_ attr: NSMutableAttributedString) {
         let full = NSRange(location: 0, length: attr.length)
         attr.enumerateAttribute(.link, in: full) { val, r, _ in
@@ -79,7 +72,6 @@ enum UnifiedMarkdownBuilder {
             attr.addAttribute(.backgroundColor, value: fileTintBg, range: r)
         }
     }
-
     private static func appendTextWithMath(_ raw: String, to out: NSMutableAttributedString, baseFont: NSFont, color: NSColor, paraStyle: NSParagraphStyle?, baseAttrs: [NSAttributedString.Key: Any], baseDir: String? = nil, projectSlug: String? = nil, allowFileLinks: Bool = true) {
         let appendPlain: (String) -> Void = { chunk in
             guard !chunk.isEmpty else { return }
@@ -277,14 +269,9 @@ enum UnifiedMarkdownBuilder {
 }
 
 struct UnifiedMarkdownView: NSViewRepresentable {
-    let markdown: String
-    var baseDir: String? = nil
-    var projectSlug: String? = nil
-    let onQuote: (String) -> Void
-    var onOpenLink: ((String) -> Void)? = nil
-
+    let markdown: String; var baseDir: String? = nil; var projectSlug: String? = nil
+    let onQuote: (String) -> Void; var onOpenLink: ((String) -> Void)? = nil
     func makeCoordinator() -> Coordinator { Coordinator(onOpenLink: onOpenLink) }
-
     func makeNSView(context: Context) -> ReplyTextView {
         let view = ReplyTextView(frame: .zero)
         view.isEditable = false; view.isSelectable = true; view.isAutomaticLinkDetectionEnabled = false; view.drawsBackground = false
@@ -297,17 +284,14 @@ struct UnifiedMarkdownView: NSViewRepresentable {
         apply(view)
         return view
     }
-
     func updateNSView(_ view: ReplyTextView, context: Context) {
         view.onQuote = onQuote; view.wraps = true; context.coordinator.onOpenLink = onOpenLink
         if view.sourceText != markdown { apply(view) }
     }
-
     private func apply(_ view: ReplyTextView) {
         view.sourceText = markdown; view.isCode = false; view.wraps = true
         view.textStorage?.setAttributedString(UnifiedMarkdownBuilder.build(markdown, baseDir: baseDir, projectSlug: projectSlug))
     }
-
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
         guard let lm = nsView.layoutManager, let tc = nsView.textContainer else { return nil }
         if let pw = proposal.width, pw <= 1 { return CGSize(width: max(0, pw), height: 20) }
@@ -415,6 +399,10 @@ enum RichOutcomeBlock: Equatable {
 
 enum RichOutcomeParser {
     private static let rasterExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
+    static func decodeHtmlEntities(_ raw: String) -> String {
+        guard raw.contains("&") else { return raw }
+        return raw.replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&apos;", with: "'").replacingOccurrences(of: "&#x27;", with: "'", options: .caseInsensitive).replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&amp;", with: "&")
+    }
     static func isImageFilename(_ s: String) -> Bool { rasterExts.contains(((String((s.split(separator: "?", maxSplits: 1).first ?? s[...]).split(separator: "#", maxSplits: 1).first ?? "")) as NSString).pathExtension.lowercased()) }
     static func isImageLink(isBang: Bool, label: String, href: String) -> Bool {
         let h = href.trimmingCharacters(in: .whitespacesAndNewlines), low = h.lowercased()
@@ -515,7 +503,7 @@ enum RichOutcomeParser {
                 if let sumRe = try? NSRegularExpression(pattern: #"<summary\b[^>]*>([\s\S]*?)</summary>"#, options: .caseInsensitive),
                    let m = sumRe.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
                    let fullR = Range(m.range, in: body), let textR = Range(m.range(at: 1), in: body) {
-                    let s = String(body[textR]).replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let s = decodeHtmlEntities(String(body[textR]).replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !s.isEmpty { summary = s }
                     body.removeSubrange(fullR)
                     body = body.trimmingCharacters(in: .whitespacesAndNewlines)

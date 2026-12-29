@@ -765,14 +765,14 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
     return `<span class="ev-shot-wrap" data-outcome-el="image" data-outcome-src="${srcEsc}" data-outcome-label="${alt}"><button type="button" class="ev-shot"${st} onclick="openLightbox('${jsAttr(srcEsc)}','${jsAttr(alt)}')"><img src="${srcEsc}" alt="${alt}" loading="lazy"${imgSt}>${capEsc ? `<span>${capEsc}</span>` : ''}</button><button type="button" class="el-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Quote image" aria-label="Quote image">Quote</button></span>`;
   };
   let gallery = [], gallerySeen = new Set();
-  const inline = s => {
+  const inline = (s, allowImg = true) => {
     const htmlImgs = [], codeSpans = [], mathSpans = [], linkSpans = [];
     const stashLink = html => { const idx = linkSpans.length; linkSpans.push(html); return `\uE002LNK${idx}\uE003`; };
     const expandCodePlain = str => str.replace(/\uE002CODE(\d+)\uE003/g, (_, idx) => `<code>${esc(codeSpans[Number(idx)])}</code>`);
     let masked = String(s || '').replace(/`([^`]+)`/g, (_, c) => {
       const idx = codeSpans.length; codeSpans.push(c); return `\uE002CODE${idx}\uE003`;
     });
-    masked = masked.replace(/<img\b([^>]*?)\/?>/gi, (m, attrs) => {
+    if (allowImg) masked = masked.replace(/<img\b([^>]*?)\/?>/gi, (m, attrs) => {
       const parsed = parseSafeHtmlImg(attrs);
       if (!parsed) return m;
       const idx = htmlImgs.length;
@@ -911,8 +911,12 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
       }
       let body = inner.join('\n').trim(), sum = 'Details';
       const sm = body.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
-      if (sm) { const s = sm[1].replace(/<[^>]+>/g, '').trim(); if (s) sum = s; body = body.replace(sm[0], '').trim(); }
-      if (body) out.push(`<details class="outcome-details"><summary>${inline(sum)}</summary><div class="outcome-details-body">${renderRichOutcomeHtml(body, esc, { baseDir, project })}</div></details>`);
+      if (sm) {
+        const s = sm[1].replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&quot;/g, '"').replace(/&#(?:39|x27);|&apos;/gi, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim();
+        if (s) sum = s;
+        body = body.replace(sm[0], '').trim();
+      }
+      if (body) out.push(`<details class="outcome-details"><summary>${inline(sum, false)}</summary><div class="outcome-details-body">${renderRichOutcomeHtml(body, esc, { baseDir, project })}</div></details>`);
       flushGallery(); continue;
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }

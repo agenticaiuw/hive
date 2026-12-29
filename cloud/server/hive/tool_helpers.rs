@@ -420,7 +420,7 @@ impl Hive {
             if parsed_follow_up.is_none() {
                 if let Some(err) = hive_protocol::rules::verifiers::check_buried_decision_prose(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             }
-            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&row["title"]), &s(&row["quote"]), &out, self.has_registered_followup(agent, tid, &out)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&row["title"]), &s(&row["quote"]), &out, parsed_follow_up.is_some() || self.has_registered_followup(agent, tid, &out)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
                 if self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_none() {
                     return Err(format!("Task #{tid} outcome rejected: {err}"));
@@ -431,7 +431,7 @@ impl Hive {
             if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment_with_policy(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, if !out_diff.trim().is_empty() { &out_diff } else { &controls_json }, self.has_before_after_screenshot_rule(row)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = self.check_tangible_deliverable_gate(agent, tid, &s(&row["title"]), &s(&row["quote"]), &out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = Self::check_population_coverage_gate(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, &out_diff) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Err(err) = Self::check_audit_recommendation_waiting_gate(&s(&row["title"]), &s(&row["quote"]), &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Err(err) = Self::check_audit_recommendation_waiting_gate(&s(&row["title"]), &s(&row["quote"]), &out, parsed_follow_up.is_some()) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
         }
         self.precheck_bug_class_for_task_done(agent, caller_aid, tid, row, item, &out, preserve_existing)?;
         if !preserve_existing {
@@ -1346,12 +1346,57 @@ impl Hive {
         Ok(())
     }
 
-    pub(crate) fn check_audit_recommendation_waiting_gate(title: &str, quote: &str, outcome: &str) -> Result<(), String> {
+    fn has_positive_cleanup_count(low: &str) -> bool {
+        const UNITS: &[&str] = &["loc", "line", "lines", "file", "files", "route", "routes", "handler", "handlers", "endpoint", "endpoints", "component", "components", "module", "modules", "function", "functions", "symbol", "symbols", "alias", "aliases", "stylesheet", "stylesheets", "script", "scripts", "test", "tests", "dead", "unreachable", "unused", "uncalled", "unmounted", "orphan", "orphaned", "legacy", "duplicate", "redundant", "obsolete", "stale", "candidate", "candidates", "item", "items"];
+        let ws: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric() && c != ',').filter(|w| !w.is_empty()).collect();
+        ws.iter().enumerate().any(|(i, &w)| {
+            let digits: String = w.chars().filter(|c| *c != ',').collect();
+            let Ok(n) = digits.parse::<u64>() else { return false; };
+            if n == 0 || (1900..=2100).contains(&n) { return false; }
+            let prev = i.checked_sub(1).and_then(|k| ws.get(k)).copied().unwrap_or("");
+            !matches!(prev, "tier" | "phase" | "step" | "v" | "r" | "m" | "task" | "pr" | "issue") && ws[i + 1..(i + 4).min(ws.len())].iter().any(|u| UNITS.contains(u))
+        })
+    }
+
+    fn has_executed_cleanup_verb(low: &str) -> bool {
+        const VERBS: &[&str] = &["deleted", "removed", "pruned", "purged", "cleaned", "deduplicated", "consolidated", "remediated", "fixed", "patched", "resolved", "implemented", "shipped"];
+        const NEG: &[&str] = &["not", "nothing", "zero", "never", "none", "no", "without", "before", "be", "to", "can", "could", "would", "should", "may", "might", "if", "whether", "yet", "safe", "ready", "worth", "for"];
+        let ws: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        ws.iter().enumerate().any(|(i, &w)| {
+            if !VERBS.contains(&w) { return false; }
+            if w == "fixed" && ws.get(i + 1).is_some_and(|n| matches!(*n, "size" | "width" | "height" | "length" | "rate" | "cost" | "header" | "bar" | "column")) { return false; }
+            let p1 = i.checked_sub(1).and_then(|k| ws.get(k)).copied().unwrap_or("");
+            let p2 = i.checked_sub(2).and_then(|k| ws.get(k)).copied().unwrap_or("");
+            !NEG.contains(&p1) && !NEG.contains(&p2)
+        })
+    }
+
+    pub(crate) fn check_audit_recommendation_waiting_gate(title: &str, quote: &str, outcome: &str, has_follow_up_options: bool) -> Result<(), String> {
+        if has_follow_up_options { return Ok(()); }
         let task_low = format!("{title} {quote}").to_ascii_lowercase();
-        const AUDIT_CUES: &[&str] = &["audit", "research", "investigat", "review", "evaluat", "diagnos", "analyz", "analys", "assess", "recommend", "propos", "survey", "inspect", "discover", "report", "check why", "find why", "root cause", "triage", "compare", "benchmark"];
+        const AUDIT_CUES: &[&str] = &["audit", "research", "investigat", "review", "evaluat", "diagnos", "analyz", "analys", "assess", "recommend", "propos", "survey", "inspect", "discover", "report", "check why", "find why", "root cause", "triage", "compare", "benchmark", "prune", "dead", "legacy", "unused", "cleanup", "clean up", "orphan", "inventory", "duplicate", "bloat"];
         if !AUDIT_CUES.iter().any(|cue| task_low.contains(cue)) { return Ok(()); }
         let out_low = outcome.to_ascii_lowercase();
-        if outcome.contains("hive://task/") || ["fixed in", "implemented in", "shipped in", "patched in", "resolved in", "no action required", "no follow-up needed", "no followup needed", "no follow up needed", "no further action", "no changes needed", "no action needed", "already fixed", "all fixed"].iter().any(|p| out_low.contains(p)) { return Ok(()); }
+        let vis_low = out_low.split("<details").next().unwrap_or(&out_low);
+        const ZERO_ACTION: &[&str] = &["no action required", "no follow-up needed", "no followup needed", "no follow up needed", "no further action", "no changes needed", "no action needed", "no fix needed", "nothing to clean", "nothing to prune", "nothing to remove", "nothing to delete", "no issues found", "no defect found", "no defects found", "all clean", "already clean"];
+        if ZERO_ACTION.iter().any(|p| vis_low.contains(p)) { return Ok(()); }
+        const READ_ONLY: &[&str] = &["read-only", "read only", "zero edits", "no edits", "no files modified", "no changes made", "audit only", "discovery only", "nothing deleted", "nothing removed", "not yet deleted", "not yet removed", "not yet pruned", "none touched"];
+        const EXECUTED_IN: &[&str] = &["fixed in", "implemented in", "shipped in", "patched in", "resolved in", "deleted in", "removed in", "pruned in", "cleaned up in", "cleaned in", "purged in", "remediated in", "already fixed", "all fixed"];
+        let is_read_only = READ_ONLY.iter().any(|p| out_low.contains(p));
+        if !is_read_only && EXECUTED_IN.iter().any(|p| vis_low.contains(p)) { return Ok(()); }
+        const TIERED: &[&str] = &["risk tier", "tier 1 (", "tier 1:", "tier 2 (", "tier 2:", "tier 3", "verify clients first", "verify callers first", "verify before deleting", "verify before removing", "safe to delete", "safe to remove", "safe to prune", "zero-risk dead"];
+        const CANDIDATES: &[&str] = &["candidates to", "candidates for", "cleanup candidate", "deletion candidate", "pruning candidate", "to prune", "to remove", "to delete", "to clean up", "can be removed", "can be deleted", "can be pruned", "ready to remove", "ready to delete", "ready to prune", "recommended for removal", "recommended for deletion", "should be removed", "should be deleted", "should be pruned"];
+        const NOUNS: &[&str] = &["dead code", "dead-only", "dead handler", "dead route", "dead file", "dead endpoint", "unreachable", "unused", "uncalled", "unmounted", "orphan", "legacy", "duplicate", "redundant", "obsolete", "stale ", "bloat"];
+        let has_tiers = (out_low.contains("tier 1") && out_low.contains("tier 2")) || TIERED.iter().any(|p| out_low.contains(p));
+        let has_cands = CANDIDATES.iter().any(|p| out_low.contains(p));
+        let has_noun = NOUNS.iter().any(|p| out_low.contains(p));
+        let has_pos = Self::has_positive_cleanup_count(&out_low);
+        let has_found = ["found ", "identified ", "discovered ", "detected ", "flagged ", "inventory", "audit complete", "audit results", "audit summary"].iter().any(|p| out_low.contains(p));
+        let has_exec = !is_read_only && Self::has_executed_cleanup_verb(vis_low);
+        if (has_tiers && (is_read_only || !has_exec) && (has_noun || has_pos || is_read_only)) || (is_read_only && has_pos && has_noun) || (has_cands && !has_exec && (has_noun || has_pos)) || (has_found && has_pos && has_noun && !has_exec) {
+            return Err("Audit/cleanup discovery gate: outcome reports unexecuted cleanup/deletion findings or tiered candidates without asking the owner what to execute. Either pause in Waiting on you (`end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` or `ask_owner`), attach a non-blocking `follow_up={question, options}` decision card on `end_tasks(done=true)` so the owner gets 1-click choices, or execute the cleanup (`removed in ...` / `deleted in ...`) / confirm `no action required`.".into());
+        }
+        if outcome.contains("hive://task/") { return Ok(()); }
         const SEC_HDRS: &[&str] = &["recommendations", "recommendation", "recommended fixes", "recommended changes", "recommended actions", "recommended next steps", "proposed fixes", "proposed changes", "proposed plan", "proposed next steps", "proposals", "next steps", "suggested fixes", "suggested changes", "suggested next steps", "action items", "follow-up actions", "followup actions", "follow up actions"];
         let (mut in_fence, mut in_rec) = (false, false);
         for line in outcome.lines() {
@@ -1365,7 +1410,7 @@ impl Hive {
                 if t.starts_with('#') { in_rec = false; continue; }
                 let low_l = t.trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' ' | '\t' | '0'..='9' | '.' | ')')).to_ascii_lowercase();
                 if !low_l.is_empty() && !matches!(low_l.as_str(), "none" | "none." | "n/a" | "n/a." | "nothing" | "nothing.") {
-                    return Err("Audit/recommendation gate: outcome contains a Recommendations / Proposed fixes / Next steps section proposing unimplemented work without tracked execution tasks. Either pause in Waiting on you (`end_tasks(..., done=false, why=..., need=..., options=[...])` or `ask_owner`) so the owner can choose what to execute, link tracked execution tasks (`hive://task/<id>`) created via `add_tasks`, or explicitly state `fixed in ...` / `no action required` if no work remains.".into());
+                    return Err("Audit/recommendation gate: outcome contains a Recommendations / Proposed fixes / Next steps section proposing unimplemented work without owner choices or tracked execution tasks. Either pause in Waiting on you (`end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` or `ask_owner`), attach `follow_up={question, options}` on `end_tasks(done=true)`, link tracked execution tasks (`hive://task/<id>`) created via `add_tasks`, or explicitly state `fixed in ...` / `no action required` if no work remains.".into());
                 }
             }
         }
@@ -1383,10 +1428,16 @@ mod completion_gate_tests {
         assert!(Hive::check_population_coverage_gate("Convert all prose rules to deterministic verifiers", "make rules deterministic", "Converted 259/259 rules (0 remaining).", "", "").is_ok());
         assert!(Hive::check_population_coverage_gate("Backfill slugs across all projects", "backfill", "Fixed in commit abc1234 — 42 projects migrated, 0 remaining.", "", "").is_ok());
         assert!(Hive::check_population_coverage_gate("Fix button alignment", "align login button", "Adjusted padding.", "", "").is_ok());
-        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Recommendations\n- Add index cap").unwrap_err().contains("Waiting on you"));
-        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Proposed fixes\n- Tracked in [Cap scan](hive://task/1234)").is_ok());
-        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Fixed in `timeline.rs`.\n\n## Next steps\n- Watch p95").is_ok());
-        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "All indexed; no action required.\n\n## Recommendations\n- Keep current indexes.").is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Recommendations\n- Add index cap", false).unwrap_err().contains("Waiting on you"));
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Proposed fixes\n- Tracked in [Cap scan](hive://task/1234)", false).is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Fixed in `timeline.rs`.\n\n## Next steps\n- Watch p95", false).is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "All indexed; no action required.\n\n## Recommendations\n- Keep current indexes.", false).is_ok());
+        let tiered_audit = "Audit complete (read-only, zero edits): Found ~4,056 LOC of zero-risk dead code (Tier 1) — 20 unreachable frontend files (2,423 LOC) and 12 dead backend handlers (~1,134 LOC).\n• Tier 2 (verify clients first): 57 uncalled legacy backend route aliases, 13 unmounted endpoints (~357 LOC).";
+        assert!(Hive::check_audit_recommendation_waiting_gate("Deep audit of legacy backend code and dead unrendered frontend files to prune", "audit dead code to prune", tiered_audit, false).unwrap_err().contains("Waiting on you"));
+        assert!(Hive::check_audit_recommendation_waiting_gate("Deep audit of legacy backend code and dead unrendered frontend files to prune", "audit dead code to prune", &format!("{tiered_audit}\nTracked in [Consolidate](hive://task/99)."), false).is_err());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Deep audit of legacy backend code and dead unrendered frontend files to prune", "audit dead code to prune", tiered_audit, true).is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Deep audit of legacy backend code and dead unrendered frontend files to prune", "audit dead code to prune", "Pruned 20 unreachable frontend files and 12 dead backend handlers removed in commit abc1234; build passes.", false).is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Deep audit of legacy backend code and dead unrendered frontend files to prune", "audit dead code to prune", "Audited frontend and backend: 0 dead files and 0 orphaned handlers found; no action required.", false).is_ok());
 
         // Active Before & After screenshot rule rejects text-only or After-only UI task closures and accepts 2 distinct Before + After images.
         let dir = std::env::temp_dir().join(format!("hive-ba-gate-{}", std::process::id()));
@@ -1419,6 +1470,14 @@ mod completion_gate_tests {
         let ext_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'ext-repo','Edit a.rs','edit a.rs','[]','normal','working',?,'external',?,?)", args!(ext_req, ext_aid, ts, ts));
         let ext_err = hive.check_completion_gates(ext_aid, ext_tid, &json!({"done": true, "outcome": "Updated a.rs cleanly."})).unwrap_err();
         assert_eq!(ext_err.0, "rules.json verifier failed", "external agent must run rules.json parity check: {ext_err:?}");
+
+        // Tiered dead-code audit via end_tasks: blocked even with unrelated waiting_on dependent, accepted with follow_up or waiting_for_owner pause.
+        let aud = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Deep audit of legacy backend and dead frontend files to prune','audit legacy code to prune','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
+        let _dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on_json,at,updated) values(0,'demo','Consolidate cleanup','consolidate','[]','normal','waiting_on',?,'checklist',?,?,?)", args!(aid, json!([aud]).to_string(), ts + 1, ts + 1));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": aud, "done": true, "outcome": tiered_audit}), aid, root).unwrap_err().contains("Audit/cleanup discovery gate"));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": aud, "done": false, "why": "Audit complete; pick cleanup scope", "need": "Which dead-code tiers should I prune?", "outcome": tiered_audit, "options": [{"label": "Prune Tier 1 (Recommended)", "recommended": true}, {"label": "Prune Tier 1 + verify Tier 2"}]}), aid, root).is_ok());
+        let aud2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Deep audit of unused modules to prune','audit unused modules','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": aud2, "done": true, "outcome": tiered_audit, "follow_up": {"question": "Which cleanup tiers should I run?", "options": [{"label": "Prune Tier 1 (Recommended)", "recommended": true}, {"label": "Keep read-only report"}]}}), aid, root).is_ok());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

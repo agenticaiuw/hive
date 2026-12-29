@@ -574,9 +574,11 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
     }
     assert!(verifiers::check_task_outcome_alignment("Diagnose why subagent stalls happen repeatedly", "Diagnose why subagent stalls happen repeatedly across active workers", "Fixed bug now.", "", "").is_some());
     assert!(verifiers::check_outcome_hygiene_for_task("Audit OAuth token refresh paths", "Audit OAuth token refresh paths", "Audited OAuth.\n<details><summary>Details</summary>Found 3 stale lock issues inside worker cache.</details>").unwrap().contains("visibly outside `<details>`"));
-    assert!(verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers: Redis cuts tail latency by 4x.").unwrap().contains("unlinked prose dead-end"));
+    let dead_end_err = verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers: Redis cuts tail latency by 4x.").unwrap();
+    assert!(dead_end_err.contains("unlinked prose dead-end") && dead_end_err.contains("waiting_for_owner") && dead_end_err.contains("follow_up={question, options}"));
     assert!(verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers; registered follow-up task #42 to implement LRU cache.").is_none());
     assert!(verifiers::check_outcome_hygiene_for_task("Audit OAuth token refresh paths", "Audit OAuth token refresh paths", "Audited all OAuth token refresh paths across server and desktop clients; confirmed mutex already guards expiry, no action required.").is_none());
+    assert!(verifiers::check_outcome_hygiene_for_task("Audit dead frontend components to prune", "Audit dead frontend components to prune", "Audited all frontend views and pruned 14 unused components removed in commit abc1234; build passes.").is_none());
     let standing = vec![json!({"id": 77, "scope": "", "exposures": 120, "acks": 0, "text": "Use crisp direct replies without boilerplate."})];
     assert!(compile_taste_manifesto(&standing, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&77));
     // Machine-agnostic scope deduplication treats folder:/Users/.../hive and project:hive as identical scopes,

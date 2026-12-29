@@ -1116,6 +1116,8 @@ test('renderRichOutcomeHtml renders single-asterisk *italic* safely alongside **
   assert.ok(html.includes('<strong>bold</strong>'), 'double-asterisk bold must render as <strong>');
   assert.ok(html.includes('<em>italic</em>') && html.includes('<em>two words</em>'), 'single-asterisk italic must render as <em>');
   assert.ok(html.includes('foo*bar*baz') && html.includes('2 * 3 * 4') && html.includes('lone *star.'), 'mid-word, spaced, and unmatched asterisks must not become <em>');
+  const detHtml = renderRichOutcomeHtml('Lead.\n\n<details><summary>Details: Summary table &amp; &quot;full&quot; &#39;inventory&#39; &lt;tier&gt;</summary>\n- Row 1\n</details>', esc);
+  assert.ok(detHtml.includes(`<summary>Details: Summary table &amp; &quot;full&quot; 'inventory' &lt;tier&gt;</summary>`) && !detHtml.includes('&amp;amp;'), `must never double-escape HTML entities in <summary>: ${detHtml}`);
 });
 
 test('Needs-attention error recovery suppresses duplicate Context/Waiting-on text above it and task diffs open in Right Side Panel', async () => {
