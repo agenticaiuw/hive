@@ -7,25 +7,71 @@ pub(super) const LEAD_HEARTBEAT_SECS: u64 = 15;
 const SUBAGENT_STEP_DEDUP_SECS: u64 = 5;
 fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 fn sid_key(s: &str) -> &str { let t = s.trim(); if t.is_empty() { "local" } else { t } }
-fn short_rel(path: &str, folder: &str) -> String {
-    let (p, f) = (path.trim(), folder.trim().trim_end_matches(&['/', '\\'][..]));
+fn strip_folder_prefix(p: &str, f: &str) -> Option<String> {
+    let f = f.trim().trim_end_matches(&['/', '\\'][..]);
+    if f.is_empty() { return None; }
+    let try_strip = |path: &str, base: &str| -> Option<String> {
+        if let Some(r) = path.strip_prefix(base).and_then(|x| x.strip_prefix('/').or_else(|| x.strip_prefix('\\'))) {
+            if !r.is_empty() { return Some(r.into()); }
+        }
+        let (np, nf) = (path.replace('\\', "/"), base.replace('\\', "/"));
+        np.strip_prefix(&nf).and_then(|x| x.strip_prefix('/')).filter(|r| !r.is_empty()).map(str::to_string)
+    };
+    if let Some(r) = try_strip(p, f) { return Some(r); }
+    let (p_np, f_np) = (p.strip_prefix("/private").unwrap_or(p), f.strip_prefix("/private").unwrap_or(f));
+    if p_np != p || f_np != f { if let Some(r) = try_strip(p_np, f_np) { return Some(r); } }
+    if let Ok(cf) = std::fs::canonicalize(f) {
+        if let Some(r) = try_strip(p, &cf.to_string_lossy()) { return Some(r); }
+        let pp = Path::new(p);
+        let cp = std::fs::canonicalize(pp).ok().or_else(|| pp.parent().and_then(|d| std::fs::canonicalize(d).ok()).zip(pp.file_name()).map(|(d, n)| d.join(n)));
+        if let Some(rs) = cp.and_then(|c| c.strip_prefix(&cf).ok().map(|r| r.to_string_lossy().replace('\\', "/"))).filter(|s| !s.is_empty()) { return Some(rs); }
+    }
+    None
+}
+fn canonical_step_path(path: &str, folder: &str) -> String {
+    let p = path.trim().trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''));
     if p.is_empty() { return String::new(); }
-    if !f.is_empty() { if let Some(r) = p.strip_prefix(f).and_then(|x| x.strip_prefix('/').or_else(|| x.strip_prefix('\\'))) { return r.into(); } }
+    if p.starts_with("/api/files/") { return p.into(); }
+    if let Some(r) = p.strip_prefix("api/files/") {
+        let rest = r.trim_start_matches('/');
+        if !rest.is_empty() { return format!("/api/files/{rest}"); }
+    }
+    let norm_p = p.replace('\\', "/");
+    if let Some((_, r)) = norm_p.split_once("/.config/hive/attachments/") {
+        let rest = r.trim_start_matches('/');
+        if !rest.is_empty() { return format!("/api/files/{rest}"); }
+    }
+    if let Some(r) = norm_p.strip_prefix(".config/hive/attachments/")
+        .or_else(|| norm_p.strip_prefix("/var/lib/hive/files/"))
+        .or_else(|| norm_p.strip_prefix("var/lib/hive/files/"))
+    {
+        let rest = r.trim_start_matches('/');
+        if !rest.is_empty() { return format!("/api/files/{rest}"); }
+    }
+    if let Some(r) = strip_folder_prefix(p, folder) { return r; }
+    p.into()
+}
+fn short_rel(path: &str, folder: &str) -> String {
+    let canon = canonical_step_path(path, folder);
+    if let Some(rest) = canon.strip_prefix("/api/files/") { return rest.into(); }
+    let p = path.trim().trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''));
+    if p.is_empty() { return String::new(); }
+    if let Some(r) = strip_folder_prefix(p, folder) { return r; }
     p.rsplit(['/', '\\']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")
 }
 pub(super) fn classify_lead_step(base_tool: &str, target: &str, folder: &str, cmd: &str) -> Option<(&'static str, String, String, String)> {
     let b = base_tool.trim().to_ascii_lowercase();
     if b.is_empty() || hook_state::is_hive_wait_inbox_cmd(Some(cmd)) { return None; }
-    let rel = short_rel(target, folder);
+    let (rel, canon) = (short_rel(target, folder), canonical_step_path(target, folder));
     if matches!(b.as_str(), "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "apply_patch" | "edit" | "write" | "strreplace" | "notebookedit") {
-        return Some(("edit", if rel.is_empty() { format!("edit {b}") } else { format!("edit {rel}") }, rel, String::new()));
+        return Some(("edit", if rel.is_empty() { format!("edit {b}") } else { format!("edit {rel}") }, canon, String::new()));
     }
     if !cmd.trim().is_empty() && matches!(b.as_str(), "run_command" | "bash" | "shell" | "exec_command" | "run_shell_command") {
         let line = hive_protocol::short(cmd.trim().lines().next().unwrap_or("").trim(), 96);
         return (!line.is_empty()).then(|| ("command", format!("exec {line}"), String::new(), line));
     }
-    if matches!(b.as_str(), "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "read") { return Some(("read", if rel.is_empty() { "read file".into() } else { format!("read {rel}") }, rel, String::new())); }
-    if matches!(b.as_str(), "grep_search" | "find_by_name" | "glob" | "grep" | "search_web" | "read_url_content") { return Some(("search", if rel.is_empty() { format!("search ({b})") } else { format!("search {rel}") }, rel, String::new())); }
+    if matches!(b.as_str(), "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "read") { return Some(("read", if rel.is_empty() { "read file".into() } else { format!("read {rel}") }, canon, String::new())); }
+    if matches!(b.as_str(), "grep_search" | "find_by_name" | "glob" | "grep" | "search_web" | "read_url_content") { return Some(("search", if rel.is_empty() { format!("search ({b})") } else { format!("search {rel}") }, canon, String::new())); }
     (b == "device" || b.starts_with("browser_")).then(|| ("tool", format!("run {b}"), String::new(), String::new()))
 }
 pub(super) fn lead_heartbeat_due(state_path: &Path, session: &str, interval_secs: u64) -> bool {
@@ -58,7 +104,14 @@ fn classify_subagent_tool_steps(base_tool: &str, files: &[String], folder: &str,
     if matches!(b.as_str(), "write_file" | "write_to_file" | "write" | "edit_file" | "replace_file_content" | "multi_replace_file_content" | "apply_patch" | "edit" | "multiedit" | "strreplace" | "notebookedit") {
         let (tool, kind, verb) = if matches!(b.as_str(), "write_file" | "write_to_file" | "write") { ("write_file", "create", "create") } else { ("edit_file", "edit", "edit") };
         let mut out = Vec::new();
-        for f in files { let rel = short_rel(f, folder); if !rel.is_empty() && !out.iter().any(|(_, _, _, p, _): &(&str, &str, String, String, String)| p == &rel) { out.push((tool, kind, format!("{verb} {rel}"), rel, String::new())); if out.len() >= 12 { break; } } }
+        for f in files {
+            let (rel, canon) = (short_rel(f, folder), canonical_step_path(f, folder));
+            if !canon.is_empty() && !out.iter().any(|(_, _, _, p, _): &(&str, &str, String, String, String)| p == &canon) {
+                let lbl = if rel.is_empty() { canon.clone() } else { rel };
+                out.push((tool, kind, format!("{verb} {lbl}"), canon, String::new()));
+                if out.len() >= 12 { break; }
+            }
+        }
         return out;
     }
     if !cmd.trim().is_empty() && matches!(b.as_str(), "run_command" | "bash" | "shell" | "exec_command" | "run_shell_command") {
@@ -157,6 +210,42 @@ mod tests {
         assert_eq!((first["tool"].as_str(), first["kind"].as_str(), first["path"].as_str(), first["subagent_name"].as_str()), (Some("write_file"), Some("create"), Some("app/src/C00.svelte"), Some("Svelte UI Builder")));
         assert_eq!((edit["tool"].as_str(), edit["path"].as_str()), (Some("edit_file"), Some("app/src/App.svelte")));
         assert_eq!((cmd["tool"].as_str(), cmd["command"].as_str(), cmd["status"].as_str(), fail["status"].as_str()), (Some("run_command"), Some("npm run build && npm test"), Some("completed"), Some("failed")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_step_path_maps_attachments_to_api_files_and_preserves_external_absolute_paths() {
+        let folder = "/Users/you/demo-app";
+        let att = "/Users/you/.config/hive/attachments/9912-Screenshot 2026-01-01 at 12.00.00.png";
+        let (kind, lbl, path, _) = classify_lead_step("read_file", att, folder, "").unwrap();
+        assert_eq!((kind, lbl.as_str(), path.as_str()), ("read", "read 9912-Screenshot 2026-01-01 at 12.00.00.png", "/api/files/9912-Screenshot 2026-01-01 at 12.00.00.png"));
+        assert!(!path.starts_with("attachments/") && !lbl.contains("attachments/"));
+
+        let win_att = r"C:\Users\you\.config\hive\attachments\9912-shot.png";
+        assert_eq!(canonical_step_path(win_att, r"C:\Users\you\demo-app"), "/api/files/9912-shot.png");
+        assert_eq!(canonical_step_path("/var/lib/hive/files/9912-shot.png", folder), "/api/files/9912-shot.png");
+        assert_eq!(canonical_step_path("/api/files/9912-shot.png", folder), "/api/files/9912-shot.png");
+
+        let ext = "/tmp/external-dir/report.md";
+        let (ekind, elbl, epath, _) = classify_lead_step("read_file", ext, folder, "").unwrap();
+        assert_eq!((ekind, elbl.as_str(), epath.as_str()), ("read", "read external-dir/report.md", "/tmp/external-dir/report.md"));
+
+        let rel_f = "/Users/you/demo-app/src/main.rs";
+        let (rkind, rlbl, rpath, _) = classify_lead_step("read_file", rel_f, folder, "").unwrap();
+        assert_eq!((rkind, rlbl.as_str(), rpath.as_str()), ("read", "read src/main.rs", "src/main.rs"));
+
+        // Subagent write_file/edit_file uses the exact same canonical_step_path and clean display label.
+        let dir = std::env::temp_dir().join(format!("hive-sub-canon-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let (state_p, posts) = (dir.join("hook-state.json"), RefCell::new(Vec::<Value>::new()));
+        let hive = |_m: &str, _p: &str, b: Option<&Value>| -> Result<Value, String> { posts.borrow_mut().push(b.cloned().unwrap_or(Value::Null)); Ok(json!({"ok": true})) };
+        hook_state::remember_subagent_task(&state_p, "lead-2", &["sub-99"], 99, "Media Worker");
+        assert_eq!(emit_subagent_tool_step(&state_p, "lead-2", "sub-99", ("write_file", &[att.into(), ext.into()], folder, ""), false, &hive), 2);
+        let ps = posts.borrow();
+        let s0: Value = serde_json::from_str(ps[0]["text"].as_str().unwrap()).unwrap();
+        let s1: Value = serde_json::from_str(ps[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!((s0["path"].as_str(), s0["file_path"].as_str(), s0["label"].as_str()), (Some("/api/files/9912-Screenshot 2026-01-01 at 12.00.00.png"), Some("/api/files/9912-Screenshot 2026-01-01 at 12.00.00.png"), Some("create 9912-Screenshot 2026-01-01 at 12.00.00.png")));
+        assert_eq!((s1["path"].as_str(), s1["file_path"].as_str(), s1["label"].as_str()), (Some("/tmp/external-dir/report.md"), Some("/tmp/external-dir/report.md"), Some("create external-dir/report.md")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,12 +22,44 @@ struct PromptTraceSummary: Equatable {
 struct PromptTimelineAttachment: Identifiable, Equatable {
     let id, name, path: String
     var isImage: Bool { Self.isImagePath(path) || Self.isImagePath(name) }
+    private static func isHiveIdPrefixedLeaf(_ raw: String) -> Bool {
+        let leaf = raw.drop(while: { $0 == "/" })
+        guard !leaf.isEmpty, !leaf.contains("/"), !leaf.contains("\\") else { return false }
+        let digits = leaf.prefix(while: { $0.isASCII && $0.isNumber })
+        guard !digits.isEmpty else { return false }
+        let after = leaf.dropFirst(digits.count)
+        return after.first == "-" && after.count > 1
+    }
     static func normalizePath(_ raw: String) -> String {
         let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'"))
+        if p.isEmpty { return "" }
         if p.hasPrefix("/api/files/") || p.hasPrefix("http://") || p.hasPrefix("https://") { return p }
-        if p.hasPrefix("/var/lib/hive/files/") { return "/api/files/" + p.dropFirst("/var/lib/hive/files/".count) }
-        if p.hasPrefix("var/lib/hive/files/") { return "/api/files/" + p.dropFirst("var/lib/hive/files/".count) }
-        if let r = p.range(of: "/.config/hive/attachments/") { return "/api/files/" + p[r.upperBound...] }
+        if p.hasPrefix("api/files/") {
+            let rest = p.dropFirst("api/files/".count).drop(while: { $0 == "/" })
+            if !rest.isEmpty { return "/api/files/" + rest }
+        }
+        let norm = p.replacingOccurrences(of: "\\", with: "/")
+        if norm.hasPrefix("/var/lib/hive/files/") {
+            let rest = norm.dropFirst("/var/lib/hive/files/".count).drop(while: { $0 == "/" })
+            if !rest.isEmpty { return "/api/files/" + rest }
+        }
+        if norm.hasPrefix("var/lib/hive/files/") {
+            let rest = norm.dropFirst("var/lib/hive/files/".count).drop(while: { $0 == "/" })
+            if !rest.isEmpty { return "/api/files/" + rest }
+        }
+        if let r = norm.range(of: "/.config/hive/attachments/") {
+            let rest = norm[r.upperBound...].drop(while: { $0 == "/" })
+            if !rest.isEmpty { return "/api/files/" + rest }
+        }
+        if norm.hasPrefix(".config/hive/attachments/") {
+            let rest = norm.dropFirst(".config/hive/attachments/".count).drop(while: { $0 == "/" })
+            if !rest.isEmpty { return "/api/files/" + rest }
+        }
+        let rel = norm.hasPrefix("./") ? String(norm.dropFirst(2)) : norm
+        for prefix in ["attachments/", "files/"] where rel.hasPrefix(prefix) {
+            let rest = String(rel.dropFirst(prefix.count))
+            if isHiveIdPrefixedLeaf(rest) { return "/api/files/" + rest.drop(while: { $0 == "/" }) }
+        }
         return p
     }
     static func isImagePath(_ raw: String) -> Bool {
@@ -306,20 +338,70 @@ struct PromptTraceStep: Identifiable, Equatable {
     var isRunning: Bool { ["working", "running", "inprogress", "in_progress"].contains(status) }
     var isFailed: Bool { ["failed", "error"].contains(status) }
     var hasOutput: Bool { !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private static let fileActionRe = try? NSRegularExpression(pattern: #"^(read|edit|write|patch|create|update|open|view|modified|edited|wrote)\s+([^\s'"]+)"#, options: [.caseInsensitive])
+    private static let fileActionRe = try? NSRegularExpression(pattern: #"^(?:read|edit|write|patch|create|update|open|view|modified|edited|wrote)\s+(.+)$"#, options: [.caseInsensitive])
+    private static let fileWithExtRe = try? NSRegularExpression(pattern: #"^([^(\n]+\.[A-Za-z][A-Za-z0-9]{0,9}(?::\d+(?:-\d+)?(?::\d+)?|#L\d+(?:-L?\d+)?)?)(?=$|[\s,;:)\]])"#)
+    private static func extractFilePath(fromActionLine raw: String) -> String {
+        let line = raw.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !line.isEmpty, !line.hasPrefix("{"), let re = fileActionRe else { return "" }
+        let lns = line as NSString
+        guard let m = re.firstMatch(in: line, range: NSRange(location: 0, length: lns.length)), m.range(at: 1).location != NSNotFound else { return "" }
+        var rest = lns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if (rest.hasPrefix("\"") || rest.hasPrefix("'")), let q = rest.first, let end = rest.dropFirst().firstIndex(of: q) {
+            rest = String(rest[rest.index(after: rest.startIndex)..<end])
+        }
+        func isValid(_ s: String) -> Bool {
+            let c = s.trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'.,;:)"))
+            guard !c.isEmpty, !c.contains("://") else { return false }
+            if c.hasPrefix("/api/files/") || c.hasPrefix("api/files/") { return true }
+            let base = c.replacingOccurrences(of: #"(?::\d+(?:-\d+)?(?::\d+)?|#L\d+(?:-L?\d+)?)$"#, with: "", options: .regularExpression)
+            let ext = ((base as NSString).lastPathComponent as NSString).pathExtension.lowercased()
+            return FileMentionLinker.isValidExtension(ext)
+        }
+        let full = rest.trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'.,;:)"))
+        if isValid(full) {
+            if (full.hasPrefix("/api/files/") || full.hasPrefix("api/files/")),
+               let pIdx = full.range(of: " ("),
+               !FileMentionLinker.isValidExtension(((full as NSString).lastPathComponent as NSString).pathExtension.lowercased()) {
+                return String(full[..<pIdx.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+            return full
+        }
+        if let ere = fileWithExtRe {
+            let rns = rest as NSString
+            if let em = ere.firstMatch(in: rest, range: NSRange(location: 0, length: rns.length)), em.range(at: 1).location != NSNotFound {
+                let cand = rns.substring(with: em.range(at: 1)).trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'.,;:)"))
+                if isValid(cand) { return cand }
+            }
+        }
+        return ""
+    }
     static func parse(_ d: [String: Any], idx: Int) -> PromptTraceStep {
         let pick = { (m: [String: Any], ks: [String]) -> String in ks.compactMap { (m[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? "" }
         let args = (d["arguments"] as? [String: Any]) ?? (d["args"] as? [String: Any]) ?? [:], rawId = (d["id"] as? String) ?? ((d["id"] as? NSNumber)?.stringValue ?? "s-\(idx)"), rawText = pick(d, ["text"]), rawWho = pick(d, ["who"]).lowercased()
         let parsed = !rawText.isEmpty && ["tool", "tool-item", "command", "files", "edit", "read", "file", "search", "error", "subagent"].contains(rawWho) ? ChatEntry.fromStepRow(id: idx, who: rawWho, text: rawText)?.entry : nil
-        let tool = pick(d, ["tool", "kind"]), cmd = pick(d, ["command"]), ep = pick(d, ["path", "file_path", "target_file"]), argPath = ep.isEmpty ? pick(args, ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"]) : ep
+        let tool = pick(d, ["tool", "kind"]), cmd = pick(d, ["command"]), ep = pick(d, ["path", "file_path", "file", "target_file"]), argPath = ep.isEmpty ? pick(args, ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"]) : ep
         let pf = (parsed?.stepKind == "edit" || parsed?.stepKind == "read") ? (parsed?.stepInput.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-        let rawLbl = pick(d, ["label", "summary"]), label = !rawLbl.isEmpty ? rawLbl : (!cmd.isEmpty ? "exec \(cmd)" : (!tool.isEmpty && !argPath.isEmpty ? "\(tool) \(argPath)" : (parsed?.text.isEmpty == false ? parsed!.text : (!rawText.isEmpty ? rawText : (!tool.isEmpty ? tool : "Step")))))
+        let rawLbl = pick(d, ["label", "summary"])
+        var label = !rawLbl.isEmpty ? rawLbl : (!cmd.isEmpty ? "exec \(cmd)" : (!tool.isEmpty && !argPath.isEmpty ? "\(tool) \(argPath)" : (parsed?.text.isEmpty == false ? parsed!.text : (!rawText.isEmpty ? rawText : (!tool.isEmpty ? tool : "Step")))))
         var filePath = !argPath.isEmpty ? argPath : pf
-        if filePath.isEmpty, let re = fileActionRe {
-            let probe = !rawText.isEmpty ? rawText : label, pns = probe as NSString
-            if let m = re.firstMatch(in: probe, range: NSRange(location: 0, length: pns.length)), m.range(at: 2).location != NSNotFound {
-                let cand = pns.substring(with: m.range(at: 2)).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)")), ext = ((cand as NSString).lastPathComponent as NSString).pathExtension.lowercased()
-                if FileMentionLinker.isValidExtension(ext) || cand.hasPrefix("/api/files/") { filePath = cand }
+        if filePath.isEmpty {
+            for probe in [label, rawText] where !probe.isEmpty {
+                let cand = extractFilePath(fromActionLine: probe)
+                if !cand.isEmpty { filePath = cand; break }
+            }
+        }
+        if !filePath.isEmpty {
+            let origPath = filePath
+            filePath = PromptTimelineAttachment.normalizePath(filePath)
+            if filePath.hasPrefix("/api/files/") {
+                let leaf = String(filePath.dropFirst("/api/files/".count))
+                for fake in [origPath, "attachments/\(leaf)", "files/\(leaf)"] where !fake.isEmpty && label.hasSuffix(fake) {
+                    let prefix = String(label.dropLast(fake.count))
+                    if !prefix.isEmpty && prefix.last?.isWhitespace == true {
+                        label = prefix + leaf
+                        break
+                    }
+                }
             }
         }
         let lowTool = tool.lowercased(), lowLbl = label.lowercased()

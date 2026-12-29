@@ -164,11 +164,56 @@ fn strip_ids(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(|c| matches!(c, ' ' | '-' | ':' | '(' | ')')).into()
 }
 fn is_img(p: &str) -> bool { let c = p.split('?').next().unwrap_or(p).split('#').next().unwrap_or(p).to_ascii_lowercase(); [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".svg"].iter().any(|e| c.ends_with(e)) }
-fn file_url(raw: &str) -> String {
+fn is_hive_id_leaf(rest: &str) -> bool {
+    let leaf = rest.trim_start_matches('/');
+    let d = leaf.bytes().take_while(u8::is_ascii_digit).count();
+    !leaf.is_empty() && !leaf.contains(['/', '\\']) && d > 0 && leaf.as_bytes().get(d) == Some(&b'-') && leaf.len() > d + 1
+}
+fn normalize_trace_path(raw: &str, project_dir: Option<&std::path::Path>) -> String {
     let p = raw.trim().trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''));
-    if p.starts_with("/api/files/") || p.starts_with("http://") || p.starts_with("https://") { p.into() }
-    else if let Some(r) = p.strip_prefix("/var/lib/hive/files/").or_else(|| p.strip_prefix("var/lib/hive/files/")) { format!("/api/files/{r}") }
-    else if let Some((_, r)) = p.split_once("/.config/hive/attachments/") { format!("/api/files/{r}") } else { p.into() }
+    if p.is_empty() || p.starts_with("/api/files/") || p.starts_with("http://") || p.starts_with("https://") { return p.into(); }
+    if let Some(r) = p.strip_prefix("api/files/").map(|s| s.trim_start_matches('/')).filter(|s| !s.is_empty()) { return format!("/api/files/{r}"); }
+    let np = p.replace('\\', "/");
+    if let Some(r) = np.strip_prefix("/var/lib/hive/files/").or_else(|| np.strip_prefix("var/lib/hive/files/")).or_else(|| np.strip_prefix(".config/hive/attachments/")).or_else(|| np.split_once("/.config/hive/attachments/").map(|(_, r)| r)).map(|s| s.trim_start_matches('/')).filter(|s| !s.is_empty()) {
+        return format!("/api/files/{r}");
+    }
+    let rel = np.strip_prefix("./").unwrap_or(&np);
+    if let Some(r) = rel.strip_prefix("attachments/").or_else(|| rel.strip_prefix("files/")).filter(|r| is_hive_id_leaf(r) && !project_dir.is_some_and(|d| d.join(rel).is_file())) {
+        return format!("/api/files/{}", r.trim_start_matches('/'));
+    }
+    p.into()
+}
+fn file_url(raw: &str) -> String { normalize_trace_path(raw, None) }
+fn normalize_trace_step_paths(obj: &mut Value, project_dir: Option<&std::path::Path>) {
+    let mut api_leaf: Option<(String, String)> = None;
+    for k in ["path", "file", "file_path"] {
+        if let Some(raw) = obj.get(k).and_then(Value::as_str).map(str::to_string).filter(|r| !r.trim().is_empty()) {
+            let np = normalize_trace_path(&raw, project_dir);
+            if np != raw {
+                if api_leaf.is_none() { if let Some(l) = np.strip_prefix("/api/files/") { api_leaf = Some((raw.trim().into(), l.into())); } }
+                obj[k] = json!(np);
+            }
+        }
+    }
+    if let Some(arr) = obj.get_mut("changes").and_then(Value::as_array_mut) {
+        for ch in arr.iter_mut() { for k in ["path", "file"] { if let Some(raw) = ch.get(k).and_then(Value::as_str).map(str::to_string).filter(|r| !r.trim().is_empty()) { let np = normalize_trace_path(&raw, project_dir); if np != raw { ch[k] = json!(np); } } } }
+    }
+    if !["path", "file", "file_path"].iter().any(|k| !s(&obj[*k]).trim().is_empty()) {
+        let probe = { let l = s(&obj["label"]); if !l.trim().is_empty() { l } else { let tx = s(&obj["text"]); if tx.trim_start().starts_with('{') { String::new() } else { tx } } };
+        if let Some((v, r)) = probe.trim().lines().next().unwrap_or("").trim().split_once(char::is_whitespace) {
+            if matches!(v.to_ascii_lowercase().as_str(), "read" | "edit" | "write" | "patch" | "create" | "update" | "open" | "view" | "modified" | "edited" | "wrote") {
+                let np = normalize_trace_path(r.trim(), project_dir);
+                if let Some(l) = np.strip_prefix("/api/files/") { obj["path"] = json!(np); api_leaf = Some((r.trim().into(), l.into())); }
+            }
+        }
+    }
+    if let Some((raw_orig, leaf)) = api_leaf {
+        if let Some(lbl) = obj.get("label").and_then(Value::as_str).map(str::to_string) {
+            let (fa, ff) = (format!("attachments/{leaf}"), format!("files/{leaf}"));
+            let pfx = [raw_orig.as_str(), fa.as_str(), ff.as_str()].into_iter().find_map(|sf| lbl.strip_suffix(sf)).filter(|p| !p.is_empty() && p.ends_with(char::is_whitespace)).map(str::to_string);
+            if let Some(pfx) = pfx { obj["label"] = json!(format!("{pfx}{leaf}")); }
+        }
+    }
 }
 fn push_att(atts: &mut Vec<Value>, seen: &mut HashSet<String>, raw_p: &str, hint: &str) {
     let p = raw_p.trim().trim_matches(|c| matches!(c, '<' | '>' | '"' | '\'')); if p.is_empty() { return; }
@@ -973,12 +1018,20 @@ fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value, enrich_g
                     if let Some(v) = m.get(ik) { let sv = v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())).unwrap_or_default(); if !sv.trim().is_empty() { ext_id = sv; break; } }
                 }
                 for k in ["tool", "kind", "label", "path", "file", "file_path", "command", "output", "status", "added", "removed", "diff", "duration_ms", "changes"] { if let Some(v) = m.get(k) { obj[k] = v.clone(); } }
+                if !["path", "file", "file_path"].iter().any(|k| !s(&obj[*k]).trim().is_empty()) {
+                    if let Some(raw) = ["arguments", "args"].iter().filter_map(|ak| m.get(*ak)?.as_object()).find_map(|am| ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"].iter().filter_map(|k| am.get(*k)?.as_str()).find(|v| !v.trim().is_empty())) {
+                        let np = normalize_trace_path(raw, sc.project_dir.as_deref());
+                        if np != raw.trim() { obj["path"] = json!(np); }
+                    }
+                }
             }
         }
+        normalize_trace_step_paths(&mut obj, sc.project_dir.as_deref());
         let (tl, lbl) = (s(&obj["tool"]), { let l = s(&obj["label"]); if !l.is_empty() { l } else { s(&obj["command"]) } });
         if is_bookkeeping_step(&tl, &lbl, &txt) { return; }
         if enrich_git {
             crate::db::catchup_view::enrich_step_edit_fields(sc.project_dir.as_deref(), &mut obj, &mut tr.git_cache);
+            normalize_trace_step_paths(&mut obj, sc.project_dir.as_deref());
         }
         let lbl_key = norm(if !lbl.is_empty() { &lbl } else { &txt });
         let mut hit = (!ext_id.is_empty()).then(|| tr.step_idx.get(&format!("id:{ext_id}")).copied()).flatten();
@@ -1231,6 +1284,29 @@ mod timeline_perf_and_sender_tests {
         assert_eq!(s(&ext["sender_name"]), "claude");
         assert!(!s(&ext["text"]).contains("Message Hive task #42:"), "internal prefix stripped from body");
         assert!(prompts.iter().any(|p| s(&p["who"]) == "owner" && s(&p["text"]).contains("Direct owner follow up")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_trace_attachment_paths_normalize_to_api_files() {
+        let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("hive-tl-att-trace-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let (ts, tok) = (crate::db::now(), "t".repeat(48));
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','TraceLead','working',?,?)", args!(ts, ts));
+        let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Check attached screenshot',?,'direct','trace-proj')", args!(ts, json!({"project":"trace-proj"}).to_string()));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'trace-proj','Inspect screenshot','Check attached screenshot','[\"mac\"]','normal','working',?,'direct',?,?)", args!(req1, aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('trace-proj','Trace Proj','active',?,?,?)", args!(aid, tid, ts));
+        for (off, step) in [(100, json!({"tool":"read","label":"read attachments/9912-Screenshot 2026-01-01.png","path":"attachments/9912-Screenshot 2026-01-01.png","status":"completed"})), (200, json!({"tool":"read","label":"read /Users/you/.config/hive/attachments/9913-Diagram.png","path":"/Users/you/.config/hive/attachments/9913-Diagram.png","status":"completed"})), (300, json!({"tool":"read","label":"read /var/lib/hive/files/9914-Clip.mp4","path":"/var/lib/hive/files/9914-Clip.mp4","status":"completed"})), (400, json!({"tool":"read","label":"read attachments/logo.png","path":"attachments/logo.png","status":"completed"}))] {
+            hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'tool-item',?)", args!(ts + off, aid, tid, req1, step.to_string()));
+        }
+        let res = handle_prompt_trace(&hive, &format!("req:{req1}"), &Req { method: "GET".into(), path: format!("/api/prompts/req:{req1}/trace"), query: [("project".into(), "trace-proj".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(res.status, 200);
+        let steps = serde_json::from_slice::<Value>(&res.body).unwrap()["steps"].as_array().unwrap().clone();
+        assert_eq!((steps.len(), s(&steps[0]["path"]).as_str(), s(&steps[0]["label"]).as_str(), s(&steps[1]["path"]).as_str(), s(&steps[2]["path"]).as_str(), s(&steps[3]["path"]).as_str()), (4, "/api/files/9912-Screenshot 2026-01-01.png", "read 9912-Screenshot 2026-01-01.png", "/api/files/9913-Diagram.png", "/api/files/9914-Clip.mp4", "attachments/logo.png"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
