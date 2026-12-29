@@ -641,7 +641,7 @@ impl Hive {
     pub(crate) fn can_lead_yield_to_subagents(&self, agent: i64, task: i64) -> bool {
         if agent <= 0 || self.is_subagent_task(agent, task) { return false; }
         let pools = self.session_subagent_pool_counts(task);
-        if self.active_subagents_for_agent(agent) <= 0 && pools.total_running() <= 0 { return false; }
+        if self.active_subagents_for_agent(agent) <= 0 && pools.total_running() <= 0 && pools.total_queued() <= 0 { return false; }
         if self.db.get("select 1 from messages where to_agent=? and seen=0 and kind in ('owner_steer','queued_owner') limit 1", args!(agent)).is_some() { return false; }
         let ts = now();
         let has_undelegated = self.db.all(

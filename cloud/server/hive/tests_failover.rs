@@ -745,6 +745,13 @@ fn restart_skips_delegated_owner_message_and_lead_yields_cleanly_to_running_suba
         assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(head)).unwrap()["status"]), "working");
         assert!(!hive.rechecked.lock().unwrap().contains(&aid), "Lead yield must not trigger RECHECK human-pause loop");
     }
+    // 4. Under VM CPU/warm-pool backpressure (0 running subagents, >=1 queued subagent, 0 un-delegated ready tasks), Lead must still be allowed to yield so it frees its warm-pool slot.
+    hive.db.run("update tasks set status='queued', agent_id=0 where id=?", args!(s_tid));
+    hive.db.run("update agents set status='idle' where id=?", args!(s_aid));
+    hive.db.run("update agents set status='working' where id=?", args!(aid));
+    assert!(hive.can_lead_yield_to_subagents(aid, head), "Lead with queued subagents under backpressure must be allowed to yield");
+    let ans_q = hive.mcp(tok, &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"end_turn","arguments":{"status":"waiting_for_subagents","reply":"Queued subagent under backpressure."}}})).unwrap().unwrap();
+    assert_eq!(ans_q["result"]["isError"], json!(false), "queued subagent yield failed: {ans_q}");
 }
 
 #[test]
