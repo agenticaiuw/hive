@@ -203,60 +203,84 @@ struct ContentView: View {
     }
 }
 
+struct WorkspaceSearchHit: Identifiable, Equatable {
+    let id, kind, project, title, snippet, matchedIn, status: String; let taskId: Int; let at: Int64; var navTarget = ""
+    var kindLabel: String { ["prompt": "Prompt", "outcome": "Outcome", "task": "Task", "rule": "Rule", "knowledge": "Knowledge", "project": "Project", "session": "Session", "view": "Home"][kind] ?? kind.capitalized }
+    var dedupKey: String { (kind == "task" || kind == "outcome") && taskId > 0 ? "task:\(taskId)" : id }
+}
+extension IdeStore {
+    func searchWorkspace(query: String, project: String?, limit: Int = 40) async -> [WorkspaceSearchHit]? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines); guard !q.isEmpty else { return [] }
+        let ok = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        var path = "/api/search?q=\(q.addingPercentEncoding(withAllowedCharacters: ok) ?? q)&limit=\(max(1, min(limit, 100)))"
+        if let p = project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty { path += "&project=\(p.addingPercentEncoding(withAllowedCharacters: ok) ?? p)" }
+        guard let res = await api("GET", path, timeout: 10, idempotent: true, silent: true) as? [String: Any], let rows = res["results"] as? [[String: Any]] else { return nil }
+        return rows.compactMap { r in guard let id = r["id"] as? String, !id.isEmpty else { return nil }; return WorkspaceSearchHit(id: id, kind: (r["kind"] as? String ?? "task").lowercased(), project: r["project"] as? String ?? "", title: r["title"] as? String ?? "", snippet: r["snippet"] as? String ?? "", matchedIn: r["matched_in"] as? String ?? "", status: r["status"] as? String ?? "", taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, at: (r["at"] as? NSNumber)?.int64Value ?? 0) }
+    }
+}
 struct WorkspaceSearch: View {
     @ObservedObject var s: IdeStore
-    @State private var query = ""
-    @FocusState private var focused: Bool
-    private func matches(_ text: String) -> Bool { query.isEmpty || text.localizedCaseInsensitiveContains(query) }
-    private func matchesSession(_ group: BoardSession) -> Bool {
-        let t = group.focus
-        return matches([group.title, t.hiveTitle, t.title, t.agentName, t.project,
-                        s.sessionTag(for: t)?.name ?? "", t.sourceLabel].joined(separator: " "))
+    @State private var query = ""; @State private var remoteHits: [WorkspaceSearchHit] = []; @State private var remoteQuery = ""; @State private var isLoading = false; @State private var searchTask: Task<Void, Never>? = nil; @FocusState private var focused: Bool
+    private var activeProjectSlug: String? { IdeStore.rightPanelScopeProjectSlug(s.rightPanelScopeKey) ?? (s.selectedProject.isEmpty ? nil : s.selectedProject) }
+    private static func matchesTokens(_ text: String, _ tokens: [String]) -> Bool { let low = text.lowercased(); return tokens.allSatisfy { t in low.contains(t) || (t.count >= 5 && t.hasSuffix("ed") && low.contains(String(t.dropLast()))) || (t.count >= 6 && t.hasSuffix("ing") && low.contains(String(t.dropLast(3)))) || (t.count >= 5 && t.hasSuffix("s") && low.contains(String(t.dropLast()))) } }
+    private func localHits(for raw: String) -> [WorkspaceSearchHit] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines), tokens = trimmed.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { !$0.isEmpty }; var out: [WorkspaceSearchHit] = []
+        for (l, d, tg) in [("Home", "Waiting on you and ready to review", "home")] where Self.matchesTokens("\(l) \(d)", tokens) { out.append(.init(id: "view:\(tg)", kind: "view", project: "", title: l, snippet: d, matchedIn: "nav", status: "", taskId: 0, at: 0, navTarget: tg)) }
+        for p in s.cachedFolderProjects where Self.matchesTokens("\(p.label) \(p.slug)", tokens) { out.append(.init(id: "proj:\(p.slug.lowercased())", kind: "project", project: p.slug, title: p.label, snippet: "", matchedIn: "project", status: "", taskId: 0, at: p.lastOutcomeAt)) }
+        for g in s.sessions { let t = g.focus; if Self.matchesTokens([g.title, t.hiveTitle, t.title, t.agentName, t.project, s.sessionTag(for: t)?.name ?? "", t.sourceLabel].joined(separator: " "), tokens) { out.append(.init(id: "sess:\(g.id)", kind: "session", project: t.project, title: g.title, snippet: "", matchedIn: "session", status: t.status, taskId: t.id, at: t.updated)) } }
+        guard !trimmed.isEmpty else { return out }
+        for t in s.allTasks where Self.matchesTokens("#\(t.id) \(t.project) \(t.title) \(t.quote) \(t.outcome)", tokens) { let o = !t.outcome.isEmpty && Self.matchesTokens(t.outcome, tokens) && !Self.matchesTokens(t.title, tokens); out.append(.init(id: "task:\(t.id)", kind: o ? "outcome" : "task", project: t.project, title: t.title.isEmpty ? (s.developerMode ? "#\(t.id)" : "Task") : t.title, snippet: String((o ? t.outcome : t.quote).prefix(140)), matchedIn: o ? "outcome" : "title", status: t.status, taskId: t.id, at: t.updated)) }
+        for r in s.rules where Self.matchesTokens("R\(r.id) \(r.text) \(r.scope) \(r.codeRefs.map(\.label).joined(separator: " "))", tokens) { out.append(.init(id: "rule:\(r.id)", kind: "rule", project: "", title: r.text, snippet: r.scope, matchedIn: "rule", status: "active", taskId: 0, at: 0, navTarget: "r\(r.id)")) }
+        for f in s.facts where Self.matchesTokens("\(f.key) \(f.value)", tokens) { out.append(.init(id: "fact:\(f.domain):\(f.key)", kind: "knowledge", project: "", title: f.key, snippet: f.value, matchedIn: "knowledge", status: f.section, taskId: 0, at: 0, navTarget: f.domain)) }
+        for o in s.objects where Self.matchesTokens("\(o.kind) \(o.title) \(o.summary)", tokens) { out.append(.init(id: "obj:\(o.id)", kind: "knowledge", project: "", title: o.title.isEmpty ? o.kind : o.title, snippet: o.summary, matchedIn: "knowledge", status: o.kind, taskId: 0, at: 0, navTarget: "obj:\(o.kind)")) }
+        return out
     }
-    private func hit(_ label: String, _ text: String, action: @escaping () -> Void) -> some View {
-        Button { s.searching = false; action() } label: {
-            HStack { Tag(text: label).frame(maxWidth: 150, alignment: .leading).fixedSize(); Text(text).lineLimit(2).multilineTextAlignment(.leading); Spacer() }
-                .padding(8).contentShape(Rectangle())
-        }.buttonStyle(HandPlain())
+    private var displayedHits: [WorkspaceSearchHit] { let tr = query.trimmingCharacters(in: .whitespacesAndNewlines), loc = localHits(for: tr); guard !tr.isEmpty, remoteQuery == tr, !remoteHits.isEmpty else { return loc }; var seen = Set<String>(), merged: [WorkspaceSearchHit] = []; for h in remoteHits + loc where seen.insert(h.dedupKey).inserted { merged.append(h) }; return merged }
+    private func openHit(_ h: WorkspaceSearchHit) {
+        s.searching = false
+        switch h.kind {
+        case "task", "outcome": if h.taskId > 0 { s.requestOpenTaskOverlay(h.taskId) }
+        case "prompt": if !h.project.isEmpty { s.requestWorkspaceRoute("project:\(h.project):prompts") } else if h.taskId > 0 { s.requestOpenTaskOverlay(h.taskId) }
+        case "rule": s.show(.rules, result: h.navTarget.isEmpty ? h.id.replacingOccurrences(of: "rule:", with: "r") : h.navTarget)
+        case "knowledge": s.show(.knowledge, result: h.navTarget)
+        case "project": s.requestWorkspaceRoute("project:\(h.project)")
+        case "session": if h.taskId > 0 { s.openAgentView(forTaskId: h.taskId) }
+        default: s.requestWorkspaceRoute(h.navTarget.isEmpty ? "home" : h.navTarget)
+        }
+    }
+    private func scheduleRemoteSearch(_ raw: String) {
+        searchTask?.cancel(); let tr = raw.trimmingCharacters(in: .whitespacesAndNewlines); guard !tr.isEmpty else { remoteHits = []; remoteQuery = ""; isLoading = false; return }
+        isLoading = true; let proj = activeProjectSlug
+        searchTask = Task { try? await Task.sleep(nanoseconds: 150_000_000); guard !Task.isCancelled else { return }; let hits = await s.searchWorkspace(query: tr, project: proj, limit: 40); guard !Task.isCancelled else { return }; remoteHits = hits ?? []; remoteQuery = tr; isLoading = false }
+    }
+    private func rowView(_ h: WorkspaceSearchHit) -> some View {
+        let projLabel = h.project.isEmpty ? "" : CalmRailModel.projectLabel(for: h.project, projects: s.projects)
+        return Button { openHit(h) } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Tag(text: h.kindLabel).fixedSize()
+                    if !projLabel.isEmpty { Text(projLabel).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.bg, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line)).lineLimit(1) }
+                    if s.developerMode && h.taskId > 0 && (h.kind == "task" || h.kind == "outcome") { Text("#\(h.taskId)").font(mono(11)).foregroundStyle(Ink.faint) }
+                    Spacer(minLength: 4)
+                }
+                Text(h.title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(2).multilineTextAlignment(.leading)
+                if !h.snippet.isEmpty { Text(h.snippet).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading) }
+            }.padding(.horizontal, 10).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).handCursor()
     }
     var body: some View {
-        let sessions = s.sessions
+        let rows = displayedHits
         VStack(spacing: 8) {
-            HStack {
-                Image(systemName: "magnifyingglass")
-                TextField("Search sessions, tasks, rules and Knowledge Base", text: $query).textFieldStyle(.plain).focused($focused)
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Ink.muted)
+                TextField("Search prompts, tasks, outcomes, rules, and Knowledge Base", text: $query).textFieldStyle(.plain).focused($focused).onSubmit { if let first = rows.first { openHit(first) } }
+                if isLoading { Spinner() }
                 IconButton(icon: "xmark", help: "Close") { s.searching = false }
             }.padding(.horizontal, 8)
             Hair()
-            ScrollView {
-                LazyVStack(alignment: .leading) {
-                    ForEach([
-                        ("Home", "Waiting on you and ready to review", "home"),
-                    ].filter { matches("\($0.0) \($0.1)") }, id: \.2) { label, desc, target in
-                        hit(label, desc) { s.requestWorkspaceRoute(target) }
-                    }
-                    ForEach(sessions.filter(matchesSession)) { g in
-                        hit(s.sessionTag(for: g.focus)?.name ?? "Session", g.title) { s.open(task: g.focus.id) }
-                    }
-                    if !query.isEmpty {
-                        ForEach(s.allTasks.filter { matches("#\($0.id) \($0.title) \($0.quote) \($0.outcome)") }) { t in
-                            hit(s.developerMode ? "#\(t.id)" : "Task", t.title) { s.open(task: t.id) }
-                        }
-                        ForEach(s.rules.filter { matches("R\($0.id) \($0.text) \($0.scope) \($0.codeRefs.map(\.label).joined(separator: " "))") }) { r in
-                            hit(s.developerMode ? "R\(r.id)" : "Rule", r.text) { s.show(.rules, result: "r\(r.id)") }
-                        }
-                        ForEach(s.facts.filter { matches("\($0.key) \($0.value)") }) { f in
-                            hit(f.section, "\(f.key) — \(f.value)") { s.show(.knowledge, result: f.domain) }
-                        }
-                        ForEach(s.objects.filter { matches("\($0.kind) \($0.title) \($0.summary)") }) { o in
-                            hit(o.kind, "\(o.title) — \(o.summary)") { s.show(.knowledge, result: "obj:\(o.kind)") }
-                        }
-                    }
-                }
-            }.scrollIndicators(.never)
-        }.padding(14).frame(width: 590, height: 420).background(Ink.card, in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Ink.strong)).shadow(radius: 30)
-        .onAppear { focused = true; s.refreshState() }.onExitCommand { s.searching = false }
+            ScrollView { LazyVStack(alignment: .leading, spacing: 2) { if rows.isEmpty { Text(isLoading ? "Searching…" : "No matching prompts, tasks, or outcomes").font(Ink.metaFont).foregroundStyle(Ink.faint).padding(12) } else { ForEach(rows) { rowView($0) } } } }.scrollIndicators(.never)
+        }.padding(14).frame(width: 620, height: 460).background(Ink.card, in: RoundedRectangle(cornerRadius: 20)).overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Ink.strong)).shadow(radius: 30)
+        .onAppear { focused = true; s.refreshState() }.onChange(of: query) { _, next in scheduleRemoteSearch(next) }.onDisappear { searchTask?.cancel() }.onExitCommand { s.searching = false }
     }
 }
 // Connection/permission banners above the workspace.

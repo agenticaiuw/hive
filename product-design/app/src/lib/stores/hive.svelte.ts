@@ -7,7 +7,7 @@ import { isTaskDone, isTaskUnread } from '../utils/format.js';
 export function createHiveStore() {
   let state = $state<HiveState>({ projects: [], tasks: [], subagents: [], approvals: [] });
   let route = $state<MainRoute>('home'), projectSlug = $state(''), projectTab = $state<ProjectTab>('prompts');
-  let selectedTaskId = $state<number | null>(null), settingsTab = $state<SettingsTab>('general'), settingsFocus = $state('');
+  let selectedTaskId = $state<number | null>(null), fallbackTask = $state<HiveTask | null>(null), settingsTab = $state<SettingsTab>('general'), settingsFocus = $state('');
   let devMode = $state(false), loading = $state(true), error = $state(''), now = $state(Date.now());
   let contextMenu = $state<TaskContextMenuState | null>(null), lightbox = $state<{ src: string; alt: string } | null>(null);
   let focusedSubagent = $state<{ id: string; name: string } | null>(null);
@@ -19,7 +19,7 @@ export function createHiveStore() {
   const projects = $derived<HiveProject[]>(state.projects.filter((p) => p && String(p.status ?? '').toLowerCase() !== 'archived' && p.slug));
   const activeProject = $derived(projects.find((p) => p.slug.toLowerCase() === projectSlug.toLowerCase()) ?? null);
   const projectTasks = $derived(projectSlug ? visibleTasks.filter((t) => String(t.project ?? '').toLowerCase() === projectSlug.toLowerCase()) : []);
-  const selectedTask = $derived<HiveTask | null>(selectedTaskId ? (state.tasks.find((t) => t.id === selectedTaskId) ?? null) : null);
+  const selectedTask = $derived.by<HiveTask | null>(() => { if (!selectedTaskId) return null; const hit = state.tasks.find((t) => t.id === selectedTaskId); if (hit) return hit; const out = outcomeCache[selectedTaskId]; return out ? { ...out, project: out.project ?? fallbackTask?.project } : (fallbackTask?.id === selectedTaskId ? fallbackTask : null); });
   const composerTarget = $derived.by<ComposerTarget>(() => {
     if (focusedSubagent) return { kind: 'subagent', subagentId: focusedSubagent.id, name: focusedSubagent.name };
     if (selectedTask) {
@@ -55,8 +55,9 @@ export function createHiveStore() {
     try { await markTaskReviewed(tid, reviewed); } catch { state = { ...state, tasks: prev }; }
   }
   function openProject(slug: string, tab: ProjectTab = 'prompts'): void { route = 'project'; projectSlug = slug; projectTab = tab; selectedTaskId = null; focusedSubagent = null; void loadTimeline(slug); }
-  function openTask(tid: number): void {
-    const t = state.tasks.find((x) => x.id === tid); if (t?.project) { route = 'project'; projectSlug = t.project; }
+  function openTask(tid: number, hint?: Partial<HiveTask>): void {
+    const t = state.tasks.find((x) => x.id === tid), proj = t?.project ?? hint?.project ?? ''; route = 'project'; if (proj) projectSlug = proj;
+    fallbackTask = t ? null : { id: tid, title: hint?.title ?? `Task #${tid}`, project: proj, status: hint?.status ?? 'done', updated: hint?.updated ?? hint?.at };
     selectedTaskId = tid; focusedSubagent = null; void loadOutcome(tid, true);
     if (t && isTaskDone(t) && isTaskUnread(t)) void toggleTaskRead(tid, true);
   }

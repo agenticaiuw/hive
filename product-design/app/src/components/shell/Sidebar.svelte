@@ -1,8 +1,8 @@
 <script lang="ts">
   import type { HiveProject, HiveTask, MainRoute } from '../../lib/types/hive.js';
   import { isTaskDone, isTaskUnread, projectLabel } from '../../lib/utils/format.js';
-  interface Props { route: MainRoute; projectSlug: string; projects: HiveProject[]; tasks: HiveTask[]; devMode: boolean; onhome: () => void; onproject: (slug: string) => void; onaddons: () => void; onsettings: () => void; }
-  let { route, projectSlug, projects, tasks, devMode, onhome, onproject, onaddons, onsettings }: Props = $props();
+  interface Props { route: MainRoute; projectSlug: string; projects: HiveProject[]; tasks: HiveTask[]; devMode: boolean; onhome: () => void; onproject: (slug: string) => void; onaddons: () => void; onsettings: () => void; onsearch?: () => void; }
+  let { route, projectSlug, projects, tasks, devMode, onhome, onproject, onaddons, onsettings, onsearch }: Props = $props();
   const projectRows = $derived(projects.map((proj) => {
     let waiting = 0, working = 0, unread = 0; const low = proj.slug.toLowerCase();
     for (const t of tasks) {
@@ -13,7 +13,7 @@
   }));
 </script>
 <aside class="sidebar" aria-label="Workspace navigation">
-  <div class="sb-brand"><span>Hive</span>{#if devMode}<span class="pill accent">Dev</span>{/if}</div>
+  <div class="sb-brand"><span style="display:inline-flex;align-items:center;gap:6px">Hive{#if devMode}<span class="pill accent">Dev</span>{/if}</span>{#if onsearch}<button type="button" class="cmdk-trigger" aria-label="Search workspace" data-open-search="1" onclick={onsearch}>⌘K</button>{/if}</div>
   <nav style="display:flex;flex-direction:column;gap:2px">
     <button type="button" class={['nav-row', route === 'home' && 'active']} onclick={onhome}><span>Home</span></button>
     <button type="button" class={['nav-row', route === 'addons' && 'active']} onclick={onaddons}><span>Add-ons</span></button>

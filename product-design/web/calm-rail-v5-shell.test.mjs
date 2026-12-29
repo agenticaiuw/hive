@@ -189,9 +189,9 @@ test('Right panel fullscreen, drag-resize, video/audio playback, Changes tab, in
 
   // 3. Video & Audio playback in Files pane
   const vidHtml = renderRightPanelHtml({ open: true, tab: 'files', fileState: { path: '/tmp/demo.mp4', data: { path: '/tmp/demo.mp4', name: 'demo.mp4', kind: 'video', raw_url: '/api/file-preview?path=%2Ftmp%2Fdemo.mp4&raw=1' } }, esc });
-  assert.ok(vidHtml.includes('<video class="v5-rp-video"') && vidHtml.includes('playsinline') && vidHtml.includes('preload="auto"'));
+  assert.ok(vidHtml.includes('<video class="v5-rp-video"') && vidHtml.includes('playsinline') && vidHtml.includes('preload="metadata"'));
   const audHtml = renderRightPanelHtml({ open: true, tab: 'files', fileState: { path: '/tmp/clip.mp3', data: { path: '/tmp/clip.mp3', name: 'clip.mp3', kind: 'audio', raw_url: '/api/file-preview?path=%2Ftmp%2Fclip.mp3&raw=1' } }, esc });
-  assert.ok(audHtml.includes('<audio class="v5-rp-audio"') && audHtml.includes('preload="auto"'));
+  assert.ok(audHtml.includes('<audio class="v5-rp-audio"') && audHtml.includes('preload="metadata"'));
 
   // 4. In-file find & line quote + Project files with git change badges (no Mentioned/Artifacts section)
   assert.deepEqual(extractSessionMentionedFiles([{ outcome: 'Check README.md and src/app.js' }]).map(f => f.name), ['README.md', 'app.js']);

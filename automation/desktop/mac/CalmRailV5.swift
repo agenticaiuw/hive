@@ -619,10 +619,14 @@ struct CalmRailV5RootView: View {
         }
         .onChange(of: s.page) { _, _ in syncFromStore() }
         .onChange(of: s.workspaceRouteNavSeq) { _, _ in
-            let target = s.workspaceRouteNavTarget
-            guard !target.isEmpty else { return }
+            let target = s.workspaceRouteNavTarget; guard !target.isEmpty else { return }
             closeSettings(); closeTaskOverlay(restoreSession: false)
             if target == "home" { openHome() }
+            else if target.hasPrefix("project:") {
+                let r = String(target.dropFirst(8)), wp = r.hasSuffix(":prompts"), sl = wp ? String(r.dropLast(8)) : r, cn = CalmRailModel.canonicalProjectSlug(sl, projects: s.projects)
+                if wp && !cn.isEmpty { CalmRailModel.saveTaskFilter("prompts", for: "proj:\(cn.lowercased())") }
+                openProject(sl); if wp { agentTaskFilter = "prompts" }
+            }
         }
         .onChange(of: route) { oldRoute, newRoute in
             taskVisibleLimit = 60

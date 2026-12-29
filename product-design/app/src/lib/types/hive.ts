@@ -33,3 +33,4 @@ export interface TriageCluster { id: string; entity_kind: 'rule' | 'memory'; kin
 export interface ActiveRuleItem { id: number; text: string; scope?: string; quote?: string; active?: boolean | number; overrides?: number; hits?: number; }
 export interface RightPanelTab { id: string; kind: RightPanelTabKind; title: string; path?: string; taskId?: number; commit?: string; inlineDiff?: string; line?: number; url?: string; subagentId?: string; }
 export interface TaskContextMenuState { taskId: number; title: string; isUnread: boolean; x: number; y: number; }
+export interface WorkspaceSearchHit { kind: 'prompt' | 'task' | 'outcome' | 'rule' | 'knowledge'; id: string; task_id?: number | null; project?: string; title: string; snippet?: string; matched_in?: string; status?: string; at?: number; }

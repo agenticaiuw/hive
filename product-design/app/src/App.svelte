@@ -11,6 +11,7 @@
   import SettingsView from './components/settings/SettingsView.svelte';
   import ImageLightbox from './components/shared/ImageLightbox.svelte';
   import TaskContextMenu from './components/shared/TaskContextMenu.svelte';
+  import CommandSearchModal from './components/shell/CommandSearchModal.svelte';
   import Sidebar from './components/shell/Sidebar.svelte';
   import TopBar from './components/shell/TopBar.svelte';
   import HomeView from './components/views/HomeView.svelte';
@@ -18,7 +19,7 @@
 
   let { store = hiveStore, rp = rightPanelStore, disablePolling = false }: { store?: ReturnType<typeof createHiveStore>; rp?: ReturnType<typeof createRightPanelStore>; disablePolling?: boolean } = $props();
   let composerRef = $state<{ insertInlineQuote: (q: InlineQuotePayload) => void } | null>(null);
-  let lastQSeq = 0, addons = $state<Array<{ slug: string; title: string; installed?: boolean }>>([]);
+  let lastQSeq = 0, addons = $state<Array<{ slug: string; title: string; installed?: boolean }>>([]), searchOpen = $state(false);
 
   $effect(() => { const pq = store.pendingQuote; if (pq && pq.seq !== lastQSeq && composerRef) { lastQSeq = pq.seq; composerRef.insertInlineQuote(pq.quote); } });
   $effect(() => { if (store.route === 'addons') fetchAddonsMarketplace().then((r) => { addons = r.addons ?? []; }).catch(() => {}); });
@@ -36,9 +37,9 @@
   const rightOpen = $derived(canShowRight && rp.isOpen(store.route, store.projectSlug));
   const currentPanel = $derived(canShowRight ? rp.getState(store.projectSlug) : null);
 </script>
-<svelte:window onkeydown={(e) => { if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === '\\' && canShowRight) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
+<svelte:window onkeydown={(e) => { if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === '\\' && canShowRight) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
 <div class="app-shell">
-  <Sidebar route={store.route} projectSlug={store.projectSlug} projects={store.projects} tasks={store.visibleTasks} devMode={store.devMode} onhome={() => { store.route = 'home'; }} onproject={(s) => store.openProject(s)} onaddons={() => { store.route = 'addons'; }} onsettings={() => store.openSettings('general')} />
+  <Sidebar route={store.route} projectSlug={store.projectSlug} projects={store.projects} tasks={store.visibleTasks} devMode={store.devMode} onhome={() => { store.route = 'home'; }} onproject={(s) => store.openProject(s)} onaddons={() => { store.route = 'addons'; }} onsettings={() => store.openSettings('general')} onsearch={() => { searchOpen = true; }} />
   <div class="main-col">
     <TopBar route={store.route} projectSlug={store.projectSlug} projectTab={store.projectTab} {rightOpen} onselecttab={(t) => { store.projectTab = t; }} ontoggleright={() => { if (canShowRight) rp.toggleOpen(store.projectSlug); }} />
     <main class="workspace-scroll">
@@ -64,3 +65,4 @@
 </div>
 <TaskContextMenu menu={store.contextMenu} onopen={(id) => store.openTask(id)} ontoggleread={(id, markRead) => void store.toggleTaskRead(id, markRead)} onclose={() => { store.contextMenu = null; }} />
 <ImageLightbox image={store.lightbox} onclose={() => { store.lightbox = null; }} onquote={(img) => store.queueQuote({ id: `img-${Date.now()}`, kind: 'image', label: img.alt, src: img.src })} />
+<CommandSearchModal open={searchOpen} projects={store.projects} tasks={store.visibleTasks} activeProject={store.projectSlug} devMode={store.devMode} onclose={() => { searchOpen = false; }} onopenhome={() => { store.route = 'home'; }} onopenaddons={() => { store.route = 'addons'; }} onopenproject={(s, tab) => store.openProject(s, tab)} onopentask={(id, hint) => store.openTask(id, hint)} onopensettings={(t, f) => store.openSettings(t, f)} />

@@ -59,6 +59,10 @@ input[type=checkbox]:checked::after { content:""; width:4px; height:8px; border:
 #spot .row { align-items:center; } #find { flex:1; min-width:0; font-size:var(--t-sub); border:0; background:none; }
 #results { max-height:52dvh; overflow:auto; border-top:1px solid var(--line); }
 #results span { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.spot-hit { flex-direction:column; align-items:stretch; gap:4px; padding:10px 16px; }
+.spot-top { display:flex; align-items:center; gap:6px; min-width:0; } .spot-pill { height:20px; padding:0 8px; }
+.spot-proj { padding:1px 6px; border-radius:5px; border:1px solid var(--line); background:var(--bg); color:var(--muted); font-size:var(--t-meta); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:180px; }
+.spot-title { font-size:var(--t-body); font-weight:500; color:var(--fg); } .spot-snip { font-size:var(--t-meta); color:var(--muted); line-height:1.4; }
 .pill { display:inline-flex; align-items:center; height:22px; padding:0 9px; border-radius:999px; font-size:var(--t-meta); font-weight:500; white-space:nowrap; background:var(--surface-2); color:var(--muted); }
 .pill.needs { background:var(--honey-surface); color:var(--honey); } .pill.needs.err { background:var(--alert-surface); color:var(--alert); } .pill.working { background:var(--honey-surface); color:var(--honey); } .pill.done { background:var(--good-surface); color:var(--good); }
 .pill:empty { display:none; } i.pill { font-style:normal; }

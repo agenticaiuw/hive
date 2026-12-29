@@ -1,4 +1,4 @@
-import type { ActiveRuleItem, DevInspectorData, FilePreviewResponse, HiveState, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster } from '../types/hive.js';
+import type { ActiveRuleItem, DevInspectorData, FilePreviewResponse, HiveState, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
 
 let stateEtag = '';
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -63,3 +63,4 @@ export const fetchRuleTriage = (): Promise<{ clusters: TriageCluster[]; total: n
 export const resolveTriageCluster = (body: { cluster_id: string; action: 'merge' | 'narrow' | 'keep' | 'archive'; member_ids: number[]; merged_text?: string; scope?: string; entity_kind?: 'rule' | 'memory' }): Promise<unknown> => post('/api/rules/triage/resolve', body);
 export const fetchAddonsMarketplace = (q = ''): Promise<{ addons?: Array<{ slug: string; title: string; description?: string; installed?: boolean }> }> => reqJson(`/api/addons/marketplace${q ? `?q=${encodeURIComponent(q)}` : ''}`);
 export function uploadAttachment(file: File): Promise<{ id?: string; url?: string; path?: string }> { const fd = new FormData(); fd.append('file', file, file.name); return reqJson('/api/files', { method: 'POST', body: fd }); }
+export function searchWorkspace(q: string, project?: string, limit = 40, signal?: AbortSignal): Promise<{ query: string; results: WorkspaceSearchHit[] }> { const p = new URLSearchParams({ q, limit: String(limit) }); if (project) p.set('project', project); return reqJson(`/api/search?${p.toString()}`, signal ? { signal } : undefined); }

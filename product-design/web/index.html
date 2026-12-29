@@ -12,7 +12,7 @@
 </head>
 <body class="v5-on">
 <dialog id="spot" aria-label="Search Hive" onclick="if(event.target===this)this.close()">
-  <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and Knowledge Base" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
+  <div class="row"><input id="find" type="search" placeholder="Search prompts, tasks, outcomes, rules, and Knowledge Base" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
   <div id="results"></div>
 </dialog>
 <dialog id="img-lightbox" tabindex="-1" autofocus aria-label="Photo preview">
@@ -107,7 +107,10 @@ function indexTasks() {
   for (const t of state.tasks || []) { for (const k of ['progress', 'last_log', 'need', 'outcome', 'quote']) t[k] = clean(t[k]); if (STEPS.has(t.last_log_who)) t.last_log = ''; }
   readGuard.reconcile(state.tasks || [], Date.now(), state.projects);
   waitingGuard.reconcile(state.tasks || [], state.approvals, lastStateReqGen, Date.now());
-  byId = new Map((state.tasks || []).map(t => [t.id, t])); sessions = groupSessions(state.tasks || []);
+  byId = new Map((state.tasks || []).map(t => [t.id, t]));
+  const curTid = typeof v5 !== 'undefined' ? Number(v5?.getTaskId?.() || 0) : 0;
+  if (curTid && !byId.has(curTid) && taskOutcomes.has(curTid)) byId.set(curTid, taskOutcomes.get(curTid));
+  sessions = groupSessions(state.tasks || []);
   for (const [tid, key] of answeredClarify) { const cur = byId.get(tid); if (!cur || cur.status !== 'needs' || clarifyKey(cur) !== key) answeredClarify.delete(tid); }
 }
 const ago = (now, at) => { const m = (now - at) / 60000; return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
@@ -344,6 +347,7 @@ function fetchPanelTaskOutcome(id, force = false, retryCount = 0) {
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : 0;
   return api(`/api/tasks/${num}/outcome`, undefined, 'GET', { idempotent: true, signal: ctrl?.signal }).then(r => {
     clearTimeout(timer); taskOutcomeLoading.delete(num); taskOutcomes.set(num, r);
+    if (r?.id && !byId.has(Number(r.id))) byId.set(Number(r.id), r);
     v5.render(true);
     return r;
   }).catch(() => {
@@ -621,25 +625,44 @@ document.addEventListener('keydown', e => {
   if (activeTaskId && mod && !e.shiftKey && k === 'l') { e.preventDefault(); readAloud.speakTask(activeTaskId); }
 });
 const spot = $('#spot'), find = $('#find'), results = $('#results');
+let spotGen = 0, spotTimer = 0, spotAbort = null;
 async function openSpotlight() {
-  find.value = ''; spot.showModal(); find.focus();
-  const hits = [], add = (type, label, openFn, detail = '') => hits.push({ type, label, open: openFn, key: `${label} ${detail}`.toLowerCase() });
-  function search() {
-    const q = find.value.trim().toLowerCase(), matches = hits.filter(h => q ? h.key.includes(q) : h.type === 'View' || h.type === 'Session');
-    results.innerHTML = matches.map(h => `<button class="row"><span>${esc(h.label)}</span><small>${h.type}</small></button>`).join('') || '<div class="row">No matches</div>';
-    results.querySelectorAll('button').forEach((b, i) => b.onclick = () => { spot.close(); matches[i].open(); });
-  }
-  add('View', 'Home', () => v5.openRoute('home'));
-  add('View', 'Add-ons', () => v5.openRoute('addons'));
-  add('View', 'Settings', () => v5.openSettings());
-  for (const ts of sessions) ts.forEach((t, i) => add(i ? 'Task' : 'Session', state.developer_mode ? `#${t.id} ${t.title}` : t.title, () => (i ? v5.openTask(t.id) : v5.openAgentForTask(t.id)), [`#${t.id}`, t.project, t.agent_name, t.quote, t.progress, t.outcome, sourceLabel(t)].join(' ')));
-  for (const o of state.objects || []) add('Knowledge Base', o.title || o.kind, () => v5.openView(`kind:${o.kind}`), `${o.kind} ${JSON.stringify(o.data)}`);
-  find.oninput = search; search();
-  const [rules, memory] = await Promise.all([api('/api/rules').catch(() => []), api('/api/memory').catch(() => ({}))]);
-  if (find.oninput !== search || !spot.open) return;
-  for (const r of rules) add(String(r.code || '').trim() ? 'Meta Extension' : 'Rule', state.developer_mode ? `R${r.id} ${r.text}` : r.text, () => openSettingsSubView('kb', 'Agent Rules', 'rules'), String(r.scope || ''));
-  for (const f of normalizeMemoryFacts(memory)) add('Knowledge Base', `${f.key} — ${f.value}`, () => { window.__hiveV5SettingsTab?.('knowledge'); v5.openSettings(); }, f.origin?.source || '');
-  search();
+  find.value = ''; spot.showModal(); find.focus(); clearTimeout(spotTimer); spotAbort?.abort?.();
+  const openGen = ++spotGen, hits = []; let remoteHits = [], remoteQ = '', loading = false;
+  const toks = s => String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const matchAll = (k, ts) => ts.every(t => k.includes(t) || (t.length >= 5 && t.endsWith('ed') && k.includes(t.slice(0, -1))) || (t.length >= 6 && t.endsWith('ing') && k.includes(t.slice(0, -3))) || (t.length >= 5 && t.endsWith('s') && k.includes(t.slice(0, -1))));
+  const kindLbl = k => ({ prompt: 'Prompt', task: 'Task', outcome: 'Outcome', rule: 'Rule', knowledge: 'Knowledge', project: 'Project', session: 'Session', view: 'View' }[String(k || '').toLowerCase()] || k || 'Task');
+  const projLbl = p => { const m = p ? findProjectMeta(p, state.projects) : null; return m?.title || m?.name || p || ''; };
+  const add = (id, kind, label, openFn, o = {}) => hits.push({ id, kind, label, project: o.project || '', snippet: o.snippet || '', taskId: o.taskId || 0, open: openFn, key: `${label} ${o.project || ''} ${o.detail || ''} ${o.snippet || ''}`.toLowerCase() });
+  const openHit = h => {
+    const tid = Number(h.task_id) || 0, k = String(h.kind || '').toLowerCase();
+    if ((k === 'task' || k === 'outcome') && tid > 0) { if (!byId.has(tid)) byId.set(tid, { id: tid, title: h.title || `Task #${tid}`, project: h.project || '', status: h.status || 'done', updated: Number(h.at) || 0, outcome: '' }); return v5.openTask(tid); }
+    if (k === 'prompt') { if (h.project) { v5.openProject(h.project); setTimeout(() => document.querySelector('[data-v5-atfilt="prompts"]')?.click(), 0); return; } if (tid > 0) return v5.openTask(tid); }
+    if (k === 'rule') return openSettingsSubView('kb', 'Agent Rules', 'rules');
+    window.__hiveV5SettingsTab?.('knowledge'); v5.openSettings();
+  };
+  const renderHits = () => {
+    const raw = find.value.trim(), ts = toks(raw), local = hits.filter(h => raw ? matchAll(h.key, ts) : ['view', 'project', 'session'].includes(h.kind));
+    const list = [], seen = new Set(), dk = h => (h.kind === 'task' || h.kind === 'outcome') && h.taskId > 0 ? `task:${h.taskId}` : h.id;
+    if (raw && remoteQ === raw) for (const h of remoteHits) { const it = { id: h.id, kind: String(h.kind || 'task').toLowerCase(), label: h.title || '', project: h.project || '', snippet: h.snippet || '', taskId: Number(h.task_id) || 0, open: () => openHit(h) }; if (!seen.has(dk(it))) { seen.add(dk(it)); list.push(it); } }
+    for (const h of local) { const k = dk(h); if (!seen.has(k)) { seen.add(k); list.push(h); } }
+    results.innerHTML = list.map(h => { const p = projLbl(h.project), idTag = state.developer_mode && h.taskId > 0 && (h.kind === 'task' || h.kind === 'outcome') ? `<small>#${h.taskId}</small>` : ''; return `<button class="row spot-hit"><div class="spot-top"><span class="pill spot-pill">${esc(kindLbl(h.kind))}</span>${p ? `<span class="spot-proj">${esc(p)}</span>` : ''}${idTag}</div><span class="spot-title">${esc(h.label)}</span>${h.snippet ? `<span class="spot-snip">${esc(h.snippet)}</span>` : ''}</button>`; }).join('') || `<div class="row">${loading ? 'Searching…' : 'No matches'}</div>`;
+    results.querySelectorAll('button').forEach((b, i) => b.onclick = () => { spot.close(); list[i].open(); });
+  };
+  const onInput = () => {
+    clearTimeout(spotTimer); spotAbort?.abort?.(); const raw = find.value.trim(); if (!raw) { remoteHits = []; remoteQ = ''; loading = false; return renderHits(); }
+    loading = true; renderHits(); const reqGen = ++spotGen, proj = v5?.getActiveProject?.() || '';
+    spotTimer = setTimeout(async () => { spotAbort = typeof AbortController === 'function' ? new AbortController() : null; try { const res = await api(`/api/search?q=${encodeURIComponent(raw)}${proj ? `&project=${encodeURIComponent(proj)}` : ''}&limit=40`, undefined, 'GET', { idempotent: true, signal: spotAbort?.signal }); if (reqGen !== spotGen || !spot.open) return; remoteHits = Array.isArray(res?.results) ? res.results : []; remoteQ = raw; } catch {} finally { if (reqGen === spotGen && spot.open) { loading = false; renderHits(); } } }, 150);
+  };
+  add('view:home', 'view', 'Home', () => v5.openRoute('home')); add('view:addons', 'view', 'Add-ons', () => v5.openRoute('addons')); add('view:settings', 'view', 'Settings', () => v5.openSettings());
+  for (const p of (state.projects || []).filter(x => x?.slug && String(x.status || '').toLowerCase() !== 'archived')) add(`proj:${p.slug}`, 'project', p.title || p.name || p.slug, () => v5.openProject(p.slug), { project: p.slug });
+  for (const ts of sessions) ts.forEach((t, i) => add(i ? `task:${t.id}` : `sess:${t.id}`, i ? 'task' : 'session', t.title, () => (i ? v5.openTask(t.id) : v5.openAgentForTask(t.id)), { taskId: t.id, project: t.project || '', snippet: t.outcome || t.quote || '', detail: [`#${t.id}`, t.agent_name, t.progress, sourceLabel(t)].join(' ') }));
+  for (const o of state.objects || []) add(`obj:${o.id || o.kind}`, 'knowledge', o.title || o.kind, () => v5.openView(`kind:${o.kind}`), { detail: `${o.kind} ${JSON.stringify(o.data)}` });
+  find.oninput = onInput; renderHits();
+  const [rules, memory] = await Promise.all([api('/api/rules').catch(() => []), api('/api/memory').catch(() => ({}))]); if (openGen > spotGen || find.oninput !== onInput || !spot.open) return;
+  for (const r of rules) add(`rule:${r.id}`, 'rule', r.text, () => openSettingsSubView('kb', 'Agent Rules', 'rules'), { snippet: String(r.scope || ''), detail: `R${r.id}` });
+  for (const f of normalizeMemoryFacts(memory)) add(`mem:${f.key}`, 'knowledge', f.key, () => { window.__hiveV5SettingsTab?.('knowledge'); v5.openSettings(); }, { snippet: f.value || '', detail: f.origin?.source || '' });
+  renderHits();
 }
 spot.onkeydown = e => {
   if (e.target === find && e.key === 'Enter' && !e.isComposing) results.querySelector('button')?.click();

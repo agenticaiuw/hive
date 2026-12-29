@@ -17,6 +17,7 @@ mod done_tasks;
 mod file_preview;
 mod inspector;
 mod project_browser;
+pub mod search;
 pub(crate) mod session_sync;
 mod state;
 mod timeline;
@@ -84,9 +85,8 @@ fn with_kit(hive: &Hive, html: &str, mut about: Value) -> String {
 /// Safari and the Mac app only play video they can seek this way. Supports `HEAD` without reading file bytes.
 fn file_res(req: &Req, path: &std::path::Path, name: &str) -> std::io::Result<Res> {
     let total = std::fs::metadata(path)?.len();
-    let range = file_preview::parse_byte_range(req, total, None);
-    let disp = format!("inline; filename=\"{name}\"");
-    let res = file_preview::serve_local_range(req, path, range, total, |_| mime(name), &disp)?;
+    let cap = (req.method != "HEAD" && file_preview::is_media_name(name) && total > file_preview::MEDIA_RANGE_CHUNK_BYTES).then_some(file_preview::MEDIA_RANGE_CHUNK_BYTES);
+    let res = file_preview::serve_local_range(req, path, file_preview::parse_byte_range(req, total, cap), total, |_| mime(name), &format!("inline; filename=\"{name}\""))?;
     Ok(if res.status == 416 { res } else { res.header("Cache-Control", "private, max-age=3600, immutable") })
 }
 fn phone_token_matches(hive: &Hive, candidate: &str) -> bool { let k = std::fs::read_to_string(hive.state.join("phone-token")).unwrap_or_default(); !k.is_empty() && !candidate.is_empty() && candidate == k }
@@ -117,20 +117,11 @@ fn phone_pairing(hive: &Arc<Hive>) -> Result<(String, String), Res> {
 pub(super) fn ok_or(r: Result<Value, String>, code: u16) -> Res { match r { Ok(v) => Res::json(&v), Err(e) => Res::err(if e.starts_with("Fenced ") { 409 } else { code }, &e) } }
 
 fn audit_folder(hive: &Hive, folder: &str, project: &str) -> Option<String> {
-    let f = folder.trim();
-    if !f.is_empty() && std::path::Path::new(f).is_dir() {
-        return Some(f.into());
-    }
-    let p = project.trim();
+    let (f, p) = (folder.trim(), project.trim());
+    if !f.is_empty() && std::path::Path::new(f).is_dir() { return Some(f.into()); }
     if !p.is_empty() {
-        if let Some(path) = hive.db.get("select path from projects where lower(slug)=lower(?) and trim(path)!=''", args!(p))
-            .map(|r| s(&r["path"])).filter(|x| std::path::Path::new(x).is_dir())
-        {
-            return Some(path);
-        }
-        if let Ok(d) = hive.project_dir(p) {
-            if d.is_dir() { return Some(d.to_string_lossy().into_owned()); }
-        }
+        if let Some(path) = hive.db.get("select path from projects where lower(slug)=lower(?) and trim(path)!=''", args!(p)).map(|r| s(&r["path"])).filter(|x| std::path::Path::new(x).is_dir()) { return Some(path); }
+        if let Ok(d) = hive.project_dir(p) { if d.is_dir() { return Some(d.to_string_lossy().into_owned()); } }
     }
     if let Some(r) = hive.repo.as_deref().filter(|r| r.is_dir()) {
         return Some(r.to_string_lossy().into_owned());
@@ -413,7 +404,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     // Never 302-redirect media/Range/Authorization requests on /api/files/*: WebKit/AVURLAsset byte-range probes expect
     // direct 200/206 responses and AVURLAsset strips Authorization headers across HTTP redirects.
     let should_trade_key = match parts.as_slice() {
-        ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "file-preview"] | ["api", "browser", "proxy"] => true,
+        ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "browser", "proxy"] => true,
+        ["api", "file-preview", ..] => file_preview::should_trade_preview_key(&req),
         ["api", "files", ..] => !req.headers.contains_key("range") && !req.headers.contains_key("authorization") && parts.last().is_some_and(|n| n.ends_with(".html") || n.ends_with(".htm")),
         _ => false,
     };
@@ -514,6 +506,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "state"]) if req.q("view") == "popup" => handle_state_popup(hive, &req),
         ("GET", ["api", "state"]) => handle_state(hive, &req),
+        ("GET", ["api", "search"]) => search::handle_search(hive, &req),
         ("GET", ["api", "projects"]) => Res::json(&json!(ops::list_projects(hive))),
         ("POST", ["api", "projects"]) if !s(&b["from_slug"]).trim().is_empty() => ok_or(crate::db::project_rename::rename_project_body(hive, &s(&b["from_slug"]), &b), 400),
         ("POST", ["api", "projects"]) => ok_or(ops::upsert_project_full(hive, Actor::owner(), &s(&b["slug"]), &s(&b["title"]), &s(&b["summary"]), b.get("default_nodes"), (b["path"].as_str(), b["node"].as_str())), 400),
@@ -1225,7 +1218,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             None => Res::err(404, "no such file"),
         },
-        ("GET" | "HEAD", ["api", "file-preview"]) => file_preview::handle(hive, &req),
+        ("GET" | "HEAD", ["api", "file-preview", ..]) => file_preview::handle(hive, &req),
         ("GET", ["api", "browser", "proxy"]) => project_browser::handle_browser_proxy(hive, &req),
         ("GET", ["api", "vm", "screen"]) => match crate::vm::screen() { Some(png) => Res::new(200, "image/png", png), None => Res::err(404, "VM screen not running.") },
         ("POST", ["api", "node", "hello"]) => {

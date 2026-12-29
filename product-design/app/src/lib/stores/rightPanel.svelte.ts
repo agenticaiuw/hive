@@ -10,6 +10,7 @@ const norm = (s: string): string => String(s || '').trim().toLowerCase();
 const skey = (s: string): string => `${PFX}${norm(s).replace(/[^a-z0-9._:-]+/g, '_')}`;
 const clampW = (w: number): number => Math.min(MAX_W, Math.max(MIN_W, Math.round(w || DEFAULT_W)));
 export const supportsRightSidebar = (route: MainRoute, projectSlug: string): boolean => route === 'project' && Boolean(norm(projectSlug));
+const EMPTY_PANEL: ProjectRightPanelState = { open: false, tabs: [{ id: 'empty-0', kind: 'empty', title: 'New Tab' }], activeTabId: 'empty-0', width: DEFAULT_W, fullscreen: false };
 const makeInit = (): ProjectRightPanelState => { const t: RightPanelTab = { id: nextId('empty'), kind: 'empty', title: 'New Tab' }; return { open: false, tabs: [t], activeTabId: t.id, width: DEFAULT_W, fullscreen: false }; };
 
 function load(slug: string, storage: Storage | null): ProjectRightPanelState | null {
@@ -49,9 +50,10 @@ export function createRightPanelStore(storage: Storage | null = typeof localStor
     commit(slug, { ...st, open: true, tabs, activeTabId: created.id });
     return created;
   };
+  const read = (slug: string): ProjectRightPanelState => { const k = norm(slug); return (k && (byProject[k] ?? load(k, storage))) || EMPTY_PANEL; };
   return {
-    getState: ensure,
-    isOpen: (route: MainRoute, slug: string): boolean => (supportsRightSidebar(route, slug) ? ensure(slug).open : false),
+    getState: read,
+    isOpen: (route: MainRoute, slug: string): boolean => (supportsRightSidebar(route, slug) ? read(slug).open : false),
     setOpen: (slug: string, open: boolean): void => { const st = ensure(slug); commit(slug, { ...st, open, fullscreen: open ? st.fullscreen : false }); },
     toggleOpen: (slug: string): void => { const st = ensure(slug); commit(slug, { ...st, open: !st.open, fullscreen: !st.open ? st.fullscreen : false }); },
     setWidth: (slug: string, w: number): void => { const st = ensure(slug); commit(slug, { ...st, width: clampW(w) }); },
