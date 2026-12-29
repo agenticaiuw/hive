@@ -1,4 +1,5 @@
 //! Shared Hive node protocol: HTTP client, Cloudflare Edge transport, device loop, auto-update, Base64, and MCP JSON-RPC.
+pub mod embeddings;
 pub mod p2p;
 pub mod process;
 use serde_json::{json, Value};

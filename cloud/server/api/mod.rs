@@ -326,7 +326,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             return r;
         }
-        ("GET", ["health"]) => return Res::json(&json!({"ok":true,"version":hive.version})),
+        ("GET", ["health"]) => return Res::json(&json!({"ok":true,"version":hive.version,"embeddings":crate::db::embeddings::embedding_stats(&hive.db)})),
         ("POST", ["api", "login"]) => {
             let b = req.json();
             let supplied = s(&b["token"]);
@@ -741,6 +741,29 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         },
         ("GET", ["api", "immune", "bundle"]) => Res::json(&crate::db::immune::build_immune_bundle(hive, req.q("folder"), req.q("project"))),
         ("POST", ["api", "immune", "events"]) => ok_or(crate::db::immune::record_immune_event(hive, &b), 400),
+        ("GET", ["api", "embeddings", "status"]) => Res::json(&crate::db::embeddings::embedding_stats(&hive.db)),
+        ("GET", ["api", "embeddings", "search"]) => Res::json(&crate::db::embeddings::search_api(
+            &hive.db,
+            req.q("q"),
+            req.q("kind"),
+            req.q("project"),
+            req.q("limit").parse().unwrap_or(10),
+        )),
+        ("POST", ["api", "embeddings", "backfill"]) => {
+            let mut repos: Vec<(String, std::path::PathBuf)> = crate::db::project_paths(&hive.db)
+                .into_iter()
+                .map(|(sl, p)| (sl, std::path::PathBuf::from(p)))
+                .filter(|(_, p)| p.is_dir())
+                .collect();
+            if let Some(r) = hive.repo.clone().filter(|p| p.is_dir()) {
+                if !repos.iter().any(|(sl, _)| sl.eq_ignore_ascii_case("hive")) {
+                    repos.push(("hive".into(), r));
+                }
+            }
+            let max_n = b["max"].as_u64().unwrap_or(1000) as usize;
+            let res = crate::db::embeddings::backfill_selective_corpus(&hive.db, &repos, 48, 0, max_n);
+            Res::json(&json!({"backfill": res, "status": crate::db::embeddings::embedding_stats(&hive.db)}))
+        }
         ("GET", ["api", "owner-tasks"]) => handle_owner_tasks(hive),
         ("GET", ["api", "specialists"]) => Res::json(&json!({"specialists": crate::db::specialists::list_specialists(hive), "candidates": crate::db::specialists::detect_specialization_candidates(hive)})),
         ("POST", ["api", "specialists"]) => ok_or(crate::db::specialists::register_specialist(hive, &b), 400),

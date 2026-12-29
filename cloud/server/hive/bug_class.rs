@@ -194,7 +194,35 @@ impl Hive {
         let norm_paths: Vec<String> = paths.iter().map(|p| hive_protocol::normalize_rel_path(p).to_ascii_lowercase()).filter(|p| !p.is_empty()).collect();
         let all_ctx = ctx.iter().cloned().chain(paths.iter().cloned()).collect::<Vec<_>>().join(" ");
         let ctoks = Self::outcome_content_tokens(&all_ctx);
-        let mut scored: Vec<(i64, i64, Value)> = self.db.all("select id, scope, title, data_json, updated from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc, id desc limit 80", &[]).into_iter().filter_map(|r| {
+        let mut sem_scores: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+        if !all_ctx.trim().is_empty() {
+            let min_sim = crate::db::embeddings::default_min_sim(&self.db);
+            for h in crate::db::embeddings::search_embeddings(
+                &self.db,
+                &all_ctx,
+                &[hive_protocol::embeddings::ENTITY_BUG_CLASS],
+                &pl,
+                true,
+                30,
+                min_sim,
+            ) {
+                if let Some(id_s) = h.entity_id.strip_prefix("obj:") {
+                    if let Ok(oid) = id_s.parse::<i64>() {
+                        sem_scores.entry(oid).and_modify(|s| *s = s.max(h.score)).or_insert(h.score);
+                    }
+                }
+            }
+        }
+        let mut rows = self.db.all("select id, scope, title, data_json, updated from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc, id desc limit 80", &[]);
+        let seen_ids: HashSet<i64> = rows.iter().filter_map(|r| r["id"].as_i64()).collect();
+        for &oid in sem_scores.keys() {
+            if !seen_ids.contains(&oid) {
+                if let Some(extra) = self.db.get("select id, scope, title, data_json, updated from objects where id=? and kind='bug_class' and status not in ('deleted','archived')", args!(oid)) {
+                    rows.push(extra);
+                }
+            }
+        }
+        let mut scored: Vec<(i64, i64, Value)> = rows.into_iter().filter_map(|r| {
             let (id, sc, title, upd, d) = (r["id"].as_i64().unwrap_or(0), s(&r["scope"]), s(&r["title"]), r["updated"].as_i64().unwrap_or(0), serde_json::from_str::<Value>(&s(&r["data_json"])).unwrap_or(Value::Null));
             let inv = s(&d["invariant"]); if inv.trim().is_empty() { return None; }
             let hits: Vec<String> = d["affected_projects"].as_array().into_iter().flatten().find_map(|ap| ((!pl.is_empty() && s(&ap["project"]).trim().eq_ignore_ascii_case(&pl)) || (!fc.is_empty() && !s(&ap["path"]).trim().is_empty() && crate::db::folder_matches(&fc, &crate::db::canonical_folder(&s(&ap["path"]))))).then(|| ap["matches"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).take(5).collect())).unwrap_or_default();
@@ -210,11 +238,14 @@ impl Hive {
             }).cloned().collect();
             let mut score = if !path_hits.is_empty() { 130 } else if !hits.is_empty() { 100 } else if sm { 80 } else { 40 } + i64::from(!s(&d["prevention_guard"]).trim().is_empty()) * 5;
             if !ctoks.is_empty() { score += (ctoks.intersection(&Self::outcome_content_tokens(&format!("{title} {inv} {} {}", up, Self::merge_str_lists(&[&d["stack_layers"]], 12, 48, true).join(" ")))).count().min(4) as i64) * 10; }
+            let sem = sem_scores.get(&id).copied().unwrap_or(0.0);
+            if sem > 0.0 { score += (sem * 60.0).round() as i64; }
             let mut it = json!({"id":id,"title":short(&title,100),"scope":sc,"invariant":short(&inv,220)});
             for (k, cap) in [("category", 40), ("upstream_source", 160), ("population_audit_cmd", 160), ("detection_pattern", 120), ("prevention_guard", 180)] { if !s(&d[k]).trim().is_empty() { it[k] = json!(short(s(&d[k]).trim(), cap)); } }
             if let Some(cnt) = d["affected_count"].as_i64().filter(|&n| n >= 0) { it["affected_count"] = json!(cnt); }
             if !hits.is_empty() { it["matched_in_project"] = json!(hits); }
             if !path_hits.is_empty() { it["matched_paths"] = json!(path_hits); }
+            if sem > 0.0 { it["semantic_score"] = json!(((sem as f64) * 1000.0).round() / 1000.0); }
             Some((score, upd, it))
         }).collect();
         scored.sort_by_key(|a| std::cmp::Reverse((a.0, a.1))); scored.into_iter().take(limit.max(1)).map(|(_, _, v)| v).collect()

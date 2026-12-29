@@ -1195,12 +1195,17 @@ pub(super) fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trus
     };
     index_object_fts(&hive.db, id, &kind, &scope, &title, &data_json);
     crate::memory::maybe_sync_life_signal_memory(&hive.db, &kind, &data_val, b);
-    hive.bump(); Ok(hydrate_object(hive.db.get("select * from objects where id=?", args!(id)).unwrap_or(json!({"id": id}))))
+    let saved_row = hive.db.get("select * from objects where id=?", args!(id)).unwrap_or(json!({"id": id}));
+    crate::db::embeddings::index_object_row(&hive.db, &saved_row);
+    hive.bump(); Ok(hydrate_object(saved_row))
 }
 pub fn delete_object(hive: &Hive, id: i64) -> Result<(), String> {
     if hive.db.get("select id from objects where id=?", args!(id)).is_none() { return Err(format!("No object #{id}.")); }
     hive.db.run("delete from objects where id=?", args!(id));
     hive.db.run("delete from objects_fts where cast(ref_id as integer)=?", args!(id));
+    let eid = format!("obj:{id}");
+    crate::db::embeddings::delete_embedding(&hive.db, hive_protocol::embeddings::ENTITY_BUG_CLASS, &eid);
+    crate::db::embeddings::delete_embedding(&hive.db, hive_protocol::embeddings::ENTITY_MEMORY, &eid);
     hive.bump(); Ok(())
 }
 pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &str, limit: i64) -> Vec<Value> {

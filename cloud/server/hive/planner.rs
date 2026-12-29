@@ -65,7 +65,10 @@ impl Hive {
         let proj_ids: Option<HashSet<i64>> = (!project.is_empty()).then(|| ids_col("select distinct request_id from tasks where project=? and request_id>0 and request_id<?", args!(project, before), "request_id").into_iter().collect());
         if proj_ids.as_ref().is_some_and(HashSet::is_empty) { return vec![]; }
         let mut ids: Vec<i64> = if query.is_empty() {
-            proj_ids.as_ref().map(|s| s.iter().copied().collect()).unwrap_or_else(|| ids_col("select id from requests where id<? order by id desc limit ?", args!(before, cap as i64), "id"))
+            let mut v: Vec<i64> = proj_ids.as_ref().map(|s| s.iter().copied().collect()).unwrap_or_else(|| ids_col("select id from requests where id<? order by id desc limit ?", args!(before, cap as i64), "id"));
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            v.dedup();
+            v
         } else {
             let mut cands: HashSet<i64> = ids_col("select id from requests where id<? and instr(lower(text),lower(?))>0 order by id desc limit 200", args!(before, query), "id").into_iter().collect();
             cands.extend(ids_col("select distinct request_id from log where who='owner' and request_id>0 and request_id<? and instr(lower(text),lower(?))>0", args!(before, query), "request_id"));
@@ -77,18 +80,65 @@ impl Hive {
                 cands.extend(ids_col(&sql, &p, "request_id"));
             }
             if let Some(set) = &proj_ids { cands.retain(|id| set.contains(id)); }
-            cands.into_iter().collect()
+            let mut lex_ids: Vec<i64> = cands.into_iter().collect();
+            lex_ids.sort_unstable_by(|a, b| b.cmp(a));
+
+            // Hybrid semantic recall across owner prompts & distilled task summaries fused via RRF.
+            let min_sim = crate::db::embeddings::default_min_sim(&self.db);
+            let vec_hits = crate::db::embeddings::search_embeddings(
+                &self.db,
+                query,
+                &[hive_protocol::embeddings::ENTITY_OWNER_PROMPT, hive_protocol::embeddings::ENTITY_TASK_SUMMARY],
+                project,
+                project.is_empty(),
+                60,
+                min_sim,
+            );
+            let mut sem_ids: Vec<i64> = Vec::new();
+            let mut push_sem = |rid: i64| {
+                if rid > 0 && rid < before && proj_ids.as_ref().is_none_or(|set| set.contains(&rid)) && !sem_ids.contains(&rid) {
+                    sem_ids.push(rid);
+                }
+            };
+            for h in vec_hits {
+                if let Some(id_s) = h.entity_id.strip_prefix("req:") {
+                    if let Ok(rid) = id_s.parse::<i64>() { push_sem(rid); }
+                } else if let Some(id_s) = h.entity_id.strip_prefix("owner_log:") {
+                    if let Ok(lid) = id_s.parse::<i64>() {
+                        if let Some(row) = self.db.get("select coalesce(nullif(l.request_id,0), coalesce(t.request_id,0)) as rid from log l left join tasks t on t.id=l.task_id where l.id=?", args!(lid)) {
+                            push_sem(row["rid"].as_i64().unwrap_or(0));
+                        }
+                    }
+                } else if let Some(id_s) = h.entity_id.strip_prefix("task:").or_else(|| h.entity_id.strip_prefix("task_quote:")) {
+                    if let Ok(tid) = id_s.parse::<i64>() {
+                        if let Some(row) = self.db.get("select request_id from tasks where id=?", args!(tid)) {
+                            push_sem(row["request_id"].as_i64().unwrap_or(0));
+                        }
+                    }
+                }
+            }
+            if sem_ids.is_empty() {
+                lex_ids
+            } else if lex_ids.is_empty() {
+                sem_ids
+            } else {
+                hive_protocol::embeddings::rrf_fuse(&[(&lex_ids, 1.0), (&sem_ids, 0.9)], 60.0)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect()
+            }
         };
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        ids.dedup();
         let mut out = Vec::with_capacity(cap);
+        let order_rank: std::collections::HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        ids.truncate(cap * 2);
         for chunk in ids.chunks(200) {
             let need = cap - out.len();
             if need == 0 { break; }
-            let sql = format!("select r.id,r.at,r.node,r.text,(select json_group_array(json_object('id',t.id,'title',t.title,'project',t.project,'status',t.status,'outcome',t.outcome)) from tasks t where t.request_id=r.id) as tasks from requests r where r.id in ({}) order by r.id desc limit ?", vec!["?"; chunk.len()].join(","));
-            let mut p: Vec<Value> = chunk.iter().map(|&id| json!(id)).collect();
-            p.push(json!(need as i64));
-            for mut r in self.db.all(&sql, &p) {
+            let sql = format!("select r.id,r.at,r.node,r.text,(select json_group_array(json_object('id',t.id,'title',t.title,'project',t.project,'status',t.status,'outcome',t.outcome)) from tasks t where t.request_id=r.id) as tasks from requests r where r.id in ({})", vec!["?"; chunk.len()].join(","));
+            let p: Vec<Value> = chunk.iter().map(|&id| json!(id)).collect();
+            let mut batch = self.db.all(&sql, &p);
+            batch.sort_by_key(|r| order_rank.get(&r["id"].as_i64().unwrap_or(0)).copied().unwrap_or(usize::MAX));
+            for mut r in batch.into_iter().take(need) {
                 r["tasks"] = serde_json::from_str(&s(&r["tasks"])).unwrap_or(json!([]));
                 r["followups"] = json!(self.db.all("select id,task_id,at,text from log where request_id=? and who='owner' union select l.id,l.task_id,l.at,l.text from tasks t join log l on l.task_id=t.id where t.request_id=? and l.who='owner' order by id desc limit 20", args!(r["id"].clone(), r["id"].clone())));
                 out.push(r);

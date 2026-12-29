@@ -1071,7 +1071,33 @@ impl Hive {
                     rows.retain(|r| hive_protocol::rules::namespace_matches(&hive_protocol::rules::rule_namespace(r), &ns_filter));
                 }
                 if !query.is_empty() {
-                    rows.retain(|r| s(&r["text"]).to_ascii_lowercase().contains(&query) || s(&r["scope"]).to_ascii_lowercase().contains(&query) || hive_protocol::rules::rule_namespace(r).contains(&query) || s(&r["source_url"]).to_ascii_lowercase().contains(&query));
+                    let lex_ids: Vec<i64> = rows
+                        .iter()
+                        .filter(|r| {
+                            s(&r["text"]).to_ascii_lowercase().contains(&query)
+                                || s(&r["scope"]).to_ascii_lowercase().contains(&query)
+                                || hive_protocol::rules::rule_namespace(r).contains(&query)
+                                || s(&r["source_url"]).to_ascii_lowercase().contains(&query)
+                        })
+                        .filter_map(|r| r["id"].as_i64())
+                        .collect();
+                    let min_sim = crate::db::embeddings::default_min_sim(&self.db);
+                    let sem_ids: Vec<i64> = crate::db::embeddings::search_embeddings(
+                        &self.db,
+                        &query,
+                        &[hive_protocol::embeddings::ENTITY_RULE],
+                        &proj,
+                        true,
+                        30,
+                        min_sim,
+                    )
+                    .into_iter()
+                    .filter_map(|h| h.entity_id.strip_prefix("rule:")?.parse::<i64>().ok())
+                    .collect();
+                    let fused = hive_protocol::embeddings::rrf_fuse(&[(&lex_ids, 1.0), (&sem_ids, 0.9)], 60.0);
+                    let rank: std::collections::HashMap<i64, usize> = fused.into_iter().enumerate().map(|(i, (id, _))| (id, i)).collect();
+                    rows.retain(|r| r["id"].as_i64().is_some_and(|id| rank.contains_key(&id)));
+                    rows.sort_by_key(|r| r["id"].as_i64().and_then(|id| rank.get(&id).copied()).unwrap_or(usize::MAX));
                 }
                 return Ok(json!(ops::format_rules_organized(&rows)));
             }

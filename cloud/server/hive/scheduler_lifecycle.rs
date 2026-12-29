@@ -1042,6 +1042,11 @@ impl Hive {
             e
         };
         if self.finish(agent, task, finish_e) {
+            if e["done"] == true {
+                if let Some(tr) = self.db.get("select id, coalesce(project,'') as project, status, coalesce(title,'') as title, coalesce(quote,'') as quote, coalesce(outcome,'') as outcome from tasks where id=?", args!(task)) {
+                    crate::db::embeddings::index_task_summary(&self.db, task, &s(&tr["project"]), &s(&tr["status"]), &s(&tr["title"]), &s(&tr["quote"]), &s(&tr["outcome"]));
+                }
+            }
             if e["done"] == true && e["manual"] != true {
                 let mut entry = json!({"kept_outcome": e["keep_outcome"] == true});
                 let _ = self.apply_bug_class_on_task_done(agent, agent, task, &task_row_for_bc, e, &s(&e["outcome"]), &mut entry);
@@ -1076,6 +1081,7 @@ impl Hive {
             if super::project_lead::is_named_project(&cp) && !cp.contains('/') { cp } else { String::new() }
         };
         let rid = self.db.run("insert into requests(at,node,agent,text,context,project) values(?,?,'',?,?,?)", args!(now(), node, text, context.clone(), req_proj));
+        crate::db::embeddings::index_owner_request(&self.db, rid, node, &req_proj, text);
         self.log(0, 0, rid, &format!("owner via {node}"), text);
         self.bump();
         rid

@@ -278,8 +278,14 @@ fn check_rule_reversal_conflict(hive: &Hive, scope: &str, text: &str, replaces: 
                 || (ow.len().min(w.len()) >= 6 && ow.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count() >= 5)
         })).count();
         let min_l = new_toks.len().min(old_toks.len());
+        let sem_thresh = if crate::db::embeddings::active_embedder_info(&hive.db).1 == crate::db::embeddings::MINILM_MODEL_ID {
+            0.38f32
+        } else {
+            0.46f32
+        };
         let topic_hit = hive_protocol::rules::prose_tokens_overlap(&new_toks, &old_toks)
-            || (min_l >= 3 && inter >= 3 && (inter as f64 / min_l as f64) >= 0.5);
+            || (min_l >= 3 && inter >= 3 && (inter as f64 / min_l as f64) >= 0.5)
+            || crate::db::embeddings::text_similarity(&hive.db, text, &otext) >= sem_thresh;
         if !topic_hit && replaces != oid { continue; }
         let (old_neg, old_pos) = rule_polarity(&otext);
         let reverses = (old_neg && !new_neg && new_pos) || (new_neg && !old_neg && old_pos);
@@ -357,6 +363,9 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
                     "update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, origin_task_id=case when coalesce(origin_task_id,0)=0 and ?>0 then ? else origin_task_id end, namespace=case when ?!='' then ? else namespace end, source_kind=case when ?!='' then ? else source_kind end, source_url=case when ?!='' then ? else source_url end, source_quote=?, at=? where id=?",
                     args!(text, quote, mode, v_kind, v_cfg, eff_rat, eff_rat, fm, fm, tr, tr, meta.origin_task_id, meta.origin_task_id, namespace, namespace, prov.source_kind, prov.source_kind, prov.source_url, prov.source_url, prov.source_quote, now(), id),
                 );
+                if let Some(rr) = hive.db.get("select * from rules where id=?", args!(id)) {
+                    crate::db::embeddings::index_rule_row(&hive.db, &rr);
+                }
                 hive.bump(); return Ok(id);
             }
         }
@@ -376,7 +385,13 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
     };
     if let Some(old_id) = supersede_target.filter(|&n| n > 0 && n != rid) {
         hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(ts, rid, old_id));
+        if let Some(old_row) = hive.db.get("select * from rules where id=?", args!(old_id)) {
+            crate::db::embeddings::index_rule_row(&hive.db, &old_row);
+        }
         crate::db::manager::prune_stale_decisions(hive);
+    }
+    if let Some(new_row) = hive.db.get("select * from rules where id=?", args!(rid)) {
+        crate::db::embeddings::index_rule_row(&hive.db, &new_row);
     }
     hive.log(0, 0, 0, "hive", &format!("New rule R{rid} [{scope}]: {text}"));
     crate::db::manager::emit_event(hive, "rule_added", &scope, rid, text);
@@ -389,8 +404,10 @@ pub fn update_rule(hive: &Hive, actor: Actor, id: i64, text: Option<&str>, scope
     let next_text = text.map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| s(&ex["text"]));
     let next_scope = match scope { Some(sc) => validate_scope(hive, sc)?, None => s(&ex["scope"]) };
     hive.db.run("update rules set text=?, scope=?, at=? where id=?", args!(next_text, next_scope, now(), id));
+    let updated = hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(ex);
+    crate::db::embeddings::index_rule_row(&hive.db, &updated);
     hive.bump();
-    Ok(hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(ex))
+    Ok(updated)
 }
 
 pub fn set_rule_meta(hive: &Hive, id: i64, check_cmd: &str, when: &Value) {

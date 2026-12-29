@@ -224,19 +224,28 @@ pub fn sync_bug_class_into_immune(
         }
     }
 
-    // 4. Attach to existing meta-class if strong token + category match exists.
+    // @synthesis: preserve all 2fdc361d token-overlap and category clustering criteria while strictly extending meta-class attachment, clustering, and context ranking with selective Int8 semantic similarity so zero-keyword-overlap paraphrases cluster cleanly.
+    // 4. Attach to existing meta-class if strong token + category OR semantic vector match exists.
     if meta_id == 0 {
         let bc_toks = bug_class_tokens(title, data);
+        let bc_text = format!("{title}. {inv} {cat}");
+        let sem_thresh = if crate::db::embeddings::active_embedder_info(&hive.db).1 == crate::db::embeddings::MINILM_MODEL_ID {
+            0.32f32
+        } else {
+            0.42f32
+        };
         if !bc_toks.is_empty() {
             let best = hive.db.all("select id, title, category, root_invariant from immune_meta_classes order by member_count desc, id asc limit 60", &[]).into_iter().filter_map(|m| {
                 let mid = m["id"].as_i64().unwrap_or(0);
                 let mcat = s(&m["category"]);
-                let mtoks: HashSet<String> = hive_protocol::rules::content_words(&format!("{} {} {}", s(&m["title"]), s(&m["root_invariant"]), mcat)).into_iter().collect();
+                let mtext = format!("{} {} {}", s(&m["title"]), s(&m["root_invariant"]), mcat);
+                let mtoks: HashSet<String> = hive_protocol::rules::content_words(&mtext).into_iter().collect();
                 let ov = token_overlap_score(&bc_toks, &mtoks);
                 let sc = shared_token_count(&bc_toks, &mtoks);
                 let same_cat = !cat.is_empty() && mcat.eq_ignore_ascii_case(&cat);
-                let score = ov + if same_cat { 0.15 } else { 0.0 };
-                (mid > 0 && ((same_cat && sc >= 2) || ov >= 0.45)).then_some(((score * 1000.0) as i64, mid))
+                let sem = crate::db::embeddings::text_similarity(&hive.db, &bc_text, &mtext);
+                let score = ov.max(sem as f64) + if same_cat { 0.15 } else { 0.0 };
+                (mid > 0 && ((same_cat && sc >= 2) || ov >= 0.45 || sem >= sem_thresh)).then_some(((score * 1000.0) as i64, mid))
             }).max_by_key(|x| x.0);
             if let Some((_, mid)) = best {
                 meta_id = mid;
@@ -409,8 +418,15 @@ pub fn consolidate_immune_memory(hive: &Hive) -> Value {
         });
     }
 
-    // Pass 2: Greedy connected-component clustering of overlapping bug_class rows into immune_meta_classes.
+    // Pass 2: Greedy connected-component clustering of overlapping or semantically paraphrased
+    // bug_class rows into immune_meta_classes.
     let n = infos.len();
+    let emb = hive.db.embeddings.embedder();
+    let sem_cluster_thresh = if emb.model_id() == crate::db::embeddings::MINILM_MODEL_ID { 0.32f32 } else { 0.45f32 };
+    let qvecs: Vec<hive_protocol::embeddings::QuantizedVec> = infos
+        .iter()
+        .map(|b| emb.embed_quantized(&format!("{}. {} {}", b.title, b.invariant, b.category)))
+        .collect();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x { p[x] = p[p[x]]; x = p[x]; }
@@ -421,7 +437,13 @@ pub fn consolidate_immune_memory(hive: &Hive) -> Value {
             let same_cat = !infos[i].category.is_empty() && infos[i].category == infos[j].category;
             let ov = token_overlap_score(&infos[i].tokens, &infos[j].tokens);
             let sc = shared_token_count(&infos[i].tokens, &infos[j].tokens);
-            if ov >= 0.40 || (same_cat && sc >= 2) {
+            let sem = hive_protocol::embeddings::cosine_i8_unit(
+                &qvecs[i].bytes,
+                qvecs[i].scale,
+                &qvecs[j].bytes,
+                qvecs[j].scale,
+            );
+            if ov >= 0.40 || (same_cat && sc >= 2) || sem >= sem_cluster_thresh {
                 let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                 if ri != rj { parent[rj] = ri; }
             }
@@ -491,6 +513,7 @@ pub fn consolidate_immune_memory(hive: &Hive) -> Value {
             )
         };
         if meta_id > 0 {
+            crate::db::embeddings::index_immune_meta_class(&hive.db, meta_id, &meta_title, cat, &root_inv, &playbook);
             for &idx in members {
                 let bid = infos[idx].id;
                 hive.db.run("update bug_class_links set meta_class_id=?, updated=? where bug_class_id=?", args!(meta_id, ts, bid));
@@ -706,12 +729,39 @@ pub fn matching_immune_context(
     limit: usize,
 ) -> (Vec<Value>, Vec<Value>) {
     let bundle = build_immune_bundle(hive, folder, proj);
-    let ctoks: HashSet<String> = hive_protocol::rules::content_words(&ctx.join(" ")).into_iter().collect();
+    let ctx_str = ctx.join(" ");
+    let ctoks: HashSet<String> = hive_protocol::rules::content_words(&ctx_str).into_iter().collect();
     let norm_paths: Vec<String> = paths.iter().map(|p| hive_protocol::normalize_rel_path(p)).filter(|p| !p.is_empty()).collect();
+    let mut sem_meta: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+    let mut sem_bc: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+    if !ctx_str.trim().is_empty() {
+        let min_sim = crate::db::embeddings::default_min_sim(&hive.db);
+        for h in crate::db::embeddings::search_embeddings(
+            &hive.db,
+            &ctx_str,
+            &[hive_protocol::embeddings::ENTITY_BUG_CLASS],
+            proj,
+            true,
+            24,
+            min_sim,
+        ) {
+            if let Some(id_s) = h.entity_id.strip_prefix("meta:") {
+                if let Ok(mid) = id_s.parse::<i64>() {
+                    sem_meta.entry(mid).and_modify(|s| *s = s.max(h.score)).or_insert(h.score);
+                }
+            } else if let Some(id_s) = h.entity_id.strip_prefix("obj:") {
+                if let Ok(oid) = id_s.parse::<i64>() {
+                    sem_bc.entry(oid).and_modify(|s| *s = s.max(h.score)).or_insert(h.score);
+                }
+            }
+        }
+    }
 
     let mut metas: Vec<(i64, Value)> = bundle["meta_classes"].as_array().into_iter().flatten().map(|m| {
+        let mid = m["id"].as_i64().unwrap_or(0);
         let mtoks: HashSet<String> = hive_protocol::rules::content_words(&format!("{} {} {}", s(&m["title"]), s(&m["root_invariant"]), s(&m["category"]))).into_iter().collect();
-        let score = m["member_count"].as_i64().unwrap_or(1) * 10 + (shared_token_count(&ctoks, &mtoks) as i64) * 20;
+        let sem_boost = (sem_meta.get(&mid).copied().unwrap_or(0.0) * 55.0).round() as i64;
+        let score = m["member_count"].as_i64().unwrap_or(1) * 10 + (shared_token_count(&ctoks, &mtoks) as i64) * 20 + sem_boost;
         (score, m.clone())
     }).collect();
     metas.sort_by_key(|(sc, _)| std::cmp::Reverse(*sc));
@@ -723,7 +773,10 @@ pub fn matching_immune_context(
         if !path_match { return None; }
         let bonus = if s(&g["stage"]) == "blocking" { 50 } else { 20 };
         let gtoks: HashSet<String> = hive_protocol::rules::content_words(&format!("{} {}", s(&g["title"]), s(&g["fix_hint"]))).into_iter().collect();
-        let score = bonus + (shared_token_count(&ctoks, &gtoks) as i64) * 15;
+        let bid = g["bug_class_id"].as_i64().unwrap_or(0);
+        let mid = g["meta_class_id"].as_i64().unwrap_or(0);
+        let sem = sem_bc.get(&bid).copied().unwrap_or(0.0).max(sem_meta.get(&mid).copied().unwrap_or(0.0));
+        let score = bonus + (shared_token_count(&ctoks, &gtoks) as i64) * 15 + (sem * 45.0).round() as i64;
         Some((score, g.clone()))
     }).collect();
     guards.sort_by_key(|(sc, _)| std::cmp::Reverse(*sc));

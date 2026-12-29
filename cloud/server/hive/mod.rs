@@ -691,10 +691,27 @@ impl Hive {
         } else {
             short(text, 20000)
         };
-        self.db.run(
+        let log_id = self.db.run(
             "insert into log(at, agent_id, task_id, request_id, who, text) values(?,?,?,?,?,?)",
             args!(t_now, agent, task, request, who, body),
         );
+        if who == "owner" && log_id > 0 {
+            let dup_req = request > 0
+                && self
+                    .db
+                    .get("select text from requests where id=?", args!(request))
+                    .is_some_and(|r| s(&r["text"]).trim() == body.trim());
+            if !dup_req {
+                let proj = if task > 0 {
+                    self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(task)).map(|r| s(&r["p"])).unwrap_or_default()
+                } else if request > 0 {
+                    self.db.get("select coalesce(project,'') as p from requests where id=?", args!(request)).map(|r| s(&r["p"])).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                crate::db::embeddings::index_owner_log(&self.db, log_id, &proj, &body);
+            }
+        }
         let noisy = matches!(who, "tool-item" | "thinking" | "command" | "tool result" | "session input" | "model input" | "orchestrator input");
         if agent > 0 && task > 0 && matches!(who, "agent" | "thinking" | "command" | "tool-item" | "files" | "progress") {
             if noisy {

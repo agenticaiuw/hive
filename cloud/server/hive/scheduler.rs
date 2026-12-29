@@ -197,6 +197,7 @@ impl Hive {
                 std::thread::sleep(Duration::from_secs(20));
             });
         }
+        crate::db::embeddings::spawn_background_backfill(self);
         loop {
             self.tick();
             let seen = *self.changed.0.lock().unwrap();
@@ -1316,7 +1317,9 @@ impl Hive {
             let cp = super::project_lead::canonical_project_slug(self, if !proj.trim().is_empty() { &proj } else { &folder });
             if super::project_lead::is_named_project(&cp) && !cp.contains('/') { cp } else { String::new() }
         };
-        let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply,project) values(?,?,'',?,?,'direct','',?)", args!(now_ms, if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx, req_proj));
+        let req_node = if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) };
+        let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply,project) values(?,?,'',?,?,'direct','',?)", args!(now_ms, req_node, prompt.trim(), ctx, req_proj));
+        crate::db::embeddings::index_owner_request(&self.db, rid, &req_node, &req_proj, prompt.trim());
         let wait_mins = if run_at > now_ms { ((run_at - now_ms) / 60_000).max(1) } else { 0 };
         let mut req_deps = Self::parse_depends_on(&b["depends_on"]);
         for d in Self::parse_depends_on(&b["depends_on_json"]) { if d > 0 && !req_deps.contains(&d) { req_deps.push(d); } }
