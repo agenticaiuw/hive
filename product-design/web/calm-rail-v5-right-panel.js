@@ -315,37 +315,29 @@ export function formatPickedElementPrompt(el = {}) {
   return `> Selected element: \`${chip}\`${meta ? ` (${meta})` : ''}${text ? ` — “${text}”` : ''}`;
 }
 
+export function sanitizeSubagentText(raw) {
+  let s = String(raw || '').replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, '').replace(/<RULE\[[^\]]+\]>[\s\S]*?<\/RULE\[[^\]]+\]>/gi, '');
+  s = s.replace(/(?:^|\n)The owner's Hive rules here:[\s\S]*?(?=\n\n|$)/gi, '').replace(/(?:^|\n)\[System Vitals[^\]]*\][^\n]*/gi, '').replace(/(?:^|\n)You are running as a subagent,\s+invoked by a caller agent[^\n]*/gi, '').replace(/^[ \t]*(?:•|-|\*)?[ \t]*R\d{2,4}\b[^\n]*$/gm, '');
+  s = s.replace(/(?:\[failover\]\s*)?Auto-switched provider\s+from\s+([^\s.,;]+)\s+to\s+([^\s.,;]+)[^\n]*(?:Upgrade to[^\n]*)?/gi, 'Switched provider: $1 → $2.');
+  return s.replace(/\n{3,}/g, '\n\n').trim();
+}
+export const sanitizeSubagentLogRows = rows => (Array.isArray(rows) ? rows : []).map(r => (!r || typeof r !== 'object' || typeof r.text !== 'string' || r.text.trim().startsWith('{')) ? r : (() => { const cleaned = sanitizeSubagentText(r.text); return cleaned ? { ...r, text: cleaned } : null; })()).filter(Boolean);
+
 function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript = null, now = Date.now(), esc }) {
   if (openSubId) {
-    const cur = subagents.find(s => matchSubagentRef(s, openSubId));
-    const trSub = openSubTranscript?.subagent || null;
-    const mergedSub = cur || trSub ? {
-      ...(cur || {}),
-      ...(trSub || {}),
-      task_id: Number(trSub?.task_id || cur?.task_id || 0),
-      needs_kind: trSub?.needs_kind || cur?.needs_kind || '',
-      needs_is_error: Boolean(trSub?.needs_is_error || cur?.needs_is_error),
-      why: trSub?.why || cur?.why || '',
-      need: trSub?.need || cur?.need || '',
-      human_required: Boolean(trSub?.human_required || cur?.human_required),
-      status: trSub?.status || cur?.status || '',
-    } : null;
-    const name = openSubTranscript?.name || cur?.name || 'Subagent';
-    const st = mergedSub ? (isSubWorking(mergedSub) ? 'Running' : (subNeedsLabel(mergedSub) || agoShort(now, mergedSub.updated) || 'Done')) : '';
-    const subTaskId = Number(mergedSub?.task_id || 0);
-    const whyTxt = String(mergedSub?.why || '').trim();
-    const needTxt = String(mergedSub?.need || '').trim();
-    const isPausedOrErr = Boolean(mergedSub && (mergedSub.status === 'needs' || isSubError(mergedSub)));
-    const pauseSummaryHtml = (isPausedOrErr && (whyTxt || needTxt))
-      ? `<div class="v5-sub-pause">${needTxt ? `<div class="v5-sub-pause-need">${esc(needTxt)}</div>` : ''}${whyTxt && whyTxt !== needTxt ? `<div class="v5-meta" style="white-space:normal;margin-top:4px">${esc(whyTxt)}</div>` : ''}</div>`
-      : '';
-    const subActionsHtml = subTaskId > 0
-      ? `<div class="v5-sub-actions"><form id="v5-sub-reply-form" class="v5-sub-reply-form" data-v5-sub-task-id="${subTaskId}"><input id="v5-sub-reply-inp" class="v5-in" type="text" placeholder="Reply to subagent…" aria-label="Reply to subagent" autocomplete="off"><button type="submit" class="v5-pbtn" data-primary="1">Send reply</button></form><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-sub-retry="${subTaskId}">Retry subagent</button><button type="button" class="v5-qbtn" data-v5-sub-dismiss="${subTaskId}">Dismiss</button></div></div>`
-      : '';
-    const body = openSubTranscript?.loading
-      ? '<div class="v5-rp-empty">Loading subagent transcript…</div>'
-      : (openSubTranscript?.html || '<div class="v5-rp-empty">No recorded messages for this subagent yet.</div>');
-    return `<div class="v5-rp-subhead v5-rp-subhead-detail"><div class="v5-rp-subnav"><button type="button" class="v5-qbtn" data-v5-sub-back="1">← Subagents</button><button type="button" class="v5-qbtn" data-v5-sub-refresh="1">Refresh</button></div><div class="v5-rp-submeta"><span class="v5-rp-stitle" title="${esc(cleanLabel(name))}">${esc(cleanLabel(name))}</span>${st ? `<span class="v5-meta">${esc(st)}</span>` : ''}</div></div>${pauseSummaryHtml}<div class="v5-rp-scroll"><div class="v5-rp-pad v5-logs-wrap">${body}</div></div>${subActionsHtml}`;
+    const cur = subagents.find(s => matchSubagentRef(s, openSubId)), trSub = openSubTranscript?.subagent || null;
+    const mergedSub = cur || trSub ? { ...(cur || {}), ...(trSub || {}), task_id: Number(trSub?.task_id || cur?.task_id || 0), needs_kind: trSub?.needs_kind || cur?.needs_kind || '', needs_is_error: Boolean(trSub?.needs_is_error || cur?.needs_is_error), why: trSub?.why || cur?.why || '', need: trSub?.need || cur?.need || '', human_required: Boolean(trSub?.human_required || cur?.human_required), status: trSub?.status || cur?.status || '' } : null;
+    const name = openSubTranscript?.name || cur?.name || 'Subagent', rawSt = mergedSub ? (isSubWorking(mergedSub) ? 'Running' : (subNeedsLabel(mergedSub) || agoShort(now, mergedSub.updated) || 'Done')) : '', subTaskId = Number(mergedSub?.task_id || 0);
+    const whyTxt = sanitizeSubagentText(mergedSub?.why || ''), needTxt = sanitizeSubagentText(mergedSub?.need || '');
+    const isPausedOrErr = Boolean(mergedSub && (mergedSub.status === 'needs' || isSubError(mergedSub))), canRetry = Boolean(subTaskId > 0 && (isPausedOrErr || /^(?:stopped|error|failed|needs|idle)$/i.test(String(mergedSub?.status || ''))));
+    const pauseSummaryHtml = (isPausedOrErr && (whyTxt || needTxt)) ? `<div class="v5-sub-pause">${needTxt ? `<div class="v5-sub-pause-need">${esc(needTxt)}</div>` : ''}${whyTxt && whyTxt !== needTxt ? `<div class="v5-meta v5-sub-failover-note" style="white-space:normal;margin-top:4px">${esc(whyTxt)}</div>` : ''}</div>` : '';
+    const hdrActs = [
+      canRetry ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-retry="${subTaskId}" title="Retry subagent">Retry</button>` : '',
+      subTaskId > 0 ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-dismiss="${subTaskId}" title="Dismiss subagent">Dismiss</button>` : '',
+      '<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-refresh="1" title="Refresh">Refresh</button>',
+    ].filter(Boolean).join('');
+    const body = openSubTranscript?.loading ? '<div class="v5-rp-empty">Loading subagent transcript…</div>' : (openSubTranscript?.html || '<div class="v5-rp-empty">No recorded messages for this subagent yet.</div>');
+    return `<div class="v5-rp-subhead v5-rp-subhead-detail"><div class="v5-rp-subnav"><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-back="1">← Subagents</button><div class="v5-acts" style="gap:6px">${hdrActs}</div></div><div class="v5-rp-submeta"><span class="v5-rp-stitle" title="${esc(cleanLabel(name))}">${esc(cleanLabel(name))}</span>${rawSt ? `<span class="v5-meta">${esc(rawSt)}</span>` : ''}</div></div>${pauseSummaryHtml}<div class="v5-rp-scroll"><div class="v5-rp-pad v5-logs-wrap">${body}</div></div>`;
   }
   if (!subagents.length) return '<div class="v5-rp-scroll"><div class="v5-rp-empty">No subagents for this session yet.</div></div>';
   const isPausedSub = s => Boolean(s && (s.status === 'needs' || isSubError(s)) && Number(s.task_id) > 0);
@@ -377,49 +369,76 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
   return `${bulkBar}<div class="v5-rp-scroll"><div class="v5-rp-list">${rows}</div></div>`;
 }
 
+const CODE_EXT_LANG = { py: 'py', pyw: 'py', pyi: 'py', rs: 'rs', swift: 'swift', ts: 'js', tsx: 'js', js: 'js', jsx: 'js', mjs: 'js', cjs: 'js', html: 'html', htm: 'html', svelte: 'html', svg: 'html', css: 'css', scss: 'css', sass: 'css', less: 'css', json: 'json', jsonc: 'json', jsonl: 'json', yaml: 'cfg', yml: 'cfg', toml: 'cfg', ini: 'cfg', conf: 'cfg', env: 'cfg', sh: 'sh', bash: 'sh', zsh: 'sh', fish: 'sh', sql: 'sql', sqlite: 'sql', db: 'sql', c: 'c', cc: 'c', cpp: 'c', cxx: 'c', h: 'c', hpp: 'c', go: 'go', rb: 'rb', java: 'java', kt: 'java', md: 'md', markdown: 'md', mdx: 'md' };
+const TOK_KW = new Set('as async await break case catch class const continue crate def default defer do elif else enum except export extends false finally fn for from func function go guard if impl import in interface is let loop match mod mut nil none null of or package pub public private protected raise return self static struct super switch then throw throws trait true try type typeof use var void where while with yield select from join inner left right outer on group order by limit insert into update delete create table alter drop'.split(' '));
+const langOfPath = p => { const b = String(p || '').split('#')[0].split('?')[0].trim().toLowerCase().split(/[\\/]/).pop() || ''; return b.startsWith('.env') ? 'cfg' : (CODE_EXT_LANG[b.includes('.') ? b.split('.').pop() : ''] || ''); };
+export function highlightCodeLineHtml(line, cleanPath, esc) {
+  const s = String(line || ''), lang = langOfPath(cleanPath);
+  if (!s) return ' ';
+  if (!lang) return esc(s);
+  if (lang === 'md' && /^\s{0,3}#{1,6}\s/.test(s)) return `<span class="v5-tok-tag">${esc(s)}</span>`;
+  const comPart = ['py', 'sh', 'cfg', 'rb'].includes(lang) ? '#.*$' : (lang === 'sql' ? '--.*$|\\/\\*.*?\\*\\/' : (lang === 'html' ? '<!--.*?-->' : '\\/\\/.*$|\\/\\*.*?\\*\\/'));
+  const re = new RegExp(`(${comPart})|("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`[^\`]*\`)|(<\\/?[A-Za-z][\\w:-]*)|\\b(0x[\\da-fA-F]+|\\d+(?:\\.\\d+)?)\\b|([A-Za-z_][\\w$-]*(?=\\s*(?::\\s*|\\()))|([A-Za-z_][\\w$]*)`, 'g');
+  let out = '', last = 0, m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > last) out += esc(s.slice(last, m.index));
+    const tok = m[0];
+    if (m[1]) out += `<span class="v5-tok-com">${esc(tok)}</span>`;
+    else if (m[2]) { const isKey = ['json', 'cfg'].includes(lang) && /^\s*:/.test(s.slice(re.lastIndex)); out += `<span class="v5-tok-${isKey ? 'key' : 'str'}">${esc(tok)}</span>`; }
+    else if (m[3]) out += `<span class="v5-tok-tag">${esc(tok)}</span>`;
+    else if (m[4]) out += `<span class="v5-tok-num">${esc(tok)}</span>`;
+    else if (m[5]) { const nextCh = s.slice(re.lastIndex).trimStart()[0]; if (nextCh === '(') out += `<span class="v5-tok-${TOK_KW.has(tok) ? 'kw' : 'fn'}">${esc(tok)}</span>`; else out += ['cfg', 'css', 'json'].includes(lang) ? `<span class="v5-tok-key">${esc(tok)}</span>` : (TOK_KW.has(tok) ? `<span class="v5-tok-kw">${esc(tok)}</span>` : esc(tok)); }
+    else if (m[6]) out += TOK_KW.has(tok.toLowerCase()) && (lang === 'sql' || TOK_KW.has(tok)) ? `<span class="v5-tok-kw">${esc(tok)}</span>` : esc(tok);
+    else out += esc(tok);
+    last = re.lastIndex;
+  }
+  if (last < s.length) out += esc(s.slice(last));
+  return out || ' ';
+}
 function renderCodeLinesHtml(text, cleanPath, findQuery, esc, targetLine = null, targetLineEnd = null) {
   const lines = String(text || '').split('\n'), q = String(findQuery || '').trim().toLowerCase(), tl = Number(targetLine || 0) > 0 ? Number(targetLine) : null, tle = tl ? Math.max(tl, Number(targetLineEnd || tl)) : null;
   const capped = lines.slice(0, tl && tl > 1200 ? Math.min(lines.length, tl + 100) : 1200);
   const rows = capped.map((line, idx) => {
     const ln = idx + 1, hit = q && line.toLowerCase().includes(q), isTarget = Boolean(tl && ln >= tl && ln <= tle);
-    return `<div id="v5-code-line-${ln}" data-v5-line="${ln}" class="v5-code-line${hit ? ' is-match' : ''}${isTarget ? ' is-target' : ''}"><span class="v5-code-ln">${ln}</span><code class="v5-code-txt">${esc(line || ' ')}</code><button type="button" class="v5-line-quote" data-v5-quote-path="${esc(cleanPath)}" data-v5-quote-line="${ln}" data-v5-quote-text="${esc(line.trim().slice(0, 140))}" title="Quote line into composer">Quote</button></div>`;
+    return `<div id="v5-code-line-${ln}" data-v5-line="${ln}" class="v5-code-line${hit ? ' is-match' : ''}${isTarget ? ' is-target' : ''}"><span class="v5-code-ln">${ln}</span><code class="v5-code-txt">${highlightCodeLineHtml(line, cleanPath, esc)}</code><button type="button" class="v5-line-quote" data-v5-quote-path="${esc(cleanPath)}" data-v5-quote-line="${ln}" data-v5-quote-text="${esc(line.trim().slice(0, 140))}" title="Quote line into composer">Quote</button></div>`;
   }).join('');
   return `<div class="v5-code-lines">${rows}${lines.length > capped.length ? `<div class="v5-rp-empty">Showing first ${capped.length} of ${lines.length} lines.</div>` : ''}</div>`;
 }
 
+const countDiffStats = d => { let added = 0, removed = 0; for (const l of String(d || '').split('\n')) { if (l.startsWith('+') && !l.startsWith('+++')) added++; else if (l.startsWith('-') && !l.startsWith('---')) removed++; } return { added, removed }; };
+const STEP_EDIT_VERB_RE = /^(?:edit(?:ed)?|write|wrote|patch(?:ed)?|create[d]?|update[d]?|modif(?:y|ied))\b/i;
 function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
-  const { path = '', loading = false, error = '', data = null, mode = 'rendered', copied = false, targetLine = null, targetLineEnd = null } = fileState;
+  const { path = '', loading = false, error = '', data = null, mode = 'rendered', viewMode = 'file', diff = '', diffLoading = false, copied = false, targetLine = null, targetLineEnd = null } = fileState;
   if (path) {
-    const cleanPath = parseFileLineTarget(data?.path || path).path, name = data?.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'File';
-    const hasToggle = Boolean(data && (data.kind === 'markdown' || (data.kind === 'html' && typeof data.content === 'string')));
-    const canFind = Boolean(data && ['markdown', 'code', 'text'].includes(data.kind) && typeof data.content === 'string' && data.content.length > 0);
-    const srcLbl = data?.source === 'mac' ? 'Mac' : data?.source === 'windows' ? 'Windows' : (data?.source === 'vm' || data?.source === 'server' ? 'Cloud' : '');
-    const dlHref = data?.raw_url ? `${data.raw_url}${String(data.raw_url).includes('?') ? '&' : '?'}download=1` : '';
-    const toggleHtml = hasToggle ? `<div class="v5-tabs" role="group" aria-label="View mode"><button type="button" class="v5-tbtn${mode !== 'raw' ? ' on' : ''}" data-v5-file-mode="rendered">Rendered</button><button type="button" class="v5-tbtn${mode === 'raw' ? ' on' : ''}" data-v5-file-mode="raw">Raw</button></div>` : '';
+    const cleanPath = parseFileLineTarget(data?.path || path).path, name = data?.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'File', isDiff = viewMode === 'diff';
+    const hasToggle = Boolean(!isDiff && data && (data.kind === 'markdown' || (data.kind === 'html' && typeof data.content === 'string')));
+    const canFind = Boolean(!isDiff && data && ['markdown', 'code', 'text'].includes(data.kind) && typeof data.content === 'string' && data.content.length > 0);
+    const srcLbl = data?.source === 'mac' ? 'Mac' : data?.source === 'windows' ? 'Windows' : (data?.source === 'vm' || data?.source === 'server' ? 'Cloud' : ''), dlHref = data?.raw_url ? `${data.raw_url}${String(data.raw_url).includes('?') ? '&' : '?'}download=1` : '';
+    const viewToggle = (projectSlug || diff || isDiff) ? `<div class="v5-tabs" role="group" aria-label="File or diff view"><button type="button" class="v5-tbtn${isDiff ? ' on' : ''}" data-v5-file-view="diff">Diff</button><button type="button" class="v5-tbtn${!isDiff ? ' on' : ''}" data-v5-file-view="file">Full file</button></div>` : '';
+    const toggleHtml = hasToggle ? `<div class="v5-tabs" role="group" aria-label="View mode"><button type="button" class="v5-tbtn${mode !== 'raw' ? ' on' : ''}" data-v5-file-mode="rendered">${data.kind === 'markdown' ? 'Preview' : 'Rendered'}</button><button type="button" class="v5-tbtn${mode === 'raw' ? ' on' : ''}" data-v5-file-mode="raw">${data.kind === 'markdown' ? 'Source' : 'Raw'}</button></div>` : '';
     const findBtn = canFind ? `<button type="button" class="v5-qbtn v5-br-ibtn${fileFindOpen ? ' on' : ''}" data-v5-file-find-toggle="1" aria-label="Search in file" title="Search in file">${RP_IC.search}</button>` : '';
-    const lineJumpForm = canFind ? `<form id="v5-file-line-form" class="v5-line-jump-form"><input id="v5-file-line-inp" class="v5-in v5-line-jump-in" type="text" inputmode="numeric" value="${targetLine ? String(targetLine) : ''}" placeholder=":line" aria-label="Jump to line" title="Jump to line number" autocomplete="off"></form>` : '';
+    const lineJumpForm = canFind ? `<form id="v5-file-line-form" class="v5-line-jump-form"><input id="v5-file-line-inp" class="v5-in v5-line-jump-in" type="text" inputmode="numeric" value="${targetLine ? String(targetLine) : ''}" placeholder="Jump to :line" aria-label="Jump to line" title="Jump to line number" autocomplete="off"></form>` : '';
     const fq = String(fileFindQuery || '').trim().toLowerCase(), matchCount = canFind && fq ? String(data.content || '').split('\n').filter(l => l.toLowerCase().includes(fq)).length : 0;
     const findBar = canFind && fileFindOpen ? `<div class="v5-rp-find">${RP_IC.search}<input id="v5-file-find-inp" class="v5-in" type="search" value="${esc(fileFindQuery)}" placeholder="Search in file…" aria-label="Search in file">${fq ? `<span class="v5-meta">${matchCount} ${matchCount === 1 ? 'line' : 'lines'}</span>` : ''}</div>` : '';
-    const crumbsHtml = renderBreadcrumbsHtml(cleanPath, esc);
-    const metaBits = [data && Number.isFinite(Number(data.size)) ? `<span class="v5-meta">${esc(fmtBytes(data.size))}</span>` : '', srcLbl ? `<span class="v5-meta">${esc(srcLbl)}</span>` : '', targetLine ? `<span class="v5-meta">L${targetLine}${targetLineEnd && targetLineEnd > targetLine ? `-${targetLineEnd}` : ''}</span>` : '', data?.truncated ? '<span class="v5-exc alert">Truncated</span>' : ''].filter(Boolean).join('');
-    let body = '';
-    if (loading && !data) body = '<div class="v5-rp-empty">Loading file…</div>';
-    else if (error) body = `<div class="v5-rp-pad"><div class="fv-err"><div class="fv-err-msg">${esc(error)}</div><code class="fv-err-path">${esc(cleanPath)}</code><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button><button type="button" class="v5-qbtn" data-v5-file-browse="1">Browse project files</button></div></div></div>`;
-    else if (data) {
+    const rawCrumbs = renderBreadcrumbsHtml(cleanPath, esc), fIco = fileTypeIconSvg(cleanPath);
+    const crumbsHtml = rawCrumbs ? rawCrumbs.replace('<span class="v5-crumb-leaf"', `${fIco}<span class="v5-crumb-leaf"`) : `<nav class="v5-fcrumbs" aria-label="File path">${fIco}<span class="v5-crumb-leaf" title="${esc(cleanPath)}">${esc(name)}</span></nav>`;
+    const dStat = diff ? countDiffStats(diff) : { added: 0, removed: 0 }, diffStatHtml = `${dStat.added > 0 ? `<span class="v5-diff-stat-add">+${dStat.added}</span>` : ''}${dStat.removed > 0 ? `<span class="v5-diff-stat-del">-${dStat.removed}</span>` : ''}`;
+    const errBody = `<div class="v5-rp-pad"><div class="fv-err"><div class="fv-err-msg">${esc(error)}</div><code class="fv-err-path">${esc(cleanPath)}</code><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button><button type="button" class="v5-qbtn" data-v5-file-browse="1">Browse project files</button></div></div></div>`;
+    const renderFullData = () => {
       const baseDir = cleanPath.startsWith('/') && !cleanPath.startsWith('/api/files/') && cleanPath.includes('/') ? (cleanPath.slice(0, cleanPath.lastIndexOf('/')) || '/') : '';
-      if (data.kind === 'markdown') body = (mode === 'raw' || fq || targetLine) ? renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd) : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd)}</div>`;
-      else if (data.kind === 'code' || data.kind === 'text') body = renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd);
-      else if (data.kind === 'image' && data.raw_url) body = `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
-      else if (data.kind === 'video' && data.raw_url) body = `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="auto" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
-      else if (data.kind === 'audio' && data.raw_url) body = `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="auto" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
-      else if (data.kind === 'pdf') body = `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
-      else if (data.kind === 'html') body = mode === 'raw' && typeof data.content === 'string' ? renderCodeLinesHtml(data.content, cleanPath, fileFindQuery, esc, targetLine, targetLineEnd) : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" allow="fullscreen; autoplay" allowfullscreen src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
-      else body = `<div class="v5-rp-empty"><p style="margin:0 0 10px">Binary file preview is not supported inline.</p>${dlHref ? `<a class="v5-pbtn" href="${esc(dlHref)}" download="${esc(name)}">Download file</a>` : ''}</div>`;
-    }
-    const isFrame = Boolean(data && (data.kind === 'pdf' || (data.kind === 'html' && mode !== 'raw')));
-    const openAct = data?.raw_url ? `<a class="v5-qbtn" href="${esc(data.raw_url)}" target="_blank" rel="noopener" title="Open file in new tab">Open</a>` : '';
-    const revealAct = !isNonRepoArtifactPath(cleanPath) ? `<button type="button" class="v5-qbtn" data-v5-file-reveal="${esc(cleanPath)}" title="Reveal in project files">Reveal</button>` : '';
-    return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px;flex-wrap:wrap"><div class="v5-acts" style="min-width:0;flex:1 1 160px;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button>${fileTypeIconSvg(cleanPath)}<span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div>${(crumbsHtml || metaBits) ? `<div class="v5-rp-fmeta">${crumbsHtml}${metaBits}</div>` : ''}<div class="v5-acts">${findBtn}${lineJumpForm}${revealAct}${openAct}<button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
+      if (data.kind === 'markdown') return (mode === 'raw' || fq || targetLine) ? renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd) : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd)}</div>`;
+      if (data.kind === 'code' || data.kind === 'text') return renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd);
+      if (data.kind === 'image' && data.raw_url) return `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
+      if (data.kind === 'video' && data.raw_url) return `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="auto" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
+      if (data.kind === 'audio' && data.raw_url) return `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="auto" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
+      if (data.kind === 'pdf') return `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
+      if (data.kind === 'html') return mode === 'raw' && typeof data.content === 'string' ? renderCodeLinesHtml(data.content, cleanPath, fileFindQuery, esc, targetLine, targetLineEnd) : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" allow="fullscreen; autoplay" allowfullscreen src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
+      return `<div class="v5-rp-empty"><p style="margin:0 0 10px">Binary file preview is not supported inline.</p>${dlHref ? `<a class="v5-pbtn" href="${esc(dlHref)}" download="${esc(name)}">Download file</a>` : ''}</div>`;
+    };
+    const body = isDiff ? (diffLoading && !diff ? '<div class="v5-rp-empty">Loading diff…</div>' : (diff ? renderDiffLinesHtml(diff, cleanPath, esc) : (data ? `<div class="v5-rp-subhead"><span class="v5-meta">No uncommitted diff available — showing full file.</span></div>${renderFullData()}` : (loading ? '<div class="v5-rp-empty">Loading diff…</div>' : (error ? errBody : '<div class="v5-rp-empty">No diff available for this file.</div>'))))) : ((loading && !data) ? '<div class="v5-rp-empty">Loading file…</div>' : (error ? errBody : (data ? renderFullData() : '')));
+    const isFrame = Boolean(!isDiff && data && (data.kind === 'pdf' || (data.kind === 'html' && mode !== 'raw'))), openAct = data?.raw_url ? `<a href="${esc(data.raw_url)}" target="_blank" rel="noopener" title="Open file in new tab">Open</a>` : '', revealAct = !isNonRepoArtifactPath(cleanPath) ? `<button type="button" data-v5-file-reveal="${esc(cleanPath)}">Reveal in files</button>` : '';
+    const menuHtml = `<details class="ov-menu v5-rp-fmenu"><summary aria-label="File actions" title="File actions">•••</summary><div class="ov-pop">${lineJumpForm}${revealAct}${openAct}<button type="button" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" data-v5-file-browse="1">Project files</button></div></details>`;
+    return `<div class="v5-rp-fhead v5-rp-fhead-compact"><div class="v5-rp-fhead-l">${crumbsHtml}${diffStatHtml}${targetLine ? `<span class="v5-meta">L${targetLine}${targetLineEnd && targetLineEnd > targetLine ? `-${targetLineEnd}` : ''}</span>` : ''}${data?.truncated ? '<span class="v5-exc alert">Truncated</span>' : ''}</div><div class="v5-rp-fhead-r">${viewToggle}${toggleHtml}${findBtn}${menuHtml}</div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
   }
   const allSorted = sortProjectFiles(projectFiles);
   const sorted = allSorted.filter(f => !isNonRepoArtifactPath(f.relPath || f.path));
@@ -574,10 +593,7 @@ function renderEmptyLauncherPane({ tabId = 'empty:1', subagents = [], esc }) {
   const actHtml = actions.map(([kind, label, icon]) => `<button type="button" class="v5-rp-launch-row" data-v5-launcher-act="${kind}" data-v5-launcher-tab="${esc(tabId)}" title="${esc(label)}"><span class="v5-rp-launch-ic">${icon}</span><span class="v5-trunc">${esc(label)}</span><span class="v5-chev">${CHEV}</span></button>`).join('');
   const allSubs = Array.isArray(subagents) ? subagents : [], activeSubs = sortSessionSubagents(allSubs.filter(isSubWorking)), pastCount = Math.max(0, allSubs.length - activeSubs.length);
   const subRowsHtml = activeSubs.length
-    ? activeSubs.map(s => {
-        const snip = String(s.activity || s.summary || '').trim();
-        return `<button type="button" class="v5-rp-launch-sub" data-v5-launcher-sub="${esc(s.id)}" data-v5-launcher-tab="${esc(tabId)}" title="${esc([s.name || 'Subagent', snip].filter(Boolean).join(' — '))}"><span class="v5-rp-launch-sub-top">${statusIconHtml('running')}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="v5-meta">Running</span><span class="v5-chev">${CHEV}</span></span>${snip ? `<span class="v5-rp-launch-snip" title="${esc(snip)}">${esc(snip)}</span>` : ''}</button>`;
-      }).join('')
+    ? activeSubs.map(s => { const snip = String(s.activity || s.summary || '').trim(); return `<button type="button" class="v5-rp-launch-sub" data-v5-launcher-sub="${esc(s.id)}" data-v5-launcher-tab="${esc(tabId)}" title="${esc([s.name || 'Subagent', snip].filter(Boolean).join(' — '))}"><span class="v5-rp-launch-sub-top">${statusIconHtml('running')}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="v5-meta">Running</span><span class="v5-chev">${CHEV}</span></span></button>`; }).join('')
     : '<div class="v5-rp-empty v5-rp-launch-empty">No active subagents</div>';
   const moreHtml = pastCount > 0 ? `<button type="button" class="v5-flat-row v5-flat-more" style="padding:8px 14px;min-height:38px" data-v5-rp-launch="subagents" data-v5-launcher-tab="${esc(tabId)}">View more (${pastCount})</button>` : '';
   return `<div class="v5-rp-scroll"><div class="v5-rp-launcher"><div class="v5-rp-launch-list" role="list" aria-label="Open in panel">${actHtml}</div><div class="v5-rp-sec-hd"><span class="v5-meta">Subagents</span>${activeSubs.length ? `<span class="v5-meta">${activeSubs.length}</span>` : ''}</div><div class="v5-rp-launch-subs">${subRowsHtml}${moreHtml}</div></div></div>`;
@@ -631,7 +647,7 @@ export function renderRightPanelHtml({
 }
 
 export function createRightPanelController({
-  api, getProjectSlug, getScopeKey, getBaseDir, getSessionTasks, getSessionSubagents, openLightbox, onElementPicked, onQuote, onOpenInteractive, onActivateSubagent, onFilesLoaded, onRender, onToast,
+  api, getProjectSlug, getScopeKey, getBaseDir, getSessionTasks, getSessionSubagents, resolveStepDiff, openLightbox, onElementPicked, onQuote, onOpenInteractive, onActivateSubagent, onFilesLoaded, onRender, onToast,
 }) {
   const currentSlug = () => String(getProjectSlug?.() || '').trim();
   const currentScope = () => String(getScopeKey?.() || currentSlug() || 'global').trim() || 'global';
@@ -722,29 +738,33 @@ export function createRightPanelController({
     }
     fileFilter = isDir ? rel : ''; addTab({ kind: 'files' }); loadProjectFiles(false); onRender?.(true);
   };
+  const toRepoRelPath = (rawPath, slug, baseDir) => { let rel = parseFileLineTarget(rawPath).path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, ''); const b = String(baseDir || getBaseDir?.(slug) || '').replace(/\\/g, '/').replace(/\/+$/, ''); if (b && rel.toLowerCase().startsWith(`${b.toLowerCase()}/`)) rel = rel.slice(b.length + 1); return rel.replace(/^\/+/, ''); };
+  const fetchFileDiffText = async (slug, relPath, rawPath = relPath, baseDir = '') => {
+    const qs = new URLSearchParams({ path: rawPath || relPath, diff: '1', ...(slug ? { project: slug } : {}), ...(baseDir ? { base_dir: baseDir } : {}) });
+    const urls = [`/api/file-preview?${qs.toString()}`];
+    if (slug && relPath) { const es = encodeURIComponent(slug), ep = encodeURIComponent(relPath); urls.push(`/api/projects/${es}/file?path=${ep}&diff=1`, `/api/projects/${es}/diff?path=${ep}`, `/api/projects/${es}/changes?file=${ep}`); }
+    for (const url of urls) { try { const r = await api(url), d = String(r?.diff || r?.patch || '').trim(); if (d) return d; } catch {} }
+    return '';
+  };
+  const loadFileDiffIntoTab = (tabId, rawPath, opts = {}) => {
+    const fs = tabStore.getFileState(tabId), project = String(opts?.project || fs?.project || currentSlug() || '').trim(), baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim(), inl = String(opts?.inlineDiff || '').trim();
+    if (inl) { Object.assign(fs, { diff: inl, diffLoading: false, diffLoaded: true }); onRender?.(true); return; }
+    const raw = String(rawPath || fs.path || '').trim(), rel = toRepoRelPath(raw, project, baseDir); if ((!raw && !rel) || fs.diffLoading || (!opts?.force && fs.diffLoaded)) return;
+    const mySeq = fs.seq; fs.diffLoading = true; onRender?.(true);
+    fetchFileDiffText(project, rel, raw, baseDir).then(d => { if (fs.seq === mySeq) { fs.diff = d; fs.diffLoading = false; fs.diffLoaded = true; onRender?.(true); } }).catch(() => { if (fs.seq === mySeq) { fs.diffLoading = false; fs.diffLoaded = true; onRender?.(true); } });
+  };
   const fetchFileIntoTab = (tabId, rawPath, opts = {}) => {
-    const fs = tabStore.getFileState(tabId), parsed = parseFileLineTarget(rawPath), clean = parsed.path, line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null;
-    if (!opts?.force && fs.data && !fs.loading && !fs.error && parseFileLineTarget(fs.path).path === clean) {
-      if (line) Object.assign(fs, { targetLine: line, targetLineEnd: lineEnd, mode: 'raw', jumpSeq: (fs.jumpSeq || 0) + 1 });
-      onRender?.(true); if (line) scrollTargetLine(line); return;
-    }
+    const fs = tabStore.getFileState(tabId), parsed = parseFileLineTarget(rawPath), clean = parsed.path, line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null, vMode = opts?.viewMode === 'diff' ? 'diff' : (opts?.viewMode === 'file' ? 'file' : (fs.viewMode || 'file')), inlDiff = String(opts?.inlineDiff || '').trim();
+    if (!opts?.force && fs.data && !fs.loading && !fs.error && parseFileLineTarget(fs.path).path === clean) { fs.viewMode = vMode; if (inlDiff) { fs.diff = inlDiff; fs.diffLoaded = true; fs.diffLoading = false; } else if (vMode === 'diff' && !fs.diffLoaded) loadFileDiffIntoTab(tabId, clean, opts); if (line) Object.assign(fs, { targetLine: line, targetLineEnd: lineEnd, mode: 'raw', jumpSeq: (fs.jumpSeq || 0) + 1 }); onRender?.(true); if (line) scrollTargetLine(line); return; }
     const seq = ++fs.seq, project = String(opts?.project || currentSlug() || '').trim(), baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim();
-    Object.assign(fs, { path: clean, project, loading: true, error: '', data: null, mode: line ? 'raw' : 'rendered', copied: false, findOpen: false, findQuery: '', targetLine: line, targetLineEnd: lineEnd, jumpSeq: line ? (fs.jumpSeq || 0) + 1 : 0 });
+    Object.assign(fs, { path: clean, project, loading: true, error: '', data: null, mode: line ? 'raw' : 'rendered', viewMode: vMode, diff: inlDiff, diffLoading: false, diffLoaded: Boolean(inlDiff), copied: false, findOpen: false, findQuery: '', targetLine: line, targetLineEnd: lineEnd, jumpSeq: line ? (fs.jumpSeq || 0) + 1 : 0 });
+    if (vMode === 'diff' && !inlDiff) loadFileDiffIntoTab(tabId, clean, { ...opts, project, baseDir });
     onRender?.(true);
     const qs = new URLSearchParams({ path: clean, ...(project ? { project } : {}), ...(baseDir ? { base_dir: baseDir } : {}) });
-    api(`/api/file-preview?${qs.toString()}`).then(data => {
-      if (seq !== fs.seq) return;
-      fs.loading = false; fs.data = data; fs.path = data?.path || clean;
-      if (data?.name) tabStore.updateTabMeta(tabId, { title: data.name, fullTitle: fs.path });
-      onRender?.(true); if (fs.targetLine) scrollTargetLine(fs.targetLine);
-    }).catch(err => { if (seq === fs.seq) { fs.loading = false; fs.error = err?.message || 'File not found on Hive server or connected devices.'; onRender?.(true); } });
+    api(`/api/file-preview?${qs.toString()}`).then(data => { if (seq !== fs.seq) return; fs.loading = false; fs.data = data?.content !== undefined ? data : (data?.file_content !== undefined ? { ...data, content: data.file_content } : data); fs.path = data?.path || clean; if (!fs.diff && data?.diff) { fs.diff = String(data.diff).trim(); fs.diffLoaded = true; } if (data?.name) tabStore.updateTabMeta(tabId, { title: data.name, fullTitle: fs.path }); onRender?.(true); if (fs.targetLine) scrollTargetLine(fs.targetLine); }).catch(err => { if (seq === fs.seq) { fs.loading = false; fs.error = err?.message || 'File not found on Hive server or connected devices.'; onRender?.(true); } });
   };
-  const openFile = (rawPath, opts = {}) => {
-    const parsed = parseFileLineTarget(rawPath), clean = parsed.path; if (!clean) return;
-    const line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null;
-    const t = tabStore.addTab({ kind: 'file', path: clean, line, lineEnd }); open = true; persistRpState();
-    fetchFileIntoTab(t.id, clean, { ...opts, line, lineEnd });
-  };
+  const openFile = (rawPath, opts = {}) => { const parsed = parseFileLineTarget(rawPath), clean = parsed.path; if (!clean) return; const line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null; const t = tabStore.addTab({ kind: 'file', path: clean, line, lineEnd, viewMode: opts?.viewMode || 'file', inlineDiff: opts?.inlineDiff || '' }); open = true; persistRpState(); fetchFileIntoTab(t.id, clean, { ...opts, line, lineEnd }); };
+  const openDiffTab = (rawPath, opts = {}) => openFile(rawPath, { ...opts, viewMode: 'diff' });
   const openSubagentTab = (subId, title = '') => {
     const clean = String(subId || '').trim(); if (!clean) return;
     tabStore.addTab({ kind: 'subagent', subId: clean, title: title || 'Subagent' });
@@ -824,7 +844,7 @@ export function createRightPanelController({
     return closeTab(tid);
   };
   const handleClick = async e => {
-    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-launcher-act],[data-v5-rp-launch],[data-v5-launcher-sub],[data-v5-term-clear],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-crumb-dir],[data-v5-file-reveal],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
+    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-launcher-act],[data-v5-rp-launch],[data-v5-launcher-sub],[data-v5-term-clear],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-crumb-dir],[data-v5-file-reveal],[data-v5-file-browse],[data-v5-file-view],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-diff],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
     if (!b) return false;
     const d = b.dataset;
     if (d.v5RpToggle || d.v5RpanelToggle) { setOpen(!open); return true; }
@@ -858,7 +878,8 @@ export function createRightPanelController({
     if (d.v5CrumbDir) { revealFileInTree(d.v5CrumbDir, true); return true; }
     if (d.v5FileReveal) { revealFileInTree(d.v5FileReveal, false); return true; }
     if (d.v5FileBrowse) { addTab({ kind: 'files' }); loadProjectFiles(false); return true; }
-    if (d.v5FileMode) { const fs = activeFileState(); if (fs) fs.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; onRender?.(true); return true; }
+    if (d.v5FileView) { const fs = activeFileState(); if (fs) { fs.viewMode = d.v5FileView === 'diff' ? 'diff' : 'file'; if (fs.viewMode === 'diff' && !fs.diffLoaded) loadFileDiffIntoTab(tabStore.getActiveTabId(), fs.path); } onRender?.(true); return true; }
+    if (d.v5FileMode) { const fs = activeFileState(); if (fs) { fs.viewMode = 'file'; fs.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; } onRender?.(true); return true; }
     if (d.v5FileFindToggle) { const fs = activeFileState(); if (fs) { fs.findOpen = !fs.findOpen; if (!fs.findOpen) fs.findQuery = ''; } onRender?.(true); return true; }
     if (d.v5FileCopy) {
       const fs = activeFileState(), val = fs?.data?.path || fs?.path || '';
@@ -867,7 +888,8 @@ export function createRightPanelController({
       return true;
     }
     if (d.v5FileLightbox) { const fs = activeFileState(); if (fs?.data?.raw_url) openLightbox?.(fs.data.raw_url, fs.data.name || 'Image'); return true; }
-    if (d.v5OpenFile) { e.preventDefault?.(); e.stopPropagation?.(); if (d.v5KeepOverlay !== '1') onOpenInteractive?.(); openFile(d.v5OpenFile); return true; }
+    if (d.v5OpenDiff || (d.v5OpenFile && b.classList?.contains?.('v5-step-file-btn') && STEP_EDIT_VERB_RE.test(String(b.textContent || '').trim()))) { e.preventDefault?.(); e.stopPropagation?.(); if (d.v5KeepOverlay !== '1') onOpenInteractive?.(); openDiffTab(d.v5OpenDiff || d.v5OpenFile, { inlineDiff: d.v5DiffStep ? (resolveStepDiff?.(d.v5DiffStep) || '') : '' }); return true; }
+    if (d.v5OpenFile) { e.preventDefault?.(); e.stopPropagation?.(); if (d.v5KeepOverlay !== '1') onOpenInteractive?.(); openFile(d.v5OpenFile, { viewMode: 'file' }); return true; }
     if (d.v5FilesRefresh) { loadProjectFiles(true); return true; }
     if (d.v5ChangesRefresh) { loadChanges(true); return true; }
     if (d.v5ChangesBack) { changesState.selectedFile = ''; changesState.diff = ''; onRender?.(true); return true; }
@@ -933,7 +955,7 @@ export function createRightPanelController({
   return {
     isOpen: () => open, isFullscreen: () => fullscreen, getTab: () => activeTabKind(), getActiveTabId: () => tabStore.getActiveTabId(),
     getTabs: () => tabStore.getTabs(), getWidth: () => width, setOpen, setFullscreen, startResize,
-    openEmptyTab, replaceTab, addTab, closeTab, openFile, openSubagentTab, navigateBrowser, syncProject, jumpToLine, revealFileInTree,
+    openEmptyTab, replaceTab, addTab, closeTab, openFile, openDiffTab, openSubagentTab, navigateBrowser, syncProject, jumpToLine, revealFileInTree,
     ensureProjectFiles: () => loadProjectFiles(false), getProjectFiles: () => filesCache.get(currentSlug()) || [], getProjectArtifacts: () => artifactsCache.get(currentSlug()) || [], isFilesLoading: () => filesLoading,
     getMentionedFiles: () => extractSessionMentionedFiles(getSessionTasks?.() || [], getSessionSubagents?.() || []),
     handleClick, handleAuxClick, handleInput, handleSubmit, handleMessage,
@@ -988,7 +1010,7 @@ export function renderCalmRailShellHtml({
   overlayOutcomeHtml = null, overlayApprovalHtml = '', overlayErrorRecoveryHtml = '',
   overlayFollowUps = null, overlayQuotes = null, overlayElements = null, overlayAttachments = null, overlayMentions = null, overlayDraft = null, unreadNav = null,
   taskChoicesChip = null, expandedThreads = null, collapsedThreads = null,
-  promptTimeline = null, promptTimelineLoading = false, promptTimelineLoadingOlder = false, expandedTraces = null, expandedSteps = null, traceCache = null, sessionLogsRows = [], optimisticPrompts = [],
+  promptTimeline = null, promptTimelineLoading = false, promptTimelineLoadingOlder = false, expandedTraces = null, expandedSteps = null, expandedReplies = null, traceCache = null, sessionLogsRows = [], optimisticPrompts = [],
   homeAttachments = [], homeMentions = [], homeDraft = '', leadAttachments = [], leadMentions = [], leadDraft = '', quickOpenHtml = '', esc,
 }) {
   const now = state?.now || Date.now(), tasks = state?.tasks || [], aps = state?.approvals || [], apps = state?.apps || [], alwaysOn = state?.always_on_agents || [], regProjs = state?.projects || [];
@@ -1014,14 +1036,14 @@ export function renderCalmRailShellHtml({
     const pRt = sessionRuntimeStatus(isNamedProject(p.slug) ? (pLead?.rep || null) : p.rep, (isNamedProject(p.slug) ? (pLead?.tasks || []) : (p.tasks || [])).filter(t => t.assignee !== 'owner'), { vmConnected, defaultNodes: p.defaultNodes });
     const tipParts = [pRt.location || '', p.unreadDone > 0 ? `${p.unreadDone} unread` : '', actCnt > 0 ? `${actCnt} running` : ''].filter(Boolean);
     const locIco = `<span class="v5-rail-loc" aria-hidden="true">${pRt.isCloud ? IC.cloud : IC.laptop}</span>`;
-    return `<button type="button" class="v5-rbtn${['project', 'agent', 'task'].includes(ui.route) && activeProjSlug === p.slug ? ' on' : ''}" data-v5-proj="${esc(p.slug)}" title="${esc(tipParts.length ? `${p.label} (${tipParts.join(', ')})` : p.label)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(p.label)}</span>${locIco}${sm.text !== '' ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
+    return `<button type="button" class="v5-rbtn${['project', 'agent', 'task'].includes(ui.route) && activeProjSlug === p.slug ? ' on' : ''}" data-v5-proj="${esc(p.slug)}" title="${esc(tipParts.length ? `${p.label} (${tipParts.join(', ')})` : p.label)}"><span class="v5-trunc">${esc(p.label)}</span>${locIco}${sm.text !== '' ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
   };
   const sBtn = s => {
     const sm = sidebarRowMeta({ waiting: s.waiting, unreadDone: s.unreadDone, hasError: s.hasError }), sRt = sessionRuntimeStatus(s.rep, s.tasks, { vmConnected });
     const tipParts = [sRt.location || '', s.unreadDone > 0 ? `${s.unreadDone} unread` : '', s.working > 0 ? `${s.working} running` : ''].filter(Boolean);
     const isOn = ['agent', 'task'].includes(ui.route) && activeAgentKey === s.key;
     const locIco = `<span class="v5-rail-loc" aria-hidden="true">${sRt.isCloud ? IC.cloud : IC.laptop}</span>`;
-    return `<button type="button" class="v5-rbtn${isOn ? ' on' : ''}" data-v5-session="${esc(s.key)}" data-v5-session-task="${s.rep?.id || 0}" title="${esc(tipParts.length ? `${s.title} (${tipParts.join(', ')})` : s.title)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(s.title)}</span>${locIco}${sm.text ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
+    return `<button type="button" class="v5-rbtn${isOn ? ' on' : ''}" data-v5-session="${esc(s.key)}" data-v5-session-task="${s.rep?.id || 0}" title="${esc(tipParts.length ? `${s.title} (${tipParts.join(', ')})` : s.title)}"><span class="v5-trunc">${esc(s.title)}</span>${locIco}${sm.text ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
   };
   const primP = fProjects.slice(0, 6), quietP = fProjects.slice(6), primS = sSessions.slice(0, 10), quietS = sSessions.slice(10);
   const listHtml = railTab === 'projects'
@@ -1042,10 +1064,11 @@ export function renderCalmRailShellHtml({
   };
   const taskRowHtml = (t, { ctx = null, leadHtml = '', threadBtnHtml = '', isChild = false } = {}) => {
     const isDoneRow = isTaskDone(t), isUnread = isTaskUnreadDone(t), isRead = isDoneRow && !isUnread;
+    const readBtn = isDoneRow ? `<button type="button" class="v5-row-read-btn" data-v5-toggle-read="${t.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="${isUnread ? 'Mark as read' : 'Mark as unread'}" aria-label="${isUnread ? 'Mark task as read' : 'Mark task as unread'}">${isUnread ? 'Mark read' : 'Mark unread'}</button>` : '';
     const moreBtn = isDoneRow ? `<button type="button" class="v5-row-more-btn" data-v5-task-menu="${t.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="More actions" aria-label="Task actions">•••</button>` : '';
     const cls = `v5-srow${isRead ? ' is-read' : ''}${isChild ? ' v5-thread-child' : ''}`;
     const title = t.title || t.session_title || 'Task';
-    return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}">${leadHtml || taskStatusIconHtml(t, ctx)}<span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${threadBtnHtml}${moreBtn}${taskRightMeta(t, ctx)}<span class="v5-chev">${CHEV}</span></span></div>`;
+    return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}">${leadHtml || taskStatusIconHtml(t, ctx)}<span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${threadBtnHtml}${readBtn}${moreBtn}${taskRightMeta(t, ctx)}<span class="v5-chev">${CHEV}</span></span></div>`;
   };
   const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, mentions = sessMentions, draft = sessDraft, associatedTask = null, scopeKey = '', choicesChip = null, dockClean = true } = {}) => {
     const ph = choicesChip?.label ? 'Add an optional note or question…' : (associatedTask ? 'Follow up on this task…' : 'Message this agent…');
@@ -1135,7 +1158,7 @@ export function renderCalmRailShellHtml({
       const unreadDoneTasks = visibleAgentTasks.filter(isTaskUnreadDone), unreadDoneCount = Math.max(buckets.unread, Number(agent.unreadDone || 0), namedSlug ? Number(projMeta?.unread_done_count || 0) : 0);
       const filterTabs = buildTaskFilterTabs({ ...buckets, prompts: optimisticPrompts.length + (promptTimeline?.prompts?.length || (visibleAgentTasks.length > 0 ? 1 : 0)) }), atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
       const filteredTasks = visibleAgentTasks.filter(t => matchesTaskFilter(t, atf, taskCtx)), orderedTasks = atf === 'done' ? sortDoneTasks(filteredTasks) : filteredTasks;
-      const threadGroups = groupFollowUpThreads(orderedTasks, { allTasks: tasks, subagents: sortedSubs, projects: regProjs, expandedSet: expandedThreads, collapsedSet: collapsedThreads }), visGroups = threadGroups.slice(0, taskLimit);
+      const threadGroups = groupFollowUpThreads(orderedTasks, { allTasks: tasks, subagents: sortedSubs, projects: regProjs, expandedSet: expandedThreads, collapsedSet: collapsedThreads, defaultExpandAll: atf === 'not_started' || atf === 'in_progress' }), visGroups = threadGroups.slice(0, taskLimit);
       const filterCtrl = filterTabs.length ? v5FilterTabs(filterTabs, atf, 'data-v5-atfilt', esc, unreadDoneCount) : `<span class="v5-meta">${visibleAgentTasks.length}</span>`;
       const unreadAids = [...new Set(unreadDoneTasks.map(t => Number(t.agent_id || 0)).filter(n => n > 0))], marAid = unreadAids.length === 1 ? unreadAids[0] : (unreadAids.length === 0 ? Number(agent.rep?.agent_id || 0) : 0);
       const markAllBtn = unreadDoneCount >= 2 ? `<button type="button" class="v5-ghost-link" data-v5-mark-all-read="1" data-v5-mar-proj="${esc(projSlug)}" data-v5-mar-agent="${marAid}">Mark all read</button>` : '';
@@ -1146,7 +1169,7 @@ export function renderCalmRailShellHtml({
         return `<div class="v5-thread-grp" data-v5-thread="${g.rootKey}">${taskRowHtml(g.parent, { ctx: taskCtx, leadHtml: statusIconHtml(g.rolledStatusKind), threadBtnHtml: tBtn })}${g.expanded ? `<div class="v5-thread-kids">${g.children.map(c => taskRowHtml(c, { ctx: taskCtx, isChild: true })).join('')}</div>` : ''}</div>`;
       };
       const mainListHtml = atf === 'prompts'
-        ? `${subWaitRowHtml ? `<div class="v5-flat-list" style="margin-bottom:14px">${subWaitRowHtml}</div>` : ''}${renderPromptTimelineHtml({ timeline: promptTimeline, tasks: visibleAgentTasks, allTasks: tasks, subagents: sortedSubs, projects: regProjs, fallbackLogs: sessionLogsRows, optimisticPrompts, projectSlug: projSlug, expandedTraces, expandedSteps, traceCache, loading: promptTimelineLoading, loadingOlder: promptTimelineLoadingOlder, now, renderMd, esc })}`
+        ? `${subWaitRowHtml ? `<div class="v5-flat-list" style="margin-bottom:14px">${subWaitRowHtml}</div>` : ''}${renderPromptTimelineHtml({ timeline: promptTimeline, tasks: visibleAgentTasks, allTasks: tasks, subagents: sortedSubs, projects: regProjs, fallbackLogs: sessionLogsRows, optimisticPrompts, projectSlug: projSlug, expandedTraces, expandedSteps, expandedReplies, traceCache, loading: promptTimelineLoading, loadingOlder: promptTimelineLoadingOlder, now, renderMd, esc })}`
         : `<div class="v5-flat-list">${subWaitRowHtml}${visGroups.length ? `${visGroups.map(renderGroupHtml).join('')}${moreTasksBtn(threadGroups.length - visGroups.length)}` : (!subWaitRowHtml ? `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(atf))}</span></div>` : '')}</div>`;
       const body = `${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp">${mainListHtml}</section>`;
       const rtIco = rt.isCloud ? IC.cloud : IC.laptop, subLbl = rt.location || gitBranch || rt.label;
@@ -1194,5 +1217,11 @@ export function renderCalmRailShellHtml({
   const modal = ui.settingsOpen ? `<div class="v5-backdrop" data-v5-close-modal="backdrop" role="dialog" aria-modal="true" aria-label="Settings"><div class="v5-modal"><div class="v5-modal-head v5-flex-sb"><span class="v5-h2">Settings</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-close-modal="btn">Esc</button></div></div><div class="v5-modal-body">${settingsBodyHtml}</div></div></div>` : '';
   const toast = ui.toast ? `<div class="v5-toast" role="status"><div class="v5-flex-sb"><span class="v5-h2">${esc(ui.toast.title)}</span><button type="button" class="v5-qbtn" data-v5-toast-close="1">Dismiss</button></div>${ui.toast.detail ? `<div class="v5-muted">${esc(ui.toast.detail)}</div>` : ''}${ui.toast.cmd ? `<div class="v5-cmd">${esc(ui.toast.cmd)}</div>` : ''}<div class="v5-acts">${ui.toast.cmd ? '<button type="button" class="v5-pbtn" data-v5-copy-toast="1">Copy command</button>' : ''}${ui.toast.taskId ? `<button type="button" class="v5-qbtn" data-v5-agent-task="${ui.toast.taskId}">Open session</button>` : ''}</div></div>` : '';
   const rpFull = Boolean(rightPanel?.open && rightPanel?.fullscreen), rpStyle = rightPanel?.width ? ` style="--v5-rp-w:${Math.round(Number(rightPanel.width))}px"` : '';
-  return `<div class="v5-shell${ui.drawerOpen ? ' drawer-open' : ''}${rpOpen ? ' rpanel-open' : ''}${rpFull ? ' rpanel-full' : ''}"${rpStyle}><div class="v5-mob-bar"><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-drawer="1" aria-label="Open navigation">Menu</button><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-cmd="1" aria-label="Search">⌘K</button></div><div class="v5-scrim" data-v5-drawer="0"></div>${rail}<div id="v5-main" class="v5-main" role="main">${main}</div>${rightPanelHtml}</div><div id="v5-overlay-slot">${taskOverlayHtml}</div><div id="v5-ctx-slot">${ctxMenuHtml}</div><div id="v5-qopen-slot">${quickOpenHtml}</div>${modal}${toast}`;
+  const mobProjMeta = activeProjSlug ? (regProjs.find(p => String(p?.slug || '').toLowerCase() === activeProjSlug.toLowerCase()) || projects.find(p => p.slug === activeProjSlug)) : null;
+  const mobHasCtx = ['project', 'agent', 'task'].includes(ui.route) || hasOverlay;
+  const mobTitle = mobHasCtx ? (activeProjSlug ? (projectDisplayLabel(activeProjSlug, mobProjMeta) || prettySlug(activeProjSlug)) : (resolvedAgent?.title || 'General')) : ({ home: 'Home', addons: 'Add-ons', view: 'Knowledge', alwayson: 'Always-On', alwayson_agent: 'Always-On' }[ui.route] || 'Hive');
+  const mobRt = mobHasCtx ? sessionRuntimeStatus(resolvedAgent?.rep || null, resolvedAgent?.tasks || [], { vmConnected, defaultNodes: mobProjMeta?.default_nodes ?? mobProjMeta?.defaultNodes ?? [] }) : null;
+  const mobCenter = mobRt ? `<button type="button" class="v5-mob-ctx" data-v5-runtime-menu="1" data-v5-runtime="${esc(mobRt.location || 'unknown')}" data-v5-runtime-task="${resolvedAgent?.rep?.id || 0}" title="${esc(mobRt.label)}"><span class="v5-trunc">${esc(mobTitle)}</span><span class="v5-mob-rt" aria-hidden="true">${mobRt.isCloud ? IC.cloud : IC.laptop}</span></button>` : `<span class="v5-mob-ctx"><span class="v5-trunc">${esc(mobTitle)}</span></span>`;
+  const mobRight = mobHasCtx ? rpToggleBtn(panelSubagents.filter(isSubOwnerWaiting).length) : '';
+  return `<div class="v5-shell${ui.drawerOpen ? ' drawer-open' : ''}${rpOpen ? ' rpanel-open' : ''}${rpFull ? ' rpanel-full' : ''}"${rpStyle}><div class="v5-mob-bar"><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-drawer="1" aria-label="Open navigation">Menu</button>${mobCenter}${mobRight}</div><div class="v5-scrim" data-v5-drawer="0"></div>${rail}<div id="v5-main" class="v5-main" role="main">${main}</div>${rightPanelHtml}</div><div id="v5-overlay-slot">${taskOverlayHtml}</div><div id="v5-ctx-slot">${ctxMenuHtml}</div><div id="v5-qopen-slot">${quickOpenHtml}</div>${modal}${toast}`;
 }

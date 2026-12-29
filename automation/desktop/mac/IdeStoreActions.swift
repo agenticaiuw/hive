@@ -108,12 +108,12 @@ extension IdeStore {
             }
             let stepRows: [TaskLogStep] = (r["steps"] as? [[String: Any]] ?? []).map { m in
                 TaskLogStep(
-                    id: (m["id"] as? NSNumber)?.intValue ?? 0,
-                    at: (m["at"] as? NSNumber)?.int64Value ?? 0,
-                    who: m["who"] as? String ?? "tool",
-                    text: m["text"] as? String ?? "",
-                    subagentName: m["subagent_name"] as? String ?? "",
-                    source: m["source"] as? String ?? ""
+                    id: (m["id"] as? NSNumber)?.intValue ?? 0, at: (m["at"] as? NSNumber)?.int64Value ?? 0,
+                    who: m["who"] as? String ?? "tool", text: m["text"] as? String ?? "",
+                    subagentName: m["subagent_name"] as? String ?? "", source: m["source"] as? String ?? "",
+                    filePath: m["file_path"] as? String ?? m["path"] as? String ?? "",
+                    diff: m["diff"] as? String ?? m["patch"] as? String ?? "",
+                    added: (m["added"] as? NSNumber)?.intValue ?? 0, removed: (m["removed"] as? NSNumber)?.intValue ?? 0
                 )
             }
             taskOutcomes[id] = TaskOutcomeDetail(

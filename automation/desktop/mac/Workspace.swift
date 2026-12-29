@@ -599,9 +599,44 @@ struct SubagentHistoryBody: View {
     @ObservedObject var s: IdeStore
     @Binding var opened: Set<Int>
     private enum Row: Identifiable {
-        case msg(ChatEntry), steps(Int, [ChatEntry]), thinking(Int, [ChatEntry], Int64)
-        var id: Int { switch self { case .msg(let e): e.id; case .steps(let i, _): i; case .thinking(let i, _, _): i } }
-        var firstAt: Int64 { switch self { case .msg(let e): e.at; case .steps(_, let l): l.first?.at ?? 0; case .thinking(_, let l, _): l.first?.at ?? 0 } }
+        case msg(ChatEntry), note(Int, String), steps(Int, [ChatEntry]), thinking(Int, [ChatEntry], Int64)
+        var id: Int { switch self { case .msg(let e): e.id; case .note(let i, _): i; case .steps(let i, _): i; case .thinking(let i, _, _): i } }
+        var firstAt: Int64 { switch self { case .msg(let e): e.at; case .note: 0; case .steps(_, let l): l.first?.at ?? 0; case .thinking(_, let l, _): l.first?.at ?? 0 } }
+    }
+    static func compactFailoverNote(_ raw: String) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), low = t.lowercased()
+        guard low.contains("auto-switched provider") || low.contains("[failover]") || (low.contains("switched") && (low.contains("quota") || low.contains("upgrade to plus") || low.contains("antigravity") || low.contains("codex") || low.contains("claude"))) else { return nil }
+        if let re = try? NSRegularExpression(pattern: #"(?:switched(?:\s+provider)?(?:\s+from\s+\S+)?\s+to\s+)([A-Za-z0-9._-]+(?:\s*\([^)]+\))?)"#, options: [.caseInsensitive]),
+           let m = re.firstMatch(in: t, range: NSRange(location: 0, length: (t as NSString).length)), m.range(at: 1).location != NSNotFound {
+            let target = (t as NSString).substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !target.isEmpty { return "Switched to \(target)" }
+        }
+        return "Switched provider"
+    }
+    static func cleanTranscriptText(_ raw: String, who: String = "") -> String? {
+        var s = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        if let st = s.range(of: "<USER_REQUEST>"), let en = s.range(of: "</USER_REQUEST>", range: st.upperBound..<s.endIndex) {
+            s = String(s[st.upperBound..<en.lowerBound])
+        }
+        for pat in [#"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>"#, #"(?is)The following is a <SYSTEM_MESSAGE>.*?(?=\n\n|\z)"#, #"\[System Vitals[^\]]*\][\s\S]*?(?=\n\n|\z)"#] {
+            if let rx = try? NSRegularExpression(pattern: pat) { s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "") }
+        }
+        var kept: [String] = [], skippingRules = false
+        for line in s.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces), low = t.lowercased()
+            if low.hasPrefix("the owner's hive rules here") || low.hasPrefix("the following system message was injected") { skippingRules = true; continue }
+            if skippingRules {
+                if t.isEmpty || t.hasPrefix("[") || t.hasPrefix("• R") || t.hasPrefix("- R") || t.hasPrefix("(+") { continue }
+                skippingRules = false
+            }
+            if low.hasPrefix("• r") || low.hasPrefix("- r") || low.hasPrefix("(+") {
+                if t.range(of: #"^(?:[•\-]\s*R\d+\b|\(\+\d+\s+JIT)"#, options: .regularExpression) != nil { continue }
+            }
+            kept.append(line)
+        }
+        let cleaned = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || (who == "system" && cleaned.count < 4) { return nil }
+        return cleaned
     }
     private var rows: [Row] {
         var out: [Row] = []
@@ -612,12 +647,16 @@ struct SubagentHistoryBody: View {
                 let c = IdeStore.stripTrailingEndTurn(e.text).trimmingCharacters(in: .whitespacesAndNewlines); guard !c.isEmpty else { continue }
                 var t = e; t.text = c
                 if case .thinking(let id, let list, _)? = out.last { out[out.count - 1] = .thinking(id, list + [t], 0) } else { out.append(.thinking(t.id, [t], 0)) }
-            } else { out.append(.msg(e)) }
+            } else if let note = Self.compactFailoverNote(e.text) {
+                out.append(.note(e.id, note))
+            } else if let cleaned = Self.cleanTranscriptText(e.text, who: e.who) {
+                var copy = e; copy.text = cleaned; out.append(.msg(copy))
+            }
         }
         for i in out.indices { if case .thinking(let id, let l, _) = out[i] { out[i] = .thinking(id, l, TraceCraftHelpers.thoughtDurationMs(for: l, nextAt: i + 1 < out.count ? out[i + 1].firstAt : nil)) } }
         return out
     }
-    @State private var visibleCount = 60; @State private var replyDraft = ""; @State private var actionBusy = false
+    @State private var visibleCount = 60
     var body: some View {
         VStack(spacing: 0) {
             if sub.isPausedOrError && !sub.needsSummary.isEmpty {
@@ -625,17 +664,18 @@ struct SubagentHistoryBody: View {
                 let whyTrim = sub.why.trimmingCharacters(in: .whitespacesAndNewlines), needTrim = sub.need.trimmingCharacters(in: .whitespacesAndNewlines)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(sub.needsStatusLabel).font(Ink.metaFont(.medium)).foregroundStyle(statusColor)
-                    if !whyTrim.isEmpty { Text(whyTrim).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
-                    if !needTrim.isEmpty && needTrim != whyTrim { Text(needTrim).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                    if !whyTrim.isEmpty { Text(Self.compactFailoverNote(whyTrim) ?? whyTrim).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
+                    if !needTrim.isEmpty && needTrim != whyTrim { Text(Self.compactFailoverNote(needTrim) ?? needTrim).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
                 }.padding(.horizontal, 14).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card); Hair()
             }
             if s.loadingSubagent {
                 VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(Ink.bodyFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if rows.isEmpty {
+                let cleanPrompt = Self.cleanTranscriptText(sub.prompt, who: "owner") ?? ""
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
-                        if !sub.summary.isEmpty { Text(sub.summary).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
+                        Text(cleanPrompt.isEmpty ? "No recorded messages for this subagent yet." : cleanPrompt).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
+                        if !sub.summary.isEmpty { Text(Self.compactFailoverNote(sub.summary) ?? sub.summary).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
                         if sub.isWorking { HStack(spacing: 6) { Spinner(accent: true); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
                     }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -651,6 +691,8 @@ struct SubagentHistoryBody: View {
                                 case .msg(let rawEntry):
                                     let e: ChatEntry = { if rawEntry.who == "needs you", rawEntry.needsKind.isEmpty, !sub.needsKind.isEmpty { var copy = rawEntry; copy.needsKind = sub.needsKind; return copy }; return rawEntry }()
                                     MessageView(e: e, source: sub.name, projectSlug: projectSlug, baseDir: baseDir, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
+                                case .note(_, let note):
+                                    Text(note).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
                                 case .steps(let id, let list): StepsView(steps: list, projectSlug: projectSlug, baseDir: baseDir, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                                 case .thinking(let id, let list, let dur): ThinkingGroupView(entries: list, durationMs: dur, live: sub.isWorking && row.id == shown.last?.id, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                                 }
@@ -660,26 +702,10 @@ struct SubagentHistoryBody: View {
                         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                     }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onAppear { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                    .onChange(of: sub.id) { visibleCount = 60; replyDraft = ""; opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                    .onChange(of: sub.id) { visibleCount = 60; opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
                     .onChange(of: s.subagentLog.last?.id) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
                     .onChange(of: s.subagentLog.count) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            if sub.taskId > 0 {
-                Hair()
-                VStack(alignment: .leading, spacing: 8) {
-                    let submitReply = { let clean = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines); guard !clean.isEmpty, !actionBusy else { return }; actionBusy = true; s.replyToSubagent(taskId: sub.taskId, text: clean) { ok in actionBusy = false; if ok { replyDraft = "" } } }
-                    HStack(spacing: 8) {
-                        TextField("Reply to subagent…", text: $replyDraft).textFieldStyle(.plain).font(Ink.bodyFont).foregroundStyle(Ink.text).padding(.horizontal, 10).frame(height: 30)
-                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line)).onSubmit(submitReply)
-                        Button("Send reply", action: submitReply).buttonStyle(Pill(primary: true)).disabled(actionBusy || replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    HStack(spacing: 8) {
-                        Button("Retry subagent") { guard !actionBusy else { return }; actionBusy = true; s.retrySubagent(taskId: sub.taskId) { _ in actionBusy = false } }.buttonStyle(Pill()).disabled(actionBusy)
-                        Button("Dismiss") { guard !actionBusy else { return }; actionBusy = true; s.dismissSubagent(taskId: sub.taskId) { _ in actionBusy = false } }.buttonStyle(Pill()).disabled(actionBusy)
-                        Spacer()
-                    }
-                }.padding(.horizontal, 14).padding(.vertical, 10).background(Ink.card)
             }
         }
     }

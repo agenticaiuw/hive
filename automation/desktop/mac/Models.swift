@@ -42,7 +42,7 @@ struct ChatEntry: Identifiable, Equatable {
     var who, text: String
     var task = 0, tag = "", detail = ""
     var stepKind = "", stepBadge = "", stepInput = "", stepOutput = ""
-    var stepAdded = 0, stepRemoved = 0
+    var stepAdded = 0, stepRemoved = 0, stepDiff = ""
     var originTask = 0, truncated = false
     var at: Int64 = 0, delivery = ""
     var needsKind = ""
@@ -1096,6 +1096,41 @@ extension ChatEntry {
         return segs.count >= 2 ? "\(segs[segs.count - 2])/\(segs[segs.count - 1])" : (segs.last ?? path)
     }
 
+    nonisolated static func synthesizeUnifiedDiff(path: String, args: [String: Any]) -> String {
+        if let raw = (args["diff"] as? String ?? args["patch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty { return raw }
+        let hdr = path.isEmpty ? "file" : path
+        func hunks(old: String, neu: String) -> [String] {
+            var out: [String] = []
+            let oldLines = old.isEmpty ? [] : old.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+            let newLines = neu.isEmpty ? [] : neu.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+            guard !oldLines.isEmpty || !newLines.isEmpty else { return [] }
+            out.append("@@ -1,\(oldLines.count) +1,\(newLines.count) @@")
+            out.append(contentsOf: oldLines.map { "-\($0)" }); out.append(contentsOf: newLines.map { "+\($0)" })
+            return out
+        }
+        var body: [String] = []
+        if let edits = (args["Edits"] ?? args["edits"]) as? [[String: Any]] {
+            for e in edits {
+                let o = (e["Target"] as? String ?? e["old_string"] as? String ?? ""), n = (e["Replacement"] as? String ?? e["new_string"] as? String ?? "")
+                body.append(contentsOf: hunks(old: o, neu: n))
+            }
+        } else {
+            let o = (args["Target"] as? String ?? args["old_string"] as? String ?? args["TargetContent"] as? String ?? "")
+            let n = (args["Replacement"] as? String ?? args["new_string"] as? String ?? args["ReplacementContent"] as? String ?? args["Content"] as? String ?? args["content"] as? String ?? "")
+            body.append(contentsOf: hunks(old: o, neu: n))
+        }
+        return body.isEmpty ? "" : (["--- a/\(hdr)", "+++ b/\(hdr)"] + body).joined(separator: "\n")
+    }
+
+    nonisolated static func diffCounts(fromDiff diff: String) -> (Int, Int) {
+        var a = 0, r = 0
+        for line in diff.components(separatedBy: "\n") {
+            if line.hasPrefix("+") && !line.hasPrefix("+++") { a += 1 }
+            else if line.hasPrefix("-") && !line.hasPrefix("---") { r += 1 }
+        }
+        return (a, r)
+    }
+
     nonisolated private static func countDiffLines(_ args: [String: Any]) -> (Int, Int) {
         let countLines: (Any?) -> Int = { raw in
             guard let s = raw as? String, !s.isEmpty else { return 0 }
@@ -1151,15 +1186,19 @@ extension ChatEntry {
                     let more = changes.count > 4 ? " (+\(changes.count - 4) more)" : ""
                     let add = changes.reduce(0) { $0 + (($1["added"] as? NSNumber)?.intValue ?? 0) }
                     let rem = changes.reduce(0) { $0 + (($1["removed"] as? NSNumber)?.intValue ?? 0) }
-                    return (ChatEntry(id: id, who: "tool", text: labels.joined(separator: ", ") + more, detail: paths.joined(separator: "\n"), stepKind: "edit", stepInput: paths.joined(separator: "\n"), stepAdded: add, stepRemoved: rem), v["id"].map { "\($0)" })
+                    let diff = changes.compactMap { $0["diff"] as? String }.filter { !$0.isEmpty }.joined(separator: "\n")
+                    let dc = (add == 0 && rem == 0 && !diff.isEmpty) ? diffCounts(fromDiff: diff) : (add, rem)
+                    return (ChatEntry(id: id, who: "tool", text: labels.joined(separator: ", ") + more, detail: paths.joined(separator: "\n"), stepKind: "edit", stepInput: paths.joined(separator: "\n"), stepAdded: dc.0, stepRemoved: dc.1, stepDiff: diff), v["id"].map { "\($0)" })
                 }
                 let p = str(v, ["path", "file_path", "Path"])
                 if !p.isEmpty {
                     let kind = str(v, ["kind"]).lowercased()
                     let verb = (kind == "create" || kind == "add") ? "Created" : "Edited"
-                    let (add, rem) = countDiffLines(v)
+                    let diff = str(v, ["diff", "patch"])
+                    var (add, rem) = countDiffLines(v)
+                    if add == 0 && rem == 0 && !diff.isEmpty { (add, rem) = diffCounts(fromDiff: diff) }
                     let fOut = String(str(v, ["output"]).prefix(12000))
-                    return (ChatEntry(id: id, who: "tool", text: "\(verb) \(shortTail(p))", detail: [p, fOut].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepInput: p, stepOutput: fOut, stepAdded: add, stepRemoved: rem), nil)
+                    return (ChatEntry(id: id, who: "tool", text: "\(verb) \(shortTail(p))", detail: [p, fOut].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepInput: p, stepOutput: fOut, stepAdded: add, stepRemoved: rem, stepDiff: diff), nil)
                 }
             }
             let first = String(text.split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1196,10 +1235,12 @@ extension ChatEntry {
         let key = v["id"].map { "\($0)" }
         if ["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "edit", "write"].contains(low) {
             let p = str(args, ["Path", "path", "file_path", "TargetFile"])
-            let (add, rem) = countDiffLines(args)
+            let diff = synthesizeUnifiedDiff(path: p, args: v["diff"] != nil ? v : args)
+            var (add, rem) = countDiffLines(v["added"] != nil ? v : args)
+            if add == 0 && rem == 0 && !diff.isEmpty { (add, rem) = diffCounts(fromDiff: diff) }
             let verb = low.hasPrefix("write") ? "Wrote" : "Edited"
             let lbl = p.isEmpty ? "\(verb) file" : "\(verb) \(shortTail(p))"
-            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [p, outText].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepBadge: badge, stepInput: p, stepOutput: outText, stepAdded: add, stepRemoved: rem), key)
+            return (ChatEntry(id: id, who: "tool", text: lbl, detail: [p, outText].filter { !$0.isEmpty }.joined(separator: "\n"), stepKind: "edit", stepBadge: badge, stepInput: p, stepOutput: outText, stepAdded: add, stepRemoved: rem, stepDiff: diff), key)
         }
         if ["read_file", "view_file", "read", "grep_search", "grep", "find_by_name", "glob", "list_dir", "search_web"].contains(low) {
             let target = str(args, ["Path", "path", "target", "query", "Query", "Pattern", "pattern", "SearchPath"])
@@ -1313,12 +1354,12 @@ struct TaskRecalledItem: Identifiable, Equatable {
 }
 
 struct TaskLogStep: Identifiable, Equatable {
-    let id: Int
-    let at: Int64
-    let who: String
-    let text: String
+    let id: Int; let at: Int64; let who, text, filePath, diff: String; let added, removed: Int
     var subagentName: String = ""
     var source: String = ""
+    init(id: Int, at: Int64, who: String, text: String, subagentName: String = "", source: String = "", filePath: String = "", diff: String = "", added: Int = 0, removed: Int = 0) {
+        self.id = id; self.at = at; self.who = who; self.text = text; self.subagentName = subagentName; self.source = source; self.filePath = filePath; self.diff = diff; self.added = added; self.removed = removed
+    }
 }
 
 struct TaskThreadItem: Identifiable, Equatable {

@@ -100,24 +100,23 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
   assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('data-v5-rp-toggle="1"') && !sessPausedHtml.includes('v5-rp-alert-dot'), 'icon-only rpToggleBtn must omit alert dot when only parent/harness pauses exist');
 
-  // 5. #3820: Subagent detail renders why/need summary + Send reply, Retry subagent, Dismiss when task_id > 0
+  // 5. #3820 & R686: Strictly read-only Subagent detail with why/need summary + compact header Retry & Dismiss actions (zero reply composer)
   const subDetailHtml = renderRightPanelHtml({
     open: true, tab: 'subagents', subagents: [subOwner], openSubId: 'task-3789',
     openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
     esc,
   });
   assert.ok(subDetailHtml.includes('Waiting on you') && subDetailHtml.includes('Choose read or write scope') && subDetailHtml.includes('Need API scope'));
-  assert.ok(subDetailHtml.includes('id="v5-sub-reply-form"') && subDetailHtml.includes('data-v5-sub-task-id="3789"'));
-  assert.ok(subDetailHtml.includes('Send reply') && subDetailHtml.includes('Retry subagent') && subDetailHtml.includes('Dismiss'));
-  assert.ok(subDetailHtml.includes('data-v5-sub-retry="3789"') && subDetailHtml.includes('data-v5-sub-dismiss="3789"'));
+  assert.ok(!subDetailHtml.includes('v5-sub-reply-form') && !subDetailHtml.includes('v5-sub-comp') && !subDetailHtml.includes('>Send reply<'));
+  assert.ok(subDetailHtml.includes('data-v5-sub-retry="3789"') && subDetailHtml.includes('data-v5-sub-dismiss="3789"') && subDetailHtml.includes('>Retry</button>') && subDetailHtml.includes('>Dismiss</button>'));
 
-  // Even when opened by bare task id before subagents[] list arrives, transcript subagent metadata renders actions & pause summary
+  // Even when opened by bare task id before subagents[] list arrives, transcript subagent metadata renders header actions & pause summary (strictly read-only)
   const subDetailHydratedHtml = renderRightPanelHtml({
     open: true, tab: 'subagents', subagents: [], openSubId: '3789',
     openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
     esc,
   });
-  assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-sub-task-id="3789"') && subDetailHydratedHtml.includes('Send reply'));
+  assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-sub-retry="3789"') && !subDetailHydratedHtml.includes('v5-sub-reply-form'));
 
   // 6. Controller wires subagent actions & transfer routing & document.title (standalone Logs tab removed)
   const rootListeners = new Map(), apiCalls = [];
@@ -173,15 +172,10 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     assert.ok(apiCalls.some(c => c.url === '/api/sessions/2908/transfer'), 'handoff-vm on external session must call /transfer');
     assert.ok(!apiCalls.some(c => c.url.includes('/handoff-node')), 'handoff-vm on external session must NOT call /handoff-node');
 
-    // Open subagent via bare waiting_subagent_ids string "3789" -> matches task-3789 and renders inline reply/retry/dismiss actions
+    // Open subagent via bare waiting_subagent_ids string "3789" -> matches task-3789 and renders read-only inspector with header retry/dismiss actions
     ctl.openSubagent('3789');
     await new Promise(r => setTimeout(r, 0));
-    assert.ok(htmlNow.includes('id="v5-sub-reply-form"') && htmlNow.includes('data-v5-sub-task-id="3789"'));
-
-    for (const fn of rootListeners.get('submit') || []) {
-      await fn({ preventDefault() {}, target: { id: 'v5-sub-reply-form', dataset: { v5SubTaskId: '3789' }, querySelector: () => ({ value: 'Use read scope' }) } });
-    }
-    assert.ok(apiCalls.some(c => c.url === '/api/tasks/3789/message' && c.body?.text === 'Use read scope'));
+    assert.ok(!htmlNow.includes('v5-sub-reply-form') && htmlNow.includes('data-v5-sub-retry="3789"') && htmlNow.includes('data-v5-sub-dismiss="3789"'));
 
     await clickAttr({ v5SubRetry: '3789' });
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/3789/resume'));

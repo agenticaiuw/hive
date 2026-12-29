@@ -138,3 +138,19 @@ fn retires_builtin_addons_preserves_custom_apps_and_migrates_kokoro_to_system() 
     assert!(list_apps(&hive).iter().all(|a| a["slug"] != "kokoro-tts"));
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn canonicalizes_and_rejects_ephemeral_scratch_rule_scopes() {
+    let dir = std::env::temp_dir().join(format!("hive-scratch-scope-{}", now()));
+    let repo = dir.join("my_repo");
+    std::fs::create_dir_all(repo.join("scratch/probe")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.join("state"), Some(repo.clone()), Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    let canon_repo = hive_protocol::canonical_folder(&repo.to_string_lossy());
+    let (r1, sc1, _) = add_rule_in_folder(&hive, "Keep scratch outputs clean", "keep scratch outputs clean", "", &repo.join("scratch/probe").to_string_lossy(), false, 0).unwrap();
+    assert!(r1 > 0 && sc1 == format!("folder:{canon_repo}"), "got scope={sc1}");
+    assert!(add_rule(&hive, "Never trap durable rules in brain scratch", "brain scratch rule", "folder:/Users/you/.gemini/antigravity/brain/conv-1/scratch").is_err());
+    assert!(add_rule(&hive, "Never trap durable rules in tmp scratch", "tmp scratch rule", "folder:/tmp/job-9/scratch").is_err());
+    let (r2, sc2, _) = add_rule_in_folder(&hive, "Always test scope resolution", "always test scope", "", "/Users/you/.gemini/antigravity/brain/conv-1/scratch", false, 0).unwrap();
+    assert!(r2 > 0 && sc2 == format!("folder:{canon_repo}"), "ephemeral brain scratch must never trap rule: got {sc2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

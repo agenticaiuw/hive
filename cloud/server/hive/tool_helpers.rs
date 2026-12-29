@@ -315,7 +315,7 @@ impl Hive {
         } else {
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene_for_task(&s(&row["title"]), &s(&row["quote"]), &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&row["title"]), &s(&row["quote"]), &out, self.has_registered_followup(agent, tid, &out)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
                 if self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_none() {
                     return Err(format!("Task #{tid} outcome rejected: {err}"));

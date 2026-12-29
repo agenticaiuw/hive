@@ -104,3 +104,34 @@ fn subagent_parity_binding_exit_demotion_vitals_and_live_outcome_logs() {
     h.tick();
     assert_eq!((st(&h, stale).as_str(), get(&h, &tok, &format!("/api/tasks/{stale}"))["subagents"][0]["status"].as_str()), ("open", Some("done")));
 }
+
+#[test]
+fn multi_target_and_duplicate_subagent_bindings_collapse_to_strict_1_to_1_parity() {
+    let (h, tok, _t) = setup("multi-1to1");
+    let ts = db::now();
+    let rid = h.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Audit 6 tasks','{}','direct','')", &[json!(ts)]);
+    let aid = h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','lead','Lead','working',?,?)", &[json!(ts), json!(ts)]);
+    let root = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'parity-6','Lead','q','[\"vm\"]','normal','working',?,'direct',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    h.db.run("update agents set task_id=? where id=?", &[json!(root), json!(aid)]);
+    h.db.run("insert into projects(slug,title,lead_agent_id,updated) values('parity-6','Parity 6',?,?)", &[json!(aid), json!(ts)]);
+    let cks: Vec<i64> = (1..=6).map(|i| h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'parity-6',?,?,'[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(rid), json!(format!("Task {i}")), json!(format!("Task {i}")), json!(aid), json!(ts), json!(ts)])).collect();
+    let sub1_id = h.start_direct_session(&json!({"title":"Flatten Campus Grouping & Audit Siblings","prompt":"Work","provider":"codex","model":"gpt-6.1-sol","effort":"low","parent_task":root,"target_tasks":[cks[0],cks[1],cks[2],cks[3],cks[4]]})).unwrap()["id"].as_i64().unwrap();
+    assert_eq!(h.assigned_target_tasks(sub1_id), vec![cks[0]]);
+    let sub1_rid = h.db.get("select request_id from tasks where id=?", &[json!(sub1_id)]).unwrap()["request_id"].as_i64().unwrap();
+    let s1_aid = h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','subagent','Sub1','working',?,?)", &[json!(sub1_id), json!(ts), json!(ts)]);
+    h.db.run("update tasks set agent_id=?, status='working' where id=?", &[json!(s1_aid), json!(sub1_id)]);
+    h.db.run("update requests set context=? where id=?", &[json!(json!({"parent_task_id":root,"target_tasks":[cks[0],cks[1],cks[2],cks[3],cks[4]]}).to_string()), json!(sub1_rid)]);
+    let sub2_id = h.start_direct_session(&json!({"title":"Second Subagent","prompt":"Work 2","provider":"codex","model":"gpt-6.1-sol","effort":"low","parent_task":root,"target_tasks":[cks[5]]})).unwrap()["id"].as_i64().unwrap();
+    let s2_aid = h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','subagent','Sub2','working',?,?)", &[json!(sub2_id), json!(ts), json!(ts)]);
+    h.db.run("update tasks set agent_id=?, status='working' where id=?", &[json!(s2_aid), json!(sub2_id)]);
+    h.db.run("update tasks set status='working', updated=? where id in (?,?,?,?,?,?)", &[json!(ts), json!(cks[0]), json!(cks[1]), json!(cks[2]), json!(cks[3]), json!(cks[4]), json!(cks[5])]);
+    h.bump();
+    let vis_working: Vec<i64> = get(&h, &tok, "/api/state")["tasks"].as_array().unwrap().iter().filter(|t| t["agent_id"].as_i64() == Some(aid) && t["mode"] == "checklist" && t["status"] == "working").filter_map(|t| t["id"].as_i64()).collect();
+    assert_eq!(vis_working.len(), 2, "expected 2 working tasks for 2 subagents, got {vis_working:?}");
+    for sub in get(&h, &tok, &format!("/api/tasks/{root}"))["subagents"].as_array().unwrap() { assert!(sub["target_task_ids"].as_array().unwrap().len() <= 1); }
+    let tl_bound: usize = get(&h, &tok, "/api/projects/parity-6/timeline")["prompts"].as_array().unwrap().iter().flat_map(|p| p["tasks"].as_array().into_iter().flatten()).filter(|t| !t["active_subagent_id"].as_str().unwrap_or("").is_empty()).count();
+    assert!(tl_bound <= 2, "timeline bound {tl_bound} tasks to 2 subagents");
+    h.tick();
+    assert_eq!(cks.iter().copied().filter(|&id| st(&h, id) == "working").count(), 2);
+    assert_eq!(h.refresh_vitals()["subagent_parity"]["drift_agents"].as_i64(), Some(0));
+}

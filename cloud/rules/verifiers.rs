@@ -230,9 +230,49 @@ fn is_vague_details_stub(above_low: &str, above_words: usize) -> bool {
     !toks.is_empty() && toks.iter().all(|w| STUB.contains(w))
 }
 
+/// Rejects hollow pointer/stub outcomes like `"submitted via end_turn"` or `"recorded in end_turn"`.
+pub fn is_hollow_meta_stub(outcome: &str) -> bool {
+    let clean = strip_markdown_code(outcome); let low = clean.to_ascii_lowercase();
+    let trimmed = low.trim().trim_end_matches(['.', '!', ' ', '\t']); let words = prose_word_count(&clean);
+    if words <= 14 && (contains_word_phrase(&low, "end_turn") || contains_word_phrase(&low, "end_tasks"))
+        && ["submitted", "recorded", "saved", "logged", "posted", "sent", "delivered", "passed", "completed", "via", "in", "above", "below", "see", "done"].iter().any(|k| contains_word_phrase(&low, k)) { return true; }
+    words <= 8 && !clean.contains("```") && !low.contains("/api/files/") && !low.contains("http")
+        && matches!(trimmed, "see above" | "see below" | "see outcome" | "see details" | "details below" | "delivered above" | "submitted above" | "recorded above" | "done above" | "completed above")
+}
+/// True when `title`/`quote` asks for a research, audit, analysis, investigation, report, or recommendation.
+pub fn is_research_or_audit_task(title: &str, quote: &str) -> bool {
+    let raw_q = strip_markdown_code(&strip_attachment_wrappers(quote));
+    let qlines: String = raw_q.lines().filter(|l| !["rules (", "- r", "context:", "project summary:", "subagent tracking"].iter().any(|p| l.trim().to_ascii_lowercase().starts_with(p))).collect::<Vec<_>>().join(" ");
+    let check = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        let ws: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        ws.iter().enumerate().any(|(i, &w)| {
+            let (next, prev) = (ws.get(i + 1).copied().unwrap_or(""), i.checked_sub(1).and_then(|k| ws.get(k)).copied().unwrap_or(""));
+            match w {
+                "research" | "audit" | "analyze" | "analyse" | "investigate" | "recommend" | "recommendation" | "recommendations" => !matches!(next, "log" | "logs" | "table" | "schema" | "endpoint" | "tab" | "view") && !matches!(prev, "fix" | "fixing"),
+                "report" => matches!(next, "on" | "about" | "findings" | "results") || matches!(prev, "audit" | "research" | "findings" | "status" | "write" | "generate"),
+                _ => false,
+            }
+        })
+    };
+    let focused_quote = !qlines.contains(',') && qlines.split_whitespace().count() <= 14;
+    check(title) || (focused_quote && check(&qlines))
+}
+/// Rejects research/audit/report outcomes that bury findings in `<details>` or omit linked follow-ups / fix confirmation.
+pub fn check_research_outcome_actionability(title: &str, quote: &str, outcome: &str, has_db_followup: bool) -> Option<String> {
+    if !is_research_or_audit_task(title, quote) { return None; }
+    let clean = strip_markdown_code(outcome); let low = clean.to_ascii_lowercase();
+    let vis = match find_tag_ci(&clean, &low, 0, "<details") { Some((i, _)) => &clean[..i], None => clean.as_str() };
+    let (vis_low, vis_words) = (vis.to_ascii_lowercase(), prose_word_count(vis));
+    if vis_words < 12 || is_vague_details_stub(&vis_low, vis_words) { return Some("Research/audit/report outcome must state substantive findings visibly outside `<details>` (>= 12 words) before closing Done.".into()); }
+    const CONFIRM: &[&str] = &["no action required", "no action needed", "no follow-up", "no followup", "no further action", "no changes needed", "no changes required", "no fix needed", "nothing to change", "already fixed", "already resolved", "already implemented", "fixed in", "fixed by", "patched in", "resolved in", "implemented in", "verified working", "works as intended", "no defect found", "no issues found"];
+    if has_db_followup || cites_task_id(&clean) || CONFIRM.iter().any(|c| vis_low.contains(c)) { return None; }
+    Some("Research/audit/recommendation outcome cannot end in an unlinked prose dead-end: register follow-up task(s) via `add_tasks` and cite `#<id>`, or explicitly confirm `fixed in ...` / `no action required` / `no follow-up needed`.".into())
+}
 /// Rejects outcomes that hide screenshots/images/videos or primary answers/root causes inside `<details>`,
 /// or invert `<details>` by putting a wall of prose above a shorter collapsed block.
 pub fn check_outcome_hygiene(text: &str) -> Option<String> {
+    if is_hollow_meta_stub(text) { return Some("Hollow meta-stub outcome rejected: write the verified findings, root cause, or concrete changes directly instead of a pointer like 'submitted via end_turn'.".into()); }
     let clean = strip_markdown_code(text); let low = clean.to_ascii_lowercase();
     let (first_open, _) = find_tag_ci(&clean, &low, 0, "<details")?;
     let (above, mut bodies, mut pos) = (&clean[..first_open], Vec::new(), first_open);
@@ -272,37 +312,29 @@ pub fn check_outcome_hygiene(text: &str) -> Option<String> {
     ((above_words >= 75 && above_words > details_words) || above_words > 120).then(|| "Outcome is inverted: keep the top visible takeaway to 1-3 short scannable lines (no wall of prose above `<details>`), keep screenshots/visuals visible above `<details>`, and only use `<details>` for genuinely longer secondary technical reference (omit `<details>` when already brief).".into())
 }
 
-/// Checks outcome hygiene plus task-specific substance guards (rejects hollow diagnosis/fix claims
-/// like `"Diagnosed X and enforced Y"` that omit the actual root cause and concrete fix).
-pub fn check_outcome_hygiene_for_task(title: &str, quote: &str, outcome: &str) -> Option<String> {
+/// Checks outcome hygiene plus task-specific substance & research actionability guards.
+pub fn check_outcome_hygiene_for_task_db(title: &str, quote: &str, outcome: &str, has_db_followup: bool) -> Option<String> {
     if let Some(err) = check_outcome_hygiene(outcome) { return Some(err); }
-    let clean = strip_markdown_code(outcome);
-    let low = clean.to_ascii_lowercase();
+    let clean = strip_markdown_code(outcome); let low = clean.to_ascii_lowercase();
     let visible = match find_tag_ci(&clean, &low, 0, "<details") { Some((i, _)) => &clean[..i], None => clean.as_str() };
-    let vis_low = visible.to_ascii_lowercase();
-    let vis_words = prose_word_count(visible);
+    let (vis_low, vis_words) = (visible.to_ascii_lowercase(), prose_word_count(visible));
     let spec_low = format!(" {} {} ", title.to_ascii_lowercase(), quote.to_ascii_lowercase());
-    let is_why_or_diag = [" why ", "diagnose", "diagnosis", "root cause", "explain why", "explain how", "what caused", "investigate why", "figure out why", "trace why", "explain "]
-        .iter().any(|k| spec_low.contains(k));
+    let is_why_or_diag = [" why ", "diagnose", "diagnosis", "root cause", "explain why", "explain how", "what caused", "investigate why", "figure out why", "trace why", "explain "].iter().any(|k| spec_low.contains(k));
     let is_fix_task = spec_low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "fix" | "fixed" | "fixing" | "bug" | "defect" | "debug" | "crash" | "broken"));
-    let hollow_diag_claim = ["diagnosed ", "investigated ", "found the root cause", "identified the root cause", "traced the root cause", "explained "]
-        .iter().any(|p| vis_low.contains(p))
-        && [" and enforced", " and fixed", " and added", " and updated", " and guarded", " and patched", " and resolved", " and implemented", " and cleaned", " cleanly", " successfully", " the issue", " the bug"]
-            .iter().any(|s| vis_low.contains(s));
+    let hollow_diag_claim = ["diagnosed ", "investigated ", "found the root cause", "identified the root cause", "traced the root cause", "explained "].iter().any(|p| vis_low.contains(p))
+        && [" and enforced", " and fixed", " and added", " and updated", " and guarded", " and patched", " and resolved", " and implemented", " and cleaned", " cleanly", " successfully", " the issue", " the bug"].iter().any(|s| vis_low.contains(s));
     if hollow_diag_claim && vis_words < 28 && !has_causal_explanation(&vis_low) {
         return Some("Outcome states a hollow diagnosis/fix summary without the concrete root cause. State the specific cause/mechanism (e.g. `because ...` / `caused by ...` / `Root cause: ...`) and concrete fix visibly at the top.".into());
     }
-    if is_why_or_diag && !has_causal_explanation(&vis_low) {
-        let has_concrete_detail = vis_words >= 18 && (outcome.contains('`') || outcome.contains("->") || outcome.contains('→') || vis_low.contains("fix:") || vis_low.contains("cause:"));
-        if !has_concrete_detail {
-            return Some("Diagnosis/explanation outcome is missing a concrete root cause or reason. Explain why it happened (e.g. `because ...` / `due to ...` / `Root cause: ...`) and what concrete fix or behavior applies visibly at the top.".into());
-        }
+    if is_why_or_diag && !has_causal_explanation(&vis_low) && !(vis_words >= 18 && (outcome.contains('`') || outcome.contains("->") || outcome.contains('→') || vis_low.contains("fix:") || vis_low.contains("cause:"))) {
+        return Some("Diagnosis/explanation outcome is missing a concrete root cause or reason. Explain why it happened (e.g. `because ...` / `due to ...` / `Root cause: ...`) and what concrete fix or behavior applies visibly at the top.".into());
     }
     if is_fix_task && hollow_diag_claim && !has_causal_explanation(&vis_low) {
         return Some("Fix outcome claims a diagnosis without explaining the root cause. State what caused the defect (`because ...` / `Root cause: ...`) and the concrete fix visibly at the top.".into());
     }
-    None
+    check_research_outcome_actionability(title, quote, outcome, has_db_followup)
 }
+pub fn check_outcome_hygiene_for_task(title: &str, quote: &str, outcome: &str) -> Option<String> { check_outcome_hygiene_for_task_db(title, quote, outcome, false) }
 
 /// Rejects `done=true` outcomes that admit an unresolved secret, API key, env var, or manual dashboard setup step still required from the owner.
 pub fn check_unmet_owner_prereq(text: &str) -> Option<String> {
@@ -990,16 +1022,19 @@ fn token_stem_matches(a: &str, b: &str) -> bool {
 pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Option<String> {
     let (spec, has_html, has_diff, has_visual) = (strip_attachment_wrappers(&format!("{title} {quote}")), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
     if requests_visual_deliverable(title, quote) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
+    if is_hollow_meta_stub(outcome) { return Some("Hollow meta-stub outcome rejected: write the verified findings, root cause, or concrete changes directly instead of a pointer like 'submitted via end_turn'.".into()); }
     if has_html || has_diff || has_visual { return None; }
     let out_trim = outcome.trim();
     if out_trim.is_empty() { return Some("Task outcome is empty; provide a concrete verified deliverable addressing what was specified in this task.".into()); }
     const FILLER: &[&str] = &["all", "applied", "addressed", "been", "bug", "changes", "checked", "clean", "cleanly", "complete", "completed", "done", "everything", "finished", "fixed", "go", "good", "handled", "has", "is", "issue", "it", "looks", "made", "now", "ready", "resolved", "set", "sorted", "successfully", "task", "the", "this", "to", "updated", "up", "was", "work", "working", "works", "wrapped"];
     let (out_words, spec_toks): (Vec<String>, Vec<String>) = (out_trim.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect(), distinctive_subject_tokens(&spec));
     let has_ref = out_trim.contains("```") || out_trim.contains("http://") || out_trim.contains("https://") || out_trim.contains("hive://");
-    if !has_ref && !spec_toks.is_empty() && out_words.len() < 4 && out_words.iter().all(|w| FILLER.contains(&w.as_str())) && requires_substantive_outcome(title, quote) {
-        return Some("Task outcome is generic filler without concrete details. State the verified result that addresses what was specified in this task.".into());
-    }
     let short_qa = out_words.len() <= 10 && out_words.first().is_some_and(|w| matches!(w.as_str(), "yes" | "no" | "confirmed" | "correct" | "true" | "false"));
+    if !has_ref && !spec_toks.is_empty() && requires_substantive_outcome(title, quote) {
+        if out_words.len() < 4 && out_words.iter().all(|w| FILLER.contains(&w.as_str())) { return Some("Task outcome is generic filler without concrete details. State the verified result that addresses what was specified in this task.".into()); }
+        let non_trivial = quote.split_whitespace().count() >= 8 || is_research_or_audit_task(title, quote) || [" why ", "diagnose", "diagnosis", "root cause", "explain "].iter().any(|k| format!(" {} ", title.to_ascii_lowercase()).contains(k));
+        if non_trivial && spec_toks.len() >= 3 && !short_qa && out_words.len() < 6 { return Some("Task outcome is too sparse (< 6 real words) for a non-trivial task. State the concrete findings, root cause, or verified changes.".into()); }
+    }
     if spec_toks.len() >= 3 && out_words.len() >= 6 && !short_qa && !spec_toks.iter().any(|st| out_words.iter().any(|ow| token_stem_matches(st, ow))) { return Some("Task outcome does not appear to address what was specified in this task (missing expected deliverable or subject match). Verify you are closing the right task with the requested deliverable.".into()); }
     None
 }
@@ -1291,8 +1326,7 @@ mod tests {
 
     #[test]
     fn outcome_hygiene_and_footprints_cover_hidden_images_inverted_details_and_globs() {
-        assert!(check_outcome_hygiene("Installed font and opened sample.").is_none());
-        assert!(check_outcome_hygiene("Updated rules parser cleanly.\n<details><summary>Details</summary>Verified edge cases.</details>").is_none());
+        assert!(check_outcome_hygiene("Installed font and opened sample.").is_none() && check_outcome_hygiene("Updated rules parser cleanly.\n<details><summary>Details</summary>Verified edge cases.</details>").is_none());
         let good = format!("Installed font and verified live render.\n\n![Live preview](/api/files/preview.png)\n\n<details><summary>Details</summary>\n{}\n</details>", "verified build artifact hash path line ".repeat(25));
         assert!(check_outcome_hygiene(&good).is_none());
         assert!(check_outcome_hygiene("Done.\n<details><summary>Details</summary>![Render](/api/files/preview.png)</details>").unwrap().contains("Do not hide screenshots or images"));
@@ -1300,24 +1334,12 @@ mod tests {
         let inverted = format!("{}\n<details><summary>Details</summary>Four short bullets.</details>", "Verbose narrative setup sentence explaining every minor detail ".repeat(14));
         assert!(check_outcome_hygiene(&inverted).unwrap().contains("Outcome is inverted"));
         assert!(check_outcome_hygiene("Example:\n```md\n<details><summary>Ex</summary>![a](/api/files/x.png)</details>\n```").is_none());
-        assert!(footprints_overlap("src/**/*.rs", "src/sub") && !footprints_overlap("cloud/server/api/*.rs", "cloud/server/api/readme.md"));
-        assert!(footprints_overlap("src/api/{a,b}.ts", "src/api/{b,c}.ts") && !footprints_overlap("src/api/{a,b}.ts", "src/api/{c,d}.ts"));
-        assert!(footprints_overlap("src/api/foo_*.rs", "src/api/*_test.rs") && !footprints_overlap("src/api/*.rs", "src/api/*.md"));
-        assert!(!footprints_overlap("src/**/*.rs", "src/sub/*.md") && footprints_overlap("deploy", "deploy:prod") && footprints_overlap("deploy:*", "deploy:staging"));
-        assert!(!footprints_overlap("deploy:staging", "deploy:prod") && footprints_overlap("schema", "schema:users") && !footprints_overlap("schema:tasks", "schema:users"));
-        assert!(check_unmet_owner_prereq("Route supports STRIPE_SECRET_KEY (gracefully falling back to the $3 link until the secret is added).").is_some());
-        assert!(check_unmet_owner_prereq("STRIPE_SECRET_KEY is not yet set in Worker secrets — run `npx wrangler secret put STRIPE_SECRET_KEY`.").is_some());
-        assert!(check_unmet_owner_prereq("Built webhook handler; you will need to add WEBHOOK_SECRET in dashboard env vars.").is_some());
-        assert!(check_unmet_owner_prereq("Verified live multi-currency checkout after owner added STRIPE_SECRET_KEY to the Worker.").is_none());
-        assert!(check_unmet_owner_prereq("Added completion gate verifier that blocks done=true when a secret is not yet set.").is_none());
-        assert!(check_unmet_owner_prereq("All unit tests pass and UI layout is verified.").is_none());
-        assert!(check_manual_browser_punt("Toggle Kakao Pay and WeChat Pay ON inside your Stripe Dashboard (`https://dashboard.stripe.com/settings/payment_methods`) — we do not have your Stripe login."));
-        assert!(check_manual_browser_punt("Clarify Stripe Payment Methods toggle requires owner Stripe Dashboard action"));
-        assert!(check_manual_browser_punt("Please open Cloudflare Dashboard and configure the DNS record"));
-        assert!(!check_manual_browser_punt("Attempted browser_open on dashboard.stripe.com — blocked by Stripe 2FA Passkey verification."));
-        assert!(!check_manual_browser_punt("Stripe Activate Payments needs your SSN last-4 and bank account routing number for KYC."));
-        assert!(!check_manual_browser_punt("Review Calm Rail v3 in Workspace and choose whether to implement it."));
-        assert!(!check_manual_browser_punt("Approve deploying staging build to production."));
+        assert!(footprints_overlap("src/**/*.rs", "src/sub") && !footprints_overlap("cloud/server/api/*.rs", "cloud/server/api/readme.md") && footprints_overlap("src/api/{a,b}.ts", "src/api/{b,c}.ts") && !footprints_overlap("src/api/{a,b}.ts", "src/api/{c,d}.ts") && footprints_overlap("src/api/foo_*.rs", "src/api/*_test.rs") && !footprints_overlap("src/api/*.rs", "src/api/*.md"));
+        assert!(!footprints_overlap("src/**/*.rs", "src/sub/*.md") && footprints_overlap("deploy", "deploy:prod") && footprints_overlap("deploy:*", "deploy:staging") && !footprints_overlap("deploy:staging", "deploy:prod") && footprints_overlap("schema", "schema:users") && !footprints_overlap("schema:tasks", "schema:users"));
+        assert!(check_unmet_owner_prereq("Route supports STRIPE_SECRET_KEY (gracefully falling back to the $3 link until the secret is added).").is_some() && check_unmet_owner_prereq("STRIPE_SECRET_KEY is not yet set in Worker secrets — run `npx wrangler secret put STRIPE_SECRET_KEY`.").is_some() && check_unmet_owner_prereq("Built webhook handler; you will need to add WEBHOOK_SECRET in dashboard env vars.").is_some());
+        assert!(check_unmet_owner_prereq("Verified live multi-currency checkout after owner added STRIPE_SECRET_KEY to the Worker.").is_none() && check_unmet_owner_prereq("Added completion gate verifier that blocks done=true when a secret is not yet set.").is_none() && check_unmet_owner_prereq("All unit tests pass and UI layout is verified.").is_none());
+        assert!(check_manual_browser_punt("Toggle Kakao Pay and WeChat Pay ON inside your Stripe Dashboard (`https://dashboard.stripe.com/settings/payment_methods`) — we do not have your Stripe login.") && check_manual_browser_punt("Clarify Stripe Payment Methods toggle requires owner Stripe Dashboard action") && check_manual_browser_punt("Please open Cloudflare Dashboard and configure the DNS record"));
+        assert!(!check_manual_browser_punt("Attempted browser_open on dashboard.stripe.com — blocked by Stripe 2FA Passkey verification.") && !check_manual_browser_punt("Stripe Activate Payments needs your SSN last-4 and bank account routing number for KYC.") && !check_manual_browser_punt("Review Calm Rail v3 in Workspace and choose whether to implement it.") && !check_manual_browser_punt("Approve deploying staging build to production."));
     }
 
     #[test]
@@ -1373,41 +1395,20 @@ mod tests {
     #[test]
     fn repo_rules_json_scoped_filters_violations_to_subagent_files() {
         let dir = std::env::temp_dir().join(format!("hive-rules-scoped-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        let git = |args: &[&str]| {
-            let st = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
-            assert!(st.success(), "git {args:?} failed");
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Test"]);
-        std::fs::write(
-            dir.join("rules.json"),
-            r#"{"version":1,"rules":[{"id":"demo.no-todo","severity":"block","summary":"No banned token","when":{"events":["stop"],"diff_glob":"**/*.rs"},"check":{"kind":"diff_ban","added_literals":["FORBIDDEN_TOKEN"]}}]}"#,
-        ).unwrap();
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(a).status().unwrap().success(), "git {a:?} failed");
+        git(&["init", "-q"]); git(&["config", "user.email", "test@example.com"]); git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("rules.json"), r#"{"version":1,"rules":[{"id":"demo.no-todo","severity":"block","summary":"No banned token","when":{"events":["stop"],"diff_glob":"**/*.rs"},"check":{"kind":"diff_ban","added_literals":["FORBIDDEN_TOKEN"]}}]}"#).unwrap();
         std::fs::write(dir.join("src/good.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
         std::fs::write(dir.join("src/sibling.rs"), "pub fn sib() -> i32 { 2 }\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
-
-        // Subagent A touches src/good.rs cleanly; sibling subagent B adds a violation in src/sibling.rs.
+        git(&["add", "."]); git(&["commit", "-q", "-m", "init"]);
         std::fs::write(dir.join("src/good.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
         std::fs::write(dir.join("src/sibling.rs"), "pub fn sib() -> i32 { /* FORBIDDEN_TOKEN */ 2 }\n").unwrap();
-
         let unscoped = check_repo_rules_json(&dir, "HEAD");
-        assert_eq!(unscoped.len(), 1);
-        assert_eq!(unscoped[0].file, "src/sibling.rs");
-
-        // Scoped to src/good.rs -> zero violations!
-        let good_only = check_repo_rules_json_scoped(&dir, "HEAD", &["src/good.rs".into()]);
-        assert!(good_only.is_empty(), "got {good_only:?}");
-
-        // Scoped to absolute path of src/sibling.rs -> catches sibling violation cleanly!
-        let sib_abs = dir.join("src/sibling.rs").to_string_lossy().into_owned();
-        let sib_only = check_repo_rules_json_scoped(&dir, "HEAD", &[sib_abs]);
-        assert_eq!(sib_only.len(), 1);
-        assert_eq!(sib_only[0].rule_id, "demo.no-todo");
+        assert_eq!((unscoped.len(), unscoped[0].file.as_str()), (1, "src/sibling.rs"));
+        assert!(check_repo_rules_json_scoped(&dir, "HEAD", &["src/good.rs".into()]).is_empty());
+        let sib_only = check_repo_rules_json_scoped(&dir, "HEAD", &[dir.join("src/sibling.rs").to_string_lossy().into_owned()]);
+        assert_eq!((sib_only.len(), sib_only[0].rule_id.as_str()), (1, "demo.no-todo"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

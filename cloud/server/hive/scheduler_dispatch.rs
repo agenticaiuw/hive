@@ -832,7 +832,7 @@ impl Hive {
             let _ = (msg_id, was_idle);
             return Ok(DispatchOutcome::Delivered);
         }
-        if from == "handoff" && was_needs {
+        if matches!(from, "handoff" | "scheduler") && was_needs {
             self.db.run("update tasks set updated=? where id=?", args!(ts, task_id));
             self.mark_delivered_msg_ids(opts.existing_msg_ids);
             self.bump();

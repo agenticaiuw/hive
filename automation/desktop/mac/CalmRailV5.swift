@@ -797,7 +797,7 @@ struct CalmRailV5RootView: View {
                             }()
                             let sm = CalmRailModel.sidebarCountMeta(waiting: p.waitingCount, unreadDone: p.unreadDoneCount, done: p.doneCount, active: p.activeCount)
                             let tipParts = [p.isCloud ? "Cloud VM" : "Local on Mac", p.waitingCount > 0 ? "\(p.waitingCount) waiting" : nil, p.unreadDoneCount > 0 ? "\(p.unreadDoneCount) unread" : nil, p.activeCount > 0 ? "\(p.activeCount) running" : nil].compactMap { $0 }
-                            railItem(p.label, dot: sm.dot, active: on, meta: sm.text, accent: sm.isAccent, good: sm.isGood, deviceIcon: p.isCloud ? "cloud" : "laptopcomputer", helpText: "\(p.label) (\(tipParts.joined(separator: ", ")))") { openProject(p.slug) }
+                            railItem(p.label, active: on, meta: sm.text, accent: sm.isAccent, good: sm.isGood, deviceIcon: p.isCloud ? "cloud" : "laptopcomputer", helpText: "\(p.label) (\(tipParts.joined(separator: ", ")))") { openProject(p.slug) }
                             .contextMenu {
                                 sessionContextMenu(
                                     item: p.focusTask,
@@ -950,10 +950,10 @@ struct CalmRailV5RootView: View {
         }.buttonStyle(HandPlain()).handCursor()
     }
 
-    func railItem(_ title: String, dot: Color, active: Bool, meta: String, accent: Bool = false, good: Bool = false, deviceIcon: String? = nil, helpText: String? = nil, tap: @escaping () -> Void) -> some View {
+    func railItem(_ title: String, dot: Color? = nil, active: Bool, meta: String, accent: Bool = false, good: Bool = false, deviceIcon: String? = nil, helpText: String? = nil, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
             HStack(spacing: 7) {
-                Circle().fill(dot).frame(width: 6, height: 6)
+                if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
                 Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(active ? Ink.text : Ink.muted).lineLimit(1)
                 Spacer(minLength: 4)
                 if !meta.isEmpty { Text(meta).font(Ink.metaFont.monospacedDigit()).foregroundStyle(accent ? Ink.honey : (good ? Ink.good : Ink.faint)) }

@@ -139,33 +139,6 @@ fn worker_cmd(cmd: &str, env: &[(String, String)], src_env: &[(String, String)],
     c
 }
 
-fn pair_diff_lines(old_s: &str, new_s: &str) -> (usize, usize) {
-    if old_s.is_empty() && new_s.is_empty() { return (0, 0); }
-    let old_lines: Vec<&str> = old_s.lines().collect();
-    let new_lines: Vec<&str> = new_s.lines().collect();
-    let mut pre = 0usize;
-    while pre < old_lines.len() && pre < new_lines.len() && old_lines[pre] == new_lines[pre] { pre += 1; }
-    let mut suf = 0usize;
-    while pre + suf < old_lines.len() && pre + suf < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suf] == new_lines[new_lines.len() - 1 - suf] { suf += 1; }
-    (new_lines.len().saturating_sub(pre + suf), old_lines.len().saturating_sub(pre + suf))
-}
-
-fn diff_line_counts(args: &Value) -> (usize, usize) {
-    fn str_of(v: &Value) -> &str { v.as_str().unwrap_or("") }
-    if let Some(arr) = args["Edits"].as_array().or_else(|| args["edits"].as_array()) {
-        return arr.iter().fold((0, 0), |(a, r), e| {
-            let old_s = [str_of(&e["Target"]), str_of(&e["old_string"]), str_of(&e["TargetContent"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
-            let new_s = [str_of(&e["Replacement"]), str_of(&e["new_string"]), str_of(&e["ReplacementContent"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
-            let (da, dr) = pair_diff_lines(old_s, new_s);
-            (a + da, r + dr)
-        });
-    }
-    let old_s = [str_of(&args["Target"]), str_of(&args["old_string"]), str_of(&args["TargetContent"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
-    let new_s = [str_of(&args["Replacement"]), str_of(&args["new_string"]), str_of(&args["ReplacementContent"]), str_of(&args["Content"]), str_of(&args["content"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
-    pair_diff_lines(old_s, new_s)
-}
-
 fn text_of(v: &Value) -> String {
     match v {
         Value::String(t) => t.clone(),
@@ -316,7 +289,14 @@ impl StreamParser {
                     }
                     "file_change" | "fileChange" if is_done => {
                         let summary = file_change_summary(it);
-                        if !summary.is_empty() { out.push(Ev::Log("files", summary)); }
+                        let has_rich = !s(&it["diff"]).is_empty() || !s(&it["patch"]).is_empty() || it["changes"].as_array().is_some_and(|a| a.iter().any(|c| !s(&c["diff"]).is_empty() || !s(&c["patch"]).is_empty() || c["added"].as_u64().is_some() || c["removed"].as_u64().is_some()));
+                        if has_rich {
+                            let (d, a, r) = crate::db::catchup_view::compute_edit_diff_and_counts(&s(&it["changes"][0]["path"]), it, false);
+                            let p = it["changes"].as_array().and_then(|c| c.first()).map(|c| s(&c["path"])).unwrap_or_default();
+                            out.push(Ev::Log("files", json!({"path": p, "file_path": p, "kind": "edit", "label": summary, "added": a, "removed": r, "diff": d, "changes": it["changes"]}).to_string()));
+                        } else if !summary.is_empty() {
+                            out.push(Ev::Log("files", summary));
+                        }
                     }
                     "collab_agent_tool_call" | "collabToolCall" | "collab_tool_call" => {
                         let (tool, prompt, iid) = (s(&it["tool"]), short(s(&it["prompt"]).trim(), 320), s(&it["id"]));
@@ -389,11 +369,11 @@ impl StreamParser {
                         ("tool_use", "Bash") => {
                             self.bash.insert(text_of(&b["id"]), text_of(&i["command"]));
                         }
-                        ("tool_use", "Edit" | "Write" | "MultiEdit") => {
-                            let path = text_of(&i["file_path"]);
-                            let (add, rem) = diff_line_counts(i);
+                        ("tool_use", "Edit" | "Write" | "MultiEdit" | "NotebookEdit") => {
+                            let path = ["file_path", "notebook_path", "path", "Path"].iter().map(|k| text_of(&i[*k])).find(|v| !v.is_empty()).unwrap_or_default();
                             let kind = if b["name"] == "Write" { "create" } else { "edit" };
-                            out.push(Ev::Log("files", json!({"path": path, "kind": kind, "added": add, "removed": rem}).to_string()));
+                            let (diff, add, rem) = crate::db::catchup_view::compute_edit_diff_and_counts(&path, i, kind == "create");
+                            out.push(Ev::Log("files", json!({"path": path, "file_path": path, "kind": kind, "added": add, "removed": rem, "diff": diff}).to_string()));
                         }
                         ("tool_use", "Read" | "Grep" | "Glob") => {
                             let target = ["file_path", "pattern", "path"].iter().map(|k| s(&i[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
@@ -518,16 +498,16 @@ impl StreamParser {
                                     out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":args,"output":short(&raw_out, 12_000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
                                 }
                             }
-                            "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
-                                let path = ["Path", "path", "TargetFile", "file_path"].iter().map(|k| s(&args[*k]))
+                            "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" => {
+                                let path = ["Path", "path", "TargetFile", "file_path", "notebook_path"].iter().map(|k| s(&args[*k]))
                                     .chain(["path", "Path", "TargetFile", "summary", "title"].iter().map(|k| s(&su[*k])))
                                     .find(|v| !v.trim().is_empty()).unwrap_or_default();
-                                let (add, rem) = diff_line_counts(args);
-                                let kind = if tool_key.starts_with("write") { "create" } else { "edit" };
+                                let kind = if tool_key.starts_with("write") || tool_key == "Write" { "create" } else { "edit" };
+                                let (diff, add, rem) = crate::db::catchup_view::compute_edit_diff_and_counts(&path, args, kind == "create");
                                 if !path.is_empty() {
-                                    out.push(Ev::Log("files", json!({"path": path, "kind": kind, "added": add, "removed": rem, "output": short(&raw_out, 2000)}).to_string()));
+                                    out.push(Ev::Log("files", json!({"path": path, "file_path": path, "kind": kind, "added": add, "removed": rem, "diff": diff, "output": short(&raw_out, 2000)}).to_string()));
                                 } else {
-                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tool_key,"arguments":{"added":add,"removed":rem},"output":short(&raw_out, 2000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tool_key,"arguments":{"added":add,"removed":rem,"diff":diff},"added":add,"removed":rem,"diff":diff,"output":short(&raw_out, 2000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
                                 }
                             }
                             "read_file" | "view_file" | "search_web" | "grep_search" | "find_by_name" | "list_dir" => {

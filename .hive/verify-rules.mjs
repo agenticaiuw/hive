@@ -112,7 +112,7 @@ function parseGitDiff(diffText) {
 }
 
 const STRICT_POLICY_GLOBS = ['**/prompts/**', 'rules.json', '.hive/**'];
-const CODE_POLICY_GLOBS = ['**/scheduler*.rs', '**/gates.rs', '**/tool_schema.rs', '**/rules_ops.rs'];
+const CODE_POLICY_GLOBS = ['**/scheduler*.rs', '**/gates.rs', '**/tool_schema.rs', '**/rules_ops.rs', '**/compiler.rs', 'product-design/web/**', 'automation/desktop/mac/**'];
 
 function isSubstantivePolicyLine(line) {
   const t = String(line || '').trim();
@@ -364,8 +364,18 @@ function checkSubagentParityInvariants() {
     errs.push('[hive.subagent-parity] cloud/server/hive/tools.rs: missing 1:1 spawn_subagent target_tasks/duplicate guard');
   }
   const lifeSrc = readRel('cloud/server/hive/scheduler_lifecycle.rs');
-  if (!/demote_assigned_target_tasks/.test(lifeSrc)) {
-    errs.push('[hive.subagent-parity] cloud/server/hive/scheduler_lifecycle.rs: missing demote_assigned_target_tasks cleanup');
+  if (!/demote_assigned_target_tasks/.test(lifeSrc) || !/reconcile_subagent_task_parity/.test(lifeSrc)) {
+    errs.push('[hive.subagent-parity] cloud/server/hive/scheduler_lifecycle.rs: missing demote_assigned_target_tasks/reconcile_subagent_task_parity enforcement');
+  }
+  if (!/reconcile_subagent_task_parity/.test(schedSrc)) {
+    errs.push('[hive.subagent-parity] cloud/server/hive/scheduler.rs: missing reconcile_subagent_task_parity call');
+  }
+  if (/if\s+!hive\.has_active_task_subagent/.test(stateSrc)) {
+    errs.push('[hive.subagent-parity] cloud/server/api/state.rs: forbidden has_active_task_subagent parity bypass');
+  }
+  const timelineSrc = readRel('cloud/server/api/timeline.rs');
+  if (/sub_by_target\.insert/.test(timelineSrc) && /for\s+tid\s+in\s+arr/.test(timelineSrc)) {
+    errs.push('[hive.subagent-parity] cloud/server/api/timeline.rs: subagent must bind to at most 1 primary target task');
   }
   const vitalsSrc = readRel('cloud/server/vitals.rs');
   if (!/subagent_parity_drift/.test(vitalsSrc) || !/reconcile_statuses/.test(vitalsSrc)) {
@@ -378,8 +388,37 @@ function checkSubagentParityInvariants() {
   return errs;
 }
 
+function checkSayItOnceInvariants() {
+  const errs = [];
+  const readRel = rel => { const p = path.join(ROOT, rel); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
+  const sched = readRel('cloud/server/hive/scheduler.rs');
+  if (!/fn pause_orphaned_worker[\s\S]{0,2000}notify_parent_subagent_paused/.test(sched)) errs.push('[hive.say-it-once] scheduler.rs: pause_orphaned_worker must notify_parent_subagent_paused');
+  if (!/escalate_stranded_idle_subagent/.test(sched)) errs.push('[hive.say-it-once] scheduler.rs: stranded idle subagent nudge cap must call escalate_stranded_idle_subagent');
+  const life = readRel('cloud/server/hive/scheduler_lifecycle.rs');
+  if (!/fn halt_task_locked[\s\S]{0,2000}preserve_subagent_outcome_before_drop/.test(life)) errs.push('[hive.say-it-once] scheduler_lifecycle.rs: halt_task_locked must preserve finished/substantive subagent outcomes before dropping');
+  const ver = readRel('cloud/rules/verifiers.rs');
+  if (!/pub fn is_hollow_meta_stub/.test(ver) || !/pub fn check_research_outcome_actionability/.test(ver)) errs.push('[hive.say-it-once] verifiers.rs: missing meta-stub or research dead-end verifier');
+  const gates = readRel('cloud/server/hive/gates.rs');
+  if (!/check_outcome_hygiene_for_task_db[\s\S]{0,160}has_registered_followup/.test(gates)) errs.push('[hive.say-it-once] gates.rs: completion gate missing DB-aware research follow-up check');
+  const comp = readRel('cloud/rules/compiler.rs');
+  const compProd = comp.split('#[cfg(test)]')[0];
+  if (/exps\s*>=\s*15\.0\s*&&\s*acks\s*<=\s*0\.0/.test(compProd)) errs.push('[hive.say-it-once] compiler.rs: exposure-starvation pruning of standing rules must be removed');
+  const rOps = readRel('cloud/server/db/rules_ops.rs');
+  if (!/canonicalize_scratch_folder/.test(rOps)) errs.push('[hive.say-it-once] rules_ops.rs: missing ephemeral scratch scope canonicalization/rejection');
+  return errs;
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes('--check-say-it-once')) {
+    const errs = checkSayItOnceInvariants();
+    if (errs.length) {
+      console.error(`FAIL (${errs.length} say-it-once violation(s)):\n  - ${errs.join('\n  - ')}`);
+      process.exit(1);
+    }
+    console.log('PASS: Say-It-Once invariants verified.');
+    return;
+  }
   if (args.includes('--check-subagent-parity')) {
     const errs = checkSubagentParityInvariants();
     if (errs.length) {

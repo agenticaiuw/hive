@@ -197,7 +197,7 @@ extension CalmRailV5RootView {
         let eff = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
         let filtered = visible.filter { CalmRailModel.matchesTaskFilter($0, filter: eff, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
         let ordered = eff == "done" ? CalmRailModel.sortDoneTasks(filtered) : filtered
-        let groups = CalmRailModel.groupFollowUpThreads(ordered, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, expandedSet: expandedThreads, collapsedSet: collapsedThreads)
+        let groups = CalmRailModel.groupFollowUpThreads(ordered, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, expandedSet: expandedThreads, collapsedSet: collapsedThreads, defaultExpandAll: eff == "not_started" || eff == "in_progress")
         let mutedRt = isXfer ? (transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText) : (rt.location.isEmpty ? rt.label : rt.location)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {

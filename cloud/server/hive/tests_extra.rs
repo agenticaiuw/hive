@@ -342,7 +342,7 @@ fn session_naming_outbound_grants_and_native_task_gates() {
         e.ever_edited = false;
         e.edited = false;
     }
-    let gate_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Completed read-only audit with zero edits."}));
+    let gate_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Audited codebase across modules: verified auth and storage paths match spec, no action required."}));
     assert!(gate_res.is_ok(), "read-only task (edited=false) in dirty repo must not be blocked by anti-bloat/diff gates: {gate_res:?}");
 
     // 10b. Non-code / read-only task (ever_edited == false) must NOT be blocked when another concurrent agent commits large changes in the shared checkout.
@@ -356,7 +356,7 @@ fn session_naming_outbound_grants_and_native_task_gates() {
         e.ever_edited = false;
         e.edited = false;
     }
-    let concurrent_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Completed non-code task with zero repo edits."}));
+    let concurrent_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Audited codebase modules cleanly with zero edits required; verified invariants, no action required."}));
     std::fs::remove_dir_all(&dirty_dir).ok();
     assert!(concurrent_res.is_ok(), "non-code/read-only task must not be blocked by unrelated concurrent commit: {concurrent_res:?}");
 
@@ -1454,8 +1454,9 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     hive.tick();
     assert!(matches!(st_of(w1).as_str(), "open" | "working") && matches!(st_of(w2).as_str(), "open" | "working"));
     assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), crate::ops::open_clarify_for(&hive, w1).is_null()), (Some(0), true));
-    let hlog = s(&hive.db.get("select text from log where task_id=? and who='hive' order by id desc limit 1", args!(w1)).unwrap()["text"]);
+    let hlog = s(&hive.db.get("select text from log where task_id=? and who='scheduler_notice' order by id desc limit 1", args!(w1)).unwrap()["text"]);
     assert!(hlog.contains("Set up staging database") && hlog.contains("Run migrations"));
+    assert_eq!(hive.db.all("select id from log where who='handoff' and task_id in (?,?)", args!(w1, w2)).len(), 0);
 }
 
 #[test]

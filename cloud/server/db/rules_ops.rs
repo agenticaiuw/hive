@@ -105,16 +105,39 @@ fn quote_requests_global(quote: &str) -> bool {
     let code_term = ["global variable", "global state", "global css", "global style", "global hotkey", "global shortcut"].iter().any(|p| low.contains(p));
     (has_word && !code_term) || ["all projects", "every project", "across all", "every repo", "all repos", "across projects"].iter().any(|p| low.contains(p))
 }
+fn canonicalize_scratch_folder(raw: &str, projects: &[(String, String)], repo: Option<&std::path::Path>) -> Result<String, String> {
+    let clean = raw.trim().trim_end_matches(&['/', '\\'][..]);
+    if clean.is_empty() { return Ok(String::new()); }
+    let (norm, low) = (clean.replace('\\', "/"), clean.replace('\\', "/").to_ascii_lowercase());
+    if low.contains("/.gemini/antigravity/brain") { return Err("Refusing ephemeral scratch directory scope: scope durable rules to a project/repo root (`folder:<repo>`) or global (`\"\"`).".into()); }
+    if !low.split('/').any(|s| s == "scratch" || s.starts_with("scratch-workspaces")) { return Ok(clean.into()); }
+    let cnorm = hive_protocol::canonical_folder(clean);
+    let mut ancestors: Vec<String> = projects.iter().map(|(_, p)| hive_protocol::canonical_folder(p)).chain(repo.map(|p| hive_protocol::canonical_folder(&p.to_string_lossy()))).filter(|p| !p.is_empty() && !p.to_ascii_lowercase().split('/').any(|s| s == "scratch")).collect();
+    ancestors.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    if let Some(anc) = ancestors.into_iter().find(|a| { let an = a.replace('\\', "/"); cnorm == an || cnorm.strip_prefix(&an).is_some_and(|r| r.starts_with('/')) }) { return Ok(anc); }
+    let parts: Vec<&str> = norm.split('/').collect();
+    if let Some(pos) = parts.iter().position(|s| s.eq_ignore_ascii_case("scratch") || s.to_ascii_lowercase().starts_with("scratch-workspaces")) {
+        let parent = parts[..pos].join("/");
+        let plow = parent.to_ascii_lowercase();
+        if !parent.is_empty() && parent != "/" && parent != "." && !["/tmp", "/private/tmp", "/var/tmp", "/var", "/var/folders"].iter().any(|ep| plow == *ep || plow.starts_with(&format!("{ep}/"))) {
+            let cp = hive_protocol::canonical_folder(&parent); return Ok(if cp.is_empty() { parent } else { cp });
+        }
+    }
+    Err("Refusing ephemeral scratch directory scope: scope durable rules to a project/repo root (`folder:<repo>`) or global (`\"\"`).".into())
+}
 pub fn resolve_rule_scope(requested_scope: &str, folder: &str, quote: &str, owner_confirmed_global: bool) -> (String, Option<String>) {
     let req = requested_scope.trim();
     if !req.is_empty() { return (req.into(), None); }
-    let canon = hive_protocol::canonical_folder(folder);
+    let canon = hive_protocol::canonical_folder(&canonicalize_scratch_folder(folder, &[], None).unwrap_or_default());
     if canon.is_empty() || owner_confirmed_global || quote_requests_global(quote) { return (String::new(), None); }
     let scoped = format!("folder:{canon}");
     (scoped.clone(), Some(format!("Scoped to {scoped} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects.")))
 }
 fn validate_scope(hive: &Hive, scope: &str) -> Result<String, String> {
-    hive_protocol::rules::canonical_scope_with_projects(scope, &crate::db::project_paths(&hive.db), &[])
+    let projects = crate::db::project_paths(&hive.db);
+    let mut eff = scope.trim().to_string();
+    if let Some(f) = eff.strip_prefix("folder:") { eff = format!("folder:{}", canonicalize_scratch_folder(f, &projects, hive.repo.as_deref())?); }
+    hive_protocol::rules::canonical_scope_with_projects(&eff, &projects, &[])
 }
 #[derive(Default, Clone, Copy)]
 pub struct RuleRationale<'a> {
@@ -187,7 +210,13 @@ pub fn add_rule_in_folder(hive: &Hive, text: &str, quote: &str, scope: &str, fol
 }
 #[allow(clippy::too_many_arguments)]
 pub fn add_rule_in_folder_with_rationale(hive: &Hive, text: &str, quote: &str, scope: &str, folder: &str, owner_confirmed_global: bool, replaces: i64, meta: RuleRationale<'_>) -> Result<(i64, String, Option<String>), String> {
-    let (eff_scope, note) = resolve_rule_scope(scope, folder, quote, owner_confirmed_global);
+    let (mut eff_scope, mut note) = resolve_rule_scope(scope, folder, quote, owner_confirmed_global);
+    if eff_scope.is_empty() && scope.trim().is_empty() && !owner_confirmed_global && !quote_requests_global(quote) {
+        if let Some(canon) = hive.repo.as_deref().map(|p| hive_protocol::canonical_folder(&p.to_string_lossy())).filter(|s| !s.is_empty()) {
+            eff_scope = format!("folder:{canon}");
+            note = Some(format!("Scoped to {eff_scope} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects."));
+        }
+    }
     Ok((add_rule_replacing_with_rationale(hive, text, quote, &eff_scope, replaces, meta)?, eff_scope, note))
 }
 pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64) -> Result<i64, String> {

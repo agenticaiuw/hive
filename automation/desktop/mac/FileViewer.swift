@@ -401,8 +401,8 @@ struct FileViewerTarget: Equatable {
         }
 
         guard !cleanPath.isEmpty else { return nil }
-        let name = (cleanPath as NSString).lastPathComponent
-        let ext = (name as NSString).pathExtension.lowercased()
+        let name = (cleanPath as NSString).lastPathComponent, rawExt = (name as NSString).pathExtension.lowercased()
+        let lowName = name.lowercased(), ext = rawExt.isEmpty ? (lowName == "dockerfile" ? "dockerfile" : (lowName == "makefile" ? "makefile" : "")) : rawExt
         let kind = classifyKind(ext: ext)
         return FileViewerTarget(
             raw: t,
@@ -432,13 +432,9 @@ struct FileViewerTarget: Equatable {
     @Published var truncated = false
     @Published var localURL: URL?
     @Published var remoteRawURL: URL?
-    @Published var showRawMarkdown = false
-    @Published var copied = false
-    @Published var openingExternal = false
-    @Published var jumpSeq = 0
-
-    private var loadSeq = 0
-    private var loadTask: Task<Void, Never>?
+    @Published var showRawMarkdown = false; @Published var copied = false; @Published var openingExternal = false; @Published var jumpSeq = 0
+    @Published var diffText = ""; @Published var showDiff = false; @Published var loadingDiff = false; @Published var diffFetchedKey = ""
+    private var loadSeq = 0, diffSeq = 0; private var loadTask: Task<Void, Never>?
 
     var parentDir: String? {
         if let t = target, !t.isServerApiFile {
@@ -512,6 +508,15 @@ struct FileViewerTarget: Equatable {
         }
         NSWorkspace.shared.open(url)
     }
+    func downloadFile() {
+        let panel = NSSavePanel(); panel.nameFieldStringValue = displayName.isEmpty ? "file" : displayName
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        if let localURL, FileManager.default.fileExists(atPath: localURL.path) { try? FileManager.default.removeItem(at: dest); try? FileManager.default.copyItem(at: localURL, to: dest); return }
+        if !content.isEmpty, let d = content.data(using: .utf8) { try? d.write(to: dest, options: .atomic); return }
+        guard let rawURL = remoteRawURL else { return }
+        Task { if let (data, resp) = try? await URLSession.shared.data(from: rawURL), (resp as? HTTPURLResponse)?.statusCode == 200 { try? data.write(to: dest, options: .atomic) } }
+    }
+
     func openInEditor() { openFile(preferEditor: true) }
     func openInExternalApp() { openFile(preferEditor: false) }
     private func openFile(preferEditor: Bool) {
@@ -531,37 +536,60 @@ struct FileViewerTarget: Equatable {
         }
     }
 
-    func load(target next: FileViewerTarget, pushHistory: Bool = true, projectSlug: String? = nil, baseDir: String? = nil) {
-        if !loading && error == nil && !content.isEmpty, let cur = target, cur.path == next.path, cur.isServerApiFile == next.isServerApiFile {
-            target = next
-            jumpSeq &+= 1
-            return
+    func loadDiffIfNeeded(projectSlug: String? = nil, baseDir: String? = nil) {
+        guard let target else { return }
+        let slug = (projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target.projectSlug ?? "", key = "\(slug)|\(target.path)"
+        if (loadingDiff && diffFetchedKey == key) || (diffFetchedKey == key && !diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { return }
+        diffFetchedKey = key; diffSeq += 1; let seq = diffSeq; loadingDiff = true
+        let bd = (baseDir?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target.baseDir ?? ""
+        var rel = resolvedPath.isEmpty ? target.path : resolvedPath
+        if !bd.isEmpty { let pfx = bd.hasSuffix("/") ? bd : "\(bd)/"; if rel.hasPrefix(pfx) { rel = String(rel.dropFirst(pfx.count)) } }
+        let localPath = localURL?.path
+        Task {
+            defer { if self.diffSeq == seq { self.loadingDiff = false } }
+            var found = ""
+            var qItems = [URLQueryItem(name: "path", value: target.path), URLQueryItem(name: "diff", value: "1")]
+            if !slug.isEmpty { qItems.append(URLQueryItem(name: "project", value: slug)) }
+            if !bd.isEmpty { qItems.append(URLQueryItem(name: "base_dir", value: bd)) }
+            var fpComps = URLComponents(); fpComps.queryItems = qItems
+            if let res = await IdeStore.shared.api("GET", "/api/file-preview?\(fpComps.percentEncodedQuery ?? "")", timeout: 12, idempotent: true, silent: true) as? [String: Any] {
+                if let d = res["diff"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { found = d }
+                if self.content.isEmpty, let c = (res["file_content"] as? String ?? res["content"] as? String), !c.isEmpty { self.content = c }
+            }
+            if found.isEmpty, !slug.isEmpty {
+                let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+                var comps = URLComponents(); comps.queryItems = [URLQueryItem(name: "file", value: rel)]
+                if let res = await IdeStore.shared.api("GET", "/api/projects/\(enc)/changes?\(comps.percentEncodedQuery ?? "")", timeout: 12, idempotent: true, silent: true) as? [String: Any],
+                   let d = res["diff"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { found = d }
+            }
+            if found.isEmpty, let lp = localPath {
+                found = await Task.detached(priority: .userInitiated) {
+                    let dir = (lp as NSString).deletingLastPathComponent, nm = (lp as NSString).lastPathComponent
+                    let (ok, out) = IdeStore.runSync("/usr/bin/git", ["diff", "HEAD", "--", nm], cwd: dir, pathEnv: "")
+                    if ok && !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return out }
+                    let (ok2, out2) = IdeStore.runSync("/usr/bin/git", ["diff", "--", nm], cwd: dir, pathEnv: "")
+                    return ok2 ? out2 : ""
+                }.value
+            }
+            guard self.diffSeq == seq else { return }
+            if self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { self.diffText = found }
         }
-        if pushHistory, let cur = target, cur != next {
-            history.append(cur)
-            if history.count > 24 { history.removeFirst() }
-        }
-        loadTask?.cancel()
-        loadSeq += 1
-        let seq = loadSeq
+    }
 
+    func load(target next: FileViewerTarget, pushHistory: Bool = true, projectSlug: String? = nil, baseDir: String? = nil, inlineDiff: String? = nil, preferDiff: Bool = false) {
         let effSlug = (projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? next.projectSlug
         let effBaseDir = (baseDir?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? next.baseDir
-
-        target = next
-        displayName = next.name
-        resolvedPath = next.path
-        kind = next.kind
-        sourceLabel = ""
-        fileSize = 0
-        content = ""
-        truncated = false
-        localURL = nil
-        remoteRawURL = nil
-        showRawMarkdown = false
-        copied = false
-        error = nil
-        loading = true
+        let cleanInline = inlineDiff?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !loading && error == nil && !content.isEmpty, let cur = target, cur.path == next.path, cur.isServerApiFile == next.isServerApiFile {
+            target = next; jumpSeq &+= 1; showDiff = preferDiff
+            if !cleanInline.isEmpty { diffText = cleanInline; diffFetchedKey = "\(effSlug ?? "")|\(next.path)" } else if preferDiff { loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
+            return
+        }
+        if pushHistory, let cur = target, cur != next { history.append(cur); if history.count > 24 { history.removeFirst() } }
+        loadTask?.cancel(); loadSeq += 1; let seq = loadSeq
+        target = next; displayName = next.name; resolvedPath = next.path; kind = next.kind; sourceLabel = ""; fileSize = 0; content = ""; truncated = false; localURL = nil; remoteRawURL = nil; showRawMarkdown = false; copied = false; error = nil; loading = true
+        showDiff = preferDiff; diffText = cleanInline; loadingDiff = false; diffFetchedKey = cleanInline.isEmpty ? "" : "\(effSlug ?? "")|\(next.path)"
+        if preferDiff && cleanInline.isEmpty { loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
 
         loadTask = Task {
             // 1. Check local Mac disk first for immediate zero-latency preview
@@ -686,8 +714,85 @@ struct FileViewerTarget: Equatable {
     }
 }
 
+enum SyntaxHighlighter {
+    private static let kwCol = Color(hex: 0xC4A7F7), tyCol = Color(hex: 0x67D4E8), strCol = Ink.good, numCol = Color(hex: 0xE89262), fnCol = Ink.link, cmtCol = Ink.faint
+    private static let commonKw: Set<String> = ["if", "else", "elif", "for", "while", "in", "return", "break", "continue", "switch", "case", "default", "try", "catch", "throw", "throws", "finally", "import", "from", "export", "as", "async", "await", "new", "class", "struct", "enum", "func", "fn", "def", "let", "var", "const", "val", "pub", "private", "public", "static", "mut", "impl", "trait", "protocol", "extension", "type", "interface", "match", "where", "with", "yield", "pass", "raise", "except", "lambda", "and", "or", "not", "is", "do", "end", "module", "package", "guard", "defer", "init", "then", "fi", "done", "esac", "select", "insert", "update", "delete", "create", "alter", "drop", "join", "on", "group", "order", "by", "limit", "having", "into", "values", "set", "distinct", "union", "from", "where", "and", "or", "not", "as", "null", "join", "left", "right", "inner", "outer"]
+    private static let litKw: Set<String> = ["true", "false", "nil", "null", "none", "true", "false", "True", "False", "None", "self", "Self", "this", "super", "undefined", "void", "bool", "int", "str", "float", "double", "char", "usize", "isize", "i32", "i64", "u32", "u64", "f64", "string", "number", "boolean", "any", "never", "unknown"]
+    private static let hashCmtExts: Set<String> = ["py", "sh", "zsh", "bash", "yaml", "yml", "toml", "rb", "ini", "conf", "dockerfile", "makefile"]
+
+    static func highlightLine(_ line: String, ext rawExt: String) -> AttributedString {
+        guard !line.isEmpty else { return AttributedString(" ") }
+        let ext = rawExt.lowercased()
+        if ["md", "markdown", "mdx"].contains(ext) {
+            let trimmed = line.drop(while: { $0 == " " })
+            if trimmed.hasPrefix("#") { var a = AttributedString(line); a.foregroundColor = fnCol; return a }
+            if trimmed.hasPrefix(">") { var a = AttributedString(line); a.foregroundColor = cmtCol; return a }
+        }
+        let chars = Array(line), n = chars.count; var out = AttributedString(), i = 0
+        func emit(_ s: String, _ c: Color) { var p = AttributedString(s); p.foregroundColor = c; out.append(p) }
+        let slashCmt = !["py", "sh", "zsh", "bash", "yaml", "yml", "toml", "rb", "sql", "html", "htm", "xml"].contains(ext)
+        while i < n {
+            let ch = chars[i]
+            if (hashCmtExts.contains(ext) && ch == "#") || (ext == "sql" && ch == "-" && i + 1 < n && chars[i + 1] == "-") || (slashCmt && ch == "/" && i + 1 < n && chars[i + 1] == "/") {
+                emit(String(chars[i...]), cmtCol); break
+            }
+            if ch == "/" && i + 1 < n && chars[i + 1] == "*" {
+                var j = i + 2; while j + 1 < n && !(chars[j] == "*" && chars[j + 1] == "/") { j += 1 }
+                let end = j + 1 < n ? j + 2 : n; emit(String(chars[i..<end]), cmtCol); i = end; continue
+            }
+            if (ext == "html" || ext == "htm" || ext == "xml" || ext == "svelte") && ch == "<" {
+                if i + 3 < n && chars[i + 1] == "!" && chars[i + 2] == "-" && chars[i + 3] == "-" { emit(String(chars[i...]), cmtCol); break }
+                var j = i + 1; while j < n && (chars[j].isLetter || chars[j].isNumber || chars[j] == "/" || chars[j] == "!" || chars[j] == "-") { j += 1 }
+                emit(String(chars[i..<j]), tyCol); i = j; continue
+            }
+            if ch == "\"" || ch == "'" || ch == "`" {
+                let q = ch; var j = i + 1
+                while j < n { if chars[j] == "\\" && j + 1 < n { j += 2; continue }; if chars[j] == q { j += 1; break }; j += 1 }
+                var nextNon = j; while nextNon < n && chars[nextNon] == " " { nextNon += 1 }
+                let isJsonKey = (ext == "json" || ext == "yaml" || ext == "yml") && nextNon < n && chars[nextNon] == ":"
+                emit(String(chars[i..<j]), isJsonKey ? fnCol : strCol); i = j; continue
+            }
+            if ch == "@" {
+                var j = i + 1; while j < n && (chars[j].isLetter || chars[j].isNumber || chars[j] == "_" || chars[j] == ".") { j += 1 }
+                if j > i + 1 { emit(String(chars[i..<j]), tyCol); i = j; continue }
+            }
+            if ch.isNumber && (i == 0 || (!chars[i - 1].isLetter && chars[i - 1] != "_")) {
+                var j = i + 1; while j < n && (chars[j].isNumber || chars[j] == "." || chars[j] == "_" || chars[j] == "x" || chars[j] == "X" || ("a"..."f").contains(chars[j].lowercased())) { j += 1 }
+                emit(String(chars[i..<j]), numCol); i = j; continue
+            }
+            if ch.isLetter || ch == "_" {
+                var j = i + 1; while j < n && (chars[j].isLetter || chars[j].isNumber || chars[j] == "_" || chars[j] == "-") { j += 1 }
+                let word = String(chars[i..<j]), low = word.lowercased()
+                var k = j; while k < n && chars[k] == " " { k += 1 }
+                let isCall = k < n && chars[k] == "(", isKey = (ext == "yaml" || ext == "yml" || ext == "toml" || ext == "css" || ext == "scss") && k < n && chars[k] == ":"
+                let col: Color = commonKw.contains(ext == "sql" ? low : word) ? kwCol : (litKw.contains(word) ? tyCol : (isKey ? fnCol : (isCall ? fnCol : (word.first?.isUppercase == true ? tyCol : Ink.text))))
+                emit(word, col); i = j; continue
+            }
+            var j = i + 1; while j < n && !chars[j].isLetter && !chars[j].isNumber && !["_", "\"", "'", "`", "#", "/", "-", "@", "<"].contains(String(chars[j])) { j += 1 }
+            emit(String(chars[i..<j]), Ink.muted); i = j
+        }
+        return out
+    }
+    static func highlightNS(_ text: String, ext: String) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let baseFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        let ps = NSMutableParagraphStyle(); ps.lineSpacing = 4
+        let lines = text.components(separatedBy: "\n")
+        for (idx, ln) in lines.enumerated() {
+            let a = highlightLine(ln, ext: ext)
+            for run in a.runs {
+                let s = String(a[run.range].characters)
+                let col = NSColor(run.foregroundColor ?? Ink.text)
+                out.append(NSAttributedString(string: s, attributes: [.font: baseFont, .foregroundColor: col, .paragraphStyle: ps]))
+            }
+            if idx + 1 < lines.count { out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont, .paragraphStyle: ps])) }
+        }
+        return out
+    }
+}
+
 private struct FileViewerCodeView: NSViewRepresentable {
-    let text: String
+    let text: String; var ext: String = ""
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -723,14 +828,10 @@ private struct FileViewerCodeView: NSViewRepresentable {
 
     private func apply(_ tv: ReplyTextView) {
         tv.sourceText = text
-        let ps = NSMutableParagraphStyle()
-        ps.lineSpacing = 4
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
-            .foregroundColor: NSColor(Ink.text),
-            .paragraphStyle: ps,
-        ]
-        tv.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+        tv.textStorage?.setAttributedString(text.count <= 450_000 ? SyntaxHighlighter.highlightNS(text, ext: ext) : {
+            let ps = NSMutableParagraphStyle(); ps.lineSpacing = 4
+            return NSAttributedString(string: text, attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular), .foregroundColor: NSColor(Ink.text), .paragraphStyle: ps])
+        }())
     }
 }
 
@@ -896,7 +997,7 @@ private struct FileViewerImageView: View {
 }
 
 private struct FileViewerLinesView: View {
-    let text: String, path: String, query: String
+    let text: String, path: String, query: String; var ext: String = ""
     var highlightRange: ClosedRange<Int>? = nil, jumpTrigger = 0
     let onQuote: (String) -> Void
     @State private var hoveredLine: Int? = nil
@@ -916,7 +1017,7 @@ private struct FileViewerLinesView: View {
                         let lineNum = idx + 1, anchored = highlightRange?.contains(lineNum) == true, matched = !q.isEmpty && line.lowercased().contains(q), isHover = hoveredLine == lineNum
                         HStack(alignment: .top, spacing: 8) {
                             Text("\(lineNum)").font(mono(11).monospacedDigit()).foregroundStyle((anchored || matched) ? Ink.honey : Ink.faint).frame(width: 40, alignment: .trailing)
-                            Text(line.isEmpty ? " " : line).font(mono(12)).foregroundStyle(Ink.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            Text(SyntaxHighlighter.highlightLine(line, ext: ext)).font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                             if isHover {
                                 Button("Quote") { onQuote("> `\(path):\(lineNum)` \(line.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))") }
                                     .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
@@ -989,181 +1090,105 @@ struct FileViewerContentView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: embedded ? 6 : 10) {
+        let crumbs = breadcrumbSegments, dirPrefix = crumbs.count > 1 ? crumbs.dropLast().joined(separator: "/") + "/" : ""
+        let dc = model.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (0, 0) : ChatEntry.diffCounts(fromDiff: model.diffText)
+        return HStack(spacing: embedded ? 6 : 8) {
             if !embedded { Spacer().frame(width: 58) }
-            if let onShowFilesList, embedded {
-                Button(action: onShowFilesList) {
-                    HStack(spacing: 4) { Image(systemName: "folder").font(.system(size: 11)); Text("Files").font(Ink.metaFont(.medium)) }
-                        .foregroundStyle(Ink.muted).padding(.horizontal, 7).frame(height: 24).background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Browse project files")
-            }
             if !model.history.isEmpty {
-                Button { model.goBack() } label: {
-                    Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 24, height: 24).background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Back")
+                Button { model.goBack() } label: { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Back")
             }
-            FileTypeIcon(path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, size: 14)
-            VStack(alignment: .leading, spacing: 1) {
-                let crumbs = breadcrumbSegments
-                if crumbs.count > 1 {
-                    HStack(spacing: 3) {
-                        ForEach(Array(crumbs.enumerated()), id: \.offset) { idx, seg in
-                            if idx > 0 { Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint.opacity(0.6)) }
-                            if idx == crumbs.count - 1 { Text(seg).font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle) }
-                            else if let onDir = onOpenBreadcrumbDir ?? onShowFilesList.map({ cb in { _ in cb() } }) {
-                                let dirPrefix = crumbs.prefix(idx + 1).filter { $0 != "…" }.joined(separator: "/")
-                                Button(seg) { onDir(dirPrefix) }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
-                            }
-                            else { Text(seg).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
-                        }
-                    }.help(model.resolvedPath)
-                } else {
-                    Text(model.displayName.isEmpty ? "File" : model.displayName).font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle).help(model.resolvedPath)
-                }
-                let metaParts = [model.fileSize > 0 ? FileViewerTarget.formatBytes(model.fileSize) : "", model.sourceLabel, crumbs.count <= 1 ? model.resolvedPath : ""].filter { !$0.isEmpty }
-                if !metaParts.isEmpty { Text(metaParts.joined(separator: ", ")).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle).help(model.resolvedPath) }
-            }
+            HStack(spacing: 4) {
+                if !dirPrefix.isEmpty { Text(dirPrefix).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.head) }
+                FileTypeIcon(path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, size: 13)
+                Text(model.displayName.isEmpty ? "File" : model.displayName).font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                if dc.0 > 0 { Text("+\(dc.0)").font(mono(11)).foregroundStyle(Ink.good).fixedSize() }
+                if dc.1 > 0 { Text("-\(dc.1)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
+            }.help(model.resolvedPath)
             Spacer(minLength: 4)
-            if model.kind == .markdown && !model.loading && model.error == nil {
-                HStack(spacing: 2) { segBtn("Rendered", on: !model.showRawMarkdown) { model.showRawMarkdown = false }; segBtn("Raw", on: model.showRawMarkdown) { model.showRawMarkdown = true } }.padding(2).background(Ink.bg, in: Capsule())
+            if !model.loading && model.error == nil && ([.markdown, .code, .text].contains(model.kind) || model.showDiff || !model.diffText.isEmpty) {
+                HStack(spacing: 2) {
+                    segBtn("Diff", on: model.showDiff) { model.showDiff = true; model.loadDiffIfNeeded(projectSlug: projectSlug ?? model.target?.projectSlug, baseDir: model.target?.baseDir) }
+                    segBtn("Full file", on: !model.showDiff) { model.showDiff = false }
+                }.padding(2).background(Ink.bg, in: Capsule())
             }
-            if canSearch {
-                Button { showFind.toggle(); if !showFind { findQuery = "" } } label: {
-                    Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .medium)).foregroundStyle(showFind ? Ink.honey : Ink.muted).frame(width: 26, height: 26)
-                        .background(showFind ? Ink.honeyBg : Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(showFind ? Ink.honey.opacity(0.45) : Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Find in file or :line")
-            }
-            if model.localURL != nil {
-                Button { model.revealInFinder() } label: {
-                    Image(systemName: "folder").font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 26, height: 26)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Reveal in Finder")
-            }
-            if model.localURL != nil || model.remoteRawURL != nil {
-                Button { model.openInEditor() } label: {
-                    Image(systemName: "arrow.up.forward.app").font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 26, height: 26)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().disabled(model.openingExternal).help("Open in Editor")
-            }
-            if !model.content.isEmpty { headerBtn(model.copied ? "Copied" : "Copy") { model.copyContent() } }
             OverflowMenuButton(help: "File actions") { close in
-                if !model.resolvedPath.isEmpty { DarkPopoverRow(title: "Copy path", icon: "doc.on.doc") { model.copyPath(); close() } }
                 if model.localURL != nil { DarkPopoverRow(title: "Reveal in Finder", icon: "folder") { model.revealInFinder(); close() } }
-                if model.localURL != nil || model.remoteRawURL != nil {
-                    DarkPopoverRow(title: model.openingExternal ? "Opening…" : "Open in Editor", icon: "arrow.up.forward.app", disabled: model.openingExternal) { model.openInEditor(); close() }
-                    DarkPopoverRow(title: "Open in Default App", icon: "arrow.up.right.square", disabled: model.openingExternal) { model.openInExternalApp(); close() }
-                }
+                if model.localURL != nil || model.remoteRawURL != nil { DarkPopoverRow(title: model.openingExternal ? "Opening…" : "Open in Editor", icon: "arrow.up.forward.app", disabled: model.openingExternal) { model.openInEditor(); close() } }
+                if !model.resolvedPath.isEmpty { DarkPopoverRow(title: "Copy path", icon: "doc.on.doc") { model.copyPath(); close() } }
+                if model.localURL != nil || model.remoteRawURL != nil || !model.content.isEmpty { DarkPopoverRow(title: "Download", icon: "arrow.down.circle") { model.downloadFile(); close() } }
+                if let onShowFilesList { DarkPopoverRow(title: "Project files", icon: "folder.badge.gearshape") { onShowFilesList(); close() } }
+                if canSearch { DarkPopoverRow(title: "Jump to line", icon: "number") { model.showDiff = false; showFind = true; if findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { findQuery = ":" }; close() } }
+                if model.kind == .markdown && !model.showDiff && !model.loading && model.error == nil { DarkPopoverRow(title: model.showRawMarkdown ? "Show rendered Markdown" : "Show raw Markdown", icon: "doc.plaintext") { model.showRawMarkdown.toggle(); close() } }
+                if !model.content.isEmpty { DarkPopoverRow(title: model.copied ? "Copied" : "Copy contents", icon: "doc.on.clipboard") { model.copyContent(); close() } }
+                if model.localURL != nil || model.remoteRawURL != nil { DarkPopoverRow(title: "Open in Default App", icon: "arrow.up.right.square", disabled: model.openingExternal) { model.openInExternalApp(); close() } }
             }
             if !embedded {
-                Button("Esc", action: onClose).buttonStyle(HandPlain()).handCursor().font(mono(12)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 26)
+                Button("Esc", action: onClose).buttonStyle(HandPlain()).handCursor().font(mono(12)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24)
                     .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line)).help("Close file viewer (Esc)")
             }
-        }.padding(.horizontal, embedded ? 12 : 16).padding(.vertical, embedded ? 8 : 10).background(Ink.card)
+        }.padding(.horizontal, embedded ? 12 : 16).padding(.vertical, embedded ? 7 : 9).background(Ink.card)
     }
 
     @ViewBuilder private var bodyArea: some View {
-        if model.loading {
-            VStack(spacing: 10) {
-                Spinner()
-                Text("Loading \(model.displayName)…")
-                    .font(Ink.metaFont)
-                    .foregroundStyle(Ink.faint)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        if model.showDiff {
+            if model.loadingDiff && model.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(spacing: 10) { Spinner(); Text("Loading diff…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !model.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let raw = model.diffText.trimmingCharacters(in: .whitespacesAndNewlines), norm = (raw.contains("diff --git ") || raw.contains("+++ ")) ? raw : "--- a/\(model.displayName)\n+++ b/\(model.displayName)\n\(raw)"
+                ScrollView { DiffOutcomeView(diff: norm, hideSingleFileHeader: true).padding(12) }.scrollIndicators(.never)
+            } else {
+                VStack(spacing: 10) { Text("No git diff available for \(model.displayName).").font(Ink.bodyFont).foregroundStyle(Ink.faint); Button("View full file") { model.showDiff = false }.buttonStyle(Pill()) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else if model.loading {
+            VStack(spacing: 10) { Spinner(); Text("Loading \(model.displayName)…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let err = model.error {
             VStack(spacing: 12) {
-                Image(systemName: "doc.questionmark")
-                    .font(.system(size: 24))
-                    .foregroundStyle(Ink.faint)
-                Text(err)
-                    .font(Ink.bodyFont(.medium))
-                    .foregroundStyle(Ink.text)
-                    .multilineTextAlignment(.center)
-                if !model.resolvedPath.isEmpty {
-                    Text(model.resolvedPath)
-                        .font(mono(12))
-                        .foregroundStyle(Ink.faint)
-                        .textSelection(.enabled)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                }
+                Image(systemName: "doc.questionmark").font(.system(size: 24)).foregroundStyle(Ink.faint)
+                Text(err).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).multilineTextAlignment(.center)
+                if !model.resolvedPath.isEmpty { Text(model.resolvedPath).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).multilineTextAlignment(.center).padding(.horizontal, 24) }
                 HStack(spacing: 8) {
                     Button("Retry") { model.reload() }.buttonStyle(Pill(primary: true))
-                    if !model.resolvedPath.isEmpty {
-                        Button(model.copied ? "Copied path" : "Copy path") { model.copyPath() }.buttonStyle(Pill())
-                    }
+                    if !model.resolvedPath.isEmpty { Button(model.copied ? "Copied path" : "Copy path") { model.copyPath() }.buttonStyle(Pill()) }
                 }
-            }
-            .padding(32)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: 0) {
                 if model.truncated {
                     HStack(spacing: 8) {
-                        Text("Showing first 1.5 MB of \(FileViewerTarget.formatBytes(model.fileSize)).")
-                            .font(Ink.metaFont)
-                            .foregroundStyle(Ink.muted)
-                        Spacer()
-                        if model.localURL != nil || model.remoteRawURL != nil {
-                            Button("Open full file") { model.openInExternalApp() }
-                                .buttonStyle(HandPlain()).handCursor()
-                                .font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                        }
-                    }
-                    .padding(.horizontal, 20).padding(.vertical, 7)
-                    .background(Ink.card)
-                    Hair()
+                        Text("Showing first 1.5 MB of \(FileViewerTarget.formatBytes(model.fileSize)).").font(Ink.metaFont).foregroundStyle(Ink.muted); Spacer()
+                        if model.localURL != nil || model.remoteRawURL != nil { Button("Open full file") { model.openInExternalApp() }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link) }
+                    }.padding(.horizontal, 20).padding(.vertical, 7).background(Ink.card); Hair()
                 }
                 switch model.kind {
                 case .markdown where !model.showRawMarkdown && findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeLineRange == nil:
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            RichOutcomeView(markdown: model.content, baseDir: model.parentDir, projectSlug: projectSlug ?? model.target?.projectSlug, onQuote: { sendQuote($0) }, onOpenLink: onOpenLink)
-                        }.padding(.horizontal, embedded ? 16 : 32).padding(.vertical, embedded ? 14 : 24)
-                        .frame(maxWidth: embedded ? .infinity : 780, alignment: .leading).frame(maxWidth: .infinity, alignment: embedded ? .leading : .center)
+                        VStack(alignment: .leading, spacing: 0) { RichOutcomeView(markdown: model.content, baseDir: model.parentDir, projectSlug: projectSlug ?? model.target?.projectSlug, onQuote: { sendQuote($0) }, onOpenLink: onOpenLink) }
+                            .padding(.horizontal, embedded ? 16 : 32).padding(.vertical, embedded ? 14 : 24)
+                            .frame(maxWidth: embedded ? .infinity : 780, alignment: .leading).frame(maxWidth: .infinity, alignment: embedded ? .leading : .center)
                     }.scrollIndicators(.never)
                 case .markdown, .code, .text:
                     let qActive = !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let fileExt = model.target?.ext.isEmpty == false ? model.target!.ext : ((model.resolvedPath as NSString).pathExtension.lowercased())
                     if qActive || activeLineRange != nil || model.content.count <= 120_000 {
-                        FileViewerLinesView(text: model.content, path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, query: findLineRange == nil ? findQuery : "", highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, onQuote: { sendQuote($0) })
-                    } else { FileViewerCodeView(text: model.content) }
-                case .pdf, .html:
-                    FileViewerWebView(localURL: model.localURL, remoteURL: model.remoteRawURL)
-                case .image:
-                    FileViewerImageView(localURL: model.localURL, remoteURL: model.remoteRawURL, name: model.displayName)
-                case .video:
-                    FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: false)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black)
+                        FileViewerLinesView(text: model.content, path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, onQuote: { sendQuote($0) })
+                    } else { FileViewerCodeView(text: model.content, ext: fileExt) }
+                case .pdf, .html: FileViewerWebView(localURL: model.localURL, remoteURL: model.remoteRawURL)
+                case .image: FileViewerImageView(localURL: model.localURL, remoteURL: model.remoteRawURL, name: model.displayName)
+                case .video: FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: false).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
                 case .audio:
                     VStack(spacing: 16) {
-                        Image(systemName: "waveform").font(.system(size: 28)).foregroundStyle(Ink.honey)
-                        Text(model.displayName).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1)
-                        FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: true)
-                            .frame(height: 44)
-                            .padding(.horizontal, 16)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Image(systemName: "waveform").font(.system(size: 28)).foregroundStyle(Ink.honey); Text(model.displayName).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1)
+                        FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: true).frame(height: 44).padding(.horizontal, 16)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .binary:
                     VStack(spacing: 12) {
-                        Image(systemName: "doc")
-                            .font(.system(size: 28))
-                            .foregroundStyle(Ink.faint)
-                        Text(model.displayName)
-                            .font(Ink.subheadFont)
-                            .foregroundStyle(Ink.text)
-                        Text("Binary file (\(FileViewerTarget.formatBytes(model.fileSize)))")
-                            .font(Ink.metaFont)
-                            .foregroundStyle(Ink.faint)
+                        Image(systemName: "doc").font(.system(size: 28)).foregroundStyle(Ink.faint); Text(model.displayName).font(Ink.subheadFont).foregroundStyle(Ink.text)
+                        Text("Binary file (\(FileViewerTarget.formatBytes(model.fileSize)))").font(Ink.metaFont).foregroundStyle(Ink.faint)
                         HStack(spacing: 8) {
-                            if model.localURL != nil || model.remoteRawURL != nil {
-                                Button("Open in App") { model.openInExternalApp() }.buttonStyle(Pill(primary: true))
-                            }
-                            if model.localURL != nil {
-                                Button("Reveal in Finder") { model.revealInFinder() }.buttonStyle(Pill())
-                            }
+                            if model.localURL != nil || model.remoteRawURL != nil { Button("Open in App") { model.openInExternalApp() }.buttonStyle(Pill(primary: true)) }
+                            if model.localURL != nil { Button("Reveal in Finder") { model.revealInFinder() }.buttonStyle(Pill()) }
                         }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -1177,18 +1202,6 @@ struct FileViewerContentView: View {
                 .padding(.horizontal, 10)
                 .frame(height: 22)
                 .background(on ? Ink.on : Color.clear, in: Capsule())
-        }.buttonStyle(HandPlain()).handCursor()
-    }
-
-    private func headerBtn(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(Ink.metaFont(.medium))
-                .foregroundStyle(Ink.muted)
-                .padding(.horizontal, 9)
-                .frame(height: 26)
-                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
         }.buttonStyle(HandPlain()).handCursor()
     }
 }

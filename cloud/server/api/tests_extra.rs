@@ -953,6 +953,56 @@ fn prompt_timeline_surfaces_lead_replies_followup_links_images_real_senders_and_
     let steps = tr2["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 2, "expected 2 coalesced steps, got: {steps:?}");
     assert_eq!((s(&steps[0]["label"]).as_str(), s(&steps[0]["status"]).as_str(), s(&steps[0]["output"]).as_str()), ("Edit timeline.rs", "done", "updated"));
-    assert_eq!((s(&steps[1]["label"]).as_str(), s(&steps[1]["status"]).as_str(), s(&steps[1]["output"]).as_str()), ("cargo test timeline", "done", "pass"));
+    assert_eq!((steps[1]["label"].as_str(), steps[1]["status"].as_str(), steps[1]["output"].as_str()), (Some("cargo test timeline"), Some("done"), Some("pass")));
+    std::fs::remove_dir_all(state_dir).ok();
+}
+
+#[test]
+fn edit_diffs_file_preview_diff_and_dropped_prereq_suppression() {
+    let (hive, state_dir) = test_hive("edit-diff-4687", false);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get = |path: &str, q: &[(&str, &str)]| -> Value {
+        let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200, "GET {path}: {}", String::from_utf8_lossy(&r.body)); serde_json::from_slice(&r.body).unwrap()
+    };
+    let repo_dir = state_dir.join("repo"); std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").args(a).current_dir(&repo_dir).status().unwrap().success());
+    git(&["init", "-q"]); git(&["config", "user.email", "t@example.com"]); git(&["config", "user.name", "Test"]);
+    let app_rs = repo_dir.join("src/app.rs"); std::fs::write(&app_rs, "fn main() {\n    println!(\"v1\");\n}\n").unwrap();
+    git(&["add", "src/app.rs"]); git(&["commit", "-qm", "init"]);
+    std::fs::write(&app_rs, "fn main() {\n    println!(\"v2\");\n    println!(\"extra\");\n}\n").unwrap();
+    let mut sp = crate::hive::runner::StreamParser::default();
+    let evs = sp.parse(&json!({"event":"step_update","step_update":{"step_id":"s-e1","step_type":"TOOL","state":"DONE","tool_info":{"name":"replace_file_content","parameters":{"TargetFile":"src/lib.rs","TargetContent":"let a = 1;","ReplacementContent":"let a = 2;\nlet b = 3;"},"output":"ok"}}}));
+    let fj: Value = evs.iter().find_map(|e| match e { crate::hive::runner::Ev::Log("files", raw) => serde_json::from_str(raw).ok(), _ => None }).unwrap();
+    assert_eq!((s(&fj["file_path"]).as_str(), fj["added"].as_i64(), fj["removed"].as_i64()), ("src/lib.rs", Some(2), Some(1)));
+    assert!(s(&fj["diff"]).contains("-let a = 1;") && s(&fj["diff"]).contains("+let b = 3;"));
+    let nb_evs = sp.parse(&json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"nb-1","name":"NotebookEdit","input":{"notebook_path":"nb.ipynb","old_string":"x = 1","new_source":"x = 2"}}]}}));
+    let nbj: Value = nb_evs.iter().find_map(|e| match e { crate::hive::runner::Ev::Log("files", raw) => serde_json::from_str(raw).ok(), _ => None }).unwrap();
+    assert_eq!((s(&nbj["file_path"]).as_str(), nbj["added"].as_i64(), nbj["removed"].as_i64()), ("nb.ipynb", Some(1), Some(1)));
+    let ts = now();
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('diff-proj','DiffProj',?,'mac',?)", args!(repo_dir.to_string_lossy().to_string(), ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','DiffLead','working',?,?)", args!(ts, ts));
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Edit app.rs',?,'done')", args!(ts - 5_000, json!({"project":"diff-proj","folder":repo_dir.to_string_lossy()}).to_string()));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'diff-proj','Edit app.rs','Edit app.rs','working',?,'checklist',?,?)", args!(rid, aid, ts - 4_000, ts));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'files','Updated src/app.rs'),(?,?,?,?,'tool-item',?)", args!(ts - 3_000, aid, tid, rid, ts - 2_000, aid, tid, rid, json!({"call_id":"c-ed","tool":"edit_file","status":"completed","arguments":{"Path":"src/other.rs","Target":"old_line","Replacement":"new_line_1\nnew_line_2"}}).to_string()));
+    let tr = get(&format!("/api/prompts/req:{rid}/trace"), &[]); let tr_steps = tr["steps"].as_array().unwrap();
+    let app_step = tr_steps.iter().find(|st| s(&st["file_path"]) == "src/app.rs").unwrap();
+    let other_step = tr_steps.iter().find(|st| s(&st["file_path"]) == "src/other.rs").unwrap();
+    assert_eq!((app_step["added"].as_i64(), app_step["removed"].as_i64(), other_step["added"].as_i64(), other_step["removed"].as_i64()), (Some(2), Some(1), Some(2), Some(1)));
+    assert!(s(&app_step["diff"]).contains("+    println!(\"v2\");") && s(&other_step["diff"]).contains("-old_line") && s(&other_step["diff"]).contains("+new_line_2"));
+    assert!(get(&format!("/api/tasks/{tid}/outcome"), &[])["steps"].as_array().unwrap().iter().any(|st| s(&st["file_path"]) == "src/app.rs" && st["added"].as_i64() == Some(2) && s(&st["diff"]).contains("+    println!(\"extra\");")));
+    let fp_res = get("/api/file-preview", &[("path", &app_rs.to_string_lossy()), ("diff", "1")]);
+    assert_eq!((fp_res["added"].as_i64(), fp_res["removed"].as_i64()), (Some(2), Some(1)));
+    assert!(s(&fp_res["diff"]).contains("-    println!(\"v1\");") && s(&fp_res["file_content"]).contains("println!(\"extra\")"));
+    git(&["add", "src/app.rs"]); git(&["commit", "-qm", "update app"]);
+    let fp_com = get("/api/file-preview", &[("path", "src/app.rs"), ("project", "diff-proj"), ("diff", "1")]);
+    assert_eq!((fp_com["added"].as_i64(), fp_com["removed"].as_i64(), s(&fp_com["file_content"]) == s(&fp_com["content"])), (Some(2), Some(1), true));
+    assert!(s(&fp_com["diff"]).contains("+    println!(\"v2\");"));
+    let drop_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(0,'diff-proj','Execute Deep Pass','q','[\"vm\"]','normal','dropped','direct',?,?)", args!(ts, ts));
+    for i in 0..6 { hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,at,updated) values(?,'diff-proj',?,'q','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?)", args!(rid, format!("Dependent {i}"), aid, drop_dep, ts, ts)); }
+    hive.tick();
+    assert_eq!((hive.db.all("select id from log where who='handoff' and agent_id=?", args!(aid)).len(), hive.db.all("select id from messages where kind='handoff' and to_agent=?", args!(aid)).len()), (0, 0));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'handoff','Dropped prerequisite (Execute Deep Pass) was automatically cleared from \"Task\" (#99) — reconcile autonomously'),(?,?,?,0,'owner','[from Lead]: Dropped prerequisite #12 was automatically cleared'),(?,?,?,0,'scheduler','Cleared dropped prerequisite(s) from #1 — reconcile autonomously')", args!(ts + 10, aid, tid, ts + 20, aid, tid, ts + 30, aid, tid));
+    assert!(get("/api/projects/diff-proj/timeline", &[])["prompts"].as_array().unwrap().iter().all(|p| s(&p["who"]) == "owner" && !s(&p["text"]).to_ascii_lowercase().contains("dropped prerequisite")));
     std::fs::remove_dir_all(state_dir).ok();
 }

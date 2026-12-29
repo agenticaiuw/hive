@@ -827,23 +827,46 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         Ok(p) => p,
         Err(e) => return Res::err(400, &e),
     };
+    let want_raw = matches!(req.q("raw"), "1" | "true");
+    let want_download = matches!(req.q("download"), "1" | "true");
+    let want_diff = matches!(req.q("diff"), "1" | "true");
     let (resolved, resolved_path) = if is_absolute_target(&parsed.path) {
         if let Err((status, msg)) = check_security(&parsed.path) {
             return err_with_path(status, msg, &parsed.path);
         }
         match resolve_file(hive, &parsed.path) {
             Ok(r) => (r, parsed.path.clone()),
-            Err(res) => return res,
+            Err(res) => {
+                if want_diff && !parsed.path.starts_with("/api/files/") {
+                    if let Some((diff, added, removed)) = crate::db::catchup_view::git_diff_for_file(None, &parsed.path, None) {
+                        let name = file_name_of(&parsed.path);
+                        let ext = ext_of(&name);
+                        let (_, lang) = classify_ext(&ext).or_else(|| classify_ext(&name)).unwrap_or(("text", "text"));
+                        return Res::json(&json!({"ok":true,"path":parsed.path,"name":name,"ext":ext,"size":0,"source":"git","kind":"text","language":lang,"anchor":parsed.anchor,"content":null,"file_content":null,"truncated":false,"deleted":true,"diff":diff,"added":added,"removed":removed,"raw_url":format!("/api/file-preview?path={}&raw=1",url_encode(&parsed.path))}));
+                    }
+                }
+                return res;
+            }
         }
     } else {
         match resolve_relative_file(hive, &parsed.path, base_dir, project) {
             Ok(pair) => pair,
-            Err(res) => return res,
+            Err(res) => {
+                if want_diff {
+                    let bd = (!base_dir.is_empty()).then(|| expand_local_path(base_dir)).filter(|d| d.is_dir())
+                        .or_else(|| (!project.is_empty()).then(|| hive.project_dir(project).ok()).flatten().filter(|d| d.is_dir()))
+                        .or_else(|| project.eq_ignore_ascii_case("hive").then(|| hive.repo.clone()).flatten());
+                    if let Some((diff, added, removed)) = crate::db::catchup_view::git_diff_for_file(bd.as_deref(), &parsed.path, None) {
+                        let name = file_name_of(&parsed.path);
+                        let ext = ext_of(&name);
+                        let (_, lang) = classify_ext(&ext).or_else(|| classify_ext(&name)).unwrap_or(("text", "text"));
+                        return Res::json(&json!({"ok":true,"path":parsed.path,"name":name,"ext":ext,"size":0,"source":"git","kind":"text","language":lang,"anchor":parsed.anchor,"content":null,"file_content":null,"truncated":false,"deleted":true,"diff":diff,"added":added,"removed":removed,"raw_url":format!("/api/file-preview?path={}&raw=1",url_encode(&parsed.path))}));
+                    }
+                }
+                return res;
+            }
         }
     };
-
-    let want_raw = matches!(req.q("raw"), "1" | "true");
-    let want_download = matches!(req.q("download"), "1" | "true");
 
     if want_raw {
         let disp_kind = if want_download { "attachment" } else { "inline" };
@@ -884,6 +907,7 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         return if res.status == 416 { res } else { res.header("X-Content-Type-Options", "nosniff") };
     }
 
+    let disk_for_diff = match &resolved { ResolvedFile::Local { disk_path, .. } => Some(disk_path.clone()), ResolvedFile::Remote { .. } => None };
     let (name, source) = match &resolved {
         ResolvedFile::Local { name, source, .. } => (name.clone(), (*source).to_string()),
         ResolvedFile::Remote { name, source, .. } => (name.clone(), source.clone()),
@@ -944,7 +968,7 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
     };
 
     let raw_url = format!("/api/file-preview?path={}&raw=1", url_encode(&resolved_path));
-    Res::json(&json!({
+    let mut payload = json!({
         "ok": true,
         "path": resolved_path,
         "name": name,
@@ -957,7 +981,17 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         "content": content,
         "truncated": truncated,
         "raw_url": raw_url,
-    }))
+    });
+    if want_diff {
+        let (diff, added, removed) = disk_for_diff.as_deref()
+            .and_then(|dp| crate::db::catchup_view::git_diff_for_file(dp.parent(), &dp.to_string_lossy(), None))
+            .unwrap_or_default();
+        payload["diff"] = json!(diff);
+        payload["added"] = json!(added);
+        payload["removed"] = json!(removed);
+        payload["file_content"] = content.as_ref().map_or(Value::Null, |c| json!(c));
+    }
+    Res::json(&payload)
 }
 
 #[cfg(test)]

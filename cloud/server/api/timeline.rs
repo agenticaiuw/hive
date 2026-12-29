@@ -6,12 +6,12 @@ use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::PathBuf, process::{Command, Stdio}, time::{Duration, Instant}};
 
 const MAX_TERM: usize = 32 * 1024;
-const TASK_COLS: &str = "t.id, coalesce(t.request_id,0) as request_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.assignee,'agent') as assignee, coalesce(t.mode,'worker') as mode, case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')='checklist' then 'open' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' then 'idle' else t.status end as status, coalesce(t.agent_id,0) as agent_id, coalesce(a.role,'') as agent_role, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread, coalesce(a.model,'') as agent_model, coalesce(a.effort,'') as agent_effort, coalesce(t.outcome,'') as outcome, coalesce(t.progress,'') as progress, coalesce(t.at,0) as at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0) as parent_task_id, coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from, coalesce((select json_extract(r.context,'$.target_tasks') from requests r where r.id=t.request_id), '') as target_tasks";
+const TASK_COLS: &str = "t.id, coalesce(t.request_id,0) as request_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.assignee,'agent') as assignee, coalesce(t.mode,'worker') as mode, case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')='checklist' then 'open' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' then 'idle' else t.status end as status, coalesce(t.agent_id,0) as agent_id, coalesce(a.role,'') as agent_role, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread, coalesce(a.model,'') as agent_model, coalesce(a.effort,'') as agent_effort, coalesce(t.outcome,'') as outcome, coalesce(t.progress,'') as progress, coalesce(t.at,0) as at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0) as parent_task_id, coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from, coalesce((select json_extract(r.context,'$.target_tasks') from requests r where r.id=t.request_id), '') as target_tasks, coalesce((select cast(json_extract(r.context,'$.backing_task_id') as integer) from requests r where r.id=t.request_id), 0) as backing_task_id";
 const REQ_COLS: &str = "id, at, coalesce(node,'') as node, coalesce(agent,'') as agent, coalesce(text,'') as text, coalesce(context,'{}') as context, coalesce(status,'') as status";
-struct Scope { project: String, task_id: i64, all_tasks: Vec<Value>, derived: Vec<Value>, child_subs: Vec<Value>, requests: Vec<Value>, logs: Vec<Value>, proj_titles: HashMap<String, String> }
+struct Scope { project: String, project_dir: Option<PathBuf>, task_id: i64, all_tasks: Vec<Value>, derived: Vec<Value>, child_subs: Vec<Value>, requests: Vec<Value>, logs: Vec<Value>, proj_titles: HashMap<String, String> }
 struct Prompt { id: String, num_id: i64, at: i64, text: String, clean_key: String, who: &'static str, sender_name: String, sender_project: String, sender_task_id: i64, followup_task_id: i64, followup_task_title: String, attachments: Vec<Value>, request_id: i64, anchor_log_id: i64, anchor_task_id: i64, derived: Vec<usize>, replies: Vec<(i64, i64, String)> }
 #[derive(Default)]
-struct Trace { thinking: Vec<(i64, String, i64)>, steps: Vec<Value>, step_idx: HashMap<String, usize>, sub_ord: Vec<String>, sub_map: HashMap<String, Value> }
+struct Trace { thinking: Vec<(i64, String, i64)>, steps: Vec<Value>, step_idx: HashMap<String, usize>, sub_ord: Vec<String>, sub_map: HashMap<String, Value>, git_cache: HashMap<String, Option<(String, usize, usize)>> }
 fn parse_prompt_id(raw: &str) -> (Option<&str>, i64) {
     let t = raw.trim().strip_prefix("syn:").unwrap_or(raw.trim());
     if let Some((k, rest)) = t.rsplit_once(':') { return (match k { "req" | "log" | "task" | "ext" => Some(k), "t" => Some("task"), _ => None }, rest.parse::<i64>().unwrap_or(0)); }
@@ -217,15 +217,32 @@ fn finish_scope(hive: &Hive, project: String, task_id: i64, agent_id: i64, all_t
     let mut logs: Vec<Value> = lmap.into_values().collect();
     logs.sort_by_key(|r| (r["at"].as_i64().unwrap_or(0), r["id"].as_i64().unwrap_or(0)));
     let proj_titles = hive.db.all("select slug, coalesce(title,'') as title from projects", &[]).into_iter().map(|r| (s(&r["slug"]).to_ascii_lowercase(), s(&r["title"]))).collect();
-    Scope { project, task_id, all_tasks, derived, child_subs, requests, logs, proj_titles }
+    let (_, _, stored_dir) = project_lead::project_aliases(hive, &project);
+    let project_dir = (!stored_dir.is_empty()).then(|| PathBuf::from(&stored_dir)).filter(|d| d.is_dir())
+        .or_else(|| hive.project_dir(&project).ok().filter(|d| d.is_dir()))
+        .or_else(|| project.eq_ignore_ascii_case("hive").then(|| hive.repo.as_deref().filter(|r| r.is_dir()).map(PathBuf::from)).flatten());
+    Scope { project, project_dir, task_id, all_tasks, derived, child_subs, requests, logs, proj_titles }
 }
 fn is_internal_req(r: &Value) -> bool {
     let n = s(&r["node"]).trim().to_ascii_lowercase();
-    if n.starts_with("monitor:") || n.starts_with("vitals") || n.starts_with("worker:") || matches!(n.as_str(), "monitor" | "system" | "manager" | "cron") { return true; }
+    if n.starts_with("monitor:") || n.starts_with("vitals") || n.starts_with("worker:") || n.starts_with("scheduler") || matches!(n.as_str(), "monitor" | "system" | "manager" | "cron" | "scheduler" | "scheduler_notice") { return true; }
     let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or(json!({}));
-    ctx["parent_task_id"].as_i64().unwrap_or(0) > 0 || ctx["monitor_task"].as_i64().unwrap_or(0) > 0 || !s(&ctx["handoff_from"]).trim().is_empty()
+    ctx["parent_task_id"].as_i64().unwrap_or(0) > 0 || ctx["monitor_task"].as_i64().unwrap_or(0) > 0 || !s(&ctx["handoff_from"]).trim().is_empty() || ctx["internal"] == true || matches!(s(&ctx["kind"]).as_str(), "scheduler_notice" | "scheduler" | "internal")
 }
-fn is_chatter(low: &str) -> bool { ["routed to lead agent", "from hive ", "from hive-dependency", "from orchestrator", "ambient manager advisory:", "dropped prerequisite ", "session went idle with unfinished actionable tasks", "[handoff] dropped prerequisite "].iter().any(|p| low.starts_with(p)) || (low.contains("was automatically cleared from") && low.contains("reconcile autonomously")) }
+fn is_internal_who(who: &str) -> bool {
+    let w = who.trim().to_ascii_lowercase();
+    w == "orchestrator" || w == "scheduler" || w.starts_with("scheduler") || matches!(w.as_str(), "hive" | "hive-dependency" | "vitals" | "system")
+}
+fn is_chatter(low: &str) -> bool {
+    if low.trim_start().starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(low) {
+            if v["internal"] == true || matches!(s(&v["kind"]).as_str(), "scheduler_notice" | "scheduler" | "internal") { return true; }
+        }
+    }
+    ["routed to lead agent", "from hive ", "from hive-dependency", "from orchestrator", "from scheduler", "scheduler_notice", "ambient manager advisory:", "dropped prerequisite ", "session went idle with unfinished actionable tasks", "[handoff] dropped prerequisite ", "[scheduler]"].iter().any(|p| low.starts_with(p))
+        || (low.contains("dropped prerequisite") && low.contains("automatically cleared"))
+        || (low.contains("was automatically cleared from") && low.contains("reconcile autonomously"))
+}
 fn resolve_sender(hive: &Hive, sc: &Scope, stid: i64, fb: &str) -> (String, String, i64) {
     if stid > 0 {
         if let Some(st) = hive.db.get("select coalesce(t.project,'') as p, coalesce(t.title,'') as t, coalesce(a.role,'') as r, coalesce(a.name,'') as an from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(stid)) {
@@ -240,7 +257,8 @@ fn resolve_sender(hive: &Hive, sc: &Scope, stid: i64, fb: &str) -> (String, Stri
 }
 fn parse_from_prefix(hive: &Hive, sc: &Scope, raw: &str) -> Option<(String, String, i64, String)> {
     let (who, body) = raw.trim().strip_prefix("[from ")?.split_once("]:")?;
-    let (w, b) = (who.trim(), body.trim().to_string()); if w.is_empty() { return None; }
+    let (w, b) = (who.trim(), body.trim().to_string());
+    if w.is_empty() || is_internal_who(w) || is_chatter(&b.to_ascii_lowercase()) { return None; }
     if let Some(r) = hive.db.get("select t.id, coalesce(t.project,'') as p, coalesce(t.title,'') as title from agents a join tasks t on t.agent_id=a.id where a.name=? or a.thread=? order by t.id desc limit 1", args!(w.to_string(), w.trim_start_matches("antigravity:").to_string())) {
         let (sn, sp, tid) = resolve_sender(hive, sc, r["id"].as_i64().unwrap_or(0), &s(&r["title"]));
         return Some((sn, if !sp.is_empty() { sp } else { project_lead::canonical_project_slug(hive, &s(&r["p"])) }, tid, b));
@@ -248,10 +266,10 @@ fn parse_from_prefix(hive: &Hive, sc: &Scope, raw: &str) -> Option<(String, Stri
     Some((if w.starts_with("antigravity:") { "Hive Session".into() } else { short(&strip_ids(w), 60) }, String::new(), 0, b))
 }
 fn parse_handoff(hive: &Hive, sc: &Scope, row: &Value) -> Option<(String, String, i64, String)> {
-    let (raw, low) = (s(&row["text"]).trim().to_string(), s(&row["text"]).trim().to_ascii_lowercase());
-    if raw.is_empty() || is_chatter(&low) { return None; }
+    let (who_raw, raw, low) = (s(&row["who"]), s(&row["text"]).trim().to_string(), s(&row["text"]).trim().to_ascii_lowercase());
+    if raw.is_empty() || is_internal_who(&who_raw) || is_chatter(&low) { return None; }
     if let Some(h) = parse_from_prefix(hive, sc, &raw) { return Some(h); }
-    let who = s(&row["who"]).trim().to_ascii_lowercase();
+    let who = who_raw.trim().to_ascii_lowercase();
     if who.starts_with("worker #") { let (sn, sp, tid) = resolve_sender(hive, sc, hash_id(who.trim_start_matches("worker ")).unwrap_or(0), ""); return Some((sn, sp, tid, raw)); }
     if who == "handoff" || low.starts_with("[handoff]") || low.starts_with("from worker #") {
         let bt = raw.strip_prefix("[handoff]").or_else(|| raw.strip_prefix("[Handoff]")).unwrap_or(&raw).trim();
@@ -319,7 +337,7 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
     }
     for row in &sc.logs {
         let (who, lid, at, tid, rid) = (s(&row["who"]), row["id"].as_i64().unwrap_or(0), row["at"].as_i64().unwrap_or(0), row["task_id"].as_i64().unwrap_or(0), row["request_id"].as_i64().unwrap_or(0));
-        if who.eq_ignore_ascii_case("orchestrator") { continue; }
+        if is_internal_who(&who) { continue; }
         if who == "owner" || who.starts_with("owner ") {
             let raw = s(&row["text"]).trim().to_string(); if raw.is_empty() || is_chatter(&raw.to_ascii_lowercase()) { continue; }
             let (pid, nid) = if rid > 0 { (format!("req:{rid}"), rid) } else { (format!("log:{lid}"), lid) };
@@ -388,7 +406,7 @@ fn is_bookkeeping_step(tool: &str, label: &str, text: &str) -> bool {
 }
 fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value) {
     let who = s(&row["who"]);
-    if who.eq_ignore_ascii_case("orchestrator") || who == "owner" || who.starts_with("owner ") || who == "agent" || who == "handoff" || who.starts_with("worker #") { return; }
+    if is_internal_who(&who) || who == "owner" || who.starts_with("owner ") || who == "agent" || who == "handoff" || who.starts_with("worker #") { return; }
     let (at, txt) = (row["at"].as_i64().unwrap_or(0), s(&row["text"]));
     if who == "thinking" { add_thinking(tr, at, txt, 0); return; }
     if who == "subagent" {
@@ -411,11 +429,12 @@ fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value) {
                 for ik in ["item_id", "call_id", "step_id", "id"] {
                     if let Some(v) = m.get(ik) { let sv = v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())).unwrap_or_default(); if !sv.trim().is_empty() { ext_id = sv; break; } }
                 }
-                for k in ["tool", "kind", "label", "path", "file", "file_path", "command", "output", "status", "added", "removed", "duration_ms", "changes"] { if let Some(v) = m.get(k) { obj[k] = v.clone(); } }
+                for k in ["tool", "kind", "label", "path", "file", "file_path", "command", "output", "status", "added", "removed", "diff", "duration_ms", "changes"] { if let Some(v) = m.get(k) { obj[k] = v.clone(); } }
             }
         }
         let (tl, lbl) = (s(&obj["tool"]), { let l = s(&obj["label"]); if !l.is_empty() { l } else { s(&obj["command"]) } });
         if is_bookkeeping_step(&tl, &lbl, &txt) { return; }
+        crate::db::catchup_view::enrich_step_edit_fields(sc.project_dir.as_deref(), &mut obj, &mut tr.git_cache);
         let lbl_key = norm(if !lbl.is_empty() { &lbl } else { &txt });
         let mut hit = (!ext_id.is_empty()).then(|| tr.step_idx.get(&format!("id:{ext_id}")).copied()).flatten();
         if hit.is_none() && !lbl_key.is_empty() {
@@ -508,8 +527,12 @@ fn render_timeline(hive: &Hive, sc: &Scope, limit: usize, before_at: i64) -> Val
     for ch in &sc.child_subs {
         if s(&ch["status"]) == "working" {
             let (cid, nm) = (ch["id"].as_i64().unwrap_or(0), { let t = clean_sub_name(&s(&ch["title"])); if !t.is_empty() { t } else { clean_sub_name(&s(&ch["agent_name"])) } });
-            if let Ok(arr) = serde_json::from_str::<Vec<i64>>(&s(&ch["target_tasks"])) { for tid in arr.into_iter().filter(|&n| n > 0) { sub_by_target.insert(tid, (cid.to_string(), nm.clone())); } }
-            if let Some(pid) = ch["parent_task_id"].as_i64().filter(|&n| n > 0) { sub_by_target.entry(pid).or_insert((cid.to_string(), nm)); }
+            let bt = ch["backing_task_id"].as_i64().unwrap_or(0);
+            let primary = if bt > 0 { Some(bt) } else {
+                serde_json::from_str::<Vec<i64>>(&s(&ch["target_tasks"])).ok().and_then(|arr| arr.into_iter().find(|&n| n > 0))
+                    .or_else(|| ch["parent_task_id"].as_i64().filter(|&n| n > 0))
+            };
+            if let Some(tid) = primary { sub_by_target.entry(tid).or_insert((cid.to_string(), nm)); }
         }
     }
     let prompts: Vec<Value> = slice.iter().map(|&i| {

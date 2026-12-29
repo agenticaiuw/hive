@@ -66,19 +66,24 @@ export function extractStepFileInfo(step) {
   return m && isFile(m[2]) ? { filePath: m[2].replace(/[.,;:)]+$/, ''), verb: m[1].toLowerCase() } : { filePath: '', verb: '' };
 }
 
+const countDiffLines = d => { let added = 0, removed = 0; for (const l of String(d || '').split('\n')) { if (l.startsWith('+') && !l.startsWith('+++')) added++; else if (l.startsWith('-') && !l.startsWith('---')) removed++; } return { added, removed }; };
+const EDIT_VERB_RE = /^(?:edit(?:ed)?|write|wrote|patch(?:ed)?|create[d]?|update[d]?|modif(?:y|ied))$/i;
 function normalizeStep(raw, idx) {
-  if (typeof raw === 'string') return { id: `s-${idx}`, label: raw.trim(), kind: 'tool', status: 'done', filePath: '', verb: '', added: 0, removed: 0, durationMs: 0, output: '', detail: '' };
+  if (typeof raw === 'string') return { id: `s-${idx}`, label: raw.trim(), kind: 'tool', status: 'done', filePath: '', verb: '', added: 0, removed: 0, diff: '', durationMs: 0, output: '', detail: '' };
   if (!raw || typeof raw !== 'object') return null;
   let parsed = null; if (typeof raw.text === 'string' && raw.text.trim().startsWith('{')) { try { parsed = JSON.parse(raw.text); } catch {} }
   const src = parsed && typeof parsed === 'object' ? { ...raw, ...parsed } : raw, args = src.arguments && typeof src.arguments === 'object' ? src.arguments : (src.args && typeof src.args === 'object' ? src.args : null);
   let cmd = String(src.command || args?.command || args?.CommandLine || '').trim(), output = String(src.output || '').trim();
   if (!cmd && src.who === 'command' && typeof src.text === 'string') { const lines = src.text.replace(/\r\n/g, '\n').split('\n'); cmd = lines[0].trim(); if (!output && lines.length > 1) output = lines.slice(1).join('\n').trim(); }
-  const tool = String(src.tool || src.name || src.kind || '').trim(), fi = extractStepFileInfo({ ...src, arguments: args });
+  const tool = String(src.tool || src.name || src.kind || '').trim(), fi = extractStepFileInfo({ ...src, arguments: args }), firstCh = Array.isArray(src.changes) && src.changes.length ? src.changes[0] : null;
+  const rawDiff = String(src.diff || firstCh?.diff || args?.diff || args?.patch || '').trim();
   const chAdd = Array.isArray(src.changes) ? src.changes.reduce((n, c) => n + Math.max(0, Number(c?.added || 0)), 0) : 0, chRem = Array.isArray(src.changes) ? src.changes.reduce((n, c) => n + Math.max(0, Number(c?.removed || 0)), 0) : 0;
+  let added = Math.max(0, Number(src.added || 0)) || chAdd, removed = Math.max(0, Number(src.removed || 0)) || chRem;
+  if (!added && !removed && rawDiff) ({ added, removed } = countDiffLines(rawDiff));
   const ln = Number(src.line || args?.line || args?.StartLine || 0), openTarget = fi.filePath && ln > 0 && !/#L\d+|:\d+$/.test(fi.filePath) ? `${fi.filePath}#L${ln}` : fi.filePath;
   const label = String(src.label || (cmd ? `exec ${cmd}` : (fi.filePath ? `${fi.verb} ${fi.filePath}` : (tool && args ? `${tool} ${JSON.stringify(args)}` : (src.text || tool || 'Step'))))).trim();
   if (!label || /^(?:end_turn|__end__|ui|set_view_state)$/i.test(tool)) return null;
-  return { id: String(src.id || `s-${idx}`), label, kind: cmd ? 'cmd' : (fi.filePath ? 'file' : (tool || 'tool')), status: String(src.status || (src.who === 'error' ? 'error' : (src.running ? 'working' : 'done'))).toLowerCase(), filePath: openTarget, verb: fi.verb, added: Math.max(0, Number(src.added || 0)) || chAdd, removed: Math.max(0, Number(src.removed || 0)) || chRem, durationMs: Math.max(0, Number(src.duration_ms || src.durationMs || 0)), output, detail: String(src.detail || '').trim() };
+  return { id: String(src.id || `s-${idx}`), label, kind: cmd ? 'cmd' : (fi.filePath ? 'file' : (tool || 'tool')), status: String(src.status || (src.who === 'error' ? 'error' : (src.running ? 'working' : 'done'))).toLowerCase(), filePath: openTarget, verb: fi.verb, added, removed, diff: rawDiff, durationMs: Math.max(0, Number(src.duration_ms || src.durationMs || 0)), output, detail: String(src.detail || '').trim() };
 }
 
 export function normalizePromptTrace(raw = {}) {
@@ -117,22 +122,17 @@ export const normalizeTimelineData = (raw, fallbackTasks = [], fallbackSubs = []
   return { hasMore: hasServer && Boolean(raw.has_more), nextBeforeAt: hasServer ? Number(raw.next_before_at || 0) : 0, prompts: merged, synthesized: !hasServer };
 };
 
-export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks = [], subagents = [], projects = [], fallbackLogs = [], optimisticPrompts = [], projectSlug = '', expandedTraces = null, expandedSteps = null, traceCache = null, loading = false, loadingOlder = false, now = Date.now(), renderMd = null, esc }) {
+export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks = [], subagents = [], projects = [], fallbackLogs = [], optimisticPrompts = [], projectSlug = '', expandedTraces = null, expandedSteps = null, expandedReplies = null, traceCache = null, loading = false, loadingOlder = false, now = Date.now(), renderMd = null, esc }) {
   const pool = allTasks.length ? allTasks : tasks, ctx = { allTasks: pool, subagents, projects }, data = normalizeTimelineData(timeline, tasks, subagents, fallbackLogs, ctx, optimisticPrompts);
   if (loading && !data.prompts.length) return '<div class="v5-flat-empty"><span class="v5-muted">Loading prompts…</span></div>';
   if (!data.prompts.length) return '<div class="v5-flat-empty"><span class="v5-muted">No prompts in this session yet.</span></div>';
-  const byId = new Map(pool.filter(Boolean).map(t => [Number(t.id), t]));
-  const findTaskByTitle = title => {
-    const target = cleanLabel(title).toLowerCase();
-    if (!target) return null;
-    return pool.find(t => t && t.status !== 'dropped' && cleanLabel(t.title || t.session_title || '').toLowerCase() === target) || null;
-  };
+  const byId = new Map(pool.filter(Boolean).map(t => [Number(t.id), t])), claimedTimelineSubs = new Set(), findTaskByTitle = title => { const target = cleanLabel(title).toLowerCase(); return target ? (pool.find(t => t && t.status !== 'dropped' && cleanLabel(t.title || t.session_title || '').toLowerCase() === target) || null) : null; };
   const loadMoreHtml = data.hasMore ? `<div class="v5-load-older-wrap"><button type="button" class="v5-qbtn" data-v5-tl-more="1"${loadingOlder ? ' disabled' : ''}>${loadingOlder ? 'Loading earlier prompts…' : 'Load earlier prompts'}</button></div>` : '';
   const groupsHtml = data.prompts.map(p => {
     const pid = String(p.id || ''), isCross = Boolean((p.who && p.who !== 'owner') || p.sender_name || p.sender_project || Number(p.sender_task_id || 0) > 0), senderAttrs = `data-v5-tl-sender-proj="${esc(p.sender_project || '')}" data-v5-tl-sender-task="${Number(p.sender_task_id || 0)}"`;
     const senderLabel = cleanLabel(p.sender_name || '') || (p.sender_project ? `${cleanLabel(p.sender_project)} Lead` : 'Lead Agent');
     const timeHtml = p._optimistic ? '<span class="v5-tl-sending">Sending…</span>' : `<span class="v5-meta">${esc(ago(now, p.at, isCross ? '' : ' ago'))}</span>`;
-    const headHtml = isCross ? `<div class="v5-tl-head"><span class="v5-tl-sender-wrap">${MAIL_IC}<span>Message from</span><button type="button" class="v5-tl-sender-btn" ${senderAttrs}>${esc(senderLabel)}</button></span><span class="v5-acts" style="flex:none">${timeHtml}<button type="button" class="v5-qbtn v5-sub-ibtn" ${senderAttrs}>Open agent ${CHEV_R}</button></span></div>` : `<div class="v5-tl-head"><span class="v5-tl-who">You</span>${timeHtml}</div>`;
+    const headHtml = isCross ? `<div class="v5-tl-head"><span class="v5-tl-sender-wrap">${MAIL_IC}<span>Message from</span><button type="button" class="v5-tl-sender-btn" ${senderAttrs}>${esc(senderLabel)}</button></span>${timeHtml}</div>` : `<div class="v5-tl-head"><span class="v5-tl-who">You</span>${timeHtml}</div>`;
     const parsed = parsePromptContent(p.text || '', p.attachments || []);
     let fuId = Number(p.followup_task_id || 0), fuTitle = cleanLabel(p.followup_task_title || parsed.fuTitle || '');
     if (!fuId && fuTitle) fuId = Number(findTaskByTitle(fuTitle)?.id || 0);
@@ -142,13 +142,14 @@ export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks
     const attsHtml = renderAttachmentsHtml(parsed.atts, esc);
     const pTasks = Array.isArray(p.tasks) ? p.tasks : [];
     const tasksHtml = pTasks.length ? `<div class="v5-tl-tasks">${pTasks.map(pt => {
-      const live = byId.get(Number(pt.id)) || pt, merged = { ...pt, ...live, active_subagent_id: pt.active_subagent_id || '', active_subagent_name: pt.active_subagent_name || '' };
-      const isDone = isTaskDone(merged), isUnread = isDone ? (live.reviewed_at !== undefined ? isTaskUnreadDone(live) : Boolean(pt.unread)) : false, isRead = isDone && !isUnread;
-      const hasSubWork = Boolean(pt.active_subagent_id) || isTaskInProgress(merged, ctx), lead = hasSubWork ? statusIconHtml('running') : (isDone ? statusIconHtml(isUnread ? 'unreadDone' : 'readDone') : taskStatusIconHtml(merged, ctx));
+      const live = byId.get(Number(pt.id)) || pt, merged = { ...pt, ...live, active_subagent_id: pt.active_subagent_id || '', active_subagent_name: pt.active_subagent_name || '' }, isDone = isTaskDone(merged), isUnread = isDone ? (live.reviewed_at !== undefined ? isTaskUnreadDone(live) : Boolean(pt.unread)) : false, isRead = isDone && !isUnread;
+      const ptSubKey = String(pt.active_subagent_id || '').trim(), canClaimSub = Boolean(ptSubKey && !isDone && !claimedTimelineSubs.has(ptSubKey) && (!(subagents || []).length || subagents.some(s => String(s?.id || '') === ptSubKey && isSubWorking(s)))); if (canClaimSub) claimedTimelineSubs.add(ptSubKey);
+      const hasSubWork = canClaimSub || isTaskInProgress(merged, ctx), lead = hasSubWork ? statusIconHtml('running') : (isDone ? statusIconHtml(isUnread ? 'unreadDone' : 'readDone') : taskStatusIconHtml(merged, ctx));
       const dur = formatTaskDurationCompact(merged, now, ctx), durHtml = dur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(dur)}</span>` : '';
       const rightMeta = merged.status === 'needs' ? `${durHtml}<span class="v5-exc${isNeedsError(merged) ? ' alert' : ''}">${isNeedsError(merged) ? 'Attention' : 'Waiting'}</span>` : (hasSubWork ? `${durHtml}<span class="v5-tl-run-lbl">${esc(pt.active_subagent_name ? `Running: ${cleanLabel(pt.active_subagent_name)}` : 'Running')}</span>` : (merged.status === 'waiting_on' ? `${durHtml}<span class="v5-meta">${esc(waitingBlockerLabel(merged, ctx))}</span>` : ((merged.status === 'open' || merged.status === 'queued') ? `${durHtml}<span class="v5-meta">Queued</span>` : `${durHtml}<span class="v5-meta">${esc(ago(now, merged.updated || pt.updated))}</span>`)));
+      const readBtn = isDone ? `<button type="button" class="v5-row-read-btn" data-v5-toggle-read="${merged.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="${isUnread ? 'Mark as read' : 'Mark as unread'}" aria-label="${isUnread ? 'Mark task as read' : 'Mark task as unread'}">${isUnread ? 'Mark read' : 'Mark unread'}</button>` : '';
       const moreBtn = isDone ? `<button type="button" class="v5-row-more-btn" data-v5-task-menu="${merged.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="More actions" aria-label="Task actions">•••</button>` : '';
-      return `<div class="v5-srow v5-tl-trow${isRead ? ' is-read' : ''}" data-v5-task-row="${merged.id}" data-v5-task-done="${isDone ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${merged.id}" title="${esc(merged.title || 'Task')}">${lead}<span class="v5-trunc">${esc(cleanLabel(merged.title || 'Task'))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${moreBtn}${rightMeta}<span class="v5-chev">${CHEV_R}</span></span></div>`;
+      return `<div class="v5-srow v5-tl-trow${isRead ? ' is-read' : ''}" data-v5-task-row="${merged.id}" data-v5-task-done="${isDone ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${merged.id}" title="${esc(merged.title || 'Task')}">${lead}<span class="v5-trunc">${esc(cleanLabel(merged.title || 'Task'))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${readBtn}${moreBtn}${rightMeta}<span class="v5-chev">${CHEV_R}</span></span></div>`;
     }).join('')}</div>` : '';
     const ts = p.trace_summary || {}, stepsN = Number(ts.steps || 0), subsN = Number(ts.subagents || 0), thinkN = Number(ts.thinking || 0), thinkDurMs = Math.max(0, Number(ts.thinking_duration_ms || 0));
     const anyRun = pTasks.some(pt => Boolean(pt.active_subagent_id) || isTaskInProgress(byId.get(Number(pt.id)) || pt, ctx));
@@ -170,22 +171,22 @@ export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks
           const stepsHtml = td.steps.length ? `<div class="v5-tl-steps">${stepSummary ? `<div class="v5-tl-steps-hd"><span class="v5-meta">${esc(stepSummary)}</span></div>` : ''}${td.steps.map(st => {
             const isRun = /^(working|running|in_?progress)$/.test(st.status), sk = `${pid}:${st.id}`, hasExtra = Boolean(st.output || st.detail), sOpen = Boolean(expandedSteps?.has?.(sk));
             const icon = isRun ? statusIconHtml('running') : (st.status === 'error' ? statusIconHtml('error') : `<span class="v5-tl-step-ok">${CHECK_IC}</span>`), stat = `${st.added > 0 ? `<span class="v5-diff-stat-add">+${st.added}</span>` : ''}${st.removed > 0 ? `<span class="v5-diff-stat-del">-${st.removed}</span>` : ''}`;
-            const right = `${stat}${isRun ? '<span class="v5-tl-run-lbl">running</span>' : (st.durationMs > 0 ? `<span class="v5-meta">${esc(fmtMs(st.durationMs))}</span>` : '')}`, cleanDisp = st.filePath ? parseFileLineTarget(st.filePath).path : '';
-            const mainCell = st.filePath ? `<button type="button" class="v5-tl-step-file" data-v5-open-file="${esc(st.filePath)}" title="${esc(`Open ${st.filePath}`)}">${fileTypeIconSvg(cleanDisp || st.filePath)}<span class="v5-tl-step-verb">${esc(st.verb || 'file')}</span><code class="v5-tl-step-cmd">${esc(st.filePath)}</code></button>` : `<code class="v5-tl-step-cmd" title="${esc(st.label)}">${esc(st.label)}</code>`;
+            const right = `${stat}${isRun ? '<span class="v5-tl-run-lbl">running</span>' : (st.durationMs > 0 ? `<span class="v5-meta">${esc(fmtMs(st.durationMs))}</span>` : '')}`, cleanDisp = st.filePath ? parseFileLineTarget(st.filePath).path : '', isEditStep = Boolean(st.filePath && (EDIT_VERB_RE.test(st.verb || '') || st.diff));
+            const diffAttrs = isEditStep ? ` data-v5-open-diff="${esc(st.filePath)}"${st.diff ? ` data-v5-diff-step="${esc(sk)}"` : ''}` : '';
+            const mainCell = st.filePath ? `<button type="button" class="v5-tl-step-file" data-v5-open-file="${esc(st.filePath)}"${diffAttrs} title="${esc(isEditStep ? `View diff for ${st.filePath}` : `Open ${st.filePath}`)}"><span class="v5-tl-step-verb">${esc(st.verb || 'file')}</span>${fileTypeIconSvg(cleanDisp || st.filePath)}<code class="v5-tl-step-cmd">${esc(st.filePath)}</code></button>` : `<code class="v5-tl-step-cmd" title="${esc(st.label)}">${esc(st.label)}</code>`;
             return `<div class="v5-tl-step"><div class="v5-tl-step-row">${icon}${mainCell}<span class="v5-acts" style="flex:none;flex-wrap:nowrap">${hasExtra ? `<button type="button" class="v5-ghost-link" data-v5-step-toggle="${esc(sk)}" aria-expanded="${sOpen}">${sOpen ? 'Hide' : 'Output'}</button>` : ''}${right}</span></div>${hasExtra && sOpen ? `<pre class="v5-tl-step-out">${renderAnsiAndFileLinksHtml(st.output || st.detail, esc, { project: projectSlug })}</pre>` : ''}</div>`;
           }).join('')}</div>` : '';
-          const subsHtml = td.subagents.length ? `<div class="v5-tl-subs">${td.subagents.map(s => { const isW = isSubWorking(s), isE = isSubError(s), isO = isSubOwnerWaiting(s), lead = statusIconHtml(isW ? 'running' : (isE ? 'error' : (isO ? 'waiting' : 'readDone'))), meta = [s.model, s.effort].filter(Boolean).join(', ') || (isW ? 'Running' : (subNeedsLabel(s) || 'Done')), sid = s.id || (s.task_id > 0 ? `task-${s.task_id}` : ''); return `<div class="v5-tl-sub-row">${lead}<div class="v5-tl-sub-info"><span class="v5-tl-sub-name" title="${esc(s.name)}">${esc(s.name)}</span><span class="v5-meta">${esc(meta)}</span></div>${sid ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-open-sub="${esc(sid)}">Inspect</button>` : ''}</div>`; }).join('')}</div>` : '';
+          const subsHtml = td.subagents.length ? `<div class="v5-tl-subs">${td.subagents.map(s => { const isW = isSubWorking(s), isE = isSubError(s), isO = isSubOwnerWaiting(s), lead = statusIconHtml(isW ? 'running' : (isE ? 'error' : (isO ? 'waiting' : 'readDone'))), stTxt = isW ? 'Running' : (subNeedsLabel(s) || 'Done'), sid = s.id || (s.task_id > 0 ? `task-${s.task_id}` : ''); return sid ? `<button type="button" class="v5-tl-sub-row v5-tl-sub-hit" data-v5-open-sub="${esc(sid)}" title="${esc(s.name)}">${lead}<span class="v5-tl-sub-name">${esc(s.name)}</span><span class="v5-meta">${esc(stTxt)}</span><span class="v5-chev">${CHEV_R}</span></button>` : `<div class="v5-tl-sub-row">${lead}<span class="v5-tl-sub-name" title="${esc(s.name)}">${esc(s.name)}</span><span class="v5-meta">${esc(stTxt)}</span></div>`; }).join('')}</div>` : '';
           bodyHtml = `<div class="v5-tl-trace-body">${thinkHtml}${stepsHtml}${subsHtml}${(!thinkHtml && !stepsHtml && !subsHtml) ? '<span class="v5-meta">No trace entries recorded yet.</span>' : ''}</div>`;
         }
       }
       traceHtml = `<div class="v5-tl-trace"><button type="button" class="v5-tl-trace-btn${isOpen ? ' is-open' : ''}" data-v5-trace-toggle="${esc(pid)}" aria-expanded="${isOpen}">${isOpen ? CHEV_D : CHEV_R}<span>${esc(lbl)}</span></button>${bodyHtml}</div>`;
     }
     const replies = Array.isArray(p.replies) ? p.replies.filter(r => r && (String(r.text || '').trim() || (Array.isArray(r.attachments) && r.attachments.length))) : [];
-    const repliesHtml = replies.length ? `<div class="v5-tl-replies">${replies.map(r => {
-      const rp = parsePromptContent(r.text || '', r.attachments || []);
-      const rBody = rp.body ? `<div class="v5-tl-reply-body${renderMd ? ' md-rich' : ''}">${renderMd ? renderMd(rp.body, esc, { project: projectSlug }) : esc(rp.body)}</div>` : '';
-      const rAtts = renderAttachmentsHtml(rp.atts, esc);
-      return `<div class="v5-tl-reply" data-v5-reply-id="${esc(r.id || '')}"><div class="v5-tl-reply-head"><span class="v5-tl-reply-who">Lead</span><span class="v5-meta">${esc(ago(now, r.at, ' ago'))}</span></div>${rBody}${rAtts}</div>`;
+    const repliesHtml = replies.length ? `<div class="v5-tl-replies">${replies.map((r, ri) => {
+      const rid = String(r.id || `${pid}:r${ri}`), rp = parsePromptContent(r.text || '', r.attachments || []), isLong = Boolean(rp.body && (rp.body.length > 220 || rp.body.split('\n').length > 3)), isExp = Boolean(expandedReplies?.has?.(rid));
+      const rBody = rp.body ? `<div class="v5-tl-reply-body${renderMd ? ' md-rich' : ''}${isLong && !isExp ? ' is-clamped' : ''}">${renderMd ? renderMd(rp.body, esc, { project: projectSlug }) : esc(rp.body)}</div>` : '';
+      return `<div class="v5-tl-reply" data-v5-reply-id="${esc(rid)}"><div class="v5-tl-reply-head"><span class="v5-tl-reply-who">Lead</span><span class="v5-meta">${esc(ago(now, r.at, ' ago'))}</span></div>${rBody}${isLong ? `<button type="button" class="v5-ghost-link v5-tl-reply-more" data-v5-reply-toggle="${esc(rid)}" aria-expanded="${isExp}">${isExp ? 'Show less' : 'Show more'}</button>` : ''}${renderAttachmentsHtml(rp.atts, esc)}</div>`;
     }).join('')}</div>` : '';
     return `<article class="v5-tl-group${isCross ? ' is-cross' : ''}${p._optimistic ? ' is-optimistic' : ''}" data-v5-prompt-id="${esc(pid)}">${headHtml}${fuHtml}${bodyHtml}${attsHtml}${tasksHtml}${traceHtml}${repliesHtml}</article>`;
   }).join('');

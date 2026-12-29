@@ -488,7 +488,9 @@ try {
 } finally {
   if (browser) await browser.close({ ws });
   else { try { ws?.close(); } catch {} }
+  server.closeAllConnections?.();
   server.close();
 }
 if (failures.length) { console.error('ui-verify FAILED:\n- ' + failures.join('\n- ')); process.exit(1); }
 console.log(`ui-verify PASSED (Home, Project, Agent, Task Detail, Catchup + Lightbox × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);
+process.exit(0);

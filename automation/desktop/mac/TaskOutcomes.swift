@@ -614,31 +614,33 @@ enum DiffParser {
 }
 
 struct DiffOutcomeView: View {
-    let diff: String; var onOpenFile: ((String) -> Void)? = nil
+    let diff: String; var onOpenFile: ((String) -> Void)? = nil; var hideSingleFileHeader: Bool = false
     @State private var collapsed: Set<Int> = []
     var body: some View {
-        let sections = DiffParser.split(diff)
+        let sections = DiffParser.split(diff), suppressHeader = hideSingleFileHeader && sections.count <= 1
         VStack(alignment: .leading, spacing: 10) {
             ForEach(sections) { sec in
-                let isClosed = collapsed.contains(sec.id)
+                let isClosed = !suppressHeader && collapsed.contains(sec.id)
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 8) {
-                        Button { if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) } } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: isClosed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                FileTypeIcon(path: sec.path, size: 13)
-                                Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1)
-                                Spacer()
-                                if sec.added > 0 { Text("+\(sec.added)").font(mono(12)).foregroundStyle(Ink.good) }
-                                if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(HandPlain()).handCursor()
-                        if let onOpenFile, sec.path != "Changes" {
-                            Button { onOpenFile(sec.path) } label: { Image(systemName: "arrow.up.right.square").font(.system(size: 11)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path)")
-                        }
-                    }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.hover)
+                    if !suppressHeader {
+                        HStack(spacing: 8) {
+                            Button { if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) } } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: isClosed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                    FileTypeIcon(path: sec.path, size: 13)
+                                    Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1)
+                                    Spacer()
+                                    if sec.added > 0 { Text("+\(sec.added)").font(mono(12)).foregroundStyle(Ink.good) }
+                                    if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor()
+                            if let onOpenFile, sec.path != "Changes" {
+                                Button { onOpenFile(sec.path) } label: { Image(systemName: "arrow.up.right.square").font(.system(size: 11)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path)")
+                            }
+                        }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.hover)
+                        if !isClosed { Hair() }
+                    }
                     if !isClosed {
-                        Hair()
                         ScrollView(.horizontal) {
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(Array(sec.lines.enumerated()), id: \.offset) { _, line in
@@ -1146,28 +1148,22 @@ struct TaskOutcomeWorkspaceView: View {
                         let timedOut = loadTimedOut && stale
                         let showQuietProgress = bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent"))
                         if showQuietProgress {
+                            let cleanProg = SubagentHistoryBody.compactFailoverNote(w.liveProgress) ?? w.liveProgress
                             HStack(spacing: 8) {
                                 if item.status == "working" { Spinner() }
-                                Text(w.liveProgress).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled)
+                                Text(cleanProg).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1).textSelection(.enabled)
                             }
                         }
                         ForEach(activeSubs) { sub in
                             let subId = sub.id.isEmpty ? "task:\(sub.taskId)" : sub.id, subTitle = sub.name.isEmpty ? "Delegated subagent" : sub.name
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Spinner(accent: true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(subTitle).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                                        Text("Running").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).fixedSize()
-                                        if sub.updated > 0 { Text(IdeStore.ago(s.now, sub.updated)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
-                                    }
-                                    Text(sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled)
-                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                Text(subTitle).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                Spacer(minLength: 4)
                                 Button { _ = s.openSubagentTab(subId: subId, title: subTitle, taskId: item.id, projectSlug: taskProjectSlug ?? "") } label: {
-                                    Text("Inspect").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).padding(.horizontal, 10).frame(height: 26)
-                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.honey.opacity(0.4)))
+                                    HStack(spacing: 3) { Text("Inspect").font(Ink.metaFont(.medium)); Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)) }.foregroundStyle(Ink.link)
                                 }.buttonStyle(HandPlain()).handCursor().help("Open live subagent transcript in right panel")
-                            }.padding(.horizontal, 12).padding(.vertical, 9).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                            }.padding(.vertical, 2)
                         }
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                         if isFetching && stale && !timedOut {
@@ -1302,27 +1298,34 @@ struct TaskOutcomeWorkspaceView: View {
                                         let st = row.step, sub = row.sub, parsed = ChatEntry.fromStepRow(id: st.id, who: st.who, text: st.text)?.entry
                                         let label = sub.map { "Subagent: \($0.name)\($0.liveLine.isEmpty ? "" : " — \($0.liveLine)")" } ?? ((parsed?.text.isEmpty == false) ? parsed!.text : st.text)
                                         let stepFile: String = {
-                                            guard sub == nil, let p = parsed, (p.stepKind == "edit" || p.stepKind == "read") else { return "" }
-                                            let f = p.stepInput.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                            return (!f.isEmpty && FileViewerTarget.parse(f, baseDir: taskBaseDir, projectSlug: taskProjectSlug) != nil) ? f : ""
+                                            guard sub == nil else { return "" }
+                                            let cand = !st.filePath.isEmpty ? st.filePath : ((parsed?.stepKind == "edit" || parsed?.stepKind == "read") ? (parsed?.stepInput.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : "")
+                                            return (!cand.isEmpty && FileViewerTarget.parse(cand, baseDir: taskBaseDir, projectSlug: taskProjectSlug) != nil) ? cand : ""
                                         }()
+                                        let stepDiff = !st.diff.isEmpty ? st.diff : (parsed?.stepDiff ?? "")
+                                        let stepAdded = st.added > 0 ? st.added : (parsed?.stepAdded ?? 0), stepRemoved = st.removed > 0 ? st.removed : (parsed?.stepRemoved ?? 0)
+                                        let isEditStep = st.who == "files" || st.who == "edit" || !stepDiff.isEmpty || parsed?.stepKind == "edit"
                                         let hasDetail = sub != nil || (parsed?.stepInput.isEmpty == false) || (parsed?.stepOutput.isEmpty == false), isExp = expandedStepIds.contains(st.id)
                                         VStack(alignment: .leading, spacing: 5) {
                                             Button {
                                                 if let sub { _ = s.openSubagentTab(subId: sub.id, title: sub.name, taskId: item.id, projectSlug: taskProjectSlug ?? ""); return }
-                                                if !stepFile.isEmpty { _ = s.openFileTab(path: stepFile, projectSlug: taskProjectSlug, baseDir: taskBaseDir); return }
+                                                if !stepFile.isEmpty { _ = s.openFileTab(path: stepFile, projectSlug: taskProjectSlug, baseDir: taskBaseDir, inlineDiff: stepDiff.isEmpty ? nil : stepDiff, preferDiff: isEditStep); return }
                                                 guard hasDetail else { return }
                                                 if isExp { expandedStepIds.remove(st.id) } else { expandedStepIds.insert(st.id) }
                                             } label: {
-                                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                                    if !stepFile.isEmpty { FileTypeIcon(path: stepFile, size: 13) }
-                                                    else if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) }
-                                                    else if sub?.isWorking == true { Spinner() }
-                                                    Text(label).font(mono(12)).foregroundStyle(stepFile.isEmpty ? Ink.muted : Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                                HStack(alignment: .center, spacing: 8) {
+                                                    if !stepFile.isEmpty {
+                                                        FileStepLabel(label: label, filePath: stepFile, font: mono(12), iconSize: 13)
+                                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                                    } else {
+                                                        if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) }
+                                                        else if sub?.isWorking == true { Spinner() }
+                                                        Text(label).font(mono(12)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                                    }
                                                     if sub == nil && st.source == "subagent" && !st.subagentName.isEmpty { Text(st.subagentName).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).fixedSize() }
                                                     if let sub, sub.isWorking || sub.status == "error" { Tag(text: sub.isWorking ? "Working" : "Error", color: sub.isWorking ? Ink.honey : Ink.alert, fill: sub.isWorking ? Ink.honeyBg : Ink.alertBg).fixedSize() }
-                                                    if let p = parsed, p.stepAdded > 0 { Text("+\(p.stepAdded)").font(mono(12)).foregroundStyle(Ink.good).fixedSize() }
-                                                    if let p = parsed, p.stepRemoved > 0 { Text("-\(p.stepRemoved)").font(mono(12)).foregroundStyle(Ink.alert).fixedSize() }
+                                                    if stepAdded > 0 { Text("+\(stepAdded)").font(mono(12)).foregroundStyle(Ink.good).fixedSize() }
+                                                    if stepRemoved > 0 { Text("-\(stepRemoved)").font(mono(12)).foregroundStyle(Ink.alert).fixedSize() }
                                                     if st.at > 0 { Text(IdeStore.ago(s.now, st.at)).font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize() }
                                                 }.contentShape(Rectangle())
                                             }.buttonStyle(HandPlain()).handCursor()

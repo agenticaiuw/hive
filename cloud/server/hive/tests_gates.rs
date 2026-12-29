@@ -1006,7 +1006,10 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     assert!(matches!(st_of(user_wait).as_str(), "open" | "working"));
     assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(user_wait)).unwrap()["depends_on"].as_i64(), ops::open_clarify_for(&hive, user_wait).is_null()), (Some(0), true));
     let lead_handoffs = hive.db.all("select text from log where task_id=? and who='handoff' order by id desc", args!(lead_root));
-    assert!(lead_handoffs.iter().any(|r| s(&r["text"]).contains("Provision prod bucket") && s(&r["text"]).contains("Upload release assets")), "lead must receive handoff for explicit dropped prereq: {lead_handoffs:?}");
+    assert!(lead_handoffs.is_empty(), "dropped prerequisite must not emit user-visible handoff spam: {lead_handoffs:?}");
+    let lead_sched = hive.db.all("select text from log where task_id=? and who='scheduler' order by id desc", args!(lead_root));
+    assert_eq!(lead_sched.len(), 1, "lead must receive one batched internal scheduler wakeup: {lead_sched:?}");
+    assert!(s(&lead_sched[0]["text"]).contains("Provision prod bucket") && s(&lead_sched[0]["text"]).contains("Upload release assets"));
 
     // 2. #4155: Strict live-agent In-progress invariant (start_tasks queued_overflow, zero grace lag on excess working, open subagents excluded, /api/state cap).
     let cap_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','CapAgent','working',?,?)", args!(ts, ts));
@@ -1078,8 +1081,10 @@ fn dropped_prerequisites_all_auto_reconcile_to_lead_without_owner_needs() {
     assert_eq!((s(&mixed_row["status"]).as_str(), mixed_row["depends_on"].as_i64(), s(&mixed_row["depends_on_json"]).as_str()), ("waiting_on", Some(active_dep), format!("[{active_dep}]").as_str()));
     assert_eq!((st_of(legacy_needs).as_str(), hive.db.get("select depends_on, coalesce(needs_kind,'') as nk from tasks where id=?", args!(legacy_needs)).map(|r| (r["depends_on"].as_i64(), s(&r["nk"]))).unwrap(), ops::open_clarify_for(&hive, legacy_needs).is_null()), ("open", (Some(0), String::new()), true));
     let handoffs: Vec<String> = hive.db.all("select text from log where task_id=? and who='handoff' order by id asc", args!(lead_root)).into_iter().map(|r| s(&r["text"])).collect();
-    assert!(handoffs.iter().any(|h| h.contains("Audit legacy billing") && h.contains("Cut production release")), "expected handoff for mixed_wait: {handoffs:?}");
-    assert!(handoffs.iter().any(|h| h.contains("Audit legacy billing") && h.contains("Publish SDK")), "expected handoff for legacy_needs: {handoffs:?}");
+    assert!(handoffs.is_empty(), "dropped prerequisites must never emit user-visible handoff cards: {handoffs:?}");
+    let sched_wakes: Vec<String> = hive.db.all("select text from log where task_id=? and who='scheduler' order by id asc", args!(lead_root)).into_iter().map(|r| s(&r["text"])).collect();
+    assert_eq!(sched_wakes.len(), 1, "expected 1 batched scheduler wakeup for mixed_wait + legacy_needs: {sched_wakes:?}");
+    assert!(sched_wakes[0].contains("Audit legacy billing") && sched_wakes[0].contains("Cut production release") && sched_wakes[0].contains("Publish SDK"));
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1361,7 +1366,46 @@ fn browser_open_url_dedup_and_scoped_verifier_isolate_shared_checkouts() {
     std::fs::write(repo.join("readme.txt"), "hello world\n").unwrap();
     let (unscoped_rev, _, _) = hive_protocol::rules::diff_needs_review_from(&repo.to_string_lossy(), "HEAD");
     let (scoped_rev, _, scoped_files) = hive_protocol::rules::diff_needs_review_scoped(&repo.to_string_lossy(), "HEAD", &["readme.txt".into()]);
-    assert!(unscoped_rev, "unscoped diff should flag sensitive auth.rs");
-    assert!(!scoped_rev && scoped_files == vec!["readme.txt".to_string()], "scoped review must ignore sibling auth.rs edits");
+    assert!(unscoped_rev && !scoped_rev && scoped_files == vec!["readme.txt".to_string()]);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn say_it_once_guards_subagent_death_drop_preservation_and_research_gates() {
+    let state = std::env::temp_dir().join(format!("hive-4697-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
+    let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','idle',?,?)", args!(ts, ts));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead','vm','{\"project\":\"acme\"}','direct',?)", args!(ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'acme','Lead','Lead','[\"vm\"]','normal','idle',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    let mk_sub = |nm: &str, ag_st: &str, t_st: &str, ctx: Value, out: &str| -> (i64, i64) {
+        let a = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent',?,?,?,?)", args!(nm, ag_st, ts, ts));
+        let r = hive.db.run("insert into requests(text,node,context,status,at) values(?,'vm',?,'direct',?)", args!(nm, ctx.to_string(), ts));
+        let t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated) values(?,'acme',?,?,'[\"vm\"]','normal',?,?,'direct',?,?,?)", args!(r, nm, nm, t_st, a, out, ts, ts - 180_000));
+        hive.db.run("update agents set task_id=? where id=?", args!(t, a)); (a, t)
+    };
+    let (s1_a, s1_t) = mk_sub("Investigate leak", "idle", "idle", json!({"parent_task_id": lead_root}), "");
+    hive.escalate_stranded_idle_subagent(s1_a, s1_t);
+    let (s2_a, s2_t) = mk_sub("Audit crash", "working", "working", json!({"parent_task_id": lead_root}), "");
+    hive.nudges.lock().unwrap().insert(s2_a, 1); hive.tick();
+    assert_eq!((st_of(s1_t).as_str(), st_of(s2_t).as_str()), ("needs", "needs"));
+    let logs = hive.db.all("select text from log where task_id=? and who='handoff'", args!(lead_root));
+    assert!(logs.iter().any(|r| s(&r["text"]).contains(&format!("Subagent #{s1_t}"))) && logs.iter().any(|r| s(&r["text"]).contains(&format!("Subagent #{s2_t}"))));
+    let tgt = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'acme','Audit target','Audit auth','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_aid, ts, ts));
+    let deliv = "Audited all auth refresh handlers and verified mutex locking prevents concurrent refresh deadlocks across desktop and web.";
+    let (_, s3_t) = mk_sub("Audit auth", "done", "needs", json!({"parent_task_id": lead_root, "target_tasks": [tgt]}), deliv);
+    hive.handoff_drop_subagent(ops::Actor { role: ops::Role::Worker, agent_id: lead_aid, task_id: lead_root }, s3_t).unwrap();
+    assert_eq!((st_of(s3_t).as_str(), st_of(tgt).as_str(), s(&hive.db.get("select outcome from tasks where id=?", args!(tgt)).unwrap()["outcome"]).as_str()), ("done", "done", deliv));
+    assert!(hive.db.all("select text from log where task_id=? and who='handoff'", args!(lead_root)).iter().any(|r| s(&r["text"]).contains(&format!("[handoff:preserved from subagent #{s3_t}"))));
+    let rt = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'acme','Audit token expiry paths','Audit token expiry paths across workers','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_req, lead_aid, ts, ts));
+    assert_eq!(hive.check_completion_gates(lead_aid, rt, &json!({"done": true, "outcome": "Submitted via end_turn"})).unwrap_err().0, "outcome hygiene");
+    assert_eq!(hive.check_completion_gates(lead_aid, rt, &json!({"done": true, "outcome": "Audited token expiry paths across workers and found three unguarded background refresh loops."})).unwrap_err().0, "outcome hygiene");
+    assert!(hive.check_completion_gates(lead_aid, rt, &json!({"done": true, "outcome": "Audited token expiry paths and verified every worker already uses token mutex, no action required."})).is_ok());
+    let fu_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,follows_up_id,at,updated) values(?,'acme','Guard workers','Fix','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?)", args!(lead_req, lead_aid, rt, ts + 1, ts + 1));
+    assert!(hive.check_completion_gates(lead_aid, rt, &json!({"done": true, "outcome": "Audited token expiry paths across workers and found three unguarded background refresh loops."})).is_ok());
+    hive.db.run("update tasks set status='open', agent_id=0 where id=?", args!(fu_tid));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": rt, "done": true, "outcome": "Audited token expiry paths across workers and found three unguarded background refresh loops."}), lead_aid, lead_root).is_ok());
     let _ = std::fs::remove_dir_all(&state);
 }

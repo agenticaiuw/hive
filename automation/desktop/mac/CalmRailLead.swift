@@ -520,19 +520,40 @@ struct FollowUpThreadGroup: Identifiable, Equatable {
 }
 
 extension CalmRailModel {
-    static func activeBackingSubagentItem(for task: TaskItem, allTasks: [TaskItem], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> SubagentItem? {
-        guard !isTaskDone(task), task.status != "dropped", task.status != "needs" else { return nil }
-        if let live = subagents.first(where: { $0.isWorking && $0.targetTaskIds.contains(task.id) }) { return live }
-        for did in task.dependsOn { if let live = subagents.first(where: { $0.taskId == did && $0.isWorking }) { return live } }
-        guard !allTasks.isEmpty, !task.dependsOn.isEmpty else { return nil }
-        let byId = Dictionary(uniqueKeysWithValues: allTasks.map { ($0.id, $0) })
-        for did in task.dependsOn {
-            if let dep = byId[did], dep.status == "working", (dep.isSubagentTask || isSecondaryProjectSubagent(dep, projects: projects)) {
+    // @synthesis: Replace multi-match activeBackingSubagentItem with strict 1:1 activeSubagentTaskMap claim per running subagent.
+    static func activeSubagentTaskMap(allTasks: [TaskItem], subagents: [SubagentItem], projects: [ProjectItem]) -> [Int: SubagentItem] {
+        var map: [Int: SubagentItem] = [:], claimedSubs: Set<String> = []
+        let eligible = allTasks.filter { !isTaskDone($0) && $0.status != "dropped" && $0.status != "needs" && !$0.isSubagentTask && !$0.isOwnerTask }
+        let byId = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0) })
+        let orderedEligible = eligible.sorted { ($0.status == "working" ? 0 : 1, $0.id) < ($1.status == "working" ? 0 : 1, $1.id) }
+        for sub in subagents where sub.isWorking {
+            let subKey = sub.taskId > 0 ? "t:\(sub.taskId)" : "id:\(sub.id)"
+            guard !claimedSubs.contains(subKey) else { continue }
+            var claimedTid: Int? = sub.targetTaskIds.first(where: { byId[$0] != nil && map[$0] == nil })
+            if claimedTid == nil, sub.taskId > 0 {
+                claimedTid = orderedEligible.first(where: { map[$0.id] == nil && $0.dependsOn.contains(sub.taskId) })?.id
+            }
+            if let tid = claimedTid { map[tid] = sub; claimedSubs.insert(subKey) }
+        }
+        let allById = Dictionary(uniqueKeysWithValues: allTasks.map { ($0.id, $0) })
+        for t in orderedEligible where map[t.id] == nil && !t.dependsOn.isEmpty {
+            for did in t.dependsOn {
+                let depKey = "t:\(did)"
+                guard !claimedSubs.contains(depKey), let dep = allById[did], dep.status == "working",
+                      (dep.isSubagentTask || isSecondaryProjectSubagent(dep, projects: projects)) else { continue }
                 let nm = cleanTitle(dep.sessionTitle.isEmpty ? dep.title : dep.sessionTitle), liveText = dep.progress.isEmpty ? dep.homeDetail : dep.progress
-                return SubagentItem(id: "task:\(dep.id)", kind: "child_task", name: nm.isEmpty ? "Subagent" : nm, status: dep.status, prompt: dep.quote.isEmpty ? dep.title : dep.quote, summary: liveText, activity: liveText, device: dep.device, model: dep.agentModel, effort: dep.agentEffort, taskId: dep.id, updated: dep.updated, hasHistory: true, targetTaskIds: [task.id])
+                map[t.id] = SubagentItem(id: "task:\(dep.id)", kind: "child_task", name: nm.isEmpty ? "Subagent" : nm, status: dep.status, prompt: dep.quote.isEmpty ? dep.title : dep.quote, summary: liveText, activity: liveText, device: dep.device, model: dep.agentModel, effort: dep.agentEffort, taskId: dep.id, updated: dep.updated, hasHistory: true, targetTaskIds: [t.id])
+                claimedSubs.insert(depKey)
+                break
             }
         }
-        return nil
+        return map
+    }
+
+    static func activeBackingSubagentItem(for task: TaskItem, allTasks: [TaskItem], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> SubagentItem? {
+        guard !isTaskDone(task), task.status != "dropped", task.status != "needs" else { return nil }
+        let pool = allTasks.isEmpty ? [task] : (allTasks.contains(where: { $0.id == task.id }) ? allTasks : allTasks + [task])
+        return activeSubagentTaskMap(allTasks: pool, subagents: subagents, projects: projects)[task.id]
     }
 
     static func activeBackingSubagent(for task: TaskItem, allTasks: [TaskItem], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> (id: Int, name: String)? {
@@ -903,7 +924,8 @@ extension CalmRailModel {
         subagents: [SubagentItem] = [],
         projects: [ProjectItem] = [],
         expandedSet: Set<Int> = [],
-        collapsedSet: Set<Int> = []
+        collapsedSet: Set<Int> = [],
+        defaultExpandAll: Bool = false
     ) -> [FollowUpThreadGroup] {
         guard !tasks.isEmpty else { return [] }
         let ctxAll = allTasks.isEmpty ? tasks : allTasks
@@ -942,7 +964,7 @@ extension CalmRailModel {
                 let r = threadStatusRank(c, allTasks: ctxAll, subagents: subagents, projects: projects)
                 if r < bestRank { bestRank = r; bestTask = c }
             }
-            let defExp = children.contains { $0.status == "needs" || isTaskInProgress($0, allTasks: ctxAll, subagents: subagents, projects: projects) || isTaskUnreadDone($0) }
+            let defExp = defaultExpandAll || children.contains { $0.status == "needs" || isTaskInProgress($0, allTasks: ctxAll, subagents: subagents, projects: projects) || isTaskUnreadDone($0) }
             let isExp = expandedSet.contains(rk) ? true : (collapsedSet.contains(rk) ? false : defExp)
             return FollowUpThreadGroup(
                 rootKey: rk,

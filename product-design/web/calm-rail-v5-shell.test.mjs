@@ -903,7 +903,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   };
   const h1Unread = renderCalmRailShellHtml({ state: st1Unread, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'done' }, projects: deriveProjects(st1Unread), views: [], market: [], esc });
   assert.ok(!h1Unread.includes('data-v5-mark-all-read="1"'), 'Mark all read must stay hidden when fewer than 2 unread items exist');
-  assert.ok(h1Unread.includes('data-v5-task-menu="601"') && h1Unread.includes('data-v5-task-menu="602"') && !h1Unread.includes('data-v5-toggle-read=') && !h1Unread.includes('data-v5-atfilt="unread"'), 'Done rows expose quiet hover ••• menu without repeating first-layer read buttons');
+  assert.ok(h1Unread.includes('data-v5-task-menu="601"') && h1Unread.includes('data-v5-task-menu="602"') && h1Unread.includes('data-v5-toggle-read="601"') && h1Unread.includes('>Mark read<') && h1Unread.includes('>Mark unread<') && !h1Unread.includes('data-v5-atfilt="unread"'), 'Done rows expose explicit Mark read/Mark unread hover toggle + ••• menu');
 
   // 3. #4273 & #4274: Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
   const tV3 = { id: 700, agent_id: 10, project: 'hive', title: 'Ship v3', status: 'done', mode: 'checklist', thread_root_id: 700, updated: now - 4000, reviewed_at: now - 3000 };

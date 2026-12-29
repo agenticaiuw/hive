@@ -5,8 +5,8 @@ import path from 'node:path';
 import {
   deriveProjects, deriveProjectLead, renderCalmRailShellHtml, createCalmRailV5Controller,
   createDynamicTabsState, renderDynamicRpTabBarHtml, scopeStorageKey, defaultRpTabs,
-  activeBackingSubagent, waitingBlockerLabel, filterVisibleSessionTasks, isTaskInProgress, fileTypeIconSvg,
-  renderPromptTimelineHtml, normalizePromptTrace, buildProjectFileTree, extractSessionMentionedFiles, renderThoughtDisclosureHtml,
+  activeBackingSubagent, waitingBlockerLabel, filterVisibleSessionTasks, isTaskInProgress, countTaskFilterBuckets, fileTypeIconSvg,
+  renderPromptTimelineHtml, normalizePromptTrace, buildProjectFileTree, extractSessionMentionedFiles, renderThoughtDisclosureHtml, renderRightPanelHtml, sanitizeSubagentText, sanitizeSubagentLogRows,
 } from './calm-rail-v5.js';
 import { devicesPageHtml, taskOutcomeWorkspaceHtml, stepRowHtml } from './panels.js';
 import { decorateTaskWorkspaceHtml, taskProof, foldLogBlocks } from './chat.js';
@@ -73,7 +73,7 @@ test('v2 Phase 1: flat 1px-hairline list, minimal header, clean core rail (no Ch
   assert.ok(!rail.includes('Always-On') && !rail.includes('Projects (') && rail.includes('v5-rail-loc'));
   // Standalone Logs tab/button removed from project/session filter bar
   assert.ok(!html.includes('data-v5-atab-sess="logs"') && !html.includes('>Logs<'), 'standalone Logs button must be removed from project/session filter bar');
-  assert.ok(html.includes('data-v5-task-menu="1"') && !html.includes('data-v5-toggle-read='), 'Done row uses hover ••• menu without repeating first-layer action buttons');
+  assert.ok(html.includes('data-v5-task-menu="1"') && html.includes('data-v5-toggle-read="1"') && html.includes('>Mark read<'), 'Done row exposes explicit Mark read/Mark unread hover toggle + ••• menu');
 
   const webDir = import.meta.dirname;
   assert.ok(!fs.existsSync(path.join(webDir, 'calm-rail-v5-modes.js')) && !fs.existsSync(path.join(webDir, 'calm-rail-v5-lenses.js')), 'unrequested modes.js and lenses.js files must be deleted');
@@ -600,4 +600,161 @@ test('#4666 Right Side Panel New Tab combines Subagents section (working only + 
     await clickAttr({ v5RpLaunch: 'subagents', v5LauncherTab: 'empty:1' });
     assert.ok(ctl.getRightPanelTabs().some(t => t.kind === 'subagents') && getHtml().includes('Finished Helper') && getHtml().includes('Paused Helper'));
   });
+});
+
+test('#4687/#4688 Web fixes: step diff stats & click-to-diff, SVG language logos, clamped Lead replies, 1:1 In-progress parity & task row clickability', async () => {
+  const now = 1_769_900_000_000;
+  // 1. Multi-path SVG programming language logos (zero monogram text pills, zero banned yellow)
+  const logoChecks = [
+    ['app.py', '#3776AB', '#E88B25'],
+    ['lib.rs', '#DE6B35', ''],
+    ['App.swift', '#F05138', ''],
+    ['mod.ts', '#3178C6', ''],
+    ['ui.js', '#D97706', ''],
+    ['Page.svelte', '#FF3E00', ''],
+    ['srv.go', '#00ADD8', ''],
+    ['Gem.rb', '#CC342D', ''],
+    ['Dockerfile', '#2496ED', ''],
+  ];
+  for (const [fn, c1, c2] of logoChecks) {
+    const svg = fileTypeIconSvg(fn);
+    assert.ok(svg.includes('<svg class="v5-ft-ico"') && svg.includes(c1) && (!c2 || svg.includes(c2)) && !svg.includes('<text'), `${fn} must render vector brand SVG`);
+  }
+  const tabBar = renderDynamicRpTabBarHtml({ tabs: [{ id: 'file:app.py', kind: 'file', path: 'src/app.py', title: 'app.py', closable: true }], activeTabId: 'file:app.py', esc }).html;
+  assert.ok(tabBar.includes('v5-ft-ico') && tabBar.includes('#3776AB'), 'file tab strip must include vector language SVG');
+
+  // 2. Strict 1:1 In progress parity across shared subagent targets/deps
+  const ck1 = { id: 101, agent_id: 10, project: 'hive', title: 'First task', mode: 'checklist', status: 'waiting_on', depends_on_ids: [201], updated: now - 200 };
+  const ck2 = { id: 102, agent_id: 10, project: 'hive', title: 'Second task', mode: 'checklist', status: 'waiting_on', depends_on_ids: [201], updated: now - 100 };
+  const subW = { id: 201, agent_id: 20, project: 'hive', parent_task_id: 10, is_subagent: true, mode: 'subagent', status: 'working', title: 'Single Worker', target_task_ids: [101, 102], updated: now - 50 };
+  const ctx = { allTasks: [ck1, ck2, subW], projects: [{ slug: 'hive', name: 'Hive', has_folder: true }], subagents: [{ id: 'agent-20', task_id: 201, name: 'Single Worker', status: 'working', target_task_ids: [101, 102] }] };
+  assert.equal(isTaskInProgress(ck1, ctx), true);
+  assert.equal(isTaskInProgress(ck2, ctx), false, '1 running subagent must never mark >1 task In progress simultaneously');
+  assert.deepEqual(countTaskFilterBuckets([ck1, ck2], ctx), { notStarted: 1, inProgress: 1, unread: 0, done: 0 });
+
+  // 3. Click-to-diff from Timeline + Task Detail .v5-step-file-btn, Lead reply 3-line clamp & full task-row clickability
+  const longReply = 'Line one summary.\nLine two details.\nLine three notes.\nLine four extra context.\n' + 'verbose '.repeat(30);
+  const tr = normalizePromptTrace({ steps: [{ id: 's-edit', tool: 'edit', path: 'src/app.py', diff: '@@ -1,2 +1,3 @@\n-old()\n+new()\n+more()' }] });
+  assert.equal(tr.steps[0].added, 2);
+  assert.equal(tr.steps[0].removed, 1);
+
+  await withFakeDom(async ({ clickAttr, listeners, getHtml }) => {
+    const apiUrls = [], st = {
+      now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+      projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 101 }],
+      tasks: [ck1, ck2, { id: 103, agent_id: 10, project: 'hive', title: 'Done task', mode: 'checklist', status: 'done', updated: now - 300 }],
+    };
+    const byId = new Map(st.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async url => {
+        apiUrls.push(url);
+        if (url === '/api/projects/hive/timeline') return { project: 'hive', has_more: false, next_before_at: 0, prompts: [{ id: 'p-1', at: now - 1000, who: 'owner', text: 'Owner priority prompt', tasks: [{ id: 101, title: 'First task', status: 'waiting_on' }], replies: [{ id: 'rep-1', at: now - 500, text: longReply }, { id: 'rep-2', at: now - 200, text: 'Short ok.' }], trace_summary: { steps: 1, has_trace: true } }] };
+        if (url.startsWith('/api/prompts/p-1/trace')) return { steps: [{ id: 's-edit', tool: 'edit', path: 'src/app.py', diff: '@@ -1,2 +1,3 @@\n-old()\n+new()\n+more()' }] };
+        if (url.startsWith('/api/projects/hive/file?') && url.includes('diff=1')) throw new Error('404');
+        if (url.startsWith('/api/projects/hive/diff?')) return { diff: '@@ -5 +5 @@\n-a\n+b' };
+        if (url.startsWith('/api/file-preview?')) return { path: 'src/app.py', name: 'app.py', kind: 'code', content: 'print("new")\n', size: 13 };
+        return { ok: true, log: [], subagents: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '<button type="button" class="v5-step-file-btn" data-v5-open-file="src/mod.ts" data-v5-keep-overlay="1">Edited src/mod.ts</button>',
+      renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('hive');
+    await new Promise(r => setTimeout(r, 15));
+    // Clamped Lead reply toggle
+    assert.ok(getHtml().includes('class="v5-tl-reply-body is-clamped"') && getHtml().includes('data-v5-reply-toggle="rep-1" aria-expanded="false">Show more<') && !getHtml().includes('data-v5-reply-toggle="rep-2"'));
+    await clickAttr({ v5ReplyToggle: 'rep-1' });
+    assert.ok(!getHtml().includes('is-clamped') && getHtml().includes('data-v5-reply-toggle="rep-1" aria-expanded="true">Show less<'));
+    // Expand trace & verify inline diff stats + click-to-diff opening unified Diff View with Diff / Full file toggle
+    await clickAttr({ v5TraceToggle: 'p-1' });
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(getHtml().includes('v5-diff-stat-add">+2') && getHtml().includes('v5-diff-stat-del">-1') && getHtml().includes('data-v5-open-diff="src/app.py"'));
+    await clickAttr({ v5OpenDiff: 'src/app.py', v5OpenFile: 'src/app.py', v5DiffStep: 'p-1:s-edit' });
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(getHtml().includes('data-v5-file-view="diff"') && getHtml().includes('data-v5-file-view="file"') && getHtml().includes('v5-diff-add') && getHtml().includes('+new()'));
+    await clickAttr({ v5FileView: 'file' });
+    assert.ok(getHtml().includes('v5-code-line') && getHtml().includes('v5-tok-fn') && getHtml().includes('v5-tok-str'));
+    // Done row explicit Mark read / Mark unread toggle + single-line New Tab Subagents + single empty tab reuse
+    await clickAttr({ v5Atfilt: 'done' });
+    assert.ok(getHtml().includes('data-v5-toggle-read="103"') && getHtml().includes('>Mark read<'));
+    await clickAttr({ v5ToggleRead: '103' });
+    assert.ok(getHtml().includes('>Mark unread<') && st.tasks.find(t => t.id === 103).reviewed_at > 0);
+    await clickAttr({ v5Atfilt: 'prompts' });
+    // Clicking right-side chevron / row padding ([data-v5-task-row]) opens Task Detail + .v5-step-file-btn edit opens Diff with /diff fallback
+    await clickAttr({ v5TaskRow: '101' });
+    assert.ok(getHtml().includes('data-v5-task-canvas="101"') && getHtml().includes('v5-step-file-btn'));
+    const fakeStepBtn = { dataset: { v5OpenFile: 'src/mod.ts', v5KeepOverlay: '1' }, classList: { contains: c => c === 'v5-step-file-btn' }, textContent: 'Edited src/mod.ts' };
+    for (const cb of listeners.get('click') || []) await cb({ preventDefault() {}, stopPropagation() {}, target: { closest: sel => (sel.includes('[data-v5-open-file]') ? fakeStepBtn : null) } });
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(apiUrls.some(u => u.includes('/api/projects/hive/diff?path=src%2Fmod.ts')) && getHtml().includes('v5-diff-add') && getHtml().includes('+b') && getHtml().includes('data-v5-task-canvas="101"'));
+    assert.ok(apiUrls.some(u => u.includes('/api/file-preview?') && u.includes('diff=1') && u.includes('project=hive')), 'edited step fallback must query /api/file-preview?path=...&diff=1&project=...');
+  });
+
+  // 4. Single-line New Tab Subagent rows + zero duplicate empty New Tab + per-language syntax highlighting & MD Preview/Source
+  const dt = createDynamicTabsState('hive');
+  assert.equal(dt.openEmptyTab().id, 'empty:1', 'openEmptyTab must switch to existing empty tab instead of duplicating');
+  assert.equal(dt.getTabs().length, 1);
+  const newTabHtml = renderRightPanelHtml({ open: true, tab: 'empty', subagents: [{ id: 's1', name: 'Worker One', status: 'working', activity: 'Long hidden subtitle' }], esc });
+  assert.ok(newTabHtml.includes('Worker One') && !newTabHtml.includes('>Long hidden subtitle<') && !newTabHtml.includes('v5-rp-launch-snip'));
+  const samples = [
+    ['main.py', 'def greet(x): return "hi" # note 42', ['v5-tok-kw', 'v5-tok-fn', 'v5-tok-str', 'v5-tok-com']],
+    ['lib.rs', 'pub fn add(a: i32) -> i32 { 42 }', ['v5-tok-kw', 'v5-tok-fn', 'v5-tok-num']],
+    ['page.html', '<div class="a"><!-- c --></div>', ['v5-tok-tag', 'v5-tok-str', 'v5-tok-com']],
+    ['cfg.json', '{"port": 8080}', ['v5-tok-key', 'v5-tok-num']],
+    ['q.sql', 'SELECT id FROM tasks -- all', ['v5-tok-kw', 'v5-tok-com']],
+  ];
+  for (const [p, content, toks] of samples) {
+    const fh = renderRightPanelHtml({ open: true, tab: 'file', fileState: { path: p, data: { path: p, name: p, kind: 'code', content } }, esc });
+    for (const tk of toks) assert.ok(fh.includes(tk), `${p} must highlight ${tk}`);
+  }
+  const mdHtml = renderRightPanelHtml({ open: true, tab: 'file', fileState: { path: 'README.md', mode: 'rendered', data: { path: 'README.md', name: 'README.md', kind: 'markdown', content: '# Hi' } }, renderMd: (m, e) => `<h1>${e(m)}</h1>`, esc });
+  assert.ok(mdHtml.includes('>Preview<') && mdHtml.includes('>Source<') && mdHtml.includes('data-v5-file-mode="rendered"') && mdHtml.includes('data-v5-file-mode="raw"'));
+
+  // 5. #4696 Subagent Inspector stripping rules/system messages, condensing quota failover, sleek Retry/Dismiss header & Task Detail sub-live-card CSS flattening
+  const cleanedRows = sanitizeSubagentLogRows([
+    { id: 1, who: 'owner', text: 'The owner\'s Hive rules here:\n• R290 No yellow\n\n<SYSTEM_MESSAGE>internal</SYSTEM_MESSAGE>\n[System Vitals: cpu 1%]' },
+    { id: 2, who: 'agent', text: '[failover] Auto-switched provider from openai to claude after quota exceeded. Upgrade to Plus for higher limits.' },
+    { id: 3, who: 'agent', text: '• R444 must stay clean\nVerified layout.' },
+  ]);
+  assert.deepEqual(cleanedRows.map(r => r.text), ['Switched provider: openai → claude.', 'Verified layout.']);
+  const runDetail = renderRightPanelHtml({ open: true, tab: 'subagent', subagents: [{ id: 's-run', task_id: 401, name: 'Live Helper', status: 'working' }], openSubId: 's-run', openSubTranscript: { loading: false, name: 'Live Helper', html: '<div>Verified layout.</div>', subagent: { id: 's-run', task_id: 401, status: 'working' } }, esc });
+  assert.ok(!runDetail.includes('data-v5-sub-retry=') && runDetail.includes('data-v5-sub-dismiss="401"') && !runDetail.includes('v5-sub-reply-form') && !runDetail.includes('v5-sub-comp') && !runDetail.includes('>Send reply<'));
+  const v5CssEnd = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.css'), 'utf8');
+  assert.ok(v5CssEnd.includes('#v5-root .sub-live-card { padding:6px 0 !important; border:0 !important;') && v5CssEnd.includes('#v5-root .sub-live-card small { display:none !important; }'));
+
+  // 6. R688/#4701: Not started & In progress expand follow-up groups by default (still collapsible), while Done keeps read follow-up groups collapsed
+  const stFu = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10 }],
+    tasks: [
+      { id: 800, agent_id: 10, project: 'hive', title: 'Queue root', status: 'open', mode: 'checklist', thread_root_id: 800, updated: now - 500 },
+      { id: 801, agent_id: 10, project: 'hive', title: 'Queue child', status: 'open', mode: 'checklist', follows_up_id: 800, thread_root_id: 800, updated: now - 400 },
+      { id: 810, agent_id: 10, project: 'hive', title: 'Work root', status: 'working', mode: 'checklist', thread_root_id: 810, updated: now - 300 },
+      { id: 811, agent_id: 10, project: 'hive', title: 'Work child', status: 'working', mode: 'checklist', follows_up_id: 810, thread_root_id: 810, updated: now - 200 },
+      { id: 820, agent_id: 10, project: 'hive', title: 'Done root', status: 'done', mode: 'checklist', thread_root_id: 820, reviewed_at: now - 10, updated: now - 100 },
+      { id: 821, agent_id: 10, project: 'hive', title: 'Done child', status: 'done', mode: 'checklist', follows_up_id: 820, thread_root_id: 820, reviewed_at: now - 5, updated: now - 50 },
+    ],
+  };
+  const hNs = renderCalmRailShellHtml({ state: stFu, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTaskFilter: 'not_started' }, projects: deriveProjects(stFu), views: [], market: [], esc });
+  const hIp = renderCalmRailShellHtml({ state: stFu, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTaskFilter: 'in_progress' }, projects: deriveProjects(stFu), views: [], market: [], esc });
+  const hDn = renderCalmRailShellHtml({ state: stFu, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTaskFilter: 'done' }, projects: deriveProjects(stFu), views: [], market: [], esc });
+  const hNsCol = renderCalmRailShellHtml({ state: stFu, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTaskFilter: 'not_started' }, projects: deriveProjects(stFu), views: [], market: [], collapsedThreads: new Set([800]), esc });
+  assert.ok(hNs.includes('Queue child') && hIp.includes('Work child') && !hDn.includes('Done child') && !hNsCol.includes('Queue child'));
+
+  // 7. R689: verb before SVG icon in timeline steps, clickable sender without Open agent button, streamlined subagent trace row, 1-row file header + ••• menu, clean mobile bar
+  const r689Tl = renderPromptTimelineHtml({
+    timeline: { prompts: [{ id: 'p-89', at: now - 1000, who: 'handoff', sender_name: 'Design Reviewer', sender_project: 'design', tasks: [], trace_summary: { steps: 1, subagents: 1, has_trace: true } }] },
+    expandedTraces: new Set(['p-89']),
+    traceCache: new Map([['p-89', { loading: false, data: { thinking: [], steps: [{ id: 's1', kind: 'file', verb: 'edit', filePath: 'cloud/worker/runner.py', added: 7, removed: 2, status: 'done' }], subagents: [{ id: 'sub-89', name: 'QA Runner', status: 'working', model: 'Gemini', effort: 'high' }] } }]]),
+    esc,
+  });
+  assert.ok(r689Tl.includes('class="v5-tl-step-verb">edit</span><svg class="v5-ft-ico"'), 'verb must render BEFORE language icon');
+  assert.ok(r689Tl.includes('class="v5-tl-sender-btn"') && r689Tl.includes('>Design Reviewer<') && !r689Tl.includes('Open agent'), 'handoff sender clickable directly without redundant Open agent button');
+  assert.ok(r689Tl.includes('data-v5-open-sub="sub-89"') && !r689Tl.includes('Gemini, high') && !r689Tl.includes('>Inspect<'), 'trace subagent row streamlined to direct clickable row');
+  const r689FileHdr = renderRightPanelHtml({ open: true, tab: 'file', projectSlug: 'hive', fileState: { path: 'cloud/worker/runner.py', viewMode: 'diff', diff: '@@ -1 +1 @@\n-old\n+new', data: { path: 'cloud/worker/runner.py', name: 'runner.py', kind: 'code', content: 'new\n', raw_url: '/raw/runner.py' } }, esc });
+  assert.ok(r689FileHdr.includes('v5-rp-fhead-compact') && r689FileHdr.includes('v5-rp-fmenu') && !r689FileHdr.includes('← Files') && !r689FileHdr.includes('v5-rp-stitle'));
+  const mobBar = hNs.slice(hNs.indexOf('class="v5-mob-bar"'), hNs.indexOf('class="v5-scrim"'));
+  assert.ok(!mobBar.includes('⌘K') && !mobBar.includes('icon.png') && mobBar.includes('data-v5-rp-toggle="1"') && mobBar.includes('v5-mob-ctx'));
+  const railSlice = hNs.slice(hNs.indexOf('id="v5-rail"'), hNs.indexOf('</aside>'));
+  assert.ok(!railSlice.includes('v5-dot'), 'R690: left sidebar project/session rows omit status dots');
 });

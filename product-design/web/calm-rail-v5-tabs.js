@@ -1,5 +1,5 @@
 // Dynamic right-sidebar tab state (Antigravity-style single empty New Tab launcher), per-scope persistence, and tab bar renderer.
-import { isSubOwnerWaiting, isSubWorking } from './calm-rail-v5-model.js';
+import { fileTypeIconSvg, isSubOwnerWaiting, isSubWorking } from './calm-rail-v5-model.js';
 import { parseFileLineTarget } from './trace-craft.js';
 
 export const RP_TABS_KEY_PREFIX = 'hive.v5.rightPanelTabs.';
@@ -52,7 +52,7 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
   let scope = String(initialScope || 'global').trim() || 'global', browserSeq = 1, emptySeq = 1, termSeq = 1;
   let { tabs, activeTabId } = loadPersistedRpTabs(scope, initialTab);
   const fileStates = new Map(), browserStates = new Map(), terminalStates = new Map();
-  const mkFile = (path = '', line = null, lineEnd = null) => ({ path, project: '', loading: false, error: '', data: null, mode: line ? 'raw' : 'rendered', copied: false, findOpen: false, findQuery: '', targetLine: line || null, targetLineEnd: lineEnd || null, jumpSeq: line ? 1 : 0, seq: 0 });
+  const mkFile = (path = '', line = null, lineEnd = null, viewMode = 'file', inlineDiff = '') => ({ path, project: '', loading: false, error: '', data: null, mode: line ? 'raw' : 'rendered', viewMode: viewMode === 'diff' ? 'diff' : 'file', diff: String(inlineDiff || ''), diffLoading: false, diffLoaded: Boolean(inlineDiff), copied: false, findOpen: false, findQuery: '', targetLine: line || null, targetLineEnd: lineEnd || null, jumpSeq: line ? 1 : 0, seq: 0 });
   const mkBrowser = (url = '') => ({ url, draftUrl: url, pickMode: false, history: url ? [url] : [], historyIdx: url ? 0 : -1, reloadSeq: 0, links: { saved: [], discovered: [] }, linksLoading: false, consoleErrors: [] });
   const mkTerminal = () => ({ cmdDraft: '', running: false, entries: [], cwd: '' });
   const hydrate = () => {
@@ -75,12 +75,12 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
     if (kind === 'empty') { let id = `empty:${++emptySeq}`; while (tabs.some(t => t.id === id && t.id !== excludeId)) id = `empty:${++emptySeq}`; return { tab: normalizeRpTab({ id, kind: 'empty', title: 'New Tab', closable: true }), reuse: null }; }
     if (['files', 'changes', 'subagents'].includes(kind)) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); return ex ? { tab: ex, reuse: ex } : { tab: normalizeRpTab({ id: kind, kind, closable: true }), reuse: null }; }
     if (kind === 'file') {
-      const parsed = parseFileLineTarget(spec.path || ''), cleanPath = parsed.path, line = Number(spec.line || parsed.line || 0) || null, lineEnd = Number(spec.lineEnd || parsed.lineEnd || 0) || null;
+      const parsed = parseFileLineTarget(spec.path || ''), cleanPath = parsed.path, line = Number(spec.line || parsed.line || 0) || null, lineEnd = Number(spec.lineEnd || parsed.lineEnd || 0) || null, vMode = spec.viewMode === 'diff' ? 'diff' : 'file', inlDiff = String(spec.inlineDiff || spec.diff || '');
       if (!cleanPath) return buildSpecTab({ kind: 'files' }, excludeId);
       const id = `file:${cleanPath}`, ex = tabs.find(t => t.id === id && t.id !== excludeId);
-      if (ex) { if (spec.title) ex.title = spec.title; const st = fileStates.get(id) || (fileStates.set(id, mkFile(cleanPath, line, lineEnd)), fileStates.get(id)); if (line) { st.targetLine = line; st.targetLineEnd = lineEnd; st.mode = 'raw'; st.jumpSeq = (st.jumpSeq || 0) + 1; } return { tab: ex, reuse: ex }; }
+      if (ex) { if (spec.title) ex.title = spec.title; const st = fileStates.get(id) || (fileStates.set(id, mkFile(cleanPath, line, lineEnd, vMode, inlDiff)), fileStates.get(id)); if (spec.viewMode) st.viewMode = vMode; if (inlDiff) { st.diff = inlDiff; st.diffLoaded = true; st.diffLoading = false; } if (line) { st.targetLine = line; st.targetLineEnd = lineEnd; st.mode = 'raw'; st.jumpSeq = (st.jumpSeq || 0) + 1; } return { tab: ex, reuse: ex }; }
       const tab = normalizeRpTab({ id, kind: 'file', path: cleanPath, title: spec.title || fileBaseName(cleanPath), fullTitle: cleanPath, closable: true });
-      fileStates.set(id, mkFile(cleanPath, line, lineEnd)); return { tab, reuse: null };
+      fileStates.set(id, mkFile(cleanPath, line, lineEnd, vMode, inlDiff)); return { tab, reuse: null };
     }
     if (kind === 'subagent') {
       const subId = String(spec.subId || '').trim(); if (!subId) return buildSpecTab({ kind: 'subagents' }, excludeId);
@@ -95,7 +95,7 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
     const url = isTerm ? '' : String(spec.url || '').trim(), tab = normalizeRpTab({ id, kind, ...(url ? { url } : {}), title: spec.title || (isTerm ? 'Terminal' : (url ? shortHost(url) : 'Browser')), closable: true });
     stMap.set(id, isTerm ? mkTerminal() : mkBrowser(url)); return { tab, reuse: null };
   };
-  const openEmptyTab = () => { const built = buildSpecTab({ kind: 'empty' }); tabs = [...tabs, built.tab]; activeTabId = built.tab.id; persist(); return built.tab; };
+  const openEmptyTab = () => { const ex = tabs.find(t => t.kind === 'empty'); if (ex) { activeTabId = ex.id; persist(); return ex; } const built = buildSpecTab({ kind: 'empty' }); tabs = [...tabs, built.tab]; activeTabId = built.tab.id; persist(); return built.tab; };
   const replaceTab = (tabId, spec = {}) => {
     const idx = tabs.findIndex(t => t.id === tabId); if (idx < 0) return addTab(spec);
     const built = buildSpecTab(spec, tabId); if (!built) return null;
@@ -153,6 +153,7 @@ export function renderDynamicRpTabBarHtml({ tabs = null, activeTabId = '', fallb
       if (ownerWait > 0) lead = '<span class="v5-dot cobalt" aria-hidden="true"></span>';
     }
     else if (t.kind === 'changes') label = changedCnt > 0 ? `Changes (${changedCnt})` : 'Changes';
+    else if (t.kind === 'file') lead = fileTypeIconSvg(t.path || t.title);
     else if (t.kind === 'browser') { const liveUrl = String((browserStatesById?.get?.(t.id) || (isOn ? browserState : null))?.url || t.url || '').trim(); if (liveUrl) lead = '<span class="v5-dot good" aria-hidden="true"></span>'; label = t.title || (liveUrl ? shortHost(liveUrl) : 'Browser'); }
     const btn = `<button type="button" class="v5-rp-tab${isOn ? ' on' : ''}" data-v5-rp-tab-id="${esc(t.id)}" data-v5-rptab="${esc(t.kind)}" role="tab" aria-selected="${isOn}" title="${esc(t.fullTitle || label)}">${lead}<span class="v5-rp-tab-lbl">${esc(label)}</span></button>`;
     return `<span class="v5-rp-tab-wrap${isOn ? ' on' : ''}" data-v5-rp-tab-wrap="${esc(t.id)}">${btn}<button type="button" class="v5-rp-tab-x" data-v5-rp-close-tab="${esc(t.id)}" aria-label="Close ${esc(label)}" title="Close tab">×</button></span>`;

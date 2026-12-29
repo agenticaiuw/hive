@@ -83,11 +83,10 @@ pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, p
         (((util + rel) * 1000.0) as i64, rid(r), r, low)
     }).collect();
     scored_pins.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let mut scored: Vec<(i64, i64, &Value, String)> = standing.into_iter().zip(stand_rels).filter_map(|((r, low), rel)| {
+    let mut scored: Vec<(i64, i64, &Value, String)> = standing.into_iter().zip(stand_rels).map(|((r, low), rel)| {
         let (sc, exps, acks, ov) = (r["scope"].as_str().unwrap_or("").trim(), r["exposures"].as_f64().unwrap_or(0.0).max(r["hits"].as_f64().unwrap_or(0.0)), r["acks"].as_f64().unwrap_or(0.0), r["overrides"].as_f64().unwrap_or(0.0));
         let (util, cw) = (((acks + 1.0) / (exps + 5.0)).clamp(0.12, 1.0) * (1.0 - (ov * 0.35).min(0.8)), consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or("")));
-        let has_when = rule_when_obj(r).as_ref().is_some_and(|o| !o.is_empty());
-        (!(sc.is_empty() && !has_when && cw < 1.2 && exps >= 15.0 && acks <= 0.0 && rel < 0.32)).then(|| (((scope_w(sc) * 0.75 + cw * 0.55 + rel * 3.4 + util * 0.9) * 1000.0) as i64, rid(r), r, low))
+        (((scope_w(sc) * 0.75 + cw * 0.55 + rel * 3.4 + util * 0.9) * 1000.0) as i64, rid(r), r, low)
     }).collect();
     scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let cap = max_chars.max(200);
@@ -390,6 +389,6 @@ mod compiler_regression_tests {
             json!({"id": 4, "scope": "", "exposures": 40, "acks": 0, "text": "Never bypass authentication checks on internal routes."}),
         ];
         let ms = compile_taste_manifesto(&starve_rules, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS);
-        assert!(!ms.rule_ids.contains(&1) && ms.rule_ids.contains(&2) && ms.rule_ids.contains(&3) && ms.rule_ids.contains(&4), "ids={:?}", ms.rule_ids);
+        assert!(ms.rule_ids.contains(&1) && ms.rule_ids.contains(&2) && ms.rule_ids.contains(&3) && ms.rule_ids.contains(&4), "standing rules must never be starved out: ids={:?}", ms.rule_ids);
     }
 }

@@ -1402,6 +1402,17 @@ struct ChatTests {
         tlStore.appendOptimistic(clientMsgId: "cm-test-2", projectSlug: "hive", taskId: nil, text: "Failed prompt")
         tlStore.removeOptimistic(clientMsgId: "cm-test-2")
         precondition(tlStore.optimisticPrompts(forScope: "proj:hive").isEmpty, "removeOptimistic must clear failed optimistic item")
+        // 5-fix checks: 1:1 subagent claim, edit diff synthesis/stats, & FileTypeIcon vector logo coverage
+        let sharedSub = SubagentItem(["id": "task:500", "name": "Worker", "status": "working", "task_id": 500, "target_task_ids": [501, 502]])
+        let t501 = TaskItem(id: 501, title: "Task A", status: "waiting_on", project: "hive", need: "", updated: 100, mode: "checklist"), t502 = TaskItem(id: 502, title: "Task B", status: "waiting_on", project: "hive", need: "", updated: 100, mode: "checklist")
+        precondition(CalmRailModel.isSubagentBackedWorking(t501, allTasks: [t501, t502], subagents: [sharedSub]) && !CalmRailModel.isSubagentBackedWorking(t502, allTasks: [t501, t502], subagents: [sharedSub]), "1 running subagent must back at most 1 In progress task")
+        let editStep = PromptTraceStep.parse(["id": "e1", "tool": "edit_file", "arguments": ["Path": "app.py", "Target": "old1", "Replacement": "new1\nnew2"]], idx: 0)
+        precondition(editStep.kind == "edit" && editStep.added == 2 && editStep.removed == 1 && editStep.diff.contains("+new2") && editStep.diff.contains("-old1"), "Edit trace step must synthesize diff & counts: \(editStep)")
+        let stepParsed = ChatEntry.fromStepRow(id: 1, who: "tool", text: "{\"tool\":\"edit_file\",\"arguments\":{\"Path\":\"main.swift\",\"Target\":\"a\",\"Replacement\":\"b\\nc\"}}")?.entry
+        precondition(stepParsed?.stepKind == "edit" && stepParsed?.stepAdded == 2 && stepParsed?.stepRemoved == 1 && stepParsed?.stepDiff.contains("+c") == true, "ChatEntry.fromStepRow must extract stepDiff & counts")
+        let pyHighlighted = SyntaxHighlighter.highlightLine("def run(x): # ok", ext: "py")
+        precondition(pyHighlighted.runs.contains { $0.foregroundColor == Color(hex: 0xC4A7F7) } && pyHighlighted.runs.contains { $0.foregroundColor == Ink.faint }, "SyntaxHighlighter must highlight Python keywords and comments")
+        precondition(SubagentHistoryBody.cleanTranscriptText("The following is a <SYSTEM_MESSAGE>...\n• R290 rule\n<USER_REQUEST>Real task</USER_REQUEST>", who: "owner") == "Real task" && SubagentHistoryBody.compactFailoverNote("Auto-switched provider from codex to Antigravity (gemini-4-neon). Upgrade to Plus...") == "Switched to Antigravity (gemini-4-neon)", "SubagentHistoryBody must strip system/rules and collapse failover notes")
         let _ = LazyCard { EmptyView() }; let _ = FlatHairlineList { EmptyView() }; let _ = Spinner()
         print("PASS: all Mac HiveIDE unit tests (including Hive v2 dynamic tabs, flat hairline lists, R645 clean core nav, Files scope/tree/deliverables, #4321 node online, #4419/#4420 VoiceEngine, and all prior regression suites)")
     }

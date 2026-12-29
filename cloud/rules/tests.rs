@@ -502,12 +502,21 @@ fn pinned_utility_ranking_demotion_and_compiled_rule_retirement() {
         "Root cause on /api/state card 500 error: null project slug caused unwrap panic; guarded with unwrap_or_default and verified test.",
         "", ""
     ).is_none());
-    assert!(verifiers::check_task_outcome_alignment(
-        "Capture a screenshot of the settings page",
-        "Take a screenshot of settings",
-        "Updated settings.",
-        "", ""
-    ).is_some());
+    assert!(verifiers::check_task_outcome_alignment("Capture a screenshot of the settings page", "Take a screenshot of settings", "Updated settings.", "", "").is_some());
+}
+
+#[test]
+fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation() {
+    for bad_stub in ["Submitted via end_turn", "Recorded in end_turn.", "see above", "details below"] {
+        assert!(verifiers::is_hollow_meta_stub(bad_stub) && verifiers::check_outcome_hygiene(bad_stub).is_some() && verifiers::check_outcome_hygiene_for_task("Fix bug", "Fix bug", bad_stub).is_some());
+    }
+    assert!(verifiers::check_task_outcome_alignment("Diagnose why subagent stalls happen repeatedly", "Diagnose why subagent stalls happen repeatedly across active workers", "Fixed bug now.", "", "").is_some());
+    assert!(verifiers::check_outcome_hygiene_for_task("Audit OAuth token refresh paths", "Audit OAuth token refresh paths", "Audited OAuth.\n<details><summary>Details</summary>Found 3 stale lock issues inside worker cache.</details>").unwrap().contains("visibly outside `<details>`"));
+    assert!(verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers: Redis cuts tail latency by 4x.").unwrap().contains("unlinked prose dead-end"));
+    assert!(verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers; registered follow-up task #420 to implement LRU cache.").is_none());
+    assert!(verifiers::check_outcome_hygiene_for_task("Audit OAuth token refresh paths", "Audit OAuth token refresh paths", "Audited all OAuth token refresh paths across server and desktop clients; confirmed mutex already guards expiry, no action required.").is_none());
+    let standing = vec![json!({"id": 77, "scope": "", "exposures": 120, "acks": 0, "text": "Use crisp direct replies without boilerplate."})];
+    assert!(compile_taste_manifesto(&standing, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&77));
 }
 
 #[allow(unexpected_cfgs)]

@@ -354,7 +354,7 @@ pub fn session_folder(p: &Path, session: &str) -> Option<String> {
     if !session.trim().is_empty() { cache_antigravity_desktop_title(session); }
     (!session.trim().is_empty()).then(|| read_doc(p)["sessions"][sid_key(session)]["folder"].as_str().map(super::canonical_folder)).flatten().filter(|s| !s.is_empty())
 }
-const SUBAGENT_TTL: u64 = 600;
+const SUBAGENT_TTL: u64 = 3600;
 fn prune_subs(m: &mut serde_json::Map<String, Value>, now: u64) {
     m.retain(|_, v| v.as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) <= SUBAGENT_TTL));
     if m.len() > 32 { let mut ks: Vec<(String, u64)> = m.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect(); ks.sort_by_key(|(_, ts)| *ts); for (k, _) in ks.into_iter().take(m.len() - 32) { m.remove(&k); } }
@@ -407,6 +407,7 @@ pub fn resolve_subagent_task(p: &Path, session: &str, payload: &Value, tasks: &[
     let tid = best_matching_task_id(tasks, nm, &format!("{}\n{}", payload["prompt"].as_str().unwrap_or(""), payload["summary"].as_str().unwrap_or(""))).or_else(|| tasks.first().and_then(|t| t["id"].as_i64()).filter(|&n| n > 0))?; remember_subagent_task(p, session, &[id, cid], tid, nm); Some((tid, nm.into()))
 }
 pub fn subagent_heartbeat_payload(p: &Path, parent_hint: &str, sub_id: &str, tname: &str, target: &str, cmd: &str, interval_secs: u64) -> Option<(i64, Value)> {
+    touch_subagent_active(p, parent_hint, sub_id);
     let (sid, doc, now) = (sub_id.trim(), read_doc(p), now_secs()); if sid.is_empty() { return None; }
     let owner = (!parent_hint.trim().is_empty() && doc["sessions"][sid_key(parent_hint)]["subagent_tasks"].get(sid).is_some()).then(|| sid_key(parent_hint).to_string()).or_else(|| doc["sessions"].as_object()?.iter().find_map(|(k, v)| v["subagent_tasks"].get(sid).and_then(|e| e["tid"].as_i64().filter(|&n| n > 0)).map(|_| k.clone())))?;
     let e = doc["sessions"][&owner]["subagent_tasks"].get(sid)?; let (tid, nm, hb) = (e["tid"].as_i64().filter(|&n| n > 0)?, e["name"].as_str().unwrap_or("").to_string(), e["hb_at"].as_u64().unwrap_or(0)); if hb > 0 && now.saturating_sub(hb) < interval_secs { return None; }
@@ -428,7 +429,7 @@ pub fn sync_subagents_list(p: &Path, session: &str, resp: &[&Value]) {
     for item in arr {
         let Some(cid) = item["conversationId"].as_str().or(item["conversation_id"].as_str()).map(str::trim).filter(|s| !s.is_empty() && *s != session) else { continue };
         match item["state"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
-            "running" | "waiting_for_dependents" | "working" => live.push(cid.into()),
+            "running" | "waiting_for_dependents" | "working" | "waiting" | "pending" => live.push(cid.into()),
             "idle" | "done" | "completed" | "error" | "failed" | "stopped" => idle.push(cid.into()),
             _ => {}
         }
@@ -444,6 +445,17 @@ pub fn sync_subagents_list(p: &Path, session: &str, resp: &[&Value]) {
         });
         if !live.is_empty() { s.remove("stop_blocks"); } else if empty { s.remove("active_subagents"); }
     });
+}
+pub fn clear_active_subagents(p: &Path, session: &str) {
+    if session.trim().is_empty() { return; }
+    mutate(p, session, |s, _| { s.remove("active_subagents"); s.remove("waiting_bg_at"); s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); });
+}
+pub fn touch_subagent_active(p: &Path, parent: &str, sub_id: &str) {
+    let (par, sid) = (parent.trim(), sub_id.trim());
+    if par.is_empty() || sid.is_empty() || par == sid { return; }
+    if read_doc(p)["sessions"][sid_key(par)]["active_subagents"].get(sid).and_then(Value::as_u64).is_some_and(|t| now_secs().saturating_sub(t) >= 60) {
+        mutate(p, par, |s, now| { subs_mut(s, now).insert(sid.into(), json!(now)); });
+    }
 }
 pub fn track_subagent_end(p: &Path, session: &str, id: &str) {
     if session.trim().is_empty() { return; }
@@ -573,6 +585,32 @@ pub fn is_actionable_agent_task(t: &Value) -> bool {
 }
 pub fn actionable_open_tasks(tasks: &[Value]) -> Vec<Value> { tasks.iter().filter(|t| is_actionable_agent_task(t)).cloned().collect() }
 pub fn independent_open_tasks(tasks: &[Value]) -> Vec<(i64, String)> { tasks.iter().filter(|t| is_actionable_agent_task(t)).map(|t| (t["id"].as_i64().unwrap_or(0), cap_chars(&t["title"].as_str().unwrap_or("").trim().replace('\n', " "), 90))).filter(|(id, title)| *id > 0 || !title.is_empty()).collect() }
+fn task_footprints(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let arr: Vec<&str> = v.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).or_else(|| v.as_str().map(|s| vec![s])).unwrap_or_default();
+    for raw in arr {
+        let t = raw.trim();
+        let n = if t.is_empty() { continue } else if t == "." || t == "./" { ".".into() } else { hive_protocol::normalize_rel_path(t).to_ascii_lowercase().trim_start_matches("./").trim_end_matches('/').to_string() };
+        if !n.is_empty() && !out.contains(&n) { out.push(n); }
+    }
+    out
+}
+/// Groups actionable tasks with overlapping `writes`/`reads` (or `files`) into connected workstreams.
+pub fn independent_workstream_count(tasks: &[Value]) -> usize {
+    let fps: Vec<(Vec<String>, Vec<String>)> = tasks.iter()
+        .filter(|t| is_actionable_agent_task(t) && (t["id"].as_i64().unwrap_or(0) > 0 || !t["title"].as_str().unwrap_or("").trim().is_empty()))
+        .map(|t| { let mut w = task_footprints(&t["writes"]); w.extend(task_footprints(&t["files"])); (w, task_footprints(&t["reads"])) })
+        .collect();
+    let n = fps.len(); if n < 2 { return n; }
+    let ov = |a: usize, b: usize| fps[a].0.iter().any(|x| fps[b].0.iter().chain(&fps[b].1).any(|y| hive_protocol::rules::verifiers::footprints_overlap(x, y))) || fps[b].0.iter().any(|x| fps[a].1.iter().any(|y| hive_protocol::rules::verifiers::footprints_overlap(x, y)));
+    let (mut vis, mut count) = (vec![false; n], 0usize);
+    for i in 0..n {
+        if vis[i] { continue; }
+        count += 1; vis[i] = true; let mut st = vec![i];
+        while let Some(u) = st.pop() { for (v, seen) in vis.iter_mut().enumerate() { if !*seen && ov(u, v) { *seen = true; st.push(v); } } }
+    }
+    count
+}
 pub fn open_task_lines(rows: &[Value]) -> String {
     rows.iter().map(|t| {
         let bl: Vec<String> = t["blocked_by"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|d| format!("#{d}")).collect();
@@ -585,16 +623,120 @@ pub fn parallel_subagent_gate(p: &Path, session: &str, tool: &str, tasks: &[Valu
     if session.trim().is_empty() { return None; }
     let active_bg = active_subagent_count(p, session);
     if active_bg == 0 && has_waiting_bg_timer(p, session) { return None; }
-    let indep = independent_open_tasks(tasks);
-    if indep.len() < 2 || active_bg >= indep.len() { return None; }
-    let sig = format!("{active_bg}:{}", tasks_sig(&indep));
+    let (indep, workstreams) = (independent_open_tasks(tasks), independent_workstream_count(tasks));
+    if workstreams < 2 || active_bg >= 2 || active_bg >= workstreams { return None; }
+    let sig = tasks_sig(&indep);
     if read_doc(p)["sessions"][sid_key(session)]["parallel_nudged_sig"].as_str() == Some(sig.as_str()) { return None; }
     mutate(p, session, |s, _| { s.insert("parallel_nudged_sig".into(), json!(sig)); });
     let pinned = active_pinned_task_ids(p, session);
     let shown: Vec<&(i64, String)> = { let u: Vec<_> = indep.iter().filter(|(id, _)| *id <= 0 || !pinned.contains(id)).collect(); if u.is_empty() { indep.iter().collect() } else { u } };
     let list = shown.iter().take(4).map(|(id, t)| if *id > 0 { format!("#{id} {t}") } else { t.clone() }).collect::<Vec<_>>().join("; ");
     let bg = if active_bg == 0 { "zero active subagents running".into() } else { format!("only {active_bg} active subagent(s) running") };
-    Some(format!("Parallel subagent gate: {} independent open tasks are queued with {bg} ({list}). Launch parallel subagents right now via `invoke_subagent` (one per independent task/workstream) instead of serializing them in one thread — or retry `{tool}` only if these tasks share files/state and must run sequentially.", indep.len()))
+    let scope = if workstreams == indep.len() { format!("{workstreams} independent open tasks") } else { format!("{workstreams} independent workstreams ({} tasks)", indep.len()) };
+    Some(format!("Parallel subagent gate: {scope} are queued with {bg} ({list}). Launch parallel subagents right now via `invoke_subagent` (one per independent task/workstream) instead of serializing them in one thread — or retry `{tool}` only if these tasks share files/state and must run sequentially."))
+}
+fn split_ro_shell_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
+    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
+    let (mut segs, mut cur, mut tok, mut q) = (Vec::new(), Vec::new(), String::new(), None::<char>);
+    let mut cs = joined.chars().peekable();
+    while let Some(c) = cs.next() {
+        if let Some(qc) = q {
+            if qc == '"' && (c == '`' || (c == '$' && cs.peek() == Some(&'('))) { return None; }
+            if c == '\\' && qc == '"' { if let Some(n) = cs.next() { tok.push(n); } } else if c == qc { q = None; } else { tok.push(c); }
+            continue;
+        }
+        match c {
+            '\'' | '"' => q = Some(c),
+            '`' => return None,
+            '$' if cs.peek() == Some(&'(') => return None,
+            '<' if cs.peek() == Some(&'<') => { cs.next(); if cs.peek() != Some(&'<') { return None; } tok.push_str("<<<"); }
+            '\\' => if let Some(n) = cs.next() { tok.push(n); },
+            '#' if tok.is_empty() => while cs.next().is_some_and(|n| n != '\n') {},
+            ';' | '\n' | '&' | '|' => {
+                if !tok.is_empty() { cur.push(std::mem::take(&mut tok)); }
+                if matches!(c, '&' | '|') && cs.peek() == Some(&c) { cs.next(); } else if c == '&' { return None; }
+                if !cur.is_empty() { segs.push(std::mem::take(&mut cur)); }
+            }
+            x if x.is_whitespace() => if !tok.is_empty() { cur.push(std::mem::take(&mut tok)); },
+            _ => tok.push(c),
+        }
+    }
+    if q.is_some() { return None; }
+    if !tok.is_empty() { cur.push(tok); }
+    if !cur.is_empty() { segs.push(cur); }
+    Some(segs)
+}
+fn is_ro_python_snippet(code: &str) -> bool {
+    let low = code.to_ascii_lowercase();
+    if low.trim().is_empty() || [".write(", ".writelines(", ".unlink(", ".rmdir(", ".mkdir(", ".makedirs(", ".rename(", ".replace(", ".symlink_to(", ".chmod(", ".chown(", ".touch(", ".truncate(", ".dump(", ".to_csv(", ".to_parquet(", "shutil.", "os.remove", "os.unlink", "os.rmdir", "os.rename", "os.replace", "os.system", "os.popen", "os.exec", "os.spawn", "os.mkdir", "os.makedirs", "subprocess.", "pty.", "requests.post", "requests.put", "requests.delete", "requests.patch", "write_text(", "write_bytes(", "namedtemporaryfile", "mkstemp"].iter().any(|m| low.contains(m)) { return false; }
+    if low.contains("sqlite3") && ["insert ", "update ", "delete ", "drop ", "alter ", "create ", "replace "].iter().any(|k| low.contains(k)) { return false; }
+    let mut pos = 0;
+    while let Some(rel) = low[pos..].find("open(") {
+        let call = low[pos + rel + 5..].split(')').next().unwrap_or("");
+        if ["'w", "\"w", "'a", "\"a", "'x", "\"x", "+'", "+\"", "mode='w", "mode=\"w", "mode='a", "mode=\"a", "mode='x", "mode=\"x"].iter().any(|m| call.contains(m)) { return false; }
+        pos += rel + 5;
+    }
+    true
+}
+/// Returns true when every chained/piped segment in `cmd` is a pure read-only inspection command.
+pub fn is_read_only_shell_cmd(cmd: &str) -> bool {
+    let Some(segs) = split_ro_shell_segments(cmd).filter(|s| !s.is_empty()) else { return false };
+    for seg in segs {
+        let (mut clean, mut i) = (Vec::new(), 0usize);
+        while i < seg.len() {
+            let t = seg[i].as_str();
+            if matches!(t, "2>&1" | "1>&2" | ">&2" | ">/dev/null" | "1>/dev/null" | "2>/dev/null" | "&>/dev/null" | ">>/dev/null" | "2>>/dev/null") { i += 1; continue; }
+            if matches!(t, ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "&>>") { if seg.get(i + 1).map(String::as_str) == Some("/dev/null") { i += 2; continue; } return false; }
+            if t.starts_with('>') || t.starts_with("1>") || t.starts_with("2>") || t.starts_with("&>") { return false; }
+            clean.push(seg[i].clone()); i += 1;
+        }
+        let mut idx = 0usize;
+        while idx < clean.len() {
+            let tok = clean[idx].as_str();
+            if tok.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) { idx += 1; continue; }
+            if matches!(tok.to_ascii_lowercase().as_str(), "env" | "command" | "time" | "nice" | "nohup") { idx += 1; while idx < clean.len() && clean[idx].starts_with('-') { idx += 1; } continue; }
+            break;
+        }
+        let Some(head) = clean.get(idx) else { continue };
+        let (base, rest) = (head.rsplit('/').next().unwrap_or(head).to_ascii_lowercase(), &clean[idx + 1..]);
+        let ok = match base.as_str() {
+            "echo" | "printf" | "true" | "false" | "pwd" | "cd" | "ls" | "ll" | "la" | "dir" | "tree" | "stat" | "file" | "readlink" | "realpath" | "basename" | "dirname" | "which" | "whereis" | "type" | "whoami" | "id" | "uname" | "hostname" | "date" | "env" | "printenv" | "cat" | "head" | "tail" | "less" | "more" | "bat" | "nl" | "tac" | "rev" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "wc" | "uniq" | "cut" | "tr" | "diff" | "cmp" | "comm" | "du" | "df" | "ps" | "pgrep" | "lsof" | "uptime" | "free" | "vm_stat" | "sw_vers" | "shasum" | "sha256sum" | "md5" | "md5sum" | "cksum" | "jq" => true,
+            "sort" => !rest.iter().any(|a| a == "-o" || a.starts_with("--output")),
+            "sysctl" => !rest.iter().any(|a| a.starts_with("-w")),
+            "sed" => !rest.iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place")),
+            "awk" => !rest.iter().any(|a| { let l = a.to_ascii_lowercase(); l.contains("system(") || l.contains('>') }),
+            "find" => !rest.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-fprint" | "-fprintf")),
+            "codesign" => rest.iter().any(|a| matches!(a.as_str(), "-d" | "-dv" | "-v" | "--verify" | "--display")) && !rest.iter().any(|a| matches!(a.as_str(), "-s" | "--sign" | "--remove-signature")),
+            "sqlite3" => rest.iter().any(|a| a == "-readonly") || rest.iter().filter(|a| !a.starts_with('-')).nth(1).is_some_and(|q| ["select", "pragma", "explain", ".schema", ".tables", ".dump"].iter().any(|p| q.trim_start().to_ascii_lowercase().starts_with(p))),
+            "git" => {
+                let mut j = 0;
+                while j < rest.len() { let a = rest[j].as_str(); if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") { j += 2; } else if a.starts_with('-') { j += 1; } else { break; } }
+                let (sub, args) = (rest.get(j).map(|s| s.to_ascii_lowercase()).unwrap_or_default(), rest.get(j + 1..).unwrap_or(&[]));
+                match sub.as_str() {
+                    "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "blame" | "annotate" | "describe" | "shortlog" | "grep" | "fetch" | "for-each-ref" | "show-ref" | "name-rev" | "merge-base" | "check-ignore" | "count-objects" | "verify-commit" | "verify-tag" => true,
+                    "branch" => !args.iter().any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy" | "--set-upstream-to" | "--unset-upstream" | "--edit-description") || !a.starts_with('-')),
+                    "tag" => args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-l" | "--list")),
+                    "remote" => args.first().is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "show")),
+                    "stash" => args.first().is_some_and(|a| matches!(a.as_str(), "list" | "show")),
+                    "config" => args.iter().any(|a| matches!(a.as_str(), "-l" | "--list" | "--get" | "--get-all")),
+                    "reflog" => args.first().is_none_or(|a| a == "show" || a.starts_with('-')),
+                    _ => false,
+                }
+            }
+            "gh" => {
+                let subs: Vec<&str> = rest.iter().map(String::as_str).filter(|a| !a.starts_with('-')).take(2).collect();
+                match (subs.first().copied().unwrap_or(""), subs.get(1).copied().unwrap_or("")) {
+                    ("run", "list" | "view" | "watch") | ("pr", "list" | "view" | "status" | "diff" | "checks") | ("issue", "list" | "view" | "status") | ("repo", "view" | "list") | ("release", "list" | "view") | ("workflow", "list" | "view") | ("auth", "status") | ("status" | "search", _) => true,
+                    ("api", _) => !rest.iter().enumerate().any(|(k, a)| matches!(a.as_str(), "-f" | "-F" | "--field" | "--raw-field" | "--input") || (matches!(a.as_str(), "-X" | "--method") && rest.get(k + 1).is_some_and(|m| !m.eq_ignore_ascii_case("GET"))) || a.strip_prefix("--method=").is_some_and(|m| !m.eq_ignore_ascii_case("GET"))),
+                    _ => false,
+                }
+            }
+            "python" | "python3" => rest == ["--version"] || rest == ["-V"] || (rest.len() >= 2 && rest[0] == "-m" && rest[1] == "json.tool") || rest.iter().position(|a| a == "-c").is_some_and(|ci| rest[..ci].iter().all(|a| a.starts_with('-')) && rest.get(ci + 1).is_some_and(|c| is_ro_python_snippet(c))),
+            _ => false,
+        };
+        if !ok { return false; }
+    }
+    true
 }
 pub fn uncovered_working_warning(p: &Path, session: &str, tasks: &[Value], prompt: &str) -> Option<String> {
     if session.trim().is_empty() { return None; }
@@ -699,19 +841,20 @@ pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: b
     if is_ownership_transferred(p, session) || (!raw_sid.is_empty() && is_ownership_transferred(p, raw_sid)) { return StopDecision::Allow { mark_idle: false, skip_checks: true }; }
     if has_flag(p, session, "paused_needs") { set_flag_val(p, session, "paused_needs", false); return StopDecision::Allow { mark_idle: true, skip_checks: true }; }
     let agent_open = if open_ok { actionable_open_tasks(tasks) } else { Vec::new() };
-    let (indep, list) = (independent_open_tasks(&agent_open), if open_ok { open_task_lines(&agent_open) } else { offline_open(p, session) });
+    let (indep, workstreams, list) = (independent_open_tasks(&agent_open), independent_workstream_count(&agent_open), if open_ok { open_task_lines(&agent_open) } else { offline_open(p, session) });
     if list.is_empty() && pending_untracked.is_none() { clear_stop_blocks(p, session); return StopDecision::Allow { mark_idle: true, skip_checks: false }; }
     if pending_untracked.is_none() {
         let active_bg = active_subagent_count(p, session);
         if active_bg > 0 || has_waiting_bg_timer(p, session) {
-            if open_ok && indep.len() >= 2 && active_bg > 0 && active_bg < indep.len() {
-                let bg_sig = format!("{active_bg}:{}", tasks_sig(&indep));
+            if has_waiting_bg_timer(p, session) { return StopDecision::Allow { mark_idle: false, skip_checks: true }; }
+            if open_ok && workstreams >= 2 && active_bg < workstreams.min(3) {
+                let bg_sig = tasks_sig(&indep);
                 if read_doc(p)["sessions"][sid_key(session)]["bg_parallel_sig"].as_str() != Some(bg_sig.as_str()) {
                     mutate(p, session, |s, _| { s.insert("bg_parallel_sig".into(), json!(bg_sig)); });
-                    return StopDecision::Block(format!("Parallel execution check: only {active_bg} active subagent(s) running while {} independent actionable tasks remain:\n{list}\nLaunch parallel subagents right now via `invoke_subagent` for any remaining independent tasks (disjoint files/scopes) instead of serializing them; stop again only if the running subagent(s) already cover every remaining task.", indep.len()));
+                    return StopDecision::Block(format!("Parallel execution check: only {active_bg} active subagent(s) running while {workstreams} independent actionable tasks remain:\n{list}\nLaunch parallel subagents right now via `invoke_subagent` for any remaining independent tasks (disjoint files/scopes) instead of serializing them; stop again only if the running subagent(s) already cover every remaining task."));
                 }
             }
-            if active_bg > 0 && !session.trim().is_empty() && indep.len() <= active_bg && !wait_inbox_watcher_alive(p, session) && !wait_inbox_watcher_alive(p, raw_sid) && now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(session)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) > 120 {
+            if !session.trim().is_empty() && workstreams.min(3) <= active_bg && !wait_inbox_watcher_alive(p, session) && !wait_inbox_watcher_alive(p, raw_sid) && now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(session)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) > 120 {
                 mutate(p, session, |s, now| { s.insert("wait_inbox_nudged_at".into(), json!(now)); });
                 let cmd = format_wait_inbox_cmd(&resolved_hive_bin(), raw_sid, session);
                 return StopDecision::Block(format!("Before parking to wait on {active_bg} background subagent(s), start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{cmd}\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so any new owner message wakes you in <1s to delegate immediately."));
@@ -731,7 +874,7 @@ pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: b
     if attempt >= 2 { parts.push("SECOND STOP ATTEMPT BLOCKED — actionable unfinished tasks are STILL open with zero active subagents running. Do NOT output a text-only reply; immediately call `invoke_subagent` / work tools / `end_tasks` in this turn.".into()); }
     if let Some(preview) = pending_untracked { parts.push(format!("Hive task tracker: you haven't recorded the owner's latest prompt via `add_tasks` yet (\"{preview}\"). Record it with `add_tasks` immediately.")); }
     if !list.is_empty() {
-        let par = if indep.len() >= 2 { format!("\nPARALLEL SUBAGENT COMMAND: {} independent actionable tasks remain with zero active subagents — immediately launch parallel subagents via `invoke_subagent` RIGHT NOW (one per independent task/workstream on disjoint files/scopes) instead of stopping or working sequentially.", indep.len()) } else { String::new() };
+        let par = if workstreams >= 2 { format!("\nPARALLEL SUBAGENT COMMAND: {workstreams} independent actionable tasks remain with zero active subagents — immediately launch parallel subagents via `invoke_subagent` RIGHT NOW (one per independent task/workstream on disjoint files/scopes) instead of stopping or working sequentially.") } else { String::new() };
         parts.push(format!("Unfinished Hive Tasks remain for this session:\n{list}{par}\nClose EVERY already-completed task immediately via `end_tasks(task=ID, done=true, outcome=...)` (or batch `end_tasks(tasks=[{{task, done:true, outcome}}, ...])`), finish remaining work, or pause cleanly via `end_tasks(task=ID, done=false, why=..., need=...)`. {done_invariant}"));
     }
     StopDecision::Block(parts.join("\n\n"))

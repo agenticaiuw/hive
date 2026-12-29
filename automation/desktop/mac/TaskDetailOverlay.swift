@@ -233,7 +233,8 @@ struct CalmRailTaskRowView: View {
     @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        let rowH: CGFloat = isChild ? 36 : 42, hPad: CGFloat = isChild ? 10 : 14
+        HStack(spacing: 0) {
             Button(action: onOpen) {
                 HStack(spacing: 10) {
                     TaskStatusIcon(glyph)
@@ -242,7 +243,11 @@ struct CalmRailTaskRowView: View {
                         .foregroundStyle(dimmed ? Ink.muted : Ink.text)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }.contentShape(Rectangle())
+                }
+                .padding(.leading, hPad)
+                .padding(.trailing, 8)
+                .frame(maxWidth: .infinity, minHeight: rowH, alignment: .leading)
+                .contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
             if followUpCount > 0, let onToggleThread {
                 Button(action: onToggleThread) {
@@ -255,42 +260,48 @@ struct CalmRailTaskRowView: View {
                     .foregroundStyle(Ink.faint)
                     .padding(.horizontal, 6).frame(height: 22)
                     .contentShape(Rectangle())
-                }.buttonStyle(HandPlain()).handCursor().help(threadExpanded ? "Collapse follow-ups" : "Expand follow-ups")
+                }.buttonStyle(HandPlain()).handCursor().help(threadExpanded ? "Collapse follow-ups" : "Expand follow-ups").padding(.trailing, 6)
             }
             if isDone, let onToggleRead, hovering {
                 Button(action: onToggleRead) {
-                    Image(systemName: isUnread ? "checkmark" : "circle.fill")
-                        .font(.system(size: isUnread ? 10.5 : 6, weight: .semibold))
-                        .foregroundStyle(Ink.muted)
-                        .frame(width: 22, height: 22)
-                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 5))
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
-                        .contentShape(RoundedRectangle(cornerRadius: 5))
-                }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark read" : "Mark unread")
-            }
-            if !duration.isEmpty {
-                Text(duration).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
-            }
-            if !right.isEmpty {
-                if exception {
-                    Text(right).font(Ink.metaFont(.medium)).foregroundStyle(alert ? Ink.alert : Ink.honey)
+                    Text(isUnread ? "Mark read" : "Mark unread")
+                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                         .padding(.horizontal, 8).frame(height: 22)
-                        .background(alert ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6)).fixedSize()
-                } else {
-                    Text(right).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
-                }
+                        .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                        .contentShape(Capsule())
+                }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark as read" : "Mark as unread").padding(.trailing, 6)
+            } else if isDone && isUnread {
+                Circle().fill(Ink.honey).frame(width: 6, height: 6).padding(.trailing, 8).accessibilityHidden(true)
             }
-            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+            Button(action: onOpen) {
+                HStack(spacing: 8) {
+                    if !duration.isEmpty {
+                        Text(duration).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
+                    }
+                    if !right.isEmpty {
+                        if exception {
+                            Text(right).font(Ink.metaFont(.medium)).foregroundStyle(alert ? Ink.alert : Ink.honey)
+                                .padding(.horizontal, 8).frame(height: 22)
+                                .background(alert ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6)).fixedSize()
+                        } else {
+                            Text(right).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
+                        }
+                    }
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                }
+                .padding(.trailing, hPad)
+                .frame(minHeight: rowH)
+                .contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).handCursor()
         }
-        .padding(.horizontal, isChild ? 10 : 14)
-        .frame(minHeight: isChild ? 36 : 42)
+        .frame(minHeight: rowH)
         .background(hovering ? Ink.hover.opacity(0.45) : Color.clear, in: RoundedRectangle(cornerRadius: isChild ? 6 : 0))
         .onHover { hovering = $0 }
         .help(title)
         .contextMenu {
             if isDone, let onToggleRead {
                 Button { onToggleRead() } label: {
-                    Label(isUnread ? "Mark read" : "Mark unread", systemImage: isUnread ? "checkmark.circle" : "circle.fill")
+                    Label(isUnread ? "Mark as read" : "Mark as unread", systemImage: isUnread ? "checkmark.circle" : "circle.fill")
                 }
             }
         }

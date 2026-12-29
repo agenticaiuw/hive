@@ -120,7 +120,26 @@ if [ "$1" = "mac-install" ]; then
     [ -d "$old/Contents/PlugIns/Safari.appex" ] && /usr/bin/pluginkit -r "$old/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
     "$lsreg" -u "$old" >/dev/null 2>&1 || true
   done
-  rm -rf "${dest}.new" "${dest%/*}/.Hive.app."* /tmp/Hive.app.old.* 2>/dev/null || true; case "$src" in "$HOME/.config/hive/pending-update"*) rm -rf "$HOME/.config/hive/pending-update" 2>/dev/null || true ;; esac
+  rm -rf "${dest}.new" "${dest%/*}/.Hive.app."* /tmp/Hive.app.old.* 2>/dev/null || true
+  case "$src" in "$HOME/.config/hive/pending-update"*) rm -rf "$HOME/.config/hive/pending-update" 2>/dev/null || true ;; esac
+  if [ "$dest" = "$inst_app" ] && [ -d "$HOME/.config/hive/pending-update/Hive.app" ]; then
+    python3 - "$HOME/.config/hive/pending-update/Hive.app/Contents/Info.plist" "$dest/Contents/Info.plist" <<'PY' >/dev/null 2>&1 && rm -rf "$HOME/.config/hive/pending-update" 2>/dev/null || true
+import plistlib, sys
+def read_p(p):
+    with open(p, 'rb') as f: return plistlib.load(f)
+def ver_t(v):
+    return tuple(int(x) for x in str(v or '').split('.') if x.isdigit())
+p, d = read_p(sys.argv[1]), read_p(sys.argv[2])
+pv, dv = ver_t(p.get('CFBundleShortVersionString') or p.get('CFBundleVersion')), ver_t(d.get('CFBundleShortVersionString') or d.get('CFBundleVersion'))
+ps, ds = str(p.get('HiveGitSha') or '').lower(), str(d.get('HiveGitSha') or '').lower()
+# Exit 0 to prune pending-update when it is NOT strictly newer than the newly installed app.
+sys.exit(0 if (not pv or not dv or pv <= dv or (ps and ds and ps == ds)) else 1)
+PY
+  fi
+  if [ "$dest" = "$inst_app" ]; then
+    mkdir -p "$HOME/.config/hive"
+    printf 'ver=%s\nsha=%s\ninstalled_at=%s\n' "$(plist_get "$dest/Contents/Info.plist" CFBundleShortVersionString)" "$(plist_get "$dest/Contents/Info.plist" HiveGitSha)" "$(date +%s)" > "$HOME/.config/hive/last-install-meta" 2>/dev/null || true
+  fi
   "$lsreg" -f "$dest" >/dev/null 2>&1 || true
   expected_appex="$dest/Contents/PlugIns/Safari.appex"
   /usr/bin/pluginkit -m -v -i app.hive.mac.safari 2>/dev/null | awk '{ if (match($0, /\t\/.*\.appex[[:space:]]*$/)) { p = substr($0, RSTART + 1, RLENGTH - 1); sub(/[[:space:]]+$/, "", p); print p } else if (match($0, /[[:space:]]\/.*\.appex[[:space:]]*$/)) { p = substr($0, RSTART + 1, RLENGTH - 1); sub(/[[:space:]]+$/, "", p); print p } }' | while IFS= read -r stale_appex; do

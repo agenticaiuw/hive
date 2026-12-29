@@ -588,22 +588,36 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     }
     // Enforce strict 1:1 subagent-to-In-progress parity on visible checklist tasks.
     let ts_cap = now();
-    let mut working_by_agent: HashMap<i64, Vec<(usize, bool, i64, i64)>> = HashMap::new();
+    let mut working_by_agent: HashMap<i64, Vec<(usize, Option<String>, i64, i64)>> = HashMap::new();
     for (idx, task) in tasks.iter().enumerate() {
         let aid = task["agent_id"].as_i64().unwrap_or(0);
         if aid > 0 && s(&task["mode"]) == "checklist" && s(&task["status"]) == "working" && s(&task["assignee"]) != "owner" && task["is_subagent"] != true && task["is_session_root"] != true {
             let tid = task["id"].as_i64().unwrap_or(0);
-            if !hive.has_active_task_subagent(tid, ts_cap) {
-                let backed = hive.live_subagent_for_target_task(tid, 0, true).is_some();
-                working_by_agent.entry(aid).or_default().push((idx, backed, task["updated"].as_i64().unwrap_or(0).max(task["started_at"].as_i64().unwrap_or(0)), tid));
-            }
+            let owner_key = hive.active_subagent_owner_key(tid, ts_cap);
+            working_by_agent.entry(aid).or_default().push((idx, owner_key, task["updated"].as_i64().unwrap_or(0).max(task["started_at"].as_i64().unwrap_or(0)), tid));
         }
     }
     for (aid, mut rows) in working_by_agent {
-        let cap = hive.checklist_working_cap(aid);
-        if rows.len() <= cap { continue; }
-        rows.sort_by_key(|&(_, backed, act, tid)| std::cmp::Reverse((backed, act, tid)));
-        for &(idx, _, _, _) in rows.iter().skip(cap) { tasks[idx]["status"] = json!("open"); }
+        let db_subs = hive.active_subagents_for_agent(aid).max(0) as usize;
+        let base_cap = hive.checklist_working_cap(aid);
+        let mut unique_inner: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for &(_, ref ok, _, _) in &rows {
+            if let Some(k) = ok.as_ref().filter(|k| k.starts_with("inner:")) { unique_inner.insert(k.clone()); }
+        }
+        let cap = if db_subs > 0 { base_cap } else if hive.is_pure_lead_agent(aid) { unique_inner.len() } else { base_cap + unique_inner.len() };
+        rows.sort_by_key(|&(_, ref ok, act, tid)| std::cmp::Reverse((ok.is_some(), act, tid)));
+        let (mut kept, mut non_sub_kept, mut seen_subs) = (0usize, 0usize, std::collections::HashSet::<String>::new());
+        for (idx, ok, _, _) in rows {
+            let dup = ok.as_ref().is_some_and(|k| !seen_subs.insert(k.clone()));
+            let extra_non_sub = ok.is_none() && db_subs == 0 && !hive.is_pure_lead_agent(aid) && non_sub_kept >= 1;
+            if dup || extra_non_sub || kept >= cap {
+                let next_st = if tasks[idx]["blocked_by"].as_array().is_some_and(|a| !a.is_empty()) { "waiting_on" } else { "open" };
+                tasks[idx]["status"] = json!(next_st);
+            } else {
+                kept += 1;
+                if ok.is_none() { non_sub_kept += 1; }
+            }
+        }
     }
     // Sidebar unread_done_count must strictly match the visible non-subagent, non-owner, non-system, non-session-root done tasks returned in `tasks`.
     let (mut visible_done_counts, mut visible_unread_counts): (HashMap<String, i64>, HashMap<String, i64>) = (HashMap::new(), HashMap::new());
@@ -941,7 +955,7 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
             if !is_generic_sub_summary(&ns) { list[i]["summary"] = json!(ns); } else if is_generic_sub_summary(&s(&list[i]["summary"])) && !is_generic_sub_summary(&s(&list[i]["activity"])) { list[i]["summary"] = list[i]["activity"].clone(); }
             if should_replace_prompt(&s(&list[i]["prompt"]), &s(&e["prompt"])) { list[i]["prompt"] = e["prompt"].clone(); }
             if e["has_history"] == true { list[i]["has_history"] = json!(true); }
-            if let Some(tids) = e["target_task_ids"].as_array().filter(|a| !a.is_empty()) { let mut m = list[i]["target_task_ids"].as_array().cloned().unwrap_or_default(); for t in tids { if !m.contains(t) { m.push(t.clone()); } } list[i]["target_task_ids"] = Value::Array(m); }
+            if let Some(tids) = e["target_task_ids"].as_array().filter(|a| !a.is_empty()) { if list[i]["target_task_ids"].as_array().is_none_or(Vec::is_empty) { if let Some(first) = tids.iter().find(|v| v.as_i64().is_some_and(|n| n > 0)) { list[i]["target_task_ids"] = json!([first]); } } }
             if new_up > cur_up { list[i]["updated"] = e["updated"].clone(); }
         } else { let i = list.len(); idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); } list.push(e); }
     };
@@ -956,6 +970,7 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
         let mut t_ids = Hive::parse_depends_on(&v["target_task_ids"]);
         for n in Hive::parse_depends_on(&v["target_tasks"]).into_iter().chain(v["backing_task_id"].as_i64().filter(|&n| n > 0)) { if !t_ids.contains(&n) { t_ids.push(n); } }
         if t_ids.is_empty() && src_tid > 0 && src_tid != tid { t_ids.push(src_tid); }
+        t_ids.truncate(1);
         upsert(json!({"id":k,"kind":"inner","task_id":0,"source_task_id":src_tid,"target_task_ids":t_ids,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":st,"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"updated":at}), &s(&v["call_id"]));
     }
     if let Some(t) = task {
@@ -976,8 +991,12 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
             let why_txt = hive_protocol::short(s(&ch["why"]).trim(), WHY_CAP);
             let need_txt = hive_protocol::short(ops::summary_text(&s(&ch["need"])), NEED_CAP);
             let ctx_v: Value = serde_json::from_str(&s(&ch["req_ctx"])).unwrap_or(Value::Null);
-            let mut target_task_ids = Hive::parse_depends_on(&ctx_v["target_tasks"]);
-            if let Some(bt) = ctx_v["backing_task_id"].as_i64().filter(|&n| n > 0 && !target_task_ids.contains(&n)) { target_task_ids.push(bt); }
+            let mut target_task_ids = if let Some(bt) = ctx_v["backing_task_id"].as_i64().filter(|&n| n > 0) {
+                vec![bt]
+            } else {
+                Hive::parse_depends_on(&ctx_v["target_tasks"]).into_iter().take(1).collect()
+            };
+            target_task_ids.truncate(1);
             let sr = hive.db.get("select text from log where task_id=? and who in ('agent','done','needs you','hive') and text not like '%{\"%' order by id desc limit 1", args!(cid)).map(|r| s(&r["text"])).filter(|x| !x.trim().is_empty())
                 .unwrap_or_else(|| { for k in ["outcome", "why", "progress", "need"] { let v = s(&ch[k]); if !v.trim().is_empty() { return v; } } String::new() });
             upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"agent_id":caid,"target_task_ids":target_task_ids,"name":s(&ch["title"]),"status":if is_err { "error".into() } else { s(&ch["status"]) },"needs_is_error":is_err,"needs_kind":nk,"has_pending_approval":has_apr,"human_required":human_req,"why":why_txt,"need":need_txt,"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":s(&ch["quote"]),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}), "");
@@ -986,6 +1005,13 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
     }
     for item in &mut list { if !item["target_task_ids"].is_array() { let cid = item["task_id"].as_i64().unwrap_or(0); item["target_task_ids"] = json!(if cid > 0 { hive.assigned_target_tasks(cid) } else { Vec::new() }); } }
     sort_subagents(&mut list);
+    let mut claimed_targets: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for item in &mut list {
+        let tid = item["target_task_ids"].as_array().and_then(|a| a.first()).and_then(Value::as_i64).filter(|&n| n > 0);
+        if let Some(t) = tid {
+            if !claimed_targets.insert(t) { item["target_task_ids"] = json!([]); }
+        }
+    }
     list
 }
 

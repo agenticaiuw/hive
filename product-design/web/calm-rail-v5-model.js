@@ -578,24 +578,27 @@ export function parseSubagentTargetTaskIds(s) {
 const toBacking = (x, isTask) => isTask
   ? { id: Number(x?.id || 0), subId: Number(x?.agent_id) > 0 ? `agent-${x.agent_id}` : `task-${x.id}`, name: cleanLabel(x?.session_title || x?.title || ''), status: String(x?.status || 'working'), activity: String(x?.progress || x?.outcome || '').trim(), model: String(x?.agent_model || '').trim(), effort: String(x?.agent_effort || '').trim(), updated: Number(x?.updated || x?.at || 0) }
   : { id: Number(x?.task_id || 0), subId: String(x?.id || (Number(x?.task_id) > 0 ? `task-${x.task_id}` : '')), name: cleanLabel(x?.name || x?.prompt || ''), status: String(x?.status || 'working'), activity: String(x?.activity || x?.summary || '').trim(), model: String(x?.model || '').trim(), effort: String(x?.effort || '').trim(), updated: Number(x?.updated || 0) };
+const subKeyOf = (x, isTask) => { const tid = Number(isTask ? x?.id : x?.task_id) || 0; return tid > 0 ? `t:${tid}` : `s:${String(x?.id || '').trim()}`; };
+const pickPrimaryTaskId = (sub, isTask, allTasks) => {
+  const selfId = Number(isTask ? sub?.id : sub?.task_id) || 0, byId = new Map((allTasks || []).filter(x => Number(x?.id) > 0).map(x => [Number(x.id), x]));
+  const canBack = x => Boolean(x && Number(x.id) !== selfId && !isTaskDone(x) && x.status !== 'dropped' && x.status !== 'needs');
+  for (const id of parseSubagentTargetTaskIds(sub)) if (!allTasks.length || canBack(byId.get(id))) return id;
+  if (selfId > 0) { const w = (allTasks || []).filter(x => x?.status === 'waiting_on' && canBack(x) && parseTaskDependsOnIds(x).includes(selfId)).sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0)); if (w.length) return Number(w[0].id); }
+  return 0;
+};
 export function activeBackingSubagent(t, ctx = null) {
   if (!t || isTaskDone(t) || t.status === 'dropped' || t.status === 'needs') return null;
   const tid = Number(t.id || 0), { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
   const isSubTask = x => Boolean(x && (isSub(x, projects) || Number(x.parent_task_id || 0) > 0 || x.agent_role === 'subagent' || x.mode === 'subagent'));
-  if (tid > 0) {
-    const liveHit = (subagents || []).find(s => isSubWorking(s) && parseSubagentTargetTaskIds(s).includes(tid));
-    if (liveHit) return toBacking(liveHit, false);
-    const taskHit = allTasks.find(d => d && Number(d.id) !== tid && d.status === 'working' && isSubTask(d) && parseSubagentTargetTaskIds(d).includes(tid));
-    if (taskHit) return toBacking(taskHit, true);
-  }
-  if (t.status !== 'waiting_on') return null;
-  const depIds = parseTaskDependsOnIds(t);
-  if (!depIds.length) return null;
-  for (const did of depIds) { const lv = (subagents || []).find(s => Number(s?.task_id) === did && isSubWorking(s)); if (lv) return toBacking(lv, false); }
-  if (allTasks.length) {
-    const byId = new Map(allTasks.filter(x => Number(x?.id) > 0).map(x => [Number(x.id), x]));
-    for (const did of depIds) { const d = byId.get(did); if (d && d.status === 'working' && isSubTask(d)) return toBacking(d, true); }
-  }
+  const claimedSubs = new Set(), claimedTasks = new Set();
+  const check = (item, isTask) => {
+    const sk = subKeyOf(item, isTask); if (claimedSubs.has(sk)) return false;
+    const pid = pickPrimaryTaskId(item, isTask, allTasks);
+    if (pid > 0) { if (claimedTasks.has(pid)) return false; claimedSubs.add(sk); claimedTasks.add(pid); return pid === tid; }
+    return t.status === 'waiting_on' && parseTaskDependsOnIds(t).includes(Number(isTask ? item.id : item.task_id) || 0);
+  };
+  for (const s of subagents || []) if (isSubWorking(s) && check(s, false)) return toBacking(s, false);
+  for (const d of allTasks || []) if (d && Number(d.id) !== tid && d.status === 'working' && isSubTask(d) && check(d, true)) return toBacking(d, true);
   return null;
 }
 export const isSubagentBackedWorking = (t, ctx = null) => Boolean(activeBackingSubagent(t, ctx));
@@ -713,7 +716,7 @@ const threadStatusKind = (t, ctx) => {
   if (!isTaskDone(t)) return t.status === 'waiting_on' ? 'dependency' : 'idle';
   return 'readDone';
 };
-export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = [], projects = [], expandedSet = null, collapsedSet = null } = {}) {
+export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = [], projects = [], expandedSet = null, collapsedSet = null, defaultExpandAll = false } = {}) {
   const list = (tasks || []).filter(Boolean);
   if (!list.length) return [];
   const ctx = { allTasks: allTasks.length ? allTasks : list, subagents, projects };
@@ -751,7 +754,7 @@ export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = []
       const r = threadStatusRank(c, ctx);
       if (r < bestRank) { bestRank = r; rolledTask = c; }
     }
-    const defaultExpanded = children.some(c => c.status === 'needs' || isTaskInProgress(c, ctx) || isTaskUnreadDone(c));
+    const defaultExpanded = Boolean(defaultExpandAll) || children.some(c => c.status === 'needs' || isTaskInProgress(c, ctx) || isTaskUnreadDone(c));
     const expanded = expandedSet?.has?.(rootKey) ? true : (collapsedSet?.has?.(rootKey) ? false : defaultExpanded);
     return { rootKey, parent, children, rolledStatusKind: threadStatusKind(rolledTask, ctx), rolledTask, defaultExpanded, expanded };
   });
@@ -947,32 +950,34 @@ export const filterShortcutIndex = e => {
   return n >= 0 ? n : -1;
 };
 
-const FT_SVG = (color, body) => `<svg class="v5-ft-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${color}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+const FT_SVG = body => `<svg class="v5-ft-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">${body}</svg>`;
 const FT_MAP = {
-  rs: ['#e07a5f', '<circle cx="8" cy="8" r="3.4"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1"/>'],
-  swift: ['#f06a4d', '<path d="M13 3.2C11.4 6.6 8.8 8.3 5 7.4c2.4 1.6 4.7 1.8 6.4 1.2-2.2 2.4-6 3.5-8.9 1.6 3 3.4 8.2 3.2 10.9.3.8.5 1.1 1.1 1.1 1.7.8-1.4.4-3.1-.5-4.1.7-1.7.5-3.6-1-4.9z"/>'],
-  ts: ['#5b9bf8', '<rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2.2"/><path d="M4.2 6.2h3.4M5.9 6.2v4.6M11.8 6.6c-.4-.4-1-.5-1.5-.4-.7.1-1 .6-.9 1.2.1.5.6.7 1.2.9.8.2 1.3.5 1.3 1.2 0 .8-.7 1.3-1.6 1.3-.7 0-1.2-.2-1.6-.6"/>'],
-  js: ['#68b5a0', '<rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2.2"/><path d="M6.8 6.2v3.3c0 .9-.5 1.3-1.2 1.3-.5 0-.9-.2-1.1-.6M11.8 6.6c-.4-.4-1-.5-1.5-.4-.7.1-1 .6-.9 1.2.1.5.6.7 1.2.9.8.2 1.3.5 1.3 1.2 0 .8-.7 1.3-1.6 1.3-.7 0-1.2-.2-1.6-.6"/>'],
-  svelte: ['#f06449', '<path d="M10.7 3.1a2.8 2.8 0 0 0-3.8-.8L4.7 3.8a2.6 2.6 0 0 0-.7 3.5c.3.5.7.8 1.2 1-.6.6-.7 1.6-.2 2.4a2.8 2.8 0 0 0 3.8.8l2.2-1.5a2.6 2.6 0 0 0 .7-3.5c-.3-.5-.7-.8-1.2-1 .6-.6.7-1.6.2-2.4z"/>'],
-  py: ['#6aa6f8', '<path d="M5.2 6.5V4.3c0-1.1.9-1.9 2.2-1.9h1.3c1.2 0 2.1.8 2.1 1.9v2.2c0 1-.8 1.8-1.9 1.8H6.5c-1.2 0-2.1.9-2.1 2v1.4c0 1.1.9 1.9 2.1 1.9h2.2c1.2 0 2.1-.8 2.1-1.9V9.5"/><circle cx="6.8" cy="4.4" r=".6" fill="#6aa6f8" stroke="none"/><circle cx="9.2" cy="11.6" r=".6" fill="#6aa6f8" stroke="none"/>'],
-  md: ['#9ca3af', '<rect x="1.8" y="3" width="12.4" height="10" rx="2"/><path d="M4.2 10.4V5.8l1.9 2.4L8 5.8v4.6M11.1 5.8v4.4M9.7 8.8l1.4 1.5 1.4-1.5"/>'],
-  json: ['#8fc79a', '<path d="M5.6 3.2c-1 0-1.4.6-1.4 1.5v1.8c0 .8-.4 1.3-1.2 1.5.8.2 1.2.7 1.2 1.5v1.8c0 .9.4 1.5 1.4 1.5M10.4 3.2c1 0 1.4.6 1.4 1.5v1.8c0 .8.4 1.3 1.2 1.5-.8.2-1.2.7-1.2 1.5v1.8c0 .9-.4 1.5-1.4 1.5"/>'],
-  css: ['#7aa2f7', '<path d="M6.2 3.2 4.8 12.8M11.2 3.2 9.8 12.8M3 6.2h10.4M2.4 9.8h10.4"/>'],
-  html: ['#e87a5d', '<polyline points="5.2 4.5 2 8 5.2 11.5"/><polyline points="10.8 4.5 14 8 10.8 11.5"/><line x1="9" y1="3.6" x2="7" y2="12.4"/>'],
-  sh: ['#8fc79a', '<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="2.2"/><polyline points="4.6 6 6.8 8 4.6 10"/><line x1="8.4" y1="10" x2="11.4" y2="10"/>'],
-  sql: ['#a78bfa', '<ellipse cx="8" cy="4.4" rx="4.8" ry="1.8"/><path d="M3.2 4.4v7.2c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8V4.4"/><path d="M3.2 8c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8"/>'],
-  cfg: ['#94a3b8', '<line x1="3" y1="4.8" x2="13" y2="4.8"/><line x1="3" y1="8" x2="13" y2="8"/><line x1="3" y1="11.2" x2="13" y2="11.2"/><circle cx="5.5" cy="4.8" r="1.1" fill="#0e0f12"/><circle cx="10.5" cy="8" r="1.1" fill="#0e0f12"/><circle cx="6.8" cy="11.2" r="1.1" fill="#0e0f12"/>'],
-  img: ['#c084fc', '<rect x="2" y="2.8" width="12" height="10.4" rx="2"/><circle cx="5.6" cy="6.2" r="1"/><path d="m2.6 11.4 3.4-3.3 2.5 2.4 1.9-1.8 3 2.7"/>'],
-  media: ['#60a5fa', '<rect x="2" y="2.8" width="12" height="10.4" rx="2"/><polygon points="6.6 5.6 11 8 6.6 10.4" fill="#60a5fa" stroke="none"/>'],
-  pdf: ['#f08a6c', '<path d="M9.5 2H4.2a1.4 1.4 0 0 0-1.4 1.4v9.2A1.4 1.4 0 0 0 4.2 14h7.6a1.4 1.4 0 0 0 1.4-1.4V5.7L9.5 2z"/><polyline points="9.2 2 9.2 5.8 13.2 5.8"/><line x1="5.4" y1="9.4" x2="10.6" y2="9.4"/><line x1="5.4" y1="11.5" x2="8.8" y2="11.5"/>'],
-  def: ['currentColor', '<path d="M9.5 2H4.2a1.4 1.4 0 0 0-1.4 1.4v9.2A1.4 1.4 0 0 0 4.2 14h7.6a1.4 1.4 0 0 0 1.4-1.4V5.7L9.5 2z"/><polyline points="9.2 2 9.2 5.8 13.2 5.8"/>'],
+  py: '<path fill="#3776AB" d="M7.9 1.3c-1.8 0-3 .8-3 2.1v1.4h3.1v.5H3.8c-1.2 0-2.2 1-2.2 2.7s.8 2.7 2.2 2.7h1.1V9.3c0-1.1.9-2 2.1-2h3c1.1 0 1.9-.9 1.9-2V3.4c0-1.3-1.2-2.1-4-2.1Zm-1.5 1.1a.55.55 0 1 1 0 1.1.55.55 0 0 1 0-1.1Z"/><path fill="#E88B25" d="M12.2 5.3h-1.1v1.4c0 1.1-.9 2-2.1 2H6c-1.1 0-1.9.9-1.9 2v1.9c0 1.3 1.2 2.1 3.9 2.1 1.8 0 3-.8 3-2.1v-1.4H7.9v-.5h4.3c1.2 0 2.2-1 2.2-2.7s-.8-2.7-2.2-2.7Zm-2.7 7.1a.55.55 0 1 1 0 1.1.55.55 0 0 1 0-1.1Z"/>',
+  swift: '<path fill="#F05138" d="M13.8 11.4c-.5-.8-.2-2 .3-2.9.8-1.6.4-3.7-1.1-5.1 1.1 1.8.8 4.1-.7 5.3C10 7.1 7.2 4.8 4.7 2.9c1.2 1.8 2.9 3.8 4.6 5.3-1.8-.9-3.9-2.4-5.7-4.1 1 1.9 2.8 3.9 5 5.1-2.2.7-4.6.4-6.9-1.3 2.7 3.3 7.8 4.1 10.8 1.9.9.6 1.6 1.2 2.1 2 .5-1.1.1-2.1-.8-2.4Z"/>',
+  rs: '<g stroke="#DE6B35" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="4.1"/><path d="M8 1.4v1.7M8 12.9v1.7M1.4 8h1.7M12.9 8h1.7M3.3 3.3l1.2 1.2M11.5 11.5l1.2 1.2M12.7 3.3l-1.2 1.2M4.5 11.5l-1.2 1.2"/></g><circle cx="8" cy="8" r="1.9" fill="#DE6B35"/>',
+  ts: '<rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill="#3178C6"/><path stroke="#ffffff" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="M3.7 7.1h3.6M5.5 7.1v5M12.4 7.5c-.5-.4-1.1-.5-1.7-.4-.7.1-1.1.5-1 1.1.1.5.5.7 1.3.9.9.2 1.4.5 1.4 1.3 0 .8-.7 1.4-1.8 1.4-.7 0-1.3-.2-1.8-.6"/>',
+  js: '<rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill="#D97706"/><path stroke="#0e0f12" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M6.8 6.8v3.9c0 .9-.5 1.4-1.3 1.4-.6 0-1-.3-1.2-.7M12.4 7.4c-.5-.4-1.1-.5-1.7-.4-.7.1-1.1.5-1 1.1.1.5.5.7 1.3.9.9.2 1.4.5 1.4 1.3 0 .8-.7 1.4-1.8 1.4-.7 0-1.3-.2-1.8-.6"/>',
+  html: '<path fill="#E34F26" d="M2.4 2.1h11.2l-1 10.6L8 14.2l-4.6-1.5-1-10.6Z"/><path stroke="#ffffff" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" d="M10.7 4.9H5.4l.3 2.7h4.8l-.4 3.4-2.1.7-2.1-.7-.1-1.2"/>',
+  css: '<path fill="#264DE4" d="M2.4 2.1h11.2l-1 10.6L8 14.2l-4.6-1.5-1-10.6Z"/><path stroke="#ffffff" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" d="M5.2 4.9h5.6l-.3 2.7H6.1m4.4 0-.4 3.4-2.1.7-2.1-.7-.1-1.2"/>',
+  svelte: '<path fill="#FF3E00" d="M12.2 4.1a3.2 3.2 0 0 0-4.3-.9L4.7 5.3a2.9 2.9 0 0 0-.8 4c.3.5.7.9 1.2 1.1-.5.7-.6 1.7-.1 2.5a3.2 3.2 0 0 0 4.3.9l3.2-2.1a2.9 2.9 0 0 0 .8-4c-.3-.5-.7-.9-1.2-1.1.5-.7.6-1.7.1-2.5Z"/><path stroke="#ffffff" stroke-width="1.25" stroke-linecap="round" d="M9.8 5.2 6.4 7.4a1.2 1.2 0 0 0-.3 1.7c.4.6 1.1.8 1.8.4l1.9-1.2c.6-.4 1.3-.2 1.7.4a1.2 1.2 0 0 1-.3 1.7l-3.4 2.2"/>',
+  go: '<path stroke="#00ADD8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M1.8 6.4h2.5M1.4 8.6h2.2M2.1 10.8h2M8.7 6.5a2.1 2.1 0 1 0 0 3.2h-1.8m4.8-3.2a2.1 2.1 0 1 0 0 3.4 2.1 2.1 0 0 0 0-3.4Z"/>',
+  rb: '<path fill="#CC342D" d="M5.1 2.4h5.8l3.2 3.4L8 13.7 1.9 5.8l3.2-3.4Z"/><path stroke="#ffffff" stroke-opacity=".55" stroke-width="1.1" stroke-linejoin="round" d="M2 5.8h12M5.1 2.4l1.4 3.4L8 13.7l1.5-7.9 1.4-3.4"/>',
+  java: '<path stroke="#E76F00" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M4.1 8.1h6.4v2.6a3.2 3.2 0 0 1-6.4 0V8.1Zm6.4.6h1.3a1.3 1.3 0 0 1 0 2.6h-1.3M3.5 14h7.8M6.1 2.2c-.8 1 .8 1.8 0 2.8m2.6-2.4c-.8 1 .8 1.8 0 2.8"/>',
+  c: '<path fill="#00599C" d="M8 1.6 13.6 4.8v6.4L8 14.4 2.4 11.2V4.8L8 1.6Z"/><path stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" d="M10.4 6.2a2.7 2.7 0 1 0 0 3.6"/>',
+  cpp: '<path fill="#00599C" d="M8 1.6 13.6 4.8v6.4L8 14.4 2.4 11.2V4.8L8 1.6Z"/><path stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" d="M8.8 6.3a2.4 2.4 0 1 0 0 3.4M10.4 8h2M11.4 7v2M12.9 8h1.5"/>',
+  sh: '<rect x="1.6" y="2.3" width="12.8" height="11.4" rx="2.2" stroke="#4ADE80" stroke-width="1.35"/><path stroke="#4ADE80" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="m4.5 6.1 2.3 2-2.3 2M8.2 10.2h3.4"/>',
+  md: '<rect x="1.6" y="2.8" width="12.8" height="10.4" rx="2" stroke="#60A5FA" stroke-width="1.35"/><path stroke="#60A5FA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M4.1 10.4V5.7l1.9 2.5 1.9-2.5v4.7M11.1 5.7v4.5M9.7 8.8l1.4 1.5 1.4-1.5"/>',
+  json: '<path stroke="#8FC79A" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M5.6 3.2c-1 0-1.4.6-1.4 1.5v1.8c0 .8-.4 1.3-1.2 1.5.8.2 1.2.7 1.2 1.5v1.8c0 .9.4 1.5 1.4 1.5M10.4 3.2c1 0 1.4.6 1.4 1.5v1.8c0 .8.4 1.3 1.2 1.5-.8.2-1.2.7-1.2 1.5v1.8c0 .9-.4 1.5-1.4 1.5"/>',
+  sql: '<g stroke="#A78BFA" stroke-width="1.4" stroke-linecap="round"><ellipse cx="8" cy="4.4" rx="4.8" ry="1.8"/><path d="M3.2 4.4v7.2c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8V4.4M3.2 8c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8"/></g>',
+  docker: '<path fill="#2496ED" d="M4.4 5.1h1.7v1.6H4.4zm2.2 0h1.7v1.6H6.6zm2.2 0h1.7v1.6H8.8zm-4.4 2.1h1.7v1.6H4.4zm2.2 0h1.7v1.6H6.6zm2.2 0h1.7v1.6H8.8zm2.2 0h1.7v1.6H11zM14 8.3c-.4-.3-1.1-.4-1.5-.2-.1-.5-.4-.9-.8-1.2-.2.5-.3 1.1-.1 1.6H2.1c-.1 2.7 1.6 4.7 4.7 4.7 3.6 0 6.1-1.7 7.1-4.3.4 0 .8-.2 1-.6-.3-.1-.6-.1-.9 0Z"/>',
+  cfg: '<g stroke="#94A3B8" stroke-width="1.4" stroke-linecap="round"><path d="M3 4.8h10M3 8h10M3 11.2h10"/><circle cx="5.5" cy="4.8" r="1.2" fill="#0e0f12"/><circle cx="10.5" cy="8" r="1.2" fill="#0e0f12"/><circle cx="6.8" cy="11.2" r="1.2" fill="#0e0f12"/></g>',
+  img: '<g stroke="#C084FC" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.8" width="12" height="10.4" rx="2"/><circle cx="5.6" cy="6.2" r="1"/><path d="m2.6 11.4 3.4-3.3 2.5 2.4 1.9-1.8 3 2.7"/></g>',
+  media: '<rect x="2" y="2.8" width="12" height="10.4" rx="2" stroke="#60A5FA" stroke-width="1.4"/><polygon points="6.6 5.6 11 8 6.6 10.4" fill="#60A5FA"/>',
+  pdf: '<g stroke="#F08A6C" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2H4.2a1.4 1.4 0 0 0-1.4 1.4v9.2A1.4 1.4 0 0 0 4.2 14h7.6a1.4 1.4 0 0 0 1.4-1.4V5.7L9.5 2z"/><polyline points="9.2 2 9.2 5.8 13.2 5.8"/><line x1="5.4" y1="9.4" x2="10.6" y2="9.4"/><line x1="5.4" y1="11.5" x2="8.8" y2="11.5"/></g>',
+  def: '<g stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2H4.2a1.4 1.4 0 0 0-1.4 1.4v9.2A1.4 1.4 0 0 0 4.2 14h7.6a1.4 1.4 0 0 0 1.4-1.4V5.7L9.5 2z"/><polyline points="9.2 2 9.2 5.8 13.2 5.8"/></g>',
 };
-const FT_EXT = { rs: 'rs', swift: 'swift', ts: 'ts', tsx: 'ts', js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', svelte: 'svelte', py: 'py', md: 'md', markdown: 'md', mdx: 'md', json: 'json', css: 'css', scss: 'css', html: 'html', htm: 'html', sh: 'sh', bash: 'sh', zsh: 'sh', sql: 'sql', yaml: 'cfg', yml: 'cfg', toml: 'cfg', png: 'img', jpg: 'img', jpeg: 'img', webp: 'img', svg: 'img', gif: 'img', heic: 'img', mp4: 'media', mov: 'media', webm: 'media', m4v: 'media', mp3: 'media', wav: 'media', m4a: 'media', ogg: 'media', flac: 'media', pdf: 'pdf' };
-export function fileTypeIconSvg(rawPath) {
-  const base = (String(rawPath || '').split('#')[0].split('?')[0].trim().toLowerCase().split(/[\\/]/).pop() || ''), ext = base.includes('.') ? base.split('.').pop() : '';
-  const [c, b] = FT_MAP[FT_EXT[ext] || 'def'] || FT_MAP.def;
-  return FT_SVG(c, b);
-}
+const FT_EXT = { rs: 'rs', swift: 'swift', ts: 'ts', tsx: 'ts', js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', svelte: 'svelte', py: 'py', pyw: 'py', pyi: 'py', go: 'go', rb: 'rb', java: 'java', kt: 'java', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', md: 'md', markdown: 'md', mdx: 'md', json: 'json', jsonc: 'json', jsonl: 'json', css: 'css', scss: 'css', sass: 'css', less: 'css', html: 'html', htm: 'html', sh: 'sh', bash: 'sh', zsh: 'sh', fish: 'sh', sql: 'sql', sqlite: 'sql', db: 'sql', dockerfile: 'docker', yaml: 'cfg', yml: 'cfg', toml: 'cfg', ini: 'cfg', conf: 'cfg', service: 'cfg', plist: 'cfg', env: 'cfg', png: 'img', jpg: 'img', jpeg: 'img', webp: 'img', svg: 'img', gif: 'img', heic: 'img', mp4: 'media', mov: 'media', webm: 'media', m4v: 'media', mp3: 'media', wav: 'media', m4a: 'media', ogg: 'media', flac: 'media', pdf: 'pdf' };
+export function fileTypeIconSvg(rawPath) { const base = (String(rawPath || '').split('#')[0].split('?')[0].trim().toLowerCase().split(/[\\/]/).pop() || ''), ext = base.includes('.') ? base.split('.').pop() : '', key = (base === 'dockerfile' || base.startsWith('dockerfile.')) ? 'docker' : ((base === '.env' || base.startsWith('.env.')) ? 'cfg' : (FT_EXT[ext] || 'def')); return FT_SVG(FT_MAP[key] || FT_MAP.def); }
 export const isReviewUnreadShortcut = e => {
   if (!e || e.isComposing || !e.shiftKey || String(e.key || '').toLowerCase() !== 'u') return false;
   if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;

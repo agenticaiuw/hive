@@ -550,7 +550,7 @@ impl Hive {
         self.db.run("insert into objects(kind, scope, status, title, data_json, created, updated) values('hive_config', ?, 'open', ?, ?, ?, ?)", args!(scope, format!("Footprint #{tid}"), payload, ts, ts));
     }
 
-    pub(super) fn task_folder(&self, task: i64) -> String {
+    pub(crate) fn task_folder(&self, task: i64) -> String {
         if task <= 0 { return String::new(); }
         let row = self.db.get("select nodes, request_id from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let ctx: Value = self.db.get("select context from requests where id=?", args!(row["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({}));

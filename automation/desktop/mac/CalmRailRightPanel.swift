@@ -811,45 +811,38 @@ struct CalmRailRightPanel: View {
         .fixedSize()
     }
 
-    private func emptyLauncherRow(_ icon: String, _ title: String, _ subtitle: String, tap: @escaping () -> Void) -> some View {
+    // @synthesis: Decluttered single-line New Tab launcher & Subagents rows per #4666/R671 without duplicate New Tab heading or row subtitles.
+    private func emptyLauncherRow(_ icon: String, _ title: String, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
             HStack(spacing: 10) {
                 Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                    if !subtitle.isEmpty { Text(subtitle).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-            }.padding(.horizontal, 10).padding(.vertical, 9).contentShape(Rectangle())
+            }.padding(.horizontal, 10).frame(minHeight: 38).contentShape(Rectangle())
         }.buttonStyle(HandPlain()).handCursor()
     }
 
     @ViewBuilder private func emptyTabBody(_ tab: RightPanelTabItem) -> some View {
-        let cwdPath = (localBaseDir?.isEmpty == false ? localBaseDir! : s.activeCwd)
-        let cwdShort = (cwdPath as NSString).abbreviatingWithTildeInPath
         let liveSubs: [SubagentItem] = { var seen: Set<String> = []; return (ownerWaitingSubs + activeSubs).filter { seen.insert($0.id).inserted } }()
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("New Tab").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 2)
-                    FlatHairlineList {
-                        emptyLauncherRow("doc.text", "Open File", "Browse or fuzzy-jump project files (⌘P)") {
-                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: projectSlug))
-                            if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
-                        }
-                        Hair()
-                        emptyLauncherRow("terminal", "Terminal", cwdShort) {
-                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "terminal:\(UUID().uuidString.prefix(8))", kind: .terminal, title: "Terminal", projectSlug: projectSlug))
-                        }
-                        Hair()
-                        emptyLauncherRow("globe", "Browser", "Preview URL and pick page elements") {
-                            let url = s.rightPanelBrowserURL
-                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "browser:\(UUID().uuidString.prefix(8))", kind: .browser, title: IdeStore.browserTabLabel(url: url, pageTitle: ""), url: url, projectSlug: projectSlug))
-                        }
-                        Hair()
-                        emptyLauncherRow("arrow.left.arrow.right", "Review Changes", "Inspect diffs and modified files") {
-                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:changes", kind: .changes, title: "Changes", projectSlug: projectSlug))
-                        }
+                FlatHairlineList {
+                    emptyLauncherRow("doc.text", "Open File") {
+                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: projectSlug))
+                        if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
+                    }
+                    Hair()
+                    emptyLauncherRow("terminal", "Terminal") {
+                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "terminal:\(UUID().uuidString.prefix(8))", kind: .terminal, title: "Terminal", projectSlug: projectSlug))
+                    }
+                    Hair()
+                    emptyLauncherRow("globe", "Browser") {
+                        let url = s.rightPanelBrowserURL
+                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "browser:\(UUID().uuidString.prefix(8))", kind: .browser, title: IdeStore.browserTabLabel(url: url, pageTitle: ""), url: url, projectSlug: projectSlug))
+                    }
+                    Hair()
+                    emptyLauncherRow("arrow.left.arrow.right", "Review Changes") {
+                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:changes", kind: .changes, title: "Changes", projectSlug: projectSlug))
                     }
                 }
                 VStack(alignment: .leading, spacing: 8) {
@@ -864,7 +857,6 @@ struct CalmRailRightPanel: View {
                         } else {
                             ForEach(Array(liveSubs.enumerated()), id: \.element.id) { idx, sub in
                                 if idx > 0 { Hair() }
-                                let snippet = sub.isOwnerWaiting ? (sub.needsSummary.isEmpty ? "Waiting for your reply" : sub.needsSummary) : (sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine)
                                 Button {
                                     let title = sub.name.isEmpty ? "Subagent" : sub.name, pTid = sessionItem?.id ?? sub.taskId
                                     _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "sub:\(sub.id)", kind: .subagent, title: title, subId: sub.id, taskId: pTid, projectSlug: projectSlug))
@@ -872,13 +864,10 @@ struct CalmRailRightPanel: View {
                                 } label: {
                                     HStack(spacing: 10) {
                                         TaskStatusIcon(sub.isOwnerWaiting ? .waiting : .running)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                                            Text(snippet).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
-                                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                        Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                                         Text(sub.isOwnerWaiting ? "Waiting" : "Running").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).fixedSize()
                                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                    }.padding(.horizontal, 10).padding(.vertical, 9).contentShape(Rectangle())
+                                    }.padding(.horizontal, 10).frame(minHeight: 38).contentShape(Rectangle())
                                 }.buttonStyle(HandPlain()).handCursor()
                             }
                         }
@@ -960,6 +949,26 @@ struct CalmRailRightPanel: View {
         ).id(tab.id)
     }
 
+    @ViewBuilder private func subagentHeaderControls(_ sub: SubagentItem, onRefresh: @escaping () -> Void) -> some View {
+        let canRetry = sub.taskId > 0 && (sub.isError || sub.isPausedOrError || sub.status == "idle" || sub.status == "needs")
+        if canRetry {
+            Button { s.retrySubagent(taskId: sub.taskId) } label: {
+                Image(systemName: "arrow.counterclockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+            }.buttonStyle(HandPlain()).handCursor().help("Retry subagent")
+        }
+        if sub.taskId > 0 {
+            Button { s.dismissSubagent(taskId: sub.taskId) } label: {
+                Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+            }.buttonStyle(HandPlain()).handCursor().help("Dismiss subagent")
+        }
+        Button(action: onRefresh) {
+            Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+        }.buttonStyle(HandPlain()).handCursor().help("Refresh subagent transcript")
+    }
+
     @ViewBuilder private func subagentTabBody(_ tab: RightPanelTabItem) -> some View {
         let matched = sortedSubs.first(where: { $0.id == tab.subId || ($0.taskId > 0 && "\($0.taskId)" == tab.subId) })
             ?? (s.inspectedSubagent?.id == tab.subId ? s.inspectedSubagent : nil)
@@ -969,10 +978,7 @@ struct CalmRailRightPanel: View {
                 Text(matched.name.isEmpty ? tab.title : matched.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                 Spacer()
                 if matched.isWorking { Spinner(accent: true) }
-                Button { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Refresh subagent transcript")
+                subagentHeaderControls(matched) { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) }
             }.padding(.horizontal, 12).frame(height: 38).background(Ink.bg)
             Hair()
             SubagentHistoryBody(sub: matched, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
@@ -995,10 +1001,7 @@ struct CalmRailRightPanel: View {
                     else if isOwnerWait { Tag(text: "Waiting for your input", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                     else if isParentWait { Tag(text: "Waiting on lead", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     else if isHarnessPause { Tag(text: "Paused by check", color: Ink.muted, fill: Ink.hover).fixedSize() }
-                    Button { s.refreshInspectedSubagent() } label: {
-                        Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                    }.buttonStyle(HandPlain()).handCursor().help("Refresh subagent transcript")
+                    subagentHeaderControls(sub) { s.refreshInspectedSubagent() }
                 }.padding(.horizontal, 12).frame(height: 40).background(Ink.card)
                 Hair()
                 HStack(spacing: 6) {
