@@ -1414,3 +1414,52 @@ fn say_it_once_guards_subagent_death_drop_preservation_and_research_gates() {
     if !cfg!(target_os = "windows") { assert!(hive.check_completion_gates(0, ext_tid, &json!({"done": true, "outcome": "Verified UI updates cleanly across desktop and mobile."})).is_ok()); }
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn write_footprint_auto_deps_never_invert_urgent_tasks_behind_deferred_waiting_on_chains() {
+    let state = std::env::temp_dir().join(format!("hive-4612-inv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(state.join("files")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
+    hive.seed_agy_models(&["gemini-helium-low", "gemini-4-neon-high"]);
+    let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
+    let deps_of = |id: i64| hive.task_deps(&hive.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(id)).unwrap());
+    // 3-deep unrelated frontend chain (F1->F2->F3) + broad codebase consolidation (`refactor_tid`) parked in `waiting_on`.
+    let lead_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Ship backend fix and post editor',?,'direct','')", args!(ts, json!({"project": "buckymatch", "folder": "/tmp/buckymatch"}).to_string()));
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','BM Lead','working',?,?)", args!(ts, ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'buckymatch','BM Lead','Ship backend fix and post editor','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    let f1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'buckymatch','Frontend Step 1','f1','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.save_task_footprint((f1, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["svelte_frontend/src/Nav.svelte".into()], &[]));
+    let f2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'buckymatch','Frontend Step 2','f2','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f1, json!([f1]).to_string(), ts, ts));
+    hive.save_task_footprint((f2, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["svelte_frontend/src/Header.svelte".into()], &[]));
+    let f3 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'buckymatch','Frontend Step 3','f3','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f2, json!([f2]).to_string(), ts, ts));
+    hive.save_task_footprint((f3, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["svelte_frontend/src/Footer.svelte".into()], &[]));
+    let refactor_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'buckymatch','Codebase folder consolidation','consolidate','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f3, json!([f3]).to_string(), ts, ts));
+    hive.save_task_footprint((refactor_tid, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["backend_rs".into(), "svelte_frontend".into()], &[]));
+    // 1. Spawning an urgent backend subagent never inverts behind `refactor_tid`; `refactor_tid` serializes after it.
+    let sub: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Urgent backend validation fix","prompt":"Fix backend_rs/src/posts.rs","provider":"antigravity","model":"gemini-4-neon","effort":"high","writes":["backend_rs/src/posts.rs"]}), lead_aid, lead_root).unwrap())).unwrap();
+    let sub_id = sub["task_id"].as_i64().unwrap();
+    assert_ne!(s(&sub["status"]), "waiting_on", "urgent backend subagent must not invert: {sub}");
+    assert!(!deps_of(sub_id).contains(&refactor_tid) && deps_of(refactor_tid).contains(&sub_id));
+    assert!(!hive.has_dep_cycle(sub_id, &deps_of(sub_id)) && !hive.has_dep_cycle(refactor_tid, &deps_of(refactor_tid)));
+    // 2. Peer session `add_tasks` overlapping `refactor_tid` starts immediately (`open`) and serializes `refactor_tid` after it.
+    let peer_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Fix explore telemetry, post editor, and update posts handler',?,'direct','')", args!(ts, json!({"project": "buckymatch", "folder": "/tmp/buckymatch"}).to_string()));
+    let peer_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Peer','working',?,?)", args!(ts, ts));
+    let peer_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,at,updated) values(?,'buckymatch','Peer','Fix explore telemetry, post editor, and update posts handler','[\"vm\"]','normal','working',?,'direct',1,'prior',?,?)", args!(peer_req, peer_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(peer_root, peer_aid));
+    let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Fix explore telemetry","quote":"Fix explore telemetry","writes":["backend_rs/src/telemetry.rs"]}), peer_aid, peer_root).unwrap())).unwrap();
+    let urgent_tid = added["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!((s(&added["tasks"][0]["status"]).as_str(), added["tasks"][0].get("auto_depends_on")), ("open", None));
+    assert!(deps_of(refactor_tid).contains(&urgent_tid));
+    // 3. Explicit dependency on `refactor_tid` is honored cleanly and never introduces a cycle.
+    let after_ref: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Post-consolidation cleanup","quote":"post editor","depends_on":[refactor_tid],"writes":["backend_rs/src/cleanup.rs"]}), peer_aid, peer_root).unwrap())).unwrap();
+    let after_tid = after_ref["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!(st_of(after_tid), "waiting_on");
+    assert!(deps_of(after_tid).contains(&refactor_tid) && !deps_of(refactor_tid).contains(&after_tid));
+    assert!(!hive.has_dep_cycle(after_tid, &deps_of(after_tid)) && !hive.has_dep_cycle(refactor_tid, &deps_of(refactor_tid)));
+    // 4. Actively running overlapping writer (`sub_id`) STILL serializes new overlapping writers.
+    hive.db.run("update tasks set status='working' where id=?", args!(sub_id));
+    let active_overlap: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Second posts edit","quote":"update posts handler","writes":["backend_rs/src/posts.rs"]}), peer_aid, peer_root).unwrap())).unwrap();
+    assert_eq!((s(&active_overlap["tasks"][0]["status"]).as_str(), &active_overlap["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([sub_id])));
+    let _ = std::fs::remove_dir_all(&state);
+}

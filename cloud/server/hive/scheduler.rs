@@ -47,6 +47,10 @@ impl Hive {
         !self.is_stub() && matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. })
     }
 
+    pub(crate) fn backpressure_deferred_for_project(&self, project: &str) -> bool {
+        !self.is_stub() && matches!(self.backpressure_decision_for_project(false, project), crate::vitals::BackpressureDecision::Defer { .. })
+    }
+
     fn sweep_unseen_native_steers(self: &Arc<Self>) {
         for m in self.db.all("select distinct m.to_agent, m.to_task from messages m join agents a on a.id=m.to_agent where m.seen=0 and m.kind in ('owner_steer','queued_owner') and a.kind!='claude' and coalesce(a.role,'')!='external'", &[]) {
             let (aid, tid) = (m["to_agent"].as_i64().unwrap_or(0), m["to_task"].as_i64().unwrap_or(0));
@@ -57,10 +61,10 @@ impl Hive {
     }
 
     pub(crate) fn promote_queued_subagents(self: &Arc<Self>, parent_task_id: i64) -> usize {
-        if parent_task_id <= 0 || self.backpressure_deferred() { return 0; }
-        let parent_aid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_task_id))
-            .and_then(|r| r["aid"].as_i64())
-            .unwrap_or(0);
+        if parent_task_id <= 0 { return 0; }
+        let parent_row = self.db.get("select coalesce(agent_id,0) as aid, coalesce(project,'') as proj from tasks where id=?", args!(parent_task_id));
+        let (parent_aid, parent_proj) = parent_row.map(|r| (r["aid"].as_i64().unwrap_or(0), s(&r["proj"]))).unwrap_or((0, String::new()));
+        if self.backpressure_deferred_for_project(&parent_proj) { return 0; }
         let mut pools = self.session_subagent_pool_counts(parent_task_id);
         if pools.running_writers >= MAX_CONCURRENT_WRITERS && pools.running_readers >= MAX_CONCURRENT_READERS { return 0; }
         let ts = now();
@@ -779,7 +783,7 @@ impl Hive {
             let aid = t["agent_id"].as_i64().unwrap_or(0);
             let can_start_queued = st_now == "queued" && run_at <= now() && resume_at <= now() && (parent_tid > 0 || run_at > 0);
             if can_start_queued && parent_tid > 0 && aid > 0 {
-                if bp_defer && !is_remediation { continue; }
+                if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
                 let ro = self.is_readonly_subagent_task(id);
                 if self.session_subagent_pool_counts(parent_tid).running_for(ro) < SubagentPoolCounts::cap_for(ro) {
                     let _ = self.resume_task(id);
@@ -815,7 +819,7 @@ impl Hive {
             }
             if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && t["agent_id"].is_null() {
                 if run_at > now() { self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), id)); continue; }
-                if bp_defer && !is_remediation { continue; }
+                if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
                 if parent_tid > 0 {
                     let ro = self.is_readonly_subagent_task(id);
                     let cap = SubagentPoolCounts::cap_for(ro);
@@ -846,24 +850,24 @@ impl Hive {
         for a in self.db.all("select id from agents where coalesce(kind,'')!='claude' and coalesce(role,'')!='external' and status in ('idle','done') and exists (select 1 from tasks where id=agents.task_id and status='done') and exists (select 1 from tasks t left join requests r on r.id=t.request_id where t.agent_id=agents.id and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?1 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?1 and coalesce(t.progress,'')!='Paused by owner.')", args!(wake_ts)) {
             let aid = a["id"].as_i64().unwrap_or(0);
             if aid <= 0 || self.is_agent_running(aid) { continue; }
-            for t in self.db.all("select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.agent_id=?1 and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?2 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?2 and coalesce(t.progress,'')!='Paused by owner.' order by t.id", args!(aid, wake_ts)) {
-                if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
+            for t in self.db.all("select t.id, coalesce(t.project,'') as project, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.agent_id=?1 and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?2 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?2 and coalesce(t.progress,'')!='Paused by owner.' order by t.id", args!(aid, wake_ts)) {
+                if bp_defer && s(&t["req_node"]) != "vitals" && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
                 if self.unresolved_deps(&self.task_deps(&t)).is_empty() { self.start_agent(t["id"].as_i64().unwrap_or(0)); break; }
             }
         }
         self.wake_idle_lead_checklists(wake_ts, bp_defer, &mut woken_agents);
-        for t in self.db.all("select t.id, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node from tasks t where t.status='queued' and coalesce(t.resume_at,0)>0 and t.resume_at<=?", args!(now())) {
+        for t in self.db.all("select t.id, coalesce(t.project,'') as project, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node from tasks t where t.status='queued' and coalesce(t.resume_at,0)>0 and t.resume_at<=?", args!(now())) {
             let id = t["id"].as_i64().unwrap_or(0);
-            if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
+            if bp_defer && s(&t["req_node"]) != "vitals" && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
             self.db.run("update tasks set resume_at=0, needs_is_error=0, needs_kind='' where id=?", args!(id));
             let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue right where you left off.", "orchestrator");
         }
         let rep_now = now();
         for t in self.db.all(
-            "select t.id, coalesce(t.agent_id,0) as agent_id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.status='done' and coalesce(t.mode,'worker')!='checklist' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
+            "select t.id, coalesce(t.project,'') as project, coalesce(t.agent_id,0) as agent_id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.status='done' and coalesce(t.mode,'worker')!='checklist' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
             args!(rep_now),
         ) {
-            if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
+            if bp_defer && s(&t["req_node"]) != "vitals" && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
             let (id, aid, every, rm) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0), t["repeat_mins"].as_i64().unwrap_or(0));
             if aid > 0 && (self.is_agent_running(aid) || self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working")) {
                 continue;
@@ -1138,15 +1142,24 @@ impl Hive {
         let (assignee, raw_est, ts) = (Self::normalize_assignee(&t["assignee"]), t["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080), now());
         let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &proj, raw_est) } else if s(&t["quote"]) != "Imported session" { crate::db::timing_analytics::default_estimate_mins(self, &proj) } else { 0 };
         let (folder_norm, writes, reads) = (crate::db::canonical_folder(&s(&req_ctx["folder"])), Self::parse_footprints(&t["writes"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))), Self::parse_footprints(&t["reads"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))));
-        let mut auto_deps = Vec::new();
+        let parent_tid_ctx = req_ctx["parent_task_id"].as_i64().unwrap_or(0);
+        let mut exclude_fp = Self::parse_depends_on(&req_ctx["target_tasks"]);
+        if parent_tid_ctx > 0 {
+            if !exclude_fp.contains(&parent_tid_ctx) { exclude_fp.push(parent_tid_ctx); }
+            if let Some(paid) = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_tid_ctx)).and_then(|r| r["aid"].as_i64()).filter(|&a| a > 0) {
+                for r in self.db.all("select id from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status in ('open','working')", args!(paid)) {
+                    if let Some(cid) = r["id"].as_i64().filter(|&n| n > 0 && !exclude_fp.contains(&n)) { exclude_fp.push(cid); }
+                }
+            }
+        }
+        let (mut auto_deps, mut defer_after_new) = (Vec::new(), Vec::new());
         if !writes.is_empty() || !reads.is_empty() {
             let aid_hint = ext_agent.as_deref().map(|a| self.agent_for_session(a, 0)).unwrap_or(0);
-            for (otid, owrites, oreads) in self.active_footprints(aid_hint, &proj, &folder_norm) {
-                if otid <= 0 || otid == next_tid || dep_ids.contains(&otid) || self.has_dep_cycle(next_tid, &[otid]) { continue; }
-                let hit = writes.iter().any(|w| owrites.iter().chain(oreads.iter()).any(|o| Self::footprints_overlap(w, o)))
-                    || reads.iter().any(|r| owrites.iter().any(|ow| Self::footprints_overlap(r, ow)));
-                if hit { dep_ids.push(otid); auto_deps.push(otid); }
-            }
+            let active_fps = self.active_footprints_detailed(aid_hint, &proj, &folder_norm);
+            let fp_plan = self.resolve_footprint_auto_deps(next_tid, &exclude_fp, &dep_ids, &writes, &reads, &active_fps);
+            auto_deps = fp_plan.auto_deps;
+            defer_after_new = fp_plan.defer_after_new;
+            for &ad in &auto_deps { if !dep_ids.contains(&ad) { dep_ids.push(ad); } }
         }
         let (dep, dep_json) = (dep_ids.first().copied().unwrap_or(0), if dep_ids.is_empty() { String::new() } else { json!(dep_ids).to_string() });
         let due_at = Self::parse_schedule_ms(&t["due_at"], ts);
@@ -1183,8 +1196,9 @@ impl Hive {
             args!(request, proj.clone(), s(&t["title"]), s(&t["quote"]), nodes, level, init_status, init_agent, init_prog, every, dep, dep_json, cont, ts, ts, prov, model, effort, mode, title_refined, assignee, due_at, est_mins, init_started),
         );
         let (sub_mode, verify_cmd) = (s(&t["subagent_mode"]).trim().to_ascii_lowercase(), s(&t["verify_cmd"]).trim().to_string());
-        let is_sub = req_ctx["parent_task_id"].as_i64().unwrap_or(0) > 0;
+        let is_sub = parent_tid_ctx > 0;
         self.save_task_footprint_with_meta((tid, init_agent.unwrap_or(0), ts), (&proj, &folder_norm), (&writes, &reads), &auto_deps, &sub_mode, &verify_cmd, is_sub);
+        self.serialize_deferred_waiting_after(tid, &defer_after_new);
         if let Some(aid) = init_agent {
             let replace_head = init_status == "working" && assignee != "owner";
             self.db.run("update agents set task_id=?1 where id=?2 and (?3=1 or not exists (select 1 from tasks where id=agents.task_id and status='working' and coalesce(assignee,'agent')!='owner'))", args!(tid, aid, i64::from(replace_head)));
@@ -1379,12 +1393,13 @@ impl Hive {
         0
     }
     pub fn dispatch_due_scheduled(self: &Arc<Self>) -> usize {
-        if self.backpressure_deferred() { return 0; }
+        let bp_global = self.backpressure_deferred();
         let ts = now();
-        let due = self.db.all("select t.id from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.assignee,'agent')!='owner' and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) between 1 and ? order by t.id limit 8", args!(ts));
+        let due = self.db.all("select t.id, coalesce(t.project,'') as project from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.assignee,'agent')!='owner' and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) between 1 and ? order by t.id limit 8", args!(ts));
         let mut fired = 0usize;
         for row in due {
             let tid = row["id"].as_i64().unwrap_or(0);
+            if bp_global && self.backpressure_deferred_for_project(&s(&row["project"])) { continue; }
             let deps = self.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| self.task_deps(&r)).unwrap_or_default();
             if tid <= 0 || !self.unresolved_deps(&deps).is_empty() { continue; }
             self.db.run("update tasks set status='open', progress='Scheduled time arrived — starting…', updated=? where id=? and status='queued'", args!(ts, tid));

@@ -25,7 +25,8 @@ pub struct VitalsCache {
     snapshot: Value, refreshed_at: i64, slow_http: VecDeque<(i64, u64, String)>, spin_history: HashMap<i64, VecDeque<i64>>, tripped_spins: HashMap<i64, String>,
     repo_cache: Value, repo_refreshed_at: i64, crit_since: HashMap<String, i64>, last_remediation_at: HashMap<String, i64>, last_db_prune_at: i64, last_state_clean_at: i64, last_disk_hygiene_at: i64,
 }
-const BP_SCOPES: &[&str] = &["vm_disk", "vm_ram", "vm_cpu", "db_wal", "db_latency"];
+const BP_SCOPES: &[&str] = &["vm_disk", "vm_ram", "vm_cpu", "db_wal"];
+const DB_BP_WINDOW_MS: i64 = 120_000;
 fn r1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
 fn r2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
 fn cmd_out(prog: &str, args: &[&str], dir: Option<&Path>, secs: u64) -> Option<String> {
@@ -109,12 +110,54 @@ pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel)
     if drift > 0 { push_a(&mut a, &mut p, "subagent_parity_drift", "warn", "parity", format!("Subagent parity drift: {drift} session(s) have {} excess In-progress checklist task(s)", snap["subagent_parity"]["excess_working"].as_i64().unwrap_or(drift)), "Reconcile statuses and demote unbacked working checklists."); }
     a.sort_by_key(|x| if x["severity"] == "crit" { 0u8 } else { 1u8 }); (a, p)
 }
-pub fn backpressure_for_snapshot(snap: &Value, is_owner_interactive: bool) -> BackpressureDecision {
+/// Evaluates active, sustained DB latency contention within the last 2 minutes (separate from
+/// 15-minute max alerting so a single transient write lock never freezes dispatch for 15 minutes).
+pub fn recent_db_contention_summary(snap: &Value) -> Option<String> {
+    let ss = &snap["db"]["slow_sql"];
+    if !ss.is_object() { return None; }
+    let now_ms = snap["collected_at"].as_i64().filter(|&t| t > 0).unwrap_or_else(now);
+    let cut = now_ms.saturating_sub(DB_BP_WINDOW_MS);
+    let (mut cnt_2m, mut crit_2m, mut max_2m) = (0usize, 0usize, 0u64);
+    let mut saw_ts = false;
+    if let Some(arr) = ss["recent"].as_array() {
+        for ev in arr {
+            let Some(at) = ev["at"].as_i64().filter(|&t| t > 0) else { continue };
+            saw_ts = true;
+            let ms = ev["ms"].as_u64().or_else(|| ev["ms"].as_f64().map(|v| v.max(0.0).round() as u64)).unwrap_or(0);
+            if at >= cut && ms >= 1500 {
+                cnt_2m += 1;
+                max_2m = max_2m.max(ms);
+                if ms >= 5000 { crit_2m += 1; }
+            }
+        }
+    }
+    if !saw_ts || ss["count_2m"].is_number() || ss["count_crit_2m"].is_number() || ss["max_ms_2m"].is_number() {
+        cnt_2m = cnt_2m.max(ss["count_2m"].as_u64().unwrap_or(0) as usize);
+        crit_2m = crit_2m.max(ss["count_crit_2m"].as_u64().unwrap_or(0) as usize);
+        max_2m = max_2m.max(ss["max_ms_2m"].as_u64().or_else(|| ss["max_ms_2m"].as_f64().map(|v| v.max(0.0).round() as u64)).unwrap_or(0));
+    }
+    if crit_2m >= 2 {
+        Some(format!("DB slow SQL sustained contention: {crit_2m} critical queries in 2m (max {max_2m}ms)"))
+    } else if cnt_2m >= 3 && max_2m >= 3000 {
+        Some(format!("DB slow SQL sustained contention: {cnt_2m} slow queries in 2m (max {max_2m}ms)"))
+    } else {
+        None
+    }
+}
+pub fn backpressure_for_snapshot_with_project(snap: &Value, is_owner_interactive: bool, project_active_subagents: Option<usize>) -> BackpressureDecision {
     if is_owner_interactive { return BackpressureDecision::Allow; }
     let owned;
     let alerts = match snap["alerts"].as_array() { Some(a) => a.as_slice(), None => { owned = evaluate_alerts_and_pressure(snap).0; owned.as_slice() } };
-    let hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_SCOPES.contains(&sc))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
+    let mut hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_SCOPES.contains(&sc))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
+    // Hard resource stops (disk/RAM/CPU/WAL) always defer; recent DB latency contention defers busy projects
+    // without starving a quiet project that currently has 0 running subagents.
+    if project_active_subagents != Some(0) {
+        if let Some(db_hit) = recent_db_contention_summary(snap) { hits.push(db_hit); }
+    }
     if hits.is_empty() { BackpressureDecision::Allow } else { BackpressureDecision::Defer { reason: format!("System backpressure (crit): {}", short(&hits.join("; "), 200)), retry_ms: 60_000 } }
+}
+pub fn backpressure_for_snapshot(snap: &Value, is_owner_interactive: bool) -> BackpressureDecision {
+    backpressure_for_snapshot_with_project(snap, is_owner_interactive, None)
 }
 fn mac_gate_reason(n: &Value, hw: &NodeHw, failover: bool) -> Option<(u8, String)> {
     let power = n["power"].as_str().map(|p| p.trim().to_ascii_lowercase()).unwrap_or_default();
@@ -272,8 +315,24 @@ impl Hive {
         let items: Vec<String> = alerts.iter().take(6).map(|a| { let (sv, sm, ac) = (a["severity"].as_str().unwrap_or("warn").to_ascii_uppercase(), a["summary"].as_str().unwrap_or(""), a["action"].as_str().unwrap_or("")); if ac.is_empty() { format!("[{sv}] {sm}") } else { format!("[{sv}] {sm} -> {ac}") } }).collect();
         format!("[SYSTEM VITALS ALERT (pressure={}): {}]", snap["pressure"].as_str().unwrap_or("warn"), short(&items.join(" | "), 600))
     }
+    pub(crate) fn project_active_subagents(&self, project: &str) -> Option<usize> {
+        let canon = crate::hive::project_lead::canonical_project_slug(self, project);
+        if canon.is_empty() { return None; }
+        let (c, title, path) = crate::hive::project_lead::project_aliases(self, &canon);
+        let n = self.db.get(
+            "select count(*) as n from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and (coalesce(a.role,'')='subagent' or cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)>0) and (coalesce(t.agent_id,0)=0 or coalesce(a.status,'')='working') and (lower(trim(coalesce(t.project,'')))=lower(?1) or (?2!='' and lower(trim(coalesce(t.project,'')))=lower(?2)) or (?3!='' and lower(rtrim(trim(coalesce(t.project,'')),'/'))=lower(?3)))",
+            args!(c.as_str(), title.as_str(), path.as_str()),
+        ).and_then(|r| r["n"].as_u64()).unwrap_or(0) as usize;
+        Some(n)
+    }
     pub fn backpressure_decision(&self, is_owner_interactive: bool) -> BackpressureDecision {
         if is_owner_interactive || self.is_stub() { BackpressureDecision::Allow } else { backpressure_for_snapshot(&self.vitals_snapshot(false), false) }
+    }
+    pub fn backpressure_decision_for_project(&self, is_owner_interactive: bool, project: &str) -> BackpressureDecision {
+        if is_owner_interactive || self.is_stub() { return BackpressureDecision::Allow; }
+        let snap = self.vitals_snapshot(false);
+        let active = self.project_active_subagents(project);
+        backpressure_for_snapshot_with_project(&snap, false, active)
     }
     fn mac_nodes_for_compute(&self) -> Vec<Value> {
         let (ts, snap) = (now(), self.vitals_snapshot(false));
@@ -327,5 +386,139 @@ impl Hive {
             let prompt = format!("Autonomous System Vitals remediation [R623] for persistent critical alert `{id}` (scope `{scope}`).\nAlert: {summary}\nAction: {action}\nCall `inspect(kind=\"vitals\")`, diagnose root cause, apply safe reversible remediation, verify recovery, and report evidence.");
             if let Ok(st) = self.start_direct_session(&json!({"title": title, "project": "hive", "node": "vitals", "prompt": prompt})) { self.log(0, st["id"].as_i64().unwrap_or(0), 0, "vitals-remediation", &format!("Dispatched remediation for {id}: {summary}")); break; }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_latency_backpressure_ignores_stale_15m_spike_defers_sustained_recent_and_recovers() {
+        let t0: i64 = 1_800_000_000_000;
+        // (a) Single 10-minute-old 12s slow SQL spike keeps 15m crit alert visible, but NEVER defers dispatch.
+        let stale_spike = json!({
+            "collected_at": t0,
+            "db": {
+                "slow_sql": {
+                    "count_15m": 1,
+                    "max_ms_15m": 12_400,
+                    "count_2m": 0,
+                    "count_crit_2m": 0,
+                    "max_ms_2m": 0,
+                    "recent": [{"at": t0 - 600_000, "ms": 12_400, "sql": "write: update tasks ..."}]
+                }
+            }
+        });
+        let (alerts, pressure) = evaluate_alerts_and_pressure(&stale_spike);
+        assert_eq!(pressure, PressureLevel::Crit, "15m max alert visibility must remain crit");
+        assert!(alerts.iter().any(|a| a["id"] == "db_slow_sql" && a["severity"] == "crit"));
+        assert_eq!(recent_db_contention_summary(&stale_spike), None);
+        assert_eq!(backpressure_for_snapshot(&stale_spike, false), BackpressureDecision::Allow);
+        assert_eq!(backpressure_for_snapshot_with_project(&stale_spike, false, Some(2)), BackpressureDecision::Allow);
+
+        // Single transient recent lock (1 spike 15s ago) also does not latch global starvation.
+        let single_recent = json!({
+            "collected_at": t0,
+            "db": {
+                "slow_sql": {
+                    "count_15m": 1,
+                    "max_ms_15m": 11_000,
+                    "recent": [{"at": t0 - 15_000, "ms": 11_000, "sql": "write: pragma wal_checkpoint"}]
+                }
+            }
+        });
+        assert_eq!(backpressure_for_snapshot(&single_recent, false), BackpressureDecision::Allow);
+
+        // (b) Active sustained contention in the last 60s (2+ crit queries OR 3+ slow queries >=3s) defers cleanly.
+        let sustained_crit = json!({
+            "collected_at": t0,
+            "db": {
+                "slow_sql": {
+                    "count_15m": 2,
+                    "max_ms_15m": 6_400,
+                    "recent": [
+                        {"at": t0 - 10_000, "ms": 6_400, "sql": "write: insert into log"},
+                        {"at": t0 - 45_000, "ms": 5_300, "sql": "write: update tasks"}
+                    ]
+                }
+            }
+        });
+        assert!(matches!(
+            backpressure_for_snapshot(&sustained_crit, false),
+            BackpressureDecision::Defer { ref reason, retry_ms: 60_000 } if reason.contains("DB slow SQL sustained contention")
+        ));
+        assert!(matches!(
+            backpressure_for_snapshot_with_project(&sustained_crit, false, Some(1)),
+            BackpressureDecision::Defer { .. }
+        ));
+        // Quiet project with 0 running subagents is NOT starved by DB latency contention alone.
+        assert_eq!(backpressure_for_snapshot_with_project(&sustained_crit, false, Some(0)), BackpressureDecision::Allow);
+        // Owner-interactive turns are always allowed.
+        assert_eq!(backpressure_for_snapshot(&sustained_crit, true), BackpressureDecision::Allow);
+
+        let sustained_burst = json!({
+            "collected_at": t0,
+            "db": {
+                "slow_sql": {
+                    "count_15m": 3,
+                    "max_ms_15m": 3_400,
+                    "recent": [
+                        {"at": t0 - 5_000, "ms": 3_400, "sql": "select ..."},
+                        {"at": t0 - 25_000, "ms": 2_100, "sql": "select ..."},
+                        {"at": t0 - 50_000, "ms": 1_900, "sql": "select ..."}
+                    ]
+                }
+            }
+        });
+        assert!(matches!(backpressure_for_snapshot(&sustained_burst, false), BackpressureDecision::Defer { .. }));
+
+        // Hard stops (OOM / disk-full / sustained CPU saturation / WAL bloat) ALWAYS defer even when project has 0 active subagents.
+        for hard in [
+            json!({"vm": {"ram": {"avail_mb": 512.0, "used_pct": 95.0}}}),
+            json!({"vm": {"disk": {"free_gb": 8.0, "used_pct": 92.0}}}),
+            json!({"vm": {"cpu": {"load_per_cpu": 3.0}}}),
+            json!({"db": {"wal_mb": 120.0}}),
+        ] {
+            assert!(matches!(backpressure_for_snapshot_with_project(&hard, false, Some(0)), BackpressureDecision::Defer { .. }), "hard stop must defer 0-active project: {hard}");
+        }
+
+        // (c) Immediate recovery as soon as the 2-minute window clears (even while 15m max is still critical!).
+        let recovered = json!({
+            "collected_at": t0 + 130_000,
+            "db": {
+                "slow_sql": {
+                    "count_15m": 2,
+                    "max_ms_15m": 6_400,
+                    "recent": [
+                        {"at": t0 - 10_000, "ms": 6_400, "sql": "write: insert into log"},
+                        {"at": t0 - 45_000, "ms": 5_300, "sql": "write: update tasks"}
+                    ]
+                }
+            }
+        });
+        assert_eq!(evaluate_alerts_and_pressure(&recovered).1, PressureLevel::Crit);
+        assert_eq!(backpressure_for_snapshot(&recovered, false), BackpressureDecision::Allow);
+    }
+
+    #[test]
+    fn project_active_subagents_prevents_db_latency_starvation_while_keeping_hard_stops() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let ts = now();
+        let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
+        let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead','vm','{\"project\":\"alpha\"}','direct',?)", args!(ts));
+        let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','Alpha Lead','Lead','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+        assert_eq!((hive.project_active_subagents("alpha"), hive.project_active_subagents("beta")), (Some(0), Some(0)));
+        let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Sub1','working',?,?)", args!(ts, ts));
+        let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub1','vm',?,'direct',?)", args!(json!({"project": "alpha", "parent_task_id": lead_root}).to_string(), ts));
+        let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','Sub1','Sub1','[\"vm\"]','normal','working',?,'direct',?,?)", args!(sub_req, sub_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+        assert_eq!((hive.project_active_subagents("alpha"), hive.project_active_subagents("beta")), (Some(1), Some(0)));
+        let db_contention = json!({"collected_at": ts, "db": {"slow_sql": {"max_ms_15m": 6200, "count_2m": 2, "count_crit_2m": 2, "max_ms_2m": 6200}}});
+        assert!(matches!(backpressure_for_snapshot_with_project(&db_contention, false, hive.project_active_subagents("alpha")), BackpressureDecision::Defer { .. }));
+        assert_eq!(backpressure_for_snapshot_with_project(&db_contention, false, hive.project_active_subagents("beta")), BackpressureDecision::Allow);
+        let oom = json!({"vm": {"ram": {"avail_mb": 512.0, "used_pct": 95.0}}});
+        assert!(matches!(backpressure_for_snapshot_with_project(&oom, false, hive.project_active_subagents("beta")), BackpressureDecision::Defer { .. }));
     }
 }

@@ -46,10 +46,12 @@ fn backpressure_gates_heavy_dispatch_on_crit_scopes_and_allows_owner_interactive
     let warn_snap = json!({"vm": {"disk": {"free_gb": 15.0, "used_pct": 82.0}, "ram": {"avail_mb": 1500.0, "used_pct": 88.0}, "cpu": {"load_per_cpu": 1.8}}, "db": {"wal_mb": 55.0, "slow_sql": {"max_ms_15m": 2200.0}}});
     let non_bp_crit = json!({"nodes": [{"id": "n1", "kind": "mac", "name": "Laptop", "seen_age_s": 5, "disk": {"free_gb": 8.0, "total_gb": 500.0}}], "http": {"slow_http": {"max_ms_15m": 9500.0}}, "egress": {"used_pct": 95.0}, "quotas": {"providers": {"codex": {"available": true, "remaining_pct": 2.0}}}});
     assert_eq!((evaluate_alerts_and_pressure(&warn_snap).1, backpressure_for_snapshot(&warn_snap, false), evaluate_alerts_and_pressure(&non_bp_crit).1, backpressure_for_snapshot(&non_bp_crit, false)), (PressureLevel::Warn, BackpressureDecision::Allow, PressureLevel::Crit, BackpressureDecision::Allow));
-    for (label, crit_snap) in [("vm_disk", json!({"vm": {"disk": {"free_gb": 10.0, "used_pct": 91.0}}})), ("vm_ram", json!({"vm": {"ram": {"avail_mb": 768.0, "used_pct": 94.0}}})), ("vm_cpu", json!({"vm": {"cpu": {"load_per_cpu": 2.8}}})), ("db_wal", json!({"db": {"wal_mb": 120.0}})), ("db_latency", json!({"db": {"slow_sql": {"max_ms_15m": 5500.0}}}))] {
+    for (label, crit_snap) in [("vm_disk", json!({"vm": {"disk": {"free_gb": 10.0, "used_pct": 91.0}}})), ("vm_ram", json!({"vm": {"ram": {"avail_mb": 768.0, "used_pct": 94.0}}})), ("vm_cpu", json!({"vm": {"cpu": {"load_per_cpu": 2.8}}})), ("db_wal", json!({"db": {"wal_mb": 120.0}})), ("db_latency_sustained", json!({"db": {"slow_sql": {"max_ms_15m": 5500.0, "count_2m": 2, "count_crit_2m": 2, "max_ms_2m": 5500.0}}}))] {
         assert_eq!((evaluate_alerts_and_pressure(&crit_snap).1, backpressure_for_snapshot(&crit_snap, true)), (PressureLevel::Crit, BackpressureDecision::Allow), "{label}");
         assert!(matches!(backpressure_for_snapshot(&crit_snap, false), BackpressureDecision::Defer { ref reason, retry_ms: 60_000 } if reason.starts_with("System backpressure (crit):")), "{label}");
     }
+    let stale_db_spike = json!({"db": {"slow_sql": {"max_ms_15m": 12_000.0, "count_2m": 0, "count_crit_2m": 0, "max_ms_2m": 0.0}}});
+    assert_eq!((evaluate_alerts_and_pressure(&stale_db_spike).1, backpressure_for_snapshot(&stale_db_spike, false)), (PressureLevel::Crit, BackpressureDecision::Allow));
     let policy = r#"{"better_sleep_enabled":true,"sleep_start_hour":23,"sleep_end_hour":7,"tz_offset_mins":0}"#;
     assert_eq!((&parse_sleep_window_policy(policy, 23 * 3600 + 60)["in_sleep_window"], &parse_sleep_window_policy(policy, 2 * 3600)["in_sleep_window"], &parse_sleep_window_policy(policy, 12 * 3600)["in_sleep_window"]), (&json!(true), &json!(true), &json!(false)));
 }

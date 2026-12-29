@@ -312,14 +312,20 @@ impl Db {
     }
 
     pub fn slow_sql_stats(&self) -> Value {
-        let (cutoff, mut count, mut max_ms, mut recent) = (now().saturating_sub(900_000), 0usize, 0u64, Vec::new());
+        let ts = now();
+        let (cut_15m, cut_2m) = (ts.saturating_sub(900_000), ts.saturating_sub(120_000));
+        let (mut count_15m, mut max_ms_15m, mut count_2m, mut count_crit_2m, mut max_ms_2m, mut recent) = (0usize, 0u64, 0usize, 0usize, 0u64, Vec::new());
         if let Ok(q) = self.slow_sql.lock() {
-            for (at, ms, sql) in q.iter().rev().filter(|(at, _, _)| *at >= cutoff) {
-                count += 1; max_ms = max_ms.max(*ms);
+            for (at, ms, sql) in q.iter().rev().filter(|(at, _, _)| *at >= cut_15m) {
+                count_15m += 1; max_ms_15m = max_ms_15m.max(*ms);
+                if *at >= cut_2m {
+                    count_2m += 1; max_ms_2m = max_ms_2m.max(*ms);
+                    if *ms >= 5000 { count_crit_2m += 1; }
+                }
                 if recent.len() < 12 { recent.push(json!({"at": at, "ms": ms, "sql": sql})); }
             }
         }
-        json!({"count_15m": count, "max_ms_15m": max_ms, "recent": recent})
+        json!({"count_15m": count_15m, "max_ms_15m": max_ms_15m, "count_2m": count_2m, "count_crit_2m": count_crit_2m, "max_ms_2m": max_ms_2m, "recent": recent})
     }
 
     pub fn all(&self, sql: &str, args: &[Value]) -> Vec<Value> {

@@ -486,59 +486,6 @@ impl Hive {
         )
     }
 
-    pub(super) fn active_write_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>)> {
-        self.active_footprints(agent, project, folder_norm).into_iter().filter(|(_, w, _)| !w.is_empty()).map(|(id, w, _)| (id, w)).collect()
-    }
-
-    pub(super) fn active_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>, Vec<String>)> {
-        let stale_cutoff = now().saturating_sub(2 * 3_600_000);
-        let own_root = if agent > 0 {
-            self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(agent)).and_then(|r| r["tid"].as_i64()).unwrap_or(0)
-        } else { 0 };
-        let rows = self.db.all(
-            "select t.id, coalesce(t.agent_id,0) as agent_id, t.project, t.status, coalesce(t.updated, t.at, 0) as updated, coalesce(a.status,'') as agent_status, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
-            &[],
-        );
-        let mut out = Vec::new();
-        for r in rows {
-            let (tid, row_aid, row_proj, st, upd, ag_st, parent_tid) = (
-                r["id"].as_i64().unwrap_or(0),
-                r["agent_id"].as_i64().unwrap_or(0),
-                s(&r["project"]),
-                s(&r["status"]),
-                r["updated"].as_i64().unwrap_or(0),
-                s(&r["agent_status"]),
-                r["parent_task_id"].as_i64().unwrap_or(0),
-            );
-            // Exclude same-session tasks (same agent_id or session's own root_tid) so a worker never self-deadlocks onto its own tasks; within one session, explicit depends_on/after links serialize work.
-            if tid <= 0 || (agent > 0 && row_aid == agent) || (own_root > 0 && tid == own_root) { continue; }
-            let data: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null);
-            let list_of = |k: &str| data[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect::<Vec<_>>();
-            let (writes, reads) = (list_of("writes"), list_of("reads"));
-            let has_global = writes.iter().chain(reads.iter()).any(|tok| Self::is_global_resource_footprint(tok));
-            // Never let stale abandoned waiting_on/needs tasks lock out fresh work forever.
-            // Global compute/quota holders and waiting subagents stay eligible within the 2h window so chains serialize cleanly.
-            if matches!(st.as_str(), "waiting_on" | "needs") && upd < stale_cutoff { continue; }
-            if st == "needs" && ag_st != "working" { continue; }
-            if st == "waiting_on" && !has_global && parent_tid <= 0 && ag_st != "working" { continue; }
-            let row_folder = s(&data["folder"]);
-            let same_scope = (!folder_norm.is_empty() && !row_folder.is_empty() && crate::db::folder_matches(folder_norm, &row_folder))
-                || (!project.is_empty() && !row_proj.is_empty() && row_proj.eq_ignore_ascii_case(project) && (folder_norm.is_empty() || row_folder.is_empty()));
-            let (eff_writes, eff_reads) = if same_scope {
-                (writes, reads)
-            } else if has_global {
-                (
-                    writes.into_iter().filter(|tok| Self::is_global_resource_footprint(tok)).collect(),
-                    reads.into_iter().filter(|tok| Self::is_global_resource_footprint(tok)).collect(),
-                )
-            } else {
-                continue;
-            };
-            if !eff_writes.is_empty() || !eff_reads.is_empty() { out.push((tid, eff_writes, eff_reads)); }
-        }
-        out
-    }
-
     #[cfg(test)]
     pub(super) fn save_task_footprint(&self, (tid, agent, ts): (i64, i64, i64), (project, folder_norm): (&str, &str), (writes, reads): (&[String], &[String])) {
         self.save_task_footprint_with_auto((tid, agent, ts), (project, folder_norm), (writes, reads), &[]);
@@ -873,7 +820,8 @@ impl Hive {
                 }
                 let pending_fu = self.current_evidence(agent).pending_follows_up;
                 let (parent_proj, folder_norm) = (s(&parent["project"]), hive_protocol::normalize_rel_path(&folder).to_ascii_lowercase());
-                let (mut active_fps, mut batch_fps, mut warnings, ts) = (self.active_footprints(agent, &parent_proj, &folder_norm), HashMap::new(), Vec::new(), now());
+                let (mut active_fps_det, mut batch_fps, mut warnings, ts) = (self.active_footprints_detailed(agent, &parent_proj, &folder_norm), HashMap::new(), Vec::new(), now());
+                let mut active_fps: Vec<(i64, Vec<String>, Vec<String>)> = active_fps_det.iter().map(|f| (f.tid, f.writes.clone(), f.reads.clone())).collect();
                 let (mut created, mut batch_ids, mut discover_texts, mut auto_wired_notes, mut task_pairs): (Vec<Value>, Vec<i64>, Vec<String>, Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for (spec_idx, spec) in specs.into_iter().enumerate() {
                     let title = short(s(&spec["title"]).trim(), 160);
@@ -892,21 +840,10 @@ impl Hive {
                     let (writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
                     self.collect_disjoint_dep_warnings(&title, &explicit_deps, (&writes, &reads), &batch_fps, &active_fps, &mut warnings);
                     for w in &writes { if !all_writes.contains(w) { all_writes.push(w.clone()); } }
-                    let (mut auto_deps, mut overlap_paths, replaces_id): (Vec<i64>, Vec<String>, i64) = (Vec::new(), Vec::new(), spec["replaces"].as_i64().unwrap_or(0));
-                    if !writes.is_empty() || !reads.is_empty() {
-                        for (other_tid, other_writes, other_reads) in &active_fps {
-                            if *other_tid <= 0 || *other_tid == replaces_id || *other_tid == task { continue; }
-                            let hit = writes.iter().find(|w| other_writes.iter().chain(other_reads.iter()).any(|o| Self::footprints_overlap(w, o)))
-                                .or_else(|| reads.iter().find(|r| other_writes.iter().any(|ow| Self::footprints_overlap(r, ow))));
-                            if let Some(hit) = hit {
-                                if !dep_ids.contains(other_tid) {
-                                    dep_ids.push(*other_tid);
-                                    auto_deps.push(*other_tid);
-                                    if !overlap_paths.contains(hit) { overlap_paths.push(hit.clone()); }
-                                }
-                            }
-                        }
-                    }
+                    let replaces_id = spec["replaces"].as_i64().unwrap_or(0);
+                    let fp_plan = self.resolve_footprint_auto_deps(0, &[replaces_id, task], &dep_ids, &writes, &reads, &active_fps_det);
+                    let (auto_deps, overlap_paths, defer_after_new) = (fp_plan.auto_deps, fp_plan.overlap_paths, fp_plan.defer_after_new);
+                    for &ad in &auto_deps { if !dep_ids.contains(&ad) { dep_ids.push(ad); } }
                     let dep_primary = dep_ids.first().copied().unwrap_or(0);
                     let dep_json = if dep_ids.is_empty() { String::new() } else { serde_json::to_string(&dep_ids).unwrap_or_default() };
                     let unmet_dep = dep_ids.iter().any(|&did| self.db.get("select status from tasks where id=?", args!(did)).is_none_or(|r| s(&r["status"]) != "done"));
@@ -982,11 +919,13 @@ impl Hive {
                         (new_tid, init_status)
                     };
                     self.save_task_footprint_with_auto((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads), &auto_deps);
+                    self.serialize_deferred_waiting_after(tid, &defer_after_new);
                     if !writes.is_empty() || !reads.is_empty() { batch_fps.insert(tid, (writes.clone(), reads.clone())); }
                     batch_ids.push(tid);
                     if !adopt_here {
                         if let Some(old_id) = spec["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
                             self.supersede_replaced_checklist((agent, task, old_id, tid, ts), &title, &mut active_fps);
+                            active_fps_det.retain(|f| f.tid != old_id);
                         }
                     }
                     let mut entry = json!({"id": tid, "title": title, "status": eff_status, "assignee": assignee});

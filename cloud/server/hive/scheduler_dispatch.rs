@@ -58,7 +58,7 @@ impl Hive {
             let req_id = task["request_id"].as_i64().unwrap_or(0);
             let is_vitals = req_id > 0 && self.db.get("select coalesce(node,'') as node from requests where id=?", args!(req_id)).is_some_and(|r| s(&r["node"]) == "vitals");
             if !is_vitals {
-                if let crate::vitals::BackpressureDecision::Defer { reason, retry_ms } = self.backpressure_decision(false) {
+                if let crate::vitals::BackpressureDecision::Defer { reason, retry_ms } = self.backpressure_decision_for_project(false, &s(&task["project"])) {
                     let (ts, prog) = (now(), format!("[backpressure] {}", short(&reason, 200)));
                     let changed = s(&task["status"]) != "queued" || s(&task["progress"]) != prog;
                     self.db.run("update tasks set status='queued', resume_at=?, progress=?, updated=? where id=?", args!(ts + retry_ms, prog.clone(), ts, task_id));
