@@ -38,9 +38,15 @@ struct PromptTimelineAttachment: Identifiable, Equatable {
         (raw as? [Any] ?? []).enumerated().compactMap { i, el in
             if let p = el as? String { let np = normalizePath(p); guard !np.isEmpty else { return nil }; let nm = (np as NSString).lastPathComponent; return .init(id: "\(i):\(np)", name: nm.isEmpty ? np : nm, path: np) }
             guard let d = el as? [String: Any] else { return nil }
-            let np = normalizePath(d["path"] as? String ?? d["url"] as? String ?? ""), nm = (d["name"] as? String ?? d["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let lbl = !nm.isEmpty ? nm : ((np as NSString).lastPathComponent.isEmpty ? np : (np as NSString).lastPathComponent)
-            return (!lbl.isEmpty || !np.isEmpty) ? .init(id: "\(i):\(np.isEmpty ? lbl : np)", name: lbl, path: np.isEmpty ? lbl : np) : nil
+            let rawPath: String = (d["path"] as? String) ?? (d["url"] as? String) ?? ""
+            let np: String = normalizePath(rawPath)
+            let rawName: String = (d["name"] as? String) ?? (d["title"] as? String) ?? ""
+            let nm: String = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let leaf: String = (np as NSString).lastPathComponent
+            let lbl: String = !nm.isEmpty ? nm : (leaf.isEmpty ? np : leaf)
+            guard !lbl.isEmpty || !np.isEmpty else { return nil }
+            let resolvedPath: String = np.isEmpty ? lbl : np
+            return PromptTimelineAttachment(id: "\(i):\(resolvedPath)", name: lbl, path: resolvedPath)
         }
     }
 }
@@ -48,18 +54,31 @@ struct PromptTimelineAttachment: Identifiable, Equatable {
 struct PromptTimelineTask: Identifiable, Equatable {
     let id: Int; let title, status: String; let updated: Int64; let unread: Bool; let activeSubagentId, activeSubagentName: String
     static func parse(_ d: [String: Any]) -> PromptTimelineTask? {
-        let tid = (d["id"] as? NSNumber)?.intValue ?? 0; guard tid > 0 else { return nil }
-        return .init(id: tid, title: d["title"] as? String ?? "", status: (d["status"] as? String ?? "").lowercased(), updated: (d["updated"] as? NSNumber)?.int64Value ?? 0, unread: (d["unread"] as? Bool) ?? (((d["unread"] as? NSNumber)?.intValue ?? 0) != 0), activeSubagentId: (d["active_subagent_id"] as? String) ?? ((d["active_subagent_id"] as? NSNumber)?.stringValue ?? ""), activeSubagentName: d["active_subagent_name"] as? String ?? "")
+        let tid: Int = (d["id"] as? NSNumber)?.intValue ?? 0; guard tid > 0 else { return nil }
+        let title: String = d["title"] as? String ?? ""
+        let status: String = (d["status"] as? String ?? "").lowercased()
+        let updated: Int64 = (d["updated"] as? NSNumber)?.int64Value ?? 0
+        let unreadNum: Int = (d["unread"] as? NSNumber)?.intValue ?? 0
+        let unread: Bool = (d["unread"] as? Bool) ?? (unreadNum != 0)
+        let subIdStr: String? = d["active_subagent_id"] as? String
+        let subIdNum: String = (d["active_subagent_id"] as? NSNumber)?.stringValue ?? ""
+        let activeSubagentId: String = subIdStr ?? subIdNum
+        let activeSubagentName: String = d["active_subagent_name"] as? String ?? ""
+        return PromptTimelineTask(id: tid, title: title, status: status, updated: updated, unread: unread, activeSubagentId: activeSubagentId, activeSubagentName: activeSubagentName)
     }
 }
 
 struct PromptTimelineReply: Identifiable, Equatable {
     let id: String; let at: Int64; let text: String
     static func parseList(_ raw: Any?) -> [PromptTimelineReply] {
-        (raw as? [[String: Any]] ?? []).enumerated().compactMap { idx, d in
-            let txt = (d["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines); guard !txt.isEmpty else { return nil }
-            let rid = (d["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ((d["id"] as? NSNumber)?.stringValue ?? "r-\(idx)")
-            return .init(id: rid.isEmpty ? "r-\(idx)" : rid, at: (d["at"] as? NSNumber)?.int64Value ?? 0, text: txt)
+        let rows: [[String: Any]] = raw as? [[String: Any]] ?? []
+        return rows.enumerated().compactMap { idx, d in
+            let txt: String = (d["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines); guard !txt.isEmpty else { return nil }
+            let ridStr: String? = (d["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ridFallback: String = (d["id"] as? NSNumber)?.stringValue ?? "r-\(idx)"
+            let rid: String = ridStr ?? ridFallback
+            let at: Int64 = (d["at"] as? NSNumber)?.int64Value ?? 0
+            return PromptTimelineReply(id: rid.isEmpty ? "r-\(idx)" : rid, at: at, text: txt)
         }
     }
 }
@@ -77,8 +96,23 @@ struct PromptTimelineItem: Identifiable, Equatable {
         self.isOptimistic = isOptimistic; self.clientMsgId = clientMsgId; self.existingServerIds = existingServerIds
     }
     static func parse(_ d: [String: Any]) -> PromptTimelineItem? {
-        let pid = (d["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ((d["id"] as? NSNumber)?.stringValue ?? ""); guard !pid.isEmpty else { return nil }
-        return .init(id: pid, at: (d["at"] as? NSNumber)?.int64Value ?? 0, text: d["text"] as? String ?? "", who: (d["who"] as? String ?? "owner").lowercased(), senderName: d["sender_name"] as? String ?? "", senderProject: d["sender_project"] as? String ?? "", senderTaskId: (d["sender_task_id"] as? NSNumber)?.intValue ?? 0, followupTaskId: (d["followup_task_id"] as? NSNumber)?.intValue ?? 0, followupTaskTitle: d["followup_task_title"] as? String ?? "", attachments: PromptTimelineAttachment.parseList(d["attachments"]), tasks: (d["tasks"] as? [[String: Any]] ?? []).compactMap(PromptTimelineTask.parse), replies: PromptTimelineReply.parseList(d["replies"]), traceSummary: PromptTraceSummary.parse(d["trace_summary"]))
+        let pidStr: String? = (d["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pidFallback: String = (d["id"] as? NSNumber)?.stringValue ?? ""
+        let pid: String = pidStr ?? pidFallback; guard !pid.isEmpty else { return nil }
+        let at: Int64 = (d["at"] as? NSNumber)?.int64Value ?? 0
+        let text: String = d["text"] as? String ?? ""
+        let who: String = (d["who"] as? String ?? "owner").lowercased()
+        let senderName: String = d["sender_name"] as? String ?? ""
+        let senderProject: String = d["sender_project"] as? String ?? ""
+        let senderTaskId: Int = (d["sender_task_id"] as? NSNumber)?.intValue ?? 0
+        let followupTaskId: Int = (d["followup_task_id"] as? NSNumber)?.intValue ?? 0
+        let followupTaskTitle: String = d["followup_task_title"] as? String ?? ""
+        let attachments: [PromptTimelineAttachment] = PromptTimelineAttachment.parseList(d["attachments"])
+        let rawTasks: [[String: Any]] = d["tasks"] as? [[String: Any]] ?? []
+        let tasks: [PromptTimelineTask] = rawTasks.compactMap(PromptTimelineTask.parse)
+        let replies: [PromptTimelineReply] = PromptTimelineReply.parseList(d["replies"])
+        let traceSummary: PromptTraceSummary = PromptTraceSummary.parse(d["trace_summary"])
+        return PromptTimelineItem(id: pid, at: at, text: text, who: who, senderName: senderName, senderProject: senderProject, senderTaskId: senderTaskId, followupTaskId: followupTaskId, followupTaskTitle: followupTaskTitle, attachments: attachments, tasks: tasks, replies: replies, traceSummary: traceSummary)
     }
 
     private static let inlineImageRe = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)]+)\)"#)
@@ -123,7 +157,13 @@ struct PromptTimelineItem: Identifiable, Equatable {
 struct PromptTimelineData: Equatable {
     let project: String; let taskId: Int; let hasMore: Bool; let nextBeforeAt: Int64; let prompts: [PromptTimelineItem]
     static func parse(_ r: [String: Any]) -> PromptTimelineData {
-        .init(project: r["project"] as? String ?? "", taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, hasMore: (r["has_more"] as? Bool) ?? false, nextBeforeAt: (r["next_before_at"] as? NSNumber)?.int64Value ?? 0, prompts: (r["prompts"] as? [[String: Any]] ?? []).compactMap(PromptTimelineItem.parse))
+        let project: String = r["project"] as? String ?? ""
+        let taskId: Int = (r["task_id"] as? NSNumber)?.intValue ?? 0
+        let hasMore: Bool = (r["has_more"] as? Bool) ?? false
+        let nextBeforeAt: Int64 = (r["next_before_at"] as? NSNumber)?.int64Value ?? 0
+        let rawPrompts: [[String: Any]] = r["prompts"] as? [[String: Any]] ?? []
+        let prompts: [PromptTimelineItem] = rawPrompts.compactMap(PromptTimelineItem.parse)
+        return PromptTimelineData(project: project, taskId: taskId, hasMore: hasMore, nextBeforeAt: nextBeforeAt, prompts: prompts)
     }
     @MainActor static func synthesize(tasks: [TaskItem], allTasks: [TaskItem], subagents: [SubagentItem], projects: [ProjectItem]) -> [PromptTimelineItem] {
         let raw = tasks.filter { $0.status != "dropped" && !$0.isOwnerTask && !$0.isSubagentTask }, vis = CalmRailModel.filterVisibleSessionTasks(raw, allTasks: allTasks, subagents: subagents, projects: projects), list = vis.isEmpty ? raw : vis
@@ -180,9 +220,11 @@ struct PromptTraceStep: Identifiable, Equatable {
         let st = rawWho == "error" ? "error" : pick(d, ["status"]).lowercased(), durMs = (d["duration_ms"] as? NSNumber)?.intValue ?? 0
         let dur = ["working", "running", "inprogress", "in_progress"].contains(st) ? "running" : (durMs > 0 ? (durMs >= 1000 ? String(format: "%.1fs", Double(durMs) / 1000.0) : "\(durMs)ms") : "")
         let rawDiff = pick(d, ["diff", "patch"]), stepDiff = !rawDiff.isEmpty ? rawDiff : (!(parsed?.stepDiff.isEmpty ?? true) ? parsed!.stepDiff : (kind == "edit" ? ChatEntry.synthesizeUnifiedDiff(path: filePath, args: args) : ""))
-        var add = (d["added"] as? NSNumber)?.intValue ?? (parsed?.stepAdded ?? 0), rem = (d["removed"] as? NSNumber)?.intValue ?? (parsed?.stepRemoved ?? 0)
+        var add: Int = (d["added"] as? NSNumber)?.intValue ?? (parsed?.stepAdded ?? 0)
+        var rem: Int = (d["removed"] as? NSNumber)?.intValue ?? (parsed?.stepRemoved ?? 0)
         if add == 0 && rem == 0 && !stepDiff.isEmpty { let dc = ChatEntry.diffCounts(fromDiff: stepDiff); add = dc.0; rem = dc.1 }
-        return .init(id: rawId, label: label, filePath: filePath, kind: kind, output: cleanOut, status: st, durationText: dur, diff: stepDiff, added: add, removed: rem, at: (d["at"] as? NSNumber)?.int64Value ?? 0)
+        let at: Int64 = (d["at"] as? NSNumber)?.int64Value ?? 0
+        return PromptTraceStep(id: rawId, label: label, filePath: filePath, kind: kind, output: cleanOut, status: st, durationText: dur, diff: stepDiff, added: add, removed: rem, at: at)
     }
 }
 
@@ -210,7 +252,13 @@ struct PromptTraceData: Equatable {
             }
         }
         else if let one = (r["thinking"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !one.isEmpty { items = [PromptTraceThought(at: 0, text: one)] }
-        return .init(thinking: items.map(\.text), thinkingItems: items, explicitThinkingDurationMs: max(Int64(0), (r["thinking_duration_ms"] as? NSNumber)?.int64Value ?? 0), steps: (r["steps"] as? [[String: Any]] ?? []).enumerated().map { PromptTraceStep.parse($1, idx: $0) }, subagents: (r["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init))
+        let explicitDur: Int64 = max(Int64(0), (r["thinking_duration_ms"] as? NSNumber)?.int64Value ?? 0)
+        let rawSteps: [[String: Any]] = r["steps"] as? [[String: Any]] ?? []
+        let parsedSteps: [PromptTraceStep] = rawSteps.enumerated().map { PromptTraceStep.parse($1, idx: $0) }
+        let rawSubs: [[String: Any]] = r["subagents"] as? [[String: Any]] ?? []
+        let parsedSubs: [SubagentItem] = rawSubs.map(SubagentItem.init)
+        let thoughts: [String] = items.map(\.text)
+        return PromptTraceData(thinking: thoughts, thinkingItems: items, explicitThinkingDurationMs: explicitDur, steps: parsedSteps, subagents: parsedSubs)
     }
 }
 
