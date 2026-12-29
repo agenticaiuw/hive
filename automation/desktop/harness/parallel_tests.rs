@@ -214,3 +214,51 @@ fn relocated_harness_hook_core_and_track_7b_gates() {
     assert!(adv.get("decision").is_none() && adv["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("Lead direct-write advisory"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hive_app_channel_tag_distinguishes_inbox_from_ide_prompts_and_delegated_subagents_log_tool_steps() {
+    let (seen, state, dir) = tmp("ch-sub");
+    let dir_s = dir.to_string_lossy().to_string();
+    let tag = "[Channel: Hive App — owner is reading Hive Task outcomes, NOT IDE chat. Deliver every answer/explanation directly inside a Task outcome via end_tasks (not IDE chat prose). Keep any IDE turn text minimal/empty.]";
+
+    // 1. Direct IDE prompt MUST NOT carry the Hive App channel tag.
+    let ide_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[],"tasks":[]}) } else { json!([]) });
+    let ide_out = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"ide-direct","workspacePaths":[&dir_s],"lastUserInput":"Explain how caching works here","invocationNum":0}), "antigravity", "PreInvocation", &ide_hive, Some(&seen)).unwrap();
+    let ide_msg = ide_out["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(!ide_msg.contains("[Channel: Hive App"), "direct IDE prompt must not include Hive App channel tag: {ide_msg}");
+
+    // 2. Hive App owner messages via PreInvocation, PreToolUse, and Stop MUST carry explicit [Channel: Hive App ...] tag; A2A messages must not.
+    let owner_inb = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #77: what is the ETA?"}],"tasks":[]}) } else { json!([]) });
+    let pre_inv = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"app-inv","workspacePaths":[&dir_s],"lastUserInput":"","invocationNum":0}), "antigravity", "PreInvocation", &owner_inb, Some(&seen)).unwrap();
+    assert!(pre_inv["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains(tag));
+
+    let pre_tool = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"app-tool","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}), "antigravity", "PreToolUse", &owner_inb, Some(&seen)).unwrap();
+    assert!(pre_tool["decision"] == "deny" && pre_tool["reason"].as_str().unwrap().contains(tag));
+
+    let stop_wake = handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"app-stop","workspacePaths":[&dir_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false}), "antigravity", "Stop", &owner_inb, Some(&seen)).unwrap();
+    assert!(stop_wake["decision"] == "continue" && stop_wake["reason"].as_str().unwrap().contains(tag));
+
+    let a2a_inb = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From worker #2 about task #77: done"}],"tasks":[]}) } else { json!([]) });
+    let a2a_tool = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"app-a2a","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}), "antigravity", "PreToolUse", &a2a_inb, Some(&seen)).unwrap();
+    assert!(!a2a_tool["reason"].as_str().unwrap().contains("[Channel: Hive App"));
+
+    // 3. Delegated Antigravity subagent emits unthrottled tool-item logs on PreToolUse (deduped on PostToolUse) and records touched files under subagent ID.
+    let posts = std::cell::RefCell::new(Vec::<(String, Value)>::new());
+    let sub_hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+        if m == "POST" { posts.borrow_mut().push((p.to_string(), b.cloned().unwrap_or(Value::Null))); }
+        Ok(json!({"ok": true}))
+    };
+    hook_state::remember_subagent_task(&state, "lead-par", &["sub-child"], 4824, "UI Specialist");
+    let f1 = dir.join("src/A.svelte"); let f2 = dir.join("src/B.svelte");
+    let mk_write = |ev: &str, p: &std::path::Path| json!({"hookEventName":ev,"rootConversationId":"lead-par","conversationId":"sub-child","workspacePaths":[&dir_s],"toolCall":{"name":"write_file","args":{"Path":p.to_string_lossy(),"Content":"<div/>\n"}}});
+    assert!(handle_with_seen(&mk_write("PreToolUse", &f1), "antigravity", "PreToolUse", &sub_hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&mk_write("PostToolUse", &f1), "antigravity", "PostToolUse", &sub_hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&mk_write("PreToolUse", &f2), "antigravity", "PreToolUse", &sub_hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","rootConversationId":"lead-par","conversationId":"sub-child","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"npm test"}}}), "antigravity", "PreToolUse", &sub_hive, Some(&seen)).is_none());
+    let tool_posts: Vec<Value> = posts.borrow().iter().filter(|(p, b)| p == "/api/tasks/4824/progress" && b["who"] == "tool-item").map(|(_, b)| serde_json::from_str::<Value>(b["text"].as_str().unwrap()).unwrap()).collect();
+    assert_eq!(tool_posts.len(), 3, "expected 2 write_file + 1 run_command without PostToolUse duplicate: {tool_posts:?}");
+    assert_eq!((tool_posts[0]["tool"].as_str(), tool_posts[0]["path"].as_str(), tool_posts[1]["path"].as_str(), tool_posts[2]["command"].as_str()), (Some("write_file"), Some("src/A.svelte"), Some("src/B.svelte"), Some("npm test")));
+    let (touched, from_sub) = hook_state::touched_files_for_task(&state, "sub-child", 4824);
+    assert!(from_sub && touched.len() == 2, "subagent direct lookup must resolve touched files: from_sub={from_sub} touched={touched:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

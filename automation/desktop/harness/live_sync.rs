@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 pub(super) const LEAD_HEARTBEAT_SECS: u64 = 15;
+const SUBAGENT_STEP_DEDUP_SECS: u64 = 5;
 fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 fn sid_key(s: &str) -> &str { let t = s.trim(); if t.is_empty() { "local" } else { t } }
 fn short_rel(path: &str, folder: &str) -> String {
@@ -51,6 +52,49 @@ pub(super) fn emit_lead_step_heartbeat(state_path: &Path, session: &str, open: &
     }
     false
 }
+fn classify_subagent_tool_steps(base_tool: &str, files: &[String], folder: &str, cmd: &str) -> Vec<(&'static str, &'static str, String, String, String)> {
+    let b = base_tool.trim().to_ascii_lowercase();
+    if b.is_empty() || hook_state::is_hive_wait_inbox_cmd(Some(cmd)) { return Vec::new(); }
+    if matches!(b.as_str(), "write_file" | "write_to_file" | "write" | "edit_file" | "replace_file_content" | "multi_replace_file_content" | "apply_patch" | "edit" | "multiedit" | "strreplace" | "notebookedit") {
+        let (tool, kind, verb) = if matches!(b.as_str(), "write_file" | "write_to_file" | "write") { ("write_file", "create", "create") } else { ("edit_file", "edit", "edit") };
+        let mut out = Vec::new();
+        for f in files { let rel = short_rel(f, folder); if !rel.is_empty() && !out.iter().any(|(_, _, _, p, _): &(&str, &str, String, String, String)| p == &rel) { out.push((tool, kind, format!("{verb} {rel}"), rel, String::new())); if out.len() >= 12 { break; } } }
+        return out;
+    }
+    if !cmd.trim().is_empty() && matches!(b.as_str(), "run_command" | "bash" | "shell" | "exec_command" | "run_shell_command") {
+        let line = hive_protocol::short(cmd.trim().lines().next().unwrap_or("").trim(), 120);
+        if !line.is_empty() { return vec![("run_command", "command", format!("exec {line}"), String::new(), line)]; }
+    }
+    if b == "device" || b.starts_with("browser_") { return vec![("tool", "tool", format!("run {b}"), String::new(), String::new())]; }
+    Vec::new()
+}
+pub(super) fn emit_subagent_tool_step(state_path: &Path, parent_hint: &str, sub_id: &str, (base, files, folder, cmd): (&str, &[String], &str, &str), failed: bool, hive: Hive) -> usize {
+    let sid = sub_id.trim();
+    let Some((owner, tid, sub_name)) = (!sid.is_empty()).then(|| hook_state::resolve_subagent_owner_task(state_path, parent_hint, sid)).flatten() else { return 0 };
+    hook_state::touch_subagent_active(state_path, &owner, sid);
+    let items = classify_subagent_tool_steps(base, files, folder, cmd);
+    if items.is_empty() { return 0; }
+    let (now, prev_seen, mut emitted) = (now_secs(), hook_state::read_doc(state_path)["sessions"][sid_key(sid)]["sub_step_seen"].clone(), Vec::new());
+    for (tool, kind, label, path, command) in items {
+        let sig = format!("{tid}:{tool}:{}", if !path.is_empty() { path.as_str() } else if !command.is_empty() { command.as_str() } else { label.as_str() });
+        if !failed && prev_seen[&sig].as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) < SUBAGENT_STEP_DEDUP_SECS) { continue; }
+        let mut step = json!({"tool": tool, "kind": kind, "label": label, "status": if failed { "failed" } else { "completed" }, "subagent_id": sid});
+        if !sub_name.is_empty() { step["subagent_name"] = json!(sub_name); }
+        if !path.is_empty() { step["path"] = json!(path); step["file_path"] = json!(path); }
+        if !command.is_empty() { step["command"] = json!(command); }
+        if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "tool-item", "text": step.to_string(), "log_only": true}))).is_ok() { emitted.push(sig); }
+    }
+    if !emitted.is_empty() {
+        hook_state::mutate(state_path, sid, |s, ts| {
+            let e = s.entry("sub_step_seen").or_insert_with(|| json!({})); if !e.is_object() { *e = json!({}); }
+            let m = e.as_object_mut().unwrap();
+            m.retain(|_, v| v.as_u64().is_some_and(|t| ts.saturating_sub(t) <= 300));
+            for sig in &emitted { m.insert(sig.clone(), json!(ts)); }
+            if m.len() > 64 { let mut all: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect(); all.sort_by_key(|(_, t)| *t); for (k, _) in all.into_iter().take(m.len() - 64) { m.remove(&k); } }
+        });
+    }
+    emitted.len()
+}
 pub(super) fn flush_agy_reply_mid_turn(session: &str, seen: &mut SeenCache, hive: Hive, open: &[Value], latest: Option<(i64, String)>) -> bool {
     let Some((step, reply)) = latest.filter(|_| !session.trim().is_empty()) else { return false };
     let (trimmed, open_empty) = (reply.trim(), open.is_empty());
@@ -79,6 +123,40 @@ mod tests {
         let ps = posts.borrow();
         let (step_edit, step_cmd): (Value, Value) = (serde_json::from_str(ps[2].1["text"].as_str().unwrap()).unwrap(), serde_json::from_str(ps[3].1["text"].as_str().unwrap()).unwrap());
         assert_eq!((ps.len(), ps[0].1["who"].as_str(), ps[0].1["log_only"].as_bool(), ps[2].1["who"].as_str(), step_edit["path"].as_str(), step_edit["status"].as_str(), step_cmd["command"].as_str()), (4, Some("agent"), Some(true), Some("tool-item"), Some("src/lib.rs"), Some("completed"), Some("cargo test")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delegated_subagent_tool_steps_log_unthrottled_creates_edits_commands_and_dedup_pre_post() {
+        let dir = std::env::temp_dir().join(format!("hive-sub-steps-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let (state_p, posts) = (dir.join("hook-state.json"), RefCell::new(Vec::<(String, Value)>::new()));
+        let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> { posts.borrow_mut().push((format!("{m} {p}"), b.cloned().unwrap_or(Value::Null))); Ok(json!({"ok": true})) };
+        hook_state::remember_subagent_task(&state_p, "lead-1", &["sub-42"], 42, "Svelte UI Builder");
+        // 1. 28 rapid write_file calls in the same second MUST ALL emit unthrottled who="tool-item" rows onto task #42!
+        for i in 0..28 {
+            let fp = format!("/repo/app/src/C{i:02}.svelte");
+            assert_eq!(emit_subagent_tool_step(&state_p, "lead-1", "sub-42", ("write_file", &[fp], "/repo", ""), false, &hive), 1);
+        }
+        // 2. Immediate PostToolUse repeat of the exact same write_file is deduplicated (0 emitted), while edit_file & run_command emit cleanly.
+        assert_eq!(emit_subagent_tool_step(&state_p, "lead-1", "sub-42", ("write_file", &["/repo/app/src/C00.svelte".into()], "/repo", ""), false, &hive), 0);
+        assert_eq!(emit_subagent_tool_step(&state_p, "lead-1", "sub-42", ("edit_file", &["/repo/app/src/App.svelte".into()], "/repo", ""), false, &hive), 1);
+        assert_eq!(emit_subagent_tool_step(&state_p, "lead-1", "sub-42", ("run_command", &[], "/repo", "npm run build && npm test"), false, &hive), 1);
+        // 3. Read/bookkeeping/wait-inbox calls are skipped so reads don't flood the 120-step window.
+        assert_eq!(emit_subagent_tool_step(&state_p, "lead-1", "sub-42", ("read_file", &["/repo/README.md".into()], "/repo", ""), false, &hive), 0);
+        assert_eq!(emit_subagent_tool_step(&state_p, "lead-1", "sub-42", ("run_command", &[], "/repo", "hive wait-inbox sub-42"), false, &hive), 0);
+        // 4. Failed PostToolUse always records status="failed" even immediately after PreToolUse.
+        assert_eq!(emit_subagent_tool_step(&state_p, "lead-1", "sub-42", ("run_command", &[], "/repo", "npm run build && npm test"), true, &hive), 1);
+        let ps = posts.borrow();
+        assert_eq!(ps.len(), 31);
+        assert!(ps.iter().all(|(ep, b)| ep == "POST /api/tasks/42/progress" && b["who"] == "tool-item" && b["log_only"] == true));
+        let first: Value = serde_json::from_str(ps[0].1["text"].as_str().unwrap()).unwrap();
+        let edit: Value = serde_json::from_str(ps[28].1["text"].as_str().unwrap()).unwrap();
+        let cmd: Value = serde_json::from_str(ps[29].1["text"].as_str().unwrap()).unwrap();
+        let fail: Value = serde_json::from_str(ps[30].1["text"].as_str().unwrap()).unwrap();
+        assert_eq!((first["tool"].as_str(), first["kind"].as_str(), first["path"].as_str(), first["subagent_name"].as_str()), (Some("write_file"), Some("create"), Some("app/src/C00.svelte"), Some("Svelte UI Builder")));
+        assert_eq!((edit["tool"].as_str(), edit["path"].as_str()), (Some("edit_file"), Some("app/src/App.svelte")));
+        assert_eq!((cmd["tool"].as_str(), cmd["command"].as_str(), cmd["status"].as_str(), fail["status"].as_str()), (Some("run_command"), Some("npm run build && npm test"), Some("completed"), Some("failed")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

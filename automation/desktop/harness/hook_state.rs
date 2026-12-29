@@ -345,11 +345,19 @@ pub fn resolve_subagent_task(p: &Path, session: &str, payload: &Value, tasks: &[
     let (id, cid, nm) = (payload["id"].as_str().unwrap_or("").trim(), payload["call_id"].as_str().unwrap_or("").trim(), payload["name"].as_str().unwrap_or("").trim());
     super::subagent_owner::bind_subagent_task(p, session, &[id, cid], nm, &format!("{}\n{}", payload["prompt"].as_str().unwrap_or(""), payload["summary"].as_str().unwrap_or("")), tasks)
 }
+pub fn resolve_subagent_owner_task(p: &Path, parent_hint: &str, sub_id: &str) -> Option<(String, i64, String)> {
+    let (sid, doc) = (sub_id.trim(), read_doc(p));
+    let owner = (!sid.is_empty() && !parent_hint.trim().is_empty() && doc["sessions"][sid_key(parent_hint)]["subagent_tasks"].get(sid).is_some()).then(|| sid_key(parent_hint).to_string())
+        .or_else(|| (!sid.is_empty()).then(|| doc["sessions"].as_object()?.iter().find_map(|(k, v)| v["subagent_tasks"].get(sid).and_then(|e| e["tid"].as_i64().filter(|&n| n > 0)).map(|_| k.clone()))).flatten())?;
+    let e = doc["sessions"][&owner]["subagent_tasks"].get(sid)?;
+    Some((owner, e["tid"].as_i64().filter(|&n| n > 0)?, e["name"].as_str().unwrap_or("").to_string()))
+}
 pub fn subagent_heartbeat_payload(p: &Path, parent_hint: &str, sub_id: &str, tname: &str, target: &str, cmd: &str, interval_secs: u64) -> Option<(i64, Value)> {
     touch_subagent_active(p, parent_hint, sub_id);
-    let (sid, doc, now) = (sub_id.trim(), read_doc(p), now_secs()); if sid.is_empty() { return None; }
-    let owner = (!parent_hint.trim().is_empty() && doc["sessions"][sid_key(parent_hint)]["subagent_tasks"].get(sid).is_some()).then(|| sid_key(parent_hint).to_string()).or_else(|| doc["sessions"].as_object()?.iter().find_map(|(k, v)| v["subagent_tasks"].get(sid).and_then(|e| e["tid"].as_i64().filter(|&n| n > 0)).map(|_| k.clone())))?;
-    let e = doc["sessions"][&owner]["subagent_tasks"].get(sid)?; let (tid, nm, hb) = (e["tid"].as_i64().filter(|&n| n > 0)?, e["name"].as_str().unwrap_or("").to_string(), e["hb_at"].as_u64().unwrap_or(0)); if hb > 0 && now.saturating_sub(hb) < interval_secs { return None; }
+    let (sid, now) = (sub_id.trim(), now_secs());
+    let (owner, tid, nm) = resolve_subagent_owner_task(p, parent_hint, sid)?;
+    let hb = read_doc(p)["sessions"][&owner]["subagent_tasks"][sid]["hb_at"].as_u64().unwrap_or(0);
+    if hb > 0 && now.saturating_sub(hb) < interval_secs { return None; }
     mutate(p, &owner, |s, ts| { subs_mut(s, ts).insert(sid.into(), json!(ts)); if let Some(m) = s.get_mut("subagent_tasks").and_then(Value::as_object_mut).and_then(|m| m.get_mut(sid)).and_then(Value::as_object_mut) { m.insert("hb_at".into(), json!(ts)); m.insert("at".into(), json!(ts)); } });
     let base = tname.rsplit("__").next().unwrap_or(tname).trim(); let sum = cap_chars(&if !cmd.trim().is_empty() { format!("Running: {}", cmd.trim().lines().next().unwrap_or("")) } else if !target.trim().is_empty() { format!("{} {}", if base.contains("edit") || base.contains("write") || base.contains("replace") { "Editing" } else { "Reading" }, target.trim().rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")) } else if !base.is_empty() { format!("Running {base}") } else { "Working…".into() }, 120);
     Some((tid, json!({"id": sid, "name": nm, "status": "working", "heartbeat": true, "summary": sum})))
@@ -430,26 +438,17 @@ pub fn record_touched(p: &Path, session: &str, files: &[(String, isize)]) {
 }
 pub fn touched_files(p: &Path, session: &str) -> Vec<String> { if session.trim().is_empty() { vec![] } else { str_list(&read_doc(p)["sessions"][sid_key(session)]["touched"]) } }
 pub fn touched_files_for_task(p: &Path, session: &str, tid: i64) -> (Vec<String>, bool) {
-    if session.trim().is_empty() { return (Vec::new(), false); }
+    if session.trim().is_empty() && tid <= 0 { return (Vec::new(), false); }
     let doc = read_doc(p);
     let sessions = &doc["sessions"];
     if tid > 0 {
         let mut sub_touched = Vec::new();
-        let sess_obj = &sessions[sid_key(session)];
-        for map_key in ["subagent_tasks", "subagents"] {
-            if let Some(subs) = sess_obj[map_key].as_object() {
-                for (sub_sid, entry) in subs {
-                    if entry["tid"].as_i64() == Some(tid) {
-                        for f in str_list(&sessions[sid_key(sub_sid)]["touched"]) {
-                            if !sub_touched.contains(&f) { sub_touched.push(f); }
-                        }
-                    }
-                }
-            }
-        }
+        let collect = |o: &Value, dst: &mut Vec<String>| { for mk in ["subagent_tasks", "subagents"] { for (sub_sid, e) in o[mk].as_object().into_iter().flatten() { if e["tid"].as_i64() == Some(tid) { for f in str_list(&sessions[sid_key(sub_sid)]["touched"]) { if !dst.contains(&f) { dst.push(f); } } } } } };
+        if !session.trim().is_empty() { collect(&sessions[sid_key(session)], &mut sub_touched); }
+        if sub_touched.is_empty() { for (_, o) in sessions.as_object().into_iter().flatten() { collect(o, &mut sub_touched); } }
         if !sub_touched.is_empty() { return (sub_touched, true); }
     }
-    (str_list(&sessions[sid_key(session)]["touched"]), false)
+    if session.trim().is_empty() { (Vec::new(), false) } else { (str_list(&sessions[sid_key(session)]["touched"]), false) }
 }
 pub(super) fn normalize_path_prefix(raw: &str) -> String {
     let clean = super::canonical_folder(raw);
@@ -845,6 +844,7 @@ pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: b
     }
     StopDecision::Block(parts.join("\n\n"))
 }
+pub const HIVE_APP_CHANNEL_TAG: &str = "[Channel: Hive App — owner is reading Hive Task outcomes, NOT IDE chat. Deliver every answer/explanation directly inside a Task outcome via end_tasks (not IDE chat prose). Keep any IDE turn text minimal/empty.]";
 pub fn live_inbox_steer_header<S: AsRef<str>>(msgs: &[S]) -> Option<&'static str> {
     if msgs.iter().any(|t| t.as_ref().starts_with("From owner")) { Some("Live message from the owner via Hive Desktop") }
     else if msgs.iter().any(|t| t.as_ref().starts_with("From ")) { Some("Live Hive A2A message") }

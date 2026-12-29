@@ -494,7 +494,7 @@ pub mod hook {
             || (!session.is_empty() && hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).is_some_and(|all| hook_state::prompt_tracked_in_tasks(prompt, &all)))
     }
     fn inbox_texts(r: &Value) -> Vec<String> { r["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(hook_state::materialize_remote_attachments)).collect() }
-    fn stop_msg_reply(agy: bool, msgs: &[String]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
+    fn stop_msg_reply(agy: bool, msgs: &[String]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("{}New Hive message arrived — respond before stopping:\n{}", if msgs.iter().any(|m| m.starts_with("From owner")) { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() }, msgs.join("\n"))})) }
     fn sync_agy_reply_with(session: &str, seen: &mut SeenCache, hive: Hive, open_tasks: &Value, latest: Option<(i64, String)>) {
         let Some((step, reply)) = latest else { return };
         let open = open_tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -572,11 +572,13 @@ pub mod hook {
                             let consumed = hive("GET", &inbox_url(session, true, rt_ctx, ""), None).ok().map(|c| inbox_texts(&c)).unwrap_or_default();
                             let delivered = if consumed.is_empty() { msgs } else { consumed };
                             hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &delivered);
-                            if primary && hdr.starts_with("Live message from the owner") {
+                            let is_owner = hdr.starts_with("Live message from the owner");
+                            if primary && is_owner {
                                 let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
                                 super::live_sync::flush_agy_reply_mid_turn(session, &mut seen, hive, ot.as_array().map(Vec::as_slice).unwrap_or(&[]), super::detect_agy_latest_reply(raw_sid).or_else(|| super::detect_agy_latest_reply(session)));
                             }
-                            return Some(deny_pretool(true, format!("{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
+                            let ch = if is_owner { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() };
+                            return Some(deny_pretool(true, format!("{ch}{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                         }
                     }
                 } else if let Ok(r) = hive("GET", &inbox_url(session, false, rt_ctx, ""), None) {
@@ -584,9 +586,11 @@ pub mod hook {
                     if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(false, c)); }
                     let texts = inbox_texts(&r);
                     hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &texts);
-                    for txt in texts { notes.push(format!("Hive inbox / unblocked dependency: {txt}")); }
+                    for txt in texts { notes.push(if txt.starts_with("From owner") { format!("{}\nHive inbox: {txt}", hook_state::HIVE_APP_CHANNEL_TAG) } else { format!("Hive inbox / unblocked dependency: {txt}") }); }
                 }
             }
+            let sub_sid = e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid);
+            let touch_sid = if delegated { sub_sid } else { session };
             let files = edits(e, &folder);
             let target = files.first().map_or("", |(p, _)| p.as_str());
             let tname = tool_name(e).to_ascii_lowercase();
@@ -619,8 +623,8 @@ pub mod hook {
                         if !lk.is_empty() && (my_aid == 0 || holder != my_aid) && (norm_t == lk || norm_t.ends_with(&format!("/{lk}")) || lk.ends_with(&format!("/{norm_t}"))) { return Some(deny_pretool(agy, format!("Blocked edit to locked file `{target}` (currently locked by Hive agent #{holder}). Coordinate via `sessions` or wait for unlock."))); }
                     }
                 }
-                hook_state::record_touched(&state_path, session, &files);
-                if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, session)) { return Some(deny_pretool(agy, msg)); }
+                hook_state::record_touched(&state_path, touch_sid, &files);
+                if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, touch_sid)) { return Some(deny_pretool(agy, msg)); }
                 if !delegated {
                     let gate_target = files.iter().map(|(p, _)| p.as_str()).find(|p| !super::post_edit::is_scoped_commit_gate_exempt(p)).unwrap_or(target);
                     if let Some(msg) = super::post_edit::pretool_scoped_commit_gate(&state_path, session, &folder, gate_target) { return Some(deny_pretool(agy, msg)); }
@@ -658,7 +662,7 @@ pub mod hook {
                 if matches!(bt.as_str(), "schedule" | "swarm_wait") { hook_state::mark_waiting_bg(&state_path, session); }
                 else if matches!(bt.as_str(), "invoke_subagent" | "run_workflow" | "spawn_subagent" | "spawn_agent" | "agent" | "swarm") { if !tracked { hook_state::track_subagent_start(&state_path, session, &format!("sub-{bt}-{:016x}", fnv1a(&e.to_string()))); } }
                 else if !can_run_before_add_tasks(e, &tname) && hive_protocol::rules::classify_tool_effect(&bt, tool_roots(e).into_iter().find(|v| v.is_object()).unwrap_or(&Value::Null)) != hive_protocol::rules::EffectClass::ReadOnly && !shell_cmd(e).is_some_and(hook_state::is_read_only_shell_cmd) && (is_work_tool(e, &tname, is_edit) || bt.starts_with("browser_")) { let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None)); if let Some(reason) = hook_state::parallel_subagent_gate(&state_path, session, &bt, ot.as_array().map(Vec::as_slice).unwrap_or(&[])) { return Some(deny_pretool(agy, reason)); } }
-            } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), &tname, target, shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
+            } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), sub_sid, &tname, target, shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
             let (cmd_s, dom_s) = (shell_cmd(e).unwrap_or(""), tool_domain(e));
             if is_heavy_tool_or_cmd(&norm_tool_base(e, &tname), cmd_s) {
                 let alerts = vitals_alert_lines(&read_cached_vitals(&state_path, 30), true);
@@ -691,7 +695,10 @@ pub mod hook {
                 if let Some(rat) = hive_protocol::rules::rationale::build_file_rationale(Path::new(&folder), target, bcs.as_array().map(Vec::as_slice).unwrap_or(&[])) { notes.push(rat); }
             }
             notes.extend(super::read_set::on_pre_tool(&rs_path, session, &folder, e, true));
-            if !delegated && primary && !session.is_empty() && super::live_sync::classify_lead_step(&base_t, target, &folder, cmd_s).is_some() && super::live_sync::lead_heartbeat_due(&state_path, session, super::live_sync::LEAD_HEARTBEAT_SECS) {
+            if delegated {
+                let fpaths: Vec<String> = files.iter().map(|(p, _)| p.clone()).filter(|p| !p.is_empty()).collect();
+                super::live_sync::emit_subagent_tool_step(&state_path, root_session_id(e), sub_sid, (&base_t, &fpaths, &folder, cmd_s), false, hive);
+            } else if primary && !session.is_empty() && super::live_sync::classify_lead_step(&base_t, target, &folder, cmd_s).is_some() && super::live_sync::lead_heartbeat_due(&state_path, session, super::live_sync::LEAD_HEARTBEAT_SECS) {
                 let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
                 let open_slice = ot.as_array().map(Vec::as_slice).unwrap_or(&[]);
                 super::live_sync::emit_lead_step_heartbeat(&state_path, session, open_slice, (&base_t, target, &folder, cmd_s), super::live_sync::LEAD_HEARTBEAT_SECS, hive);
@@ -703,18 +710,27 @@ pub mod hook {
         if event == "PostToolUse" {
             let (mut notes, tname) = (super::read_set::on_post_tool(&rs_path, session, &folder, e), tool_name(e));
             let ok = e["is_error"] != true && e["error"].as_str().is_none_or(|s| s.trim().is_empty());
+            let sub_sid = e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid);
             if !delegated { if ok && hook_state::tool_saves_rule(e, &norm_tool_base(e, tname)) { hook_state::clear_pending_rule_cue(&state_path, session); } let _ = super::subagent_owner::observe_subagent_tool(hive, &state_path, session, e, tname, true); }
-            else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), tname, &touched_path(e, &folder), shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
+            else {
+                let (pt_cmd, pt_files) = (shell_cmd(e).unwrap_or(""), super::post_edit::post_edit_paths(e, tname, &folder));
+                let pt_target = pt_files.first().cloned().unwrap_or_else(|| touched_path(e, &folder));
+                if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), sub_sid, tname, &pt_target, pt_cmd, 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
+                let step_files = if !pt_files.is_empty() { pt_files } else if !pt_target.is_empty() { vec![pt_target] } else { Vec::new() };
+                super::live_sync::emit_subagent_tool_step(&state_path, root_session_id(e), sub_sid, (&norm_tool_base(e, tname), &step_files, &folder, pt_cmd), !ok, hive);
+            }
             if ok && super::post_edit::is_post_edit_tool(&tname.to_ascii_lowercase()) {
                 let pe_files = super::post_edit::post_edit_paths(e, tname, &folder);
                 notes.extend(super::post_edit::check_edited_files(&folder, &pe_files));
-                if !delegated && !pe_files.is_empty() {
+                if !pe_files.is_empty() {
                     let pe_pairs: Vec<(String, isize)> = pe_files.iter().map(|p| (p.clone(), 0)).collect();
-                    hook_state::record_touched(&state_path, session, &pe_pairs);
-                    let act_subs = hook_state::active_subagent_count(&state_path, session);
-                    let ot = if act_subs > 0 { Value::Null } else { hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None)) };
-                    if let Some(adv) = super::post_edit::lead_direct_write_advisory(&state_path, session, &folder, &pe_files, ot.as_array().map(Vec::as_slice).unwrap_or(&[]), act_subs) {
-                        if !seen.mark_once(&format!("lead_dw_adv:{session}")) { notes.push(adv); }
+                    hook_state::record_touched(&state_path, if delegated { sub_sid } else { session }, &pe_pairs);
+                    if !delegated {
+                        let act_subs = hook_state::active_subagent_count(&state_path, session);
+                        let ot = if act_subs > 0 { Value::Null } else { hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None)) };
+                        if let Some(adv) = super::post_edit::lead_direct_write_advisory(&state_path, session, &folder, &pe_files, ot.as_array().map(Vec::as_slice).unwrap_or(&[]), act_subs) {
+                            if !seen.mark_once(&format!("lead_dw_adv:{session}")) { notes.push(adv); }
+                        }
                     }
                 }
                 if !folder.is_empty() { let _ = crate::checkpoints::snapshot(Path::new(&folder), session, &format!("after {tname}")); }
@@ -863,7 +879,7 @@ pub mod hook {
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             for m in &msgs {
                 let raw = m["text"].as_str().unwrap_or("").trim();
-                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
+                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("{}Message: {}\n", if raw.starts_with("From owner") { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() }, hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
             }
             if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; } if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
             let tl = if reachable { hook_state::open_task_lines(&tasks) } else { hook_state::offline_open(&state_path, session) };
@@ -901,7 +917,7 @@ pub mod hook {
             if need_full && !already_init { let c = super::read_set::format_contracts(&rs_path, &folder, 900); if !c.is_empty() { out += &format!("{c}\n"); } }
             for m in &msgs {
                 let raw = m["text"].as_str().unwrap_or("").trim();
-                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
+                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("{}Message: {}\n", if raw.starts_with("From owner") { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() }, hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
             }
             if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; } if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
             if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(prompt, in_ws) { out += &format!("{pf}\n"); }
@@ -936,7 +952,7 @@ pub mod hook {
             return emit(agy, out_event, &out);
         }
         if !session.is_empty() && (inv == 0 || seen.inbox_due(prompt_sid, if primary { 5 } else { 2 })) {
-            if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } let texts = inbox_texts(&r); hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &texts); for txt in texts { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } let texts = inbox_texts(&r); hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &texts); for txt in texts { out += &if txt.starts_with("From owner") { format!("{}\nLive message from the owner via Hive Desktop — address this immediately:\n{txt}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { format!("Message: {txt}\n") }; if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
         }
         emit(agy, out_event, &out)
     }
