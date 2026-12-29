@@ -574,6 +574,15 @@ impl Db {
         self.write.lock().unwrap().execute_batch(&format!("VACUUM INTO '{}'", path.to_string_lossy().replace('\'', "''"))).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn with_transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let c = self.write.lock().unwrap();
+        c.execute_batch("begin immediate").map_err(|e| format!("begin transaction failed: {e}"))?;
+        match f(&c) {
+            Ok(v) => { c.execute_batch("commit").map_err(|e| format!("commit failed: {e}"))?; Ok(v) }
+            Err(e) => { let _ = c.execute_batch("rollback"); Err(e) }
+        }
+    }
+
     pub(crate) fn embedding_row_meta(&self, entity_kind: &str, entity_id: &str) -> Option<(String, String, String)> {
         let guard = if !self.readers.is_empty() {
             let n = self.readers.len();
@@ -838,6 +847,7 @@ pub mod manager_autopsy;
 pub mod memory;
 pub mod ops;
 pub(crate) mod outcome_diff;
+pub mod project_rename;
 pub mod rule_proposals;
 pub mod rule_triage;
 pub mod rules_ops;

@@ -933,8 +933,12 @@ pub fn agent_subagent_logs(hive: &Hive, aid: i64) -> Vec<Value> {
         "select * from log where (agent_id=?1 or task_id in (select id from tasks where agent_id=?1 and coalesce(assignee,'agent')!='owner')) and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4000",
         args!(aid),
     );
+    let proj_dir = hive.db.get("select id from tasks where agent_id=? and status!='dropped' order by id asc limit 1", args!(aid))
+        .and_then(|t| { let f = hive.task_folder(t["id"].as_i64().unwrap_or(0)); let p = std::path::PathBuf::from(f); p.is_dir().then_some(p) });
+    let mut git_cache = std::collections::HashMap::new();
     for r in &mut rows {
         hive_protocol::compact_log_row(r);
+        crate::db::catchup_view::enrich_step_edit_fields(proj_dir.as_deref(), r, &mut git_cache);
     }
     if !rows.iter().any(|r| s(&r["who"]) == "owner") {
         if let Some(ft) = hive.db.get(

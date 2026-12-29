@@ -236,6 +236,28 @@ fn file_change_summary(it: &Value) -> String {
     if p.is_empty() { String::new() } else { format!("Updated {}", tail(&p)) }
 }
 
+fn enrich_live_files_log(cwd: &Path, raw: String) -> String {
+    if raw.trim_start().starts_with('{') {
+        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+            if v["added"].as_u64().unwrap_or(0) == 0 && v["removed"].as_u64().unwrap_or(0) == 0 {
+                let p = hive_protocol::edit_diff::extract_edit_path(&v);
+                if let Some((gd, ga, gr)) = (!p.is_empty()).then(|| crate::db::catchup_view::git_diff_for_file(Some(cwd), &p, None)).flatten() {
+                    if ga > 0 || gr > 0 { v["added"] = json!(ga); v["removed"] = json!(gr); }
+                    if v["diff"].as_str().unwrap_or("").trim().is_empty() && !gd.is_empty() { v["diff"] = json!(gd); }
+                    return v.to_string();
+                }
+            }
+        }
+        return raw;
+    }
+    let l0 = raw.trim().lines().next().unwrap_or("").trim();
+    let fp = ["Edited ", "Updated ", "Created ", "Wrote ", "Modified ", "Patched "].iter().find_map(|p| l0.strip_prefix(p)).and_then(|r| r.split(',').next().unwrap_or(r).trim().split_whitespace().next()).filter(|t| t.contains('/') || t.contains('.')).unwrap_or("");
+    if let Some((gd, ga, gr)) = (!fp.is_empty()).then(|| crate::db::catchup_view::git_diff_for_file(Some(cwd), fp, None)).flatten() {
+        return json!({"path": fp, "file_path": fp, "kind": if l0.starts_with("Created ") || l0.starts_with("Wrote ") { "create" } else { "edit" }, "label": l0, "added": ga, "removed": gr, "diff": gd}).to_string();
+    }
+    raw
+}
+
 fn subagent_status(raw: &str) -> &'static str {
     let low = raw.trim().to_ascii_lowercase();
     if matches!(low.as_str(), "completed" | "done" | "closed" | "shutdown" | "succeeded") { "done" }
@@ -293,10 +315,10 @@ impl StreamParser {
                     }
                     "file_change" | "fileChange" if is_done => {
                         let summary = file_change_summary(it);
-                        let has_rich = !s(&it["diff"]).is_empty() || !s(&it["patch"]).is_empty() || it["changes"].as_array().is_some_and(|a| a.iter().any(|c| !s(&c["diff"]).is_empty() || !s(&c["patch"]).is_empty() || c["added"].as_u64().is_some() || c["removed"].as_u64().is_some()));
+                        let p = it["changes"].as_array().and_then(|c| c.first()).map(|c| s(&c["path"])).filter(|x| !x.is_empty()).unwrap_or_else(|| hive_protocol::edit_diff::extract_edit_path(it));
+                        let (d, a, r) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&p, it, false, "");
+                        let has_rich = !d.is_empty() || a > 0 || r > 0 || it["changes"].as_array().is_some_and(|arr| arr.iter().any(|c| !s(&c["diff"]).is_empty() || !s(&c["patch"]).is_empty() || c["added"].as_u64().is_some() || c["removed"].as_u64().is_some()));
                         if has_rich {
-                            let (d, a, r) = crate::db::catchup_view::compute_edit_diff_and_counts(&s(&it["changes"][0]["path"]), it, false);
-                            let p = it["changes"].as_array().and_then(|c| c.first()).map(|c| s(&c["path"])).unwrap_or_default();
                             out.push(Ev::Log("files", json!({"path": p, "file_path": p, "kind": "edit", "label": summary, "added": a, "removed": r, "diff": d, "changes": it["changes"]}).to_string()));
                         } else if !summary.is_empty() {
                             out.push(Ev::Log("files", summary));
@@ -376,7 +398,7 @@ impl StreamParser {
                         ("tool_use", "Edit" | "Write" | "MultiEdit" | "NotebookEdit") => {
                             let path = ["file_path", "notebook_path", "path", "Path"].iter().map(|k| text_of(&i[*k])).find(|v| !v.is_empty()).unwrap_or_default();
                             let kind = if b["name"] == "Write" { "create" } else { "edit" };
-                            let (diff, add, rem) = crate::db::catchup_view::compute_edit_diff_and_counts(&path, i, kind == "create");
+                            let (diff, add, rem) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&path, i, kind == "create", "");
                             out.push(Ev::Log("files", json!({"path": path, "file_path": path, "kind": kind, "added": add, "removed": rem, "diff": diff}).to_string()));
                         }
                         ("tool_use", "Read" | "Grep" | "Glob") => {
@@ -448,11 +470,13 @@ impl StreamParser {
                     let tname = ["tool_name", "tool", "name"].iter().map(|k| s(&su[*k]))
                         .chain(["name", "tool_name"].iter().map(|k| s(&tinfo[*k])))
                         .find(|v| !v.is_empty()).unwrap_or_default();
-                    let args = if tinfo["parameters"].is_object() { &tinfo["parameters"] }
-                        else if tinfo["arguments"].is_object() { &tinfo["arguments"] }
-                        else if su["arguments"].is_object() { &su["arguments"] }
-                        else if su["args"].is_object() { &su["args"] }
+                    let raw_args = if !tinfo["parameters"].is_null() { &tinfo["parameters"] }
+                        else if !tinfo["arguments"].is_null() { &tinfo["arguments"] }
+                        else if !su["arguments"].is_null() { &su["arguments"] }
+                        else if !su["args"].is_null() { &su["args"] }
                         else { su };
+                    let decoded_args = hive_protocol::edit_diff::decode_json_args(raw_args);
+                    let args = if decoded_args.is_object() { &decoded_args } else { su };
                     let res = if tinfo.is_object() { tinfo }
                         else if su["result"].is_object() { &su["result"] }
                         else { su };
@@ -502,16 +526,25 @@ impl StreamParser {
                                     out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":args,"output":short(&raw_out, 12_000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
                                 }
                             }
-                            "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" => {
-                                let path = ["Path", "path", "TargetFile", "file_path", "notebook_path"].iter().map(|k| s(&args[*k]))
-                                    .chain(["path", "Path", "TargetFile", "summary", "title"].iter().map(|k| s(&su[*k])))
-                                    .find(|v| !v.trim().is_empty()).unwrap_or_default();
-                                let kind = if tool_key.starts_with("write") || tool_key == "Write" { "create" } else { "edit" };
-                                let (diff, add, rem) = crate::db::catchup_view::compute_edit_diff_and_counts(&path, args, kind == "create");
+                            tk if hive_protocol::edit_diff::is_edit_tool(tk) => {
+                                let path = ["Path", "path", "TargetFile", "AbsolutePath", "file_path", "notebook_path"].iter().map(|k| s(&args[*k]))
+                                    .chain(["path", "Path", "TargetFile", "AbsolutePath", "summary", "title"].iter().map(|k| s(&su[*k])))
+                                    .find(|v| !v.trim().is_empty())
+                                    .unwrap_or_else(|| { let p = hive_protocol::edit_diff::extract_edit_path(args); if !p.is_empty() { p } else { hive_protocol::edit_diff::extract_edit_path(su) } });
+                                let low_tk = tk.to_ascii_lowercase();
+                                let kind = if low_tk.starts_with("write") || low_tk.ends_with("_put_file") || low_tk == "create_file" { "create" } else { "edit" };
+                                let (mut diff, mut add, mut rem) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&path, args, kind == "create", &raw_out);
+                                if diff.is_empty() || (add == 0 && rem == 0) {
+                                    for fb in [res, su] {
+                                        let (fd, fa, fr) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&path, fb, kind == "create", &raw_out);
+                                        if diff.is_empty() && !fd.is_empty() { diff = fd; }
+                                        if add == 0 && rem == 0 && (fa > 0 || fr > 0) { add = fa; rem = fr; }
+                                    }
+                                }
                                 if !path.is_empty() {
                                     out.push(Ev::Log("files", json!({"path": path, "file_path": path, "kind": kind, "added": add, "removed": rem, "diff": diff, "output": short(&raw_out, 2000)}).to_string()));
                                 } else {
-                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tool_key,"arguments":{"added":add,"removed":rem,"diff":diff},"added":add,"removed":rem,"diff":diff,"output":short(&raw_out, 2000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tk,"arguments":{"added":add,"removed":rem,"diff":diff},"added":add,"removed":rem,"diff":diff,"output":short(&raw_out, 2000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
                                 }
                             }
                             "read_file" | "view_file" | "search_web" | "grep_search" | "find_by_name" | "list_dir" => {
@@ -1285,9 +1318,10 @@ impl Hive {
                             self.log(agent, tid, 0, "command", &text);
                         }
                     }
-                    Ev::Log(who, t) => {
+                    Ev::Log(who, mut t) => {
                         if who == "files" {
                             self.record_evidence_for_epoch(agent, epoch, true, &t, None);
+                            t = enrich_live_files_log(&cwd, t);
                         }
                         if !t.is_empty() {
                             self.log(agent, tid, 0, who, &t);

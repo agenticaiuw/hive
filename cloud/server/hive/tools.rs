@@ -236,7 +236,16 @@ impl Hive {
     fn run_tool_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> (bool, String, Vec<String>) {
         let call_epoch = self.runner_epoch(agent);
         let (id, arguments) = (crate::api::random(12), if name.contains("password") { json!({}) } else { a.clone() });
-        let rec = |st: &str, out: &str| self.log(agent, task, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out}).to_string());
+        let edit_meta = hive_protocol::edit_diff::is_edit_tool(name).then(|| {
+            let (p, low) = (hive_protocol::edit_diff::extract_edit_path(&arguments), name.to_ascii_lowercase());
+            let (d, add, rem) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&p, &arguments, low.starts_with("write") || low.ends_with("_put_file") || low == "create_file", "");
+            (p, d, add, rem)
+        });
+        let rec = |st: &str, out: &str| {
+            let mut row = json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out});
+            if let Some((ref p, ref d, add, rem)) = edit_meta { if !p.is_empty() { row["path"] = json!(p); } if add > 0 || rem > 0 { row["added"] = json!(add); row["removed"] = json!(rem); } if !d.is_empty() { row["diff"] = json!(d); } }
+            self.log(agent, task, 0, "tool-item", &row.to_string());
+        };
         rec("inProgress", "");
         let is_remote_put = matches!(name, "mac_put_file" | "windows_put_file");
         let is_remote_shell = matches!(name, "mac_shell" | "windows_shell");
@@ -749,7 +758,7 @@ impl Hive {
                 if !st.trim().is_empty() && task > 0 {
                     ops::refine_initial_session_title(self, task, &st);
                 }
-                let mut msg = ops::report_progress(self, actor, &s(&a["phase"]), &s(&a["summary"]), &s(&a["blocker"]))?;
+                let mut msg = crate::db::outcome_diff::handle_worker_report_progress(self, actor, a)?;
                 // Zero-token deterministic milestone diff-growth check (avoids per-edit token burn while catching bloat before done=true).
                 if task > 0 && !self.is_stub() {
                     let ev = self.current_evidence(agent);
@@ -1111,6 +1120,8 @@ impl Hive {
                             self.log(agent, task, 0, "hive", &format!("Reconciled same-project checklist task #{tid}."));
                         }
                         closed.push(res);
+                    } else if crate::db::outcome_diff::is_live_working_end_item(&item) {
+                        closed.push(crate::db::outcome_diff::publish_worker_live_outcome(self, agent, task, tid, &item, ts)?);
                     } else {
                         closed.push(self.pause_checklist_task(owner_agent, tid, &row, &item, ts)?);
                     }

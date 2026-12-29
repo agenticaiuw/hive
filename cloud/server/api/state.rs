@@ -1380,10 +1380,11 @@ pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
         if let Some(p) = new_prog { hive.db.run("update tasks set status=case when ?1=1 then 'working' else status end, progress=?2, started_at=case when ?3=1 then ?4 else started_at end, active_ms=case when ?1=1 and ?3=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 and ?3=1 then 0 else human_wait_ms end, phase_changed_at=case when ?1=1 then ?4 else phase_changed_at end, updated=?4 where id=?5", args!(i64::from(reopen_sub), p, i64::from(refresh_start), ts, tid)); }
         else { hive.db.run("update tasks set status=case when ?1=1 then 'working' else status end, started_at=case when ?2=1 then ?3 else started_at end, active_ms=case when ?1=1 and ?2=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 and ?2=1 then 0 else human_wait_ms end, phase_changed_at=case when ?1=1 then ?3 else phase_changed_at end, updated=?3 where id=?4", args!(i64::from(reopen_sub), i64::from(refresh_start), ts, tid)); }
     }
+    let live_saved = match crate::db::outcome_diff::apply_live_working_outcome(hive, tid, aid, &cur_st, prev_started, b, ts) { Ok(v) => v, Err(e) => return Res::err(400, &e) };
     if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, updated=? where id=? and status='needs'", args!(now(), tid)); }
     if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
     if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
-    hive.bump(); Res::json(&json!({"ok":true}))
+    hive.bump(); Res::json(&json!({"ok":true,"outcome_updated":live_saved}))
 }
 
 pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {

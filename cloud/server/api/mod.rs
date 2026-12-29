@@ -515,7 +515,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "state"]) if req.q("view") == "popup" => handle_state_popup(hive, &req),
         ("GET", ["api", "state"]) => handle_state(hive, &req),
         ("GET", ["api", "projects"]) => Res::json(&json!(ops::list_projects(hive))),
+        ("POST", ["api", "projects"]) if !s(&b["from_slug"]).trim().is_empty() => ok_or(crate::db::project_rename::rename_project_body(hive, &s(&b["from_slug"]), &b), 400),
         ("POST", ["api", "projects"]) => ok_or(ops::upsert_project_full(hive, Actor::owner(), &s(&b["slug"]), &s(&b["title"]), &s(&b["summary"]), b.get("default_nodes"), (b["path"].as_str(), b["node"].as_str())), 400),
+        ("POST", ["api", "projects", slug, "rename"]) => ok_or(crate::db::project_rename::rename_project_body(hive, &crate::http::decode(slug), &b), 400),
         ("POST", ["api", "projects", slug, "archive"]) => {
             let target = { let bs = s(&b["slug"]); if !bs.trim().is_empty() { bs } else { crate::http::decode(slug) } };
             ok_or(ops::archive_project(hive, &target), 400)

@@ -1171,6 +1171,8 @@ with wave.open(out_wav, 'wb') as w: w.setnchannels(1); w.setsampwidth(2); w.setf
     }
 }
 
+pub mod edit_diff;
+
 pub mod rules;
 
 pub mod sync;
@@ -1182,7 +1184,15 @@ pub fn compact_log_row(row: &mut Value) {
     if raw.len() <= 2_400 { return; }
     let Ok(mut v) = serde_json::from_str::<Value>(raw) else { return };
     let tool = v["tool"].as_str().unwrap_or("").to_ascii_lowercase();
-    let preserve_full = matches!(tool.as_str(), "read_file" | "view_file" | "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "run_command" | "mac_shell" | "windows_shell" | "bash" | "grep_search" | "find_by_name" | "list_dir");
+    if edit_diff::is_edit_tool(&tool) && v["added"].as_u64().unwrap_or(0) == 0 && v["removed"].as_u64().unwrap_or(0) == 0 {
+        let p = edit_diff::extract_edit_path(&v);
+        let is_create = tool.starts_with("write") || tool.ends_with("_put_file") || tool == "create_file";
+        let (diff, add, rem) = edit_diff::extract_edit_diff_and_counts(&p, &v, is_create, v["output"].as_str().unwrap_or(""));
+        if add > 0 || rem > 0 { v["added"] = json!(add); v["removed"] = json!(rem); }
+        if !diff.is_empty() && v["diff"].as_str().unwrap_or("").trim().is_empty() { v["diff"] = json!(diff); }
+        if !p.is_empty() && v["path"].as_str().unwrap_or("").trim().is_empty() { v["path"] = json!(p); }
+    }
+    let preserve_full = edit_diff::is_edit_tool(&tool) || matches!(tool.as_str(), "read_file" | "view_file" | "run_command" | "mac_shell" | "windows_shell" | "bash" | "grep_search" | "find_by_name" | "list_dir");
     let (arg_cap, out_cap) = if preserve_full { (4_000usize, 12_000usize) } else { (600usize, 1_200usize) };
     if let Some(args) = v.get_mut("arguments").and_then(Value::as_object_mut) {
         for (k, val) in args.iter_mut() {
@@ -1203,6 +1213,9 @@ pub fn compact_log_row(row: &mut Value) {
 
 fn unquote_str(v: &Value) -> String { let r = str_val(v); serde_json::from_str::<String>(&r).unwrap_or(r) }
 fn compact_tool_json(name: &str, args: &Value) -> String {
+    if edit_diff::is_edit_tool(name) {
+        return edit_diff::compact_edit_tool_json(name, args);
+    }
     let small: serde_json::Map<String, Value> = args.as_object().into_iter().flatten().take(6)
         .map(|(k, v)| (k.clone(), json!(short(unquote_str(v).trim(), if matches!(k.as_str(), "Message"|"message"|"Prompt"|"prompt") { 400 } else { 160 })))).collect();
     json!({"tool": name, "arguments": small}).to_string()
@@ -1286,7 +1299,7 @@ fn parse_transcript_line(kind: &str, line: &str, seen_user: &mut bool, out: &mut
             } else if v["type"] == "response_item" && matches!(p["type"].as_str(), Some("function_call" | "custom_tool_call")) {
                 if let Some(n) = p["name"].as_str() {
                     let raw = p["arguments"].as_str().or_else(|| p["input"].as_str()).unwrap_or("");
-                    let a: Value = serde_json::from_str(raw).unwrap_or_else(|_| if raw.is_empty() { json!({}) } else { json!({"input": short(raw.trim(), 200)}) });
+                    let a: Value = serde_json::from_str(raw).unwrap_or_else(|_| if raw.is_empty() { json!({}) } else if edit_diff::is_edit_tool(n) { json!({"input": raw}) } else { json!({"input": short(raw.trim(), 200)}) });
                     out.push(("tool".into(), compact_tool_json(n, &a)));
                 }
             }

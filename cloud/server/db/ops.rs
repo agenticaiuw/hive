@@ -705,39 +705,7 @@ pub fn refine_initial_session_title(hive: &Hive, task_id: i64, candidate: &str) 
 pub fn attach_task_workspace(
     hive: &Hive, task_id: i64, path: &str, title: &str, slug: &str, node: &str, summary: &str,
 ) -> Result<Value, String> {
-    let path = path.trim().trim_end_matches('/');
-    if task_id <= 0 || path.is_empty() { return Err("Give a valid task and non-empty workspace folder path.".into()); }
-    let row = hive.db.get("select id, request_id, agent_id, project from tasks where id=?", args!(task_id)).ok_or(format!("no task #{task_id}"))?;
-    let raw_slug = if !slug.trim().is_empty() { slug.trim().to_string() } else {
-        let resolved = resolve_project(hive, path, "");
-        if !resolved.is_empty() { resolved } else {
-            path.rsplit('/').next().unwrap_or("project").to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
-        }
-    };
-    let clean_slug = if raw_slug.is_empty() { format!("project-{task_id}") } else { short(&raw_slug, 64) };
-    let clean_title = if !title.trim().is_empty() { short(title.trim(), 80) } else { path.rsplit('/').next().filter(|p| !p.is_empty()).unwrap_or(&clean_slug).to_string() };
-    let clean_node = node.trim();
-    let existing_path = hive.db.get("select path from projects where lower(slug)=lower(?)", args!(clean_slug.clone())).map(|r| s(&r["path"])).unwrap_or_default();
-    let effective_path = if path.starts_with("/opt/") && existing_path.starts_with("/Users/") { existing_path.as_str() } else { path };
-    let default_nodes = (!clean_node.is_empty()).then(|| json!([clean_node]));
-    let proj = upsert_project_full(hive, Actor::orchestrator(), &clean_slug, &clean_title, summary, default_nodes.as_ref(), (Some(effective_path), (!clean_node.is_empty()).then_some(clean_node)))?;
-    let aid = row["agent_id"].as_i64().unwrap_or(0);
-    if aid > 0 { hive.db.run("update tasks set project=? where agent_id=? or id=?", args!(clean_slug.clone(), aid, task_id)); }
-    else { hive.db.run("update tasks set project=? where id=?", args!(clean_slug.clone(), task_id)); }
-    let req_ids: Vec<i64> = if aid > 0 {
-        hive.db.all("select distinct request_id from tasks where (agent_id=? or id=?) and request_id>0", args!(aid, task_id)).into_iter().filter_map(|r| r["request_id"].as_i64()).collect()
-    } else { row["request_id"].as_i64().filter(|&n| n > 0).into_iter().collect() };
-    for rid in req_ids {
-        if let Some(req_row) = hive.db.get("select context from requests where id=?", args!(rid)) {
-            let mut ctx: Value = serde_json::from_str(&s(&req_row["context"])).unwrap_or_else(|_| json!({}));
-            if !ctx.is_object() { ctx = json!({}); }
-            if let Some(m) = ctx.as_object_mut() { m.insert("folder".into(), json!(effective_path)); m.insert("project".into(), json!(clean_slug)); }
-            hive.db.run("update requests set context=? where id=?", args!(ctx.to_string(), rid));
-        }
-    }
-    hive.log(aid, task_id, 0, "hive", &format!("Attached project workspace: {clean_title} ({effective_path})"));
-    hive.bump();
-    Ok(json!({"ok": true, "task_id": task_id, "project": clean_slug, "title": s(&proj["title"]), "path": effective_path, "node": s(&proj["node"])}))
+    crate::db::project_rename::attach_task_workspace(hive, task_id, path, title, slug, node, summary)
 }
 pub fn sync_external_folder(hive: &Hive, task_id: i64, req_id: i64) {
     let Some(row) = hive.db.get("select agent_id, project, mode from tasks where id=?", args!(task_id)) else { return };

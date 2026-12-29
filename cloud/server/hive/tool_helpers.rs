@@ -38,13 +38,14 @@ impl Hive {
         }
         let (st, implied_done) = match raw_st.as_str() {
             "done" => ("done", true),
+            "working" => ("working", false),
             "waiting_for_owner" => ("waiting_for_owner", false),
             "blocked" => ("blocked", false),
             "waiting_for_subagents" if allow_subagents_yield => ("waiting_for_subagents", false),
             other => return Err(if allow_subagents_yield {
-                format!("Invalid `status` '{other}': expected \"done\", \"waiting_for_owner\", \"blocked\", or \"waiting_for_subagents\".")
+                format!("Invalid `status` '{other}': expected \"done\", \"working\", \"waiting_for_owner\", \"blocked\", or \"waiting_for_subagents\".")
             } else {
-                format!("Invalid `status` '{other}': expected \"done\", \"waiting_for_owner\", or \"blocked\".")
+                format!("Invalid `status` '{other}': expected \"done\", \"working\", \"waiting_for_owner\", or \"blocked\".")
             }),
         };
         if let Some(d) = done_opt {
