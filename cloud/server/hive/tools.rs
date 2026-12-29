@@ -461,9 +461,10 @@ impl Hive {
         if t.is_empty() { return String::new(); }
         if t == "." || t == "./" { return ".".into(); }
         let mut n = hive_protocol::normalize_rel_path(t).to_ascii_lowercase();
-        if !folder_norm.is_empty() {
-            if n == folder_norm { return ".".into(); }
-            if let Some(rest) = n.strip_prefix(&format!("{folder_norm}/")) { n = rest.to_string(); }
+        let fn_low = hive_protocol::normalize_rel_path(folder_norm).to_ascii_lowercase();
+        if !fn_low.is_empty() {
+            if n == fn_low { return ".".into(); }
+            if let Some(rest) = n.strip_prefix(&format!("{fn_low}/")) { n = rest.to_string(); }
         }
         n.trim_start_matches("./").trim_end_matches('/').to_string()
     }
@@ -489,13 +490,30 @@ impl Hive {
     pub(crate) fn is_global_resource_footprint(tok: &str) -> bool {
         let t = tok.trim().to_ascii_lowercase();
         let Some((prefix, rest)) = t.split_once(':') else { return false };
-        if prefix.len() < 2 || rest.trim().is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+        let rest = rest.trim();
+        if prefix.len() < 2 || rest.is_empty() || matches!(rest, "." | "..") || rest.starts_with('/') || rest.starts_with('\\') {
             return false;
         }
         matches!(
             prefix,
             "gpu" | "compute" | "resource" | "quota" | "provider" | "device" | "account" | "deploy" | "env" | "service" | "lock"
+                | "colab" | "phone" | "mac" | "vm" | "browser"
         )
+    }
+
+    pub(super) fn footprints_same_scope(&self, project: &str, folder_norm: &str, row_proj: &str, row_folder: &str) -> bool {
+        let (pa, pb) = (super::project_lead::canonical_project_slug(self, project), super::project_lead::canonical_project_slug(self, row_proj));
+        let (na, nb) = (super::project_lead::is_named_project(&pa), super::project_lead::is_named_project(&pb));
+        if na && nb && !pa.eq_ignore_ascii_case(&pb) { return false; }
+        let (fa, fb) = (crate::db::canonical_folder(folder_norm), crate::db::canonical_folder(row_folder));
+        let (fa_r, fb_r) = (hive_protocol::normalize_rel_path(&fa).to_ascii_lowercase(), hive_protocol::normalize_rel_path(&fb).to_ascii_lowercase());
+        if !fa_r.is_empty() && !fb_r.is_empty() {
+            if hive_protocol::is_ephemeral_workspace_dir(&fa) || hive_protocol::is_ephemeral_workspace_dir(&fb) {
+                return fa_r == fb_r && na == nb;
+            }
+            return crate::db::folder_matches(&fa, &fb) || crate::db::folder_matches(&fa_r, &fb_r);
+        }
+        na && nb && pa.eq_ignore_ascii_case(&pb)
     }
 
     #[cfg(test)]

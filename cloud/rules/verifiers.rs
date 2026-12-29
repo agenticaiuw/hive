@@ -558,10 +558,16 @@ fn expand_braces(p: &str, budget: &mut usize) -> Vec<String> {
     for alt in p[l + 1..r].split(',') { if *budget == 0 { break; } *budget -= 1; for rest in expand_braces(&format!("{}{}{}", &p[..l], alt.trim(), &p[r + 1..]), budget) { if !out.contains(&rest) { out.push(rest); } } }
     if out.is_empty() { vec![p.into()] } else { out }
 }
+fn is_colon_resource_tag(s: &str) -> bool {
+    let Some((prefix, rest)) = s.split_once(':') else { return false };
+    prefix.len() >= 2 && !prefix.contains(['/', '\\', '*', '?']) && !rest.is_empty() && !rest.starts_with(['/', '\\'])
+}
 fn footprints_overlap_atom(a: &str, b: &str) -> bool {
     let pfx = |d: &str, c: &str| c.strip_prefix(d).is_some_and(|r| r.starts_with('/') || r.starts_with(':'));
     if a.is_empty() || b.is_empty() { return false; }
-    if a == b || matches!(a, "." | "*" | "**") || matches!(b, "." | "*" | "**") || pfx(a, b) || pfx(b, a) { return true; }
+    if a == b { return true; }
+    if is_colon_resource_tag(a) != is_colon_resource_tag(b) { return pfx(a, b) || pfx(b, a); }
+    if matches!(a, "." | "*" | "**") || matches!(b, "." | "*" | "**") || pfx(a, b) || pfx(b, a) { return true; }
     let (ga, gb) = (a.contains(['*', '?']), b.contains(['*', '?']));
     fn base_of(p: &str) -> &str { p.split(['*', '?']).next().unwrap_or("").trim_end_matches(&['/', ':'][..]) }
     let is_dir = |p: &str| !p.contains(':') && !p.rsplit('/').next().unwrap_or("").contains('.');
@@ -1280,6 +1286,7 @@ mod tests {
         assert!(check_outcome_hygiene("Example:\n```md\n<details><summary>Ex</summary>![a](/api/files/x.png)</details>\n```").is_none());
         assert!(footprints_overlap("src/**/*.rs", "src/sub") && !footprints_overlap("cloud/server/api/*.rs", "cloud/server/api/readme.md") && footprints_overlap("src/api/{a,b}.ts", "src/api/{b,c}.ts") && !footprints_overlap("src/api/{a,b}.ts", "src/api/{c,d}.ts") && footprints_overlap("src/api/foo_*.rs", "src/api/*_test.rs") && !footprints_overlap("src/api/*.rs", "src/api/*.md"));
         assert!(!footprints_overlap("src/**/*.rs", "src/sub/*.md") && footprints_overlap("deploy", "deploy:prod") && footprints_overlap("deploy:*", "deploy:staging") && !footprints_overlap("deploy:staging", "deploy:prod") && footprints_overlap("schema", "schema:users") && !footprints_overlap("schema:tasks", "schema:users"));
+        assert!(!footprints_overlap("**", "deploy:prod") && !footprints_overlap("*", "gpu:colab") && !footprints_overlap(".", "device:mac") && !footprints_overlap("**/*", "lock:db") && !footprints_overlap("src/**", "colab:a100"));
         assert!(check_unmet_owner_prereq("Route supports STRIPE_SECRET_KEY (gracefully falling back to the $3 link until the secret is added).").is_some() && check_unmet_owner_prereq("STRIPE_SECRET_KEY is not yet set in Worker secrets — run `npx wrangler secret put STRIPE_SECRET_KEY`.").is_some() && check_unmet_owner_prereq("Built webhook handler; you will need to add WEBHOOK_SECRET in dashboard env vars.").is_some());
         assert!(check_unmet_owner_prereq("Verified live multi-currency checkout after owner added STRIPE_SECRET_KEY to the Worker.").is_none() && check_unmet_owner_prereq("Added completion gate verifier that blocks done=true when a secret is not yet set.").is_none() && check_unmet_owner_prereq("All unit tests pass and UI layout is verified.").is_none());
         assert!(check_manual_browser_punt("Toggle SEPA Debit and Apple Pay ON inside your Stripe Dashboard (`https://dashboard.stripe.com/settings/payment_methods`) — we do not have your Stripe login.") && check_manual_browser_punt("Clarify Stripe Payment Methods toggle requires owner Stripe Dashboard action") && check_manual_browser_punt("Please open Cloudflare Dashboard and configure the DNS record"));

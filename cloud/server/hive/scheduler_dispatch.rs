@@ -878,6 +878,7 @@ impl Hive {
             self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
         }
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
+        if !is_ck && self.is_subagent_task(agent, task_id) { self.activate_assigned_target_tasks(task_id, ts); }
         self.bump();
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);

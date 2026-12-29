@@ -7,15 +7,19 @@ use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 const MAX_TERM: usize = 32 * 1024;
-const TASK_COLS: &str = "t.id, coalesce(t.request_id,0) as request_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.assignee,'agent') as assignee, coalesce(t.mode,'worker') as mode, case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')='checklist' then 'open' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' then 'idle' else t.status end as status, coalesce(t.agent_id,0) as agent_id, coalesce(a.role,'') as agent_role, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread, coalesce(a.model,'') as agent_model, coalesce(a.effort,'') as agent_effort, substr(coalesce(t.outcome,''),1,1024) as outcome, coalesce(t.progress,'') as progress, coalesce(t.at,0) as at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, case when length(r.context)<=32768 and (instr(r.context,'parent_task_id')>0 or instr(r.context,'monitor_task')>0) then coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) else 0 end as parent_task_id, case when length(r.context)<=32768 and instr(r.context,'handoff_from')>0 then coalesce(json_extract(r.context,'$.handoff_from'), '') else '' end as handoff_from, case when length(r.context)<=32768 and instr(r.context,'target_tasks')>0 then coalesce(json_extract(r.context,'$.target_tasks'), '') else '' end as target_tasks, case when length(r.context)<=32768 and instr(r.context,'backing_task_id')>0 then coalesce(cast(json_extract(r.context,'$.backing_task_id') as integer), 0) else 0 end as backing_task_id";
+const TASK_COLS: &str = "t.id, coalesce(t.request_id,0) as request_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.assignee,'agent') as assignee, coalesce(t.mode,'worker') as mode, case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')!='checklist' then 'idle' else t.status end as status, coalesce(t.agent_id,0) as agent_id, coalesce(a.role,'') as agent_role, coalesce(a.name,'') as agent_name, coalesce(a.status,'') as agent_status, coalesce(a.thread,'') as agent_thread, coalesce(a.model,'') as agent_model, coalesce(a.effort,'') as agent_effort, substr(coalesce(t.outcome,''),1,1024) as outcome, coalesce(t.progress,'') as progress, coalesce(t.at,0) as at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, case when length(r.context)<=32768 and (instr(r.context,'parent_task_id')>0 or instr(r.context,'monitor_task')>0) then coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) else 0 end as parent_task_id, case when length(r.context)<=32768 and instr(r.context,'handoff_from')>0 then coalesce(json_extract(r.context,'$.handoff_from'), '') else '' end as handoff_from, case when length(r.context)<=32768 and instr(r.context,'target_tasks')>0 then coalesce(json_extract(r.context,'$.target_tasks'), '') else '' end as target_tasks, case when length(r.context)<=32768 and instr(r.context,'backing_task_id')>0 then coalesce(cast(json_extract(r.context,'$.backing_task_id') as integer), 0) else 0 end as backing_task_id";
 const REQ_COLS: &str = "id, at, coalesce(node,'') as node, coalesce(agent,'') as agent, substr(coalesce(text,''),1,4000) as text, coalesce(status,'') as status, coalesce(project,'') as project, case when length(context)<=32768 and instr(context,'parent_task_id')>0 then coalesce(cast(json_extract(context,'$.parent_task_id') as integer),0) else 0 end as parent_task_id, case when length(context)<=32768 and instr(context,'monitor_task')>0 then coalesce(cast(json_extract(context,'$.monitor_task') as integer),0) else 0 end as monitor_task, case when length(context)<=32768 and instr(context,'backing_task_id')>0 then coalesce(cast(json_extract(context,'$.backing_task_id') as integer),0) else 0 end as backing_task_id, case when length(context)<=32768 and instr(context,'handoff_from')>0 then coalesce(json_extract(context,'$.handoff_from'),'') else '' end as handoff_from, case when length(context)<=32768 and instr(context,'\"internal\"')>0 then coalesce(cast(json_extract(context,'$.internal') as integer),0) else 0 end as is_internal, case when length(context)<=32768 and instr(context,'\"kind\"')>0 then coalesce(json_extract(context,'$.kind'),'') else '' end as ctx_kind, case when length(context)<=32768 and instr(context,'follows_up_task_id')>0 then coalesce(cast(json_extract(context,'$.follows_up_task_id') as integer),0) else 0 end as follows_up_task_id, case when length(context)<=32768 and instr(context,'\"attachments\"')>0 then coalesce(json_extract(context,'$.attachments'),'[]') when length(context)<=32768 and instr(context,'\"files\"')>0 then coalesce(json_extract(context,'$.files'),'[]') else '[]' end as ctx_attachments";
 const TRACE_WHO_SQL: &str = "who in ('thinking','subagent','tool','tool-item','command','files','edit','read','file','search','error')";
 const TRACE_TEXT_COMPACT_SQL: &str = "case when length(text)>4000 and substr(ltrim(text),1,1)='{' then json_object('id',coalesce(json_extract(text,'$.id'),json_extract(text,'$.item_id'),json_extract(text,'$.call_id'),''),'tool',coalesce(json_extract(text,'$.tool'),''),'kind',coalesce(json_extract(text,'$.kind'),''),'label',substr(coalesce(json_extract(text,'$.label'),''),1,240),'command',substr(coalesce(json_extract(text,'$.command'),''),1,240),'status',coalesce(json_extract(text,'$.status'),''),'name',substr(coalesce(json_extract(text,'$.name'),json_extract(text,'$.role'),json_extract(text,'$.title'),''),1,160),'task_id',coalesce(json_extract(text,'$.task_id'),0),'backing_task_id',coalesce(json_extract(text,'$.backing_task_id'),0),'parent_task_id',coalesce(json_extract(text,'$.parent_task_id'),0),'summary',substr(coalesce(json_extract(text,'$.summary'),''),1,240),'path',coalesce(json_extract(text,'$.path'),json_extract(text,'$.file'),json_extract(text,'$.file_path'),'')) else substr(text,1,4000) end as text";
 const TRACE_TEXT_FULL_SQL: &str = "case when length(text)>16000 and substr(ltrim(text),1,1)='{' then json_object('id',coalesce(json_extract(text,'$.id'),json_extract(text,'$.item_id'),json_extract(text,'$.call_id'),''),'tool',coalesce(json_extract(text,'$.tool'),''),'kind',coalesce(json_extract(text,'$.kind'),''),'label',substr(coalesce(json_extract(text,'$.label'),''),1,240),'command',substr(coalesce(json_extract(text,'$.command'),''),1,400),'status',coalesce(json_extract(text,'$.status'),''),'name',substr(coalesce(json_extract(text,'$.name'),json_extract(text,'$.role'),json_extract(text,'$.title'),''),1,160),'task_id',coalesce(json_extract(text,'$.task_id'),0),'backing_task_id',coalesce(json_extract(text,'$.backing_task_id'),0),'parent_task_id',coalesce(json_extract(text,'$.parent_task_id'),0),'summary',substr(coalesce(json_extract(text,'$.summary'),''),1,240),'path',coalesce(json_extract(text,'$.path'),json_extract(text,'$.file'),json_extract(text,'$.file_path'),''),'output',substr(coalesce(json_extract(text,'$.output'),''),1,2000),'diff',substr(coalesce(json_extract(text,'$.diff'),''),1,2000)) else substr(text,1,16000) end as text";
 
 type TimelineCacheKey = (usize, PathBuf, String, usize, i64);
-struct TimelineCacheEntry { ver: u64, etag: String, body: Arc<[u8]> }
+struct TimelineCacheEntry { ver: u64, at: i64, etag: String, body: Arc<[u8]> }
 static TIMELINE_CACHE: OnceLock<Mutex<HashMap<TimelineCacheKey, TimelineCacheEntry>>> = OnceLock::new();
+static TIMELINE_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TIMELINE_BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+type AgyTxEntry = (u128, u64, Vec<(i64, String, i64)>, Vec<(i64, String)>);
+static AGY_TX_CACHE: OnceLock<Mutex<HashMap<PathBuf, AgyTxEntry>>> = OnceLock::new();
 #[cfg(test)]
 static TIMELINE_BUILD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -77,23 +81,25 @@ fn parse_prompt_id(raw: &str) -> (Option<&str>, i64) {
 pub(super) fn handle_project_timeline(hive: &Hive, raw_slug: &str, req: &Req) -> Res {
     let slug = raw_slug.trim();
     if slug.is_empty() { return Res::err(400, "Project slug is required."); }
-    let (limit, before_at, ver, slug_key) = (req.q("limit").parse().unwrap_or(40).clamp(1, 100), req.q("before_at").parse().unwrap_or(0), hive.state_ver(), slug.to_ascii_lowercase());
+    let (limit, before_at, slug_key) = (req.q("limit").parse().unwrap_or(40).clamp(1, 100), req.q("before_at").parse().unwrap_or(0), slug.to_ascii_lowercase());
+    let (key, cache) = ((hive as *const Hive as usize, hive.state.clone(), slug_key.clone(), limit, before_at), TIMELINE_CACHE.get_or_init(|| Mutex::new(HashMap::new())));
+    let serve = |ver: u64, wait_at: Option<i64>| -> Option<Res> {
+        let et = format!("\"tl-{ver}-{slug_key}-{limit}-{before_at}\"");
+        if super::state::etag_matches(req, &et) { return Some(Res::new(304, "application/json", "").header("ETag", &et).header("Cache-Control", "no-cache")); }
+        let g = cache.lock().ok()?;
+        let h = g.get(&key).filter(|h| h.ver == ver || wait_at.is_some_and(|r| h.at >= r))?;
+        Some(if super::state::etag_matches(req, &h.etag) { Res::new(304, "application/json", "").header("ETag", &h.etag) } else { Res::new(200, "application/json", h.body.as_ref()).header("ETag", &h.etag) }.header("Cache-Control", "no-cache"))
+    };
+    if let Some(res) = serve(hive.state_ver(), None) { return res; }
+    let (req_at, seq_before) = (crate::db::now(), TIMELINE_BUILD_SEQ.load(std::sync::atomic::Ordering::Acquire));
+    let _g = TIMELINE_BUILD_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let ver = hive.state_ver();
+    if let Some(res) = serve(ver, (TIMELINE_BUILD_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq_before).then_some(req_at)) { return res; }
     let etag = format!("\"tl-{ver}-{slug_key}-{limit}-{before_at}\"");
-    if super::state::etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag).header("Cache-Control", "no-cache"); }
-    let key: TimelineCacheKey = (hive as *const Hive as usize, hive.state.clone(), slug_key, limit, before_at);
-    let cache = TIMELINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key).filter(|h| h.ver == ver) {
-            return Res::new(200, "application/json", hit.body.as_ref()).header("ETag", &hit.etag).header("Cache-Control", "no-cache");
-        }
-    }
-    #[cfg(test)]
-    TIMELINE_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)] TIMELINE_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let body: Arc<[u8]> = Arc::from(serde_json::to_vec(&render_timeline(hive, &load_project_scope(hive, slug), limit, before_at)).unwrap_or_default());
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 64 { guard.retain(|_, v| v.ver == ver); if guard.len() >= 64 { guard.clear(); } }
-        guard.insert(key, TimelineCacheEntry { ver, etag: etag.clone(), body: Arc::clone(&body) });
-    }
+    if let Ok(mut guard) = cache.lock() { if guard.len() >= 64 { guard.retain(|_, v| v.ver == ver); if guard.len() >= 64 { guard.clear(); } } guard.insert(key, TimelineCacheEntry { ver, at: crate::db::now(), etag: etag.clone(), body: Arc::clone(&body) }); }
+    TIMELINE_BUILD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
     Res::new(200, "application/json", body.as_ref()).header("ETag", &etag).header("Cache-Control", "no-cache")
 }
 pub(super) fn handle_task_timeline(hive: &Hive, tid: i64, req: &Req) -> Res {
@@ -226,11 +232,9 @@ fn clean_owner_text(raw: &str) -> String {
         }
         t = lines.collect::<Vec<_>>().join("\n").trim().to_string();
     }
-    // Unwrap `External agent <name> sends on the owner's behalf: <body>`.
-    if t.starts_with("External agent ") {
-        if let Some(idx) = t.find("sends on the owner's behalf:") {
-            t = t[idx + "sends on the owner's behalf:".len()..].trim().to_string();
-        }
+    // Reject external-agent envelopes (handled as attributed handoffs, never owner prompts).
+    if t.starts_with("External agent ") && t.to_ascii_lowercase().contains("sends on the owner's behalf:") {
+        return String::new();
     }
     // Strip trailing [System Vitals | ...] lines.
     if t.contains("[System Vitals") {
@@ -404,8 +408,8 @@ fn load_project_scope(hive: &Hive, raw_slug: &str) -> Scope {
             if let Some(id) = r["id"].as_i64().filter(|&n| n > 0) { rmap.insert(id, r); }
         }
     }
-    // Live fallback for any newly inserted requests whose `project` column was not yet populated.
-    for r in hive.db.all(&format!("select {REQ_COLS}, case when length(context)<=32768 then coalesce(json_extract(context,'$.project'),'') else '' end as ctx_proj, case when length(context)<=32768 then coalesce(json_extract(context,'$.folder'),'') else '' end as ctx_folder from requests where status!='dropped' and trim(coalesce(project,''))='' and length(context)<=32768 and (instr(coalesce(context,''),'project')>0 or instr(coalesce(context,''),'folder')>0)"), &[]) {
+    // Live fallback for newly inserted requests whose `project` column was not yet populated (uses `requests_project_at`).
+    for r in hive.db.all(&format!("select {REQ_COLS}, case when length(context)<=32768 then coalesce(json_extract(context,'$.project'),'') else '' end as ctx_proj, case when length(context)<=32768 then coalesce(json_extract(context,'$.folder'),'') else '' end as ctx_folder from requests where (project is null or project='') and status!='dropped' and length(context)<=32768 and (instr(coalesce(context,''),'project')>0 or instr(coalesce(context,''),'folder')>0)"), &[]) {
         if matches_proj(&s(&r["ctx_proj"]), &keys, &paths) || matches_proj(&s(&r["ctx_folder"]), &keys, &paths) {
             if let Some(id) = r["id"].as_i64().filter(|&n| n > 0) { rmap.insert(id, r); }
         }
@@ -507,7 +511,7 @@ fn finish_scope(hive: &Hive, project: String, task_id: i64, lead_agent_id: i64, 
     }
     let (tid_in, aid_in) = (join_i64(&non_sub_tids), join_i64(&non_sub_aids));
     if !tid_in.is_empty() {
-        for ch in hive.db.all(&format!("select {TASK_COLS} from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' and length(r.context)<=32768 and (instr(r.context,'parent_task_id')>0 or instr(r.context,'monitor_task')>0) and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in ({tid_in}) order by t.id desc limit 400"), &[]) {
+        for ch in hive.db.all(&format!("select {TASK_COLS} from requests r join tasks t on t.request_id=r.id left join agents a on a.id=t.agent_id where length(r.context)<=32768 and (instr(r.context,'parent_task_id')>0 or instr(r.context,'monitor_task')>0) and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in ({tid_in}) and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' order by t.id desc limit 400"), &[]) {
             let cid = ch["id"].as_i64().unwrap_or(0);
             if cid > 0 && !non_sub_tids.contains(&cid) && seen_ch.insert(cid) {
                 sub_tids.insert(cid);
@@ -588,12 +592,13 @@ fn query_trace_logs(hive: &Hive, sc: &Scope, min_at: i64, end_at: i64, page_rids
     let mut put = |rows: Vec<Value>| for r in rows { if let Some(id) = r["id"].as_i64().filter(|&n| n > 0) { lmap.insert(id, r); } };
     let text_sql = if full_payload { TRACE_TEXT_FULL_SQL } else { TRACE_TEXT_COMPACT_SQL };
     let tc = if min_at > 0 && end_at < i64::MAX { format!(" and at>={min_at} and at<{end_at}") } else if min_at > 0 { format!(" and at>={min_at}") } else { String::new() };
+    let fetch = |w: &str, lim: usize| hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, {text_sql} from log where id in (select id from log where {w} order by id desc limit {lim})"), &[]);
     for (col, ids) in [("agent_id", aid_in.as_str()), ("task_id", tid_in.as_str())] {
         if ids.is_empty() { continue; }
-        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, {text_sql} from log where {col} in ({ids}) and {TRACE_WHO_SQL}{tc} order by id desc limit 1200"), &[]));
-        if min_at > 0 { put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, {text_sql} from log where {col} in ({ids}) and who='subagent' order by id desc limit 200"), &[])); }
+        put(fetch(&format!("{col} in ({ids}) and {TRACE_WHO_SQL}{tc}"), 1200));
+        if min_at > 0 { put(fetch(&format!("{col} in ({ids}) and who='subagent'"), 200)); }
     }
-    if !page_rids.is_empty() { put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, {text_sql} from log where request_id in ({}) and {TRACE_WHO_SQL}{tc} order by id desc limit 1200", join_i64(page_rids)), &[])); }
+    if !page_rids.is_empty() { put(fetch(&format!("request_id in ({}) and {TRACE_WHO_SQL}{tc}", join_i64(page_rids)), 1200)); }
     let mut rows: Vec<Value> = lmap.into_values().collect();
     rows.sort_by_key(|r| (norm_ts(r["at"].as_i64().unwrap_or(0)), r["id"].as_i64().unwrap_or(0)));
     rows
@@ -634,45 +639,72 @@ fn is_chatter(low: &str) -> bool {
         || low.contains("[fact hop ")
         || low.contains("[handoff:fact ")
 }
-fn resolve_sender(hive: &Hive, sc: &Scope, stid: i64, fb: &str) -> (String, String, i64) {
+fn resolve_sender(hive: &Hive, sc: &Scope, t_memo: &mut HashMap<i64, Option<(String, String, String, String)>>, stid: i64, fb: &str) -> (String, String, i64) {
     if stid > 0 {
-        if let Some(st) = hive.db.get("select coalesce(t.project,'') as p, coalesce(t.title,'') as t, coalesce(a.role,'') as r, coalesce(a.name,'') as an from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(stid)) {
-            let (sp, ct) = (project_lead::canonical_project_slug(hive, &s(&st["p"])), strip_ids(&s(&st["t"])));
-            let is_s = s(&st["r"]) == "subagent" || (!sp.is_empty() && sp.eq_ignore_ascii_case(&sc.project));
+        let row = t_memo.entry(stid).or_insert_with(|| {
+            sc.all_tasks.iter().chain(sc.child_subs.iter()).find(|t| t["id"].as_i64() == Some(stid)).map(|st| (s(&st["project"]), s(&st["title"]), s(&st["agent_role"]), s(&st["agent_name"])))
+                .or_else(|| hive.db.get("select coalesce(t.project,'') as p, coalesce(t.title,'') as t, coalesce(a.role,'') as r, coalesce(a.name,'') as an from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(stid)).map(|st| (s(&st["p"]), s(&st["t"]), s(&st["r"]), s(&st["an"]))))
+        }).clone();
+        if let Some((rp, rt, rr, ran)) = row {
+            let sp = { let l = rp.trim().to_ascii_lowercase(); if sc.proj_titles.contains_key(&l) { l } else { project_lead::canonical_project_slug(hive, &rp) } };
+            let ct = strip_ids(&rt);
+            let is_s = rr == "subagent" || (!sp.is_empty() && sp.eq_ignore_ascii_case(&sc.project));
             let pl = sc.proj_titles.get(&sp.to_ascii_lowercase()).filter(|t| !t.trim().is_empty()).cloned().unwrap_or_else(|| sp.clone());
-            let nm = if is_s && !ct.is_empty() { short(&ct, 70) } else if !sp.is_empty() { format!("{pl} Lead") } else if !ct.is_empty() { short(&ct, 70) } else { short(&strip_ids(&s(&st["an"])), 60) };
+            let nm = if is_s && !ct.is_empty() { short(&ct, 70) } else if !sp.is_empty() { format!("{pl} Lead") } else if !ct.is_empty() { short(&ct, 70) } else { short(&strip_ids(&ran), 60) };
             return (if nm.is_empty() { short(&strip_ids(fb), 70) } else { nm }, if is_s { String::new() } else { sp }, stid);
         }
     }
     let f = short(&strip_ids(fb), 70); (if f.is_empty() { "Lead Agent".into() } else { f }, String::new(), stid)
 }
-fn parse_from_prefix(hive: &Hive, sc: &Scope, raw: &str) -> Option<(String, String, i64, String)> {
-    let (who, body) = raw.trim().strip_prefix("[from ")?.split_once("]:")?;
+fn parse_from_prefix(hive: &Hive, sc: &Scope, tm: &mut HashMap<i64, Option<(String, String, String, String)>>, am: &mut HashMap<String, Option<(i64, String, String)>>, raw: &str) -> Option<(String, String, i64, String)> {
+    let trimmed = raw.trim();
+    let mut lookup_ag = |name: &str| am.entry(name.to_string()).or_insert_with(|| hive.db.get("select t.id, coalesce(t.project,'') as p, coalesce(t.title,'') as title from agents a join tasks t on t.agent_id=a.id where a.name=? or a.thread=? order by t.id desc limit 1", args!(name.to_string(), name.trim_start_matches("antigravity:").to_string())).map(|r| (r["id"].as_i64().unwrap_or(0), s(&r["p"]), s(&r["title"])))).clone();
+    if let Some(after_ext) = trimmed.strip_prefix("External agent ") {
+        let low = after_ext.to_ascii_lowercase();
+        if let Some(idx) = low.find("sends on the owner's behalf:") {
+            let sender_raw = after_ext[..idx].trim();
+            let mut body = after_ext[idx + "sends on the owner's behalf:".len()..].trim().to_string();
+            if let Some(rest) = body.strip_prefix("Message Hive task #").or_else(|| body.strip_prefix("message hive task #")) {
+                if let Some((_, after_colon)) = rest.split_once(':') { body = after_colon.trim().to_string(); }
+            }
+            if !body.is_empty() && !is_chatter(&body.to_ascii_lowercase()) {
+                if !sender_raw.is_empty() {
+                    if let Some((rtid, rp, rtitle)) = lookup_ag(sender_raw) {
+                        let (sn, sp, tid) = resolve_sender(hive, sc, tm, rtid, &rtitle);
+                        return Some((sn, if !sp.is_empty() { sp } else { project_lead::canonical_project_slug(hive, &rp) }, tid, body));
+                    }
+                }
+                let fallback = if sender_raw.is_empty() { "External Agent".into() } else if sender_raw.starts_with("antigravity:") { "Hive Session".into() } else { short(&strip_ids(sender_raw), 60) };
+                return Some((fallback, String::new(), 0, body));
+            }
+            return None;
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("Message Hive task #").or_else(|| trimmed.strip_prefix("message hive task #")) {
+        if let Some((_, after_colon)) = rest.split_once(':') {
+            let body = after_colon.trim().to_string();
+            return (!body.is_empty() && !is_chatter(&body.to_ascii_lowercase())).then(|| ("External Agent".into(), String::new(), 0, body));
+        }
+    }
+    let (who, body) = trimmed.strip_prefix("[from ")?.split_once("]:")?;
     let (w, b) = (who.trim(), body.trim().to_string());
     if w.is_empty() || is_internal_who(w) || is_chatter(&b.to_ascii_lowercase()) { return None; }
-    if let Some(r) = hive.db.get("select t.id, coalesce(t.project,'') as p, coalesce(t.title,'') as title from agents a join tasks t on t.agent_id=a.id where a.name=? or a.thread=? order by t.id desc limit 1", args!(w.to_string(), w.trim_start_matches("antigravity:").to_string())) {
-        let (sn, sp, tid) = resolve_sender(hive, sc, r["id"].as_i64().unwrap_or(0), &s(&r["title"]));
-        return Some((sn, if !sp.is_empty() { sp } else { project_lead::canonical_project_slug(hive, &s(&r["p"])) }, tid, b));
+    if let Some((rtid, rp, rtitle)) = lookup_ag(w) {
+        let (sn, sp, tid) = resolve_sender(hive, sc, tm, rtid, &rtitle);
+        return Some((sn, if !sp.is_empty() { sp } else { project_lead::canonical_project_slug(hive, &rp) }, tid, b));
     }
     Some((if w.starts_with("antigravity:") { "Hive Session".into() } else { short(&strip_ids(w), 60) }, String::new(), 0, b))
 }
 fn is_subagent_lifecycle_notice(rest: &str) -> bool {
     let low = rest.trim().to_ascii_lowercase();
-    low.starts_with("finished:")
-        || low.starts_with("paused (")
-        || low.starts_with("paused —")
-        || low.starts_with("paused -")
-        || low.starts_with("is waiting for owner input:")
+    low.starts_with("finished:") || low.starts_with("paused (") || low.starts_with("paused —") || low.starts_with("paused -") || low.starts_with("is waiting for owner input:")
 }
-fn parse_handoff(hive: &Hive, sc: &Scope, row: &Value) -> Option<(String, String, i64, String)> {
+fn parse_handoff(hive: &Hive, sc: &Scope, tm: &mut HashMap<i64, Option<(String, String, String, String)>>, am: &mut HashMap<String, Option<(i64, String, String)>>, row: &Value) -> Option<(String, String, i64, String)> {
     let (who_raw, raw, low) = (s(&row["who"]), s(&row["text"]).trim().to_string(), s(&row["text"]).trim().to_ascii_lowercase());
     if raw.is_empty() || is_internal_who(&who_raw) || is_chatter(&low) { return None; }
-    if let Some(h) = parse_from_prefix(hive, sc, &raw) { return Some(h); }
+    if let Some(h) = parse_from_prefix(hive, sc, tm, am, &raw) { return Some(h); }
     let who = who_raw.trim().to_ascii_lowercase();
-    if who.starts_with("worker #") {
-        let (sn, sp, tid) = resolve_sender(hive, sc, hash_id(who.trim_start_matches("worker ")).unwrap_or(0), "");
-        return Some((sn, sp, tid, raw));
-    }
+    if who.starts_with("worker #") { let (sn, sp, tid) = resolve_sender(hive, sc, tm, hash_id(who.trim_start_matches("worker ")).unwrap_or(0), ""); return Some((sn, sp, tid, raw)); }
     if who == "handoff" || low.starts_with("[handoff]") || low.starts_with("from worker #") {
         let bt = raw.strip_prefix("[handoff]").or_else(|| raw.strip_prefix("[Handoff]")).unwrap_or(&raw).trim();
         if is_chatter(&bt.to_ascii_lowercase()) || (bt.starts_with('#') && bt.contains(" -> #")) { return None; }
@@ -685,12 +717,12 @@ fn parse_handoff(hive: &Hive, sc: &Scope, row: &Value) -> Option<(String, String
                 if let Some(e) = ei { pn = rest[1..e].trim().into(); rest = rest[e + 1..].trim_start(); }
             }
             if is_subagent_lifecycle_notice(rest) { return None; }
-            let (sn, sp, tid) = resolve_sender(hive, sc, stid, &pn);
+            let (sn, sp, tid) = resolve_sender(hive, sc, tm, stid, &pn);
             let cb = rest.trim_start_matches(|c| matches!(c, ':' | '-' | ' ')).to_string();
             return Some((sn, sp, tid, if cb.is_empty() { bt.into() } else { cb }));
         }
         let stid = bt.split("worker #").nth(1).and_then(|x| x.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<i64>().ok()).unwrap_or(0);
-        let (sn, sp, tid) = resolve_sender(hive, sc, stid, "");
+        let (sn, sp, tid) = resolve_sender(hive, sc, tm, stid, "");
         return Some((sn, sp, tid, bt.into()));
     }
     None
@@ -715,18 +747,13 @@ fn ts_slot(ps: &[Prompt], at: i64, skew: i64) -> Option<usize> {
     ps.iter().enumerate().rev().find(|(_, p)| p.at <= at).or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.at <= at + skew)).map(|(i, _)| i)
 }
 
-fn is_joined_task_titles(raw: &str, derived: &[Value]) -> bool {
-    if derived.len() < 2 { return false; }
+fn is_joined_task_titles(raw: &str, titles: &HashSet<String>) -> bool {
     let t = raw.trim();
-    if t.is_empty() { return false; }
-    let titles: HashSet<String> = derived.iter().map(|d| norm(&s(&d["title"]))).filter(|x| !x.is_empty()).collect();
-    if titles.len() < 2 { return false; }
+    if titles.len() < 2 || t.is_empty() { return false; }
     for sep in ["; ", "\n", " · ", " | ", " / "] {
         if !t.contains(sep) { continue; }
         let parts: Vec<String> = t.split(sep).map(|p| norm(p.trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' ')))).filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 2 && parts.iter().all(|p| titles.contains(p)) {
-            return true;
-        }
+        if parts.len() >= 2 && parts.iter().all(|p| titles.contains(p)) { return true; }
     }
     false
 }
@@ -770,13 +797,15 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         followup_task_id: fuid, followup_task_title: fut, attachments: atts, request_id: rid, anchor_log_id: lid, anchor_task_id: tid, derived: vec![],
     };
 
+    let derived_titles: HashSet<String> = sc.derived.iter().map(|d| norm(&s(&d["title"]))).filter(|x| !x.is_empty()).collect();
+    let (mut tm, mut am) = (HashMap::new(), HashMap::new());
     // 1. Historical & live requests.
     for r in &sc.requests {
         if is_internal_req(r) { continue; }
         let (rid, at, raw) = (r["id"].as_i64().unwrap_or(0), norm_ts(r["at"].as_i64().unwrap_or(0)), s(&r["text"]).trim().to_string());
         if rid <= 0 || raw.is_empty() { continue; }
         let ca = serde_json::from_str::<Value>(&s(&r["ctx_attachments"])).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &raw) {
+        if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &mut tm, &mut am, &raw) {
             let (cb, atts) = clean_body_atts(&body, ca);
             if !cb.is_empty() || !atts.is_empty() { merge(mk(format!("req:{rid}"), rid, at, cb, "handoff", sn, sp, stid, 0, String::new(), atts, rid, 0, 0)); }
             continue;
@@ -798,19 +827,19 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
             let raw = s(&row["text"]).trim().to_string();
             if raw.is_empty() { continue; }
             let (pid, nid) = if rid > 0 { (format!("req:{rid}"), rid) } else { (format!("log:{lid}"), lid) };
-            if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &raw) {
+            if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &mut tm, &mut am, &raw) {
                 let (cb, atts) = clean_body_atts(&body, vec![]);
                 if !cb.is_empty() || !atts.is_empty() { merge(mk(pid, nid, at, cb, "handoff", sn, sp, stid, 0, String::new(), atts, rid, lid, tid)); }
                 continue;
             }
             if is_subagent_dispatch_text(&raw) { continue; }
             let cleaned = clean_owner_text(&raw);
-            if cleaned.is_empty() || (rid == 0 && is_joined_task_titles(&cleaned, &sc.derived)) { continue; }
+            if cleaned.is_empty() || (rid == 0 && is_joined_task_titles(&cleaned, &derived_titles)) { continue; }
             let (fuid, fut, nf) = extract_followup(&cleaned, &sc.all_tasks, tid);
             let (cb, atts) = clean_body_atts(&nf, vec![]);
             if cb.is_empty() && atts.is_empty() { continue; }
             merge(mk(pid, nid, at, cb, "owner", String::new(), String::new(), 0, fuid, fut, atts, rid, lid, tid));
-        } else if let Some((sn, sp, stid, body)) = parse_handoff(hive, sc, row) {
+        } else if let Some((sn, sp, stid, body)) = parse_handoff(hive, sc, &mut tm, &mut am, row) {
             let (cb, atts) = clean_body_atts(&body, vec![]);
             if !cb.is_empty() || !atts.is_empty() { merge(mk(format!("log:{lid}"), lid, at, cb, "handoff", sn, sp, stid, 0, String::new(), atts, rid, lid, tid)); }
         }
@@ -821,7 +850,7 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         let (mid, at, raw) = (m["id"].as_i64().unwrap_or(0), norm_ts(m["at"].as_i64().unwrap_or(0)), s(&m["text"]).trim().to_string());
         let anchor_tid = m["to_task"].as_i64().filter(|&n| n > 0).or_else(|| m["from_task"].as_i64().filter(|&n| n > 0)).unwrap_or(0);
         if mid <= 0 || raw.is_empty() || (anchor_tid > 0 && sc.sub_tids.contains(&anchor_tid)) { continue; }
-        if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &raw) {
+        if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &mut tm, &mut am, &raw) {
             let (cb, atts) = clean_body_atts(&body, vec![]);
             if !cb.is_empty() || !atts.is_empty() { merge(mk(format!("msg:{mid}"), mid, at, cb, "handoff", sn, sp, stid, 0, String::new(), atts, 0, 0, anchor_tid)); }
             continue;
@@ -843,22 +872,21 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
     }
 
     ps.sort_by(|a, b| (a.at, a.num_id, &a.id).cmp(&(b.at, b.num_id, &b.id)));
-    let shared_rids = compute_shared_rids(sc, ps.len());
+    let (shared_rids, had_real_prompts) = (compute_shared_rids(sc, ps.len()), !ps.is_empty());
+    let mut owner_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, p) in ps.iter().enumerate() { if p.who == "owner" && !p.clean_key.is_empty() { owner_by_key.entry(p.clean_key.clone()).or_default().push(i); } }
 
-    // 4. Link derived tasks to their actual owning prompt. Never synthesize fake "You" (who="owner")
-    // prompts from joined add_tasks titles or checklist quotes; only preserve single-task legacy
-    // projects that have zero prompts anywhere.
-    let had_real_prompts = !ps.is_empty();
+    // 4. Link derived tasks to their actual owning prompt (O(1) exact key lookup + 24h-bounded substring fallback).
     for (ti, t) in sc.derived.iter().enumerate() {
         let (rid, tid, tat, rqt, mode) = (t["request_id"].as_i64().unwrap_or(0), t["id"].as_i64().unwrap_or(0), task_ts(t), s(&t["quote"]).trim().to_string(), s(&t["mode"]));
         let cleaned_qt = if rqt == "Imported session" { String::new() } else { clean_owner_text(&rqt) };
         let (cqt, _) = clean_body_atts(&extract_followup(&cleaned_qt, &sc.all_tasks, 0).2, vec![]);
         let nq = norm(&cqt);
         let hit = (!nq.is_empty()).then(|| {
-            ps.iter().enumerate()
-                .filter(|(_, p)| p.who == "owner" && (p.clean_key == nq || (nq.len() >= 14 && p.clean_key.len() >= 14 && (p.clean_key.contains(&nq) || nq.contains(&p.clean_key)))))
-                .min_by_key(|(_, p)| (u8::from(p.at > tat + 15_000), (p.at - tat).abs()))
-                .map(|(i, _)| i)
+            owner_by_key.get(&nq).and_then(|idxs| idxs.iter().copied().min_by_key(|&i| (u8::from(ps[i].at > tat + 15_000), (ps[i].at - tat).abs())))
+                .or_else(|| (nq.len() >= 14).then(|| ps.iter().enumerate()
+                    .filter(|(_, p)| p.who == "owner" && (ps.len() <= 120 || (p.at - tat).abs() <= 86_400_000) && p.clean_key.len() >= 14 && (p.clean_key.contains(&nq) || nq.contains(&p.clean_key)))
+                    .min_by_key(|(_, p)| (u8::from(p.at > tat + 15_000), (p.at - tat).abs())).map(|(i, _)| i)).flatten())
         }).flatten()
             .or_else(|| rid_prompt_slot(&ps, &shared_rids, rid, tat))
             .or_else(|| ps.iter().enumerate().rev().find(|(i, p)| p.who == "owner" && p.at <= tat && tat < ps.get(i + 1).map_or(i64::MAX, |n| n.at)).map(|(i, _)| i))
@@ -869,7 +897,7 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
             .or_else(|| had_real_prompts.then_some(0));
         if let Some(pi) = hit {
             ps[pi].derived.push(ti);
-        } else if !had_real_prompts && mode != "checklist" && !is_joined_task_titles(&cqt, &sc.derived) && !is_joined_task_titles(&rqt, &sc.derived) {
+        } else if !had_real_prompts && mode != "checklist" && !is_joined_task_titles(&cqt, &derived_titles) && !is_joined_task_titles(&rqt, &derived_titles) {
             let txt = if !cqt.is_empty() { cqt } else { let tl = s(&t["title"]).trim().to_string(); if tl.is_empty() { "Task".into() } else { tl } };
             let (pid, nid) = if rid > 0 { (format!("req:{rid}"), rid) } else { (format!("task:{tid}"), tid) };
             let mut p = mk(pid, nid, tat, txt, "owner", String::new(), String::new(), 0, 0, String::new(), vec![], rid, 0, tid);
@@ -889,7 +917,7 @@ fn add_thinking(tr: &mut Trace, at: i64, raw: String, dur_ms: i64) {
 fn clean_sub_name(raw: &str) -> String { let c = strip_ids(raw); if c.is_empty() || c.eq_ignore_ascii_case("subagent") || c.eq_ignore_ascii_case("agent") { String::new() } else { short(&c, 120) } }
 fn norm_sub_st(raw: &str) -> &'static str { match raw.trim().to_ascii_lowercase().as_str() { "" | "working" | "running" | "active" | "in_progress" | "inprogress" => "working", "done" | "completed" | "complete" => "done", "error" | "failed" => "error", "needs" | "paused" => "needs", _ => "other" } }
 fn canon_sub_key(id: &str, tid: i64) -> String { if tid > 0 { format!("task:{tid}") } else { let t = id.trim(); t.strip_prefix("task:").or_else(|| t.strip_prefix("task-")).unwrap_or(t).parse::<i64>().ok().filter(|&n| n > 0).map_or_else(|| t.into(), |n| format!("task:{n}")) } }
-fn upsert_trace_subagent(tr: &mut Trace, entry: Value) {
+fn upsert_trace_subagent(tr: &mut Trace, entry: Value, db_auth: bool) {
     let (e_id, e_tid, e_nm, e_st) = (s(&entry["id"]), entry["task_id"].as_i64().unwrap_or(0), clean_sub_name(&s(&entry["name"])), norm_sub_st(&s(&entry["status"])));
     let (ec, enk, is_syn) = (canon_sub_key(&e_id, e_tid), norm(&e_nm), |id: &str| id.trim().is_empty() || ["sub-", "s-", "toolu_", "call_", "ext-"].iter().any(|p| id.trim().starts_with(p)));
     let Some(pos) = tr.sub_ord.iter().position(|k| tr.sub_map.get(k).is_some_and(|ex| { let (x_id, x_tid, x_nm) = (s(&ex["id"]), ex["task_id"].as_i64().unwrap_or(0), clean_sub_name(&s(&ex["name"]))); k == &ec || (!e_id.is_empty() && x_id == e_id) || (!ec.is_empty() && canon_sub_key(&x_id, x_tid) == ec) || (e_tid > 0 && x_tid == e_tid) || (!enk.is_empty() && !x_nm.is_empty() && norm(&x_nm) == enk && (norm_sub_st(&s(&ex["status"])) == e_st || x_tid == 0 || e_tid == 0)) })) else { let k = if ec.is_empty() { format!("sub-{}", tr.sub_ord.len()) } else { ec }; if !tr.sub_map.contains_key(&k) { tr.sub_ord.push(k.clone()); } tr.sub_map.insert(k, entry); return; };
@@ -898,8 +926,8 @@ fn upsert_trace_subagent(tr: &mut Trace, entry: Value) {
     let (mtid, p_nid) = (if e_tid > 0 { e_tid } else { x_tid }, (e_tid > 0 && x_tid == 0) || (e_tid > 0 && x_tid == e_tid && e_id == e_tid.to_string()) || (!is_syn(&e_id) && is_syn(&x_id)));
     let mid = if p_nid && !e_id.is_empty() { e_id } else if !x_id.is_empty() { x_id } else { e_id };
     if clean_sub_name(&s(&ex["name"])).is_empty() || (!e_nm.is_empty() && e_upd >= x_upd && s(&entry["name"]).len() > s(&ex["name"]).len()) { ex["name"] = entry["name"].clone(); }
-    let p_st = e_upd > x_upd || (e_upd == x_upd && norm_sub_st(&s(&ex["status"])) == "working" && e_st != "working") || (s(&ex["status"]).is_empty() && !s(&entry["status"]).is_empty());
-    if p_st { if !s(&entry["status"]).is_empty() { ex["status"] = entry["status"].clone(); } if e_upd > 0 { ex["updated"] = json!(e_upd); } }
+    let p_st = db_auth || e_upd > x_upd || (e_upd == x_upd && norm_sub_st(&s(&ex["status"])) == "working" && e_st != "working") || (s(&ex["status"]).is_empty() && !s(&entry["status"]).is_empty());
+    if p_st { if !s(&entry["status"]).is_empty() { ex["status"] = entry["status"].clone(); }; if e_upd > 0 { ex["updated"] = json!(e_upd); } }
     for f in ["model", "effort"] { if s(&ex[f]).trim().is_empty() && !s(&entry[f]).trim().is_empty() { ex[f] = entry[f].clone(); } }
     for f in ["summary", "activity"] { let (xs, es) = (s(&ex[f]), s(&entry[f])); if !es.trim().is_empty() && (xs.trim().is_empty() || (p_st && es.len() >= xs.len())) { ex[f] = json!(es); } }
     ex["id"] = json!(mid.clone()); ex["task_id"] = json!(mtid); let fk = { let nk = canon_sub_key(&mid, mtid); if nk.is_empty() { old_k } else { nk } }; tr.sub_ord[pos] = fk.clone(); tr.sub_map.insert(fk, ex);
@@ -908,7 +936,7 @@ fn push_child_sub(tr: &mut Trace, ch: &Value) {
     let cid = ch["id"].as_i64().unwrap_or(0); if cid <= 0 { return; }
     let nm = { let t = clean_sub_name(&s(&ch["title"])); if !t.is_empty() { t } else { let a = clean_sub_name(&s(&ch["agent_name"])); if !a.is_empty() { a } else { "Worker".into() } } };
     let sum = short({ let p = s(&ch["progress"]); if !p.trim().is_empty() { p } else { s(&ch["outcome"]) } }.trim(), 240);
-    upsert_trace_subagent(tr, json!({"id": cid.to_string(), "name": nm, "status": s(&ch["status"]), "task_id": cid, "model": s(&ch["agent_model"]), "effort": s(&ch["agent_effort"]), "summary": sum, "activity": sum, "updated": norm_ts(ch["updated"].as_i64().unwrap_or_else(|| task_ts(ch)))}));
+    upsert_trace_subagent(tr, json!({"id": cid.to_string(), "name": nm, "status": s(&ch["status"]), "task_id": cid, "model": s(&ch["agent_model"]), "effort": s(&ch["agent_effort"]), "summary": sum, "activity": sum, "updated": norm_ts(ch["updated"].as_i64().unwrap_or_else(|| task_ts(ch)))}), true);
 }
 fn is_bookkeeping_step(tool: &str, label: &str, text: &str) -> bool {
     let (tl, ll, tx) = (tool.trim().to_ascii_lowercase(), label.trim().to_ascii_lowercase(), text.trim().to_ascii_lowercase());
@@ -930,7 +958,9 @@ fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value, enrich_g
             if nm.is_empty() && stid > 0 { nm = sc.child_subs.iter().chain(sc.all_tasks.iter()).find(|t| t["id"].as_i64() == Some(stid)).map(|t| clean_sub_name(&s(&t["title"]))).filter(|x| !x.is_empty()).or_else(|| hive.db.get("select coalesce(title,'') as t from tasks where id=?", args!(stid)).map(|r| clean_sub_name(&s(&r["t"])))).unwrap_or_default(); }
             if nm.is_empty() { let sh = clean_sub_name(&s(&o["summary"])); if !sh.is_empty() { nm = short(&sh, 60); } }
             let sum = short(s(&o["summary"]).trim(), 240);
-            upsert_trace_subagent(tr, json!({"id": sid, "name": if nm.is_empty() { "Subagent".into() } else { nm }, "status": if s(&o["status"]).is_empty() { "working".into() } else { s(&o["status"]) }, "task_id": stid, "model": s(&o["model"]), "effort": s(&o["effort"]), "summary": sum, "activity": sum, "updated": at}));
+            let raw_st = if s(&o["status"]).is_empty() { "working".into() } else { s(&o["status"]) };
+            let eff_st = if stid == 0 && norm_sub_st(&raw_st) == "working" && at > 0 && crate::db::now().saturating_sub(at) >= 120_000 { "done".into() } else { raw_st };
+            upsert_trace_subagent(tr, json!({"id": sid, "name": if nm.is_empty() { "Subagent".into() } else { nm }, "status": eff_st, "task_id": stid, "model": s(&o["model"]), "effort": s(&o["effort"]), "summary": sum, "activity": sum, "updated": at}), false);
         }
         return;
     }
@@ -1001,31 +1031,27 @@ fn collect_agy_transcript(hive: &Hive, sc: &Scope, window: Option<(i64, i64)>) -
     if threads.is_empty() { return (vec![], vec![]); }
     let mut roots: Vec<PathBuf> = vec![hive.state.join(".gemini/antigravity-cli/brain"), hive.state.join(".gemini/antigravity/brain")];
     if let Ok(home) = std::env::var("HOME") { let hb = PathBuf::from(home); roots.push(hb.join(".gemini/antigravity-cli/brain")); roots.push(hb.join(".gemini/antigravity/brain")); }
-    let (mut thoughts, mut inputs) = (Vec::new(), Vec::new());
+    let (mut thoughts, mut inputs, tx_cache) = (Vec::new(), Vec::new(), AGY_TX_CACHE.get_or_init(|| Mutex::new(HashMap::new())));
     for tid in threads.into_iter().take(12) {
         for r in &roots {
             let ld = r.join(&tid).join(".system_generated/logs");
             let Some(p) = [ld.join("transcript_full.jsonl"), ld.join("transcript.jsonl")].into_iter().find(|c| c.is_file()) else { continue };
-            let Ok(mut f) = std::fs::File::open(&p) else { continue };
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            if len > 1_048_576 { let _ = f.seek(SeekFrom::Start(len - 1_048_576)); }
-            let mut prev_at = 0i64;
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            let (mt, fl, cp) = (meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0), meta.len(), std::fs::canonicalize(&p).unwrap_or(p));
+            if let Some((cth, cin)) = tx_cache.lock().ok().and_then(|g| g.get(&cp).filter(|e| e.0 == mt && e.1 == fl).map(|e| (e.2.clone(), e.3.clone()))) { thoughts.extend(cth.into_iter().map(|(a, t, d)| (tid.clone(), a, t, d))); inputs.extend(cin.into_iter().map(|(a, s)| (tid.clone(), a, s))); break; }
+            let Ok(mut f) = std::fs::File::open(&cp) else { continue };
+            if fl > 1_048_576 { let _ = f.seek(SeekFrom::Start(fl - 1_048_576)); }
+            let (mut fth, mut fin, mut prev_at) = (Vec::new(), Vec::new(), 0i64);
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 let at = norm_ts(v["at"].as_i64().filter(|&n| n > 0).unwrap_or_else(|| parse_iso_ms(&s(&v["created_at"]))));
-                if s(&v["type"]) == "USER_INPUT" {
-                    let raw = s(&v["content"]);
-                    let body = raw.split("<USER_REQUEST>").nth(1).and_then(|x| x.split("</USER_REQUEST>").next()).unwrap_or(&raw).trim().to_string();
-                    let cleaned = clean_owner_text(&body);
-                    if !cleaned.is_empty() { inputs.push((tid.clone(), at, short(&cleaned, 1600))); }
-                }
+                if s(&v["type"]) == "USER_INPUT" { let raw = s(&v["content"]); let cleaned = clean_owner_text(raw.split("<USER_REQUEST>").nth(1).and_then(|x| x.split("</USER_REQUEST>").next()).unwrap_or(&raw).trim()); if !cleaned.is_empty() { fin.push((at, short(&cleaned, 1600))); } }
                 let th = s(&v["thinking"]);
-                if !th.trim().is_empty() {
-                    let dur = v["duration_ms"].as_i64().or_else(|| v["thinking_duration_ms"].as_i64()).filter(|&d| d > 0).unwrap_or_else(|| if prev_at > 0 && at > prev_at && at - prev_at <= 600_000 { at - prev_at } else { 0 });
-                    thoughts.push((tid.clone(), at, th, dur));
-                }
+                if !th.trim().is_empty() { let dur = v["duration_ms"].as_i64().or_else(|| v["thinking_duration_ms"].as_i64()).filter(|&d| d > 0).unwrap_or_else(|| if prev_at > 0 && at > prev_at && at - prev_at <= 600_000 { at - prev_at } else { 0 }); fth.push((at, th, dur)); }
                 if at > 0 { prev_at = at; }
             }
+            thoughts.extend(fth.iter().map(|(a, t, d)| (tid.clone(), *a, t.clone(), *d))); inputs.extend(fin.iter().map(|(a, s)| (tid.clone(), *a, s.clone())));
+            if let Ok(mut g) = tx_cache.lock() { if g.len() >= 64 { g.clear(); } g.insert(cp, (mt, fl, fth, fin)); }
             break;
         }
     }
@@ -1076,27 +1102,39 @@ fn render_timeline(hive: &Hive, sc: &Scope, limit: usize, before_at: i64) -> Val
     let next_before_at = slice.first().map(|&i| ps[i].at).unwrap_or(0);
     // Compute lightweight trace summaries ONLY for the paginated slice (zero git subprocesses).
     let trs = build_slice_traces(hive, sc, &ps, slice, false);
+    let derived_tids: HashSet<i64> = sc.derived.iter().filter_map(|t| t["id"].as_i64().filter(|&n| n > 0)).collect();
+    let mut unbound_working: Vec<&Value> = Vec::new();
     for ch in &sc.child_subs {
         if s(&ch["status"]) == "working" {
             let (cid, nm) = (ch["id"].as_i64().unwrap_or(0), { let t = clean_sub_name(&s(&ch["title"])); if !t.is_empty() { t } else { clean_sub_name(&s(&ch["agent_name"])) } });
             let bt = ch["backing_task_id"].as_i64().unwrap_or(0);
-            let primary = if bt > 0 { Some(bt) } else {
-                serde_json::from_str::<Vec<i64>>(&s(&ch["target_tasks"])).ok().and_then(|arr| arr.into_iter().find(|&n| n > 0))
-                    .or_else(|| ch["parent_task_id"].as_i64().filter(|&n| n > 0))
-            };
-            if let Some(tid) = primary { sub_by_target.entry(tid).or_insert((cid.to_string(), nm)); }
+            let primary = if bt > 0 { Some(bt) } else { parse_i64_list(&ch["target_tasks"]).into_iter().next().or_else(|| ch["parent_task_id"].as_i64().filter(|&n| n > 0 && derived_tids.contains(&n))) };
+            if let Some(tid) = primary.filter(|t| derived_tids.contains(t)) { sub_by_target.entry(tid).or_insert((cid.to_string(), nm)); } else { unbound_working.push(ch); }
         }
     }
+    if !unbound_working.is_empty() {
+        let mut cands: Vec<Value> = sc.derived.iter().filter(|t| { let tid = t["id"].as_i64().unwrap_or(0); tid > 0 && s(&t["mode"]) == "checklist" && matches!(s(&t["status"]).as_str(), "open" | "queued" | "idle" | "working") && s(&t["progress"]) != "Paused by owner." && !sub_by_target.contains_key(&tid) }).cloned().collect();
+        for ch in unbound_working {
+            let Some(ck_tid) = Hive::pick_best_checklist_for_subagent(&s(&ch["title"]), &s(&ch["quote"]), ch["request_id"].as_i64().unwrap_or(0), &cands) else { break };
+            let (cid, nm) = (ch["id"].as_i64().unwrap_or(0), { let t = clean_sub_name(&s(&ch["title"])); if !t.is_empty() { t } else { clean_sub_name(&s(&ch["agent_name"])) } });
+            sub_by_target.entry(ck_tid).or_insert((cid.to_string(), nm));
+            cands.retain(|c| c["id"].as_i64() != Some(ck_tid));
+        }
+    }
+    let ts_now = crate::db::now();
     let prompts: Vec<Value> = slice.iter().enumerate().map(|(pos, &i)| {
         let (p, tr) = (&ps[i], &trs[pos]);
         let tasks: Vec<Value> = p.derived.iter().filter_map(|&ti| sc.derived.get(ti)).map(|t| {
-            let (tid, st) = (t["id"].as_i64().unwrap_or(0), s(&t["status"]));
-            let unread = st == "done" && t["reviewed_at"].as_i64().unwrap_or(0) == 0 && !s(&t["outcome"]).trim().is_empty();
+            let (tid, mut st) = (t["id"].as_i64().unwrap_or(0), s(&t["status"]));
             let (sid, snm) = sub_by_target.get(&tid).cloned().unwrap_or_default();
+            if !sid.is_empty() && matches!(st.as_str(), "open" | "queued" | "idle") { st = "working".into(); }
+            else if st == "working" && sid.is_empty() && s(&t["mode"]) == "checklist" && !hive.has_active_checklist_subagent(tid, ts_now) && (hive.is_pure_lead_agent(t["agent_id"].as_i64().unwrap_or(0)) || s(&t["agent_status"]) != "working") { st = "open".into(); }
+            let unread = st == "done" && t["reviewed_at"].as_i64().unwrap_or(0) == 0 && !s(&t["outcome"]).trim().is_empty();
             json!({"id": tid, "title": s(&t["title"]), "status": st, "updated": norm_ts(t["updated"].as_i64().unwrap_or_else(|| task_ts(t))), "unread": unread, "active_subagent_id": sid, "active_subagent_name": snm})
         }).collect();
+        let active_ucnt = tr.sub_map.values().filter(|v| norm_sub_st(&s(&v["status"])) == "working").count();
         let (scnt, ucnt, tcnt, tdur) = (tr.steps.len(), tr.sub_ord.len(), tr.thinking.len(), tr.thinking.iter().map(|(_, _, d)| *d).sum::<i64>());
-        json!({"id": p.id, "at": p.at, "text": p.text, "who": p.who, "sender_name": p.sender_name, "sender_project": p.sender_project, "sender_task_id": p.sender_task_id, "followup_task_id": p.followup_task_id, "followup_task_title": p.followup_task_title, "attachments": p.attachments, "tasks": tasks, "replies": [], "trace_summary": {"steps": scnt, "subagents": ucnt, "thinking": tcnt, "thinking_duration_ms": tdur, "has_trace": scnt + ucnt + tcnt > 0}})
+        json!({"id": p.id, "at": p.at, "text": p.text, "who": p.who, "sender_name": p.sender_name, "sender_project": p.sender_project, "sender_task_id": p.sender_task_id, "followup_task_id": p.followup_task_id, "followup_task_title": p.followup_task_title, "attachments": p.attachments, "tasks": tasks, "replies": [], "trace_summary": {"steps": scnt, "subagents": ucnt, "active_subagents": active_ucnt, "thinking": tcnt, "thinking_duration_ms": tdur, "has_trace": scnt + ucnt + tcnt > 0}})
     }).collect();
     json!({"project": sc.project, "task_id": sc.task_id, "lead_agent_id": sc.lead_agent_id, "total_prompts": total_prompts, "has_more": has_more, "next_before_at": next_before_at, "prompts": prompts})
 }
@@ -1168,6 +1206,31 @@ mod timeline_perf_and_sender_tests {
         assert_eq!(s(&prompts[0]["text"]), "Ship v2 onboarding flow");
         let attached: Vec<i64> = prompts[0]["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_i64()).collect();
         assert!(attached.contains(&t_a) && attached.contains(&t_b), "derived tasks must attach under preceding real owner prompt: {attached:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn external_agent_handoff_renders_as_handoff_not_owner() {
+        let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("hive-tl-ext-handoff-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let (ts, tok) = (crate::db::now(), "t".repeat(48));
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','AlphaLead','working',?,?)", args!(ts, ts));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha','Alpha session','Real owner request','[\"mac\"]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('alpha','Alpha','active',?,?,?)", args!(aid, tid, ts));
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','External agent claude sends on the owner''s behalf: Message Hive task #42: Please verify staging build')", args!(ts + 1000, aid, tid));
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Direct owner follow up')", args!(ts + 2000, aid, tid));
+        let res = handle_project_timeline(&hive, "alpha", &Req { method: "GET".into(), path: "/api/projects/alpha/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(res.status, 200);
+        let prompts = serde_json::from_slice::<Value>(&res.body).unwrap()["prompts"].as_array().unwrap().clone();
+        let ext = prompts.iter().find(|p| s(&p["text"]).contains("Please verify staging build")).expect("handoff prompt present");
+        assert_eq!(s(&ext["who"]), "handoff", "external agent message must be attributed as handoff, not owner: {ext:?}");
+        assert_eq!(s(&ext["sender_name"]), "claude");
+        assert!(!s(&ext["text"]).contains("Message Hive task #42:"), "internal prefix stripped from body");
+        assert!(prompts.iter().any(|p| s(&p["who"]) == "owner" && s(&p["text"]).contains("Direct owner follow up")));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

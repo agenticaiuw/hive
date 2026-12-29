@@ -201,6 +201,10 @@ pub(crate) const POST_ALTER_MIGRATIONS: &[&str] = &[
     "alter table rules add column status text default 'active'",
     "alter table rules add column dry_run_json text default ''",
     "create index if not exists rules_status_scope on rules(status, active, scope)",
+    "create index if not exists requests_subagent_parent on requests(coalesce(nullif(cast(json_extract(context,'$.parent_task_id') as integer),0), cast(json_extract(context,'$.monitor_task') as integer), 0), id) where length(context)<=32768 and (instr(context,'parent_task_id')>0 or instr(context,'monitor_task')>0)",
+    "create index if not exists log_agent_at_who on log(agent_id, at desc, who, id desc)",
+    "create index if not exists log_task_at_who on log(task_id, at desc, who, id desc)",
+    "create index if not exists log_req_at_who on log(request_id, at desc, who, id desc)",
 ];
 
 impl Db {
@@ -969,5 +973,37 @@ mod tests {
         assert_eq!(db2.get("select project from requests where id=40", &[]).unwrap()["project"].as_str(), Some("alpha-app"));
         drop(db2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_and_triage_hot_queries_use_indexes_not_table_scans() {
+        let db = Db::open(":memory:");
+        for idx in ["requests_project_at", "requests_subagent_parent", "log_agent_at_who", "log_task_at_who", "log_req_at_who", "rules_status_scope"] {
+            assert!(db.get("select 1 from sqlite_master where type='index' and name=?", args!(idx)).is_some(), "missing index {idx}");
+        }
+        let plan_of = |sql: &str| -> String {
+            db.all(&format!("EXPLAIN QUERY PLAN {sql}"), &[])
+                .into_iter()
+                .map(|r| r["detail"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let p_empty_req = plan_of("select id from requests where (project is null or project='') and status!='dropped' and length(context)<=32768 and (instr(coalesce(context,''),'project')>0 or instr(coalesce(context,''),'folder')>0)");
+        assert!(p_empty_req.contains("USING INDEX requests_project_at") && !p_empty_req.contains("SCAN requests"), "expected indexed empty-project requests query, got: {p_empty_req}");
+
+        let p_child_sub = plan_of("select t.id from requests r join tasks t on t.request_id=r.id left join agents a on a.id=t.agent_id where length(r.context)<=32768 and (instr(r.context,'parent_task_id')>0 or instr(r.context,'monitor_task')>0) and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in (1,2,3) and t.status!='dropped' order by t.id desc limit 400");
+        assert!(p_child_sub.contains("USING INDEX requests_subagent_parent") && p_child_sub.contains("USING INDEX tasks_request") && !p_child_sub.contains("SCAN t") && !p_child_sub.contains("SCAN r"), "expected indexed child_subs join, got: {p_child_sub}");
+
+        let p_trace_aid = plan_of("select id from log where agent_id in (1,2) and who in ('thinking','subagent','tool','tool-item') and at>=1700000000000 order by id desc limit 1200");
+        assert!(p_trace_aid.contains("USING COVERING INDEX log_agent_at_who") && !p_trace_aid.contains("SCAN log"), "expected covering index on log(agent_id,at,who,id), got: {p_trace_aid}");
+
+        let p_trace_tid = plan_of("select id from log where task_id in (1,2) and who in ('thinking','subagent','tool','tool-item') and at>=1700000000000 order by id desc limit 1200");
+        assert!(p_trace_tid.contains("USING COVERING INDEX log_task_at_who") && !p_trace_tid.contains("SCAN log"), "expected covering index on log(task_id,at,who,id), got: {p_trace_tid}");
+
+        let p_trace_rid = plan_of("select id from log where request_id in (1,2) and who in ('thinking','subagent','tool','tool-item') and at>=1700000000000 order by id desc limit 1200");
+        assert!(p_trace_rid.contains("USING COVERING INDEX log_req_at_who") && !p_trace_rid.contains("SCAN log"), "expected covering index on log(request_id,at,who,id), got: {p_trace_rid}");
+
+        let p_prop = plan_of("select count(*) from rules where active=0 and status='proposed' and coalesce(archived_at,0)=0 and coalesce(code,'')=''");
+        assert!(p_prop.contains("USING INDEX rules_status_scope") && !p_prop.contains("SCAN rules"), "expected indexed proposed rules count, got: {p_prop}");
     }
 }

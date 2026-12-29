@@ -528,3 +528,124 @@ fn project_unread_done_count_stays_consistent_with_primary_session_and_exposes_a
     assert_eq!((proj2["unread_done_count"].as_i64(), proj2["done_count"].as_i64()), (Some(1), Some(2)));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn state_skips_triage_recompute_on_unrelated_bumps_caps_dashboard_done_outcomes_and_flips_done_immediately() {
+    let dir = std::env::temp_dir().join(format!("hive-st-perf-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("hive.db");
+    let hive = Hive::new(crate::db::Db::open(&db_path.to_string_lossy()), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), "http://127.0.0.1:8790".into());
+    let (tok, ts) = ("p".repeat(48), now());
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    hive.db.run("insert into rules(text,quote,scope,at,active,status) values('Always verify desktop build before deploy','q','',?,1,'active'),('Always verify desktop builds before deploy','q','',?,1,'active')", args!(ts, ts + 1));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','PerfLead','working',?,?)", args!(ts, ts));
+    let long_out = "Verified end-to-end staging metrics and captured before/after screenshots. ".repeat(30);
+    let t_done = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated,completed_at,reviewed_at) values(0,'perf-proj','Long read done','q','[]','normal','done',?,'checklist',?,?,?,?,?)", args!(aid, long_out.as_str(), ts, ts, ts, ts));
+    let t_unread = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated,completed_at,reviewed_at) values(0,'perf-proj','Long unread done','q','[]','normal','done',?,'checklist',?,?,?,?,0)", args!(aid, long_out.as_str(), ts, ts, ts));
+    let t_work = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'perf-proj','Active work','q','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
+    let call = |dash: bool| -> Value {
+        let mut q = HashMap::new();
+        if dash { q.insert("view".into(), "dashboard".into()); }
+        let res = handle_state(&hive, &Req { method: "GET".into(), path: "/api/state".into(), query: q, headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(res.status, 200);
+        serde_json::from_slice(&res.body).unwrap()
+    };
+    let c0 = crate::db::rule_triage::triage_compute_count_for_test();
+    let v1 = call(true);
+    let c1 = crate::db::rule_triage::triage_compute_count_for_test();
+    assert!(c1 > c0 && v1["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 1);
+    // Dashboard view caps long already-reviewed done outcomes to 320 chars (`outcome_complete=false`),
+    // while keeping unread done outcomes inline up to 4096 chars (`outcome_complete=true`) for instant open.
+    let d_row = v1["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_done)).unwrap();
+    let u_row = v1["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_unread)).unwrap();
+    assert!(s(&d_row["outcome"]).chars().count() <= DASH_DONE_OUTCOME_CAP + 4 && d_row["outcome_complete"] == false);
+    assert_eq!((u_row["outcome_complete"].as_bool(), s(&u_row["outcome"]) == long_out), (Some(true), true));
+    let v_full = call(false);
+    let f_row = v_full["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_done)).unwrap();
+    assert_eq!(f_row["outcome_complete"], json!(true));
+    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(), c1, "cached triage must not recompute across dashboard/full /api/state");
+    // Unrelated task completion + hive.bump() immediately flips status='done' in /api/state WITHOUT re-running rule_triage clustering!
+    hive.db.run("update tasks set status='done', outcome='Completed cleanly', completed_at=?, updated=? where id=?", args!(ts + 50, ts + 50, t_work));
+    hive.bump();
+    let v2 = call(true);
+    let w_row = v2["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_work)).unwrap();
+    assert_eq!((w_row["status"].as_str(), w_row["outcome_complete"].as_bool()), (Some("done"), Some(true)));
+    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(), c1, "unrelated task/log hive.bump() must NEVER re-run rule_triage clustering");
+    // Mutating a rule invalidates the triage fingerprint and recomputes accurately.
+    hive.db.run("insert into rules(text,quote,scope,at,active,status) values('Prefer dark glass panels for modal sheets','q','',?,1,'active'),('Prefer dark glass panels for modal sheet','q','',?,1,'active')", args!(ts + 60, ts + 61));
+    hive.bump();
+    let v3 = call(true);
+    assert!(crate::db::rule_triage::triage_compute_count_for_test() > c1 && v3["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn handoff_target_task_and_cross_project_routing_deliver_as_agent_and_never_bounce_to_caller() {
+    let dir = std::env::temp_dir().join(format!("hive-handoff-iso-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), "http://127.0.0.1:8790".into());
+    let (tok, ts) = ("t".repeat(48), now());
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let call = |method: &str, path: &str, body: Value| -> (u16, Value) {
+        let res = crate::api::handle(&hive, Req {
+            method: method.into(), path: path.into(), query: HashMap::new(),
+            headers: [("authorization".into(), format!("Bearer {tok}"))].into(),
+            body: serde_json::to_vec(&body).unwrap(), peer: "127.0.0.1".into(),
+        });
+        (res.status, serde_json::from_slice(&res.body).unwrap_or(Value::Null))
+    };
+
+    // Caller external session owns project `proj-a`; target session owns project `proj-b`.
+    let caller_aid = hive.db.run("insert into agents(task_id,kind,role,name,thread,status,at,updated) values(0,'claude','external','antigravity:caller-1','caller-1','working',?,?)", args!(ts, ts));
+    let caller_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'proj-a','Caller Root','Caller work','[\"mac\"]','normal','working',?,'external',?,?)", args!(caller_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(caller_tid, caller_aid));
+    hive.db.run("insert into projects(slug,title,status,path,lead_agent_id,lead_task_id,updated) values('proj-a','Proj A','active','/tmp/proj-a',?,?,?)", args!(caller_aid, caller_tid, ts));
+
+    let target_aid = hive.db.run("insert into agents(task_id,kind,role,name,thread,status,at,updated) values(0,'claude','external','antigravity:target-2','target-2','idle',?,?)", args!(ts, ts));
+    let target_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'proj-b','Target Root','Target work','[\"mac\"]','normal','working',?,'external',?,?)", args!(target_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(target_tid, target_aid));
+    hive.db.run("insert into projects(slug,title,status,path,lead_agent_id,lead_task_id,updated) values('proj-b','Proj B','active','/tmp/proj-b',?,?,?)", args!(target_aid, target_tid, ts));
+
+    // 1. Direct POST /api/tasks/<target_tid>/message with sender="agent" logs who="agent" (NEVER "owner") and delivers to target inbox only.
+    let (st1, _) = call("POST", &format!("/api/tasks/{target_tid}/message"), json!({"text": "[from antigravity:caller-1]: Verify build", "sender": "agent"}));
+    assert_eq!(st1, 200);
+    assert!(hive.db.get("select 1 from log where task_id=? and who='agent' and instr(text,'Verify build')>0", args!(target_tid)).is_some());
+    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and instr(text,'Verify build')>0", args!(target_tid)).is_none());
+    assert!(hive.db.get("select 1 from messages where to_task=? and instr(text,'From agent about task')>0", args!(target_tid)).is_some());
+    assert!(hive.db.get("select 1 from messages where to_task=?", args!(caller_tid)).is_none());
+
+    // 2. Legacy POST /api/requests with explicit target_task delivers directly to target_tid as who="agent", NEVER bouncing back to caller's proj-a task!
+    let (st2, r2) = call("POST", "/api/requests", json!({
+        "text": "External agent antigravity:caller-1 sends on the owner's behalf: Check typography",
+        "node": "mac",
+        "context": {"folder": "/tmp/proj-a", "external_agent": "antigravity:caller-1", "target_task": target_tid, "handoff": {"goal": "Check typography"}}
+    }));
+    assert_eq!((st2, r2["task_id"].as_i64()), (200, Some(target_tid)));
+    assert!(hive.db.get("select 1 from log where task_id=? and who='agent' and instr(text,'Check typography')>0", args!(target_tid)).is_some());
+    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and instr(text,'Check typography')>0", args!(target_tid)).is_none());
+    assert!(hive.db.get("select 1 from log where task_id=? and instr(text,'Check typography')>0", args!(caller_tid)).is_none());
+    assert!(hive.db.get("select 1 from messages where to_task=?", args!(caller_tid)).is_none());
+
+    // 3. Cross-project POST /api/requests with project="proj-b" routes to proj-b's Lead as who="agent" even if caller's folder is passed.
+    let (st3, r3) = call("POST", "/api/requests", json!({
+        "text": "External agent antigravity:caller-1 sends on the owner's behalf: Run export",
+        "node": "mac",
+        "context": {"folder": "/tmp/proj-a", "project": "proj-b", "external_agent": "antigravity:caller-1", "caller_session": "antigravity:caller-1"}
+    }));
+    assert_eq!((st3, r3["task_id"].as_i64()), (200, Some(target_tid)));
+    assert!(hive.db.get("select 1 from log where task_id=? and who='agent' and instr(text,'Run export')>0", args!(target_tid)).is_some());
+    assert!(hive.db.get("select 1 from messages where to_task=?", args!(caller_tid)).is_none());
+
+    // 4. Same-project external handoff without target_task NEVER bounces back into caller's own session inbox.
+    let (st4, r4) = call("POST", "/api/requests", json!({
+        "text": "External agent antigravity:caller-1 sends on the owner's behalf: Delegate check",
+        "node": "mac",
+        "context": {"folder": "/tmp/proj-a", "project": "proj-a", "external_agent": "antigravity:caller-1", "caller_session": "antigravity:caller-1"}
+    }));
+    assert_eq!(st4, 200);
+    assert_ne!(r4["task_id"].as_i64(), Some(caller_tid), "external handoff must never bounce back into caller session");
+    assert!(hive.db.get("select 1 from messages where to_task=?", args!(caller_tid)).is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}

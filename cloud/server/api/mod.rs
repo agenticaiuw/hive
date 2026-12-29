@@ -452,30 +452,48 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":req_rules(node)}));
             }
             crate::db::catchup_view::clear_draft(hive, "chat:new");
-            let folder = s(&c["folder"]);
+            let mut folder = s(&c["folder"]);
             if !folder.trim().is_empty() { crate::db::catchup_view::clear_draft(hive, &format!("folder:{}", folder.trim())); }
-            let proj = ops::resolve_project(hive, &folder, &s(&c["project"]));
-            let canon_proj = crate::hive::project_lead::canonical_project_slug(hive, &proj);
-            let (rid, tid) = if crate::hive::project_lead::is_named_project(&canon_proj) {
-                let target_lead = crate::hive::project_lead::resolve_project_lead(hive, &canon_proj)
-                    .map(|(_, lt)| lt)
-                    .filter(|&lt| lt > 0)
-                    .filter(|&lt| !hive.db.get("select mode, status, coalesce(needs_is_error,0) as e from tasks where id=?", args!(lt)).is_some_and(|r| s(&r["mode"]) == "checklist" && s(&r["status"]) == "needs" && r["e"].as_i64().unwrap_or(0) == 0));
+            let (ext_sender, caller_sess, explicit_proj, explicit_tid) = (s(&c["external_agent"]), s(&c["caller_session"]), s(&c["project"]), c["target_task"].as_i64().unwrap_or(0));
+            let is_ext_handoff = !ext_sender.trim().is_empty() || !caller_sess.trim().is_empty() || !c["handoff"].is_null();
+            let msg_from = if is_ext_handoff { "agent" } else { "owner" };
+            let caller_aid: i64 = [caller_sess.as_str(), ext_sender.as_str()].into_iter().map(str::trim).filter(|v| !v.is_empty()).find_map(|raw| {
+                let th = raw.split_once(':').map(|(_, r)| r).unwrap_or(raw);
+                hive.db.get("select id from agents where name=? or (thread!='' and thread=?) order by id desc limit 1", args!(raw, th)).and_then(|r| r["id"].as_i64()).filter(|&n| n > 0)
+            }).unwrap_or(0);
+            let (rid, tid) = if explicit_tid > 0 {
+                let Some(trow) = hive.db.get("select id, coalesce(project,'') as project from tasks where id=?", args!(explicit_tid)) else {
+                    return Res::err(404, &format!("There is no such task #{explicit_tid}."));
+                };
+                let tproj = crate::hive::project_lead::canonical_project_slug(hive, &s(&trow["project"]));
+                let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply,project) values(?,?,'',?,?,'direct','',?)", args!(now(), if node.trim().is_empty() { "direct".to_string() } else { node.clone() }, text.trim(), c.clone(), tproj));
+                let _ = hive.message_task(explicit_tid, rid, text.trim(), msg_from);
+                (rid, explicit_tid)
+            } else {
+                let proj = ops::resolve_project(hive, &folder, &explicit_proj);
+                let canon_proj = crate::hive::project_lead::canonical_project_slug(hive, &proj);
+                if !explicit_proj.trim().is_empty() && !folder.trim().is_empty() {
+                    let fp = ops::resolve_project(hive, &folder, "");
+                    if !fp.is_empty() && !fp.eq_ignore_ascii_case(&canon_proj) {
+                        folder = hive.db.get("select coalesce(path,'') as p from projects where lower(slug)=lower(?) limit 1", args!(canon_proj.as_str())).map(|r| s(&r["p"])).unwrap_or_default();
+                    }
+                }
+                let target_lead = crate::hive::project_lead::is_named_project(&canon_proj).then(|| {
+                    crate::hive::project_lead::resolve_project_lead(hive, &canon_proj)
+                        .filter(|&(la, lt)| lt > 0 && (!is_ext_handoff || caller_aid <= 0 || la != caller_aid))
+                        .map(|(_, lt)| lt)
+                        .filter(|&lt| !hive.db.get("select mode, status, coalesce(needs_is_error,0) as e from tasks where id=?", args!(lt)).is_some_and(|r| s(&r["mode"]) == "checklist" && s(&r["status"]) == "needs" && r["e"].as_i64().unwrap_or(0) == 0))
+                }).flatten();
                 if let Some(lead_tid) = target_lead {
                     let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply,project) values(?,?,'',?,?,'direct','',?)", args!(now(), if node.trim().is_empty() { "direct".to_string() } else { node.clone() }, text.trim(), c.clone(), canon_proj.clone()));
-                    crate::db::embeddings::index_owner_request(&hive.db, rid, &node, &canon_proj, text.trim());
-                    let _ = hive.message_task(lead_tid, rid, text.trim(), "owner");
+                    if !is_ext_handoff { crate::db::embeddings::index_owner_request(&hive.db, rid, &node, &canon_proj, text.trim()); }
+                    let _ = hive.message_task(lead_tid, rid, text.trim(), msg_from);
                     (rid, lead_tid)
                 } else {
                     match hive.start_direct_session(&json!({"prompt": text.trim(), "node": if node.trim().is_empty() { "direct" } else { node.as_str() }, "folder": folder, "project": proj, "provider": s(&c["provider"]), "model": s(&c["model"]), "effort": s(&c["effort"])})) {
                         Ok(sess) => (sess["request_id"].as_i64().unwrap_or(0), sess["id"].as_i64().unwrap_or(0)),
                         Err(e) => return Res::err(400, &e),
                     }
-                }
-            } else {
-                match hive.start_direct_session(&json!({"prompt": text.trim(), "node": if node.trim().is_empty() { "direct" } else { node.as_str() }, "folder": folder, "project": proj, "provider": s(&c["provider"]), "model": s(&c["model"]), "effort": s(&c["effort"])})) {
-                    Ok(sess) => (sess["request_id"].as_i64().unwrap_or(0), sess["id"].as_i64().unwrap_or(0)),
-                    Err(e) => return Res::err(400, &e),
                 }
             };
             let tasks = hive.db.all("select id,title,quote,status from tasks where id=?1 or request_id=?2", args!(tid, rid));
@@ -796,6 +814,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 "hive" => "hive",
                 "system" => "system",
                 "handoff" => "handoff",
+                "agent" => "agent",
                 _ => "owner",
             };
             let fu_id = b["follows_up_task_id"].as_i64().unwrap_or(0);

@@ -47,6 +47,7 @@ pub(super) fn dirty_file_count(folder: &str) -> usize {
 }
 pub mod hook_state;
 mod approvals;
+mod live_sync;
 mod post_edit;
 mod retention;
 pub mod read_set;
@@ -261,7 +262,7 @@ pub mod hook {
     pub(super) struct SeenCache { path: Option<PathBuf>, list: Vec<String>, dirty: bool }
     impl SeenCache {
         pub(super) fn load(path: Option<&Path>) -> Self { Self { path: path.map(PathBuf::from), list: path.and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(), dirty: false } }
-        fn has(&self, key: &str) -> bool { self.path.is_some() && self.list.iter().any(|k| k == key) }
+        pub(super) fn has(&self, key: &str) -> bool { self.path.is_some() && self.list.iter().any(|k| k == key) }
         pub(super) fn mark_once(&mut self, key: &str) -> bool {
             if self.path.is_none() { return false; }
             if self.list.iter().any(|k| k == key) { return true; }
@@ -278,7 +279,7 @@ pub mod hook {
             let pre = format!("initrules:{session}=");
             self.list.iter().rev().find_map(|k| k.strip_prefix(&pre)).map(|v| v.split(',').filter_map(|s| s.parse::<i64>().ok()).collect()).unwrap_or_default()
         }
-        fn key_repeated(&mut self, prefix: &str, val: &str) -> bool {
+        pub(super) fn key_repeated(&mut self, prefix: &str, val: &str) -> bool {
             if self.path.is_none() { return false; }
             let entry = format!("{prefix}{val}");
             if self.list.iter().any(|k| k == &entry) { return true; }
@@ -571,6 +572,10 @@ pub mod hook {
                             let consumed = hive("GET", &inbox_url(session, true, rt_ctx, ""), None).ok().map(|c| inbox_texts(&c)).unwrap_or_default();
                             let delivered = if consumed.is_empty() { msgs } else { consumed };
                             hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &delivered);
+                            if primary && hdr.starts_with("Live message from the owner") {
+                                let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
+                                super::live_sync::flush_agy_reply_mid_turn(session, &mut seen, hive, ot.as_array().map(Vec::as_slice).unwrap_or(&[]), super::detect_agy_latest_reply(raw_sid).or_else(|| super::detect_agy_latest_reply(session)));
+                            }
                             return Some(deny_pretool(true, format!("{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                         }
                     }
@@ -686,6 +691,12 @@ pub mod hook {
                 if let Some(rat) = hive_protocol::rules::rationale::build_file_rationale(Path::new(&folder), target, bcs.as_array().map(Vec::as_slice).unwrap_or(&[])) { notes.push(rat); }
             }
             notes.extend(super::read_set::on_pre_tool(&rs_path, session, &folder, e, true));
+            if !delegated && primary && !session.is_empty() && super::live_sync::classify_lead_step(&base_t, target, &folder, cmd_s).is_some() && super::live_sync::lead_heartbeat_due(&state_path, session, super::live_sync::LEAD_HEARTBEAT_SECS) {
+                let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
+                let open_slice = ot.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                super::live_sync::emit_lead_step_heartbeat(&state_path, session, open_slice, (&base_t, target, &folder, cmd_s), super::live_sync::LEAD_HEARTBEAT_SECS, hive);
+                if agy { super::live_sync::flush_agy_reply_mid_turn(session, &mut seen, hive, open_slice, super::detect_agy_latest_reply(raw_sid).or_else(|| super::detect_agy_latest_reply(session))); }
+            }
             return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
         }
 
@@ -900,7 +911,10 @@ pub mod hook {
             if let Some(rc) = hook_state::observe_prompt_rule_cue(&state_path, session, prompt) { out += &format!("{rc}\n"); }
             if reachable {
                 hook_state::record_prompt(&state_path, session, prompt); hook_state::set_flag_val(&state_path, session, "acted", false); hook_state::set_flag_val(&state_path, session, "paused_needs", false);
-                if env_sid.is_none() { for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } } }
+                if env_sid.is_none() {
+                    if agy { super::live_sync::flush_agy_reply_mid_turn(session, &mut seen, hive, &tasks, super::detect_agy_latest_reply(raw_sid).or_else(|| super::detect_agy_latest_reply(session))); }
+                    for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } }
+                }
                 if session.is_empty() || !seen.key_repeated(&format!("opentasks:{session}="), &hook_state::tasks_list_sig(&tasks)) { append_open_tasks(&mut out, &tasks); }
                 if let Some(w) = hook_state::uncovered_working_warning(&state_path, session, &tasks, prompt) { out += &format!("{w}\n"); }
                 let need_bp = session.is_empty() || !seen.mark_once(&format!("boilerplate:{session}"));

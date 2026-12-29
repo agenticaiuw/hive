@@ -131,3 +131,60 @@ fn core_vs_personal_rule_separation_gates_personal_worktree_and_utc_rules_by_act
     assert!(wt_err_with_rule.contains("Blocked command by compiled rule") && wt_err_with_rule.contains("git worktree"), "expected compiled cmd_guard block: {wt_err_with_rule}");
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn cross_project_wildcard_footprints_never_auto_wire_unrelated_projects_while_same_project_and_global_tags_serialize() {
+    for tag in ["gpu:colab", "colab:a100", "deploy:prod", "lock:db", "device:mac", "phone:iphone", "mac:studio", "vm:builder", "browser:safari"] {
+        assert!(Hive::is_global_resource_footprint(tag), "expected global resource tag: {tag}");
+        assert!(!Hive::footprints_overlap("**", tag) && !Hive::footprints_overlap("*", tag) && !Hive::footprints_overlap(".", tag), "wildcard must never overlap global tag {tag}");
+    }
+    for local in ["**", "*", ".", "./", "/tmp/proj-a/**", "src/app.rs", "gpu:.", "deploy:/etc"] {
+        assert!(!Hive::is_global_resource_footprint(local), "expected local footprint: {local}");
+    }
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let mk_sess = |proj: &str, folder: &str, name: &str, prompt: &str| -> (i64, i64) {
+        let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','',?,?,'direct','')", args!(prompt, json!({"project": proj, "folder": folder}).to_string()));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker',?,'working',1,1)", args!(name));
+        let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,?,?,?,'[\"vm\"]','working',?,'direct',1,1)", args!(req, proj, name, prompt, aid));
+        hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+        (aid, root)
+    };
+    let (aid_b, root_b) = mk_sess("proj-b", "/tmp/proj-b", "Worker B", "Deploy prod and edit src/app.rs and run gpu colab");
+    let (aid_a, root_a) = mk_sess("proj-a", "/tmp/proj-a", "Worker A", "Audit proj-a repo, edit local files, and run colab eval");
+    let (aid_a2, root_a2) = mk_sess("proj-a", "/tmp/proj-a", "Worker A2", "Refactor proj-a core module");
+    let (aid_empty, root_empty) = mk_sess("", "/tmp", "Worker Empty", "Scratch audit");
+
+    // Project B has active tasks holding BOTH local file writes AND explicit global tags (`deploy:proj-b`, `device:mac`, `gpu:colab`).
+    let b_add: serde_json::Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [
+        {"title": "Deploy proj-b", "quote": "Deploy prod", "writes": ["src/app.rs", "deploy:proj-b", "device:mac"]},
+        {"title": "Train on colab", "quote": "run gpu colab", "writes": ["gpu:colab"]}
+    ]}), aid_b, root_b).unwrap())).unwrap();
+    let b_gpu_tid = b_add["tasks"][1]["id"].as_i64().unwrap();
+
+    // Project A passing `reads: ["/tmp/proj-a/**"]` (plus "*", "./") normalizes to "**" and MUST have ZERO cross-project depends_on!
+    let a_scan: serde_json::Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({
+        "title": "Audit proj-a repo", "quote": "Audit proj-a repo",
+        "reads": ["/tmp/proj-a/**", "*", "./"]
+    }), aid_a, root_a).unwrap())).unwrap();
+    assert_eq!((s(&a_scan["tasks"][0]["status"]).as_str(), a_scan["tasks"][0].get("auto_depends_on"), a_scan["tasks"][0].get("depends_on")), ("working", None, None), "cross-project wildcard leak: {a_scan}");
+
+    // Empty project / ephemeral `/tmp` parent folder NEVER wildcard-matches proj-a or proj-b!
+    let emp_scan: serde_json::Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({
+        "title": "Scratch audit", "quote": "Scratch audit", "reads": ["**"]
+    }), aid_empty, root_empty).unwrap())).unwrap();
+    assert_eq!((s(&emp_scan["tasks"][0]["status"]).as_str(), emp_scan["tasks"][0].get("auto_depends_on")), ("working", None), "empty/ephemeral scope leak: {emp_scan}");
+
+    // Same-project overlap STILL serializes (`proj-a` writer overlaps `proj-a` reader with normalized "**").
+    let a_scan_tid = a_scan["tasks"][0]["id"].as_i64().unwrap();
+    let a2_write: serde_json::Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({
+        "title": "Refactor proj-a core module", "quote": "Refactor proj-a core module",
+        "writes": ["/tmp/proj-a/src/core.rs"]
+    }), aid_a2, root_a2).unwrap())).unwrap();
+    assert_eq!((s(&a2_write["tasks"][0]["status"]).as_str(), &a2_write["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([a_scan_tid])));
+
+    // Explicit cross-project global resource tag `gpu:colab` STILL serializes onto `b_gpu_tid`!
+    let a_gpu: serde_json::Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({
+        "title": "Run colab eval", "quote": "run colab eval", "writes": ["gpu:colab"]
+    }), aid_a, root_a).unwrap())).unwrap();
+    assert_eq!((s(&a_gpu["tasks"][0]["status"]).as_str(), &a_gpu["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([b_gpu_tid])));
+}

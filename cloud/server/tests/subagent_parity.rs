@@ -226,3 +226,104 @@ fn cycle_guard_and_running_subagent_dep_guard_prevent_deadlocks() {
     assert_eq!((dr["status"].as_str(), dr["d"].as_i64(), dr["aid"].as_i64().unwrap_or(0) > 0), (Some("working"), Some(0), true), "{dr}");
     assert!(!dr["p"].as_str().unwrap_or("").to_ascii_lowercase().starts_with("waiting"), "{dr}");
 }
+
+#[test]
+fn legacy_working_subagent_with_open_checklist_self_heals_across_state_timeline_vitals_and_tick() {
+    let (h, tok, _t) = setup("legacy-heal");
+    let ts = db::now();
+    let rid = h.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Edit and master launch demo video',?,'direct','')", &[json!(ts - 60_000), json!(json!({"project":"demo-launch"}).to_string())]);
+    let aid = h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','lead','DemoLead','idle',?,?)", &[json!(ts - 60_000), json!(ts)]);
+    let root = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-launch','DemoLead','Edit and master launch demo video','[\"vm\"]','normal','working',?,'direct',?,?)", &[json!(rid), json!(aid), json!(ts - 60_000), json!(ts)]);
+    h.db.run("update agents set task_id=? where id=?", &[json!(root), json!(aid)]);
+    h.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('demo-launch','Demo Launch','active',?,?,?)", &[json!(aid), json!(root), json!(ts)]);
+    let ck = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-launch','Edit and master launch demo video','Edit and master launch demo video','[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(rid), json!(aid), json!(ts - 50_000), json!(ts - 50_000)]);
+    let mk_sub = |title: &str, st: &str, ast: &str, dep: &str| {
+        let r = h.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','',?,?,'direct','')", &[json!(ts - 40_000), json!(title), json!(json!({"parent_task_id":root,"project":"demo-launch"}).to_string())]);
+        let sa = if ast.is_empty() { 0 } else { h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent',?,?,?,?)", &[json!(title), json!(ast), json!(ts - 40_000), json!(ts)]) };
+        let tid = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on_json,at,updated) values(?,'demo-launch',?,?,'[\"vm\"]','normal',?,?,'direct',?,?,?)", &[json!(r), json!(title), json!(title), json!(st), json!(sa), json!(dep), json!(ts - 40_000), json!(ts)]);
+        if sa > 0 { h.db.run("update agents set task_id=? where id=?", &[json!(tid), json!(sa)]); }
+        tid
+    };
+    let s_work = mk_sub("Ingest transcribe & build demo EDL", "working", "working", "");
+    let s_done = mk_sub("Build demo visual asset kit", "done", "done", "");
+    let s_wait = mk_sub("Assemble master & export demo", "waiting_on", "", &format!("[{s_work},{s_done}]"));
+    // Stale working log row for already-completed subagent must be overridden by authoritative DB status.
+    h.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'subagent',?)", &[json!(ts - 10_000), json!(aid), json!(root), json!(rid), json!(json!({"id":format!("task:{s_done}"),"task_id":s_done,"name":"Build demo visual asset kit","status":"working"}).to_string())]);
+    h.bump();
+
+    // 1. Read-time projection immediately fixes `/api/state` and `/api/projects/<slug>/timeline` before any tick().
+    let st_api = get(&h, &tok, "/api/state");
+    let ck_st = st_api["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(ck)).unwrap();
+    assert_eq!(ck_st["status"].as_str(), Some("working"), "state must project open checklist as working when subagent runs: {ck_st}");
+    let subs_api = get(&h, &tok, &format!("/api/tasks/{root}"))["subagents"].as_array().unwrap().clone();
+    let sub_st = |id: i64| subs_api.iter().find(|s| s["task_id"].as_i64() == Some(id)).and_then(|s| s["status"].as_str());
+    assert_eq!((sub_st(s_work), sub_st(s_done), sub_st(s_wait)), (Some("working"), Some("done"), Some("waiting_on")));
+
+    let tl = get(&h, &tok, "/api/projects/demo-launch/timeline");
+    let pr = tl["prompts"].as_array().unwrap().iter().find(|p| p["tasks"].as_array().is_some_and(|a| a.iter().any(|t| t["id"].as_i64() == Some(ck)))).expect("timeline prompt with checklist");
+    let tl_ck = pr["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(ck)).unwrap();
+    assert_eq!((tl_ck["status"].as_str(), tl_ck["active_subagent_id"].as_str(), pr["trace_summary"]["active_subagents"].as_u64()), (Some("working"), Some(s_work.to_string().as_str()), Some(1)), "timeline={pr}");
+
+    // 2. Vitals detects missing In-progress drift and closed-loop remediation persists DB heal + binding.
+    let vit = h.refresh_vitals();
+    assert_eq!((vit["subagent_parity"]["drift_agents"].as_i64(), vit["subagent_parity"]["missing_working"].as_i64()), (Some(1), Some(1)));
+    assert!(vit["alerts"].as_array().unwrap().iter().any(|a| a["id"] == "subagent_parity_drift" && a["summary"].as_str().unwrap_or("").contains("missing")), "alerts={}", vit["alerts"]);
+    h.maybe_run_closed_loop_remediation();
+    let ck_row = h.db.get("select status, coalesce(started_at,0) as sa from tasks where id=?", &[json!(ck)]).unwrap();
+    assert_eq!((ck_row["status"].as_str(), ck_row["sa"].as_i64().unwrap_or(0) > 0, h.assigned_target_tasks(s_work)), (Some("working"), true, vec![ck]));
+    assert_eq!((h.refresh_vitals()["subagent_parity"]["drift_agents"].as_i64(), h.refresh_vitals()["subagent_parity"]["missing_working"].as_i64()), (Some(0), Some(0)));
+
+    // 3. Intermediate legacy subagent completes cleanly without deadlock, wakes downstream waiting subagent, and keeps checklist working.
+    h.end_task(s_work, &json!({"done":true,"outcome":"EDL built and verified with timecodes."})).unwrap();
+    assert_eq!((st(&h, s_work).as_str(), st(&h, s_wait).as_str(), st(&h, ck).as_str()), ("done", "working", "working"));
+}
+
+#[test]
+fn spawn_subagent_autobinds_single_fails_fast_on_multiple_and_keeps_shared_pipeline_in_progress() {
+    let (h, tok, _t) = setup("autobind-pipe");
+    let (aid, root, ck1, ck2, ck3) = seed(&h, "demo-pipe");
+    let ts = db::now();
+    h.db.run("update tasks set status='done', outcome='Closed', completed_at=? where id=?", &[json!(ts), json!(ck3)]);
+    // 1. Omitting target_tasks with 2+ unbound open checklist tasks fails fast listing their IDs.
+    let (ok_amb, err_amb, _) = h.run_tool("spawn_subagent", &json!({"title":"Stage 1","prompt":"Do work","provider":"codex","model":"gpt-6.1-sol","effort":"low"}), aid, root);
+    assert!(!ok_amb && err_amb.contains(&format!("#{ck1}")) && err_amb.contains(&format!("#{ck2}")) && err_amb.contains("target_tasks"), "got: {err_amb}");
+
+    // 2. Closing ck2 leaves 1 unambiguous open checklist task (ck1): omitting target_tasks auto-binds & promotes to working.
+    h.db.run("update tasks set status='done', outcome='Closed', completed_at=? where id=?", &[json!(ts), json!(ck2)]);
+    let (ok1, raw1, _) = h.run_tool("spawn_subagent", &json!({"title":"Pipeline Stage A","prompt":"Ingest media","provider":"codex","model":"gpt-6.1-sol","effort":"low"}), aid, root);
+    assert!(ok1, "{raw1}");
+    let p1 = serde_json::from_str::<Value>(&raw1).unwrap()["task_id"].as_i64().unwrap();
+    assert_eq!((h.assigned_target_tasks(p1), st(&h, ck1).as_str()), (vec![ck1], "working"));
+    assert!(h.db.get("select coalesce(started_at,0) as sa from tasks where id=?", &[json!(ck1)]).unwrap()["sa"].as_i64().unwrap_or(0) > 0);
+
+    // 3. Parallel + downstream pipeline subagents serving that sole checklist task share ck1 seamlessly.
+    let (ok2, raw2, _) = h.run_tool("spawn_subagent", &json!({"title":"Pipeline Stage B","prompt":"Build assets","provider":"codex","model":"gpt-6.1-sol","effort":"low"}), aid, root);
+    assert!(ok2, "{raw2}");
+    let p2 = serde_json::from_str::<Value>(&raw2).unwrap()["task_id"].as_i64().unwrap();
+    let (ok3, raw3, _) = h.run_tool("spawn_subagent", &json!({"title":"Pipeline Stage C","prompt":"Assemble final","provider":"codex","model":"gpt-6.1-sol","effort":"low","depends_on":[p1,p2]}), aid, root);
+    assert!(ok3, "{raw3}");
+    let p3 = serde_json::from_str::<Value>(&raw3).unwrap()["task_id"].as_i64().unwrap();
+    assert_eq!((h.assigned_target_tasks(p2), h.assigned_target_tasks(p3), st(&h, p3).as_str()), (vec![ck1], vec![ck1], "waiting_on"));
+
+    // Yielded Lead (a.status='idle') still shows ck1 as working in Prompt Timeline.
+    h.db.run("update agents set status='idle' where id=?", &[json!(aid)]); h.bump();
+    let tl = get(&h, &tok, "/api/projects/demo-pipe/timeline");
+    let tl_st = tl["prompts"].as_array().unwrap().iter().flat_map(|p| p["tasks"].as_array().into_iter().flatten()).find(|t| t["id"].as_i64() == Some(ck1)).unwrap()["status"].as_str().unwrap().to_string();
+    assert_eq!(tl_st, "working");
+
+    // Stage A finishes -> excused from closing ck1; ck1 stays working because Stage B runs.
+    h.end_task(p1, &json!({"done":true,"outcome":"Stage A output saved."})).unwrap();
+    assert_eq!((st(&h, p1).as_str(), st(&h, ck1).as_str()), ("done", "working"));
+    // Pausing Stage B leaves 0 active subagents -> ck1 demotes cleanly to open; resuming promotes back to working.
+    h.pause_task(p2).unwrap(); assert_eq!(st(&h, ck1).as_str(), "open");
+    h.resume_task(p2).unwrap(); assert_eq!(st(&h, ck1).as_str(), "working");
+    // Stage B finishes -> wakes Stage C, keeps ck1 working.
+    h.end_task(p2, &json!({"done":true,"outcome":"Stage B assets saved."})).unwrap();
+    assert_eq!((st(&h, p3).as_str(), st(&h, ck1).as_str()), ("working", "working"));
+    // Final Stage C cannot close without closing ck1 first.
+    assert!(h.end_task(p3, &json!({"done":true,"outcome":"All done."})).is_err());
+    let p3_aid = h.db.get("select agent_id from tasks where id=?", &[json!(p3)]).unwrap()["agent_id"].as_i64().unwrap();
+    assert!(h.run_tool("end_tasks", &json!({"task":ck1,"done":true,"outcome":"Final deliverable assembled and verified."}), p3_aid, p3).0);
+    h.end_task(p3, &json!({"done":true,"outcome":"Final stage complete."})).unwrap();
+    assert_eq!((st(&h, ck1).as_str(), st(&h, p3).as_str()), ("done", "done"));
+}

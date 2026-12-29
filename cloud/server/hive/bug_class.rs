@@ -358,7 +358,7 @@ impl Hive {
     pub(crate) fn stamp_http_end_mcp_schema(payload: &mut Value, headers: &std::collections::HashMap<String, String>) {
         let Some(m) = payload.as_object_mut() else { return };
         m.insert("_http_end_api".into(), json!(true));
-        let Some(hdr) = headers.get("x-hive-mcp-schema").map(|v| v.trim()).filter(|v| !v.is_empty()) else { return };
+        let Some(hdr) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-hive-mcp-schema")).map(|(_, v)| v.trim()).filter(|v| !v.is_empty()) else { return };
         if let Ok(v) = hdr.parse::<u64>() { m.entry("_mcp_schema_ver").or_insert_with(|| json!(v)); return; }
         for part in hdr.split(';') {
             let Some((k, val)) = part.split_once('=') else { continue };
@@ -374,6 +374,7 @@ impl Hive {
     }
     pub(crate) fn end_task_client_supports_field(item: &Value, field: &str, min_ver: u64) -> bool {
         if item["_http_end_api"] != true { return true; }
+        if item["_mcp_schema_stale"] == true { return !item[field].is_null(); }
         if let Some(arr) = item["_mcp_end_fields"].as_array() { return arr.iter().any(|v| v.as_str().is_some_and(|f| f.eq_ignore_ascii_case(field))); }
         if let Some(ver) = item["_mcp_schema_ver"].as_u64() { return ver >= min_ver; }
         !item[field].is_null()
@@ -597,7 +598,12 @@ mod tests {
         Hive::stamp_http_end_mcp_schema(&mut p2, &Default::default());
         assert!(Hive::end_task_client_supports_field(&p2, "bug_class", 2) && !Hive::end_task_client_supports_field(&p2, "future_guard", 3));
         let mut p3 = json!({});
-        Hive::stamp_http_end_mcp_schema(&mut p3, &[("x-hive-mcp-schema".into(), "ver=3;fields=bug_class,future_guard".into())].into());
+        Hive::stamp_http_end_mcp_schema(&mut p3, &[("X-Hive-MCP-Schema".into(), "ver=3;fields=bug_class,future_guard".into())].into());
         assert!(Hive::end_task_client_supports_field(&p3, "future_guard", 3) && Hive::end_task_client_supports_field(&json!({}), "future_guard", 3));
+        // 5. Post-restart stale cached MCP schema (_mcp_schema_stale=true) degrades gracefully even on a rebuilt daemon.
+        let t_stale = mk("Fix stale cache crash on reconnect");
+        let (st_s, b_s) = post(t_stale, json!({"done":true,"outcome":"Root cause: stale cache panicked on reconnect; guarded fallback.","outcome_diff":diff,"_mcp_schema_stale":true}), None);
+        assert_eq!((st_s, b_s["ok"].as_bool(), s(&hive.db.get("select status from tasks where id=?", args!(t_stale)).unwrap()["status"]).as_str()), (200, Some(true), "done"));
+        assert!(s(&b_s["warning"]).contains("Legacy MCP client schema skew"));
     }
 }

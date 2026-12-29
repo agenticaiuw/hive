@@ -522,9 +522,7 @@ impl Hive {
     }
     pub(crate) fn activate_assigned_target_tasks(&self, subagent_tid: i64, ts: i64) {
         if let Some(ttid) = self.assigned_target_tasks(subagent_tid).into_iter().next() {
-            if self.live_subagent_for_target_task(ttid, subagent_tid, false).is_none() {
-                self.db.run("update tasks set status='working', started_at=case when coalesce(started_at,0)=0 then ?1 else started_at end, phase_changed_at=case when status!='working' then ?1 else phase_changed_at end, updated=?1 where id=?2 and status not in ('done','dropped')", args!(ts, ttid));
-            }
+            self.db.run("update tasks set status='working', started_at=case when coalesce(started_at,0)=0 then ?1 else started_at end, phase_changed_at=case when status!='working' then ?1 else phase_changed_at end, updated=?1 where id=?2 and status in ('open','queued','idle','waiting_on')", args!(ts, ttid));
         }
     }
     pub(crate) fn demote_assigned_target_tasks(&self, subagent_tid: i64, ts: i64) -> Vec<i64> {
@@ -611,8 +609,9 @@ impl Hive {
 
     pub(crate) fn reconcile_subagent_task_parity(&self) -> bool {
         let ts = now();
+        let promoted = self.promote_active_subagent_checklists(ts);
         let rows = self.db.all("select t.id, t.agent_id, coalesce(t.mode,'worker') as mode, coalesce(a.kind,'') as a_kind, coalesce(a.role,'') as a_role, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as a_task_id, coalesce(t.at,0) as at, coalesce(t.started_at,0) as started_at, coalesce(t.active_ms,0) as active_ms, coalesce(t.phase_changed_at,0) as phase_changed_at, coalesce(t.updated,0) as updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce((select max(at) from log where task_id=t.id and who not in ('hive','context','cite','hive-nudge')), 0) as last_log_at, coalesce((select count(*) from log where task_id=t.id and who not in ('hive','context','cite','hive-nudge')), 0) as work_logs from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.status='working' and coalesce(t.mode,'worker') in ('checklist','external') and coalesce(t.assignee,'agent')!='owner' and coalesce(t.agent_id,0)>0 and not (coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='') and coalesce(a.role,'')!='subagent' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=0", &[]);
-        if rows.is_empty() { return false; }
+        if rows.is_empty() { return promoted; }
         let mut by_agent: std::collections::HashMap<i64, Vec<(bool, Option<String>, i64, i64, Value)>> = std::collections::HashMap::new();
         for r in rows {
             let (tid, aid, la) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), r["last_log_at"].as_i64().unwrap_or(0));
@@ -636,7 +635,7 @@ impl Hive {
                 } else { kept += 1; if ok.is_none() { non_sub_kept += 1; } }
             }
         }
-        demoted
+        promoted || demoted
     }
 
     pub(crate) fn can_lead_yield_to_subagents(&self, agent: i64, task: i64) -> bool {
@@ -1118,7 +1117,7 @@ impl Hive {
                 self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&eff_out, 240)));
             }
             self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{task}")));
-            self.unblock_dependents(task);
+            let unblocked = self.unblock_dependents(task); self.inherit_target_on_unblocked_subagents(task, &unblocked);
             for ttid in self.assigned_target_tasks(task) {
                 let Some(tr) = self.db.get("select status, coalesce(completed_at,0) as completed_at, trim(coalesce(outcome,'')) as outcome, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(ttid)) else { continue };
                 let tst = s(&tr["status"]);

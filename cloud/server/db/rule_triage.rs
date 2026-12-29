@@ -1,10 +1,25 @@
 //! Deterministic legacy rule & memory confirmation cluster triage (zero LLM, 100% reversible).
+// @synthesis: keyed triage cache on a lightweight (rules, memory, projects, triage_ack) DB fingerprint with singleflight guard, reused pre-computed semantic_embeddings vectors instead of synchronous ONNX forward passes, and pre-normalized O(N) text/scope keys before union-find clustering
 use crate::{db::{embeddings, manager, now, rules_ops}, hive::Hive, ops};
-use hive_protocol::{embeddings::cosine_i8_unit, rules::{content_words, prose_tokens_overlap}, short, str_val as s};
+use hive_protocol::{embeddings::{cosine_i8_unit, ENTITY_MEMORY, ENTITY_RULE}, rules::{content_words, prose_tokens_overlap}, short, str_val as s};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, sync::{Mutex, OnceLock}};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
 
-static TRIAGE_COUNT_CACHE: OnceLock<Mutex<HashMap<usize, (u64, usize)>>> = OnceLock::new();
+type TriageCacheKey = (usize, PathBuf);
+struct TriageCacheEntry { state_ver: u64, fingerprint: String, clusters: Arc<Vec<Value>> }
+static TRIAGE_CACHE: OnceLock<Mutex<HashMap<TriageCacheKey, TriageCacheEntry>>> = OnceLock::new();
+static TRIAGE_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+#[cfg(test)]
+static TRIAGE_COMPUTE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) fn triage_compute_count_for_test() -> u64 { TRIAGE_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst) }
+
+fn cache_key(hive: &Hive) -> TriageCacheKey { ((&hive.db as *const crate::db::Db) as usize, hive.state.clone()) }
+fn norm_rule_key(t: &str) -> String { t.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
+fn triage_fingerprint(hive: &Hive) -> String {
+    let Some(r) = hive.db.get("SELECT (SELECT count(*)||':'||coalesce(max(id),0)||':'||coalesce(max(at),0)||':'||coalesce(sum(overrides),0)||':'||coalesce(sum(acks),0)||':'||coalesce(sum(length(text)+length(coalesce(scope,''))),0) FROM rules WHERE active=1 AND coalesce(archived_at,0)=0 AND coalesce(code,'')='') AS rf, (SELECT count(*)||':'||coalesce(max(id),0)||':'||coalesce(max(updated),0)||':'||coalesce(sum(acks),0)||':'||coalesce(sum(length(key)+length(value)),0) FROM memory WHERE tier IN ('profile','playbook') AND coalesce(archived_at,0)=0 AND key!='chat.selection') AS mf, (SELECT count(*)||':'||coalesce(max(updated),0) FROM projects) AS pf, (SELECT coalesce(max(id),0)||':'||coalesce(max(updated),0)||':'||coalesce(max(length(data_json)),0) FROM objects WHERE kind='triage_ack' AND status!='deleted') AS af", &[]) else { return String::new(); };
+    format!("{}|{}|{}|{}", s(&r["rf"]), s(&r["mf"]), s(&r["pf"]), s(&r["af"]))
+}
 
 fn load_acked(hive: &Hive) -> (Option<i64>, HashSet<String>) {
     let row = hive.db.get("select id, data_json from objects where kind='triage_ack' and status!='deleted' order by id desc limit 1", &[]);
@@ -23,21 +38,31 @@ fn save_acked(hive: &Hive, sig: &str) {
 fn group_indices<F: Fn(usize, usize) -> bool>(n: usize, cap: usize, linked: F) -> Vec<Vec<usize>> {
     let (mut par, mut sz) = ((0..n).collect::<Vec<_>>(), vec![1usize; n]);
     let find = |par: &mut [usize], mut x: usize| { while par[x] != x { par[x] = par[par[x]]; x = par[x]; } x };
-    for i in 0..n { for j in (i + 1)..n { if linked(i, j) { let (ra, rb) = (find(&mut par, i), find(&mut par, j)); if ra != rb && sz[ra] + sz[rb] <= cap { par[rb] = ra; sz[ra] += sz[rb]; } } } }
+    for i in 0..n { for j in (i + 1)..n { let (ra, rb) = (find(&mut par, i), find(&mut par, j)); if ra != rb && sz[ra] + sz[rb] <= cap && linked(i, j) { par[rb] = ra; sz[ra] += sz[rb]; } } }
     let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..n { comps.entry(find(&mut par, i)).or_default().push(i); }
     let mut out: Vec<Vec<usize>> = comps.into_values().filter(|c| c.len() >= 2).collect();
     out.sort_by_key(|c| c[0]); out
 }
 
-pub fn compute_triage_clusters(hive: &Hive) -> Vec<Value> {
-    let ((_, acked), emb) = (load_acked(hive), hive.db.embeddings.embedder());
-    let (sim_t, mut clusters, mut claimed) = (if emb.model_id() == embeddings::MINILM_MODEL_ID { 0.72f32 } else { 0.78f32 }, Vec::new(), HashSet::<i64>::new());
+fn compute_triage_clusters_uncached(hive: &Hive) -> Vec<Value> {
+    #[cfg(test)]
+    TRIAGE_COMPUTE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let ((_, acked), (backend, model_id, _)) = (load_acked(hive), embeddings::active_embedder_info(&hive.db));
+    let is_onnx = backend == "onnx-minilm" || model_id == embeddings::MINILM_MODEL_ID;
+    let (sim_t, rule_stored, mem_stored) = (if is_onnx { 0.72f32 } else { 0.78f32 }, embeddings::cached_entity_vectors(&hive.db, ENTITY_RULE, &model_id), embeddings::cached_entity_vectors(&hive.db, ENTITY_MEMORY, &model_id));
+    // Never run synchronous CPU ONNX inference inside HTTP handlers: reuse pre-computed `semantic_embeddings` rows.
+    let fast_emb = (!is_onnx).then(|| hive.db.embeddings.embedder());
+    let (mut clusters, mut claimed) = (Vec::new(), HashSet::<i64>::new());
     let rules = hive.db.all("select id, text, coalesce(quote,'') as quote, coalesce(scope,'') as scope, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(acks,0) as acks, coalesce(exposures,hits,0) as exposures, coalesce(overrides,0) as overrides from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id asc limit 240", &[]);
-    let r_vecs: Vec<_> = rules.iter().map(|r| (content_words(&s(&r["text"])), emb.embed_quantized(&s(&r["text"])))).collect();
+    let r_meta: Vec<_> = rules.iter().map(|r| {
+        let (id, txt) = (r["id"].as_i64().unwrap_or(0), s(&r["text"]));
+        let vec = rule_stored.get(&format!("rule:{id}")).cloned().or_else(|| fast_emb.as_ref().map(|e| { let q = e.embed_quantized(&txt); (q.scale, q.bytes) }));
+        (s(&r["scope"]).trim().to_ascii_lowercase(), norm_rule_key(&txt), content_words(&txt), vec)
+    }).collect();
     for comp in group_indices(rules.len(), 6, |i, j| {
-        let (sa, sb) = (s(&rules[i]["scope"]).trim().to_ascii_lowercase(), s(&rules[j]["scope"]).trim().to_ascii_lowercase());
-        (sa.is_empty() || sb.is_empty() || sa == sb) && (rules_ops::is_duplicate_rule(&s(&rules[i]["text"]), &s(&rules[j]["text"])) || prose_tokens_overlap(&r_vecs[i].0, &r_vecs[j].0) || cosine_i8_unit(&r_vecs[i].1.bytes, r_vecs[i].1.scale, &r_vecs[j].1.bytes, r_vecs[j].1.scale) >= sim_t)
+        let ((sa, na, wa, va), (sb, nb, wb, vb)) = (&r_meta[i], &r_meta[j]);
+        (sa.is_empty() || sb.is_empty() || sa == sb) && ((!na.is_empty() && na == nb) || prose_tokens_overlap(wa, wb) || matches!((va, vb), (Some((sca, ba)), Some((scb, bb))) if ba.len() == bb.len() && !ba.is_empty() && cosine_i8_unit(ba, *sca, bb, *scb) >= sim_t))
     }) {
         let mut ids: Vec<i64> = comp.iter().filter_map(|&i| rules[i]["id"].as_i64()).collect(); ids.sort();
         let cid = format!("rule:dup:{}", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
@@ -71,8 +96,15 @@ pub fn compute_triage_clusters(hive: &Hive) -> Vec<Value> {
         }
     }
     let mems = hive.db.all("select id, tier, key, title, value, coalesce(acks,0) as acks, coalesce(exposures,0) as exposures from memory where tier in ('profile','playbook') and coalesce(archived_at,0)=0 and key!='chat.selection' order by id asc limit 180", &[]);
-    let m_vecs: Vec<_> = mems.iter().map(|m| { let t = format!("{} {} {}", s(&m["key"]), s(&m["title"]), s(&m["value"])); (content_words(&t), emb.embed_quantized(&t)) }).collect();
-    for comp in group_indices(mems.len(), 6, |i, j| s(&mems[i]["tier"]) == s(&mems[j]["tier"]) && (prose_tokens_overlap(&m_vecs[i].0, &m_vecs[j].0) || cosine_i8_unit(&m_vecs[i].1.bytes, m_vecs[i].1.scale, &m_vecs[j].1.bytes, m_vecs[j].1.scale) >= sim_t)) {
+    let m_meta: Vec<_> = mems.iter().map(|m| {
+        let (id, t) = (m["id"].as_i64().unwrap_or(0), format!("{} {} {}", s(&m["key"]), s(&m["title"]), s(&m["value"])));
+        let vec = mem_stored.get(&format!("mem:{id}")).cloned().or_else(|| fast_emb.as_ref().map(|e| { let q = e.embed_quantized(&t); (q.scale, q.bytes) }));
+        (s(&m["tier"]), content_words(&t), vec)
+    }).collect();
+    for comp in group_indices(mems.len(), 6, |i, j| {
+        let ((ta, wa, va), (tb, wb, vb)) = (&m_meta[i], &m_meta[j]);
+        ta == tb && (prose_tokens_overlap(wa, wb) || matches!((va, vb), (Some((sca, ba)), Some((scb, bb))) if ba.len() == bb.len() && !ba.is_empty() && cosine_i8_unit(ba, *sca, bb, *scb) >= sim_t))
+    }) {
         let mut ids: Vec<i64> = comp.iter().filter_map(|&i| mems[i]["id"].as_i64()).collect(); ids.sort();
         let cid = format!("mem:dup:{}", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
         if acked.contains(&cid) { continue; }
@@ -84,12 +116,22 @@ pub fn compute_triage_clusters(hive: &Hive) -> Vec<Value> {
     clusters.truncate(25); clusters
 }
 
+fn cached_triage_clusters(hive: &Hive) -> Arc<Vec<Value>> {
+    let (key, ver, cache, fp) = (cache_key(hive), hive.state_ver(), TRIAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new())), triage_fingerprint(hive));
+    if let Ok(mut g) = cache.lock() { if let Some(hit) = g.get_mut(&key).filter(|h| h.fingerprint == fp) { hit.state_ver = ver; return Arc::clone(&hit.clusters); } }
+    let _guard = TRIAGE_BUILD_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let (ver, fp) = (hive.state_ver(), triage_fingerprint(hive));
+    if let Ok(mut g) = cache.lock() { if let Some(hit) = g.get_mut(&key).filter(|h| h.fingerprint == fp) { hit.state_ver = ver; return Arc::clone(&hit.clusters); } }
+    let clusters = Arc::new(compute_triage_clusters_uncached(hive));
+    if let Ok(mut g) = cache.lock() { if g.len() >= 32 { g.clear(); } g.insert(key, TriageCacheEntry { state_ver: ver, fingerprint: fp, clusters: Arc::clone(&clusters) }); }
+    clusters
+}
+
+pub fn compute_triage_clusters(hive: &Hive) -> Vec<Value> { cached_triage_clusters(hive).as_ref().clone() }
 pub fn count_triage_clusters(hive: &Hive) -> usize {
-    let (key, ver, cache) = ((&hive.db as *const crate::db::Db) as usize, hive.state_ver(), TRIAGE_COUNT_CACHE.get_or_init(|| Mutex::new(HashMap::new())));
-    if let Ok(g) = cache.lock() { if let Some(&(v, n)) = g.get(&key) { if v == ver { return n; } } }
-    let n = compute_triage_clusters(hive).len();
-    if let Ok(mut g) = cache.lock() { if g.len() >= 32 { g.clear(); } g.insert(key, (ver, n)); }
-    n
+    let (key, ver, cache) = (cache_key(hive), hive.state_ver(), TRIAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new())));
+    if let Ok(g) = cache.lock() { if let Some(hit) = g.get(&key).filter(|h| h.state_ver == ver && hive.state.join("hive.db").is_file()) { return hit.clusters.len(); } }
+    cached_triage_clusters(hive).len()
 }
 
 pub fn triage_payload(hive: &Hive) -> Value { let c = compute_triage_clusters(hive); json!({"clusters": c, "triage_clusters": c, "total": c.len()}) }

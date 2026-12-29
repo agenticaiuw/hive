@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub(super) struct ActiveFootprint {
     pub tid: i64,
     pub status: String,
+    pub same_scope: bool,
     pub writes: Vec<String>,
     pub reads: Vec<String>,
 }
@@ -1013,25 +1014,25 @@ impl Hive {
             if st == "needs" && ag_st != "working" { continue; }
             if st == "waiting_on" && !has_global && parent_tid <= 0 && ag_st != "working" { continue; }
             let row_folder = s(&data["folder"]);
-            let (fn_cmp, rf_cmp) = (hive_protocol::normalize_rel_path(folder_norm).to_ascii_lowercase(), hive_protocol::normalize_rel_path(&row_folder).to_ascii_lowercase());
-            let same_scope = (!folder_norm.is_empty() && !row_folder.is_empty() && (crate::db::folder_matches(folder_norm, &row_folder) || crate::db::folder_matches(&fn_cmp, &rf_cmp)))
-                || (!project.is_empty() && !row_proj.is_empty() && row_proj.eq_ignore_ascii_case(project) && (folder_norm.is_empty() || row_folder.is_empty()));
+            let eff_row_proj = if !row_proj.trim().is_empty() { row_proj } else { s(&data["project"]) };
+            let same_scope = self.footprints_same_scope(project, folder_norm, &eff_row_proj, &row_folder);
             let (eff_writes, eff_reads) = if same_scope {
                 (writes, reads)
             } else if has_global {
                 (writes.into_iter().filter(|tok| Self::is_global_resource_footprint(tok)).collect(), reads.into_iter().filter(|tok| Self::is_global_resource_footprint(tok)).collect())
             } else { continue };
-            if !eff_writes.is_empty() || !eff_reads.is_empty() { out.push(ActiveFootprint { tid, status: st, writes: eff_writes, reads: eff_reads }); }
+            if !eff_writes.is_empty() || !eff_reads.is_empty() { out.push(ActiveFootprint { tid, status: st, same_scope, writes: eff_writes, reads: eff_reads }); }
         }
         out
     }
 
-    fn footprints_conflict_token(writes: &[String], reads: &[String], other_writes: &[String], other_reads: &[String]) -> Option<String> {
-        writes.iter().find(|w| other_writes.iter().chain(other_reads.iter()).any(|o| Self::footprints_overlap(w, o)))
-            .or_else(|| reads.iter().find(|r| other_writes.iter().any(|ow| Self::footprints_overlap(r, ow)))).cloned()
+    fn footprints_conflict_token(writes: &[String], reads: &[String], other_writes: &[String], other_reads: &[String], global_only: bool) -> Option<String> {
+        let ok = |tok: &str| !global_only || Self::is_global_resource_footprint(tok);
+        writes.iter().filter(|w| ok(w)).find(|w| other_writes.iter().chain(other_reads.iter()).filter(|o| ok(o)).any(|o| Self::footprints_overlap(w, o)))
+            .or_else(|| reads.iter().filter(|r| ok(r)).find(|r| other_writes.iter().filter(|ow| ok(ow)).any(|ow| Self::footprints_overlap(r, ow)))).cloned()
     }
 
-    fn is_same_footprint_fifo_waiter(&self, tid: i64, writes: &[String], reads: &[String], active_fps: &[ActiveFootprint]) -> bool {
+    fn is_same_footprint_fifo_waiter(&self, tid: i64, writes: &[String], reads: &[String], active_fps: &[ActiveFootprint], global_only: bool) -> bool {
         let Some(row) = self.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else { return false };
         let initial = self.unresolved_deps(&self.task_deps(&row));
         if initial.is_empty() { return false; }
@@ -1044,9 +1045,9 @@ impl Hive {
             if st == "done" { continue; }
             if s(&r["assignee"]) == "owner" || !matches!(st.as_str(), "open" | "working" | "queued" | "waiting_on") { return false; }
             let overlaps = if let Some(fp) = active_fps.iter().find(|f| f.tid == cur) {
-                Self::footprints_conflict_token(writes, reads, &fp.writes, &fp.reads).is_some()
+                Self::footprints_conflict_token(writes, reads, &fp.writes, &fp.reads, global_only || !fp.same_scope).is_some()
             } else {
-                self.task_footprint_for(cur).is_some_and(|(w, rd)| Self::footprints_conflict_token(writes, reads, &w, &rd).is_some())
+                self.task_footprint_for(cur).is_some_and(|(w, rd)| Self::footprints_conflict_token(writes, reads, &w, &rd, global_only).is_some())
             };
             if !overlaps { return false; }
             if matches!(st.as_str(), "open" | "working" | "queued") { found_active_root = true; }
@@ -1064,12 +1065,13 @@ impl Hive {
         if writes.is_empty() && reads.is_empty() { return plan; }
         for fp in active_fps {
             if fp.tid <= 0 || exclude_ids.contains(&fp.tid) || existing_deps.contains(&fp.tid) || (new_tid_hint > 0 && fp.tid == new_tid_hint) { continue; }
-            let Some(hit) = Self::footprints_conflict_token(writes, reads, &fp.writes, &fp.reads) else { continue };
-            let global_overlap = Self::is_global_resource_footprint(&hit)
+            let global_only = !fp.same_scope;
+            let Some(hit) = Self::footprints_conflict_token(writes, reads, &fp.writes, &fp.reads, global_only) else { continue };
+            let global_overlap = global_only || Self::is_global_resource_footprint(&hit)
                 || writes.iter().any(|w| Self::is_global_resource_footprint(w) && fp.writes.iter().chain(fp.reads.iter()).any(|o| Self::footprints_overlap(w, o)))
                 || reads.iter().any(|r| Self::is_global_resource_footprint(r) && fp.writes.iter().any(|ow| Self::footprints_overlap(r, ow)));
             let should_wait_on = global_overlap || matches!(fp.status.as_str(), "working" | "open" | "queued")
-                || (fp.status == "waiting_on" && self.is_same_footprint_fifo_waiter(fp.tid, writes, reads, active_fps));
+                || (fp.status == "waiting_on" && self.is_same_footprint_fifo_waiter(fp.tid, writes, reads, active_fps, global_only));
             if should_wait_on {
                 if new_tid_hint > 0 && self.has_dep_cycle(new_tid_hint, &[fp.tid]) { continue; }
                 if !plan.auto_deps.contains(&fp.tid) { plan.auto_deps.push(fp.tid); }
@@ -1172,6 +1174,8 @@ impl Hive {
         if active_kids + queued_kids >= super::scheduler::MAX_SESSION_SUBAGENTS {
             return Err(format!("Subagent queue limit reached ({active_kids} active, {queued_kids} queued; max {} total per session). Group related work into existing subagents or wait for one to finish.", super::scheduler::MAX_SESSION_SUBAGENTS));
         }
+        let (eff_targets, allow_shared_target) = self.resolve_spawn_subagent_targets(agent, task, target_tasks, &Self::parse_depends_on(&a["depends_on"]))?;
+        let target_tasks = eff_targets.as_slice();
         if let Some(&ttid) = target_tasks.first() {
             let caller_req = self.db.get("select coalesce(request_id,0) as rid from tasks where id=?", args!(task)).and_then(|r| r["rid"].as_i64()).unwrap_or(0);
             let Some(tr) = self.db.get("select id, coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(ttid)) else { return Err(format!("target_tasks contains unknown task #{ttid}.")); };
@@ -1239,7 +1243,7 @@ impl Hive {
         if a["auto_failover"].is_boolean() { req["auto_failover"] = a["auto_failover"].clone(); }
         if !a["edit_on_device"].is_null() { req["edit_on_device"] = a["edit_on_device"].clone(); }
         if !dep_ids.is_empty() { req["depends_on"] = json!(dep_ids); }
-        if let Some(&ttid) = target_tasks.first() { req["target_tasks"] = json!(target_tasks); req["backing_task_id"] = json!(ttid); }
+        if let Some(&ttid) = target_tasks.first() { req["target_tasks"] = json!(target_tasks); req["backing_task_id"] = json!(ttid); if allow_shared_target { req["allow_shared_backing_task"] = json!(true); } }
         let mut started = self.start_direct_session(&req)?;
         let sub_id = started["id"].as_i64().unwrap_or(0);
         if sub_id > 0 {
@@ -1300,9 +1304,8 @@ impl Hive {
     }
 
     pub(crate) fn promote_waiting_target_on_caller(&self, ttid: i64, caller_task: i64, r: &Value) -> bool {
-        if s(&r["status"]) != "waiting_on" || caller_task <= 0 { return false; }
-        let has_saved = ["outcome", "outcome_html", "outcome_diff", "controls_json"].iter().any(|k| !s(&r[*k]).trim().is_empty());
-        if !has_saved { return false; }
+        if self.has_sibling_pipeline_subagent(ttid, caller_task) { return true; }
+        if s(&r["status"]) != "waiting_on" || caller_task <= 0 || !["outcome", "outcome_html", "outcome_diff", "controls_json"].iter().any(|k| !s(&r[*k]).trim().is_empty()) { return false; }
         let unresolved = self.unresolved_deps(&self.task_deps(r));
         if unresolved.is_empty() || unresolved.iter().any(|&d| d != caller_task) { return false; }
         let ts = crate::db::now();

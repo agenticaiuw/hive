@@ -143,6 +143,15 @@ pub fn invalidate_cache(db: &Db) {
     }
 }
 
+/// Returns pre-computed quantized `(scale, bytes)` vectors for one entity kind & model
+/// directly from the in-memory `semantic_embeddings` cache (zero ONNX inference).
+pub fn cached_entity_vectors(db: &Db, entity_kind: &str, model_id: &str) -> HashMap<String, (f32, Vec<u8>)> {
+    if entity_kind.is_empty() || model_id.is_empty() { return HashMap::new(); }
+    ensure_cache_loaded(db);
+    let Ok(guard) = db.embeddings.cache.read() else { return HashMap::new(); };
+    guard.as_ref().map(|rows| rows.iter().filter(|r| r.entity_kind == entity_kind && r.model_id == model_id && !r.bytes.is_empty()).map(|r| (r.entity_id.clone(), (r.scale, r.bytes.clone()))).collect()).unwrap_or_default()
+}
+
 /// Returns true if `text` is safe to embed (non-trivial and free of secrets/credentials).
 pub fn is_safe_embeddable_text(label: &str, text: &str) -> bool {
     let t = text.trim();

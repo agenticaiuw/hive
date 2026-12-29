@@ -905,8 +905,19 @@ pub fn answer_clarification_with_delivery(hive: &Arc<Hive>, task_id: i64, b: &Va
     if let Some(oid) = open.and_then(|r| r["id"].as_i64()) { let _ = update_object(hive, oid, &json!({"status": "resolved", "data": resolved})); }
     else { let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "resolved", "title": short(&question, 160), "data": resolved})); }
     let note = s(&b["note"]);
+    let choice_redundant_with_summary = !structured_summary.is_empty() && !explicit_choice.is_empty() && {
+        let norm = |line: &str| {
+            line.trim()
+                .trim_start_matches(|c: char| matches!(c, '-' | '•' | '*' | '–' | '—'))
+                .trim()
+                .to_ascii_lowercase()
+        };
+        let summary_lines: std::collections::HashSet<String> = structured_summary.lines().map(norm).filter(|l| !l.is_empty()).collect();
+        let choice_lines: Vec<String> = explicit_choice.lines().map(norm).filter(|l| !l.is_empty()).collect();
+        !choice_lines.is_empty() && choice_lines.iter().all(|l| summary_lines.contains(l))
+    };
     let mut reply = if !structured_summary.is_empty() {
-        if explicit_choice.is_empty() { format!("Clarification selected:\n{structured_summary}") }
+        if explicit_choice.is_empty() || choice_redundant_with_summary { format!("Clarification selected:\n{structured_summary}") }
         else if detail.trim().is_empty() { format!("Clarification selected: {explicit_choice}\n{structured_summary}") }
         else { format!("Clarification selected: {explicit_choice} — {}\n{structured_summary}", detail.trim()) }
     } else if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) }
@@ -993,5 +1004,35 @@ mod takeover_approval_tests {
         resolve_open_clarifications(&hive, clar_tid, 0, "answered");
         assert!(open_clarify_for(&hive, clar_tid).is_null());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolve_clarify_deduplicates_structured_answers_when_answer_echoes_fields() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = now();
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','w1','working',?,?)", args!(ts, ts));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Clarify inputs','clarify','[]','normal','needs',?,'direct',?,?)", args!(aid, ts, ts));
+        save_clarification_with_fields(
+            &hive,
+            tid,
+            "Need config",
+            "Confirm these fields",
+            &json!([]),
+            &json!([
+                {"id":"profiles","label":"Profile IDs","type":"text"},
+                {"id":"scope","label":"Scope","type":"text"}
+            ]),
+        );
+        let summary_echo = "- Profile IDs: 123, 456\n- Scope: Staging";
+        let res = answer_clarification_with_delivery(&hive, tid, &json!({
+            "answers": {"profiles": "123, 456", "scope": "Staging"},
+            "answer": summary_echo,
+            "choice": summary_echo
+        }), true);
+        assert!(res.is_ok(), "resolve_clarify failed: {res:?}");
+        let row = hive.db.get("select text from log where task_id=? and who='owner' order by id desc limit 1", args!(tid)).unwrap();
+        let text = s(&row["text"]);
+        assert_eq!(text.matches("Profile IDs: 123, 456").count(), 1, "must not duplicate structured answers: {text}");
+        assert_eq!(text.matches("Scope: Staging").count(), 1, "must not duplicate structured answers: {text}");
     }
 }

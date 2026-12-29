@@ -13,6 +13,7 @@ pub mod runner;
 pub(crate) mod scheduler;
 mod scheduler_dispatch;
 mod scheduler_lifecycle;
+mod subagent_parity;
 pub(crate) use scheduler_lifecycle::SubagentPoolCounts;
 #[cfg(test)]
 mod tests;

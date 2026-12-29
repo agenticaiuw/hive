@@ -1284,7 +1284,9 @@ impl Hive {
         let repeat_mins = b["repeat_every_mins"].as_i64().or_else(|| b["every"].as_i64()).unwrap_or(0).clamp(0, 43_200);
         let approved_draft = b["approved_draft"].as_bool().unwrap_or(false);
         let eff_parent_tid = super::project_lead::effective_parent_task_id(self, b, &proj, parent_tid, repeat_mins > 0);
-        let primary_target = Self::parse_depends_on(&b["target_tasks"]).into_iter().find(|&ttid| self.live_subagent_for_target_task(ttid, 0, false).is_none());
+        let req_targets = Self::parse_depends_on(&b["target_tasks"]);
+        let primary_target = req_targets.iter().copied().find(|&ttid| self.live_subagent_for_target_task(ttid, 0, false).is_none())
+            .or_else(|| (b["allow_shared_backing_task"] == true).then(|| req_targets.first().copied()).flatten());
         let sub_mode = s(&b["subagent_mode"]).trim().to_ascii_lowercase();
         let verify_cmd = s(&b["verify_cmd"]).trim().to_string();
         let acceptance = Self::parse_acceptance_criteria(&b["acceptance"])?;

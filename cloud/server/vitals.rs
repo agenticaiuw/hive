@@ -116,7 +116,15 @@ pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel)
     if snap["compute_quota"]["low_quota"] == true { push_a(&mut a, &mut p, "compute_quota", "warn", "compute_quota", "Compute quota low", "Conserve remote compute runtime and disconnect idle sessions."); }
     if snap["sleep_window"]["in_sleep_window"] == true { push_a(&mut a, &mut p, "sleep_window", "warn", "sleep_window", format!("Sleep window active ({})", snap["sleep_window"]["window"].as_str().unwrap_or("active")), "Defer non-urgent owner pings until sleep window ends."); }
     let drift = snap["subagent_parity"]["drift_agents"].as_i64().unwrap_or(0);
-    if drift > 0 { push_a(&mut a, &mut p, "subagent_parity_drift", "warn", "parity", format!("Subagent parity drift: {drift} session(s) have {} excess In-progress checklist task(s)", snap["subagent_parity"]["excess_working"].as_i64().unwrap_or(drift)), "Reconcile statuses and demote unbacked working checklists."); }
+    if drift > 0 {
+        let (ex, ms) = (snap["subagent_parity"]["excess_working"].as_i64().unwrap_or(0), snap["subagent_parity"]["missing_working"].as_i64().unwrap_or(0));
+        let detail = match (ex > 0, ms > 0) {
+            (true, true) => format!("{ex} excess and {ms} missing In-progress checklist task(s)"),
+            (false, true) => format!("{ms} missing In-progress checklist task(s) for active working subagent(s)"),
+            _ => format!("{} excess In-progress checklist task(s)", if ex > 0 { ex } else { drift }),
+        };
+        push_a(&mut a, &mut p, "subagent_parity_drift", "warn", "parity", format!("Subagent parity drift: {drift} session(s) have {detail}"), "Reconcile statuses to enforce 1:1 subagent/In-progress parity.");
+    }
     a.sort_by_key(|x| if x["severity"] == "crit" { 0u8 } else { 1u8 }); (a, p)
 }
 /// Evaluates active, sustained DB latency contention within the last 2 minutes (separate from
@@ -341,13 +349,8 @@ impl Hive {
         let qrows = self.db.all("select id, title, status, data_json from objects where status not in ('deleted','archived') and (lower(kind) in ('compute_quota','gpu_quota') or lower(scope) like 'compute_quota%' or lower(scope) like 'gpu_quota%') order by updated desc limit 8", &[]);
         let compute_quota = if qrows.is_empty() { json!({}) } else { let (mut low, mut items) = (false, Vec::new()); for r in qrows { let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null); let rem = d["remaining_units"].as_f64().or_else(|| d["remaining_pct"].as_f64()).or_else(|| d["compute_units"].as_f64()); if d["low_quota"] == true || rem.is_some_and(|c| c < 15.0) { low = true; } items.push(json!({"id": r["id"], "title": r["title"], "status": r["status"], "remaining": rem, "provider": d["provider"], "resource": d["resource"].as_str().or_else(|| d["gpu"].as_str())})); } json!({"low_quota": low, "items": items}) };
         let ((egress, sleep_window), (repo, ci)) = (read_egress_and_sleep(self, self.is_stub(), ts / 1000), collect_repo_and_ci(self, ts));
-        let (mut drift_agents, mut excess_working) = (0i64, 0i64);
-        for r in self.db.all("select agent_id, count(*) as n from tasks where status='working' and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and agent_id>0 and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') group by agent_id", &[]) {
-            let (aid, w) = (r["agent_id"].as_i64().unwrap_or(0), r["n"].as_i64().unwrap_or(0));
-            let cap = self.checklist_working_cap(aid) as i64;
-            if w > self.active_subagents_for_agent(aid).max(0) && w > cap { drift_agents += 1; excess_working += w - cap; }
-        }
-        let mut snap = json!({"collected_at": ts, "vm": probe_vm(self), "db": {"db_mb": fmb("hive.db"), "wal_mb": fmb("hive.db-wal"), "shm_mb": fmb("hive.db-shm"), "page_count": pc, "freelist_pages": fc, "freelist_mb": r2((fc.max(0) as f64 * ps.max(0) as f64) / 1_048_576.0), "slow_sql": self.db.slow_sql_stats()}, "http": {"slow_http": {"count_15m": hc, "max_ms_15m": hmax, "recent": hrec}}, "nodes": collect_nodes_vitals(&self.db, ts), "quotas": crate::api::provider_quotas(self, false), "approvals": {"pending": pend, "oldest_age_mins": oldest_m}, "egress": egress, "sleep_window": sleep_window, "compute_quota": compute_quota, "repo": repo, "ci": ci, "subagent_parity": {"drift_agents": drift_agents, "excess_working": excess_working}});
+        let (drift_agents, excess_working, missing_working) = self.vitals_subagent_parity_counts();
+        let mut snap = json!({"collected_at": ts, "vm": probe_vm(self), "db": {"db_mb": fmb("hive.db"), "wal_mb": fmb("hive.db-wal"), "shm_mb": fmb("hive.db-shm"), "page_count": pc, "freelist_pages": fc, "freelist_mb": r2((fc.max(0) as f64 * ps.max(0) as f64) / 1_048_576.0), "slow_sql": self.db.slow_sql_stats()}, "http": {"slow_http": {"count_15m": hc, "max_ms_15m": hmax, "recent": hrec}}, "nodes": collect_nodes_vitals(&self.db, ts), "quotas": crate::api::provider_quotas(self, false), "approvals": {"pending": pend, "oldest_age_mins": oldest_m}, "egress": egress, "sleep_window": sleep_window, "compute_quota": compute_quota, "repo": repo, "ci": ci, "subagent_parity": {"drift_agents": drift_agents, "excess_working": excess_working, "missing_working": missing_working}});
         let (alerts, pressure) = evaluate_alerts_and_pressure(&snap);
         snap["brief"] = json!(format_vitals_brief(&snap, pressure, &alerts)); snap["pressure"] = json!(pressure.as_str()); snap["alerts"] = json!(alerts); snap
     }
