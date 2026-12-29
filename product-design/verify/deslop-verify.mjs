@@ -314,8 +314,9 @@ export function buildDeslopDomExpression(opts = {}) {
       }
     }
     const fadeTraps = allVis.filter(el => {
-      if (el.matches('script,style,meta,link,input[type=hidden],.tooltip,[role=tooltip],.popover,[role=menu]')) return false;
+      if (el.matches('script,style,meta,link,input,select,textarea,option,[hidden],[aria-hidden="true"],.sr-only,.visually-hidden,.tooltip,[role=tooltip],.popover,[role=menu]')) return false;
       const s = getComputedStyle(el);
+      if (s.pointerEvents === 'none') return false;
       const r = el.getBoundingClientRect();
       return r.width >= 40 && r.height >= 16 && parseFloat(s.opacity) === 0 && (el.innerText || '').trim().length > 0 && /opacity/i.test(s.transitionProperty || s.transition || '');
     }).map(tagCls);
@@ -470,32 +471,84 @@ function elementHasInlineFullBorder(attrs, borderedClasses) {
   return false;
 }
 
+const NON_CONTENT_OPACITY_TAGS = new Set([
+  'input', 'select', 'textarea', 'option', 'script', 'style', 'meta', 'link',
+  'img', 'svg', 'canvas', 'video', 'audio', 'iframe', 'source', 'track',
+  'hr', 'br', 'wbr', 'template', 'noscript',
+]);
+const UTILITY_HIDDEN_CLASS_RE = /\b(?:sr-only|visually-hidden|tooltip|popover|menu|dropdown|backdrop|overlay)\b/i;
+const UTILITY_HIDDEN_ROLE_RE = /\brole\s*=\s*["'](?:tooltip|menu|listbox|presentation|none)["']/i;
+
+function getAttr(attrs, name) {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const m = attrs.match(re);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+}
+
+function hasRuleExemptComment(sourceLines, lineNo) {
+  const cur = sourceLines[lineNo - 1] || '';
+  const prev = sourceLines[lineNo - 2] || '';
+  return /@rule-exempt\b/i.test(cur) || /@rule-exempt\b/i.test(prev);
+}
+
+function isHiddenFormOrUtilityControl(attrs, sourceLines, lineNo) {
+  if (hasRuleExemptComment(sourceLines, lineNo)) return true;
+  if (/(?:^|\s)hidden(?:\s*=|\s|$)/i.test(attrs)) return true;
+  if (/\baria-hidden\s*=\s*["']?true["']?/i.test(attrs)) return true;
+  const cls = getAttr(attrs, 'class') || getAttr(attrs, 'className');
+  if (/\b(?:sr-only|visually-hidden)\b/i.test(cls)) return true;
+  const style = getAttr(attrs, 'style');
+  if (/(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(style)) return true;
+  return false;
+}
+
+function isStaticScrollFadeTrap(tag, attrs, sourceLines, lineNo) {
+  if (NON_CONTENT_OPACITY_TAGS.has(tag)) return false;
+  if (isHiddenFormOrUtilityControl(attrs, sourceLines, lineNo)) return false;
+  if (/\btype\s*=\s*["']?(?:file|hidden)["']?/i.test(attrs)) return false;
+  const cls = getAttr(attrs, 'class') || getAttr(attrs, 'className');
+  if (UTILITY_HIDDEN_CLASS_RE.test(cls)) return false;
+  if (UTILITY_HIDDEN_ROLE_RE.test(attrs)) return false;
+  const style = getAttr(attrs, 'style');
+  if (!/(?:^|;)\s*opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)/i.test(style)) return false;
+  if (/(?:^|;)\s*pointer-events\s*:\s*none\b/i.test(style)) return false;
+  if (/(?:^|;)\s*(?:left|top)\s*:\s*-\d{3,}px\b/i.test(style)) return false;
+  if (/(?:^|;)\s*(?:width|height)\s*:\s*[01](?:px)?\s*(?:;|$)/i.test(style)) return false;
+  if (/(?:^|;)\s*clip(?:-path)?\s*:/i.test(style)) return false;
+  return true;
+}
+
 export function auditStaticSource(source, filename = 'input.html', opts = {}) {
   const group = opts.check || 'all';
   const want = g => group === 'all' || group === g;
   const violations = [];
   const add = (grp, code, line, msg) => { if (want(grp)) violations.push({ group: grp, code, file: filename, line, message: msg }); };
   const lineAt = idx => source.slice(0, idx).split('\n').length;
+  const sourceLines = source.split('\n');
 
-  const styleBlocks = [...source.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(m => m[1]);
-  const cssSource = /\.css$/i.test(filename) ? source : styleBlocks.join('\n');
-  const borderedClasses = extractBorderedCssClasses(cssSource);
+  const cssSegments = /\.css$/i.test(filename)
+    ? [{ text: source, baseOffset: 0 }]
+    : [...source.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(m => ({
+        text: m[1],
+        baseOffset: m.index + m[0].indexOf('>') + 1,
+      }));
+  const borderedClasses = extractBorderedCssClasses(cssSegments.map(s => s.text).join('\n'));
 
   // CSS-level structural checks (colored left borders, decorative gradients/grids)
-  if (cssSource) {
-    const cssClean = cssSource.replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '));
+  for (const seg of cssSegments) {
+    const cssClean = seg.text.replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '));
     for (const m of cssClean.matchAll(/border-left\s*:\s*([2-9]|\d{2,})px\s+solid\s+([^;}\n]+)/gi)) {
       const col = m[2].trim();
       if (!/^(?:transparent|inherit|currentcolor|var\(--(?:border|hairline|line|divider))/i.test(col)) {
-        add('nested-borders', 'colored-left-border', lineAt(m.index), `thick border-left stripe (${m[0].trim()})`);
+        add('nested-borders', 'colored-left-border', lineAt(seg.baseOffset + m.index), `thick border-left stripe (${m[0].trim()})`);
       }
     }
     for (const m of cssClean.matchAll(/repeating-linear-gradient\s*\(/gi)) {
-      add('ornamentation', 'grid-background', lineAt(m.index), 'decorative repeating-linear-gradient grid background');
+      add('ornamentation', 'grid-background', lineAt(seg.baseOffset + m.index), 'decorative repeating-linear-gradient grid background');
     }
     for (const m of cssClean.matchAll(/(?:^|[;\s{])background(?:-image)?\s*:\s*[^;{}\n]*(?:linear|radial|conic)-gradient\(/gi)) {
       if (!/repeating-linear-gradient/i.test(m[0])) {
-        add('ornamentation', 'decorative-gradient', lineAt(m.index), `decorative CSS gradient (${m[0].trim().slice(0, 64)})`);
+        add('ornamentation', 'decorative-gradient', lineAt(seg.baseOffset + m.index), `decorative CSS gradient (${m[0].trim().slice(0, 64)})`);
       }
     }
   }
@@ -532,7 +585,13 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
         }
         continue;
       }
-      if (tag === 'select') add('interaction', 'raw-select', lineAt(m.index), 'raw native <select> element');
+      const tagLine = lineAt(m.index);
+      if (tag === 'select' && !isHiddenFormOrUtilityControl(attrs, sourceLines, tagLine)) {
+        add('interaction', 'raw-select', tagLine, 'raw native <select> element');
+      }
+      if (isStaticScrollFadeTrap(tag, attrs, sourceLines, tagLine)) {
+        add('layout-geometry', 'scroll-fade-trap', tagLine, `inline opacity:0 content element (<${tag}>)`);
+      }
       for (const anc of stack) if (anc.isCard && !CONTAINER_TAGS.has(tag)) anc.leafCount++;
 
       const isBordered = (CONTAINER_TAGS.has(tag) || tag === 'span' || tag === 'p') && elementHasInlineFullBorder(attrs, borderedClasses);
@@ -545,15 +604,15 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
         const borderedAncestors = stack.filter(x => x.isBordered);
         if (borderedAncestors.length >= 1) {
           const chain = [...borderedAncestors.map(x => x.label), label].join(' > ');
-          add('nested-borders', 'nested-border-depth', lineAt(m.index), `nested bordered container depth=${borderedAncestors.length + 1}: ${chain}`);
+          add('nested-borders', 'nested-border-depth', tagLine, `nested bordered container depth=${borderedAncestors.length + 1}: ${chain}`);
         }
       }
       if (isModal && stack.some(x => x.isModal)) {
-        add('interaction', 'nested-modals', lineAt(m.index), `nested modal <${label}> inside open modal`);
+        add('interaction', 'nested-modals', tagLine, `nested modal <${label}> inside open modal`);
       }
       if (!selfClose) {
         const isCard = (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard);
-        stack.push({ tag, label, line: lineAt(m.index), startIdx: m.index + m[0].length, isBordered, isModal, isCard, leafCount: 0 });
+        stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, isCard, leafCount: 0 });
       }
     }
 
@@ -566,9 +625,6 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
     }
     for (const m of markup.matchAll(/[¶§]|\s·\s/g)) {
       add('ornamentation', 'unusual-glyph-or-separator', lineAt(m.index), `decorative glyph/separator (${JSON.stringify(m[0])})`);
-    }
-    for (const m of markup.matchAll(/style\s*=\s*["'][^"']*opacity\s*:\s*0(?:\s*;|\s*["'])/gi)) {
-      add('layout-geometry', 'scroll-fade-trap', lineAt(m.index), 'inline opacity:0 content element');
     }
   }
   return { file: filename, mode: 'static', violations };
@@ -601,17 +657,107 @@ export function auditStaticFiles(paths, opts = {}) {
   return { mode: 'static', filesChecked: files.length, violations };
 }
 
-function getGitChangedUiFiles(baseRef) {
+export function parseGitDiffAddedLines(diffText) {
+  const byFile = new Map();
+  let curFile = null;
+  let curLine = 0;
+  for (const rawLine of String(diffText || '').split('\n')) {
+    if (rawLine.startsWith('+++ ')) {
+      const p = rawLine.slice(4).trim();
+      if (p === '/dev/null') { curFile = null; continue; }
+      curFile = p.startsWith('b/') ? p.slice(2) : p;
+      if (curFile.startsWith('"') && curFile.endsWith('"')) curFile = curFile.slice(1, -1);
+      if (!byFile.has(curFile)) byFile.set(curFile, new Set());
+      continue;
+    }
+    if (rawLine.startsWith('--- ') || rawLine.startsWith('diff --git ')) continue;
+    const hunk = rawLine.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+    if (hunk) {
+      curLine = Number(hunk[1]);
+      continue;
+    }
+    if (!curFile || curLine <= 0) continue;
+    if (rawLine.startsWith('+')) {
+      byFile.get(curFile).add(curLine);
+      curLine++;
+    } else if (rawLine.startsWith(' ')) {
+      curLine++;
+    }
+  }
+  return byFile;
+}
+
+function getGitDiffTargets(baseRef, cwd = process.cwd()) {
+  let repoRoot = '';
   try {
-    const args = baseRef ? ['diff', '--name-only', baseRef, '--'] : ['status', '--porcelain'];
-    const raw = execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const files = baseRef
-      ? raw.split('\n').map(s => s.trim()).filter(Boolean)
-      : raw.split('\n').map(l => l.slice(3).trim().replace(/^.* -> /, '')).filter(Boolean);
-    return files.filter(f => UI_EXT_RE.test(f) && fs.existsSync(f));
+    repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {
     return [];
   }
+  if (!repoRoot) return [];
+
+  const gitDiff = args => execFileSync('git', ['-c', 'diff.noprefix=false', '-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color', ...args], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 20 * 1024 * 1024,
+  });
+
+  const addedByRel = new Map();
+  const mergeDiff = text => {
+    for (const [rel, lines] of parseGitDiffAddedLines(text)) {
+      if (!addedByRel.has(rel)) addedByRel.set(rel, new Set());
+      const dst = addedByRel.get(rel);
+      for (const ln of lines) dst.add(ln);
+    }
+  };
+
+  if (baseRef) {
+    try { mergeDiff(gitDiff([baseRef, '--'])); } catch { return []; }
+  } else {
+    let usedHead = false;
+    try {
+      mergeDiff(gitDiff(['HEAD', '--']));
+      usedHead = true;
+    } catch {}
+    if (!usedHead) {
+      try { mergeDiff(gitDiff(['--'])); } catch {}
+      try { mergeDiff(gitDiff(['--cached', '--'])); } catch {}
+    }
+    try {
+      const untracked = execFileSync('git', ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard'], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).split('\n').map(s => s.trim()).filter(Boolean);
+      for (const rel of untracked) {
+        if (UI_EXT_RE.test(rel) && !addedByRel.has(rel)) addedByRel.set(rel, null);
+      }
+    } catch {}
+  }
+
+  const targets = [];
+  for (const [rel, addedLines] of addedByRel) {
+    if (!UI_EXT_RE.test(rel)) continue;
+    if (addedLines !== null && addedLines.size === 0) continue;
+    const abs = path.resolve(repoRoot, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    targets.push({ file: abs, addedLines });
+  }
+  return targets;
+}
+
+export function auditGitDiff(baseRef = '', opts = {}) {
+  const targets = getGitDiffTargets(baseRef, opts.cwd || process.cwd());
+  if (!targets.length) return { mode: 'diff', filesChecked: 0, violations: [] };
+  const violations = [];
+  for (const { file, addedLines } of targets) {
+    const res = auditStaticSource(fs.readFileSync(file, 'utf8'), file, opts);
+    for (const v of res.violations) {
+      if (addedLines === null || addedLines.has(v.line)) violations.push(v);
+    }
+  }
+  return { mode: 'diff', filesChecked: targets.length, violations };
 }
 
 async function main() {
@@ -639,8 +785,7 @@ async function main() {
   } else if (diffIdx >= 0) {
     const next = argv[diffIdx + 1];
     const baseRef = next && !next.startsWith('--') ? next : '';
-    const files = getGitChangedUiFiles(baseRef);
-    result = files.length ? auditStaticFiles(files, { check }) : { mode: 'static', filesChecked: 0, violations: [] };
+    result = auditGitDiff(baseRef, { check });
   } else {
     console.error('Usage: deslop-verify.mjs [--dom <file|url> | --static <paths...> | --diff [baseRef]] [--check all|nested-borders|density|ornamentation|layout-geometry|interaction] [--json]');
     process.exit(2);

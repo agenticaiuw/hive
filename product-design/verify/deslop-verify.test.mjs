@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { auditDeslopUrl, auditStaticSource, CHECK_GROUPS } from './deslop-verify.mjs';
+import { auditDeslopUrl, auditGitDiff, auditStaticSource, CHECK_GROUPS, parseGitDiffAddedLines } from './deslop-verify.mjs';
 import { findChrome } from './headless-browser.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -268,5 +268,119 @@ test('DOM/CSS geometry audit catches full deslop-ui catalog on slop fixture and 
     assert.equal(CHECK_GROUPS.length, 5);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('static audit excludes visually-hidden file inputs, sr-only/aria-hidden controls, and hidden backing selects while catching real traps', () => {
+  const html = `<!doctype html>
+<html><body>
+  <input id="files" type="file" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none">
+  <textarea class="sr-only" style="opacity:0"></textarea>
+  <div aria-hidden="true" style="opacity:0">Decorative spacer</div>
+  <div class="tooltip" role="tooltip" style="opacity:0">Hint</div>
+  <!-- @rule-exempt:hive.no-native-dropdowns-or-sheets reason="hidden backing controls" --><select id="provider" hidden><option>a</option></select>
+  <select id="effort" style="display:none"><option>b</option></select>
+  <div style="opacity:0;transition:opacity 0.3s">Real scroll fade trap</div>
+  <select id="visible-raw"><option>c</option></select>
+</body></html>`;
+  const res = auditStaticSource(html, 'mixed.html');
+  const fade = res.violations.filter(v => v.code === 'scroll-fade-trap');
+  const rawSel = res.violations.filter(v => v.code === 'raw-select');
+  assert.equal(fade.length, 1, `expected exactly 1 real scroll-fade-trap, got: ${JSON.stringify(fade)}`);
+  assert.equal(fade[0].line, 9);
+  assert.equal(rawSel.length, 1, `expected exactly 1 visible raw-select, got: ${JSON.stringify(rawSel)}`);
+  assert.equal(rawSel[0].line, 10);
+});
+
+test('static audit reports accurate line numbers for CSS violations inside HTML <style> blocks', () => {
+  const html = [
+    '<!doctype html>',
+    '<html>',
+    '<head>',
+    '<style>',
+    '  .ok { color: #fff; }',
+    '  .bad-stripe { border-left: 4px solid #3b82f6; }',
+    '</style>',
+    '</head>',
+    '<body><div class="bad-stripe">Hi</div></body>',
+    '</html>',
+  ].join('\n');
+  const res = auditStaticSource(html, 'style-lines.html');
+  const stripe = res.violations.find(v => v.code === 'colored-left-border');
+  assert.ok(stripe, 'expected colored-left-border violation');
+  assert.equal(stripe.line, 6);
+});
+
+test('diff mode flags only newly added (+) lines, ignores pre-existing lines, and exits 0 outside git or with non-UI changes', () => {
+  const parsed = parseGitDiffAddedLines([
+    'diff --git a/app.html b/app.html',
+    '--- a/app.html',
+    '+++ b/app.html',
+    '@@ -10,0 +11,2 @@',
+    '+<div style="opacity:0">New trap</div>',
+    '+<p>ok</p>',
+    '@@ -20,2 +22,0 @@',
+    '-<p>deleted</p>',
+    '-<p>deleted 2</p>',
+  ].join('\n'));
+  assert.deepEqual([...parsed.get('app.html')], [11, 12]);
+
+  // Outside a git repo: exits 0 gracefully with 0 violations
+  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-nongit-'));
+  try {
+    const res = auditGitDiff('', { cwd: nonGitDir });
+    assert.deepEqual(res.violations, []);
+    assert.equal(res.filesChecked, 0);
+  } finally {
+    fs.rmSync(nonGitDir, { recursive: true, force: true });
+  }
+
+  // Inside a real git repo with pre-existing violation on line 3, editing unrelated line 5 must pass
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-gitdiff-'));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', stdio: 'pipe' });
+    git('init', '-q');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.com');
+    const htmlPath = path.join(repoDir, 'page.html');
+    const baseLines = [
+      '<!doctype html>',
+      '<html><body>',
+      '<div style="opacity:0">Pre-existing line</div>',
+      '<select><option>Pre-existing select</option></select>',
+      '<p>Clean content</p>',
+      '</body></html>',
+    ];
+    fs.writeFileSync(htmlPath, baseLines.join('\n') + '\n');
+    git('add', 'page.html');
+    git('commit', '-q', '-m', 'init');
+
+    // Edit only unrelated non-UI file -> exits 0
+    fs.writeFileSync(path.join(repoDir, 'server.rs'), 'fn main() {}\n');
+    const nonUiRes = auditGitDiff('', { cwd: repoDir });
+    assert.deepEqual(nonUiRes.violations, []);
+    assert.equal(nonUiRes.filesChecked, 0);
+
+    // Edit unrelated clean line 5 in page.html -> pre-existing lines 3 & 4 must NOT be flagged
+    const editedClean = [...baseLines];
+    editedClean[4] = '<p>Updated clean content</p>';
+    fs.writeFileSync(htmlPath, editedClean.join('\n') + '\n');
+    const cleanDiffRes = auditGitDiff('', { cwd: repoDir });
+    assert.deepEqual(cleanDiffRes.violations, []);
+
+    // CLI --diff must exit 0 here too
+    const cliOk = execFileSync(process.execPath, [CLI, '--diff'], { cwd: repoDir, encoding: 'utf8' });
+    assert.match(cliOk, /PASSED/);
+
+    // Now add a NEW violation on line 6 -> MUST be flagged on line 6 only (not lines 3 or 4)
+    const editedBad = [...editedClean];
+    editedBad.splice(5, 0, '<div style="opacity:0">Newly introduced fade trap</div>');
+    fs.writeFileSync(htmlPath, editedBad.join('\n') + '\n');
+    const badDiffRes = auditGitDiff('', { cwd: repoDir, check: 'layout-geometry' });
+    assert.equal(badDiffRes.violations.length, 1, `expected only newly added violation, got: ${JSON.stringify(badDiffRes.violations)}`);
+    assert.equal(badDiffRes.violations[0].code, 'scroll-fade-trap');
+    assert.equal(badDiffRes.violations[0].line, 6);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
