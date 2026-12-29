@@ -380,6 +380,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 }
                 let outcome = upload_local_outcome_images_in(raw_outcome, &folder, &sess_id, &default_brain_roots(), hive);
                 let mut body = json!({"done":done,"outcome":outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
+                if !folder.trim().is_empty() { body["folder"] = json!(folder); }
                 if !item["depends_on"].is_null() { body["depends_on"] = item["depends_on"].clone(); }
                 if item["options"].is_array() { body["options"] = item["options"].clone(); }
                 if item["fields"].is_array() {
