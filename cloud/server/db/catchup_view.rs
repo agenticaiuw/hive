@@ -995,7 +995,7 @@ mod tests {
         std::fs::write(dir.join("hello.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
         std::process::Command::new("git").args(["add", "hello.rs"]).current_dir(&dir).output().ok();
         std::process::Command::new("git").args(["commit", "-m", "feat"]).current_dir(&dir).output().ok();
-        let sha_out = std::process::Command::new("git").args(["rev-parse", "--short=8", "HEAD"]).current_dir(&dir).output().unwrap();
+        let sha_out = std::process::Command::new("git").args(["rev-parse", "--short=12", "HEAD"]).current_dir(&dir).output().unwrap();
         let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
 
         let hive = Hive::new(Db::open(":memory:"), dir.clone(), Some(dir.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, "p".into(), String::new());

@@ -186,7 +186,7 @@ mod tests {
         git(&["add", "."]); git(&["commit", "-m", "init"]);
         for (f, c) in [("RuntimeSync.swift", "let x = 2\n"), ("Other.swift", "let y = 2\n"), ("Cargo.lock", "v2\n")] { std::fs::write(dir.join(f), c).unwrap(); }
         git(&["add", "."]); git(&["commit", "-m", "update"]);
-        let diff = synthesize_task_outcome_diff(Some(&dir), &format!("Styled #0b0d12 and fixed RuntimeSync.swift in {}.", git(&["rev-parse", "--short=8", "HEAD"])), &[], &[], None);
+        let diff = synthesize_task_outcome_diff(Some(&dir), &format!("Styled #0b0d12 and fixed RuntimeSync.swift in {}.", git(&["rev-parse", "--short=12", "HEAD"])), &[], &[], None);
         assert!(diff.contains("RuntimeSync.swift") && diff.contains("+let x = 2") && !diff.contains("Other.swift") && !diff.contains("Cargo.lock"));
         std::fs::write(dir.join("RuntimeSync.swift"), format!("{}\n", "let big_line_payload = 1234567890;\n".repeat(1600))).unwrap();
         let fb = synthesize_task_outcome_diff(Some(&dir), "Edited", &[], &["RuntimeSync.swift".into()], None);
