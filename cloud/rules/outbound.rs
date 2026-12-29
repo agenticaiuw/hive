@@ -225,6 +225,64 @@ pub fn format_outbound_tool_summary(name: &str, args: &Value) -> String {
     build_outbound_title(&OutboundDraft { kind: if name.contains("email") { "email" } else { "message" }, to, subject: g("subject"), ..Default::default() }, "")
 }
 
+fn first_field_str(objs: &[&Value], keys: &[&str]) -> String {
+    for obj in objs.iter().filter(|o| o.is_object()) {
+        for k in keys {
+            match &obj[*k] {
+                Value::String(s) if !s.trim().is_empty() => return s.trim().into(),
+                Value::Number(n) => return n.to_string(),
+                Value::Array(arr) => {
+                    let ps: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from).or_else(|| ["email", "address", "name", "id"].iter().find_map(|sub| v[*sub].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)))).collect();
+                    if !ps.is_empty() { return ps.join(", "); }
+                }
+                _ => {}
+            }
+        }
+    }
+    String::new()
+}
+
+fn split_mcp_tool(raw_tool: &str, args: &Value) -> (String, String, Value) {
+    let low = raw_tool.trim().to_ascii_lowercase();
+    let b = low.rsplit("__").next().unwrap_or(&low);
+    let b = b.rsplit(':').next().unwrap_or(b);
+    if b == "call_mcp_tool" || b.ends_with("mcp_tool") {
+        let inner = ["ToolName", "tool_name", "name"].iter().find_map(|k| args[*k].as_str().map(str::trim).filter(|s| !s.is_empty())).unwrap_or("");
+        let srv = ["ServerName", "server_name", "server"].iter().find_map(|k| args[*k].as_str().map(str::trim).filter(|s| !s.is_empty())).unwrap_or("");
+        let ia = if args["Arguments"].is_object() { args["Arguments"].clone() } else if args["arguments"].is_object() { args["arguments"].clone() } else { args.clone() };
+        return (srv.into(), inner.to_ascii_lowercase(), ia);
+    }
+    if let Some((s, t)) = raw_tool.trim().strip_prefix("mcp__").and_then(|r| r.split_once("__")).or_else(|| raw_tool.trim().split_once(':')) {
+        return (s.trim().into(), t.trim().to_ascii_lowercase(), args.clone());
+    }
+    (String::new(), low, args.clone())
+}
+
+/// Classifies direct or `call_mcp_tool`-wrapped external MCP outbound send/post tools and
+/// returns `(human_summary, outbound_preview_json)` for Hive's floating Approval HUD.
+pub fn classify_external_mcp_outbound(tool_name: &str, args: &Value) -> Option<(String, String)> {
+    let (server, inner_tool, ia) = split_mcp_tool(tool_name, args);
+    let b = inner_tool.rsplit("__").next().unwrap_or(&inner_tool);
+    let base = b.rsplit(':').next().unwrap_or(b).rsplit('/').next().unwrap_or(b);
+    let ok = matches!(base, "send_email" | "reply_or_forward_email" | "schedule_email" | "create_announcement" | "mirror_announcement_to_discord" | "manage_social_post" | "hub_post")
+        || ["_send_message", "_post_message", "_publish_post"].iter().any(|suf| base.len() > suf.len() && base.ends_with(suf));
+    if !ok || (base == "manage_social_post" && matches!(ia["action"].as_str().unwrap_or("").trim().to_ascii_lowercase().as_str(), "list" | "get" | "read" | "fetch" | "status" | "search")) { return None; }
+    let objs = [&ia, if ia["body"].is_object() { &ia["body"] } else { &Value::Null }];
+    let platform = first_field_str(&objs, &["platform", "platforms"]);
+    let raw_svc = if !platform.is_empty() { platform.as_str() } else if base.contains("discord") { "discord" } else { base.strip_suffix("_send_message").or_else(|| base.strip_suffix("_post_message")).or_else(|| base.strip_suffix("_publish_post")).unwrap_or(server.as_str()) };
+    let site_label = match raw_svc.trim().to_ascii_lowercase().as_str() { "" | "hive" | "hive_hive" => String::new(), "discord" => "Discord".into(), "slack" => "Slack".into(), "gmail" => "Gmail".into(), "x" | "twitter" => "X".into(), "linkedin" => "LinkedIn".into(), "threads" => "Threads".into(), "reddit" => "Reddit".into(), "bluesky" | "bsky" => "Bluesky".into(), _ => raw_svc.trim().into() };
+    let kind = if base.contains("email") { "email" } else if base.contains("announcement") { "announcement" } else if base.ends_with("_send_message") || base.ends_with("_post_message") { "message" } else if base.contains("post") { "post" } else { "outbound" };
+    let d = OutboundDraft {
+        kind, site_label, site_host: String::new(),
+        to: first_field_str(&objs, &["to", "recipients", "recipient", "to_email", "to_emails", "email", "emails", "channel", "channel_id", "channel_name", "discord_channel", "room", "chat_id", "target", "audience", "thread_id", "path"]),
+        cc: first_field_str(&objs, &["cc", "cc_emails"]), bcc: first_field_str(&objs, &["bcc", "bcc_emails"]),
+        subject: first_field_str(&objs, &["subject", "title", "headline", "topic"]),
+        body: first_field_str(&objs, &["body", "body_text", "text", "message", "content", "markdown", "caption", "post", "announcement", "body_html", "html"]),
+        raw_detail: json!({"tool": base, "server": server, "args": ia}).to_string(),
+    };
+    Some((build_outbound_title(&d, ""), serialize_outbound_preview(&d)))
+}
+
 pub fn normalize_outbound_approval(tool: &str, action: &str, summary: &str, detail: &str, target_url: &str) -> (String, String) {
     if !(matches!(action, "publish_action" | "outbound_message") || matches!(tool, "publish_approval" | "browser_click" | "browser_js")) { return (summary.into(), detail.into()); }
     let (det, low_s) = (detail.trim(), summary.trim().to_ascii_lowercase());

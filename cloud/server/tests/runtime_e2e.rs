@@ -13,8 +13,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+static VERIFIER_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -92,6 +94,7 @@ fn real_tcp_http_wal_db_approvals_sync_and_websocket_upgrade() {
 #[test]
 fn real_subprocess_fail_closed_read_only_verifier_rejects_then_approves() {
     use std::os::unix::fs::PermissionsExt;
+    let _env_guard = VERIFIER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tmp_dir("verifier");
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -138,6 +141,76 @@ fn real_subprocess_fail_closed_read_only_verifier_rejects_then_approves() {
     assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
     std::env::remove_var("HIVE_TEST_SELF_VERIFIER");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn real_subprocess_acceptance_contract_bounce_wave_wakeup_and_three_strike_escalation() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env_guard = VERIFIER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tmp_dir("acceptance-e2e");
+    let repo = dir.join("repo"); std::fs::create_dir_all(&repo).unwrap();
+    let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+    git(&["init", "-q"]); std::fs::write(repo.join("auth.rs"), "pub fn check(t: &str) -> bool { !t.is_empty() }\n").unwrap();
+    git(&["add", "auth.rs"]); git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    let (counter, mode_file, stop_flag, fake_cli) = (dir.join("count"), dir.join("mode"), dir.join("stop.flag"), dir.join("fake-claude.sh"));
+    std::fs::write(&mode_file, "bounce").unwrap();
+    std::fs::write(&fake_cli, format!("#!/bin/sh\nif echo \"$*\" | grep -q -- '--json-schema'; then\n  echo \"$*\" | grep -q -- '--tools Read' || exit 2\n  echo \"$*\" | grep -q -- '--dangerously-skip-permissions' && exit 3\n  n=0; [ -f \"{0}\" ] && n=$(cat \"{0}\"); n=$((n+1)); echo \"$n\" > \"{0}\"\n  m=$(cat \"{1}\")\n  if [ \"$m\" = \"bounce\" ] && [ \"$n\" = \"1\" ]; then echo '{{\"structured_output\":{{\"approve\":false,\"summary\":\"C2 fail\",\"results\":[{{\"index\":1,\"criterion\":\"Guard rejects empty tokens\",\"status\":\"pass\",\"evidence\":\"auth.rs:1\",\"issue\":\"\"}},{{\"index\":2,\"criterion\":\"Unit test verifies empty token\",\"status\":\"fail\",\"evidence\":\"none\",\"issue\":\"Missing unit test\"}}]}}}}'\n  elif [ \"$m\" = \"bounce\" ]; then echo '{{\"structured_output\":{{\"approve\":true,\"summary\":\"OK\",\"results\":[{{\"index\":1,\"criterion\":\"Guard rejects empty tokens\",\"status\":\"pass\",\"evidence\":\"auth.rs:1\",\"issue\":\"\"}},{{\"index\":2,\"criterion\":\"Unit test verifies empty token\",\"status\":\"pass\",\"evidence\":\"ok\",\"issue\":\"\"}}]}}}}'\n  else echo '{{\"structured_output\":{{\"approve\":false,\"summary\":\"Unmet\",\"results\":[{{\"index\":1,\"criterion\":\"Add acceptance_json\",\"status\":\"fail\",\"evidence\":\"none\",\"issue\":\"Missing column\"}}]}}}}'; fi\n  exit 0\nfi\ni=0; while [ ! -f \"{2}\" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"\"}}'\n", counter.display(), mode_file.display(), stop_flag.display())).unwrap();
+    std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("HIVE_TEST_SELF_VERIFIER", "1");
+    let (hive, _, _) = spawn_real_server(dir.join("state"), Some(repo.clone()), Engine::Claude { cmd: fake_cli.to_string_lossy().into_owned(), env: vec![] });
+    let ts = db::now();
+    let st_of = |id: i64| hive.db.get("select status from tasks where id=?", &[json!(id)]).unwrap()["status"].as_str().unwrap().to_string();
+    let ag_st = |id: i64| hive.db.get("select status from agents where id=?", &[json!(id)]).unwrap()["status"].as_str().unwrap().to_string();
+    let wait_aid = |tid: i64| -> i64 {
+        for _ in 0..16 {
+            if let Some(a) = hive.db.get("select coalesce(agent_id,0) as a from tasks where id=?", &[json!(tid)]).and_then(|r| r["a"].as_i64()).filter(|&a| a > 0) { return a; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let a = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'claude-agent','subagent','Sub','working',?,?)", &[json!(tid), json!(ts), json!(ts)]);
+        hive.db.run("update tasks set agent_id=?, status='working' where id=?", &[json!(a), json!(tid)]);
+        a
+    };
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude-agent','lead','Lead','idle',?,?)", &[json!(ts), json!(ts)]);
+    let lead_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'direct','','Ship auth',?,'direct')", &[json!(ts), json!(json!({"project":"auth-e2e","folder":repo.to_string_lossy()}).to_string())]);
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'auth-e2e','Lead','Ship auth','[\"vm\"]','normal','idle',?,'direct',?,?)", &[json!(lead_req), json!(lead_aid), json!(ts), json!(ts)]);
+    hive.db.run("update agents set task_id=? where id=?", &[json!(lead_root), json!(lead_aid)]);
+    let ck1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'auth-e2e','Auth guard','guard','[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(lead_req), json!(lead_aid), json!(ts), json!(ts)]);
+    let ck2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,at,updated) values(?,'auth-e2e','Auth docs','docs','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?)", &[json!(lead_req), json!(lead_aid), json!(ck1), json!(ts), json!(ts)]);
+    let crits = json!(["Guard rejects empty tokens", "Unit test verifies empty token"]);
+    let (ok1, raw1, _) = hive.run_tool("spawn_subagent", &json!({"title":"Auth Guard","prompt":"Guard empty tokens","provider":"claude","model":"claude-sonnet-5-5","effort":"low","target_tasks":[ck1],"acceptance":crits}), lead_aid, lead_root);
+    assert!(ok1, "{raw1}");
+    let sp1: Value = serde_json::from_str(&raw1).unwrap(); let sub1 = sp1["task_id"].as_i64().unwrap();
+    let sub1_row = hive.db.get("select * from tasks where id=?", &[json!(sub1)]).unwrap();
+    let sub1_ctx: Value = serde_json::from_str(hive.db.get("select context from requests where id=?", &[sub1_row["request_id"].clone()]).unwrap()["context"].as_str().unwrap()).unwrap();
+    assert_eq!((&sp1["acceptance"], serde_json::from_str::<Value>(sub1_row["acceptance_json"].as_str().unwrap()).unwrap(), &sub1_ctx["acceptance"]), (&crits, crits.clone(), &crits));
+    let s1_aid = wait_aid(sub1);
+    let (ok2, raw2, _) = hive.run_tool("spawn_subagent", &json!({"title":"Auth Docs","prompt":"Update docs","provider":"claude","model":"claude-sonnet-5-5","effort":"low","target_tasks":[ck2],"depends_on":[sub1]}), lead_aid, lead_root);
+    assert!(ok2, "{raw2}"); let sub2 = serde_json::from_str::<Value>(&raw2).unwrap()["task_id"].as_i64().unwrap();
+    let (e1_ok, e1_msg, _) = hive.run_tool("end_tasks", &json!({"task":ck1,"done":true,"outcome":"Added guard."}), s1_aid, sub1);
+    assert!(!e1_ok && e1_msg.contains("[2] FAIL: Missing unit test") && st_of(ck1) != "done" && st_of(sub2) == "waiting_on" && ag_st(lead_aid) == "idle");
+    let (e2_ok, e2_msg, _) = hive.run_tool("end_tasks", &json!({"task":ck1,"done":true,"outcome":"Added guard and unit test."}), s1_aid, sub1);
+    assert!(e2_ok, "{e2_msg}"); assert_eq!((st_of(ck1).as_str(), std::fs::read_to_string(&counter).unwrap().trim()), ("done", "2"));
+    hive.end_task(sub1, &json!({"done":true,"outcome":"Done"})).unwrap();
+    let s2_st_after = st_of(sub2);
+    assert!(matches!(s2_st_after.as_str(), "working" | "open" | "queued"), "sub2 must advance silently out of waiting_on, got {s2_st_after}");
+    assert_eq!((std::fs::read_to_string(&counter).unwrap().trim(), ag_st(lead_aid).as_str()), ("2", "idle"));
+    let s2_aid = wait_aid(sub2);
+    assert!(hive.run_tool("end_tasks", &json!({"task":ck2,"done":true,"outcome":"Updated auth docs."}), s2_aid, sub2).0);
+    hive.end_task(sub2, &json!({"done":true,"outcome":"Docs done"})).unwrap();
+    assert_eq!(ag_st(lead_aid), "working");
+    assert!(hive.db.get("select 1 from log where task_id=? and who='handoff' and text like 'Subagent wave complete (2 subagents finished%'", &[json!(lead_root)]).is_some());
+    std::fs::write(&mode_file, "always_fail").unwrap();
+    hive.pause_task(lead_root).unwrap();
+    hive.db.run("update tasks set progress='' where id=?", &[json!(lead_root)]);
+    let ck3 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'auth-e2e','DB col','col','[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(lead_req), json!(lead_aid), json!(ts), json!(ts)]);
+    let (ok3, raw3, _) = hive.run_tool("spawn_subagent", &json!({"title":"DB Mig","prompt":"Add column","provider":"claude","model":"claude-sonnet-5-5","effort":"low","target_tasks":[ck3],"acceptance":["Add acceptance_json"]}), lead_aid, lead_root);
+    assert!(ok3, "{raw3}"); let sub3 = serde_json::from_str::<Value>(&raw3).unwrap()["task_id"].as_i64().unwrap(); let s3_aid = wait_aid(sub3);
+    for a in 1..=2 { let (ok, m, _) = hive.run_tool("end_tasks", &json!({"task":ck3,"done":true,"outcome":"Tried migration."}), s3_aid, sub3); assert!(!ok && m.contains(&format!("attempt {a}/3")) && ag_st(lead_aid) == "idle" && st_of(ck3) != "done"); }
+    let (ok_3, m_3, _) = hive.run_tool("end_tasks", &json!({"task":ck3,"done":true,"outcome":"Tried 3."}), s3_aid, sub3);
+    assert!(!ok_3 && m_3.contains("3 times and escalated to Lead") && st_of(sub3) == "needs" && st_of(ck3) != "done" && ag_st(lead_aid) == "working", "ok_3={ok_3} m_3={m_3} sub3={} ck3={} lead_ag={} lead_t={}", st_of(sub3), st_of(ck3), ag_st(lead_aid), st_of(lead_root));
+    assert!(hive.db.get("select 1 from log where task_id=? and who='handoff' and instr(text,'paused (harness)')>0", &[json!(lead_root)]).is_some());
+    std::fs::write(&stop_flag, "1").unwrap(); std::env::remove_var("HIVE_TEST_SELF_VERIFIER"); std::fs::remove_dir_all(&dir).ok();
 }
 
 #[derive(Debug, Clone)]

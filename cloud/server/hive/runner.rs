@@ -658,7 +658,12 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
                 NO_HOOKS,
             ]);
             if read_only {
-                let needs_read = !att_dirs.is_empty() || input.contains("Attachment:") || prompt.contains("ATTACHED OWNER IMAGES/FILES") || prompt.contains("inspect the listed changed files");
+                let needs_read = !att_dirs.is_empty()
+                    || input.contains("Attachment:")
+                    || prompt.contains("ATTACHED OWNER IMAGES/FILES")
+                    || prompt.contains("inspect the listed changed files")
+                    || prompt.contains("read_file")
+                    || prompt.contains("inspect files");
                 c.args(["--tools", if needs_read { "Read" } else { "" }]);
             } else {
                 c.args(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);

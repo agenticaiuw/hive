@@ -353,7 +353,9 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
         let note = format!("Dependency #{completed_tid} ({done_lbl}) completed! Outcome: {}. Dependent task #{dep_tid} ({}) is now UNBLOCKED — start or delegate it now.", short(&outcome, 300), short(&s(&row["title"]), 90));
         let is_external = aid > 0 && hive.db.get("select role, kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["role"]) == "external" || s(&a["kind"]) == "claude");
         if mode == "checklist" && matches!(st.as_str(), "open" | "waiting_on" | "queued") {
-            let wake_other = aid > 0 && aid != done_aid;
+            let dep_has_sub = hive.has_active_or_pending_subagent_for_target(dep_tid);
+            let done_is_child_with_siblings = aid > 0 && hive.is_child_subagent_of_agent_with_active_siblings(completed_tid, aid);
+            let wake_other = aid > 0 && aid != done_aid && !dep_has_sub && !done_is_child_with_siblings;
             let working_now = if aid > 0 { hive.db.get("select count(*) as n from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='working'", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0) } else { 0 };
             let cap = if aid > 0 { hive.checklist_working_cap(aid) as i64 } else { 0 };
             let next_st = if wake_other && working_now < cap { "working" } else { "open" };

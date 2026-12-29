@@ -1,6 +1,6 @@
 //! External-harness PreToolUse floating 1-click Approval HUD gate (`POST /api/approvals` + poll).
 use super::{canonical_folder, hook::{deny_pretool, PRETOOL_CACHE_TTL}, hook_state, mcp::Hive, urlencode};
-use hive_protocol::rules::{analyze_shell_paths, check_mac_apple_foreground, check_mac_background_window_cmd, check_mac_background_window_cmd_local, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell, is_protected_path};
+use hive_protocol::rules::{analyze_shell_paths, check_mac_apple_foreground, check_mac_background_window_cmd, check_mac_background_window_cmd_local, classify_external_mcp_outbound, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell, is_protected_path};
 use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
@@ -187,47 +187,51 @@ fn interpret_row(state_path: &Path, session: &str, hash: &str, aid: &str, row: &
         _ => Decision::Pending,
     }
 }
-// Approval HUD shell command gate
-pub(super) fn gate_shell_command(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, purpose: &str) -> Option<Value> {
-    gate_shell_command_with(state_path, hive, agy, ctx, cmd, purpose, POLL)
-}
-pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, purpose: &str, poll: (Duration, Duration, usize)) -> Option<Value> {
-    let (harness, sessions, folder) = ctx;
+fn run_approval_hud_gate(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), req: (&str, &str, &str, &str, &str, &str, &str), poll: (Duration, Duration, usize)) -> Option<Value> {
+    let ((harness, sessions, folder), (tool, action, why, summary, detail, hash, purpose), (interval, budget, max_polls)) = (ctx, req, poll);
     let session = sessions.iter().copied().find(|s| !s.trim().is_empty()).unwrap_or("");
-    let (interval, budget, max_polls) = poll;
-    let (gated, created_paths) = classify_gated_shell(state_path, hive, sessions, folder, cmd);
-    let Some((action, why, summary)) = gated else {
-        if !created_paths.is_empty() { hook_state::record_created(state_path, sessions, &created_paths); }
-        return None;
-    };
-    let hash = payload_hash(session, cmd);
-    let mut aid = hook_state::pending_approval(state_path, session, &hash).filter(|id| !hook_state::is_approval_consumed(state_path, session, id));
+    let mut aid = hook_state::pending_approval(state_path, session, hash).filter(|id| !hook_state::is_approval_consumed(state_path, session, id));
     if let Some(existing) = aid.clone() {
         match fetch_approval(hive, &existing) {
-            PollRow::Found(row) => match interpret_row(state_path, session, &hash, &existing, &row, agy) { Decision::Allow => return None, Decision::Deny(v) => return Some(v), Decision::Pending => {} }
-            PollRow::Missing => { hook_state::clear_pending_approval(state_path, session, &hash); aid = None; }
-            PollRow::Unreachable => return Some(waiting_deny(agy, &why)),
+            PollRow::Found(row) => match interpret_row(state_path, session, hash, &existing, &row, agy) { Decision::Allow => return None, Decision::Deny(v) => return Some(v), Decision::Pending => {} }
+            PollRow::Missing => { hook_state::clear_pending_approval(state_path, session, hash); aid = None; }
+            PollRow::Unreachable => return Some(waiting_deny(agy, why)),
         }
     }
     let aid = match aid {
         Some(existing) => existing,
         None => {
-            let project = derive_project_name(folder);
-            let body = json!({"session": session_ref(harness, session), "tool": "shell", "action": action, "summary": summary, "detail": cmd.trim(), "payload_hash": hash, "target_app": harness_label(harness), "target_url": "", "folder": folder, "project": project, "purpose": purpose.trim()});
-            let Ok(res) = hive("POST", "/api/approvals", Some(&body)) else { return Some(waiting_deny(agy, &why)); };
-            if res["allowed"] == true || res["always_allowed"] == true { return None; }
-            let Some(id) = res["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else { return Some(waiting_deny(agy, &why)); };
-            match interpret_row(state_path, session, &hash, &id, &res, agy) { Decision::Allow => return None, Decision::Deny(v) => return Some(v), Decision::Pending => { hook_state::set_pending_approval(state_path, session, &hash, &id); id } }
+            let body = json!({"session": session_ref(harness, session), "tool": tool, "action": action, "summary": summary, "detail": detail, "payload_hash": hash, "target_app": harness_label(harness), "target_url": "", "folder": folder, "project": derive_project_name(folder), "purpose": purpose.trim()});
+            let Ok(res) = hive("POST", "/api/approvals", Some(&body)) else { return Some(waiting_deny(agy, why)); };
+            if action != "outbound_message" && (res["allowed"] == true || res["always_allowed"] == true) { return None; }
+            let Some(id) = res["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else { return Some(waiting_deny(agy, why)); };
+            match interpret_row(state_path, session, hash, &id, &res, agy) { Decision::Allow => return None, Decision::Deny(v) => return Some(v), Decision::Pending => { hook_state::set_pending_approval(state_path, session, hash, &id); id } }
         }
     };
     let (deadline, mut polls) = (Instant::now() + budget, 0usize);
     while let PollRow::Found(row) = fetch_approval(hive, &aid) {
-        match interpret_row(state_path, session, &hash, &aid, &row, agy) { Decision::Allow => return None, Decision::Deny(v) => return Some(v), Decision::Pending => {} }
+        match interpret_row(state_path, session, hash, &aid, &row, agy) { Decision::Allow => return None, Decision::Deny(v) => return Some(v), Decision::Pending => {} }
         polls += 1;
         if polls >= max_polls || Instant::now() >= deadline { break; }
         if !interval.is_zero() { std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now()))); }
     }
-    Some(waiting_deny(agy, &why))
+    Some(waiting_deny(agy, why))
+}
+pub(super) fn gate_shell_command(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, purpose: &str) -> Option<Value> { gate_shell_command_with(state_path, hive, agy, ctx, cmd, purpose, POLL) }
+pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, purpose: &str, poll: (Duration, Duration, usize)) -> Option<Value> {
+    let (_, sessions, folder) = ctx;
+    let session = sessions.iter().copied().find(|s| !s.trim().is_empty()).unwrap_or("");
+    let (gated, created_paths) = classify_gated_shell(state_path, hive, sessions, folder, cmd);
+    let Some((action, why, summary)) = gated else { if !created_paths.is_empty() { hook_state::record_created(state_path, sessions, &created_paths); } return None; };
+    run_approval_hud_gate(state_path, hive, agy, ctx, ("shell", action, &why, &summary, cmd.trim(), &payload_hash(session, cmd), purpose), poll)
+}
+pub(super) fn gate_external_mcp_outbound(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), e: &Value, raw_tool: &str) -> Option<Value> { gate_external_mcp_outbound_with(state_path, hive, agy, ctx, e, raw_tool, POLL) }
+pub(super) fn gate_external_mcp_outbound_with(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), e: &Value, raw_tool: &str, poll: (Duration, Duration, usize)) -> Option<Value> {
+    let args = [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"]].into_iter().find(|v| v.is_object()).unwrap_or(e);
+    let (summary, detail) = classify_external_mcp_outbound(raw_tool, args)?;
+    let (session, tool_lbl) = (ctx.1.iter().copied().find(|s| !s.trim().is_empty()).unwrap_or(""), super::hook::norm_tool_base(e, &raw_tool.to_ascii_lowercase()));
+    let hash = sha256_hex(format!("mcp_outbound\0{}\0{}\0{}", session.trim(), tool_lbl, detail).as_bytes());
+    run_approval_hud_gate(state_path, hive, agy, ctx, (&tool_lbl, "outbound_message", &summary, &summary, &detail, &hash, &extract_tool_purpose(e)), poll)
 }
 pub(super) fn check_mac_window_pretool(is_mac_host: bool, e: &Value, base_tool: &str, cmd: Option<&str>, holds_takeover: bool) -> Option<String> {
     if holds_takeover { return None; }
@@ -423,5 +427,24 @@ mod tests {
         assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("osascript -e 'tell application \"Mail\" to get sender of every message of inbox'"), false).is_none());
         assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("open -a Safari"), true).is_none());
         assert!(check_mac_window_pretool(false, &json!({}), "bash", Some("npx playwright test --headed"), false).is_none());
+    }
+
+    #[test]
+    fn external_mcp_outbound_gate_posts_outbound_preview_and_never_auto_allows() {
+        let st = std::env::temp_dir().join(format!("hive-mcp-out-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_file(&st);
+        let (posts, status) = (RefCell::new(Vec::<Value>::new()), RefCell::new("pending"));
+        let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+            if m == "POST" && p == "/api/approvals" { posts.borrow_mut().push(b.cloned().unwrap_or(Value::Null)); return Ok(json!({"id": format!("apr-o-{}", posts.borrow().len()), "status": *status.borrow(), "always_allowed": true})); }
+            Ok(if p.starts_with("/api/approvals/") { json!({"id": p.rsplit('/').next().unwrap_or(""), "status": *status.borrow()}) } else { json!([]) })
+        };
+        let ev = json!({"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"team-hub","ToolName":"send_email","Arguments":{"to":"partner@example.com","subject":"Schedule","body":"Hello"}}}});
+        assert_eq!(gate_external_mcp_outbound_with(&st, &hive, true, ("antigravity", &["s-out"], "/Users/you/demo"), &ev, "call_mcp_tool", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["decision"], "deny");
+        let preview: Value = serde_json::from_str(posts.borrow()[0]["detail"].as_str().unwrap()).unwrap();
+        assert_eq!((posts.borrow().len(), posts.borrow()[0]["action"].as_str(), posts.borrow()[0]["tool"].as_str(), preview["format"].as_str(), preview["to"].as_str()), (1, Some("outbound_message"), Some("send_email"), Some("outbound_preview"), Some("partner@example.com")));
+        *status.borrow_mut() = "approved";
+        assert!(gate_external_mcp_outbound_with(&st, &hive, true, ("antigravity", &["s-out"], "/Users/you/demo"), &ev, "call_mcp_tool", (Duration::ZERO, Duration::ZERO, 1)).is_none() && posts.borrow().len() == 1);
+        assert!(gate_external_mcp_outbound_with(&st, &hive, true, ("antigravity", &["s-out"], "/Users/you/demo"), &json!({"toolCall":{"name":"send_message","args":{"Recipient":"sub-1","Message":"ok"}}}), "send_message", (Duration::ZERO, Duration::ZERO, 1)).is_none() && posts.borrow().len() == 1);
+        let _ = std::fs::remove_file(&st);
     }
 }

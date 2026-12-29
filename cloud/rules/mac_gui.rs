@@ -267,6 +267,11 @@ pub fn check_osascript_body(body: &str) -> Option<&'static str> {
     {
         return Some("osascript creating visible window or modal dialog");
     }
+    let creates_apple_item = (norm.contains("calendar") && (norm.contains("make new event") || norm.contains(".event(")))
+        || (norm.contains("reminders") && (norm.contains("make new reminder") || norm.contains(".reminder(")));
+    if creates_apple_item && !norm.contains("[hive]") {
+        return Some("raw osascript Calendar/Reminders creation missing `[Hive]` prefix — use `mac_apple` (`create_event`/`create_reminder`) instead");
+    }
     if norm.contains("system events")
         && (has_word(&norm, "keystroke")
             || norm.contains("key code")
@@ -588,6 +593,8 @@ swiftc /tmp/wk_repro2.swift -framework AppKit -framework WebKit -o /tmp/wk_repro
             "osascript -e 'tell application \"System Events\" to set frontmost of process \"Safari\" to true'",
             "osascript -e 'tell application \"Safari\" to make new window'",
             "osascript -e 'tell application \"System Events\" to keystroke \"k\" using command down'",
+            "osascript -e 'tell application \"Calendar\" to tell calendar \"Work\" to make new event with properties {summary:\"Standup\"}'",
+            "osascript -e 'tell application \"Reminders\" to make new reminder with properties {name:\"Buy milk\"}'",
             "echo 'tell application \"Safari\" to activate' | osascript",
             "osascript <<< 'tell application \"Mail\" to activate'",
             "npx playwright test --headed",
@@ -627,6 +634,8 @@ swiftc /tmp/wk_repro2.swift -framework AppKit -framework WebKit -o /tmp/wk_repro
             "gh run list --limit 5",
             "osascript -e 'tell application \"Mail\" to get sender of every message of inbox'",
             "osascript -e 'tell application \"Calendar\" to get summary of events of calendar \"Work\"'",
+            "osascript -e 'tell application \"Calendar\" to tell calendar \"Work\" to make new event with properties {summary:\"[Hive] Standup\"}'",
+            "osascript -e 'tell application \"Reminders\" to make new reminder with properties {name:\"[Hive] Buy milk\"}'",
             "osascript -e 'tell application \"Notes\" to get name of every note'",
             "osascript -e 'tell application \"System Events\" to get name of first application process whose frontmost is true'",
             "open -g -j -a MyHelper",

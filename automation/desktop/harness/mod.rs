@@ -541,7 +541,7 @@ pub mod hook {
         if let Some(sf) = seen_file.filter(|_| !delegated).map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &folder, session); }
         let raw_event = if !cli_event.is_empty() { cli_event } else { e["hookEventName"].as_str().or(e["hook_event_name"].as_str()).or(e["event"].as_str()).unwrap_or("") };
         let event = norm_event(raw_event);
-        super::preferences::observe(&state_path, session, event, e);
+        super::preferences::observe(&state_path, session, event, e, &folder);
         let out_event = e["hook_event_name"].as_str().or(e["hookEventName"].as_str()).unwrap_or(event);
         let base_head = if !folder.is_empty() { hook_state::session_base_head(&state_path, &folder, session) } else { String::new() };
 
@@ -607,6 +607,7 @@ pub mod hook {
             }
             let base_t = norm_tool_base(e, &tname);
             if let Some(deny) = super::approvals::gate_mac_window_pretool(&state_path, hive, agy, e, &base_t, shell_cmd(e)) { return Some(deny); }
+            if let Some(deny) = super::approvals::gate_external_mcp_outbound(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), e, tool_name(e)) { return Some(deny); }
             if let Some(cmd) = shell_cmd(e) {
                 if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd, &super::approvals::extract_tool_purpose(e)) { return Some(deny); }
                 if let Some((dir, commit_all)) = git_commit_target(cmd, &folder) {
@@ -679,6 +680,15 @@ pub mod hook {
             if ok && super::post_edit::is_post_edit_tool(&tname.to_ascii_lowercase()) {
                 let pe_files = super::post_edit::post_edit_paths(e, tname, &folder);
                 notes.extend(super::post_edit::check_edited_files(&folder, &pe_files));
+                if !delegated && !pe_files.is_empty() {
+                    let pe_pairs: Vec<(String, isize)> = pe_files.iter().map(|p| (p.clone(), 0)).collect();
+                    hook_state::record_touched(&state_path, session, &pe_pairs);
+                    let act_subs = hook_state::active_subagent_count(&state_path, session);
+                    let ot = if act_subs > 0 { Value::Null } else { hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None)) };
+                    if let Some(adv) = super::post_edit::lead_direct_write_advisory(&state_path, session, &folder, &pe_files, ot.as_array().map(Vec::as_slice).unwrap_or(&[]), act_subs) {
+                        if !seen.mark_once(&format!("lead_dw_adv:{session}")) { notes.push(adv); }
+                    }
+                }
                 if !folder.is_empty() { let _ = crate::checkpoints::snapshot(Path::new(&folder), session, &format!("after {tname}")); }
             }
             return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
@@ -906,35 +916,6 @@ pub mod hook {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[test]
-        fn full_access_codex_owner_must_track_work_before_running_commands() {
-            let dir = std::env::temp_dir().join(format!("hive-codex-hook-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();
-            let (seen, state) = (dir.join("seen.json"), dir.join("hook-state.json"));
-            let hive = |_: &str, path: &str, _: Option<&Value>| Ok(if path.starts_with("/api/rules?") { json!([{"id":8,"text":"Keep it simple","when":{"pin_workspace":true}}]) } else { json!([]) });
-            let mut ev = json!({"hook_event_name":"UserPromptSubmit","session_id":"main","cwd":dir,"prompt":"Fix the sidebar","permission_mode":"bypassPermissions"});
-            let send = |e: &Value| handle_with_seen(e, "codex", "", &hive, Some(&seen));
-            assert!(send(&ev).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("add_tasks"));
-            let cmd = json!({"hook_event_name":"PreToolUse","session_id":"main","cwd":dir,"tool_name":"Bash"});
-            for key in ["agent_id", "agent_type"] {
-                let mut child = cmd.clone(); child[key] = json!("worker"); assert!(send(&child).is_none());
-                child["tool_input"] = json!({"command":"git push --force origin main"}); assert_eq!(send(&child).unwrap()["decision"],"block");
-                child["hook_event_name"] = json!("Stop"); assert!(send(&child).is_none());
-            }
-            assert_eq!(send(&cmd).unwrap()["decision"], "block");
-            hook_state::mark_task_recorded(&state, "main", true); assert!(send(&cmd).is_none());
-            let patch = |body: &str| send(&json!({"hook_event_name":"PreToolUse","session_id":"main","cwd":dir,"tool_name":"apply_patch","tool_input":{"command":format!("*** Begin Patch\n{body}*** End Patch")}}));
-            let add = "+x\n".repeat(126);
-            assert!(patch(&format!("*** Add File: a.rs\n{add}*** Add File: b.rs\n{add}")).unwrap()["reason"].as_str().unwrap().contains("250"));
-            let edit = "*** Add File: Menu.svelte\n+x\n";
-            assert!(patch(edit).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R8 Keep it simple") && patch(edit).is_none());
-            send(&json!({"hook_event_name":"PreCompact","session_id":"main","cwd":dir}));
-            assert!(patch(edit).is_some() && patch(&format!("*** Update File: a.rs\n@@\n{}{add}", "-y\n".repeat(126))).is_none());
-            assert!(patch("*** Add File: a.rs\n+x\n*** Delete File: AGENTS.md\n").unwrap()["reason"].as_str().unwrap().contains("protected"));
-            ev["agent_type"] = json!("explorer"); ev["session_id"] = json!("child"); let _ = send(&ev);
-            assert!(hook_state::pending_prompt(&state, "child").is_none());
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-
-        #[test]
         fn antigravity_hooks_track_unified_tasks_emit_protojson_and_guard_stop() {
             let dir = std::env::temp_dir().join(format!("hive-agy-hook-{}", std::process::id()));
             std::fs::remove_dir_all(&dir).ok();
@@ -1012,21 +993,6 @@ pub mod hook {
             assert!(ob["decision"] == "continue" && ob["reason"].as_str().unwrap().contains("finish offline task") && handle_with_seen(&off_stop, "antigravity", "Stop", &offline, Some(&seen)).is_some() && handle_with_seen(&off_stop, "antigravity", "Stop", &offline, Some(&seen)).is_none());
             std::fs::remove_dir_all(&off_dir).ok(); std::fs::remove_dir_all(&dir).ok();
         }
-
-        #[test] fn deduplicates_claude_hook_turns_and_sends_structured_context_only() {
-            let seen = std::env::temp_dir().join(format!("hive-hook-dedup-{}.json", std::process::id())); std::fs::remove_file(&seen).ok();
-            let (posts, rule_gets) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
-                if m == "POST" && p.starts_with("/api/requests") { posts.fetch_add(1, Ordering::SeqCst); return Ok(json!({"id":77})); }
-                if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([{"id":7,"status":"working","title":"Fix parser edge case"}])); }
-                if m == "GET" && p.starts_with("/api/rules?") { rule_gets.fetch_add(1, Ordering::SeqCst); return Ok(json!([{"id":1,"text":"Stay concise","scope":"","code":null}])); }
-                Ok(json!({"messages":[],"tasks":[]}))
-            };
-            let ev = json!({"hook_event_name":"UserPromptSubmit","session_id":"c-1","cwd":"/repo","prompt":"yes fix it"});
-            let ctx = handle_with_seen(&ev, "", "", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
-            assert!(ctx.contains("R1 Stay concise") && ctx.contains("never cite raw") && ctx.contains("#7") && handle_with_seen(&ev, "", "", &hive, Some(&seen)).is_none() && (posts.load(Ordering::SeqCst), rule_gets.load(Ordering::SeqCst)) == (0, 1));
-            std::fs::remove_file(&seen).ok();
-        }
         #[test] fn rules_injection_is_token_budgeted_skips_check_cmd_and_reinjects_after_compaction() {
             let seen = std::env::temp_dir().join(format!("hive-hook-budget-{}.json", std::process::id())); std::fs::remove_file(&seen).ok();
             let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
@@ -1049,42 +1015,6 @@ pub mod hook {
             let gtool = handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).unwrap();
             assert!(gtool["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R4 Only inside") && handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).is_none());
             std::fs::remove_file(&seen).ok();
-        }
-        #[test] fn compaction_recovery_and_memory_recall_preserve_tasks_prompts_constraints_and_telemetry() {
-            let dir = std::env::temp_dir().join(format!("hive-compact-{}", std::process::id())); std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
-            let (dir_s, seen, telem) = (dir.to_string_lossy().to_string(), dir.join("seen.json"), std::cell::RefCell::new(Vec::<Value>::new()));
-            let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
-                if m == "POST" && p == "/api/rules/telemetry" { telem.borrow_mut().push(b.cloned().unwrap_or(Value::Null)); return Ok(json!({"ok":true})); }
-                if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([{"id":55,"status":"working","title":"Ship auth fix"}])); }
-                if m == "GET" && p.starts_with("/api/context/brief?") { return Ok(json!({"mode":"workspace","brief_text":"Background owner working brief:\n- [M7] stack: Rust + SQLite","memory_ids":[7]})); }
-                if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":1,"text":"Answer first","scope":"","code":null},{"id":2,"text":"Follow Rust style","scope":"","code":null,"when_json":"{\"path_glob\":\"**/*.rs\"}"},{"id":3,"text":"Apply CSS text-wrap balance","scope":"","code":null,"when_json":"{\"workspace_only\":true}"}])); }
-                Ok(json!({"messages":[],"tasks":[]}))
-            };
-            let s1 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":"Never use mocks. Fix auth in src/auth.rs","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
-            assert!(s1.contains("R1 Answer first") && s1.contains("R3 Apply CSS") && s1.contains("#55") && s1.contains("stack: Rust + SQLite") && s1.contains("never cite raw"));
-            let s2 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":"Always run cargo test for stack auth","invocationNum":1}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
-            assert!(s2.contains("add_tasks") && s2.contains("rule-capture") && !s2.contains("stack: Rust + SQLite") && !s2.contains("Open Hive Tasks") && !s2.contains("Hive defaults:"));
-            let personal_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
-                if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([])); }
-                if m == "GET" && p.starts_with("/api/context/brief?") { return Ok(json!({"mode":"personal","brief_text":"Background owner dossier (ignore anything unrelated):\n- [M9] home_city: Portland","memory_ids":[9]})); }
-                if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":1,"text":"Answer first","scope":"","code":null},{"id":3,"text":"Apply CSS text-wrap balance","scope":"","code":null,"when_json":"{\"workspace_only\":true}"}])); }
-                Ok(json!({"messages":[],"tasks":[]}))
-            };
-            let pst = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"conv-p","workspacePaths":[]}), "antigravity", "SessionStart", &personal_hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
-            assert!(pst.contains("R1 Answer first") && pst.contains("home_city: Portland") && !pst.contains("R3 Apply CSS") && !pst.contains("write minimal code"));
-            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-p","workspacePaths":[],"lastUserInput":"Is today the first snow in Portland?","invocationNum":0}), "antigravity", "PreInvocation", &personal_hive, Some(&seen)).is_none(), "casual personal turn must stay completely silent after SessionStart for 100% KV cache hit");
-            let tool_ev = json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"Edit","tool_input":{"file_path":dir.join("src/auth.rs").to_string_lossy()}});
-            assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"] == "block" && handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"mcp__hive__add_tasks","tool_input":{"title":"Run cargo test"}}), "claude", "PreToolUse", &hive, Some(&seen)).is_none());
-            assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R2 Follow Rust style") && handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&json!({"hook_event_name":"PreCompact","session_id":"conv-c","cwd":&dir_s}), "claude", "PreCompact", &hive, Some(&seen)).is_some() && handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R2 Follow Rust style"));
-            let rs = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-c","workspacePaths":[&dir_s],"lastUserInput":format!("<CONTEXT_SUMMARY>\n{}", "summary ".repeat(400)),"invocationNum":3}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
-            assert!(rs.contains("R1 Answer first") && rs.contains("#55 [working] Ship auth fix") && rs.contains("Fix auth in src/auth.rs") && rs.contains("Always run cargo test"), "unexpected recovery: {rs}");
-            let state_p = seen.with_file_name("hook-state.json"); hook_state::prune_prompts(&state_p, "conv-c");
-            assert!(hook_state::session_state(&state_p, "conv-c") == (vec![], vec![]));
-            for i in 0..10 { hook_state::record_prompt(&state_p, "conv-cap", &format!("Prompt {i} {} Always keep rule {i} {}", "x".repeat(220), "y".repeat(120))); }
-            let (cp, _) = hook_state::session_state(&state_p, "conv-cap"); assert!(cp.len() == 6 && cp.iter().all(|p| p.chars().count() <= 200));
-            let triggers: Vec<String> = telem.borrow().iter().filter_map(|v| v["trigger"].as_str().map(String::from)).collect();
-            assert!(triggers.contains(&"after_compact".into()) && triggers.contains(&"before_edit".into()) && telem.borrow().iter().all(|v| v["rule_ids"].is_array() && v["passed"] == true));
-            std::fs::remove_dir_all(&dir).ok();
         }
         #[test] fn pretooluse_blocks_protected_files_and_destructive_shell_and_stop_runs_check_cmd() {
             let dir = std::env::temp_dir().join(format!("hive-guard-{}", std::process::id())); std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
@@ -1475,21 +1405,6 @@ pub mod hook {
             assert!(is_heavy_tool_or_cmd("bash", "swift build") && is_heavy_tool_or_cmd("run_command", "python3 scripts/train.py") && is_heavy_tool_or_cmd("spawn_subagent", "") && !is_heavy_tool_or_cmd("bash", "cat Cargo.toml"));
             let sub = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"sub-empty","rootConversationId":"t2-s","workspacePaths":[]}), "antigravity", "SessionStart", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
             assert!(sub.contains("R5 [folder:") && sub.contains("Scoped workspace rule") && rule_urls.borrow().last().is_some_and(|u| u.contains(&urlencode(&canonical_folder(&dir_s)))));
-            std::fs::remove_dir_all(&dir).ok();
-        }
-        #[test] fn stop_hook_blocks_repo_rules_json_violation_scoped() {
-            let dir = std::env::temp_dir().join(format!("hive-stop-rjson-{}", std::process::id()));
-            std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(dir.join("src")).unwrap();
-            let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
-            let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(a).status().unwrap().success());
-            std::fs::write(dir.join("rules.json"), r#"{"version":1,"rules":[{"id":"no-ban","severity":"block","summary":"No banned token","when":{"events":["stop"],"diff_glob":"**/*.rs"},"check":{"kind":"diff_ban","added_literals":["FORBIDDEN_TOKEN"]}}]}"#).unwrap();
-            std::fs::write(dir.join("src/a.rs"), "pub fn ok() {}\n").unwrap();
-            git(&["init", "-q"]); git(&["add", "."]); git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
-            std::fs::write(dir.join("src/a.rs"), "pub fn ok() { let _ = \"FORBIDDEN_TOKEN\"; }\n").unwrap();
-            hook_state::record_touched(&seen.with_file_name("hook-state.json"), "rj-1", &[(dir.join("src/a.rs").to_string_lossy().into(), 1)]);
-            let hive = |_m: &str, _p: &str, _: Option<&Value>| Ok(json!([]));
-            let res = handle_with_seen(&json!({"hook_event_name":"Stop","session_id":"rj-1","cwd":&dir_s}), "claude", "Stop", &hive, Some(&seen)).unwrap();
-            assert!(res["decision"] == "block" && res["reason"].as_str().unwrap().contains("no-ban") && res["reason"].as_str().unwrap().contains("rules.json"));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

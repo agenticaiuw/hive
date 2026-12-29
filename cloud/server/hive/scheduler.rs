@@ -788,7 +788,7 @@ impl Hive {
                 self.log(aid, id, 0, "hive", &format!("All prerequisites completed — task #{id} unblocked ({next_st})."));
                 if !agent_working && !is_ext && matches!(a_status.as_str(), "idle" | "done") && resume_at <= ts {
                     let has_active = self.db.get("select 1 from tasks where agent_id=? and status in ('working','needs') and coalesce(assignee,'agent')!='owner' limit 1", args!(aid)).is_some();
-                    if !has_active && woken_agents.insert(aid) {
+                    if !has_active && !self.has_active_or_pending_subagent_for_target(id) && woken_agents.insert(aid) {
                         let _ = self.message_task(id, 0, &format!("Prerequisites completed — task #{id} is now unblocked and ready."), "hive-dependency");
                     }
                 }
@@ -1162,10 +1162,12 @@ impl Hive {
             let st = match s(&t["status"]).trim() { "queued" => "queued", "waiting_on" => "waiting_on", _ => "open" };
             (st.to_string(), None, s(&t["progress"]))
         };
+        let acceptance = if !t["acceptance"].is_null() { Self::parse_acceptance_criteria(&t["acceptance"])? } else if !req_ctx["acceptance"].is_null() { Self::parse_acceptance_criteria(&req_ctx["acceptance"])? } else { Vec::new() };
+        let acceptance_json = if acceptance.is_empty() { String::new() } else { json!(acceptance).to_string() };
         let (title_refined, init_started) = (t["title_refined"].as_i64().unwrap_or(0), if assignee != "owner" && init_status == "working" { ts } else { 0 });
         let tid = self.db.run(
-            "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            args!(request, proj.clone(), s(&t["title"]), s(&t["quote"]), nodes, level, init_status, init_agent, init_prog, every, dep, dep_json, cont, ts, ts, prov, model, effort, mode, title_refined, assignee, due_at, est_mins, init_started),
+            "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at,acceptance_json) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            args!(request, proj.clone(), s(&t["title"]), s(&t["quote"]), nodes, level, init_status, init_agent, init_prog, every, dep, dep_json, cont, ts, ts, prov, model, effort, mode, title_refined, assignee, due_at, est_mins, init_started, acceptance_json),
         );
         let (sub_mode, verify_cmd) = (s(&t["subagent_mode"]).trim().to_ascii_lowercase(), s(&t["verify_cmd"]).trim().to_string());
         let is_sub = parent_tid_ctx > 0;
@@ -1259,9 +1261,11 @@ impl Hive {
         let primary_target = Self::parse_depends_on(&b["target_tasks"]).into_iter().find(|&ttid| self.live_subagent_for_target_task(ttid, 0, false).is_none());
         let sub_mode = s(&b["subagent_mode"]).trim().to_ascii_lowercase();
         let verify_cmd = s(&b["verify_cmd"]).trim().to_string();
+        let acceptance = Self::parse_acceptance_criteria(&b["acceptance"])?;
         let mut ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": eff_parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
         if !sub_mode.is_empty() { ctx["subagent_mode"] = json!(sub_mode); }
         if !verify_cmd.is_empty() { ctx["verify_cmd"] = json!(verify_cmd); }
+        if !acceptance.is_empty() { ctx["acceptance"] = json!(acceptance); }
         if let Some(pt) = primary_target { ctx["target_tasks"] = json!([pt]); ctx["backing_task_id"] = json!(pt); }
         if !exec_target.is_empty() { ctx["execution_target"] = json!(exec_target); }
         if let Some(af) = auto_failover { ctx["auto_failover"] = json!(af); }
@@ -1291,6 +1295,7 @@ impl Hive {
         let mut tspec = json!({"title": title, "title_refined": i64::from(has_explicit_title), "quote": prompt.trim(), "project": proj, "nodes": nodes, "provider": provider, "model": model, "effort": effort, "estimated_mins": b["estimated_mins"], "every": if repeat_mins > 0 { 0 } else { b["every"].as_i64().unwrap_or(0).max(0) }, "mode": "direct", "status": init_st, "progress": delay_msg.clone().unwrap_or_default()});
         if !sub_mode.is_empty() { tspec["subagent_mode"] = json!(sub_mode); }
         if !verify_cmd.is_empty() { tspec["verify_cmd"] = json!(verify_cmd); }
+        if !acceptance.is_empty() { tspec["acceptance"] = json!(acceptance); }
         if !b["writes"].is_null() { tspec["writes"] = b["writes"].clone(); }
         if !b["reads"].is_null() { tspec["reads"] = b["reads"].clone(); }
         if !req_deps.is_empty() { tspec["depends_on"] = json!(req_deps); }

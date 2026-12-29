@@ -341,3 +341,22 @@ fn coding_workspace_memory_search_isolates_personal_memories_while_preserving_cu
     let all_keys: Vec<String> = all["results"].as_array().unwrap().iter().map(|r| s(&r["key"])).collect();
     assert!(all_keys.iter().any(|k| k == "dining_noodle_order") && all_keys.iter().any(|k| k == "rust_ramen_bench"), "curated durable memory must remain intact: {all_keys:?}");
 }
+
+#[test]
+fn upstream_feedback_repo_requires_opt_in_and_env_repo_without_hardcoded_slug() {
+    let (pf, pr) = (std::env::var("HIVE_UPSTREAM_FEEDBACK").ok(), std::env::var("HIVE_FEEDBACK_REPO").ok());
+    std::env::remove_var("HIVE_UPSTREAM_FEEDBACK"); std::env::remove_var("HIVE_FEEDBACK_REPO");
+    assert_eq!(upstream_feedback_repo(), None);
+    std::env::set_var("HIVE_FEEDBACK_REPO", "example-org/example-hive");
+    assert_eq!(upstream_feedback_repo(), None);
+    for off in ["0", "false"] { std::env::set_var("HIVE_UPSTREAM_FEEDBACK", off); assert_eq!(upstream_feedback_repo(), None); }
+    std::env::set_var("HIVE_UPSTREAM_FEEDBACK", "1"); std::env::set_var("HIVE_FEEDBACK_REPO", "   ");
+    assert_eq!(upstream_feedback_repo(), None);
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "0.9.0".into(), String::new());
+    let obj = report_feedback(&hive, "ux", "Button overlaps header", "Seen in desktop layout", "ui").unwrap();
+    assert_eq!((&obj["kind"], obj.get("upstream_url").is_none()), (&json!("feedback"), true));
+    std::env::set_var("HIVE_FEEDBACK_REPO", "  example-org/example-hive \n");
+    for on in ["1", "true"] { std::env::set_var("HIVE_UPSTREAM_FEEDBACK", on); assert_eq!(upstream_feedback_repo().as_deref(), Some("example-org/example-hive")); }
+    match pf { Some(v) => std::env::set_var("HIVE_UPSTREAM_FEEDBACK", v), None => std::env::remove_var("HIVE_UPSTREAM_FEEDBACK") }
+    match pr { Some(v) => std::env::set_var("HIVE_FEEDBACK_REPO", v), None => std::env::remove_var("HIVE_FEEDBACK_REPO") }
+}

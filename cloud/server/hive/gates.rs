@@ -1,7 +1,7 @@
 //! Completion verification gates, TurnEvidence tracking, prompt instruction assembly, and post-turn recovery.
 
 use super::{
-    ended, runner, Hive, TurnEvidence,
+    ended, verifier::AcceptanceVerifyReq, Hive, TurnEvidence,
     RECHECK, VM_NOTES,
 };
 use crate::{args, db::now, ops};
@@ -282,6 +282,10 @@ impl Hive {
             } else {
                 t += "\nSubagent tracking & reporting: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal steps. You report strictly to your parent lead agent — NEVER ask the human owner directly for scope, file-boundary, sibling-worker coordination, or implementation choices. Return blockers or questions to your lead agent via `end_turn(done=false, why=..., need=...)` or `handoff`; only the lead agent decides whether to escalate to the owner. Finish and report your verified deliverable via `end_turn` (1-3 short scannable visible lines + visible screenshots/links above `<details>` ONLY when visual/UI proof is genuinely requested — NEVER recycle a screenshot from another task). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n";
             }
+            let acc_block = Self::format_acceptance_contract(&self.task_acceptance_criteria(tid_for_subs, 0));
+            if !acc_block.is_empty() {
+                t += &format!("\n{acc_block}\n");
+            }
         } else {
             t += "\nProject Lead Manager (strict pure non-blocking orchestrator): immediately register every discrete owner ask via `add_tasks`, manage rules/tasks/subagents, recover paused subagents, and delegate ALL substantive coding, research, and browser execution to specialist `spawn_subagent(title, prompt, provider, model, effort)` workers (2–4 cohesive tracks; max 3 writers + 3 readers concurrent, extras auto-queue) — NEVER execute long solo coding/research on the lead thread so new owner prompts are answered immediately without interrupting active work. Use `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding with verbatim `quote` — NEVER invent subtasks for internal phases; declare `depends_on`/`writes`/`reads` broadly for shared files/schemas/builds; keep `end_tasks` outcomes to 1-3 short scannable lines + visible screenshots/links above `<details>` ONLY when visual/UI proof is genuinely requested — NEVER recycle a screenshot from another task), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'|'resume'|'drop'), `ui`, `request_help` on demand.\n";
         }
@@ -458,6 +462,8 @@ impl Hive {
             if edited {
                 ev.edited = true;
                 ev.ever_edited = true;
+                ev.acceptance_verified = false;
+                ev.verifier_done = false;
                 for p in Self::extract_edited_paths(cmd) {
                     ev.edited_files.insert(p);
                 }
@@ -527,152 +533,6 @@ impl Hive {
         out
     }
 
-    pub(crate) fn verifier_candidate_providers(&self, cur: &str) -> Vec<&'static str> {
-        let all = ["claude", "codex", "antigravity"];
-        let mut out = Vec::with_capacity(all.len());
-        let signed_in = |p: &str| crate::setup::probe_account(&self.state, p).1;
-        for &p in &all {
-            if p != cur && super::router::is_provider_available(self, p) && signed_in(p) { out.push(p); }
-        }
-        if let Some(&c) = all.iter().find(|&&p| p == cur) {
-            if super::router::is_provider_available(self, c) && signed_in(c) { out.push(c); }
-        }
-        for &p in &all {
-            if !out.contains(&p) && p != cur && super::router::is_provider_available(self, p) { out.push(p); }
-        }
-        if let Some(&c) = all.iter().find(|&&p| p == cur) {
-            if !out.contains(&c) && super::router::is_provider_available(self, c) { out.push(c); }
-        }
-        for &p in &all {
-            if !out.contains(&p) { out.push(p); }
-        }
-        out
-    }
-
-    const VERIFIER_INLINE_DIFF_BUDGET: usize = 24_000;
-    pub(crate) const VERIFIER_PROMPT: &'static str = "Read-only independent code reviewer. NEVER invoke shell/terminal commands (`run_command`, `bash`, `sh`, etc.) and NEVER modify files. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. When the inline diff excerpt is truncated, use ONLY read-only file-read tools (`read_file`) to inspect the listed changed files directly in cwd if needed (otherwise judge directly from the diff stat and inline excerpt) and NEVER reject solely because the inline diff excerpt was truncated. Return JSON {approve, issues}.";
-
-    pub(crate) fn format_verifier_input(
-        ref_arg: &str,
-        title: &str,
-        quote: &str,
-        diff_stat: &str,
-        diff: &str,
-        untracked: &[String],
-        max_chars: usize,
-    ) -> String {
-        let is_low_priority = |chunk: &str| -> bool {
-            let hdr = chunk.lines().next().unwrap_or("").to_ascii_lowercase();
-            ["cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "podfile.lock", ".min.js", ".min.css", ".svg", ".csv", ".snap", ".pbxproj"]
-                .iter()
-                .any(|pat| hdr.contains(pat))
-                || (hdr.contains(".json") && chunk.len() > 20_000)
-        };
-        let ordered = if diff.chars().count() > max_chars && diff.contains("diff --git ") {
-            let mut chunks: Vec<&str> = Vec::new();
-            let mut start = 0usize;
-            for (idx, _) in diff.match_indices("\ndiff --git ") {
-                if idx > start { chunks.push(&diff[start..idx]); }
-                start = idx + 1;
-            }
-            if start < diff.len() { chunks.push(&diff[start..]); }
-            let (mut primary, mut secondary): (Vec<&str>, Vec<&str>) = chunks.into_iter().partition(|c| !is_low_priority(c));
-            primary.append(&mut secondary);
-            primary.join("\n")
-        } else {
-            diff.to_string()
-        };
-        let total_bytes = ordered.len();
-        let total_chars = ordered.chars().count();
-        let mut out = format!("Task: {title}\nRequest: {}\n", short(quote, 500));
-        if !diff_stat.trim().is_empty() {
-            out += &format!("\nGit diff --stat ({ref_arg}):\n{}\n", diff_stat.trim());
-        }
-        if !untracked.is_empty() {
-            out += &format!("\nUntracked new files ({}): {}\n", untracked.len(), untracked.join(", "));
-        }
-        if total_chars > max_chars {
-            let shown = short(&ordered, max_chars);
-            let shown_chars = shown.chars().count();
-            let omitted_chars = total_chars.saturating_sub(shown_chars);
-            out += &format!(
-                "\n[Diff excerpt truncated: showing {shown_chars} of {total_chars} chars ({total_bytes} bytes total; {omitted_chars} chars omitted; code files prioritized ahead of lock/data files). Inspect any listed changed files directly in cwd if needed — do NOT reject solely due to inline diff truncation.]\n\nGit diff excerpt ({ref_arg}):\n{shown}"
-            );
-        } else {
-            out += &format!("\nGit diff ({ref_arg}, {total_chars} chars / {total_bytes} bytes):\n{ordered}");
-        }
-        out
-    }
-
-    fn verify_diff_independently(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str, scoped: &[String]) -> Result<(bool, String), String> {
-        if self.is_stub() { return Ok((true, "stub".into())); }
-        let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
-        let cwd_s = cwd.to_string_lossy();
-        let mut stat_args: Vec<&str> = vec!["-C", &cwd_s, "diff", "--stat", ref_arg];
-        let mut diff_args: Vec<&str> = vec!["-C", &cwd_s, "diff", ref_arg];
-        if !scoped.is_empty() {
-            stat_args.push("--"); diff_args.push("--");
-            for p in scoped { stat_args.push(p); diff_args.push(p); }
-        }
-        let diff_stat = Command::new("git").args(&stat_args).output().ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let mut diff = Command::new("git").args(&diff_args).output().ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let mut untracked = Vec::new();
-        if let Ok(u) = Command::new("git").args(["-C", &cwd_s, "ls-files", "--others", "--exclude-standard"]).output() {
-            for rel in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty() && (scoped.is_empty() || scoped.iter().any(|p| p == s))).take(20) {
-                untracked.push(rel.to_string());
-                if untracked.len() <= 5 {
-                    if let Ok(body) = std::fs::read_to_string(cwd.join(rel)) {
-                        diff.push_str(&format!("\n--- /dev/null\n+++ b/{rel}\n{}\n", short(&body, 2_000)));
-                    }
-                }
-            }
-        }
-        if diff.trim().is_empty() { return Ok((true, "empty diff".into())); }
-        let engines: Vec<super::Engine> = if std::env::var("HIVE_TEST_SELF_VERIFIER").is_ok() {
-            vec![self.engine.clone()]
-        } else {
-            let cur = self.engine_name();
-            self.verifier_candidate_providers(cur)
-                .into_iter()
-                .filter_map(|p| self.resolve_engine(p).ok())
-                .collect()
-        };
-        if engines.is_empty() { return Err("no verifier engine available".to_string()); }
-        let schema = json!({"type":"object","additionalProperties":false,"required":["approve","issues"],"properties":{"approve":{"type":"boolean"},"issues":{"type":"string"}}});
-        let input = Self::format_verifier_input(ref_arg, title, quote, &diff_stat, &diff, &untracked, Self::VERIFIER_INLINE_DIFF_BUDGET);
-        let mut last_err = String::new();
-        for eng in &engines {
-            let eid = Self::engine_id(eng);
-            let prefer_helium = eid == "antigravity"
-                && self.provider_models("antigravity").iter().any(|m| m.to_ascii_lowercase().contains("helium"));
-            let selection = if prefer_helium {
-                self.resolve_worker_selection(eng, "gemini-helium", "medium")
-                    .or_else(|_| self.catalog_default(eid))
-            } else {
-                self.catalog_default(eid)
-            };
-            let Ok(selection) = selection else { continue; };
-            let sel = (selection.0.as_str(), selection.1.as_str());
-            match runner::plan(eng, cwd, &self.state, runner::PlanOpts {
-                prompt: Self::VERIFIER_PROMPT,
-                schema: &schema, input: &input, mcp_url: None, selection: sel, timeout_secs: 90, read_only: true,
-            }) {
-                Ok((v, _)) => {
-                    super::router::record_provider_healthy(self, eid);
-                    let ok = v["approve"].as_bool().ok_or_else(|| "verifier omitted boolean `approve`".to_string())?;
-                    return Ok((ok, s(&v["issues"])));
-                }
-                Err(err) => {
-                    super::router::record_provider_failure(self, eid, &err);
-                    last_err = format!("{eid}: {err}");
-                }
-            }
-        }
-        Err(if last_err.is_empty() { "no verifier engine available".to_string() } else { last_err })
-    }
-
     pub(crate) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
         let (edited, ever_edited, edited_files, base_head, protected_baseline) = {
             let ev = self.current_evidence(agent);
@@ -738,7 +598,8 @@ impl Hive {
             rules_list
         } else { vec![] };
         self.run_subagent_verify_cmd(agent, task, &ctx, &cwd, remote_external_folder, &ctx_folder)?;
-        let (mut diff_stat, mut needs_review) = (String::new(), false);
+        let (mut diff_stat, mut needs_review, mut need_diff_review) = (String::new(), false, false);
+        let mut verify_scope_owned: Vec<String> = Vec::new();
         // Skip bloat/diff/verifier checks for internal workers that made zero edits/commits in the repo
         // (prevents unrelated concurrent commits or dirty edits in a shared checkout from blocking read-only or non-code tasks).
         // External CLI sessions do not stream file-edit events into `self.evidence`, so keep diff gates active for them.
@@ -778,15 +639,44 @@ impl Hive {
             };
             diff_stat = stat; needs_review = review;
             let only_human_specs = is_external && review_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
-            if needs_review && !only_human_specs && !self.current_evidence(agent).verifier_done {
-                let verify_scope: &[String] = if !is_external && !bloat_scope.is_empty() { &bloat_scope } else { &[] };
-                match self.verify_diff_independently(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"]), verify_scope) {
-                    Ok((true, _)) => { self.with_evidence_mut(agent, |ev| ev.verifier_done = true); self.log(agent, task, 0, "check", "pass: verifier"); }
-                    Ok((false, issues)) => { self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240))); return Err(("independent verifier rejected", format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."))); }
-                    Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("independent verifier unavailable", format!("Independent verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
+            need_diff_review = needs_review && !only_human_specs && !self.current_evidence(agent).verifier_done;
+            if !is_external && !bloat_scope.is_empty() { verify_scope_owned = bloat_scope; }
+            self.maybe_log_hardcode_hint(agent, task, &task_row, &cwd, base_ref);
+        }
+        let acceptance_criteria = self.task_acceptance_criteria(task, 0);
+        let need_acceptance = !acceptance_criteria.is_empty() && !self.current_evidence(agent).acceptance_verified;
+        if need_acceptance {
+            let vreq = AcceptanceVerifyReq {
+                agent, task, cwd: &cwd, base_ref,
+                title: &s(&task_row["title"]), quote: &s(&task_row["quote"]),
+                criteria: &acceptance_criteria,
+                outcome: &s(&end["outcome"]), outcome_diff: &s(&end["outcome_diff"]), outcome_html: &s(&end["outcome_html"]),
+                scoped_files: &verify_scope_owned, is_git: !remote_external_folder && is_git,
+                also_review_diff: need_diff_review,
+            };
+            match self.verify_acceptance_independently(&vreq) {
+                Ok((true, _)) => {
+                    self.with_evidence_mut(agent, |ev| {
+                        ev.acceptance_verified = true;
+                        if need_diff_review { ev.verifier_done = true; }
+                    });
+                    self.log(agent, task, 0, "check", if need_diff_review { "pass: acceptance+verifier" } else { "pass: acceptance verifier" });
+                }
+                Ok((false, issues)) => {
+                    self.log(agent, task, 0, "check", &format!("fail: acceptance verifier: {}", short(&issues, 240)));
+                    return Err(("acceptance verifier failed", format!("Independent acceptance verifier rejected completion:\n{issues}\nFix the failing criteria, verify with concrete proof, and end again.")));
+                }
+                Err(err) => {
+                    self.log(agent, task, 0, "check", &format!("fail: acceptance verifier unavailable: {}", short(&err, 200)));
+                    return Err(("acceptance verifier unavailable", format!("Independent acceptance verifier could not run ({err}). Fix or retry before marking done.")));
                 }
             }
-            self.maybe_log_hardcode_hint(agent, task, &task_row, &cwd, base_ref);
+        } else if need_diff_review {
+            match self.verify_diff_independently(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"]), &verify_scope_owned) {
+                Ok((true, _)) => { self.with_evidence_mut(agent, |ev| ev.verifier_done = true); self.log(agent, task, 0, "check", "pass: verifier"); }
+                Ok((false, issues)) => { self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240))); return Err(("independent verifier rejected", format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."))); }
+                Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("independent verifier unavailable", format!("Independent verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
+            }
         }
         let outcome_txt = s(&end["outcome"]);
         let mut all_assigned_done = false;
@@ -1344,6 +1234,8 @@ impl Hive {
                         "anti-bloat guard" => "Paused because the diff exceeded Hive's file-size or diff-growth guard",
                         "independent verifier rejected" => "Paused because the independent code verifier flagged issues",
                         "independent verifier unavailable" => "Paused because the independent code verifier could not run",
+                        "acceptance verifier failed" => "Paused because the independent acceptance verifier found unmet criteria",
+                        "acceptance verifier unavailable" => "Paused because the independent acceptance verifier could not run",
                         "done:true untracked prompt" | "done:false untracked prompt" => "Paused because the owner's latest request was not recorded as a task",
                         _ => "Paused because a final verification check did not pass",
                     };
@@ -1422,7 +1314,7 @@ impl Hive {
     }
 
     fn mark_needs(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) { self.mark_needs_with_kind(agent, task, true, "error", "mark_needs", why, need); }
-    fn mark_needs_gate(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) { self.mark_needs_with_kind(agent, task, false, "harness", "mark_needs_gate", why, need); }
+    pub(super) fn mark_needs_gate(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) { self.mark_needs_with_kind(agent, task, false, "harness", "mark_needs_gate", why, need); }
     fn mark_needs_with_kind(self: &Arc<Self>, agent: i64, task: i64, is_err: bool, kind: &str, tab_reason: &str, why: &str, need: &str) {
         self.db.run("update tasks set status='needs', needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'", args!(i64::from(is_err), kind, why, need, format!("[needs] {}", short(why, 220)), now(), task));
         self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));

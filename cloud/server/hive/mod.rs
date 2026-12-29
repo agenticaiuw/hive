@@ -28,6 +28,7 @@ mod runner_fence;
 mod tool_helpers;
 mod tools;
 mod tool_one_way;
+mod verifier;
 pub mod warm_pool;
 
 use crate::{args, db::{now, Db}};
@@ -59,6 +60,7 @@ pub(super) struct TurnEvidence {
     pub(super) gate_rejections: u8,
     pub(super) last_gate_tag: String,
     pub(super) verifier_done: bool,
+    pub(super) acceptance_verified: bool,
     pub(super) root_adopted: bool,
     pub(super) base_head: Option<String>,
     pub(super) protected_baseline: Option<HashMap<String, Option<String>>>,
@@ -568,10 +570,12 @@ impl Hive {
             crate::setup::normalize_engine(req)
                 .ok_or_else(|| format!("Unknown AI provider '{req}' (use codex|claude|antigravity)."))?
         };
-        let stub = match &self.engine {
-            Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } => cmd.is_empty(),
+        let use_self = match &self.engine {
+            Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } => {
+                cmd.is_empty() || std::env::var("HIVE_TEST_SELF_VERIFIER").is_ok()
+            }
         };
-        if target == self.engine_name() && stub {
+        if target == self.engine_name() && use_self {
             return Ok(self.engine.clone());
         }
         let bin = crate::setup::find_bin(&self.state, target)

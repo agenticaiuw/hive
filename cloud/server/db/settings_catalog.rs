@@ -6,33 +6,23 @@ use crate::{db::now, hive::Hive, ops};
 use hive_protocol::str_val as s;
 use serde_json::{json, Value};
 
-fn dev_mode_enabled(hive: &Hive) -> bool {
-    hive.db
-        .get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[])
-        .is_some_and(|r| r["e"] == 1 || r["e"] == true)
+fn config_bool(hive: &Hive, scope: &str, default: bool) -> bool {
+    hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope=? order by id desc limit 1", crate::args!(scope))
+        .map_or(default, |r| if default { !(r["e"] == 0 || r["e"] == false) } else { r["e"] == 1 || r["e"] == true })
 }
-
-pub fn anti_slop_ui_verification_enabled(hive: &Hive) -> bool {
-    hive.db
-        .get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='anti_slop_ui_verification' order by id desc limit 1", &[])
-        .map_or(true, |r| !(r["e"] == 0 || r["e"] == false))
-}
-
-pub fn set_anti_slop_ui_verification(hive: &Hive, on: bool) -> Result<(), String> {
-    let ex = hive.db.get("select id from objects where kind='hive_config' and scope='anti_slop_ui_verification' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64());
-    let pay = json!({"kind":"hive_config","scope":"anti_slop_ui_verification","status":"open","title":"Built-in UI design craft checks","data":{"enabled":on}});
+fn set_config_bool(hive: &Hive, scope: &str, title: &str, on: bool) -> Result<(), String> {
+    let ex = hive.db.get("select id from objects where kind='hive_config' and scope=? order by id desc limit 1", crate::args!(scope)).and_then(|r| r["id"].as_i64());
+    let pay = json!({"kind":"hive_config","scope":scope,"status":"open","title":title,"data":{"enabled":on}});
     if let Some(id) = ex { ops::update_object(hive, id, &pay)?; } else { ops::put_object(hive, &pay)?; }
     hive.bump();
     Ok(())
 }
-
-fn set_dev_mode(hive: &Hive, on: bool) -> Result<(), String> {
-    let ex = hive.db.get("select id from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64());
-    let pay = json!({"kind":"hive_config","scope":"developer_mode","status":"open","title":"Developer / Full-Autonomy Mode","data":{"enabled":on}});
-    if let Some(id) = ex { ops::update_object(hive, id, &pay)?; } else { ops::put_object(hive, &pay)?; }
-    hive.bump();
-    Ok(())
-}
+fn dev_mode_enabled(hive: &Hive) -> bool { config_bool(hive, "developer_mode", false) }
+pub fn anti_slop_ui_verification_enabled(hive: &Hive) -> bool { config_bool(hive, "anti_slop_ui_verification", true) }
+pub fn set_anti_slop_ui_verification(hive: &Hive, on: bool) -> Result<(), String> { set_config_bool(hive, "anti_slop_ui_verification", "Built-in UI design craft checks", on) }
+pub fn local_timezone_timestamps_enabled(hive: &Hive) -> bool { config_bool(hive, "local_timezone_timestamps", true) }
+pub fn set_local_timezone_timestamps(hive: &Hive, on: bool) -> Result<(), String> { set_config_bool(hive, "local_timezone_timestamps", "Local-timezone timestamps", on) }
+fn set_dev_mode(hive: &Hive, on: bool) -> Result<(), String> { set_config_bool(hive, "developer_mode", "Developer / Full-Autonomy Mode", on) }
 
 fn set_approval_policy(hive: &Hive, action: &str, allow: bool) -> Result<(), String> {
     if !matches!(action, "restart_hive" | "git_push" | "mac_authenticate" | "rename_session") {
@@ -70,6 +60,7 @@ pub fn catalog(hive: &Hive) -> Value {
     let iml = crate::db::manager::index_life_config(hive);
     let dev = dev_mode_enabled(hive);
     let anti_slop = anti_slop_ui_verification_enabled(hive);
+    let local_tz = local_timezone_timestamps_enabled(hive);
     let pol = |a: &str, tool: &str| ops::is_always_allowed(hive, tool, a);
     json!({
         "settings": [
@@ -187,6 +178,7 @@ pub fn catalog(hive: &Hive) -> Value {
                 "current": anti_slop,
                 "consequence": "Runs built-in UI design craft verification checks on generated web and app interfaces; turn off to opt out."
             },
+            {"key": "local_timezone_timestamps", "title": "Local-timezone timestamps", "label": "Local-timezone timestamps", "summary": "Display timestamps, schedules, and ETAs in your device's local timezone instead of raw UTC (opt out anytime)", "hint": "Display timestamps, schedules, and ETAs in your device's local timezone instead of raw UTC (opt out anytime)", "section": "general", "kind": "toggle", "default": true, "current": local_tz, "consequence": "Enforces local-timezone timestamp formatting whenever your synced device timezone is non-UTC; turn off to opt out."},
             {
                 "key": "developer_mode",
                 "title": "Developer Mode",
@@ -271,6 +263,11 @@ pub fn apply_setting(hive: &Hive, body: &Value) -> Result<Value, String> {
             let on = as_bool(val).ok_or("Provide boolean value.")?;
             set_anti_slop_ui_verification(hive, on)?;
             format!("Built-in UI design craft checks {}", if on { "enabled" } else { "disabled" })
+        }
+        "local_timezone_timestamps" => {
+            let on = as_bool(val).ok_or("Provide boolean value.")?;
+            set_local_timezone_timestamps(hive, on)?;
+            format!("Local-timezone timestamps {}", if on { "enabled" } else { "disabled" })
         }
         "developer_mode" => {
             let on = as_bool(val).ok_or("Provide boolean value.")?;
@@ -373,5 +370,9 @@ mod tests {
         assert!(!anti_slop_ui_verification_enabled(&hive));
         assert_eq!(apply_setting(&hive, &json!({"key":"anti_slop_ui_verification","value":true})).unwrap()["value"], json!(true));
         assert!(anti_slop_ui_verification_enabled(&hive));
+        let local_tz = cat["settings"].as_array().unwrap().iter().find(|x| x["key"] == "local_timezone_timestamps").expect("local_timezone_timestamps setting");
+        assert_eq!((&local_tz["current"], &local_tz["default"], local_timezone_timestamps_enabled(&hive)), (&json!(true), &json!(true), true));
+        assert_eq!((apply_setting(&hive, &json!({"key":"local_timezone_timestamps","value":false})).unwrap()["value"].clone(), local_timezone_timestamps_enabled(&hive)), (json!(false), false));
+        assert_eq!((apply_setting(&hive, &json!({"key":"local_timezone_timestamps","value":true})).unwrap()["value"].clone(), local_timezone_timestamps_enabled(&hive)), (json!(true), true));
     }
 }

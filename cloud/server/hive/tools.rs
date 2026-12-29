@@ -1,4 +1,6 @@
 //! HTTP MCP server handler, device/orchestrator tool dispatch, one-way door approvals, and loop breaker.
+#[path = "task_discipline.rs"]
+mod task_discipline;
 use super::{end_schema, list, list_values, node_online, Hive, PHONE_ID};
 use crate::{args, db::now, ops::{self, Actor, Role}, tools};
 use hive_protocol::{b64, short, str_val as s};
@@ -371,6 +373,9 @@ impl Hive {
         if let Some(err) = self.check_mac_background_window_guard(name, a, agent) {
             return Err(err);
         }
+        if let Some(err) = self.check_browser_localhost_upload_guard(name, a) {
+            return Err(err);
+        }
         if let Some((action, summary, target_app, target_url, preview, preview_html)) = self.classify_one_way_door_with_ctx(name, a) {
             let covered_by_outbound_grant = matches!(action, "publish_action" | "outbound_message")
                 && self.has_recent_outbound_grant(task, &target_app, &target_url);
@@ -664,6 +669,7 @@ impl Hive {
                 if let Some(&ttid) = target_tasks.first() {
                     if let Some(live) = self.live_subagent_for_target_task(ttid, 0, false) { return Err(format!("Target task #{ttid} already has a live running subagent (#{} \"{}\"). Wait for it, steer it via `handoff`, or drop it before spawning another.", live["id"], short(&s(&live["title"]), 60))); }
                 }
+                self.check_spawn_subagent_discipline(task, a)?;
                 return self.spawn_subagent_exec(agent, task, a, &target_tasks);
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
@@ -839,6 +845,7 @@ impl Hive {
                 }
                 let pending_fu = self.current_evidence(agent).pending_follows_up;
                 let (parent_proj, folder_norm) = (s(&parent["project"]), hive_protocol::normalize_rel_path(&folder).to_ascii_lowercase());
+                self.check_add_tasks_discipline(agent, &parent_proj, &folder_norm, a, &specs)?;
                 let (mut active_fps_det, mut batch_fps, mut warnings, ts) = (self.active_footprints_detailed(agent, &parent_proj, &folder_norm), HashMap::new(), Vec::new(), now());
                 let mut active_fps: Vec<(i64, Vec<String>, Vec<String>)> = active_fps_det.iter().map(|f| (f.tid, f.writes.clone(), f.reads.clone())).collect();
                 let (mut created, mut batch_ids, mut discover_texts, mut auto_wired_notes, mut task_pairs): (Vec<Value>, Vec<i64>, Vec<String>, Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());

@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::collections::{HashMap};
 use std::sync::Arc;
 
+type CachedTab = (String, String, HashMap<i64, (String, String)>);
+
 impl Hive {
     pub(crate) fn holds_mac_takeover_lock(&self, agent: i64) -> bool {
         if agent <= 0 { return false; }
@@ -26,6 +28,69 @@ impl Hive {
         } else {
             hive_protocol::rules::check_mac_apple_foreground(a)
         }
+    }
+    fn cached_browser_tab(&self, br: &str, tab: i64) -> Option<CachedTab> {
+        if tab <= 0 { return None; }
+        let g = self.ui_elements.lock().unwrap();
+        let key = format!("browser:{}:{tab}", br.trim());
+        g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v)).cloned()
+    }
+    pub(super) fn check_browser_localhost_upload_guard(&self, name: &str, a: &Value) -> Option<String> {
+        if !matches!(name, "browser_js" | "browser_click") { return None; }
+        let cached = self.cached_browser_tab(&s(&a["browser"]), a["tab"].as_i64().unwrap_or(0));
+        if name == "browser_click" {
+            let el_i = a["i"].as_i64().unwrap_or(0);
+            if let Some((url, _, els)) = cached {
+                if let Some((role, label)) = els.get(&el_i) {
+                    if Self::is_cached_file_input(role, label) {
+                        return Some(format!("Blocked `browser_click` on cached `<input type=\"file\">` element [{el_i}] on {} — clicking a file input opens a blocking native OS file picker. Use DataTransfer/File injection instead.", if url.is_empty() { "this tab" } else { url.as_str() }));
+                    }
+                }
+            }
+            return None;
+        }
+        let url = cached.as_ref().map(|(u, _, _)| u.as_str()).filter(|u| !u.is_empty()).unwrap_or_else(|| a["target_url"].as_str().unwrap_or(""));
+        if url.is_empty() || Self::is_localhost_url(url) { return None; }
+        let low = s(&a["code"]).to_ascii_lowercase();
+        let has_net = ["fetch(", "fetch (", "xmlhttprequest", ".open(", "axios", "sendbeacon("].iter().any(|k| low.contains(k));
+        if has_net && Self::mentions_localhost_url(&low) {
+            return Some(format!("Blocked `browser_js` on non-localhost tab ({url}): cross-origin fetch/XHR to localhost/loopback is blocked by browser CORS/Private Network Access. Stage bytes locally and inject via DataTransfer/File instead."));
+        }
+        if has_net && low.contains("file://") {
+            return Some(format!("Blocked `browser_js` on non-localhost tab ({url}): `file://` fetch/XHR is blocked by browser security policy. Read/encode locally and inject via DataTransfer/File instead."));
+        }
+        if low.contains("showopenfilepicker") || Self::js_clicks_file_input(&low) {
+            return Some(format!("Blocked `browser_js` on non-localhost tab ({url}): `showOpenFilePicker()` / `<input type=\"file\">.click()` opens a blocking native OS file picker. Populate `input.files` via `new DataTransfer()` + `change` event instead."));
+        }
+        None
+    }
+    fn is_localhost_url(url: &str) -> bool {
+        let t = url.trim().to_ascii_lowercase();
+        let hp = t.split_once("://").map(|(_, r)| r).unwrap_or(&t).split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("");
+        if hp.starts_with('[') { return hp.starts_with("[::1]") || hp.starts_with("[0:0:0:0:0:0:0:1]"); }
+        let host = hp.split(':').next().unwrap_or("");
+        matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0") || host.ends_with(".localhost")
+    }
+    fn mentions_localhost_url(low: &str) -> bool {
+        ["http://localhost", "https://localhost", "//localhost", "http://127.0.0.1", "https://127.0.0.1", "//127.0.0.1", "http://[::1]", "https://[::1]", "//[::1]"].iter().any(|pfx| {
+            let mut s0 = 0;
+            while let Some(pos) = low[s0..].find(pfx) {
+                let end = s0 + pos + pfx.len();
+                if low.as_bytes().get(end).copied().is_none_or(|b| matches!(b, b':' | b'/' | b'\'' | b'"' | b'`' | b'?' | b'#' | b' ' | b')')) { return true; }
+                s0 = end;
+            }
+            false
+        })
+    }
+    fn js_clicks_file_input(low: &str) -> bool {
+        let has_ref = ["type=\"file\"", "type='file'", "type=file", ".type = 'file'", ".type = \"file\"", ".type='file'", ".type=\"file\"", "setattribute('type','file')", "setattribute('type', 'file')", "setattribute(\"type\",\"file\")", "setattribute(\"type\", \"file\")"].iter().any(|p| low.contains(p));
+        if !has_ref || !(low.contains(".click(") || low.contains(".showpicker(")) { return false; }
+        let direct = ["file\"]).click(", "file']).click(", "file]).click(", "file\").click(", "file').click(", "file\"]).showpicker(", "file']).showpicker(", "file]).showpicker("].iter().any(|p| low.contains(p));
+        direct || !(low.contains("datatransfer") && low.contains(".files"))
+    }
+    fn is_cached_file_input(role: &str, label: &str) -> bool {
+        let (r, l) = (role.trim().to_ascii_lowercase(), label.trim().to_ascii_lowercase());
+        matches!(r.as_str(), "input:file" | "file" | "input[type=file]" | "input (file)") || (r == "input" && (l == "(file)" || l == "file" || l.ends_with("(file)")))
     }
     pub(super) fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
         if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
@@ -175,17 +240,20 @@ impl Hive {
         let idx: i64 = rest[..close].trim().parse().ok()?;
         let after = rest[close + 1..].trim();
         let sp = after.find(' ')?;
-        let role = after[..sp].trim().to_string();
+        let mut role = after[..sp].trim().to_string();
         let rem = after[sp + 1..].trim();
         let q_start = rem.find('"')?;
         let q_rest = &rem[q_start + 1..];
-        let mut label = String::new();
-        let mut esc = false;
-        for ch in q_rest.chars() {
+        let (mut label, mut esc, mut end_idx) = (String::new(), false, q_rest.len());
+        for (byte_idx, ch) in q_rest.char_indices() {
             if esc { label.push(ch); esc = false; continue; }
             if ch == '\\' { esc = true; continue; }
-            if ch == '"' { break; }
+            if ch == '"' { end_idx = byte_idx + 1; break; }
             label.push(ch);
+        }
+        if role.eq_ignore_ascii_case("input") && q_rest.get(end_idx..).unwrap_or("").trim().eq_ignore_ascii_case("(file)") {
+            role = "input:file".into();
+            if label.is_empty() { label = "(file)".into(); }
         }
         if label.is_empty() { return None; }
         Some((idx, role, label))
@@ -211,12 +279,7 @@ impl Hive {
     pub(super) fn classify_one_way_door_with_ctx(&self, name: &str, a: &Value) -> Option<(&'static str, String, String, String, String, String)> {
         if name == "browser_js" {
             let (tab, br) = (a["tab"].as_i64().unwrap_or(0), s(&a["browser"]));
-            let (url, excerpt) = if tab > 0 {
-                let g = self.ui_elements.lock().unwrap();
-                let key = format!("browser:{}:{tab}", br.trim());
-                g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
-                    .map(|(u, ex, _)| (u.clone(), ex.clone())).unwrap_or_else(|| (s(&a["target_url"]), String::new()))
-            } else { (s(&a["target_url"]), String::new()) };
+            let (url, excerpt) = self.cached_browser_tab(&br, tab).map(|(u, ex, _)| (u, ex)).unwrap_or_else(|| (s(&a["target_url"]), String::new()));
             let typed = self.typed_fields_for_tab(&br, tab);
             if let Some((summary, preview)) = hive_protocol::rules::format_browser_approval(Some(&s(&a["code"])), "", "", &url, &excerpt, &typed, &s(&a["preview"])) {
                 return Some(("publish_action", summary, self.browser_target_app(a), url, preview, s(&a["preview_html"])));
@@ -274,16 +337,10 @@ impl Hive {
         }
         if name == "browser_click" {
             let (tab, el_i, br) = (a["tab"].as_i64().unwrap_or(0), a["i"].as_i64().unwrap_or(0), s(&a["browser"]));
-            if tab > 0 && el_i > 0 {
-                let found = {
-                    let g = self.ui_elements.lock().unwrap();
-                    let key = format!("browser:{}:{tab}", br.trim());
-                    g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
-                        .and_then(|(url, excerpt, els)| els.get(&el_i).map(|(role, label)| (url.clone(), excerpt.clone(), role.clone(), label.clone())))
-                };
-                if let Some((url, excerpt, role, label)) = found {
+            if let Some((url, excerpt, els)) = self.cached_browser_tab(&br, tab) {
+                if let Some((role, label)) = els.get(&el_i) {
                     let typed = self.typed_fields_for_tab(&br, tab);
-                    if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, &label, &role, &url, &excerpt, &typed, &s(&a["preview"])) {
+                    if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, label, role, &url, &excerpt, &typed, &s(&a["preview"])) {
                         return Some(("publish_action", summary, self.browser_target_app(a), url, detail, s(&a["preview_html"])));
                     }
                 }
@@ -428,7 +485,22 @@ mod tests {
         assert!(!log_text.contains("add_tasks"), "direct approval must not trip add_tasks gate: {log_text}");
         assert!(log_text.contains("Hive has no tool called mac_shell"), "expected dispatch past gate, got: {log_text}");
         assert_eq!(hive.current_evidence(aid).needs_add_task.as_deref(), Some("pending owner ask"));
-
         std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn browser_localhost_upload_guard_blocks_cross_origin_file_fetch_and_file_pickers() {
+        let hive = Hive::new(crate::db::Db::open(":memory:"), std::env::temp_dir(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), String::new());
+        hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":41}), "Portal\nhttps://portal.example.com/upload\n\nElements:\n[1] input \"Title\" (text)\n[2] input \"\" (file)\n[3] input \"Choose File\" (file)\n[4] button \"Continue\"\n");
+        hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":42}), "Local\nhttp://127.0.0.1:8790/app\n\nElements:\n[1] button \"Save\"\n");
+        for bad_js in ["fetch('http://localhost:8790/api/files/1')", "fetch('http://127.0.0.1:8000/img.png')", "const x = new XMLHttpRequest(); x.open('GET', 'http://[::1]:8790/a.bin'); x.send();", "fetch('file:///Users/you/photo.png')", "await window.showOpenFilePicker()", "document.querySelector('input[type=\"file\"]').click()", "const i = document.createElement('input'); i.type = 'file'; i.click();"] {
+            assert!(hive.check_browser_localhost_upload_guard("browser_js", &json!({"browser":"b1","tab":41,"code":bad_js})).is_some_and(|e| e.contains("Blocked `browser_js`")), "must block {bad_js}");
+        }
+        assert!(hive.check_browser_localhost_upload_guard("browser_js", &json!({"browser":"b1","tab":42,"code":"fetch('http://127.0.0.1:8790/api/state')"})).is_none());
+        assert!(hive.check_browser_localhost_upload_guard("browser_js", &json!({"browser":"b1","tab":41,"code":"const f = document.querySelector('input[type=\"file\"]'); const dt = new DataTransfer(); dt.items.add(new File(['ok'], 'a.txt')); f.files = dt.files; f.dispatchEvent(new Event('change', {bubbles:true}));"})).is_none());
+        assert!(hive.check_browser_localhost_upload_guard("browser_click", &json!({"browser":"b1","tab":41,"i":2})).is_some_and(|e| e.contains("input type=\"file\"")));
+        assert!(hive.check_browser_localhost_upload_guard("browser_click", &json!({"browser":"b1","tab":41,"i":3})).is_some());
+        assert!(hive.check_browser_localhost_upload_guard("browser_click", &json!({"browser":"b1","tab":41,"i":1})).is_none());
+        assert!(hive.check_browser_localhost_upload_guard("browser_click", &json!({"browser":"b1","tab":41,"i":4})).is_none());
     }
 }

@@ -146,3 +146,71 @@ fn stop_hook_executes_file_globbed_check_cmd_for_dirty_and_touched_files() {
     assert!(blk_swift["decision"] == "block" && blk_swift["reason"].as_str().unwrap().contains("R31"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn relocated_harness_hook_core_and_track_7b_gates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (seen, state, dir) = tmp("core7b");
+    let dir_s = dir.to_string_lossy().to_string();
+    // 1. Full-access Codex tracking + apply_patch checks (relocated from harness/mod.rs).
+    let codex_hive = |_: &str, path: &str, _: Option<&Value>| Ok(if path.starts_with("/api/rules?") { json!([{"id":8,"text":"Keep it simple","when":{"pin_workspace":true}}]) } else { json!([]) });
+    let mut ev = json!({"hook_event_name":"UserPromptSubmit","session_id":"main","cwd":&dir,"prompt":"Fix the sidebar","permission_mode":"bypassPermissions"});
+    let send = |e: &Value| handle_with_seen(e, "codex", "", &codex_hive, Some(&seen));
+    assert!(send(&ev).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("add_tasks"));
+    let cmd = json!({"hook_event_name":"PreToolUse","session_id":"main","cwd":&dir,"tool_name":"Bash"});
+    for key in ["agent_id", "agent_type"] {
+        let mut child = cmd.clone(); child[key] = json!("worker"); assert!(send(&child).is_none());
+        child["tool_input"] = json!({"command":"git push --force origin main"}); assert_eq!(send(&child).unwrap()["decision"], "block");
+        child["hook_event_name"] = json!("Stop"); assert!(send(&child).is_none());
+    }
+    assert_eq!(send(&cmd).unwrap()["decision"], "block");
+    hook_state::mark_task_recorded(&state, "main", true); assert!(send(&cmd).is_none());
+    let patch = |body: &str| send(&json!({"hook_event_name":"PreToolUse","session_id":"main","cwd":&dir,"tool_name":"apply_patch","tool_input":{"command":format!("*** Begin Patch\n{body}*** End Patch")}}));
+    let add = "+x\n".repeat(126);
+    assert!(patch(&format!("*** Add File: a.rs\n{add}*** Add File: b.rs\n{add}")).unwrap()["reason"].as_str().unwrap().contains("250"));
+    let edit = "*** Add File: Menu.svelte\n+x\n";
+    assert!(patch(edit).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R8 Keep it simple") && patch(edit).is_none());
+    send(&json!({"hook_event_name":"PreCompact","session_id":"main","cwd":&dir}));
+    assert!(patch(edit).is_some() && patch(&format!("*** Update File: a.rs\n@@\n{}{add}", "-y\n".repeat(126))).is_none());
+    assert!(patch("*** Add File: a.rs\n+x\n*** Delete File: AGENTS.md\n").unwrap()["reason"].as_str().unwrap().contains("protected"));
+    ev["agent_type"] = json!("explorer"); ev["session_id"] = json!("child"); let _ = send(&ev);
+    assert!(hook_state::pending_prompt(&state, "child").is_none());
+
+    // 2. Claude dedup + compaction recovery + telemetry (relocated from harness/mod.rs).
+    let (posts, rule_gets, telem) = (AtomicUsize::new(0), AtomicUsize::new(0), std::cell::RefCell::new(Vec::<Value>::new()));
+    let c_hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+        if m == "POST" && p == "/api/rules/telemetry" { telem.borrow_mut().push(b.cloned().unwrap_or(Value::Null)); return Ok(json!({"ok":true})); }
+        if m == "POST" && p.starts_with("/api/requests") { posts.fetch_add(1, Ordering::SeqCst); return Ok(json!({"id":77})); }
+        if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([{"id":55,"status":"working","title":"Ship auth fix"}])); }
+        if m == "GET" && p.starts_with("/api/context/brief?") { return Ok(json!({"mode":"workspace","brief_text":"- [M7] stack: Rust","memory_ids":[7]})); }
+        if m == "GET" && p.starts_with("/api/rules?") { rule_gets.fetch_add(1, Ordering::SeqCst); return Ok(json!([{"id":1,"text":"Answer first","scope":""},{"id":2,"text":"Follow Rust style","scope":"","when_json":"{\"path_glob\":\"**/*.rs\"}"}])); }
+        Ok(json!({"messages":[],"tasks":[]}))
+    };
+    let cev = json!({"hook_event_name":"UserPromptSubmit","session_id":"c-1","cwd":&dir_s,"prompt":"Fix auth in src/auth.rs"});
+    let ctx = handle_with_seen(&cev, "", "", &c_hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
+    assert!(ctx.contains("R1 Answer first") && ctx.contains("#55") && handle_with_seen(&cev, "", "", &c_hive, Some(&seen)).is_none() && (posts.load(Ordering::SeqCst), rule_gets.load(Ordering::SeqCst)) == (0, 1));
+    let rs = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"c-1","workspacePaths":[&dir_s],"lastUserInput":format!("<CONTEXT_SUMMARY>\n{}", "s ".repeat(400)),"invocationNum":3}), "antigravity", "PreInvocation", &c_hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
+    assert!(rs.contains("R1 Answer first") && rs.contains("#55 [working] Ship auth fix") && telem.borrow().iter().any(|v| v["trigger"] == "after_compact"));
+
+    // 3. Repo rules.json + secret_guard stop gate (relocated & expanded) + PreToolUse external MCP outbound + PostToolUse Lead advisory.
+    let repo = dir.join("repo"); std::fs::create_dir_all(repo.join("src")).unwrap();
+    let repo_s = repo.to_string_lossy().to_string();
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+    std::fs::write(repo.join("rules.json"), r#"{"version":1,"rules":[{"id":"no-ban","severity":"block","summary":"No banned token","when":{"events":["stop"],"diff_glob":"**/*.rs"},"check":{"kind":"diff_ban","added_literals":["FORBIDDEN_TOKEN"]}}]}"#).unwrap();
+    std::fs::write(repo.join("src/a.rs"), "pub fn ok() {}\n").unwrap();
+    git(&["init", "-q"]); git(&["add", "."]); git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    std::fs::write(repo.join("src/a.rs"), "pub fn ok() { let _ = \"FORBIDDEN_TOKEN\"; }\n").unwrap();
+    hook_state::record_touched(&state, "rj-1", &[(repo.join("src/a.rs").to_string_lossy().into(), 1)]);
+    let empty_hive = |_m: &str, _p: &str, _: Option<&Value>| Ok(json!([]));
+    let rres = handle_with_seen(&json!({"hook_event_name":"Stop","session_id":"rj-1","cwd":&repo_s}), "claude", "Stop", &empty_hive, Some(&seen)).unwrap();
+    assert!(rres["decision"] == "block" && rres["reason"].as_str().unwrap().contains("no-ban") && rres["reason"].as_str().unwrap().contains("rules.json"));
+
+    let apr_hive = |m: &str, p: &str, b: Option<&Value>| Ok(if m == "POST" && p == "/api/approvals" { assert_eq!(b.unwrap()["action"], "outbound_message"); json!({"id":"apr-m1","status":"pending"}) } else if p.starts_with("/api/tasks?") { json!([{"id":1,"status":"open","title":"T1"},{"id":2,"status":"working","title":"T2"}]) } else { json!([]) });
+    let out_blk = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"m-1","workspacePaths":[&repo_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hub","ToolName":"send_email","Arguments":{"to":"x@example.com","subject":"Hi","body":"Hello"}}}}), "antigravity", "PreToolUse", &apr_hive, Some(&seen)).unwrap();
+    assert_eq!(out_blk["decision"], "deny");
+    std::fs::write(repo.join("src/f1.rs"), "pub fn f1() {}\n").unwrap(); std::fs::write(repo.join("src/f2.rs"), "pub fn f2() {}\n").unwrap();
+    assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"ld-1","workspacePaths":[&repo_s],"toolCall":{"name":"edit_file","args":{"Path":repo.join("src/f1.rs").to_string_lossy()}}}), "antigravity", "PostToolUse", &apr_hive, Some(&seen)).is_none());
+    let adv = handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"ld-1","workspacePaths":[&repo_s],"toolCall":{"name":"edit_file","args":{"Path":repo.join("src/f2.rs").to_string_lossy()}}}), "antigravity", "PostToolUse", &apr_hive, Some(&seen)).unwrap();
+    assert!(adv.get("decision").is_none() && adv["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("Lead direct-write advisory"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

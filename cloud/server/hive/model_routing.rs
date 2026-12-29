@@ -470,16 +470,16 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
         "\nRuntime & subagent model routing:\n\
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
-         - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted buckets such as Antigravity third-party Claude quota to healthy Gemini models).\n\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and latency needs instead of inheriting blindly. Phone-control (`phone_*`, iPhone/screen recording/tapping loops) and interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`) subagents MUST use healthy fast models (e.g. `gemini-helium` / `flash` / `haiku` / `mini`) with `low` or `medium` effort (or `\"auto\"`) rather than inheriting flagship `neon`/`opus`/`high`. Also use faster/lighter models (`gemini-helium`/`flash`/`haiku`/`mini`) and `medium` effort for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes`; preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
+         - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted third-party buckets to healthy native models).\n\
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and latency needs instead of inheriting blindly. Phone-control (`phone_*`, iPhone/screen recording/tapping loops), interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`), and bulk web scraping/crawling/batch-extraction subagents MUST use a healthy fast-tier model from the live catalog above with `low` or `medium` effort (or `\"auto\"`) rather than inheriting a flagship model with `high`/`xhigh`/`max` effort. Also use a healthy fast-tier model from the live catalog above and `medium` effort for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes`; preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
          - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
     )
 }
 
 
-/// Principled routing tier: `FullRigor` by default; `FastReadOnlyScan` ONLY for bounded read-only/lookup/research/triage subagent scans with empty `writes`; `FastDeviceControl` for interactive phone/GUI/browser control loops.
+/// Principled routing tier: `FullRigor` by default; `FastReadOnlyScan` for bounded read-only scans; `FastDeviceControl` for phone/GUI loops; `FastBulkScrape` for bulk scraping/crawling/batch extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutingTier { FullRigor, FastReadOnlyScan, FastDeviceControl }
+pub enum RoutingTier { FullRigor, FastReadOnlyScan, FastDeviceControl, FastBulkScrape }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdaptiveRoute { pub tier: RoutingTier, pub provider: String, pub model: String, pub effort: String, pub reason: &'static str }
 const HIGH_RIGOR_ROLES: &[&str] = &["coder", "coding", "engineer", "developer", "implementer", "implementation", "architect", "architecture", "debugger", "debugging", "verifier", "verification", "reviewer", "review", "tester", "testing", "writer", "editor", "builder", "security", "fix", "patch", "refactor", "migration", "deploy", "deployment"];
@@ -494,7 +494,61 @@ const DEVICE_CONTROL_TOKENS: &[&str] = &["iphone", "ipad", "gui", "tap", "tappin
 const SIMPLE_DEVICE_LOOP_TERMS: &[&str] = &["phone_screenshot", "screenshot", "tap", "tapping", "swipe", "swiping", "screen recording", "screen-recording", "record video", "record screen", "phone_open_app", "phone_unlock"];
 const FAST_SCAN_ROLES: &[&str] = &["read_only", "read-only", "readonly", "research", "researcher", "lookup", "triage", "scan", "scanner", "explorer", "scout", "index", "catalog"];
 const FAST_SCAN_KINDS: &[&str] = &["read_only", "read-only", "readonly", "research", "lookup", "triage", "scan", "audit", "inventory", "index", "summary", "summarize", "classify", "extract", "metadata"];
+const DATA_OUTPUT_EXTS: &[&str] = &[".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".txt", ".xml", ".yaml", ".yml", ".md", ".parquet", ".xlsx", ".xls", ".sqlite", ".db", ".log"];
+const PROJECT_CONFIG_FILES: &[&str] = &["package.json", "package-lock.json", "tsconfig.json", "jsconfig.json", "composer.json", "manifest.json", "settings.json", "launch.json", "tasks.json", "project.json", "deno.json", "biome.json", "vercel.json", "netlify.json", "turbo.json", "nx.json", "cargo.toml", "pyproject.toml", "go.mod", "pubspec.yaml", "docker-compose.yml", "docker-compose.yaml"];
 fn is_unset_runtime(raw: &str) -> bool { matches!(raw.trim().to_ascii_lowercase().as_str(), "" | "auto" | "default") }
+fn is_data_file_path(tok: &str) -> bool {
+    let low = tok.trim().to_ascii_lowercase();
+    let base = low.rsplit(['/', '\\']).next().unwrap_or(&low);
+    !PROJECT_CONFIG_FILES.contains(&base) && !base.starts_with(".eslint") && !base.starts_with(".prettier") && DATA_OUTPUT_EXTS.iter().any(|ext| base.ends_with(ext) && base.len() > ext.len())
+}
+fn is_data_output_write(tok: &str) -> bool {
+    let low = tok.trim().to_ascii_lowercase();
+    low.is_empty() || ["device:", "account:", "phone:", "browser:", "app:", "ui:", "session:", "data:", "output:"].iter().any(|p| low.starts_with(p)) || is_data_file_path(&low)
+}
+fn has_non_data_writes(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Array(a) => a.iter().any(|v| v.as_str().map(|x| !is_data_output_write(x)).unwrap_or(!v.is_null())),
+        Value::String(st) => match st.trim() { "" | "[]" => false, t if t.starts_with('[') => serde_json::from_str::<Value>(t).map(|v| has_non_data_writes(&v)).unwrap_or(true), t => !is_data_output_write(t) },
+        _ => true,
+    }
+}
+fn has_data_file_writes(val: &Value) -> bool {
+    match val {
+        Value::Array(a) => a.iter().any(|v| v.as_str().is_some_and(is_data_file_path)),
+        Value::String(st) => match st.trim() { "" | "[]" => false, t if t.starts_with('[') => serde_json::from_str::<Value>(t).map(|v| has_data_file_writes(&v)).unwrap_or(false), t => is_data_file_path(t) },
+        _ => false,
+    }
+}
+fn is_coding_or_rigor_intent_opts(role: &str, kind: &str, combined: &str, for_scrape: bool) -> bool {
+    let has_code_ext = combined.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')).any(|tok| {
+        if for_scrape && (tok.starts_with("http://") || tok.starts_with("https://")) { return false; }
+        let t = tok.trim_end_matches(['.', ':', '!', '?']);
+        [".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".vue", ".swift", ".py", ".go", ".c", ".cpp", ".h", ".sql", ".toml", ".css", ".html", ".sh"].iter().any(|ext| t.ends_with(ext) && t.len() > ext.len())
+    });
+    let code_role = |r: &str| !matches!(r, "tester" | "testing" | "verifier" | "verification" | "extractor" | "scraper" | "crawler") && (HIGH_RIGOR_ROLES.contains(&r) || matches!(r, "compiler" | "backend" | "frontend"));
+    code_role(role) || code_role(kind) || has_code_ext
+        || HIGH_RIGOR_PHRASES.iter().chain(CODE_RIGOR_EXTRA_PHRASES).any(|p| combined.contains(p))
+        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && !(if for_scrape { matches!(t, "write" | "writing") } else { NON_CODE_RIGOR_WORDS.contains(&t) }) && (HIGH_RIGOR_TOKENS.contains(&t) || CODE_RIGOR_EXTRA_TOKENS.contains(&t)))
+}
+fn spec_role_kind_text(spec: &Value) -> (String, String, String) {
+    let (role, kind) = (s(&spec["role"]).trim().to_ascii_lowercase(), s(&spec["kind"]).trim().to_ascii_lowercase());
+    let prompt = { let p = s(&spec["prompt"]); if p.trim().is_empty() { s(&spec["quote"]) } else { p } };
+    (role.clone(), kind.clone(), format!("{role} {kind} {} {prompt}", s(&spec["title"])).to_ascii_lowercase())
+}
+pub fn is_bulk_scrape_intent(spec: &Value) -> bool {
+    if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true { return false; }
+    let (role, kind, combined) = spec_role_kind_text(spec);
+    if has_non_data_writes(&spec["writes"]) || is_coding_or_rigor_intent_opts(&role, &kind, &combined, true) { return false; }
+    let toks: Vec<&str> = combined.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let has_scrape_stem = toks.iter().any(|t| t.starts_with("scrap") || t.starts_with("crawl") || t.starts_with("spider") || t.starts_with("harvest") || t.starts_with("paginat"));
+    let has_batch_quant = toks.iter().any(|t| matches!(*t, "bulk" | "batch" | "all" | "every") || t.parse::<u32>().is_ok_and(|n| n >= 10));
+    let has_extract_act = toks.iter().any(|t| t.starts_with("extract") || matches!(*t, "fetch" | "collect" | "download"));
+    let has_data_target = has_data_file_writes(&spec["writes"]) || combined.contains("http://") || combined.contains("https://") || DATA_OUTPUT_EXTS.iter().any(|ext| combined.contains(ext));
+    has_scrape_stem || (has_batch_quant && has_extract_act && has_data_target)
+}
 fn has_non_device_writes(val: &Value) -> bool {
     let is_tag = |tok: &str| ["device:", "account:", "phone:", "browser:", "app:", "ui:", "session:"].iter().any(|p| tok.trim().to_ascii_lowercase().starts_with(p));
     match val {
@@ -509,16 +563,7 @@ fn has_non_device_writes(val: &Value) -> bool {
         _ => true,
     }
 }
-fn is_coding_or_rigor_intent(role: &str, kind: &str, combined: &str) -> bool {
-    let has_code_ext = combined.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')).any(|tok| {
-        let t = tok.trim_end_matches(['.', ':', '!', '?']);
-        [".rs", ".ts", ".tsx", ".js", ".jsx", ".svelte", ".swift", ".py", ".go", ".c", ".cpp", ".h", ".sql", ".toml", ".css", ".html"].iter().any(|ext| t.ends_with(ext) && t.len() > ext.len())
-    });
-    let code_role = |r: &str| !matches!(r, "tester" | "testing" | "verifier" | "verification") && (HIGH_RIGOR_ROLES.contains(&r) || matches!(r, "compiler" | "backend" | "frontend"));
-    code_role(role) || code_role(kind) || has_code_ext
-        || HIGH_RIGOR_PHRASES.iter().chain(CODE_RIGOR_EXTRA_PHRASES).any(|p| combined.contains(p))
-        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && !NON_CODE_RIGOR_WORDS.contains(&t) && (HIGH_RIGOR_TOKENS.contains(&t) || CODE_RIGOR_EXTRA_TOKENS.contains(&t)))
-}
+fn is_coding_or_rigor_intent(role: &str, kind: &str, combined: &str) -> bool { is_coding_or_rigor_intent_opts(role, kind, combined, false) }
 fn is_device_control_intent(spec: &Value, role: &str, kind: &str, combined: &str) -> bool {
     if DEVICE_CONTROL_ROLES.contains(&role) || DEVICE_CONTROL_ROLES.contains(&kind) || DEVICE_CONTROL_PHRASES.iter().any(|p| combined.contains(p))
         || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && DEVICE_CONTROL_TOKENS.contains(&t)) { return true; }
@@ -542,15 +587,11 @@ fn classify_routing_tier_with_reason(spec: &Value, is_subagent: bool) -> (Routin
     }
     let mode = { let m = s(&spec["mode"]).trim().to_ascii_lowercase(); if m.is_empty() { s(&spec["subagent_mode"]).trim().to_ascii_lowercase() } else { m } };
     let is_ro_mode = matches!(mode.as_str(), "readonly" | "read_only" | "read-only");
-    let (role, kind) = (s(&spec["role"]).trim().to_ascii_lowercase(), s(&spec["kind"]).trim().to_ascii_lowercase());
-    let prompt = { let p = s(&spec["prompt"]); if p.trim().is_empty() { s(&spec["quote"]) } else { p } };
-    let combined = format!("{role} {kind} {} {prompt}", s(&spec["title"])).to_ascii_lowercase();
-    if is_device_control_intent(spec, &role, &kind, &combined)
-        && !has_non_device_writes(&spec["writes"])
-        && !is_coding_or_rigor_intent(&role, &kind, &combined)
-    {
+    let (role, kind, combined) = spec_role_kind_text(spec);
+    if is_device_control_intent(spec, &role, &kind, &combined) && !has_non_device_writes(&spec["writes"]) && !is_coding_or_rigor_intent(&role, &kind, &combined) {
         return (RoutingTier::FastDeviceControl, "interactive phone/GUI/browser control -> healthy fast tier");
     }
+    if is_bulk_scrape_intent(spec) { return (RoutingTier::FastBulkScrape, "bulk scraping/crawling/batch extraction -> healthy fast tier"); }
     if !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) {
         return (RoutingTier::FullRigor, "explicit model/effort override preserved");
     }
@@ -592,6 +633,11 @@ fn pick_healthy_fast_model(hive: &Hive, provider: &str) -> Option<String> {
     let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
     fams.into_iter().find(|fam| !quarantined.contains(&(prov.clone(), fam.to_ascii_lowercase())) && matches!(scoped_model_quota_status(hive, &prov, fam, &quotas, &db_drops), super::router::ModelQuotaState::Healthy { .. }))
 }
+pub(crate) fn select_fast_verifier_model(hive: &Hive, eng: &super::Engine, effort: &str) -> Result<(String, String), String> {
+    let prov = Hive::engine_id(eng);
+    if let Some(fast) = pick_healthy_fast_model(hive, prov) { if let Ok(sel) = hive.resolve_worker_selection(eng, &fast, effort) { return Ok(sel); } }
+    hive.catalog_default(prov)
+}
 /// Principled adaptive router: healthy fast catalog tier + `medium` ONLY for bounded read-only/research/triage subagents; full rigor otherwise.
 pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Value>, is_subagent: bool) -> AdaptiveRoute {
     let (tier, reason) = classify_routing_tier_with_reason(spec, is_subagent);
@@ -609,23 +655,21 @@ pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Valu
     let (p_prov, p_mod, p_eff) = parent_row.map(|r| (s(&r["provider"]), s(&r["model"]), s(&r["effort"]))).unwrap_or_default();
     let exp_prov = s(&spec["provider"]).trim().to_string();
     let raw_prov = if !is_unset_runtime(&exp_prov) { exp_prov.clone() } else if !p_prov.trim().is_empty() { p_prov.clone() } else { hive.engine_name().into() };
-    let target_eff = if tier == RoutingTier::FastDeviceControl {
-        let exp_eff = s(&spec["effort"]).trim().to_ascii_lowercase();
-        if exp_eff == "low" {
-            "low"
-        } else if is_unset_runtime(&exp_eff) {
-            let prompt = { let p = s(&spec["prompt"]); if p.trim().is_empty() { s(&spec["quote"]) } else { p } };
-            let combined = format!("{} {} {} {prompt}", s(&spec["role"]), s(&spec["kind"]), s(&spec["title"])).to_ascii_lowercase();
-            let simple_loop = SIMPLE_DEVICE_LOOP_TERMS.iter().any(|t| combined.contains(t))
-                && !["login", "signup", "checkout", "payment", "oauth", "form", "browser_type", "credential", "multi-step"].iter().any(|c| combined.contains(c));
-            if simple_loop { "low" } else { "medium" }
-        } else {
-            "medium"
-        }
-    } else if p_eff.trim().eq_ignore_ascii_case("low") {
-        "low"
-    } else {
-        "medium"
+    let target_eff = match tier {
+        RoutingTier::FastDeviceControl => match s(&spec["effort"]).trim().to_ascii_lowercase().as_str() {
+            "low" => "low",
+            e if is_unset_runtime(e) => {
+                let (_, _, combined) = spec_role_kind_text(spec);
+                if SIMPLE_DEVICE_LOOP_TERMS.iter().any(|t| combined.contains(t)) && !["login", "signup", "checkout", "payment", "oauth", "form", "browser_type", "credential", "multi-step"].iter().any(|c| combined.contains(c)) { "low" } else { "medium" }
+            }
+            _ => "medium",
+        },
+        RoutingTier::FastBulkScrape => match s(&spec["effort"]).trim().to_ascii_lowercase().as_str() {
+            "low" => "low",
+            "medium" => "medium",
+            _ => if spec_role_kind_text(spec).2.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| matches!(t, "login" | "auth" | "oauth" | "session" | "normalize" | "dedup")) { "medium" } else { "low" },
+        },
+        _ => if p_eff.trim().eq_ignore_ascii_case("low") { "low" } else { "medium" },
     };
     let (canon_prov, eng_opt) = match hive.resolve_engine(&raw_prov) { Ok(eng) => (Hive::engine_id(&eng).into(), Some(eng)), Err(_) => (raw_prov, None) };
     let resolve_pair = |base_m: &str| eng_opt.as_ref().map(|eng| {
@@ -634,20 +678,12 @@ pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Valu
     }).unwrap_or_else(|| (if base_m.is_empty() { String::new() } else { canonicalize_display_model(base_m) }, target_eff.into()));
     if let Some(fast_fam) = pick_healthy_fast_model(hive, &canon_prov) {
         let (model, effort) = resolve_pair(&fast_fam);
-        let fast_reason = if tier == RoutingTier::FastDeviceControl {
-            "interactive phone/GUI/browser control -> healthy fast catalog tier"
-        } else {
-            "bounded read-only/research scan -> healthy fast catalog tier"
-        };
+        let fast_reason = match tier { RoutingTier::FastDeviceControl => "interactive phone/GUI/browser control -> healthy fast catalog tier", RoutingTier::FastBulkScrape => "bulk scraping/crawling/batch extraction -> healthy fast catalog tier", _ => "bounded read-only/research scan -> healthy fast catalog tier" };
         return AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: fast_reason };
     }
     let prov_changed = !is_unset_runtime(&exp_prov) && !p_prov.trim().is_empty() && !exp_prov.eq_ignore_ascii_case(&p_prov);
     let (model, effort) = resolve_pair(if prov_changed { "" } else { &p_mod });
-    let fb_reason = if tier == RoutingTier::FastDeviceControl {
-        "interactive phone/GUI/browser control -> medium/low effort on primary model"
-    } else {
-        "bounded read-only/research scan -> medium effort on primary model"
-    };
+    let fb_reason = match tier { RoutingTier::FastDeviceControl => "interactive phone/GUI/browser control -> medium/low effort on primary model", RoutingTier::FastBulkScrape => "bulk scraping/crawling/batch extraction -> low/medium effort on primary model", _ => "bounded read-only/research scan -> medium effort on primary model" };
     AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: fb_reason }
 }
 pub fn rollover_ratio_pct(turn_count: u32) -> u64 { if turn_count >= EARLY_ROLLOVER_LONG_TURNS { EARLY_ROLLOVER_RATIO_LONG_PCT } else if turn_count >= EARLY_ROLLOVER_MID_TURNS { EARLY_ROLLOVER_RATIO_MID_PCT } else { EARLY_ROLLOVER_RATIO_BASE_PCT } }
@@ -738,7 +774,7 @@ fn resolve_direct_runtime_base(hive: &Hive, b: &Value, parent_row: Option<&Value
 /// avoids inheriting incompatible models on provider switch, normalizes display names to
 /// canonical slugs, and defaults effort to inline suffix or "medium" when a different model is chosen.
 pub(crate) fn resolve_direct_runtime(hive: &Hive, b: &Value, parent_row: Option<&Value>) -> (String, String, String) {
-    if parent_row.is_some() && matches!(classify_routing_tier(b, true), RoutingTier::FastReadOnlyScan | RoutingTier::FastDeviceControl) {
+    if parent_row.is_some() && matches!(classify_routing_tier(b, true), RoutingTier::FastReadOnlyScan | RoutingTier::FastDeviceControl | RoutingTier::FastBulkScrape) {
         let route = select_adaptive_route(hive, b, parent_row, true);
         return (route.provider, route.model, route.effort);
     }
@@ -1119,5 +1155,30 @@ mod tests {
         // Fast-tier routing still picks healthy gemini-helium!
         let fast = select_adaptive_route(&hive, &json!({"read_only": true, "title": "Scan files"}), Some(&parent), true);
         assert_eq!((fast.provider.as_str(), fast.model.as_str()), ("antigravity", "gemini-helium"));
+    }
+
+    #[test]
+    fn dynamic_fast_verifier_selection_and_bulk_scrape_routing() {
+        let (agy, cl, cx) = (Engine::Antigravity { cmd: String::new(), env: vec![] }, Engine::Claude { cmd: String::new(), env: vec![] }, Engine::Codex { cmd: String::new(), env: vec![] });
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+        hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-helium-low", "gemini-helium-medium"]);
+        let ch = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, cl.clone(), String::new(), String::new());
+        ch.model_cache.lock().unwrap().insert("claude".into(), (std::time::Instant::now(), vec!["claude-opus-5-5".into(), "claude-haiku-4-5".into()], std::collections::HashMap::new()));
+        let xh = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, cx.clone(), String::new(), String::new());
+        xh.model_cache.lock().unwrap().insert("codex".into(), (std::time::Instant::now(), vec!["model-alpha".into(), "model-fast".into()], std::collections::HashMap::new()));
+        assert_eq!((select_fast_verifier_model(&hive, &agy, "low").unwrap(), select_fast_verifier_model(&ch, &cl, "low").unwrap(), select_fast_verifier_model(&xh, &cx, "low").unwrap()), (("gemini-helium-low".into(), "low".into()), ("claude-haiku-4-5".into(), "low".into()), ("model-fast".into(), "low".into())));
+        let g = build_runtime_model_guidance(&xh, &json!({"provider": "codex", "model": "model-alpha", "effort": "high"}), false);
+        assert!(!g.contains("gemini-helium") && !g.contains("neon") && !g.contains("haiku") && g.contains("bulk web scraping"), "got: {g}");
+        let parent = json!({"provider": "antigravity", "model": "gemini-4-neon", "effort": "high"});
+        for (spec, exp_eff) in [(json!({"title": "Bulk scrape directory", "prompt": "Scrape 200 listings from https://example.com/list.html and write to data/listings.json", "mode": "write", "writes": ["data/listings.json", "data/listings.csv"], "model": "gemini-4-neon", "effort": "high"}), "low"), (json!({"title": "Crawl docs pages", "prompt": "Crawl all pages on https://docs.example.org and batch extract tables into out/faqs.jsonl", "writes": ["out/faqs.jsonl"], "model": "auto", "effort": "auto"}), "low"), (json!({"title": "Batch extract vendor prices", "prompt": "Batch extract pricing records with auth login session and normalize output into prices.csv", "writes": ["prices.csv"], "model": "gemini-4-neon", "effort": "high"}), "medium")] {
+            let r = select_adaptive_route(&hive, &spec, Some(&parent), true);
+            assert!(is_bulk_scrape_intent(&spec) && (r.tier, r.model.as_str(), r.effort.as_str()) == (RoutingTier::FastBulkScrape, "gemini-helium", exp_eff) && resolve_direct_runtime(&hive, &spec, Some(&parent)) == ("antigravity".into(), "gemini-helium".into(), exp_eff.into()));
+        }
+        for (is_sub, spec) in [(false, json!({"title": "Bulk scrape directory", "prompt": "Scrape 200 listings to listings.json", "writes": ["listings.json"]})), (true, json!({"title": "Bulk scrape directory", "prompt": "Scrape 200 listings to listings.json", "writes": ["listings.json"], "model": "gemini-4-neon", "effort": "high", "preserve_rigor": true})), (true, json!({"title": "Implement web scraper", "prompt": "Write a Python scraper in src/scraper.py", "writes": ["src/scraper.py"], "model": "gemini-4-neon", "effort": "high"})), (true, json!({"title": "Fix crawler bug", "prompt": "Fix pagination timeout in cloud/server/crawler.rs", "writes": ["cloud/server/crawler.rs"], "model": "gemini-4-neon", "effort": "high"})), (true, json!({"title": "Scrape deps", "prompt": "Scrape registry versions into package.json", "writes": ["package.json"], "model": "gemini-4-neon", "effort": "high"}))] {
+            let r = select_adaptive_route(&hive, &spec, Some(&parent), is_sub);
+            assert_eq!((r.tier, r.model.as_str()), (RoutingTier::FullRigor, "gemini-4-neon"), "must keep FullRigor for {spec}");
+        }
+        let _ = crate::ops::put_object(&hive, &json!({"kind": "quota_snapshot", "scope": "", "status": "open", "title": "Q", "data": {"providers": {"antigravity": {"available": true, "buckets": [{"group": "Gemini", "id": "gemini-flash", "label": "Gemini Flash", "remaining_pct": 0, "reset_time": "2h"}]}}}}));
+        assert_eq!(select_fast_verifier_model(&hive, &agy, "low").unwrap().0, "gemini-4-neon-medium");
     }
 }

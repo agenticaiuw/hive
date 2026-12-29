@@ -497,6 +497,7 @@ pub mod mac_gui;
 pub mod outcome_verifiers;
 pub mod provenance;
 pub mod rationale;
+pub mod secret_guard;
 pub mod verifiers;
 pub use bloat::*;
 pub use compiler::*;
@@ -504,6 +505,7 @@ pub use guards::*;
 pub use mac_gui::*;
 pub use outbound::*;
 pub use provenance::*;
+pub use secret_guard::{check_diff_for_secrets, check_text_for_secrets};
 
 #[path = "../audit.rs"]
 mod audit;

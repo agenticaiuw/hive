@@ -1141,8 +1141,7 @@ impl Hive {
             if let Some(pid) = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task) {
                 let handoff_out = if delivered_in_checklist && !out.trim().is_empty() { out.as_str() } else { eff_out.as_str() };
                 self.drain_ready_subagent_slots(pid);
-                let tn = if open_targets.is_empty() { String::new() } else { format!(" (assigned target(s) still open: {})", open_targets.join(", ")) };
-                let _ = self.message_task(pid, 0, &format!("Subagent #{task} ({}) finished: {}{tn}", short(&title, 80), short(handoff_out, 400)), "handoff");
+                self.notify_parent_subagent_finished(pid, task, &title, handoff_out, &open_targets);
             }
         } else {
             if !reply_txt.trim().is_empty() {

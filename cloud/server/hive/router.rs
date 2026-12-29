@@ -324,62 +324,28 @@ pub fn recent_db_quota_drops(hive: &Hive) -> HashMap<String, (String, i64)> {
     let ts = now();
     let cutoff = ts - 6 * 3_600_000;
     let mut out: HashMap<String, (String, i64)> = HashMap::new();
-    let mut record_drop = |key: String, reason: &str, at: i64| {
-        let dur = parse_retry_after_ms(&reason.to_ascii_lowercase()).unwrap_or(60 * 60_000);
-        let until = at.saturating_add(dur);
-        if until > ts {
-            out.entry(key)
-                .and_modify(|e| { if until > e.1 { *e = (short(reason, 160), until); } })
-                .or_insert_with(|| (short(reason, 160), until));
+    let mut ingest = |mut prov: String, mdl: &str, why: &str, at: i64| {
+        if prov == "agy" { prov = "antigravity".into(); }
+        if prov.is_empty() || !matches!(classify_provider_error(why), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) { return; }
+        let fam = norm_model_family(mdl);
+        let mut record = |key: String| {
+            let until = at.saturating_add(parse_retry_after_ms(&why.to_ascii_lowercase()).unwrap_or(60 * 60_000));
+            if until > ts { out.entry(key).and_modify(|e| { if until > e.1 { *e = (short(why, 160), until); } }).or_insert_with(|| (short(why, 160), until)); }
+        };
+        if prov == "antigravity" && (is_third_party_quota_error(why) || is_antigravity_third_party_model(&fam)) {
+            record("antigravity:third_party".into());
+            if !fam.is_empty() { record(format!("antigravity:{fam}")); }
+        } else {
+            record(prov.clone());
+            if !fam.is_empty() { record(format!("{prov}:{fam}")); }
         }
     };
-    for r in hive.db.all(
-        "select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, \
-                coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, \
-                coalesce(t.why,'') as why, coalesce(t.updated,t.at,0) as at \
-         from tasks t left join agents a on a.id=t.agent_id \
-         where coalesce(t.updated,t.at,0)>=? and trim(coalesce(t.why,''))!='' \
-           and (coalesce(t.needs_is_error,0)=1 or t.status in ('needs','dropped')) \
-         order by coalesce(t.updated,t.at,0) desc limit 60",
-        args!(cutoff),
-    ) {
-        let (mut prov, mdl, why, at) = (s(&r["prov"]), s(&r["mdl"]), s(&r["why"]), r["at"].as_i64().unwrap_or(0));
-        if prov == "agy" { prov = "antigravity".into(); }
-        if prov.is_empty() || !matches!(classify_provider_error(&why), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) {
-            continue;
-        }
-        let fam = norm_model_family(&mdl);
-        if prov == "antigravity" && (is_third_party_quota_error(&why) || is_antigravity_third_party_model(&fam)) {
-            record_drop("antigravity:third_party".into(), &why, at);
-            if !fam.is_empty() { record_drop(format!("antigravity:{fam}"), &why, at); }
-        } else {
-            record_drop(prov.clone(), &why, at);
-            if !fam.is_empty() { record_drop(format!("{prov}:{fam}"), &why, at); }
-        }
+    for r in hive.db.all("select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, coalesce(t.why,'') as why, coalesce(t.updated,t.at,0) as at from tasks t left join agents a on a.id=t.agent_id where coalesce(t.updated,t.at,0)>=? and trim(coalesce(t.why,''))!='' and (coalesce(t.needs_is_error,0)=1 or t.status in ('needs','dropped')) order by coalesce(t.updated,t.at,0) desc limit 60", args!(cutoff)) {
+        ingest(s(&r["prov"]), &s(&r["mdl"]), &s(&r["why"]), r["at"].as_i64().unwrap_or(0));
     }
-    for r in hive.db.all(
-        "select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, \
-                coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, \
-                l.text as why, l.at as at \
-         from log l join tasks t on t.id=l.task_id left join agents a on a.id=t.agent_id \
-         where l.at>=? and l.who='hive' and l.text like 'Turn failed:%' \
-         order by l.id desc limit 40",
-        args!(cutoff),
-    ) {
-        let (mut prov, mdl, raw_why, at) = (s(&r["prov"]), s(&r["mdl"]), s(&r["why"]), r["at"].as_i64().unwrap_or(0));
-        if prov == "agy" { prov = "antigravity".into(); }
-        let why = raw_why.strip_prefix("Turn failed:").unwrap_or(&raw_why).trim();
-        if prov.is_empty() || !matches!(classify_provider_error(why), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) {
-            continue;
-        }
-        let fam = norm_model_family(&mdl);
-        if prov == "antigravity" && (is_third_party_quota_error(why) || is_antigravity_third_party_model(&fam)) {
-            record_drop("antigravity:third_party".into(), why, at);
-            if !fam.is_empty() { record_drop(format!("antigravity:{fam}"), why, at); }
-        } else {
-            record_drop(prov.clone(), why, at);
-            if !fam.is_empty() { record_drop(format!("{prov}:{fam}"), why, at); }
-        }
+    for r in hive.db.all("select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, l.text as why, l.at as at from log l join tasks t on t.id=l.task_id left join agents a on a.id=t.agent_id where l.at>=? and l.who='hive' and l.text like 'Turn failed:%' order by l.id desc limit 40", args!(cutoff)) {
+        let raw_why = s(&r["why"]);
+        ingest(s(&r["prov"]), &s(&r["mdl"]), raw_why.strip_prefix("Turn failed:").unwrap_or(&raw_why).trim(), r["at"].as_i64().unwrap_or(0));
     }
     out
 }
@@ -597,8 +563,8 @@ pub fn pick_best_failover_target(hive: &Hive, cur_provider: &str, cur_model: &st
     pick_best_failover_target_inner(hive, cur_provider, cur_model, cur_effort, false)
 }
 
-/// Task-aware failover target selection: routes phone-control, GUI/browser loops, and bounded
-/// read-only scans to a healthy fast model (`gemini-helium` + `medium`/`low`) instead of forcing heavy `neon`/`high`.
+/// Task-aware failover target selection: routes phone-control, GUI/browser loops, bulk scraping,
+/// and bounded read-only scans to a healthy fast-tier model instead of forcing heavy flagship effort.
 pub fn pick_best_failover_target_for_task(hive: &Hive, task_id: i64, cur_provider: &str, cur_model: &str, cur_effort: &str) -> Option<(String, String, String)> {
     let prefer_fast = task_id > 0 && hive.db.get(
         "select t.title, t.quote, coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as agent_role, coalesce(r.context,'') as ctx, coalesce(o.data_json,'') as fp_json from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id left join objects o on o.kind='hive_config' and o.scope=('task_footprint:'||t.id) where t.id=?",
@@ -608,7 +574,7 @@ pub fn pick_best_failover_target_for_task(hive: &Hive, task_id: i64, cur_provide
         let fp: Value = serde_json::from_str(&s(&row["fp_json"])).unwrap_or(Value::Null);
         let is_sub = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0 || ctx["monitor_task"].as_i64().unwrap_or(0) > 0 || !s(&ctx["handoff_from"]).trim().is_empty() || s(&row["mode"]) == "subagent" || s(&row["agent_role"]) == "subagent";
         let spec = json!({"title": s(&row["title"]), "prompt": s(&row["quote"]), "mode": if !s(&fp["mode"]).is_empty() { s(&fp["mode"]) } else { s(&ctx["subagent_mode"]) }, "role": s(&row["agent_role"]), "writes": fp["writes"]});
-        matches!(super::model_routing::classify_routing_tier(&spec, is_sub), super::model_routing::RoutingTier::FastDeviceControl | super::model_routing::RoutingTier::FastReadOnlyScan)
+        matches!(super::model_routing::classify_routing_tier(&spec, is_sub), super::model_routing::RoutingTier::FastDeviceControl | super::model_routing::RoutingTier::FastReadOnlyScan | super::model_routing::RoutingTier::FastBulkScrape)
     });
     pick_best_failover_target_inner(hive, cur_provider, cur_model, cur_effort, prefer_fast)
 }
@@ -616,7 +582,8 @@ pub fn pick_best_failover_target_for_task(hive: &Hive, task_id: i64, cur_provide
 fn pick_best_failover_target_inner(hive: &Hive, cur_provider: &str, cur_model: &str, cur_effort: &str, prefer_fast: bool) -> Option<(String, String, String)> {
     let cur_p = cur_provider.trim().to_ascii_lowercase();
     let cur_fam = norm_model_family(cur_model);
-    let want_heavy = !prefer_fast && (matches!(cur_effort.trim().to_ascii_lowercase().as_str(), "high" | "xhigh" | "max" | "ultra") || cur_fam.contains("opus") || cur_fam.contains("neon"));
+    let cur_is_default = super::provider_default(&cur_p).is_some_and(|(dm, _)| cur_fam.eq_ignore_ascii_case(&norm_model_family(dm)));
+    let want_heavy = !prefer_fast && (matches!(cur_effort.trim().to_ascii_lowercase().as_str(), "high" | "xhigh" | "max" | "ultra") || cur_is_default || (!cur_fam.is_empty() && !super::model_routing::is_fast_tier_model(&cur_fam) && matches!(cur_effort.trim().to_ascii_lowercase().as_str(), "" | "default")));
     let quotas = crate::api::provider_quotas(hive, false);
     let db_drops = recent_db_quota_drops(hive);
     let scorecard = empirical_model_scorecard_14d(hive);
@@ -631,9 +598,10 @@ fn pick_best_failover_target_inner(hive: &Hive, cur_provider: &str, cur_model: &
         if !prov_ready { continue; }
         let mut models = hive.provider_models(prov);
         if models.is_empty() { if let Ok(eng) = hive.resolve_engine(prov) { let (dm, _) = Hive::default_for_engine(&eng); if !dm.is_empty() { models.push(dm.to_string()); } } }
-        if models.is_empty() && stub { models.push(match prov { "antigravity" => "gemini-4-neon".into(), "claude" => "claude-sonnet-4-5".into(), _ => "gpt-5".into() }); }
+        if models.is_empty() && stub { if let Some((dm, _)) = super::provider_default(prov) { models.push(dm.to_string()); } }
+        let prov_def_fam = super::provider_default(prov).map(|(dm, _)| norm_model_family(dm)).unwrap_or_default();
         let mut seen_fam: HashSet<String> = HashSet::new();
-        for raw_m in models {
+        for (idx, raw_m) in models.into_iter().enumerate() {
             let fam = norm_model_family(&raw_m);
             if fam.is_empty() || !seen_fam.insert(fam.clone()) || fam.contains("orchestrator") || (prov == cur_p && (fam == cur_fam || cur_fam.is_empty())) || quarantined.contains(&(prov.to_string(), fam.clone())) { continue; }
             let quota_score: i64 = match model_quota_status(hive, prov, &fam, &quotas, &db_drops) {
@@ -643,11 +611,10 @@ fn pick_best_failover_target_inner(hive: &Hive, cur_provider: &str, cur_model: &
             };
             let same_prov_bonus = if prov == cur_p { 45 } else { 0 };
             let sc_bonus = scorecard.get(&(prov.to_string(), fam.clone())).map(|sc| (if sc.total() >= 2 { sc.done_pct() - 50 } else { 0 }) - sc.quota_err_n * 25).unwrap_or(0);
-            let tier_bonus = if prefer_fast {
-                if fam.contains("helium") || fam.contains("flash") { 40 } else if fam.contains("mini") || fam.contains("haiku") || fam.contains("nano") || fam.contains("lite") { 28 } else if fam.contains("carbon") || fam.contains("sonnet") { 15 } else { 5 }
-            } else if want_heavy {
-                if fam.contains("neon") || fam.contains("opus") { 35 } else if fam.contains("carbon") || fam.contains("sonnet") || fam.contains("codex") || fam.contains("gpt") { 20 } else { 5 }
-            } else if fam.contains("helium") || fam.contains("flash") { 28 } else if fam.contains("mini") || fam.contains("haiku") { 24 } else if fam.contains("carbon") || fam.contains("sonnet") || fam.contains("neon") { 18 } else { 10 };
+            let (is_fast, is_prov_default, is_3p) = (super::model_routing::is_fast_tier_model(&fam), !prov_def_fam.is_empty() && fam.eq_ignore_ascii_case(&prov_def_fam), prov == "antigravity" && is_antigravity_third_party_model(&fam));
+            let tier_bonus = if prefer_fast { if is_fast { if is_3p { 26 } else { 40 } } else if is_prov_default { 10 } else { 15 } }
+                else if want_heavy { if is_prov_default { 35 } else if !is_fast { 24 - (idx.min(8) as i64) } else { 5 } }
+                else if is_fast { if is_3p { 22 } else { 28 } } else if is_prov_default { 18 } else { 15 };
             let eff = if prefer_fast { if cur_effort.trim().eq_ignore_ascii_case("low") { "low".into() } else { "medium".into() } }
                 else if !cur_effort.trim().is_empty() { cur_effort.trim().to_string() } else if want_heavy { "high".into() } else { "medium".into() };
             candidates.push((quota_score + same_prov_bonus + sc_bonus + tier_bonus, prov.to_string(), fam, eff));
@@ -780,5 +747,17 @@ mod tests {
         let drops = HashMap::new();
         assert_eq!(model_quota_status(&hive, "antigravity", "gemini-4-neon", &bare, &drops), ModelQuotaState::Healthy { remaining_pct: Some(58) });
         assert!(matches!(model_quota_status(&hive, "antigravity", "claude-opus-5-5", &bare, &drops), ModelQuotaState::Exhausted { ref reset_hint, .. } if reset_hint == "4d"));
+    }
+
+    #[test]
+    fn failover_uses_dynamic_fast_tier_and_provider_default_for_bulk_scrape_and_future_slugs() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&["claude-opus-5-5-high", "gemini-next-fast-low", "gemini-next-fast-medium", "gemini-next-heavy-high"]);
+        let ts = now();
+        let req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Bulk scrape directory',?, 'direct')", args!(ts, json!({"parent_task_id": 1}).to_string()));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,provider,model,effort,mode,at,updated) values(?,'demo','Bulk scrape listings','Scrape 150 vendor pages into data/vendors.json','[\"vm\"]','normal','working','antigravity','claude-opus-5-5','high','direct',?,?)", args!(req, ts, ts));
+        hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('hive_config',?,'open','fp',?,?,?)", args!(format!("task_footprint:{tid}"), json!({"writes": ["data/vendors.json"]}).to_string(), ts, ts));
+        record_model_failure(&hive, "antigravity", "claude-opus-5-5", "Third-party quota reached. Resets in 8h.");
+        assert_eq!(pick_best_failover_target_for_task(&hive, tid, "antigravity", "claude-opus-5-5", "high"), Some(("antigravity".into(), "gemini-next-fast".into(), "medium".into())));
     }
 }

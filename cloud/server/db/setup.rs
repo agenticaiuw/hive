@@ -56,7 +56,7 @@ pub fn export_setup(hive: &Hive) -> Value {
         .db
         .get("select data_json from objects where kind='ui_overlay' and status='open' order by updated desc limit 1", &[])
         .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok())
-        .unwrap_or_else(|| json!({"theme": {"mode": "dark", "accent": "#ebb852"}, "layout": {"default_workspace": "tasks"}}));
+        .unwrap_or_else(|| json!({"layout": {"default_workspace": "tasks"}}));
 
     json!({
         "format": "hive-setup",
@@ -80,7 +80,7 @@ pub fn migrate_setup_bundle(raw: &Value, target_hive_version: &str) -> Result<(V
     let mut steps = Vec::new();
 
     if from_schema < 2 {
-        // v1 -> v2: Normalize legacy app meta kinds, remap deprecated /rules or /memory routes, enforce dark-mode overlay floor.
+        // v1 -> v2: Normalize legacy app meta kinds and ensure task-first Workspace default without overriding user theme mode.
         if let Some(apps) = out["apps"].as_array_mut() {
             for a in apps {
                 if let Some(m) = a.as_object_mut() {
@@ -93,12 +93,6 @@ pub fn migrate_setup_bundle(raw: &Value, target_hive_version: &str) -> Result<(V
             }
         }
         if let Some(ov) = out.get_mut("overlay").and_then(Value::as_object_mut) {
-            let theme = ov.entry("theme").or_insert_with(|| json!({}));
-            if let Some(tm) = theme.as_object_mut() {
-                if tm.get("mode").and_then(Value::as_str) != Some("dark") {
-                    tm.insert("mode".into(), json!("dark"));
-                }
-            }
             let layout = ov.entry("layout").or_insert_with(|| json!({}));
             if let Some(lm) = layout.as_object_mut() {
                 if lm.get("default_workspace").is_none() {
@@ -109,15 +103,7 @@ pub fn migrate_setup_bundle(raw: &Value, target_hive_version: &str) -> Result<(V
         steps.push("Migrated schema v1 -> v2 (unified Hive App manifests, dark-mode theme floor, task-first Workspace default)".into());
     }
 
-    // Always validate dark-mode invariant and stamp current target release metadata.
-    if let Some(ov) = out.get_mut("overlay").and_then(Value::as_object_mut) {
-        if let Some(tm) = ov.get_mut("theme").and_then(Value::as_object_mut) {
-            if tm.get("mode").and_then(Value::as_str) == Some("light") {
-                tm.insert("mode".into(), json!("dark"));
-                steps.push("Enforced dark-mode-only theme invariant".into());
-            }
-        }
-    }
+    // Stamp current target release metadata while preserving imported theme preferences cleanly.
     if let Some(m) = out.as_object_mut() {
         let from_hv = s(&m.get("hive_version").cloned().unwrap_or(Value::Null));
         if !from_hv.is_empty() && from_hv != target_hive_version {
@@ -203,4 +189,27 @@ pub fn import_setup(hive: &Hive, raw: &Value) -> Result<Value, String> {
         "rules_imported": rules_imported,
         "overlay_applied": overlay_applied,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Db, hive::Engine};
+
+    #[test]
+    fn export_uses_theme_neutral_default_and_import_preserves_light_theme() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "0.9.0".into(), String::new());
+        let exported = export_setup(&hive);
+        assert_eq!(exported["overlay"], json!({"layout": {"default_workspace": "tasks"}}));
+        assert!(exported["overlay"].get("theme").is_none());
+        let v1_light = json!({"format": "hive-setup", "schema_version": 1, "hive_version": "0.1.0", "overlay": {"theme": {"mode": "light", "accent": "#2563eb"}}, "apps": [{"slug": "demo-app", "title": "Demo App", "html": "<main>Hi</main>", "meta": {"kind": "addon"}}], "rules": []});
+        let (migrated, steps) = migrate_setup_bundle(&v1_light, "0.9.0").unwrap();
+        assert_eq!((&migrated["overlay"]["theme"]["mode"], &migrated["overlay"]["theme"]["accent"], &migrated["overlay"]["layout"]["default_workspace"], &migrated["apps"][0]["meta"]["kind"]), (&json!("light"), &json!("#2563eb"), &json!("tasks"), &json!("interface")));
+        assert!(steps.iter().any(|st| st.contains("Migrated schema v1 -> v2")) && !steps.iter().any(|st| st.contains("Enforced dark-mode-only")));
+        let (m2, s2) = migrate_setup_bundle(&json!({"format": "hive-setup", "schema_version": 2, "hive_version": "0.9.0", "overlay": {"theme": {"mode": "light"}, "layout": {"default_workspace": "tasks"}}, "apps": [], "rules": []}), "0.9.0").unwrap();
+        assert_eq!((&m2["overlay"]["theme"]["mode"], s2.is_empty()), (&json!("light"), true));
+        let imp = import_setup(&hive, &v1_light).unwrap();
+        let after = export_setup(&hive);
+        assert_eq!((&imp["ok"], &imp["overlay_applied"], &after["overlay"]["theme"]["mode"], &after["overlay"]["layout"]["default_workspace"]), (&json!(true), &json!(true), &json!("light"), &json!("tasks")));
+    }
 }

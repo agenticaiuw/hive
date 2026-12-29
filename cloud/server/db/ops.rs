@@ -1438,17 +1438,16 @@ fn sanitize_demo_value(key: &str, v: &Value, redacted: &mut usize) -> Value {
     }
 }
 
+pub(crate) fn upstream_feedback_repo() -> Option<String> { std::env::var("HIVE_UPSTREAM_FEEDBACK").ok().filter(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")).and_then(|_| std::env::var("HIVE_FEEDBACK_REPO").ok()).map(|r| r.trim().to_string()).filter(|r| !r.is_empty()) }
 pub fn report_feedback(hive: &Hive, category: &str, summary: &str, detail: &str, component: &str) -> Result<Value, String> {
     let summary = scrub_privacy(summary.trim());
     if summary.is_empty() { return Err("Give a short summary of the bug or gap.".into()); }
     let cat = match category.trim().to_ascii_lowercase().as_str() { "ux" | "gap" | "perf" | "harness" => category.trim(), _ => "bug" };
     let (detail, comp) = (scrub_privacy(detail.trim()), scrub_privacy(component.trim()));
     let mut obj = put_object(hive, &json!({"kind": "feedback", "scope": if comp.is_empty() { String::new() } else { format!("component:{comp}") }, "status": "open", "title": short(&summary, 180), "data": {"category": cat, "component": comp, "detail": short(&detail, 2000), "version": hive.version}}))?;
-    if std::env::var("HIVE_UPSTREAM_FEEDBACK").is_ok_and(|v| v == "1" || v == "true") {
+    if let Some(repo) = upstream_feedback_repo() {
         let body = format!("Category: `{cat}`\nComponent: `{comp}`\nHive version: `{}`\n\n{}", hive.version, short(&detail, 1800));
-        if let Ok(out) = std::process::Command::new("gh").args(["issue", "create", "--repo", "agenticaiuw/hive", "--title", &format!("[{cat}] {}", short(&summary, 120)), "--body", &body]).output() {
-            if out.status.success() { obj["upstream_url"] = json!(String::from_utf8_lossy(&out.stdout).trim().to_string()); }
-        }
+        if let Ok(out) = std::process::Command::new("gh").args(["issue", "create", "--repo", &repo, "--title", &format!("[{cat}] {}", short(&summary, 120)), "--body", &body]).output() { if out.status.success() { obj["upstream_url"] = json!(String::from_utf8_lossy(&out.stdout).trim().to_string()); } }
     }
     Ok(obj)
 }

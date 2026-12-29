@@ -1,5 +1,5 @@
 //! Outcome revision deduplication and exact unified code diff synthesis.
-use crate::{args, db::Db};
+use crate::db::Db;
 use hive_protocol::str_val as s;
 use serde_json::{json, Value};
 use std::{collections::HashSet, path::Path, process::{Command, Stdio}};
