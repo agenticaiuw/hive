@@ -627,7 +627,12 @@ export function waitingBlockerLabel(t, ctx = null) {
   }
   const prog = String(t.progress || '').replace(/^\[(?:blocked|queued|waiting)\]\s*/i, '').trim();
   if (/^waiting on\s+/i.test(prog)) {
-    const cleaned = cleanLabel(prog.replace(/\s*\(overlapping[^)]*\)\s*$/i, '').replace(/\s*\(shared resource:[^)]*\)\s*$/i, ''));
+    const resolvedProg = prog.replace(/(^|[^A-Za-z0-9_/])(?:task\s+)?#(\d+)\b/gi, (_, pre, idStr) => {
+      const dep = byId.get(Number(idStr));
+      const dt = cleanLabel(dep?.title || '');
+      return `${pre}${dt || 'prerequisite'}`;
+    });
+    const cleaned = cleanLabel(resolvedProg.replace(/\s*\(overlapping[^)]*\)\s*$/i, '').replace(/\s*\(shared resource:[^)]*\)\s*$/i, ''));
     if (cleaned) return cleaned.length > 36 ? `${cleaned.slice(0, 35)}…` : cleaned;
   }
   return 'Waiting';

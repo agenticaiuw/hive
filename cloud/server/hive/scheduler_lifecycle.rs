@@ -883,8 +883,9 @@ impl Hive {
             let unresolved = self.unresolved_deps(&self.task_deps(&info));
             if !unresolved.is_empty() {
                 let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
+                let wait_human = self.dep_wait_label(&unresolved, &proj).unwrap_or_else(|| "Waiting on prerequisite task".into());
                 let (w, no, nh, nd) = (s(&e["why"]), s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
-                let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
+                let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("{wait_human} — {}", short(w.trim(), 180)) } else { wait_human };
                 let was_done = s(&info["status"]) == "done" || info["completed_at"].as_i64().unwrap_or(0) > 0;
                 let clear_stale = i64::from(was_done && no.is_empty());
                 self.db.run("update tasks set status='waiting_on', completed_at=0, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=case when ?!='' then ? when ?=1 then '' else outcome end, outcome_html=case when ?!='' then ? when ?=1 then '' else outcome_html end, outcome_diff=case when ?!='' then ? when ?=1 then '' else outcome_diff end, reviewed_at=case when ?=1 then 0 else reviewed_at end, progress=?, updated=? where id=?", args!(no.as_str(), no.as_str(), clear_stale, nh.as_str(), nh.as_str(), clear_stale, nd.as_str(), nd.as_str(), clear_stale, i64::from(was_done), prog.clone(), now(), task));

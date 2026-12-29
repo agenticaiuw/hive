@@ -267,7 +267,7 @@ pub fn check_research_outcome_actionability(title: &str, quote: &str, outcome: &
     if vis_words < 12 || is_vague_details_stub(&vis_low, vis_words) { return Some("Research/audit/report outcome must state substantive findings visibly outside `<details>` (>= 12 words) before closing Done.".into()); }
     const CONFIRM: &[&str] = &["no action required", "no action needed", "no follow-up", "no followup", "no further action", "no changes needed", "no changes required", "no fix needed", "nothing to change", "already fixed", "already resolved", "already implemented", "fixed in", "fixed by", "patched in", "resolved in", "implemented in", "verified working", "works as intended", "no defect found", "no issues found"];
     if has_db_followup || cites_task_id(&clean) || CONFIRM.iter().any(|c| vis_low.contains(c)) { return None; }
-    Some("Research/audit/recommendation outcome cannot end in an unlinked prose dead-end: register follow-up task(s) via `add_tasks` and cite `#<id>`, or explicitly confirm `fixed in ...` / `no action required` / `no follow-up needed`.".into())
+    Some("Research/audit/recommendation outcome cannot end in an unlinked prose dead-end: register follow-up task(s) via `add_tasks` and link `[Task title](hive://task/<id>)`, or explicitly confirm `fixed in ...` / `no action required` / `no follow-up needed`.".into())
 }
 /// Rejects outcomes that hide screenshots/images/videos or primary answers/root causes inside `<details>`,
 /// or invert `<details>` by putting a wall of prose above a shorter collapsed block.
@@ -369,6 +369,11 @@ pub fn check_unmet_owner_prereq(text: &str) -> Option<String> {
 }
 
 fn cites_task_id(s: &str) -> bool {
+    if s.contains("hive://task/") {
+        if let Some(i) = s.find("hive://task/") {
+            if s[i + 12..].bytes().next().is_some_and(|b| b.is_ascii_digit()) { return true; }
+        }
+    }
     let (b, mut i) = (s.as_bytes(), 0);
     while i < b.len() {
         if b[i] == b'#' {
@@ -1238,23 +1243,7 @@ pub fn extract_workflow_directive_stem(prompt: &str) -> Option<String> {
     (out.len() >= 2).then(|| out.join(" "))
 }
 
-/// Schema/eval check for R611: catches plain-prose decision forks (a question followed by >= 2 option
-/// bullets/numbered items) buried inside an outcome instead of structured `ask_owner` choices.
-pub fn check_buried_decision_prose(text: &str) -> Option<String> {
-    let clean = strip_markdown_code(text);
-    let lines: Vec<&str> = clean.lines().map(str::trim).collect();
-    for (i, line) in lines.iter().enumerate() {
-        if !line.ends_with('?') { continue; }
-        let opts = lines[i + 1..].iter().take_while(|l| !l.is_empty()).filter(|l| {
-            let t = l.trim_start();
-            t.starts_with("- ") || t.starts_with("* ") || t.starts_with("1.") || t.starts_with("2.") || t.starts_with("Option ") || t.starts_with("**Option ")
-        }).count();
-        if opts >= 2 {
-            return Some(format!("Buried prose decision fork detected (`{}`) with {opts} inline options; surface choices via `ask_owner` or structured follow-up options instead (R611).", crate::short(line, 80)));
-        }
-    }
-    None
-}
+pub use super::copy_verifiers::{check_buried_decision_prose, check_unexplained_internal_ids};
 
 /// Runs all pure-Rust repo verifiers (`rules.json` + anti-bloat guard) for `hive verify`.
 pub fn run_cli_verify(repo_dir: &Path, base_ref: &str) -> Result<String, String> {

@@ -241,7 +241,7 @@ struct WorkspaceSearch: View {
                     }
                     if !query.isEmpty {
                         ForEach(s.allTasks.filter { matches("#\($0.id) \($0.title) \($0.quote) \($0.outcome)") }) { t in
-                            hit("#\(t.id)", t.title) { s.open(task: t.id) }
+                            hit(s.developerMode ? "#\(t.id)" : "Task", t.title) { s.open(task: t.id) }
                         }
                         ForEach(s.rules.filter { matches("R\($0.id) \($0.text) \($0.scope) \($0.codeRefs.map(\.label).joined(separator: " "))") }) { r in
                             hit(s.developerMode ? "R\(r.id)" : "Rule", r.text) { s.show(.rules, result: "r\(r.id)") }

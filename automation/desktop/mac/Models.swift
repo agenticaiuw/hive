@@ -1255,7 +1255,7 @@ extension ChatEntry {
             let tid = (args["task"] as? NSNumber)?.intValue ?? 0
             let recip = str(args, ["Recipient", "recipient", "title"])
             let sent = str(args, ["message", "Message", "text", "prompt", "request", "Prompt"])
-            let targetLbl = tid > 0 ? "worker #\(tid)" : (!recip.isEmpty ? String(recip.prefix(40)) : "agent")
+            let targetLbl = !recip.isEmpty ? String(recip.prefix(40)) : (tid > 0 ? "worker" : "agent")
             let verb = act == "check_in" ? "Checked in on" : (low == "handoff" ? "Handed off to" : (act == "list" ? "Listed" : "Messaged"))
             let lbl = act == "list" ? "Listed live sessions" : "\(verb) \(targetLbl)"
             let inp = !sent.isEmpty ? sent : cleanArgLines(args)

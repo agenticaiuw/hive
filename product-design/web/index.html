@@ -281,7 +281,7 @@ function renderTop() {
   const tc = $('#tasks-cnt'), sCount = chat && t ? siblings(t).length : 0;
   if (tc) { tc.hidden = !sCount; tc.textContent = sCount; }
   const projPrefix = !viewingOrchestrator && t?.project ? `${t.project} / ` : '';
-  $('#title').textContent = viewingOrchestrator ? 'Orchestrator' : `${projPrefix}${sessionTitle(t) || `Objective #${chat}`}`;
+  $('#title').textContent = viewingOrchestrator ? 'Orchestrator' : `${projPrefix}${sessionTitle(t) || 'Session'}`;
   $('#title').title = viewingOrchestrator ? 'Always-On Router & Monitor' : (t ? [sessionTitle(t), originLabel(t), harness(t)].filter(Boolean).join(' — ') : '');
   const focusT = focusedNeedTask(), decTask = activeDecision(), nt = needsText(focusT), isErr = isNeedsError(focusT), tErr = isNeedsError(t), providers = accountList.filter(a => a.signed_in);
   $('#status').textContent = viewingOrchestrator ? 'Router & Monitor' : (t ? (t.status === 'needs' ? (tErr ? 'Needs attention' : (t.has_pending_approval ? 'Approval' : (t.clarify?.options?.length ? 'Choose' : 'Waiting'))) : (t.status === 'done' ? '' : (STATUS[t.status] || ''))) : ''); $('#status').className = `pill ${viewingOrchestrator ? 'done' : (t?.status || '')}${tErr ? ' err' : ''}`;
@@ -397,7 +397,7 @@ function message(r, sources, inSession = Boolean(chat)) {
   if (r.who === 'influence') return influenceMsgHtml(r, esc);
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<button type="button" class="shot" onclick="openLightbox('${u}','Screenshot')"><img src="${u}" loading="lazy" alt="Screenshot"></button>`; } catch { return ''; }
   const worker = !inSession && r.task_id && r.who === 'hive' && r.text.startsWith('New task #');
-  if (worker) return `<button class="worker-link" onclick="openChat(${r.task_id})">Open ${src === 'Hive' ? 'worker' : `${esc(src)} session`} #${r.task_id} — ${esc(r.task_title || r.text)}</button>`;
+  if (worker) return `<button class="worker-link" onclick="openChat(${r.task_id})">Open ${src === 'Hive' ? 'worker' : `${esc(src)} session`} — ${esc(r.task_title || r.text)}</button>`;
   let text = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim());
   if (!text) return '';
   if (r.who.startsWith('owner')) {
@@ -414,7 +414,7 @@ function message(r, sources, inSession = Boolean(chat)) {
     const lead = `Task #${r.task_id} (${r.task_title}) `;
     if (text.startsWith(lead)) text = text.slice(lead.length);
     const done = text.startsWith('done: '); if (done) text = text.slice(6);
-    tag = `<button class="tag${done ? ' ok' : ''}" onclick="openChat(${r.task_id})">${esc(r.task_title || `Task #${r.task_id}`)}</button>`;
+    tag = `<button class="tag${done ? ' ok' : ''}" onclick="openChat(${r.task_id})">${esc(r.task_title || 'Task')}</button>`;
   }
   const author = (r.who === 'hive' ? 'Hive' : (ext ? src : 'Worker')) + (r.who === 'handoff' ? ' handoff' : '');
   return `<div class="msg"><div class="who">${esc(author)}${tag}</div>${renderRichOutcomeHtml(text, esc, { baseDir: projObj?.path || '', project: msgProj })}</div>`;
@@ -765,7 +765,7 @@ function selectOutcomeRev(id, rev) { const num = Number(id) || 0; if (!num) retu
 function followUpPanelTask(id) {
   if (v5?.isActive()) return v5.followUpTask(id);
   const item = byId.get(Number(id)); if (!item) return;
-  const num = Number(item.id), title = item.title || `Task #${num}`, tag = `> Follow up on “${title}”`, box = $('#prompt');
+  const num = Number(item.id), title = item.title || 'Task', tag = `> Follow up on “${title}”`, box = $('#prompt');
   const exists = replyTargets.some(x => x.id === num) || Boolean(box?.value.includes(tag));
   replyTargets = exists ? replyTargets.filter(x => x.id !== num) : [...replyTargets, { id: num, title }];
   if (box) { box.value = exists ? box.value.replace(tag + '\n\n', '').replace(tag + ' ', '').replace(tag, '').trimStart() : (box.value.trim() ? `${box.value.trimEnd()}\n${tag} ` : `${tag} `); saveDraft(draftKey(), box.value); grow(); if (!exists) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); } }
@@ -1472,7 +1472,7 @@ $('#search').onclick = async () => {
   add('View','Home',() => v5.isActive() ? v5.openRoute('home') : go('agents'));
   add('View','Always-On',() => v5.isActive() ? v5.openRoute('alwayson') : go('agents'),'monitors background orchestrator');
   if (screenAvailable) add('View','Screen',() => go('screen'));
-  for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', `#${t.id} ${t.title}`, () => v5.isActive() ? (i ? v5.openTask(t.id) : v5.openAgentForTask(t.id)) : go('chat',t.id), [t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
+  for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', state.developer_mode ? `#${t.id} ${t.title}` : t.title, () => v5.isActive() ? (i ? v5.openTask(t.id) : v5.openAgentForTask(t.id)) : go('chat',t.id), [`#${t.id}`,t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
   const data = (tab,id,label,detail) => add('Knowledge Base',label,() => { if (v5.isActive()) return v5.openView(tab.startsWith('obj:') ? `kind:${tab.slice(4)}` : 'notes'); dataTab = tab; return jump('knowledge',id); },detail);
   for (const o of state.objects || []) data('obj:'+o.kind,'obj-'+o.id,o.title || o.kind,`${o.kind} ${JSON.stringify(o.data)}`);
   find.oninput = search; search();

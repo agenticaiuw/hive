@@ -538,10 +538,11 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_sensiti
     assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='check' order by id desc limit 1", &[]).unwrap()["text"]), "pass: verifier");
     assert!(s(&hive.db.get("select text from log where task_id=1 and who='diff' order by id desc limit 1", &[]).unwrap()["text"]).contains("across 1 file"));
     assert!(s(&hive.db.get("select text from log where task_id=1 and who='cite' order by id desc limit 1", &[]).unwrap()["text"]).contains("warn: sensitive diff cited no [R<id>]"));
-    // Explicit [R<id>] citation in outcome logs cited provenance cleanly.
+    // Raw [R<id>] in owner-facing outcome is rejected; structured influences[] logs cited provenance cleanly.
     hive.db.run("update tasks set status='working' where id=1", &[]);
     hive.db.run("update agents set status='working' where id=1", &[]);
-    hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":format!("Updated db.rs safely [R{r_db}]"),"why":"","need":""}).to_string());
+    assert_eq!(hive.check_completion_gates(1, 1, &json!({"done":true,"outcome":format!("Updated db.rs safely [R{r_db}]"),"why":"","need":""})).unwrap_err().0, "raw internal id");
+    hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":"Updated db.rs safely","influences":[{"kind":"rule","id":r_db,"default_action":"alter schema directly","changed_to":"keep DB migrations safe"}],"why":"","need":""}).to_string());
     hive.after_turn(1, 1, "completed", None);
     assert_eq!(s(&hive.db.get("select text from log where task_id=1 and who='cite' order by id desc limit 1", &[]).unwrap()["text"]), format!("Acknowledged rules: [R{r_db}]"));
     assert_eq!(hive.db.get("select acks from rules where id=?", args!(r_db)).unwrap()["acks"], 1);

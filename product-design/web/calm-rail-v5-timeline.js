@@ -136,7 +136,7 @@ export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks
     const parsed = parsePromptContent(p.text || '', p.attachments || []);
     let fuId = Number(p.followup_task_id || 0), fuTitle = cleanLabel(p.followup_task_title || parsed.fuTitle || '');
     if (!fuId && fuTitle) fuId = Number(findTaskByTitle(fuTitle)?.id || 0);
-    if (fuId > 0 && !fuTitle) fuTitle = cleanLabel(byId.get(fuId)?.title || byId.get(fuId)?.session_title || `Task #${fuId}`);
+    if (fuId > 0 && !fuTitle) fuTitle = cleanLabel(byId.get(fuId)?.title || byId.get(fuId)?.session_title || 'Previous task');
     const fuHtml = fuId > 0 ? `<button type="button" class="v5-tl-fu-btn" data-v5-task="${fuId}" title="${esc(`Open ${fuTitle}`)}">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span><span class="v5-chev">${CHEV_R}</span></button>` : (fuTitle ? `<div class="v5-tl-fu-btn is-static">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span></div>` : '');
     const bodyHtml = parsed.body ? `<div class="v5-tl-body">${esc(parsed.body)}</div>` : '';
     const attsHtml = renderAttachmentsHtml(parsed.atts, esc);

@@ -585,7 +585,17 @@ extension CalmRailModel {
         }
         let prog = task.progress.replacingOccurrences(of: #"^\s*\[(?:blocked|queued|waiting)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
         if prog.lowercased().hasPrefix("waiting on ") {
-            let cleaned = cleanTitle(prog.replacingOccurrences(of: #"\s*\((?:overlapping|shared resource:)[^)]*\)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive]))
+            var resolved = prog
+            if let re = try? NSRegularExpression(pattern: #"(?i)(?:^|(?<=[^A-Za-z0-9_/]))(?:task\s+)?#(\d+)\b"#) {
+                let ns = resolved as NSString
+                let matches = re.matches(in: resolved, range: NSRange(location: 0, length: ns.length))
+                for m in matches.reversed() {
+                    let idNum = Int(ns.substring(with: m.range(at: 1))) ?? 0
+                    let dt = cleanTitle(byId[idNum]?.title ?? "")
+                    resolved = (resolved as NSString).replacingCharacters(in: m.range, with: dt.isEmpty ? "prerequisite" : dt)
+                }
+            }
+            let cleaned = cleanTitle(resolved.replacingOccurrences(of: #"\s*\((?:overlapping|shared resource:)[^)]*\)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive]))
             if !cleaned.isEmpty { return cleaned.count > 36 ? "\(cleaned.prefix(35))…" : cleaned }
         }
         return "Waiting"

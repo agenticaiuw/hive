@@ -411,6 +411,7 @@ mod guards;
 mod bloat;
 mod outbound;
 pub mod compiler;
+pub mod copy_verifiers;
 pub mod mac_gui;
 pub mod rationale;
 pub mod verifiers;

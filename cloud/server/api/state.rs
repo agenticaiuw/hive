@@ -518,6 +518,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let pending_approvals = ops::list_approvals(hive, "pending");
     let pending_apr_tasks: std::collections::HashSet<i64> = pending_approvals.iter().filter_map(|a| a["task_id"].as_i64()).filter(|&id| id > 0).collect();
     let pending_apr_agents: std::collections::HashSet<i64> = pending_approvals.iter().filter_map(|a| a["agent_id"].as_i64()).filter(|&id| id > 0).collect();
+    let open_followups = ops::batch_open_non_blocking_followups(hive);
     let proj_map: HashMap<String, String> = projects_list.iter().map(|p| (s(&p["slug"]).to_ascii_lowercase(), s(&p["title"]))).collect();
     let agent_canon_proj = canonical_agent_projects(&tasks);
     enrich_tasks_deps_batch(hive, &mut tasks);
@@ -563,6 +564,19 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
                         task["has_custom_view"] = json!(!custom.trim().is_empty());
                         task["workspace_decision"] = json!(crate::db::catchup_view::needs_decision(&custom, &s(&row["view_state"]), &task["clarify"]));
                     }
+                }
+            }
+        } else if s(&task["status"]) == "done" && !has_apr {
+            if let Some(fu) = open_followups.get(&tid) {
+                task["follow_up"] = fu.clone();
+            }
+        }
+        if s(&task["status"]) == "waiting_on" {
+            let prog_cur = s(&task["progress"]);
+            if prog_cur.to_ascii_lowercase().starts_with("waiting on #") {
+                let deps = hive.task_deps(task);
+                if let Some(lbl) = hive.dep_wait_label(&hive.unresolved_deps(&deps), &s(&task["project"])) {
+                    task["progress"] = json!(lbl);
                 }
             }
         }

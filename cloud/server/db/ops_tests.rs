@@ -50,7 +50,7 @@ fn dedups_replaces_rescopes_and_organizes_rules() {
     let cr = crate::db::consolidate_rules(&hive, &json!({"project_paths":{"media_lab":"/Users/you/media_lab"},"aliases":{"/Users/you/media_tools":"/Users/you/media_lab"}}));
     assert!(cr["rescoped"].as_u64().unwrap_or(0) >= 2 && cr["deduped"].as_u64().unwrap_or(0) >= 1 && cr["projects_cleaned"].as_u64().unwrap_or(0) >= 1);
     let kept_rust = hive.db.get("select id,scope,hits,when_json from rules where active=1 and text='Write Hive in Rust'", &[]).unwrap();
-    assert_eq!((kept_rust["id"].as_i64(), kept_rust["scope"].as_str(), kept_rust["hits"].as_i64()), (Some(d2), Some("folder:/Users/you/hive"), Some(5)));
+    assert_eq!((kept_rust["id"].as_i64(), kept_rust["scope"].as_str(), kept_rust["hits"].as_i64()), (Some(d2), Some("project:hive"), Some(5)));
     assert_eq!(hive.db.get("select active from rules where id=?", args!(d1)).unwrap()["active"], 0);
     assert!(rules_for(&hive, &[], "", "", "/var/lib/hive/repo", "hive").iter().any(|r| r["id"] == d2));
 }
@@ -152,5 +152,49 @@ fn canonicalizes_and_rejects_ephemeral_scratch_rule_scopes() {
     assert!(add_rule(&hive, "Never trap durable rules in tmp scratch", "tmp scratch rule", "folder:/tmp/job-9/scratch").is_err());
     let (r2, sc2, _) = add_rule_in_folder(&hive, "Always test scope resolution", "always test scope", "", "/Users/you/.gemini/antigravity/brain/conv-1/scratch", false, 0).unwrap();
     assert!(r2 > 0 && sc2 == format!("folder:{canon_repo}"), "ephemeral brain scratch must never trap rule: got {sc2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn machine_agnostic_project_scoping_symmetric_rules_for_and_startup_backfill() {
+    let dir = std::env::temp_dir().join(format!("hive-scope-canon-{}", now()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("rules.db");
+    let db_str = db_path.to_string_lossy().to_string();
+    {
+        let db = Db::open(&db_str);
+        db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('sinosphere-sans','sinosphere-sans','','[]','active','/Users/you/sinosphere-sans',10)", &[]);
+        db.run("insert into rules(text,quote,scope,at,active) values('Use cubic bezier curves for glyph contours','cubic curves','folder:/Users/you/sinosphere-sans',1,1)", &[]);
+        db.run("insert into rules(text,quote,scope,at,active) values('Keep VM build scripts quiet','quiet build','folder:/var/lib/hive/work/sinosphere-sans',2,1)", &[]);
+        db.run("insert into rules(text,quote,scope,at,active) values('Never push unverified Rust edits','verify first','folder:/opt/hive',3,1)", &[]);
+        db.run("insert into rules(text,quote,scope,at,active) values('Keep sub-folder config strict','strict sub','folder:/Users/you/sinosphere-sans/sub',4,1)", &[]);
+    }
+    // Re-opening DB triggers idempotent startup backfill of machine-specific project roots to project:<slug>.
+    let hive = Hive::new(Db::open(&db_str), dir.join("state"), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    let scopes: Vec<(String, String)> = hive.db.all("select text, scope from rules where active=1 order by id", &[]).into_iter().map(|r| (s(&r["text"]), s(&r["scope"]))).collect();
+    assert_eq!(scopes[0].1, "project:sinosphere-sans");
+    assert_eq!(scopes[1].1, "project:sinosphere-sans");
+    assert_eq!(scopes[2].1, "project:hive");
+    assert_eq!(scopes[3].1, "folder:/Users/you/sinosphere-sans/sub");
+
+    // add_rule and add_rule_in_folder canonicalize /opt/<slug>, /var/lib/hive/work/<slug>, and /Users/*/<slug> to project:<slug>.
+    let r_vm = add_rule(&hive, "Run glyph QA before exporting fonts", "run glyph QA", "folder:/var/lib/hive/work/sinosphere-sans").unwrap();
+    assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_vm)).unwrap()["scope"]), "project:sinosphere-sans");
+    let (r_mac, sc_mac, _) = add_rule_in_folder(&hive, "Keep kerning tables deterministic", "deterministic kerning", "", "/Users/you/sinosphere-sans", false, 0).unwrap();
+    assert_eq!(sc_mac, "project:sinosphere-sans");
+    assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_mac)).unwrap()["scope"]), "project:sinosphere-sans");
+    let r_opt = add_rule(&hive, "Always run verify-ci before push", "verify ci", "folder:/opt/hive").unwrap();
+    assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_opt)).unwrap()["scope"]), "project:hive");
+
+    // Symmetric rules_for matching: Mac path, VM work path, /opt path, and bare project slug all return identical rules.
+    let from_mac = rules_for(&hive, &[], "", "", "/Users/you/sinosphere-sans", "");
+    let from_vm = rules_for(&hive, &[], "", "", "/var/lib/hive/work/sinosphere-sans", "");
+    let from_opt = rules_for(&hive, &[], "", "", "/opt/sinosphere-sans", "");
+    let from_slug = rules_for(&hive, &[], "", "", "", "sinosphere-sans");
+    for (label, list) in [("mac", &from_mac), ("vm", &from_vm), ("opt", &from_opt), ("slug", &from_slug)] {
+        assert!(list.iter().any(|r| r["id"] == r_vm), "{label} missing r_vm");
+        assert!(list.iter().any(|r| r["id"] == r_mac), "{label} missing r_mac");
+        assert!(!list.iter().any(|r| r["id"] == r_opt), "{label} leaked unrelated hive rule");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

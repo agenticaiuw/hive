@@ -317,18 +317,38 @@ impl Hive {
                 return Ok(json!({"id": tid, "status": "waiting_on", "waiting_on": unresolved, "note": format!("Deliverable saved on task #{tid}, but prerequisite(s) {wait_lbl} are not done yet — kept in `waiting_on` instead of marking done prematurely.")}));
             }
         }
+        let caller_aid = if caller_task_id > 0 {
+            self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(caller_task_id)).and_then(|r| r["aid"].as_i64()).unwrap_or(0)
+        } else { 0 };
+        let parsed_follow_up: Option<(String, String, Value, Value)> = if item["follow_up"].is_object() {
+            let fu = &item["follow_up"];
+            let fq = s(&fu["question"]).trim().to_string();
+            if fq.is_empty() { return Err("`follow_up.question` must be non-empty.".into()); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&fq) {
+                return Err(format!("Task #{tid} follow_up.question rejected: {err}"));
+            }
+            let fwhy = s(&fu["why"]).trim().to_string();
+            let ffields = ops::normalize_clarify_fields(&fu["fields"])?;
+            let fopts = if !ffields.is_empty() && fu["options"].as_array().is_none_or(Vec::is_empty) {
+                vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
+            } else {
+                Self::normalize_ask_options(&fu["options"])?
+            };
+            for o in &fopts {
+                if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&s(&o["label"])) {
+                    return Err(format!("Task #{tid} follow_up option rejected: {err}"));
+                }
+            }
+            Some((fq, fwhy, json!(fopts), json!(ffields)))
+        } else { None };
         let (preserve_existing, engaged_or_followup) = self.should_preserve_existing_outcome(agent, tid, row, item, &out, &out_html, &out_diff, &controls_json);
-        if preserve_existing {
-            let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
-            let prog = format!("[done] {}", short(summary_src, 240));
-            let new_updated = if existing_updated > 0 { existing_updated } else { ts };
-            let new_reviewed = if engaged_or_followup {
-                if s(&row["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
-            } else { existing_reviewed };
-            self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
-        } else {
+        if !preserve_existing {
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if parsed_follow_up.is_none() {
+                if let Some(err) = hive_protocol::rules::verifiers::check_buried_decision_prose(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            }
             if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&row["title"]), &s(&row["quote"]), &out, self.has_registered_followup(agent, tid, &out)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
                 if self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_none() {
@@ -338,6 +358,17 @@ impl Hive {
             if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = self.check_deferred_work_tracked(agent, tid, &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, if !out_diff.trim().is_empty() { &out_diff } else { &controls_json }) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+        }
+        self.precheck_bug_class_for_task_done(agent, caller_aid, tid, row, item, &out, preserve_existing)?;
+        if preserve_existing {
+            let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
+            let prog = format!("[done] {}", short(summary_src, 240));
+            let new_updated = if existing_updated > 0 { existing_updated } else { ts };
+            let new_reviewed = if engaged_or_followup {
+                if s(&row["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
+            } else { existing_reviewed };
+            self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
+        } else {
             let mut img_urls = Vec::new();
             let mut scan = out.as_str();
             while let Some(i) = scan.find("](/api/files/") {
@@ -387,7 +418,13 @@ impl Hive {
         let mut entry = json!({"id": tid, "status": "done"});
         if preserve_existing { entry["kept_outcome"] = json!(true); }
         if !unblocked.is_empty() { entry["unblocked"] = json!(unblocked); }
-        self.apply_bug_class_on_task_done(agent, tid, row, item, &out, &mut entry)?;
+        if let Some((fq, fwhy, fopts, ffields)) = parsed_follow_up {
+            ops::save_followup_clarification(self, tid, &fwhy, &fq, &fopts, &ffields);
+            let mut fu_out = json!({"question": fq, "options": fopts, "non_blocking": true});
+            if ffields.as_array().is_some_and(|a| !a.is_empty()) { fu_out["fields"] = ffields; }
+            entry["follow_up"] = fu_out;
+        }
+        self.apply_bug_class_on_task_done(agent, caller_aid, tid, row, item, &out, &mut entry)?;
         self.attach_commit_reminder(agent, tid, &mut entry);
         Ok(entry)
     }
@@ -423,7 +460,7 @@ impl Hive {
         new_refs.iter().any(|r| !old_refs.contains(r))
     }
 
-    fn outcome_content_tokens(text: &str) -> HashSet<String> {
+    pub(super) fn outcome_content_tokens(text: &str) -> HashSet<String> {
         const STOP: &[&str] = &["the", "and", "for", "with", "this", "that", "from", "into", "have", "has", "been", "was", "were", "are", "not", "but", "all", "can", "now", "our", "you", "your", "one", "out", "its", "per", "via", "also", "just", "only", "more", "than", "then", "when"];
         let (mut toks, mut cur) = (HashSet::new(), String::new());
         let flush = |cur: &mut String, toks: &mut HashSet<String>| {
@@ -688,284 +725,31 @@ impl Hive {
         }
     }
 
-    pub(crate) fn augment_bug_class_schemas(tools: &mut [Value]) {
-        let bc = json!({"type":"object","description":"Optional systemic bug-class record (`objects(kind='bug_class')`). Global entries with `detection_pattern` auto-sweep sibling projects and surface to future agents; non-regex problem classes use `category`, `upstream_source`, `population_audit_cmd`, and `affected_count`.","properties":{"title":{"type":"string","description":"Bug-class name"},"invariant":{"type":"string","description":"General invariant preventing recurrence"},"category":{"type":"string","enum":["code_pattern","upstream_generator","shared_ui_surface","algorithmic_rule","data_or_model_eval"],"description":"Problem-class category"},"upstream_source":{"type":"string","description":"Upstream generator, template, script, or pipeline path/identifier"},"population_audit_cmd":{"type":"string","description":"Read-only command to audit the full affected population/siblings"},"affected_count":{"type":"integer","description":"Count of affected items/instances found during population audit"},"detection_pattern":{"type":"string","description":"Concrete substring/wildcard pattern (`*`, `|`, optional `(?i)`)"},"stack_layers":{"type":"array","items":{"type":"string"}},"sibling_sweep":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"prevention_guard":{"type":"string","description":"Regression test, static guard, or check_cmd"},"applies_globally":{"type":"boolean"}},"required":["title","invariant"]});
-        for t in tools.iter_mut() {
-            let Some(d) = t["description"].as_str().map(String::from) else { continue };
-            if t["name"] == "end_tasks" {
-                if !d.contains("bug_class") { t["description"] = json!(format!("{d} On bug-fix tasks, pass `bug_class` ({{title, invariant, category?, upstream_source?, population_audit_cmd?, affected_count?, detection_pattern?, stack_layers?, sibling_sweep?, prevention_guard?, applies_globally?}}) so Hive deduplicates, sweeps sibling projects, and guards future agents.")); }
-                if let Some(p) = t["inputSchema"]["properties"].as_object_mut() { p.insert("bug_class".into(), bc.clone()); if let Some(ip) = p.get_mut("tasks").and_then(|v| v["items"]["properties"].as_object_mut()) { ip.insert("bug_class".into(), bc.clone()); } }
-            } else if t["name"] == "objects" && !d.contains("bug_class") { t["description"] = json!(format!("{d} Built-in `kind='bug_class'` records reusable bug-class invariants (code patterns, upstream generators, shared UI surfaces, algorithmic rules, data/model evals) and auto-sweeps sibling projects when global with `detection_pattern`; `kind='project_lineage'` maps generated surfaces to upstream generators and sibling surfaces ({{surface, upstream_generator, sibling_surfaces?, audit_cmd?}}).")); }
+    pub(super) fn unfinished_session_checklist_tasks(&self, agent: i64, exclude_task: i64, order_working_first: bool) -> Vec<Value> {
+        let ord = if order_working_first { "case status when 'working' then 0 when 'open' then 1 when 'idle' then 2 else 3 end, id asc" } else { "id" };
+        let sql = format!("select id, title, status from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by {ord}");
+        self.db.all(&sql, args!(agent, exclude_task)).into_iter().filter(|r| {
+            let tid = r["id"].as_i64().unwrap_or(0);
+            !(s(&r["status"]) == "working" && tid > 0 && self.live_subagent_for_target_task(tid, 0, false).is_some())
+        }).collect()
+    }
+    pub(super) fn collect_cited_ids_with_influences(outcome_txt: &str, end: &Value) -> (Vec<i64>, Vec<i64>) {
+        let (mut rules, mut mems) = (hive_protocol::rules::extract_rule_citations(outcome_txt), hive_protocol::rules::extract_memory_citations(outcome_txt));
+        for inf in end["influences"].as_array().into_iter().flatten() {
+            let id = inf["id"].as_i64().unwrap_or(0);
+            if id <= 0 { continue; }
+            if s(&inf["kind"]).trim().eq_ignore_ascii_case("memory") { if !mems.contains(&id) { mems.push(id); } } else if !rules.contains(&id) { rules.push(id); }
         }
+        (rules, mems)
     }
-    pub(crate) fn validate_bug_class_pattern(raw: &str) -> Option<String> {
-        const GEN: &[&str] = &["error", "errors", "warning", "todo", "fixme", "return", "const", "function", "import", "export", "struct", "class", "async", "await", "true", "false", "null", "none", "self", "this", "string"];
-        let (t, body) = (raw.trim(), raw.trim().strip_prefix("(?i)").unwrap_or(raw.trim()));
-        let bs: Vec<&str> = body.split('|').filter(|b| !b.is_empty()).collect();
-        (t.len() >= 5 && t.len() <= 200 && body.trim().len() >= 5 && !bs.is_empty() && bs.len() <= 8 && bs.iter().all(|b| { let c: String = b.chars().filter(|&x| x != '*').collect(); c.trim().len() >= 4 && c.split(|x: char| !x.is_alphanumeric() && x != '_').any(|w| w.len() >= 4 && !GEN.contains(&w.to_ascii_lowercase().as_str())) })).then(|| t.to_string())
-    }
-    pub(crate) fn line_matches_bug_pattern(line: &str, pat: &str) -> bool {
-        let (ci, body) = pat.strip_prefix("(?i)").map_or((false, pat), |r| (true, r));
-        let hay = if ci { std::borrow::Cow::Owned(line.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(line) };
-        body.split('|').filter(|b| !b.is_empty()).any(|rb| { let b = if ci { std::borrow::Cow::Owned(rb.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(rb) }; if !b.contains('*') { return hay.contains(b.as_ref()); } let mut rest = hay.as_ref(); b.split('*').filter(|p| !p.is_empty()).all(|p| rest.find(p).is_some_and(|i| { rest = &rest[i + p.len()..]; true })) })
-    }
-    pub(crate) fn is_bug_fix_task_text(title: &str, quote: &str, outcome: &str) -> bool {
-        const TOKS: &[&str] = &["fix", "fixed", "fixing", "fixes", "bug", "bugs", "bugfix", "hotfix", "regression", "crash", "crashes", "crashing", "broken", "flicker", "flickering", "bleed", "bleeding", "leak", "leaking", "race", "deadlock", "glitch", "mismatch", "desync", "corrupt", "corrupted", "stuck", "panic", "panics", "overflow", "defect", "defects"];
-        format!("{title} {quote} {}", short(outcome, 240)).to_ascii_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| TOKS.contains(&w))
-    }
-    fn merge_str_lists(vals: &[&Value], max: usize, cap: usize, lower: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        for v in vals {
-            let mut push = |raw: &str| { let t = if lower { short(raw.trim(), cap).to_ascii_lowercase() } else { short(raw.trim(), cap) }; if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) && out.len() < max { out.push(t); } };
-            if let Some(a) = v.as_array() { for x in a { if let Some(r) = x.as_str() { push(r); } } } else if let Some(r) = v.as_str() { for p in r.split([',', '\n']) { push(p); } }
-        }
-        out
-    }
-    fn task_project_and_folder(&self, tid: i64) -> (String, String) {
-        if tid <= 0 { return (String::new(), String::new()); }
-        (self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(tid)).map(|r| s(&r["p"])).unwrap_or_default(), self.task_folder(tid))
-    }
-    /// Upserts a deduplicated `objects(kind='bug_class')` record and optionally runs a bounded cross-project sweep.
-    pub(crate) fn upsert_bug_class(&self, spec: &Value, ctx_proj: &str, ctx_dir: &str, origin_tid: i64, source: &str, auto_sweep: bool) -> Result<Value, String> {
-        let (title, inv) = (short(s(&spec["title"]).trim(), 160), short(s(&spec["invariant"]).trim(), 400));
-        if title.is_empty() || inv.is_empty() { return Err("`bug_class` requires non-empty `title` and `invariant`.".into()); }
-        let (raw_sc, pat, guard, cmd) = (s(&spec["scope"]).trim().to_string(), short(s(&spec["detection_pattern"]).trim(), 200), short(s(&spec["prevention_guard"]).trim(), 300), short(s(&spec["check_cmd"]).trim(), 240));
-        let glob = spec["applies_globally"] == true || raw_sc.eq_ignore_ascii_case("global");
-        let scope = if glob { "global".into() } else if !raw_sc.is_empty() { raw_sc } else if !ctx_proj.trim().is_empty() { format!("project:{}", ctx_proj.trim().to_ascii_lowercase()) } else if !ctx_dir.trim().is_empty() { format!("folder:{}", crate::db::canonical_folder(ctx_dir)) } else { "global".into() };
-        let (nt, new_toks, np) = (Self::normalize_quote_key(&title), Self::outcome_content_tokens(&format!("{title} {inv}")), pat.to_ascii_lowercase());
-        let existing = self.db.all("select id, scope, title, check_cmd, data_json from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc, id desc limit 200", &[]).into_iter().find(|r| {
-            let (esc, et, ed) = (s(&r["scope"]), s(&r["title"]), serde_json::from_str::<Value>(&s(&r["data_json"])).unwrap_or(Value::Null));
-            if !(esc.eq_ignore_ascii_case(&scope) || esc.eq_ignore_ascii_case("global") || scope == "global") { return false; }
-            if (!nt.is_empty() && Self::normalize_quote_key(&et) == nt) || (np.len() >= 8 && s(&ed["detection_pattern"]).trim().eq_ignore_ascii_case(&np)) { return true; }
-            let etoks = Self::outcome_content_tokens(&format!("{et} {}", s(&ed["invariant"]))); let d = new_toks.len().min(etoks.len()); d >= 3 && new_toks.intersection(&etoks).count() * 100 >= d * 72
-        });
-        let (eid, esc, ex_title, ex_cmd, prev) = existing.map(|ex| (ex["id"].as_i64(), s(&ex["scope"]), s(&ex["title"]), s(&ex["check_cmd"]), serde_json::from_str::<Value>(&s(&ex["data_json"])).unwrap_or_else(|_| json!({})))).unwrap_or((None, String::new(), String::new(), String::new(), json!({})));
-        let mut tids: Vec<i64> = spec["source_task_ids"].as_array().into_iter().flatten().chain(prev["source_task_ids"].as_array().into_iter().flatten()).filter_map(Value::as_i64).filter(|&i| i > 0).fold(Vec::new(), |mut acc, id| { if !acc.contains(&id) && acc.len() < 24 { acc.push(id); } acc });
-        if origin_tid > 0 && !tids.contains(&origin_tid) { tids.push(origin_tid); }
-        let eff_sc = if esc.eq_ignore_ascii_case("global") || scope == "global" { "global".into() } else if !esc.is_empty() { esc } else { scope };
-        let pick = |a: String, b: String| if !a.is_empty() { a } else { b };
-        let ncat = |r: &str| { let l = r.trim().to_ascii_lowercase(); matches!(l.as_str(), "code_pattern" | "upstream_generator" | "shared_ui_surface" | "algorithmic_rule" | "data_or_model_eval").then_some(l).unwrap_or_default() };
-        let (cat, up_src, pop_cmd, aff_cnt) = (pick(ncat(&s(&spec["category"])), ncat(&s(&prev["category"]))), pick(short(s(&spec["upstream_source"]).trim(), 240), short(s(&prev["upstream_source"]).trim(), 240)), pick(short(s(&spec["population_audit_cmd"]).trim(), 240), short(s(&prev["population_audit_cmd"]).trim(), 240)), spec["affected_count"].as_i64().filter(|&n| n >= 0).or_else(|| prev["affected_count"].as_i64().filter(|&n| n >= 0)));
-        let mut data = json!({"invariant":if inv.len()>=s(&prev["invariant"]).len(){inv}else{s(&prev["invariant"])},"detection_pattern":pick(pat,s(&prev["detection_pattern"])),"stack_layers":Self::merge_str_lists(&[&prev["stack_layers"],&spec["stack_layers"]],12,48,true),"sibling_sweep":Self::merge_str_lists(&[&prev["sibling_sweep"],&spec["sibling_sweep"]],24,180,false),"prevention_guard":pick(guard,s(&prev["prevention_guard"])),"applies_globally":eff_sc=="global"||prev["applies_globally"]==true||glob,"occurrences":if eid.is_some(){prev["occurrences"].as_i64().unwrap_or(1)+1}else{1},"source_task_ids":tids,"origin_project":pick(s(&prev["origin_project"]),ctx_proj.trim().into()),"affected_projects":if prev["affected_projects"].is_array(){prev["affected_projects"].clone()}else{json!([])}});
-        for (k, v) in [("category", cat), ("upstream_source", up_src), ("population_audit_cmd", pop_cmd)] { if !v.is_empty() { data[k] = json!(v); } }
-        if let Some(cnt) = aff_cnt { data["affected_count"] = json!(cnt); }
-        if !prev["last_swept_at"].is_null() { data["last_swept_at"] = prev["last_swept_at"].clone(); }
-        let mut pay = json!({"kind":"bug_class","scope":eff_sc,"status":"open","title":pick(ex_title,title),"check_cmd":pick(cmd,ex_cmd),"source":source,"context":short(&s(&data["invariant"]),200),"data":data});
-        if origin_tid > 0 { pay["_origin_task_id"] = json!(origin_tid); }
-        let saved = match eid { Some(id) => ops::update_object(self, id, &pay)?, None => ops::put_object(self, &pay)? };
-        let mut out = json!({"id":saved["id"],"scope":saved["scope"],"title":saved["title"],"deduplicated":eid.is_some(),"object":saved});
-        let oid = out["id"].as_i64().unwrap_or(0);
-        if auto_sweep && oid > 0 && (out["scope"] == "global" || glob) { let sw = self.sweep_sibling_projects_for_bug_class(oid, ctx_proj, ctx_dir); if sw["scanned_projects"].as_u64().unwrap_or(0) > 0 { out["sweep"] = sw; } }
-        Ok(out)
-    }
-    fn scan_workspace_for_bug_pattern(root: &std::path::Path, pat: &str, budget: &mut usize) -> Vec<String> {
-        const SKIP_D: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".next", ".nuxt", ".cache", ".venv", "venv", "__pycache__", "vendor", "third_party", ".idea", ".vscode", "Pods", "DerivedData", ".build", "coverage", "out", ".turbo", ".gradle"];
-        const SKIP_E: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "ico", "svg", "pdf", "zip", "tar", "gz", "bz2", "xz", "7z", "wasm", "dylib", "so", "dll", "exe", "bin", "o", "a", "rlib", "db", "sqlite", "sqlite3", "ttf", "otf", "woff", "woff2", "mp3", "mp4", "mov", "avi", "wav", "ogg", "flac", "lock", "dmg", "ipa", "apk"];
-        let (mut hits, mut files, mut stack) = (Vec::new(), 0usize, vec![(root.to_path_buf(), 0usize)]);
-        while let Some((dir, depth)) = stack.pop() {
-            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                if hits.len() >= 5 || files >= 400 || *budget == 0 { return hits; }
-                let Ok(ft) = e.file_type() else { continue }; if ft.is_symlink() { continue; }
-                let (name, path) = (e.file_name().to_string_lossy().into_owned(), e.path());
-                if ft.is_dir() { if depth < 8 && !SKIP_D.iter().any(|d| d.eq_ignore_ascii_case(&name)) { stack.push((path, depth + 1)); } continue; }
-                if !ft.is_file() || name.ends_with(".min.js") || name.ends_with(".min.css") || path.extension().and_then(|x| x.to_str()).is_some_and(|x| SKIP_E.iter().any(|k| k.eq_ignore_ascii_case(x))) || !e.metadata().is_ok_and(|m| m.len() > 0 && m.len() <= 262_144) { continue; }
-                files += 1; *budget = budget.saturating_sub(1);
-                let Ok(bytes) = std::fs::read(&path) else { continue };
-                if bytes.iter().take(1024).any(|&b| b == 0) { continue; }
-                let Ok(txt) = std::str::from_utf8(&bytes) else { continue };
-                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                for (i, ln) in txt.lines().enumerate() { if Self::line_matches_bug_pattern(ln, pat) { hits.push(format!("{rel}:{}", i + 1)); if hits.len() >= 5 { break; } } }
-            }
-        }
-        hits
-    }
-    pub(crate) fn sweep_sibling_projects_for_bug_class(&self, bc_id: i64, excl_proj: &str, excl_dir: &str) -> Value {
-        let empty = || json!({"scanned_projects":0,"affected_projects":[],"advisories_sent":0});
-        let Some(row) = self.db.get("select id, title, data_json from objects where id=? and kind='bug_class' and status not in ('deleted','archived')", args!(bc_id)) else { return empty(); };
-        let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
-        let Some(pat) = Self::validate_bug_class_pattern(&s(&data["detection_pattern"])) else { return empty(); };
-        let (title, inv, guard, mut seen, mut budget, mut scanned, mut affected, mut adv_n) = (s(&row["title"]), s(&data["invariant"]), s(&data["prevention_guard"]), HashSet::new(), 2000usize, 0usize, Vec::new(), 0usize);
-        if let Some(ec) = (!excl_dir.trim().is_empty()).then(|| std::fs::canonicalize(excl_dir.trim()).ok()).flatten() { seen.insert(ec); }
-        for p in self.db.all("select slug, coalesce(path,'') as path from projects where coalesce(status,'active')!='archived' order by updated desc limit 30", &[]) {
-            if budget == 0 { break; }
-            let (slug, rp) = (s(&p["slug"]).trim().to_string(), s(&p["path"]).trim().to_string());
-            if slug.is_empty() || (!excl_proj.trim().is_empty() && slug.eq_ignore_ascii_case(excl_proj.trim())) { continue; }
-            let dir = if !rp.is_empty() && std::path::Path::new(&rp).is_dir() { Some(std::path::PathBuf::from(&rp)) } else if let Ok(pd) = self.project_dir(&slug) { pd.is_dir().then_some(pd) } else if slug.eq_ignore_ascii_case("hive") { self.repo.clone().filter(|d| d.is_dir()) } else { None };
-            let Some(canon) = dir.map(|d| std::fs::canonicalize(&d).unwrap_or(d)) else { continue };
-            if !seen.insert(canon.clone()) { continue; }
-            scanned += 1; let hits = Self::scan_workspace_for_bug_pattern(&canon, &pat, &mut budget); if hits.is_empty() { continue; }
-            affected.push(json!({"project":slug,"path":if !rp.is_empty(){rp}else{canon.to_string_lossy().into_owned()},"match_count":hits.len(),"matches":hits}));
-            let adv = format!("Bug-class sweep alert ({}): pattern matched in `{slug}` ({}). Invariant: {}.{}", short(&title, 70), hits.iter().take(3).cloned().collect::<Vec<_>>().join(", "), short(&inv, 160), if guard.trim().is_empty() { String::new() } else { format!(" Guard: {}", short(guard.trim(), 120)) });
-            let h = Self::norm_hash(&adv);
-            for t in self.db.all("select id, coalesce(agent_id,0) as agent_id from tasks where lower(trim(coalesce(project,'')))=lower(?) and status in ('working','open','idle') order by updated desc limit 3", args!(&slug)) {
-                let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
-                if tid <= 0 || self.db.all("select text from messages where to_task=? and kind in ('inbox','advisory') and text like 'Bug-class sweep alert (%' order by id desc limit 20", args!(tid)).iter().any(|r| Self::norm_hash(&s(&r["text"])) == h) { continue; }
-                let kind = if aid > 0 && self.db.get("select role, kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["role"]) == "external" || s(&a["kind"]) == "claude") { "inbox" } else { "advisory" };
-                self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,?,1,?,0)", args!(crate::db::now(), aid, tid, kind, adv)); adv_n += 1;
-            }
-        }
-        if let Some(m) = data.as_object_mut() { m.insert("affected_projects".into(), json!(affected)); m.insert("last_swept_at".into(), json!(crate::db::now())); }
-        let _ = ops::update_object(self, bc_id, &json!({"data": data})); json!({"scanned_projects":scanned,"affected_projects":affected,"advisories_sent":adv_n})
-    }
-    pub(crate) fn matching_bug_classes_for_project(&self, proj: &str, folder: &str, ctx: &[String], limit: usize) -> Vec<Value> {
-        let (pl, fc, ctoks) = (proj.trim().to_ascii_lowercase(), crate::db::canonical_folder(folder), Self::outcome_content_tokens(&ctx.join(" ")));
-        let mut scored: Vec<(i64, i64, Value)> = self.db.all("select id, scope, title, data_json, updated from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc, id desc limit 80", &[]).into_iter().filter_map(|r| {
-            let (id, sc, title, upd, d) = (r["id"].as_i64().unwrap_or(0), s(&r["scope"]), s(&r["title"]), r["updated"].as_i64().unwrap_or(0), serde_json::from_str::<Value>(&s(&r["data_json"])).unwrap_or(Value::Null));
-            let inv = s(&d["invariant"]); if inv.trim().is_empty() { return None; }
-            let hits: Vec<String> = d["affected_projects"].as_array().into_iter().flatten().find_map(|ap| ((!pl.is_empty() && s(&ap["project"]).trim().eq_ignore_ascii_case(&pl)) || (!fc.is_empty() && !s(&ap["path"]).trim().is_empty() && crate::db::folder_matches(&fc, &crate::db::canonical_folder(&s(&ap["path"]))))).then(|| ap["matches"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).take(5).collect())).unwrap_or_default();
-            let (glob, sm) = (sc.eq_ignore_ascii_case("global") || sc.trim().is_empty() || d["applies_globally"] == true, (!pl.is_empty() && sc.eq_ignore_ascii_case(&format!("project:{pl}"))) || (!fc.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&fc, v))));
-            if hits.is_empty() && !sm && !glob { return None; }
-            let mut score = if !hits.is_empty() { 100 } else if sm { 80 } else { 40 } + i64::from(!s(&d["prevention_guard"]).trim().is_empty()) * 5;
-            if !ctoks.is_empty() { score += (ctoks.intersection(&Self::outcome_content_tokens(&format!("{title} {inv} {}", Self::merge_str_lists(&[&d["stack_layers"]], 12, 48, true).join(" ")))).count().min(4) as i64) * 10; }
-            let mut it = json!({"id":id,"title":short(&title,100),"scope":sc,"invariant":short(&inv,220)});
-            for (k, cap) in [("category", 40), ("upstream_source", 160), ("population_audit_cmd", 160), ("detection_pattern", 120), ("prevention_guard", 180)] { if !s(&d[k]).trim().is_empty() { it[k] = json!(short(s(&d[k]).trim(), cap)); } }
-            if let Some(cnt) = d["affected_count"].as_i64().filter(|&n| n >= 0) { it["affected_count"] = json!(cnt); }
-            if !hits.is_empty() { it["matched_in_project"] = json!(hits); }
-            Some((score, upd, it))
-        }).collect();
-        scored.sort_by_key(|a| std::cmp::Reverse((a.0, a.1))); scored.into_iter().take(limit.max(1)).map(|(_, _, v)| v).collect()
-    }
-    pub(crate) fn build_generalization_protocol(cat: &str) -> Value {
-        json!({"category":cat,"steps":["1. Trace upstream to the generator, template, algorithm, or pipeline that produced this instance — never hardcode a single-item patch.","2. Run a read-only population + sibling audit first to measure blast radius across all matching items and sibling surfaces.","3. Auto-generalize cheap deterministic structural fixes across the population; when generalizing is visual, subjective, destructive, or expensive, pause via `ask_owner` with a 1-click Scope Confirmation Card."],"scope_card_template":{"include":["affected_count","2-3 before/after samples"],"options":[{"label":"Fix generator + apply to full population (Recommended)","recommended":true,"preference_key":format!("generalize_scope:{cat}"),"preference_value":"full_population"},{"label":"Also sweep sibling surfaces/entities","preference_key":format!("generalize_scope:{cat}"),"preference_value":"population_and_siblings"},{"label":"Patch just this one item","preference_key":format!("generalize_scope:{cat}"),"preference_value":"single_item"}]}})
-    }
-    pub(crate) fn matching_project_lineage(&self, proj: &str, folder: &str, ctx: &[String], limit: usize) -> Vec<Value> {
-        let (pl, fc, ctoks) = (proj.trim().to_ascii_lowercase(), crate::db::canonical_folder(folder), Self::outcome_content_tokens(&ctx.join(" ")));
-        let mut scored: Vec<(i64, i64, Value)> = self.db.all("select id, scope, title, data_json, updated from objects where kind='project_lineage' and status not in ('deleted','archived') order by updated desc, id desc limit 60", &[]).into_iter().filter_map(|r| {
-            let (id, sc, title, upd, d) = (r["id"].as_i64().unwrap_or(0), s(&r["scope"]), s(&r["title"]), r["updated"].as_i64().unwrap_or(0), serde_json::from_str::<Value>(&s(&r["data_json"])).unwrap_or(Value::Null));
-            let sm = (!pl.is_empty() && sc.eq_ignore_ascii_case(&format!("project:{pl}"))) || (!fc.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&fc, v)));
-            if !sm && !sc.eq_ignore_ascii_case("global") { return None; }
-            let sibs = Self::merge_str_lists(&[&d["sibling_surfaces"]], 16, 120, false);
-            let mut score = if sm { 80 } else { 30 };
-            if !ctoks.is_empty() { score += (ctoks.intersection(&Self::outcome_content_tokens(&format!("{title} {} {} {}", s(&d["surface"]), s(&d["upstream_generator"]), sibs.join(" ")))).count().min(4) as i64) * 10; }
-            let mut it = json!({"id":id,"title":short(&title,100),"scope":sc});
-            for (k, cap) in [("surface", 160), ("upstream_generator", 200), ("audit_cmd", 180)] { if !s(&d[k]).trim().is_empty() { it[k] = json!(short(s(&d[k]).trim(), cap)); } }
-            if !sibs.is_empty() { it["sibling_surfaces"] = json!(sibs); }
-            Some((score, upd, it))
-        }).collect();
-        scored.sort_by_key(|a| std::cmp::Reverse((a.0, a.1))); scored.into_iter().take(limit.max(1)).map(|(_, _, v)| v).collect()
-    }
-    pub(crate) fn attach_generalization_context(&self, proj: &str, folder: &str, pairs: &[(String, String)], resp: &mut Value) {
-        let ctx: Vec<String> = pairs.iter().flat_map(|(t, q)| [t.clone(), q.clone()]).filter(|x| !x.trim().is_empty()).collect();
-        if let Some(cat) = pairs.iter().find_map(|(t, q)| hive_protocol::rules::verifiers::detect_single_instance_defect(t, q)) { resp["generalization_protocol"] = Self::build_generalization_protocol(cat); }
-        let lin = self.matching_project_lineage(proj, folder, &ctx, 5);
-        if !lin.is_empty() { resp["project_lineage"] = json!(lin); }
-    }
-    pub(crate) fn handle_project_lineage_object_tool(&self, a: &Value) -> Result<String, String> {
-        let mut pay = a.clone();
-        if s(&pay["scope"]).trim().is_empty() {
-            let (proj, folder) = self.task_project_and_folder(pay["_origin_task_id"].as_i64().unwrap_or(0));
-            let sc = if !proj.trim().is_empty() { format!("project:{}", proj.trim().to_ascii_lowercase()) } else if !folder.trim().is_empty() { format!("folder:{}", crate::db::canonical_folder(&folder)) } else { String::new() };
-            if !sc.is_empty() && pay.is_object() { pay["scope"] = json!(sc); }
-        }
-        ops::put_object(self, &pay).map(|v| v.to_string())
-    }
-    pub(crate) fn maybe_log_hardcode_hint(&self, agent: i64, task: i64, task_row: &Value, cwd: &std::path::Path, base_ref: &str) {
-        if hive_protocol::rules::verifiers::detect_single_instance_defect(&s(&task_row["title"]), &s(&task_row["quote"])).is_none() { return; }
-        let ev = self.current_evidence(agent);
-        if self.db.all("select updated, data_json from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc limit 20", &[]).into_iter().any(|r| (ev.turn_started_at > 0 && r["updated"].as_i64().unwrap_or(0) >= ev.turn_started_at) || serde_json::from_str::<Value>(&s(&r["data_json"])).ok().and_then(|d| d["_origin"]["task_id"].as_i64()) == Some(task)) { return; }
-        let diff = std::process::Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", "--unified=0", base_ref, "--"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        if let Some(hint) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&diff) { self.log(agent, task, 0, "hint", &hint); }
-    }
-    pub(crate) fn collect_writes_rationale(&self, agent: i64, root_task: i64, proj: &str, folder: &str, paths: &[String]) -> Vec<String> {
-        let dir = if !folder.trim().is_empty() && std::path::Path::new(folder.trim()).is_dir() {
-            std::path::PathBuf::from(folder.trim())
-        } else if let Some(trow) = self.db.get("select id, project, nodes from tasks where id=?", args!(root_task)) {
-            self.cwd(&trow)
-        } else if let Some(r) = &self.repo {
-            r.clone()
-        } else {
-            return vec![];
-        };
-        if !dir.is_dir() || paths.is_empty() { return vec![]; }
-        let bcs = self.matching_bug_classes_for_project(proj, folder, paths, 20);
-        let mut out = Vec::new();
-        for raw in paths {
-            let rel = hive_protocol::rules::rationale::normalize_repo_rel(&dir, raw);
-            if rel.is_empty() { continue; }
-            let fresh = agent <= 0 || self.with_evidence_mut(agent, |ev| ev.seen_rationale_paths.insert(rel.clone()));
-            if !fresh { continue; }
-            if let Some(rat) = hive_protocol::rules::rationale::build_file_rationale(&dir, &rel, &bcs) {
-                out.push(rat);
-                if out.len() >= 3 { break; }
-            }
-        }
-        out
-    }
-
-    pub(crate) fn spawn_subagent_rationale(&self, agent: i64, root_task: i64, target_tasks: &[i64], prompt: &str) -> Vec<String> {
-        let (proj, folder) = self.task_project_and_folder(root_task);
-        let dir = if !folder.trim().is_empty() && std::path::Path::new(folder.trim()).is_dir() {
-            std::path::PathBuf::from(folder.trim())
-        } else if let Some(trow) = self.db.get("select id, project, nodes from tasks where id=?", args!(root_task)) {
-            self.cwd(&trow)
-        } else { return vec![]; };
-        let mut paths = hive_protocol::rules::rationale::extract_repo_paths_from_text(&dir, prompt);
-        for &ttid in target_tasks {
-            if let Some(raw) = self.db.get("select data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{ttid}"))).map(|r| s(&r["data_json"])) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    for w in v["writes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        if !paths.iter().any(|p| p == w) { paths.push(w.to_string()); }
-                    }
-                }
-            }
-        }
-        self.collect_writes_rationale(agent, root_task, &proj, &folder, &paths)
-    }
-
-    pub(crate) fn attach_bug_classes_to_start_tasks(&self, agent: i64, root_task: i64, resp: &mut Value) {
-        let Some(arr) = resp["started"].as_array() else { return };
-        let started_ids: Vec<i64> = arr.iter().filter_map(|x| x["id"].as_i64()).filter(|&i| i > 0).collect();
-        let (proj, folder) = self.task_project_and_folder(started_ids.first().copied().unwrap_or(root_task));
-        let pairs: Vec<(String, String)> = arr.iter().filter_map(|x| { let t = s(&x["title"]); let q = x["id"].as_i64().filter(|&i| i > 0).and_then(|id| self.db.get("select coalesce(quote,'') as q from tasks where id=?", args!(id))).map(|r| s(&r["q"])).unwrap_or_default(); (!t.trim().is_empty() || !q.trim().is_empty()).then_some((t, q)) }).collect();
-        let ctx: Vec<String> = pairs.iter().map(|(t, _)| t.clone()).filter(|t| !t.trim().is_empty()).collect();
-        let bc = self.matching_bug_classes_for_project(&proj, &folder, &ctx, 5);
-        if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
-        let mut writes = Vec::new();
-        for tid in started_ids {
-            if let Some(raw) = self.db.get("select data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}"))).map(|r| s(&r["data_json"])) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    for w in v["writes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        if !writes.iter().any(|p| p == w) { writes.push(w.to_string()); }
-                    }
-                }
-            }
-        }
-        let rats = self.collect_writes_rationale(agent, root_task, &proj, &folder, &writes);
-        if !rats.is_empty() { resp["file_rationale"] = json!(rats); }
-        self.attach_generalization_context(&proj, &folder, &pairs, resp);
-    }
-    pub(crate) fn apply_bug_class_on_task_done(&self, agent: i64, tid: i64, row: &Value, item: &Value, out: &str, entry: &mut Value) -> Result<(), String> {
-        let (has_bc, ev, out_diff) = (item["bug_class"].is_object(), self.current_evidence(agent), s(&item["outcome_diff"]));
-        let touched = ev.ever_edited || ev.edited || !out_diff.trim().is_empty();
-        if !has_bc && !touched { return Ok(()); }
-        let ((proj, folder), quote) = (self.task_project_and_folder(tid), { let q = s(&row["quote"]); if !q.is_empty() { q } else { self.db.get("select coalesce(quote,'') as q from tasks where id=?", args!(tid)).map(|r| s(&r["q"])).unwrap_or_default() } });
-        if has_bc {
-            let saved = self.upsert_bug_class(&item["bug_class"], &proj, &folder, tid, "end_tasks.bug_class", true)?;
-            let mut bc = json!({"id":saved["id"],"scope":saved["scope"],"deduplicated":saved["deduplicated"]});
-            if saved["sweep"].is_object() { bc["scanned_projects"] = saved["sweep"]["scanned_projects"].clone(); bc["affected_projects"] = saved["sweep"]["affected_projects"].clone(); }
-            entry["bug_class"] = bc;
-        } else if touched && entry["kept_outcome"] != true && !self.db.all("select updated, data_json from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc limit 40", &[]).into_iter().any(|r| (ev.turn_started_at > 0 && r["updated"].as_i64().unwrap_or(0) >= ev.turn_started_at) || { let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null); d["_origin"]["task_id"].as_i64() == Some(tid) || d["source_task_ids"].as_array().into_iter().flatten().any(|v| v.as_i64() == Some(tid)) }) {
-            if let Some(h) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&out_diff) { entry["generalization_hint"] = json!(h); }
-            else if let Some(cat) = hive_protocol::rules::verifiers::detect_single_instance_defect(&s(&row["title"]), &quote) { entry["generalization_hint"] = json!(format!("Single-instance defect (`{cat}`) closed without recording a generalized `bug_class`. Confirm the fix targeted the upstream generator/template/rule across the population and record `bug_class` (`category: \"{cat}\"`) if reusable.")); }
-            if Self::is_bug_fix_task_text(&s(&row["title"]), &quote, out) { entry["bug_class_hint"] = json!("Bug-fix task closed with code edits without recording a `bug_class` invariant. If reusable, pass `bug_class` on `end_tasks` or call `objects(action='put', kind='bug_class', ...)` with `invariant`, `detection_pattern`, and `prevention_guard` so Hive sweeps sibling projects and guards future agents."); }
+    pub(super) fn check_end_turn_copy_gates(&self, task: i64, outcome_txt: &str, reply_txt: &str) -> Result<(), (&'static str, String)> {
+        if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(outcome_txt) { return Err(("n-layer taxonomy framing", err)); }
+        if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(outcome_txt) { return Err(("raw internal id", err)); }
+        if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(reply_txt) { return Err(("raw internal id", err)); }
+        if ops::open_clarify_for(self, task).is_null() {
+            if let Some(err) = hive_protocol::rules::verifiers::check_buried_decision_prose(outcome_txt) { return Err(("buried decision prose", err)); }
         }
         Ok(())
-    }
-    pub(crate) fn handle_bug_class_object_tool(&self, a: &Value) -> Result<String, String> {
-        let (act, tid) = (s(&a["action"]).trim().to_string(), a["_origin_task_id"].as_i64().unwrap_or(0));
-        let (proj, folder) = self.task_project_and_folder(tid);
-        if act == "put" && a["data"].is_object() && !s(&a["data"]["invariant"]).trim().is_empty() && !s(&a["title"]).trim().is_empty() {
-            let mut spec = a["data"].clone();
-            if let Some(m) = spec.as_object_mut() { m.insert("title".into(), json!(s(&a["title"]))); for k in ["scope", "check_cmd"] { if !s(&a[k]).trim().is_empty() { m.insert(k.into(), json!(s(&a[k]))); } } }
-            let src = s(&a["source"]);
-            let saved = self.upsert_bug_class(&spec, &proj, &folder, tid, if src.trim().is_empty() { "objects(kind='bug_class')" } else { src.trim() }, true)?;
-            let mut obj = saved["object"].clone(); obj["deduplicated"] = saved["deduplicated"].clone(); if saved["sweep"].is_object() { obj["sweep"] = saved["sweep"].clone(); }
-            return Ok(obj.to_string());
-        }
-        let mut obj = if act == "update" { ops::update_object(self, a["id"].as_i64().ok_or("give object id")?, a)? } else { ops::put_object(self, a)? };
-        let oid = obj["id"].as_i64().unwrap_or(0);
-        if oid > 0 && (s(&obj["scope"]).eq_ignore_ascii_case("global") || obj["data"]["applies_globally"] == true) { let sw = self.sweep_sibling_projects_for_bug_class(oid, &proj, &folder); if sw["scanned_projects"].as_u64().unwrap_or(0) > 0 { obj["sweep"] = sw; } }
-        Ok(obj.to_string())
     }
 
     pub(crate) fn save_add_tasks_rules(&self, a: &Value, folder: &str, fallback_quote: &str, origin_task_id: i64) -> (Vec<String>, Vec<String>) {
@@ -1043,9 +827,9 @@ impl Hive {
         let out_folder = self.task_folder(tid);
         let unresolved = self.unresolved_deps(&eff_deps);
         if !unresolved.is_empty() {
-            let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
+            let wait_human = self.dep_wait_label(&unresolved, &s(&row["project"])).unwrap_or_else(|| "Waiting on prerequisite task".into());
             let w = s(&item["why"]);
-            let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
+            let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("{wait_human} — {}", short(w.trim(), 180)) } else { wait_human };
             let (raw_out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             let was_done = s(&row["status"]) == "done"
@@ -1248,7 +1032,7 @@ impl Hive {
     pub(crate) fn supersede_replaced_checklist(&self, (agent, task, old_id, new_tid, ts): (i64, i64, i64, i64, i64), title: &str, active_fps: &mut Vec<(i64, Vec<String>, Vec<String>)>) {
         let Some(r) = self.db.get("select coalesce(agent_id,0) as aid, coalesce(project,'') as project, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(old_id)) else { return };
         if s(&r["mode"]) != "checklist" || s(&r["status"]) == "done" || (r["aid"].as_i64().unwrap_or(0) != agent && !self.is_same_named_project_checklist_authorized(agent, task, &s(&r["project"]))) { return; }
-        let note = format!("Superseded by [task #{new_tid}](hive://task/{new_tid}): {title}");
+        let note = format!("Superseded by [{title}](hive://task/{new_tid})");
         self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id));
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{old_id}")));
         active_fps.retain(|(id, _, _)| *id != old_id);
@@ -1315,8 +1099,31 @@ impl Hive {
         let pool_cap = super::scheduler_lifecycle::SubagentPoolCounts::cap_for(is_ro);
         let queue_for_balance = (pools.running_for(is_ro) >= pool_cap || bp_defer) && dep_ids.is_empty();
         let dep_warning = (!Self::parse_depends_on(&a["depends_on"]).is_empty() && writes.is_empty() && reads.is_empty()).then_some("Warning: `depends_on` was passed without `writes` — only serialize subagents that modify overlapping files/resources; launch disjoint subagents in parallel.");
-        let sub_rats = self.spawn_subagent_rationale(agent, task, &target_tasks, prompt.trim());
-        let eff_prompt = if sub_rats.is_empty() { prompt.trim().to_string() } else { format!("{}\n\n[Pre-edit file rationale:\n{}\n]", prompt.trim(), sub_rats.join("\n")) };
+        let sub_rats = self.spawn_subagent_rationale(agent, task, target_tasks, prompt.trim());
+        let mut sub_paths: Vec<String> = writes.iter().chain(reads.iter()).cloned().collect();
+        if let Some(dir) = (!folder_norm.is_empty() && std::path::Path::new(&folder_norm).is_dir()).then(|| std::path::PathBuf::from(&folder_norm))
+            .or_else(|| self.db.get("select id, project, nodes from tasks where id=?", args!(task)).map(|r| self.cwd(&r)))
+        {
+            for p in hive_protocol::rules::rationale::extract_repo_paths_from_text(&dir, prompt.trim()) {
+                if !sub_paths.iter().any(|x| x == &p) { sub_paths.push(p); }
+            }
+        }
+        let sub_bcs = self.matching_bug_classes_for_paths(&parent_proj, &folder_norm, &sub_paths, &[title.trim().to_string(), prompt.trim().to_string()], 5);
+        let mut eff_prompt = prompt.trim().to_string();
+        if !sub_bcs.is_empty() {
+            let lines: Vec<String> = sub_bcs.iter().map(|b| {
+                let g = s(&b["prevention_guard"]);
+                let gs = if g.trim().is_empty() { String::new() } else { format!(" (guard: {})", short(g.trim(), 100)) };
+                format!("- {}: {}{gs}", short(&s(&b["title"]), 72), short(&s(&b["invariant"]), 160))
+            }).collect();
+            eff_prompt.push_str(&format!("\n\n[Inherited bug-class invariants for these files/scope:\n{}\n]", lines.join("\n")));
+        }
+        if sub_mode == "write" && Self::is_bug_fix_task_text(title.trim(), prompt.trim(), "") && !prompt.to_ascii_lowercase().contains("bug_class") {
+            eff_prompt.push_str("\n\n[Bug-class gate: closing bug-fix target tasks with code edits requires `bug_class` (`title`, `invariant`, `category`, `detection_pattern` or `population_audit_cmd`, `prevention_guard`) or concrete `not_a_bug_class_reason` on `end_tasks(done=true)`.]");
+        }
+        if !sub_rats.is_empty() {
+            eff_prompt.push_str(&format!("\n\n[Pre-edit file rationale:\n{}\n]", sub_rats.join("\n")));
+        }
         let verify_cmd = s(&a["verify_cmd"]).trim().to_string();
         let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": eff_prompt, "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance, "subagent_mode": sub_mode});
         for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
@@ -1352,6 +1159,7 @@ impl Hive {
             format!("Subagent launched in {lane_lbl} swimlane ({lane_active}/{pool_cap} active {lane_lbl}s; total {new_active} active) and visible live in the Subagents rail.")
         };
         let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "mode": sub_mode, "writes": writes, "reads": reads, "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "backing_task_id": target_tasks.first().copied().unwrap_or(0), "active_subagents": new_active, "queued_subagents": new_queued, "active_writers": pools_after.running_writers, "active_readers": pools_after.running_readers, "max_writers": super::scheduler::MAX_CONCURRENT_WRITERS, "max_readers": super::scheduler::MAX_CONCURRENT_READERS, "max_concurrent": pool_cap, "file_rationale": sub_rats, "note": note});
+        if !sub_bcs.is_empty() { resp["bug_classes"] = json!(sub_bcs); }
         if !verify_cmd.is_empty() { resp["verify_cmd"] = json!(verify_cmd); }
         if !auto_deps.is_empty() { resp["auto_depends_on"] = json!(auto_deps); resp["auto_wired_reason"] = json!(format!("Overlapping footprint with {}", auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", "))); }
         if !s(&started["execution_target"]).is_empty() { resp["execution_target"] = started["execution_target"].clone(); }

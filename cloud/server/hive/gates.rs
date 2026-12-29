@@ -337,7 +337,7 @@ impl Hive {
             ops::record_rule_exposures(self, &rule_ids);
         }
         if !rules.is_empty() {
-            t += &format!("\nRules (cite `[R<id>]` in your verified outcome ONLY when a rule actually shaped your decision):\n{rules}\n");
+            t += &format!("\nRules (disclose via structured `influences` ONLY when a rule actually shaped your decision — never mention raw `R<id>`/`M<id>`/`#<id>` in owner-facing text):\n{rules}\n");
         }
         if !is_subagent {
             if let Some(cue) = hive_protocol::rules::verifiers::detect_durable_rule_cue(&s(&req["text"])) {
@@ -710,10 +710,7 @@ impl Hive {
             (ev.edited, ev.ever_edited, ev.edited_files, ev.base_head, ev.protected_baseline)
         };
         if agent > 0 {
-            let open_sub = self.db.all(
-                "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id",
-                args!(agent, task),
-            );
+            let open_sub = self.unfinished_session_checklist_tasks(agent, task, false);
             if !open_sub.is_empty() {
                 let list = open_sub.iter().map(|r| format!("- #{} {}", r["id"], s(&r["title"]))).collect::<Vec<_>>().join("\n");
                 return Err((
@@ -843,9 +840,7 @@ impl Hive {
             }
             all_assigned_done = !assigned.is_empty();
         }
-        if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&outcome_txt) {
-            return Err(("n-layer taxonomy framing", err));
-        }
+        self.check_end_turn_copy_gates(task, &outcome_txt, &s(&end["reply"]))?;
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
         let is_ck_wrapup = agent > 0 && s(&task_row["mode"]) != "checklist" && outcome_txt.split_whitespace().count() <= 12 && (all_assigned_done || self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some());
         let hyg_err = if is_ck_wrapup { hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, self.has_registered_followup(agent, task, &outcome_txt)) };
@@ -857,8 +852,7 @@ impl Hive {
         if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
         if !is_ck_wrapup { if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"])) { return Err(("task outcome alignment", err)); } }
         if !remote_external_folder && is_git { if let Some(hit) = self.check_dirty_commit_guard(agent, task, &cwd, ever_edited || edited, self.is_subagent_session(agent, &task_row, &ctx), is_external) { return Err(hit); } }
-        let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
-        let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
+        let (cited_rules, cited_mems) = Self::collect_cited_ids_with_influences(&outcome_txt, end);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {
             ops::record_telemetry_event(self, task, agent, "end_turn", "ack", &cited_rules, &cited_mems, &short(&outcome_txt, 240));
         }
@@ -1184,10 +1178,7 @@ impl Hive {
             let is_goal = self.is_goal_task(task);
             let active_tokens = self.db.active_thread_tokens(agent);
             if t == "done" && matches!(mode.as_str(), "checklist" | "direct" | "worker") {
-                let open_sub = self.db.all(
-                    "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by case status when 'working' then 0 when 'open' then 1 when 'idle' then 2 else 3 end, id asc",
-                    args!(agent, task),
-                );
+                let open_sub = self.unfinished_session_checklist_tasks(agent, task, true);
                 let paused_explicitly = end.as_ref().is_some_and(|e| e["done"] != true) || ops::has_pending_approval(self, agent, task) || self.recently_paused_checklist_in_turn(agent).is_some() || !ops::open_clarify_for(self, task).is_null();
                 if !open_sub.is_empty() && !paused_explicitly {
                     let next_tid = open_sub[0]["id"].as_i64().unwrap_or(0);

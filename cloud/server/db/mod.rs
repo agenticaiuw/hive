@@ -220,6 +220,31 @@ impl Db {
                 }
             }
         }
+        // Idempotent machine-agnostic rule scope backfill: canonicalize machine-specific project root paths
+        // (`/opt/<slug>`, `/var/lib/hive/work/<slug>`, `/Users/*/<slug>`) to `project:<slug>` so rules apply identically across Mac and VM.
+        let proj_rows: Vec<(String, String)> = c
+            .prepare("select slug, path from projects where trim(coalesce(path,''))!=''")
+            .ok()
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok().map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        if let Ok(mut stmt) = c.prepare("select id, scope from rules where active=1 and scope like 'folder:%'") {
+            let scoped_rows: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect();
+            for (id, old_scope) in scoped_rows {
+                if let Some(raw_f) = old_scope.trim().strip_prefix("folder:") {
+                    if let Some(new_scope) = hive_protocol::rules::canonical_project_scope_from_folder(raw_f, &proj_rows) {
+                        if new_scope != old_scope {
+                            let _ = c.execute("update rules set scope=? where id=?", rusqlite::params![new_scope, id]);
+                        }
+                    }
+                }
+            }
+        }
         // Idempotent owner-attribution repair: restore owner prompts misattributed as `orchestrator`.
         c.execute_batch(
             "update log set who='owner' where who='orchestrator' and request_id>0 and id in (select l.id from log l left join requests r on r.id=l.request_id left join tasks t on t.id=l.task_id where l.who='orchestrator' and l.request_id>0 and coalesce(r.node,'') not like 'worker:%' and coalesce(r.node,'') not like 'monitor:%' and ((trim(coalesce(r.text,''))!='' and trim(l.text)=trim(r.text)) or (trim(coalesce(t.quote,''))!='' and trim(l.text)=trim(t.quote))))",

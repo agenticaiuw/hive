@@ -527,7 +527,7 @@ impl Hive {
         Ok(out)
     }
 
-    fn normalize_ask_options(raw: &Value) -> Result<Vec<Value>, String> {
+    pub(crate) fn normalize_ask_options(raw: &Value) -> Result<Vec<Value>, String> {
         Self::normalize_options(raw, 4, "Give 1-4 concrete `options` with non-empty `label`.", false)
     }
 
@@ -602,6 +602,9 @@ impl Hive {
                 if ops::has_pending_approval(self, agent, target_tid) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
+                if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&q) {
+                    return Err(format!("`ask_owner.question` rejected: {err}"));
+                }
                 if self.is_subagent_task(agent, target_tid) {
                     let payload = json!({"done": false, "task": target_tid, "handled_by_ask_owner": true, "needs_kind": "parent", "reply": q, "why": grounded, "need": q, "human_required": false});
                     self.last.lock().unwrap().insert(agent, payload.to_string());
@@ -618,6 +621,11 @@ impl Hive {
                 let opts = if !fields.is_empty() && a["options"].as_array().is_none_or(Vec::is_empty) {
                     vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
                 } else { Self::normalize_ask_options(&a["options"])? };
+                for o in &opts {
+                    if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&s(&o["label"])) {
+                        return Err(format!("`ask_owner` option label rejected: {err}"));
+                    }
+                }
                 self.with_evidence_mut(agent, |ev| {
                     ev.needs_add_task = None;
                     if ev.last_failed.as_deref().is_some_and(Self::is_task_tracker_error) { ev.last_failed = None; }
@@ -765,6 +773,9 @@ impl Hive {
                 for spec in &specs {
                     let title = short(s(&spec["title"]).trim(), 160);
                     if title.is_empty() { continue; }
+                    if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&title) {
+                        return Err(format!("`add_tasks.title` rejected: {err}"));
+                    }
                     let quote = s(&spec["quote"]).trim().to_string();
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
                     if assignee == "owner" { self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote}"))?; }
@@ -891,7 +902,8 @@ impl Hive {
                         let more = if auto_deps.len() > 1 { format!(" (+{} more)", auto_deps.len() - 1) } else { String::new() };
                         format!("Waiting on {pfx}{}{more} (shared resource: {})", short(htitle.trim(), 60), short(&global_tags.join(", "), 80))
                     } else if !auto_deps.is_empty() {
-                        format!("Waiting on {auto_dep_lbl} (overlapping writes/reads: {})", short(&overlap_paths.join(", "), 120))
+                        let wait_human = self.dep_wait_label(&auto_deps, &parent_proj).unwrap_or_else(|| "Waiting on prerequisite task".into());
+                        format!("{wait_human} (overlapping writes/reads: {})", short(&overlap_paths.join(", "), 120))
                     } else if unmet_dep {
                         self.dep_wait_label(&self.unresolved_deps(&dep_ids), &parent_proj).unwrap_or_else(|| "Waiting on prerequisite task(s)".into())
                     } else { String::new() };
@@ -995,6 +1007,8 @@ impl Hive {
                 let mut items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
                 if items.is_empty() { items.push(a.clone()); } else {
                     if a["bug_class"].is_object() && !items.iter().any(|it| it["bug_class"].is_object()) { if let Some(it) = items.iter_mut().find(|it| it["done"] == true) { it["bug_class"] = a["bug_class"].clone(); } }
+                    if !s(&a["not_a_bug_class_reason"]).trim().is_empty() { for it in &mut items { if it["done"] == true && s(&it["not_a_bug_class_reason"]).trim().is_empty() { it["not_a_bug_class_reason"] = a["not_a_bug_class_reason"].clone(); } } }
+                    if a["follow_up"].is_object() && !items.iter().any(|it| it["follow_up"].is_object()) { if let Some(it) = items.iter_mut().find(|it| it["done"] == true) { it["follow_up"] = a["follow_up"].clone(); } }
                     if !a["depends_on"].is_null() { for it in &mut items { if it["done"] != true && it["depends_on"].is_null() { it["depends_on"] = a["depends_on"].clone(); } } }
                 }
                 let ts = now();

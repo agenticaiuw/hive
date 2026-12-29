@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(queue_workflow_preference_decisions(&hive), 3);
         let decs = manager::open_decisions(&hive, "");
         let find = |k: &str| decs.iter().find(|x| s(&x["data"]["proposed_text"]).to_ascii_lowercase().contains(k)).unwrap()["id"].as_i64().unwrap();
-        assert_eq!(manager::resolve_decision(&hive, find("rollback"), "approve_scoped").unwrap()["scope"], json!("folder:/workspace/docs-site"));
+        assert_eq!(manager::resolve_decision(&hive, find("rollback"), "approve_scoped").unwrap()["scope"], json!("project:docs-site"));
         assert_eq!(manager::resolve_decision(&hive, find("migration"), "approve_global").unwrap()["scope"], json!(""));
         assert!(manager::resolve_decision(&hive, find("table"), "dismiss").unwrap()["rule_id"].is_null());
         assert_eq!(queue_workflow_preference_decisions(&hive), 0);

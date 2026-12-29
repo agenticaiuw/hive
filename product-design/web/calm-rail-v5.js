@@ -453,7 +453,7 @@ export function createCalmRailV5Controller(deps) {
     const k = sessionGroupKey(t), dk = inThisTask ? taskDraftKey(t.id) : k, list = sessFollowUps.get(dk) || [];
     const exists = list.some(x => x.id === +t.id);
     if (exists) sessFollowUps.set(dk, list.filter(x => x.id !== +t.id));
-    else { list.push({ id: +t.id, title: cleanLabel(t.title || `Task #${t.id}`) }); sessFollowUps.set(dk, list); }
+    else { list.push({ id: +t.id, title: cleanLabel(t.title || 'Untitled task') }); sessFollowUps.set(dk, list); }
     if (ui.overlayTaskId && +ui.overlayTaskId === +t.id) render(true);
     else if (ui.route === 'task' && +ui.taskId === +t.id) render(true);
     else openAgent(k, t.id, 'tasks');
@@ -965,7 +965,7 @@ export function createCalmRailV5Controller(deps) {
           }
           if (!fullVal && !batch.length && !qs.length && !els.length) return;
           const effFus = [...fus];
-          if (curTaskObj && curTaskObj.assignee !== 'owner' && !effFus.some(x => +x.id === +curTaskObj.id)) effFus.unshift({ id: +curTaskObj.id, title: cleanLabel(curTaskObj.title || curTaskObj.session_title || `Task #${curTaskObj.id}`) });
+          if (curTaskObj && curTaskObj.assignee !== 'owner' && !effFus.some(x => +x.id === +curTaskObj.id)) effFus.unshift({ id: +curTaskObj.id, title: cleanLabel(curTaskObj.title || curTaskObj.session_title || 'Untitled task') });
           const cid = makeClientMsgId(), optScope = filterScopeKey(), qPrefix = qs.map(q => String(q).split('\n').map(l => l ? `> ${l}` : '>').join('\n')).join('\n\n'), elPrefix = els.map(formatPickedElementPrompt).join('\n');
           const optId = pushOptimistic(optScope, [qPrefix, elPrefix, fullVal].filter(Boolean).join('\n\n'), batch, cid, effFus[0]);
           clearLiveComposer(e.target, activePicker(), { atts: batch, fus, qs, els });

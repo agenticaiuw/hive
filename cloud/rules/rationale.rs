@@ -111,10 +111,17 @@ pub fn recent_commits_for_file(repo_dir: &Path, rel: &str, since_days: Option<u3
 fn bug_class_matches_path(bc: &Value, rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     let rel_low = rel.to_ascii_lowercase();
-    if bc["matched_in_project"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|m| {
-        let ml = m.to_ascii_lowercase();
-        ml.starts_with(&rel_low) || ml.contains(&base)
-    }) {
+    let list_matches = |arr: Option<&Vec<Value>>| {
+        arr.into_iter().flatten().filter_map(Value::as_str).any(|m| {
+            let ml = m.trim().replace('\\', "/").to_ascii_lowercase();
+            !ml.is_empty() && (ml.starts_with(&rel_low) || rel_low.ends_with(&ml) || (!base.is_empty() && base.len() >= 5 && ml.contains(&base)))
+        })
+    };
+    if list_matches(bc["matched_in_project"].as_array()) || list_matches(bc["sibling_sweep"].as_array()) {
+        return true;
+    }
+    let up = bc["upstream_source"].as_str().unwrap_or("").trim().replace('\\', "/").to_ascii_lowercase();
+    if !up.is_empty() && (up == rel_low || up.ends_with(&rel_low) || rel_low.ends_with(&up) || (!base.is_empty() && base.len() >= 5 && up.contains(&base))) {
         return true;
     }
     let hay = format!(
@@ -128,19 +135,20 @@ fn bug_class_matches_path(bc: &Value, rel: &str) -> bool {
 }
 
 /// Builds a compact `<= 650`-char JIT rationale for `raw_path` when it is a policy file,
-/// matches `.hive/decisions.jsonl`, or has `>= 2` commits in the last 21 days.
+/// matches `.hive/decisions.jsonl`, matches a recorded `bug_class`, or has `>= 2` commits in the last 21 days.
 pub fn build_file_rationale(repo_dir: &Path, raw_path: &str, bug_classes: &[Value]) -> Option<String> {
     let rel = normalize_repo_rel(repo_dir, raw_path);
     if rel.is_empty() || !repo_dir.is_dir() { return None; }
     let decisions = load_decisions_jsonl(repo_dir);
     let dec_hits = matching_decisions(&decisions, &rel);
     let is_pol = is_policy_path(repo_dir, &rel);
+    let bc_hits: Vec<&Value> = bug_classes.iter().filter(|b| bug_class_matches_path(b, &rel)).take(2).collect();
     let churn_hits = if repo_dir.join(".git").exists() {
         recent_commits_for_file(repo_dir, &rel, Some(21), 4)
     } else {
         vec![]
     };
-    if !is_pol && dec_hits.is_empty() && churn_hits.len() < 2 {
+    if !is_pol && dec_hits.is_empty() && bc_hits.is_empty() && churn_hits.len() < 2 {
         return None;
     }
     let commits = if churn_hits.is_empty() {
@@ -148,7 +156,6 @@ pub fn build_file_rationale(repo_dir: &Path, raw_path: &str, bug_classes: &[Valu
     } else {
         churn_hits
     };
-    let bc_hits: Vec<&Value> = bug_classes.iter().filter(|b| bug_class_matches_path(b, &rel)).take(2).collect();
     if commits.is_empty() && dec_hits.is_empty() && bc_hits.is_empty() {
         return None;
     }

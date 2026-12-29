@@ -25,10 +25,19 @@ pub fn prose_tokens_overlap(a: &[String], b: &[String]) -> bool {
     let (inter, min_l) = (a.iter().filter(|wa| b.iter().any(|wb| word_stem_eq(wa, wb))).count(), a.len().min(b.len()));
     inter > 0 && min_l > 0 && ((min_l >= 3 && inter as f64 / (a.len() + b.len()).saturating_sub(inter).max(1) as f64 >= 0.55) || (min_l >= 4 && inter as f64 / min_l as f64 >= 0.78))
 }
+fn canonical_scope_key(sc: &str) -> String {
+    let t = sc.trim();
+    if let Some(f) = t.strip_prefix("folder:") {
+        if let Some(ps) = super::canonical_project_scope_from_folder(f, &[]) {
+            return ps.to_ascii_lowercase();
+        }
+    }
+    t.to_ascii_lowercase()
+}
 pub fn deduplicate_prose_indices(items: &[(&Value, Vec<String>)]) -> (Vec<usize>, usize) {
     let (mut kept, mut meta, mut dup) = (Vec::with_capacity(items.len()), Vec::<(String, Vec<String>)>::with_capacity(items.len()), 0usize);
     for (i, (r, toks)) in items.iter().enumerate() {
-        let sc = r["scope"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        let sc = canonical_scope_key(r["scope"].as_str().unwrap_or(""));
         if meta.iter().any(|(ks, kt)| (ks == &sc || ks.is_empty() || sc.is_empty()) && prose_tokens_overlap(kt, toks)) { dup += 1; } else { kept.push(i); meta.push((sc, toks.clone())); }
     }
     (kept, dup)
@@ -94,7 +103,7 @@ pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, p
     let (mut chosen, mut chosen_meta, mut ids, mut deduped_count, mut omitted, mut used, mut pin_used, mut pin_slots) =
         (Vec::<(&'static str, String)>::new(), Vec::<(String, Vec<String>)>::new(), Vec::new(), 0usize, jit_hidden, 0usize, 0usize, 0usize);
     let is_dup_chosen = |meta: &[(String, Vec<String>)], r: &Value, toks: &[String]| {
-        let sc = r["scope"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        let sc = canonical_scope_key(r["scope"].as_str().unwrap_or(""));
         meta.iter().any(|(ks, kt)| (ks == &sc || ks.is_empty() || sc.is_empty()) && prose_tokens_overlap(kt, toks))
     };
     let mut demoted = Vec::new();
@@ -109,7 +118,7 @@ pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, p
             pin_slots += 1; pin_used += need; used += need;
             let id = rid(r); if id > 0 { ids.push(id); }
             let cw = consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or(""));
-            chosen_meta.push((sc.to_ascii_lowercase(), toks));
+            chosen_meta.push((canonical_scope_key(sc), toks));
             chosen.push((if rule_category(r, &low) == "ui" { "UI" } else if cw >= 1.4 { "Guardrails" } else { "Workspace" }, line));
         } else {
             demoted.push((r, low, true));
@@ -130,7 +139,7 @@ pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, p
         if is_dup_chosen(&chosen_meta, r, &toks) { deduped_count += 1; continue; }
         used += need;
         let id = rid(r); if id > 0 { ids.push(id); }
-        chosen_meta.push((sc.to_ascii_lowercase(), toks));
+        chosen_meta.push((canonical_scope_key(sc), toks));
         chosen.push((if rule_category(r, &low) == "ui" { "UI" } else if cw >= 1.4 { "Guardrails" } else if was_pin || !sc.is_empty() { "Workspace" } else { "Workflow" }, line));
     }
     let groups: Vec<&'static str> = ["Guardrails", "Workspace", "UI", "Workflow"].into_iter().filter(|g| chosen.iter().any(|(cg, _)| cg == g)).collect();
@@ -229,6 +238,9 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     }
     if low.contains("ask_owner") && low.contains("plain prose") && low.contains("decision") {
         return Some(("schema_eval", json!({"fn": "check_buried_decision_prose"})));
+    }
+    if (low.contains("raw internal") || low.contains("unexplained raw")) && (low.contains("task") || low.contains("rule") || low.contains("memory")) && low.contains("owner-facing") {
+        return Some(("schema_eval", json!({"fn": "check_unexplained_internal_ids"})));
     }
     if low.contains("personal project names") && low.contains("privacy.test.mjs") {
         return Some(("command", json!({"cmd": "node --test .github/privacy.test.mjs"})));

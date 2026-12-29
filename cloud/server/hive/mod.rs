@@ -1,6 +1,7 @@
 //! Hive's brain: task scheduling, unified Codex/Claude subprocess runner, HTTP MCP server, and orchestrator planner.
 
 mod browser_tabs;
+mod bug_class;
 mod gates;
 pub mod model_routing;
 pub mod planner;

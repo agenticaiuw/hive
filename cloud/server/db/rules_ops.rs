@@ -69,16 +69,39 @@ fn load_shared_rules(hive: &Hive, folder: &str) -> Vec<Value> {
 }
 
 pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
-    let eff_proj = resolve_project(hive, folder, project);
-    let proj_path = (!eff_proj.is_empty()).then(|| crate::db::project_paths(&hive.db).into_iter().find(|(sl, _)| sl.eq_ignore_ascii_case(&eff_proj)).map(|(_, p)| p)).flatten().unwrap_or_default();
+    let resolved_proj = resolve_project(hive, folder, project);
+    let folder_proj = hive_protocol::infer_project(folder);
+    let eff_proj = if !resolved_proj.is_empty() { resolved_proj } else { folder_proj.clone() };
+    let projects = crate::db::project_paths(&hive.db);
+    let proj_path = (!eff_proj.is_empty()).then(|| projects.iter().find(|(sl, _)| sl.eq_ignore_ascii_case(&eff_proj)).map(|(_, p)| p.clone())).flatten().unwrap_or_default();
+    let folder_canon_proj = hive_protocol::rules::canonical_project_scope_from_folder(folder, &projects)
+        .and_then(|s| s.strip_prefix("project:").map(String::from))
+        .unwrap_or_default();
     let mut rows: Vec<Value> = hive.db
         .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides, coalesce(exposures,0) as exposures, coalesce(acks,0) as acks, coalesce(last_ack,0) as last_ack, coalesce(enforcement_mode,'') as enforcement_mode, coalesce(verifier_kind,'') as verifier_kind, coalesce(verifier_config,'') as verifier_config, coalesce(rationale,'') as rationale, coalesce(origin_task_id,0) as origin_task_id, coalesce(failure_mode,'') as failure_mode, coalesce(tradeoff,'') as tradeoff from rules where active=1 order by id", &[])
         .into_iter()
         .filter(|r| {
             let sc = r["scope"].as_str().unwrap_or("");
-            scope_applies(sc, nodes, site, app, folder, &eff_proj)
-                || (!proj_path.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&proj_path, v)))
-                || (!eff_proj.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| hive_protocol::infer_project(v).eq_ignore_ascii_case(&eff_proj)))
+            if scope_applies(sc, nodes, site, app, folder, &eff_proj) { return true; }
+            if let Some(ps) = sc.strip_prefix("project:") {
+                let pt = ps.trim();
+                return (!folder_proj.is_empty() && pt.eq_ignore_ascii_case(&folder_proj))
+                    || (!folder_canon_proj.is_empty() && pt.eq_ignore_ascii_case(&folder_canon_proj));
+            }
+            if let Some(v) = sc.strip_prefix("folder:") {
+                if !proj_path.is_empty() && crate::db::folder_matches(&proj_path, v) { return true; }
+                let rule_proj = hive_protocol::rules::canonical_project_scope_from_folder(v, &projects)
+                    .and_then(|s| s.strip_prefix("project:").map(String::from))
+                    .unwrap_or_else(|| hive_protocol::infer_project(v));
+                if !rule_proj.is_empty()
+                    && ((!eff_proj.is_empty() && rule_proj.eq_ignore_ascii_case(&eff_proj))
+                        || (!folder_proj.is_empty() && rule_proj.eq_ignore_ascii_case(&folder_proj))
+                        || (!folder_canon_proj.is_empty() && rule_proj.eq_ignore_ascii_case(&folder_canon_proj)))
+                {
+                    return true;
+                }
+            }
+            false
         })
         .map(hydrate_rule)
         .collect();
@@ -130,7 +153,8 @@ pub fn resolve_rule_scope(requested_scope: &str, folder: &str, quote: &str, owne
     if !req.is_empty() { return (req.into(), None); }
     let canon = hive_protocol::canonical_folder(&canonicalize_scratch_folder(folder, &[], None).unwrap_or_default());
     if canon.is_empty() || owner_confirmed_global || quote_requests_global(quote) { return (String::new(), None); }
-    let scoped = format!("folder:{canon}");
+    let scoped = hive_protocol::rules::canonical_project_scope_from_folder(&canon, &[])
+        .unwrap_or_else(|| format!("folder:{canon}"));
     (scoped.clone(), Some(format!("Scoped to {scoped} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects.")))
 }
 fn validate_scope(hive: &Hive, scope: &str) -> Result<String, String> {
@@ -213,11 +237,13 @@ pub fn add_rule_in_folder_with_rationale(hive: &Hive, text: &str, quote: &str, s
     let (mut eff_scope, mut note) = resolve_rule_scope(scope, folder, quote, owner_confirmed_global);
     if eff_scope.is_empty() && scope.trim().is_empty() && !owner_confirmed_global && !quote_requests_global(quote) {
         if let Some(canon) = hive.repo.as_deref().map(|p| hive_protocol::canonical_folder(&p.to_string_lossy())).filter(|s| !s.is_empty()) {
-            eff_scope = format!("folder:{canon}");
+            eff_scope = hive_protocol::rules::canonical_project_scope_from_folder(&canon, &crate::db::project_paths(&hive.db))
+                .unwrap_or_else(|| format!("folder:{canon}"));
             note = Some(format!("Scoped to {eff_scope} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects."));
         }
     }
-    Ok((add_rule_replacing_with_rationale(hive, text, quote, &eff_scope, replaces, meta)?, eff_scope, note))
+    let saved_scope = validate_scope(hive, &eff_scope)?;
+    Ok((add_rule_replacing_with_rationale(hive, text, quote, &saved_scope, replaces, meta)?, saved_scope, note))
 }
 pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64) -> Result<i64, String> {
     add_rule_replacing_with_rationale(hive, text, quote, scope, replaces, RuleRationale::default())

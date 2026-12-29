@@ -517,6 +517,16 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
     assert!(verifiers::check_outcome_hygiene_for_task("Audit OAuth token refresh paths", "Audit OAuth token refresh paths", "Audited all OAuth token refresh paths across server and desktop clients; confirmed mutex already guards expiry, no action required.").is_none());
     let standing = vec![json!({"id": 77, "scope": "", "exposures": 120, "acks": 0, "text": "Use crisp direct replies without boilerplate."})];
     assert!(compile_taste_manifesto(&standing, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&77));
+    // Machine-agnostic scope deduplication treats folder:/Users/.../hive and project:hive as identical scopes,
+    // and R625 raw-ID prohibition compiles to check_unexplained_internal_ids.
+    let cross_machine = vec![
+        json!({"id": 81, "scope": "project:hive", "text": "Keep task detail views flat without nested card borders."}),
+        json!({"id": 82, "scope": "folder:/Users/you/hive", "text": "Keep task detail views flat without nested card borders."}),
+    ];
+    let cm = compile_taste_manifesto(&cross_machine, "session_start", "/opt/hive", "task detail", DEFAULT_MANIFESTO_CHARS);
+    assert_eq!(cm.rule_ids.len(), 1);
+    assert_eq!(cm.deduped_count, 1);
+    assert_eq!(verifiers::compile_verifier_for_rule("Never mention unexplained raw internal task, rule, or memory numbers in owner-facing replies or outcomes.").unwrap().0, "schema_eval");
 }
 
 #[allow(unexpected_cfgs)]

@@ -250,7 +250,57 @@ fn norm_slug_key(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
 }
 
-/// Canonicalize a rule scope to prefer `folder:<canonical_path>` over fragmented `project:<slug>` or symlink paths.
+/// Canonicalizes machine-specific project root paths (`/opt/<slug>`, `/var/lib/hive/work/<slug>`,
+/// `/Users/*/<slug>`, `/home/*/<slug>`, or a registered project root path) into machine-agnostic `project:<slug>`.
+pub fn canonical_project_scope_from_folder(raw_folder: &str, projects: &[(String, String)]) -> Option<String> {
+    let trimmed = raw_folder.trim().trim_end_matches(&['/', '\\'][..]);
+    if trimmed.is_empty() || crate::is_ephemeral_workspace_dir(trimmed) { return None; }
+    let norm = crate::canonical_folder(trimmed).replace('\\', "/");
+    let raw_norm = trimmed.replace('\\', "/");
+    for (pslug, ppath) in projects {
+        let cp = ppath.trim().trim_end_matches(&['/', '\\'][..]);
+        if cp.is_empty() || pslug.trim().is_empty() { continue; }
+        let cpn = crate::canonical_folder(cp).replace('\\', "/");
+        if norm.eq_ignore_ascii_case(&cpn) || raw_norm.eq_ignore_ascii_case(&cp.replace('\\', "/")) {
+            let sl = pslug.trim().to_ascii_lowercase();
+            if !sl.is_empty() && !sl.contains('/') && !sl.chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("project:{sl}"));
+            }
+        }
+    }
+    let check_slug = |seg: &str| -> Option<String> {
+        let low = seg.trim().to_ascii_lowercase();
+        let reserved = matches!(
+            low.as_str(),
+            "" | "." | ".." | "library" | "desktop" | "downloads" | "documents" | "applications"
+                | "movies" | "music" | "pictures" | "public" | "tmp" | "temp" | "scratch" | "work" | "shared"
+        );
+        if reserved || low.starts_with('.') || low.chars().all(|c| c.is_ascii_digit()) { return None; }
+        let matched = projects.iter().find(|(pslug, _)| norm_slug_key(pslug) == norm_slug_key(&low)).map(|(pslug, _)| pslug.trim().to_ascii_lowercase());
+        Some(format!("project:{}", matched.unwrap_or(low)))
+    };
+    for cand in [&raw_norm, &norm] {
+        let segs: Vec<&str> = cand.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() == 2 && segs[0].eq_ignore_ascii_case("opt") {
+            if let Some(sc) = check_slug(segs[1]) { return Some(sc); }
+        } else if segs.len() == 5
+            && segs[0].eq_ignore_ascii_case("var")
+            && segs[1].eq_ignore_ascii_case("lib")
+            && segs[2].eq_ignore_ascii_case("hive")
+            && segs[3].eq_ignore_ascii_case("work")
+        {
+            if let Some(sc) = check_slug(segs[4]) { return Some(sc); }
+        } else if segs.len() == 3 && (segs[0].eq_ignore_ascii_case("users") || segs[0].eq_ignore_ascii_case("home")) {
+            if let Some(sc) = check_slug(segs[2]) { return Some(sc); }
+        }
+    }
+    None
+}
+
+/// Canonicalize a rule scope into machine-agnostic `project:<slug>` for project roots
+/// (`/opt/<slug>`, `/var/lib/hive/work/<slug>`, `/Users/*/<slug>`, or registered project paths),
+/// while preserving sub-folder `folder:<canonical_path>` and other scope kinds.
+// @synthesis: machine-agnostic project:<slug> supersedes machine-specific folder:/Users/... roots so rules apply identically across Mac and VM.
 pub fn canonical_scope_with_projects(raw: &str, projects: &[(String, String)], aliases: &[(String, String)]) -> Result<String, String> {
     let sc = raw.trim();
     if sc.is_empty() { return Ok(String::new()); }
@@ -262,11 +312,9 @@ pub fn canonical_scope_with_projects(raw: &str, projects: &[(String, String)], a
         let key = norm_slug_key(&slug);
         if !key.is_empty() {
             for (pslug, ppath) in projects {
-                let cp = ppath.trim().trim_end_matches(&['/', '\\'][..]);
-                if cp.is_empty() { continue; }
-                let base = Path::new(cp).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if norm_slug_key(pslug) == key || norm_slug_key(base) == key {
-                    return Ok(format!("folder:{}", crate::canonical_folder(cp)));
+                let base = Path::new(ppath.trim().trim_end_matches(&['/', '\\'][..])).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if norm_slug_key(pslug) == key || (!base.is_empty() && norm_slug_key(base) == key) {
+                    return Ok(format!("project:{}", pslug.trim().to_ascii_lowercase()));
                 }
             }
         }
@@ -281,6 +329,9 @@ pub fn canonical_scope_with_projects(raw: &str, projects: &[(String, String)], a
                 p = format!("{n}{}", &p[o.len()..]);
                 break;
             }
+        }
+        if let Some(proj_sc) = canonical_project_scope_from_folder(&p, projects) {
+            return Ok(proj_sc);
         }
         let canon = crate::canonical_folder(&p);
         return Ok(format!("folder:{}", if canon.is_empty() { p } else { canon }));
@@ -430,8 +481,11 @@ mod tests {
         assert_eq!(personal_audit_mode(""), "full");
         let projs = vec![("hive".into(), "/Users/you/hive".into()), ("demo_codec".into(), "/Users/you/demo_codec".into())];
         let aliases = vec![("/Users/you/image_compression".into(), "/Users/you/demo_codec".into())];
-        assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "folder:/Users/you/hive");
-        assert_eq!(canonical_scope_with_projects("project:democodec", &projs, &aliases).unwrap(), "folder:/Users/you/demo_codec");
+        assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "project:hive");
+        assert_eq!(canonical_scope_with_projects("project:democodec", &projs, &aliases).unwrap(), "project:demo_codec");
+        assert_eq!(canonical_scope_with_projects("folder:/opt/hive", &projs, &aliases).unwrap(), "project:hive");
+        assert_eq!(canonical_scope_with_projects("folder:/var/lib/hive/work/sinosphere-sans", &projs, &aliases).unwrap(), "project:sinosphere-sans");
+        assert_eq!(canonical_scope_with_projects("folder:/Users/you/hive/", &projs, &aliases).unwrap(), "project:hive");
         assert_eq!(canonical_scope_with_projects("folder:/Users/you/image_compression/sub/", &projs, &aliases).unwrap(), "folder:/Users/you/demo_codec/sub");
         let _ = std::fs::remove_dir_all(&dir);
     }

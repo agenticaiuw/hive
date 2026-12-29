@@ -590,6 +590,10 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
         }
     }
     if st == "needs" { row["clarify"] = ops::open_clarify_for(hive, tid); }
+    else if st == "done" {
+        let fu = ops::open_clarify_for(hive, tid);
+        if fu["non_blocking"] == true { row["follow_up"] = fu; }
+    }
     let mut outcome_history: Vec<Value> = hive.db
         .all("select id, at, status, why, need, outcome, outcome_html, outcome_diff from task_outcome_revisions where task_id=? order by id asc", args!(tid))
         .into_iter()

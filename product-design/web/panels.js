@@ -452,7 +452,12 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     : '';
   const newUpdateBarHtml = revState.hasNewer && revState.latest ? `<div class="rev-update-bar"><span class="rev-update-lead"><i class="rev-update-dot" aria-hidden="true"></i><span>New update available</span></span><button type="button" class="rev-latest-btn" onclick="selectOutcomeRev(${inspected.id},${revState.latest.rev})">View latest</button></div>` : '';
   const ownInlineDec = !srClarify && inlineDecision && Number(inlineDecision.id) === Number(inspected.id) && (!(Number(inlineDecision.clarify?.task_id) > 0) || Number(inlineDecision.clarify.task_id) === Number(inspected.id)) ? inlineDecision : null;
-  const inlineDecHtml = srClarify ? structuredReviewHtml({ task: inspected, clarify: srClarify, esc }) : (ownInlineDec ? inlineDecisionCardHtml(ownInlineDec, selectedOptionIndex, esc) : '');
+  const fuClarify = (!archivedRev && isDone && !hasPendingApr) ? (inspected.follow_up || det?.follow_up || null) : null;
+  const inlineDecHtml = srClarify ? structuredReviewHtml({ task: inspected, clarify: srClarify, esc })
+    : (ownInlineDec ? inlineDecisionCardHtml(ownInlineDec, selectedOptionIndex, esc)
+      : (fuClarify && (fuClarify.options?.length || hasStructuredReviewFields(fuClarify))
+        ? (hasStructuredReviewFields(fuClarify) ? structuredReviewHtml({ task: inspected, clarify: fuClarify, esc }) : inlineDecisionCardHtml({ ...inspected, clarify: fuClarify, need: fuClarify.question }, selectedOptionIndex, esc))
+        : ''));
   const hasChoiceSel = Boolean(ownInlineDec && Number.isInteger(selectedOptionIndex) && ownInlineDec.clarify?.options?.[selectedOptionIndex]);
   const jumpDecisionHtml = srClarify ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('structured-review')?.scrollIntoView({behavior:'smooth',block:'center'})">↓ Review fields</button>` : (ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '');
   const loadNote = (loading && stale) ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`

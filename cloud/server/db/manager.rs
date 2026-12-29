@@ -656,9 +656,9 @@ pub fn resolve_decision(hive: &Hive, decision_id: i64, choice: &str) -> Result<V
         let (rtxt, rscope, fallback_sc, rat, allow_g) = (s(&data["proposed_text"]), s(&data["proposed_scope"]), s(&data["fallback_project_scope"]), s(&data["rationale"]), data["allow_global"] == true);
         let qt = if rat.trim().is_empty() { "Approved from retrospective log reflection".into() } else { format!("Retrospective reflection: {}", short(rat.trim(), 200)) };
         let (st, rid, applied_sc) = match ch.as_str() {
-            "approve" | "apply" | "add_rule" | "create" | "keep_newer" => { if rtxt.trim().is_empty() || (!allow_g && rscope.trim().is_empty()) { return Err("Missing proposed rule text or non-global scope.".into()); } let sc = rscope.trim().to_string(); ("resolved", Some(ops::add_rule(hive, rtxt.trim(), &qt, &sc)?), Some(sc)) }
+            "approve" | "apply" | "add_rule" | "create" | "keep_newer" => { if rtxt.trim().is_empty() || (!allow_g && rscope.trim().is_empty()) { return Err("Missing proposed rule text or non-global scope.".into()); } let sc = rscope.trim().to_string(); let id = ops::add_rule(hive, rtxt.trim(), &qt, &sc)?; let saved_sc = hive.db.get("select scope from rules where id=?", args!(id)).map(|r| s(&r["scope"])).unwrap_or(sc); ("resolved", Some(id), Some(saved_sc)) }
             "approve_global" => { if rtxt.trim().is_empty() || !allow_g { return Err("Global activation is not enabled for this proposed rule.".into()); } ("resolved", Some(ops::add_rule(hive, rtxt.trim(), &qt, "")?), Some(String::new())) }
-            "approve_scoped" => { let sc = if !fallback_sc.trim().is_empty() { fallback_sc.trim() } else { rscope.trim() }; if rtxt.trim().is_empty() || sc.is_empty() { return Err("Missing proposed rule text or project scope.".into()); } ("resolved", Some(ops::add_rule(hive, rtxt.trim(), &qt, sc)?), Some(sc.to_string())) }
+            "approve_scoped" => { let sc = if !fallback_sc.trim().is_empty() { fallback_sc.trim() } else { rscope.trim() }; if rtxt.trim().is_empty() || sc.is_empty() { return Err("Missing proposed rule text or project scope.".into()); } let id = ops::add_rule(hive, rtxt.trim(), &qt, sc)?; let saved_sc = hive.db.get("select scope from rules where id=?", args!(id)).map(|r| s(&r["scope"])).unwrap_or_else(|| sc.to_string()); ("resolved", Some(id), Some(saved_sc)) }
             "dismiss" | "ignore" | "keep_older" => ("dismissed", None, None),
             other => return Err(format!("Unknown choice '{other}' (use approve|approve_global|approve_scoped|dismiss|ignore).")),
         };
@@ -802,7 +802,7 @@ mod tests {
         let decs = open_decisions(&hive, ""); assert_eq!(decs.len(), 2);
         let (d_app, d_dis) = (decs.iter().find(|d| s(&d["data"]["proposed_text"]).contains("cargo check")).unwrap(), decs.iter().find(|d| s(&d["data"]["proposed_text"]).contains("smoke test")).unwrap());
         let (res_app, res_dis) = (resolve_decision(&hive, d_app["id"].as_i64().unwrap(), "approve").unwrap(), resolve_decision(&hive, d_dis["id"].as_i64().unwrap(), "dismiss").unwrap());
-        assert_eq!((s(&res_app["scope"]), s(&hive.db.get("select scope from rules where id=? and active=1", args!(res_app["rule_id"].as_i64().unwrap())).unwrap()["scope"]), res_dis["rule_id"].is_null(), hive.db.get("select count(*) as n from rules where active=1", &[]).unwrap()["n"].as_i64()), ("folder:/Users/you/demo-app".into(), "folder:/Users/you/demo-app".into(), true, Some(1)));
+        assert_eq!((s(&res_app["scope"]), s(&hive.db.get("select scope from rules where id=? and active=1", args!(res_app["rule_id"].as_i64().unwrap())).unwrap()["scope"]), res_dis["rule_id"].is_null(), hive.db.get("select count(*) as n from rules where active=1", &[]).unwrap()["n"].as_i64()), ("project:demo-app".into(), "project:demo-app".into(), true, Some(1)));
         let sum = json!({"hygiene":{},"friction_reviewed":3,"playbooks_updated":1,"scoped_rules_proposed":1,"decisions_created":1,"retrospective_cursor_ms":123_456});
         assert_eq!(format_pass_summary(&sum), "3 friction episodes reviewed, 1 playbook updated, 1 scoped rule proposed");
         record_manager_status(&hive, "idle", Some(&sum), true);

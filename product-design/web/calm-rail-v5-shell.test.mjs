@@ -889,6 +889,10 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   assert.equal(waitingBlockerLabel(ckBacked, ctx4318), 'Running: BuckyMatch Fixer');
   assert.equal(waitingBlockerLabel(ckBlocked, ctx4318), 'Waiting on iPhone fix');
   assert.equal(waitingBlockerLabel(ckBlockedId, ctx4318), 'Waiting on prerequisite');
+  const ckLegacyRawProg = { id: 4324, agent_id: 10, project: 'buckymatch', title: 'Ship build', status: 'waiting_on', mode: 'checklist', progress: 'Waiting on #4320 (overlapping writes/reads: a.rs)', updated: now - 50 };
+  const ckLegacyUnknownProg = { id: 4325, agent_id: 10, project: 'buckymatch', title: 'Ship notes', status: 'waiting_on', mode: 'checklist', progress: 'Waiting on #9999', updated: now - 40 };
+  assert.equal(waitingBlockerLabel(ckLegacyRawProg, ctx4318), 'Waiting on Deploy to TestFlight', 'legacy Waiting on #<id> progress must resolve to human-readable task title');
+  assert.equal(waitingBlockerLabel(ckLegacyUnknownProg, ctx4318), 'Waiting on prerequisite', 'legacy Waiting on #<unknown> progress must never show raw #<id>');
   assert.deepEqual(countTaskFilterBuckets([ckBacked, ckBlocked, ckBlockedId], ctx4318), { notStarted: 2, inProgress: 1, unread: 0, done: 0 });
 
   // 2. #4187: Unified Done tab floats unread to top, Mark all read only when >= 2 unread, per-row hover read toggle

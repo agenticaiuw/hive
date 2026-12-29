@@ -1395,7 +1395,7 @@ final class IdeStore: ObservableObject {
                     let title = row["task_title"] as? String ?? "", lead = "Task #\(tid) (\(title)) "
                     if e.text.hasPrefix(lead) { e.text = String(e.text.dropFirst(lead.count)) }
                     if e.text.hasPrefix("done: ") { e.text = String(e.text.dropFirst(6)); e.who = "done" }
-                    e.task = tid; e.tag = title.isEmpty ? "Task #\(tid)" : title
+                    e.task = tid; e.tag = title.isEmpty ? "Task" : title
                 }
                 out.append(e); continue
             }
