@@ -16,6 +16,15 @@ const MAX_DRAFTS: usize = 64;
 const MAX_DRAFT_CHARS: usize = 12_000;
 const MAX_INLINE_DIFF_BYTES: usize = 16 * 1024;
 const MAX_LIVE_DIFF_BYTES: usize = 120 * 1024;
+const IDLE_RESTART_GAP_MS: i64 = 15 * 60_000;
+
+/// Refreshes `started_at` when activating an idle/backlog task (`open`/`queued`/`idle`/`waiting_on`) that has zero substantive logs (<60s active) or >=15m idle gap.
+pub(crate) fn should_refresh_started_at(hive: &Hive, tid: i64, status: &str, prev_started: i64, prev_active_ms: i64, ts: i64) -> bool {
+    if prev_started <= 0 { return true; }
+    if !matches!(status, "open" | "queued" | "idle" | "waiting_on") { return false; }
+    let last_work = hive.db.get("select max(at) as last_at from log where task_id=? and who in ('tool-item','tool','command','files','agent') and text not like '%\"tool\":\"start_tasks\"%' and text not like '%\"tool\":\"add_tasks\"%'", args!(tid)).and_then(|r| r["last_at"].as_i64()).unwrap_or(0);
+    (last_work <= 0 && prev_active_ms < 60_000) || ts.saturating_sub(last_work.max(prev_started)) >= IDLE_RESTART_GAP_MS
+}
 
 fn cap_diff(mut diff: String, max_bytes: usize) -> String {
     if diff.len() <= max_bytes { return diff; }
@@ -512,10 +521,11 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
     let mut touched_checklist_agents: Vec<i64> = Vec::new();
     let mut max_cap_hint: Option<(usize, i64)> = None;
     for (tid, est) in targets {
-        let Some(row) = hive.db.get("select id, title, status, coalesce(mode,'worker') as mode, coalesce(assignee,'agent') as assignee, coalesce(agent_id,0) as agent_id, coalesce(started_at,0) as started_at, coalesce(estimated_mins,0) as estimated_mins, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else {
+        let Some(row) = hive.db.get("select id, title, status, coalesce(mode,'worker') as mode, coalesce(assignee,'agent') as assignee, coalesce(agent_id,0) as agent_id, coalesce(started_at,0) as started_at, coalesce(active_ms,0) as active_ms, coalesce(estimated_mins,0) as estimated_mins, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else {
             return Err(format!("No such task #{tid}."));
         };
-        let (aid, title, mode, assignee) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["title"]), s(&row["mode"]), s(&row["assignee"]));
+        let (aid, title, cur_st, mode, assignee) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["title"]), s(&row["status"]), s(&row["mode"]), s(&row["assignee"]));
+        let (prev_started, prev_active_ms) = (row["started_at"].as_i64().unwrap_or(0), row["active_ms"].as_i64().unwrap_or(0));
         if assignee != "owner" {
             let unmet = hive.unresolved_deps(&hive.task_deps(&row));
             if !unmet.is_empty() {
@@ -541,21 +551,23 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
             kept_ids.insert(tid);
         }
         let is_owner_or_bound = assignee == "owner" || aid > 0;
+        let refresh_start = !matches!(cur_st.as_str(), "done" | "dropped") && (is_owner_or_bound || cur_st != "queued") && should_refresh_started_at(hive, tid, &cur_st, prev_started, prev_active_ms, ts);
+        let ref_i = i64::from(refresh_start);
         let sql = if is_owner_or_bound {
-            "update tasks set status=case when status in ('open','idle','waiting_on','needs','queued') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, phase_changed_at=case when status in ('open','idle','waiting_on','needs','queued') then ? else phase_changed_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
+            "update tasks set status=case when status in ('open','idle','waiting_on','needs','queued') then 'working' else status end, started_at=case when ?1=1 then ?2 else started_at end, active_ms=case when ?1=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 then 0 else human_wait_ms end, phase_changed_at=case when status in ('open','idle','waiting_on','needs','queued') then ?2 else phase_changed_at end, estimated_mins=case when ?3>0 then ?3 else estimated_mins end, updated=case when status in ('done','dropped') then updated else ?2 end where id=?4"
         } else {
-            "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, phase_changed_at=case when status in ('open','idle','waiting_on','needs') then ? else phase_changed_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
+            "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when ?1=1 then ?2 else started_at end, active_ms=case when ?1=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 then 0 else human_wait_ms end, phase_changed_at=case when status in ('open','idle','waiting_on','needs') then ?2 else phase_changed_at end, estimated_mins=case when ?3>0 then ?3 else estimated_mins end, updated=case when status in ('done','dropped') then updated else ?2 end where id=?4"
         };
-        hive.db.run(sql, args!(ts, ts, est, est, ts, tid));
+        hive.db.run(sql, args!(ref_i, ts, est, tid));
         if mode == "checklist" && aid > 0 && !title.trim().is_empty() {
             hive.db.run("update tasks set progress=?, updated=? where agent_id=? and coalesce(mode,'worker')!='checklist' and status='working'", args!(format!("Working on {}", short(title.trim(), 180)), ts, aid));
             hive.db.run("update agents set task_id=?1, updated=?2 where id=?3 and exists (select 1 from tasks t where t.id=agents.task_id and coalesce(t.mode,'worker')='checklist' and t.status='done')", args!(tid, ts, aid));
         }
         if !is_owner_or_bound { let _ = hive.start_now(tid); }
-        let eff_started = row["started_at"].as_i64().filter(|&v| v > 0).unwrap_or(ts);
+        let eff_started = if refresh_start { ts } else { prev_started.max(0) };
         let eff_est = if est > 0 { est } else { row["estimated_mins"].as_i64().unwrap_or(0) };
         let elapsed_mins = (ts - eff_started).max(0) / 60_000;
-        let eff_st = if matches!(s(&row["status"]).as_str(), "done" | "dropped") { s(&row["status"]) } else { "working".into() };
+        let eff_st = if matches!(cur_st.as_str(), "done" | "dropped") { cur_st } else { "working".into() };
         started.push(json!({"id": tid, "title": title, "status": eff_st, "started_at": eff_started, "estimated_mins": eff_est, "elapsed_mins": elapsed_mins}));
     }
     let demoted_to_open: Vec<i64> = touched_checklist_agents.into_iter().flat_map(|aid| hive.demote_excess_working_checklists(aid, &kept_ids, ts)).collect();
@@ -1050,5 +1062,47 @@ mod tests {
         let r304 = api::handle(&hive, Req { method: "GET".into(), path: format!("/api/tasks/{tid}/outcome"), query: Default::default(), headers: [("authorization".into(), format!("Bearer {tok}")), ("if-none-match".into(), etag)].into(), body: vec![], peer: "127.0.0.1".into() });
         assert_eq!((r304.status, r304.body.len()), (304, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_tasks_and_subagent_claim_refresh_stale_open_started_at_without_resetting_working_or_needs() {
+        use crate::{api, http::Req};
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "p".into(), String::new());
+        let ts = now();
+        let stale_ts = ts - 224 * 60_000; // 3h 44m earlier
+        let tok = "tok-5241-start";
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(api::hash(tok), "test", ts));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','external','antigravity:s-5241','working',?,?)", args!(ts, ts));
+        let head = hive.db.run("insert into tasks(project,title,quote,status,agent_id,mode,at,updated) values('hive','Lead','q','working',?,'external',?,?)", args!(aid, stale_ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(head, aid));
+
+        // 1. Open task stamped 3h 44m ago with zero substantive logs -> start_tasks refreshes started_at to ~ts (elapsed=0m, active_ms=0).
+        let t_open_clean = hive.db.run("insert into tasks(project,title,quote,status,agent_id,mode,at,started_at,active_ms,phase_changed_at,updated) values('hive','Backlog UI','q','open',?,'checklist',?,?,990,?,?)", args!(aid, stale_ts, stale_ts, stale_ts + 990, stale_ts + 990));
+        hive.log(aid, t_open_clean, 0, "tool-item", &json!({"tool":"start_tasks","status":"completed"}).to_string());
+        let r1 = start_tasks_batch(&hive, &json!({"task": t_open_clean})).unwrap();
+        let s1 = r1["started"][0]["started_at"].as_i64().unwrap();
+        assert!(s1 >= ts && r1["started"][0]["elapsed_mins"].as_i64() == Some(0), "stale open task must refresh started_at: {r1}");
+        assert_eq!(hive.db.get("select active_ms from tasks where id=?", args!(t_open_clean)).unwrap()["active_ms"].as_i64(), Some(0));
+
+        // 2. Open task with a 2h-old stray log (>15m idle gap) -> start_tasks refreshes started_at to ~ts.
+        let t_open_gap = hive.db.run("insert into tasks(project,title,quote,status,agent_id,mode,at,started_at,active_ms,phase_changed_at,updated) values('hive','Idle gap','q','open',?,'checklist',?,?,120000,?,?)", args!(aid, stale_ts, stale_ts, stale_ts + 120_000, stale_ts + 120_000));
+        hive.log(aid, t_open_gap, 0, "agent", "Initial brief glance 3h ago");
+        hive.db.run("update log set at=? where task_id=?", args!(ts - 120 * 60_000, t_open_gap));
+        let r2 = start_tasks_batch(&hive, &json!({"task": t_open_gap})).unwrap();
+        assert!(r2["started"][0]["started_at"].as_i64().unwrap() >= ts, "open task with >15m idle gap must refresh started_at: {r2}");
+
+        // 3. Needs task paused for owner clarification AND already-working task MUST preserve original started_at.
+        let t_needs = hive.db.run("insert into tasks(project,title,quote,status,agent_id,mode,at,started_at,phase_changed_at,updated) values('hive','Needs wait','q','needs',?,'checklist',?,?,?,?)", args!(aid, stale_ts, stale_ts, ts - 60_000, ts - 60_000));
+        let r3 = start_tasks_batch(&hive, &json!({"task": t_needs})).unwrap();
+        assert_eq!(r3["started"][0]["started_at"].as_i64(), Some(stale_ts), "needs task must preserve started_at");
+        let r3b = start_tasks_batch(&hive, &json!({"task": t_needs})).unwrap();
+        assert_eq!(r3b["started"][0]["started_at"].as_i64(), Some(stale_ts), "working task must preserve started_at");
+
+        // 4. Delegated external subagent claiming an open task via POST /api/tasks/{tid}/progress refreshes stale started_at!
+        let t_sub = hive.db.run("insert into tasks(project,title,quote,status,agent_id,mode,at,started_at,active_ms,phase_changed_at,updated) values('hive','Subagent task','q','open',?,'checklist',?,?,500,?,?)", args!(aid, stale_ts, stale_ts, stale_ts + 500, stale_ts + 500));
+        let sub_req = Req { method: "POST".into(), path: format!("/api/tasks/{t_sub}/progress"), query: Default::default(), headers: [("authorization".into(), format!("Bearer {tok}")), ("content-type".into(), "application/json".into())].into(), body: serde_json::to_vec(&json!({"who":"subagent","text":json!({"id":"sub-4824","name":"Svelte Builder","status":"working","summary":"Starting build"}).to_string()})).unwrap(), peer: "127.0.0.1".into() };
+        assert_eq!(api::handle(&hive, sub_req).status, 200);
+        let sub_row = hive.db.get("select status, started_at, active_ms from tasks where id=?", args!(t_sub)).unwrap();
+        assert!(s(&sub_row["status"]) == "working" && sub_row["started_at"].as_i64().unwrap() >= ts && sub_row["active_ms"].as_i64() == Some(0), "subagent claim must refresh stale open started_at: {sub_row}");
     }
 }

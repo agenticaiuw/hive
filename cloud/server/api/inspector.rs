@@ -51,7 +51,9 @@ pub(super) fn normalize_outcome_steps(steps: &[Value]) -> Vec<Value> {
         if !s(&st["diff"]).is_empty() { item["diff"] = st["diff"].clone(); }
         if let Some(d) = pv_ref["duration_ms"].as_i64().filter(|&n| n > 0) { item["duration_ms"] = json!(d); }
         if st["subagent_task_id"].as_i64().unwrap_or(0) > 0 { item["subagent_id"] = json!(format!("task-{}", st["subagent_task_id"])); }
+        else if !s(&pv_ref["subagent_id"]).is_empty() { item["subagent_id"] = pv_ref["subagent_id"].clone(); }
         if !s(&st["subagent_name"]).is_empty() { item["subagent_name"] = st["subagent_name"].clone(); }
+        else if !s(&pv_ref["subagent_name"]).is_empty() { item["subagent_name"] = pv_ref["subagent_name"].clone(); }
         out.push(item);
     }
     out

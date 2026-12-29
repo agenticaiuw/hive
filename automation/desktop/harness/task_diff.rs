@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 const MAX_DIFF_BYTES: usize = 40_000;
+const MAX_UNTRACKED_FILE_BYTES: u64 = 1_048_576;
 const FALLBACK_SMALL_DIFF_BYTES: usize = 12_000;
 const FALLBACK_MAX_DIRTY_FILES: usize = 3;
 const TRUNC_SUFFIX: &str = "\n... (diff truncated to 40 KB)";
@@ -14,6 +15,68 @@ const FILE_EXTS: &[&str] = &[".swift", ".rs", ".js", ".mjs", ".cjs", ".ts", ".ts
 fn git_out(dir: &str, args: &[&str]) -> Option<String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn untracked_file_diff(top: &str, rel: &str) -> Option<String> {
+    let rel_clean = rel.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_string();
+    let full = Path::new(top).join(&rel_clean);
+    let meta = (!rel_clean.is_empty()).then(|| std::fs::metadata(&full).ok()).flatten()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_UNTRACKED_FILE_BYTES { return None; }
+    let mut buf = [0u8; 8192];
+    let n = std::io::Read::read(&mut std::fs::File::open(&full).ok()?, &mut buf).unwrap_or(0);
+    if n == 0 || buf[..n].contains(&0) { return None; }
+    let out = Command::new("git").arg("-C").arg(top).args(["-c", "core.quotepath=false", "diff", "--no-index", "--unified=3", "--", "/dev/null", &rel_clean]).output().ok()?;
+    if !matches!(out.status.code(), Some(0 | 1)) || out.stdout.is_empty() { return None; }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    if raw.trim().is_empty() || (raw.contains("Binary files ") && !raw.contains("\n@@ ")) { return None; }
+    let (mut lines, mut saw_git, mut saw_plus) = (Vec::new(), false, false);
+    for l in raw.lines() {
+        if !saw_git && l.starts_with("diff --git ") { lines.push(format!("diff --git a/{rel_clean} b/{rel_clean}")); saw_git = true; }
+        else if l.starts_with("--- ") { lines.push("--- /dev/null".into()); }
+        else if !saw_plus && l.starts_with("+++ ") { lines.push(format!("+++ b/{rel_clean}")); saw_plus = true; }
+        else { lines.push(l.to_string()); }
+    }
+    if !saw_git { lines.insert(0, format!("diff --git a/{rel_clean} b/{rel_clean}")); }
+    let mut joined = lines.join("\n");
+    if !joined.ends_with('\n') { joined.push('\n'); }
+    Some(joined)
+}
+
+fn split_diff_sections(raw: &str) -> Vec<String> {
+    let mut secs: Vec<Vec<&str>> = Vec::new();
+    for line in raw.lines() { if line.starts_with("diff --git ") || secs.is_empty() { secs.push(vec![line]); } else { secs.last_mut().unwrap().push(line); } }
+    secs.into_iter().filter_map(|s| { let mut t = s.join("\n"); (!t.trim().is_empty()).then(|| { if !t.ends_with('\n') { t.push('\n'); } t }) }).collect()
+}
+
+fn trim_section_to_budget(sec: &str, max_bytes: usize) -> String {
+    if sec.len() <= max_bytes { return sec.to_string(); }
+    let (add, rem) = sec.lines().fold((0usize, 0usize), |(a, r), l| (a + usize::from(l.starts_with('+') && !l.starts_with("+++")), r + usize::from(l.starts_with('-') && !l.starts_with("---"))));
+    let (note, mut out, mut saw_chg) = (format!("... (file diff truncated: +{add}/-{rem} lines total)\n"), String::new(), false);
+    let body_cap = max_bytes.saturating_sub(note.len());
+    for l in sec.lines() {
+        let is_hdr = ["diff --git ", "new file mode ", "deleted file mode ", "index ", "--- ", "+++ ", "@@ "].iter().any(|p| l.starts_with(p));
+        let is_chg = (l.starts_with('+') && !l.starts_with("+++")) || (l.starts_with('-') && !l.starts_with("---"));
+        if !is_hdr && out.len() + l.len() + 1 > body_cap {
+            if !saw_chg && is_chg { let mut k = body_cap.saturating_sub(out.len()).max(2).min(l.len()); while k > 1 && !l.is_char_boundary(k) { k -= 1; } out.push_str(&l[..k]); out.push('\n'); }
+            break;
+        }
+        out.push_str(l); out.push('\n'); if is_chg { saw_chg = true; }
+    }
+    out.push_str(&note); out
+}
+
+fn assemble_budgeted_diff(sections: Vec<String>) -> String {
+    if sections.is_empty() { return String::new(); }
+    if sections.len() == 1 || sections.iter().map(String::len).sum::<usize>() <= MAX_DIFF_BYTES { return truncate_diff(sections.concat()); }
+    let (mut kept, mut rem_b, mut rem_n) = (vec![false; sections.len()], MAX_DIFF_BYTES.saturating_sub(TRUNC_SUFFIX.len()), sections.len());
+    while rem_n > 0 {
+        let (share, mut chg) = (rem_b / rem_n, false);
+        for (i, s) in sections.iter().enumerate() { if !kept[i] && s.len() <= share { kept[i] = true; rem_b = rem_b.saturating_sub(s.len()); rem_n -= 1; chg = true; } }
+        if !chg { break; }
+    }
+    let share = if rem_n > 0 { (rem_b / rem_n).max(220) } else { rem_b };
+    let out: String = sections.iter().enumerate().map(|(i, s)| if kept[i] { s.clone() } else { trim_section_to_budget(s, share) }).collect();
+    if out.len() <= MAX_DIFF_BYTES { out } else { truncate_diff(out) }
 }
 
 fn is_excluded_lock(path: &str, outcome: &str) -> bool {
@@ -184,32 +247,33 @@ pub fn capture_task_diff_scoped(folder: &str, _task_id: i64, outcome: &str, touc
         if out.len() >= MAX_DIFF_BYTES { break; }
     }
     if out.trim().is_empty() {
-        let dirty_files: Vec<String> = git_out(&top, &["diff", "--name-only", "HEAD"])
-            .map(|s| s.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect())
-            .unwrap_or_default();
+        let parse_paths = |raw: Option<String>| -> Vec<String> { raw.map(|s| s.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect()).unwrap_or_default() };
+        let tracked_dirty = parse_paths(git_out(&top, &["-c", "core.quotepath=false", "diff", "--name-only", "HEAD"]).or_else(|| Some(format!("{}\n{}", git_out(&top, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]).unwrap_or_default(), git_out(&top, &["-c", "core.quotepath=false", "diff", "--name-only"]).unwrap_or_default()))));
+        let untracked = parse_paths(git_out(&top, &["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"]));
+        let untracked_set: HashSet<String> = untracked.iter().cloned().collect();
+        let (mut dirty_files, mut seen_dirty) = (Vec::with_capacity(tracked_dirty.len() + untracked.len()), HashSet::new());
+        for f in tracked_dirty.into_iter().chain(untracked) { if seen_dirty.insert(f.clone()) { dirty_files.push(f); } }
         if !dirty_files.is_empty() {
             let dirty_set: HashSet<&str> = dirty_files.iter().map(String::as_str).collect();
             let mentioned_dirty = resolve_mentioned_files(&dirty_files, &hints, &top, folder);
             let mut touched_dirty = Vec::new();
-            for f in touched_files {
-                let rel = normalize_repo_rel(f, &top, folder);
-                if !rel.is_empty() && dirty_set.contains(rel.as_str()) && !touched_dirty.contains(&rel) { touched_dirty.push(rel); }
-            }
-            let (chosen, require_small) = if !mentioned_dirty.is_empty() {
-                (mentioned_dirty, false)
-            } else if !touched_dirty.is_empty() && (hints.is_empty() || touched_from_subagent) {
-                (touched_dirty, false)
-            } else if touched_files.is_empty() && hints.is_empty() && dirty_files.len() <= FALLBACK_MAX_DIRTY_FILES {
-                (dirty_files, true)
-            } else {
-                (Vec::new(), false)
-            };
+            for f in touched_files { let rel = normalize_repo_rel(f, &top, folder); if !rel.is_empty() && dirty_set.contains(rel.as_str()) && !touched_dirty.contains(&rel) { touched_dirty.push(rel); } }
+            let (chosen, require_small) = if !mentioned_dirty.is_empty() && touched_from_subagent && !touched_dirty.is_empty() {
+                let mut m = mentioned_dirty; for f in touched_dirty { if !m.contains(&f) { m.push(f); } } (m, false)
+            } else if !mentioned_dirty.is_empty() { (mentioned_dirty, false) }
+            else if !touched_dirty.is_empty() && (hints.is_empty() || touched_from_subagent) { (touched_dirty, false) }
+            else if touched_files.is_empty() && hints.is_empty() && dirty_files.len() <= FALLBACK_MAX_DIRTY_FILES { (dirty_files, true) }
+            else { (Vec::new(), false) };
             if !chosen.is_empty() {
-                let mut args = vec!["diff", "--unified=3", "HEAD", "--"];
-                args.extend(chosen.iter().map(String::as_str));
-                if let Some(d) = git_out(&top, &args).filter(|d| !d.trim().is_empty()) {
-                    if !require_small || d.len() <= FALLBACK_SMALL_DIFF_BYTES { out = d; }
+                let (chosen_untracked, chosen_tracked): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|f| untracked_set.contains(f));
+                let mut sections = Vec::new();
+                if !chosen_tracked.is_empty() {
+                    let mut args = vec!["diff", "--unified=3", "HEAD", "--"]; args.extend(chosen_tracked.iter().map(String::as_str));
+                    let d = git_out(&top, &args).filter(|d| !d.trim().is_empty()).or_else(|| { let mut ca = vec!["diff", "--cached", "--unified=3", "--"]; ca.extend(chosen_tracked.iter().map(String::as_str)); git_out(&top, &ca).filter(|d| !d.trim().is_empty()) });
+                    if let Some(d) = d { sections.extend(split_diff_sections(&d)); }
                 }
+                for rel in &chosen_untracked { if let Some(ud) = untracked_file_diff(&top, rel) { sections.push(ud); } }
+                if !sections.is_empty() && (!require_small || sections.iter().map(String::len).sum::<usize>() <= FALLBACK_SMALL_DIFF_BYTES) { out = assemble_budgeted_diff(sections); }
             }
         }
     }
@@ -333,6 +397,64 @@ mod tests {
         std::fs::write(dir.join("src/tests.rs"), "pub fn t() -> i32 { 3 }\n").unwrap();
         let d_unrelated = capture_task_diff_scoped(&dir.to_string_lossy(), 103, "Reviewed `src/nonexistent_other.rs`.", &[dir.join("src/tests.rs").to_string_lossy().into()], false);
         assert_eq!(d_unrelated, "", "unrelated parent dirty file must not attach when hints didn't match: {d_unrelated}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untracked_created_files_capture_unified_diffs_skip_binaries_and_keep_all_multifile_headers() {
+        let dir = std::env::temp_dir().join(format!("hive-tdiff-untracked-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app/src/components")).unwrap();
+        git(&dir, &["init", "-q"]); git(&dir, &["config", "user.email", "t@t"]); git(&dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("README.md"), "# Demo\n").unwrap();
+        git(&dir, &["add", "."]); git(&dir, &["commit", "-qm", "init"]);
+
+        // 1. Brand-new untracked files matched via outcome hints AND via touched_files (+ binary & lockfile skipped).
+        let f_app = dir.join("app/src/App.svelte");
+        let f_util = dir.join("app/src/diff.ts");
+        let f_bin = dir.join("app/src/logo.png");
+        let f_lock = dir.join("package-lock.json");
+        std::fs::write(&f_app, "<script>export let count = 1;</script>\n<main>{count}</main>\n").unwrap();
+        std::fs::write(&f_util, "export const sum = (a: number, b: number) => a + b;\n").unwrap();
+        std::fs::write(&f_bin, b"\x89PNG\r\n\x1a\n\x00\x00\x00IHDR").unwrap();
+        std::fs::write(&f_lock, "{\"lockfileVersion\":3}\n").unwrap();
+
+        let by_hint = capture_task_diff(&dir.to_string_lossy(), 4824, "Created `app/src/App.svelte` cleanly.", &[]);
+        assert!(by_hint.contains("diff --git a/app/src/App.svelte b/app/src/App.svelte"), "got: {by_hint}");
+        assert!(by_hint.contains("--- /dev/null") && by_hint.contains("+++ b/app/src/App.svelte") && by_hint.contains("+<main>{count}</main>"));
+        assert!(!by_hint.contains("diff.ts") && !by_hint.contains("logo.png") && !by_hint.contains("package-lock.json"));
+
+        let by_touched = capture_task_diff_scoped(
+            &dir.to_string_lossy(), 4824, "Built frontend shell.",
+            &[f_app.to_string_lossy().into(), f_util.to_string_lossy().into(), f_bin.to_string_lossy().into(), f_lock.to_string_lossy().into()],
+            true,
+        );
+        assert!(by_touched.contains("diff --git a/app/src/App.svelte b/app/src/App.svelte") && by_touched.contains("diff --git a/app/src/diff.ts b/app/src/diff.ts"));
+        assert!(by_touched.contains("+export const sum") && !by_touched.contains("logo.png") && !by_touched.contains("package-lock.json"));
+
+        // Subagent partial mention + full touched_files merges both so created files aren't dropped!
+        let merged = capture_task_diff_scoped(
+            &dir.to_string_lossy(), 4824, "Created `App.svelte` and helper modules.",
+            &[f_app.to_string_lossy().into(), f_util.to_string_lossy().into()],
+            true,
+        );
+        assert!(merged.contains("diff --git a/app/src/App.svelte b/app/src/App.svelte") && merged.contains("diff --git a/app/src/diff.ts b/app/src/diff.ts"));
+
+        // 2. 28 brand-new files totaling >60 KB stay <= MAX_DIFF_BYTES and keep headers + `+` lines for EVERY file!
+        let mut many = Vec::new();
+        for i in 0..28 {
+            let p = dir.join(format!("app/src/components/Widget{i:02}.svelte"));
+            let body: String = (0..55).map(|ln| format!("export const w{i:02}_line_{ln:02} = 'widget-payload-{i:02}-{ln:02}';\n")).collect();
+            std::fs::write(&p, body).unwrap();
+            many.push(p.to_string_lossy().into_owned());
+        }
+        let multi = capture_task_diff_scoped(&dir.to_string_lossy(), 4824, "Created 28 Svelte components.", &many, true);
+        assert!(multi.len() <= MAX_DIFF_BYTES, "len={} exceeded {MAX_DIFF_BYTES}", multi.len());
+        for i in 0..28 {
+            let hdr = format!("diff --git a/app/src/components/Widget{i:02}.svelte b/app/src/components/Widget{i:02}.svelte");
+            assert!(multi.contains(&hdr), "missing header {hdr} in multi-file diff");
+            assert!(multi.contains(&format!("+export const w{i:02}_line_00")), "missing + line for Widget{i:02}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

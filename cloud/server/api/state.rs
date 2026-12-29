@@ -1353,8 +1353,8 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
 
 pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
     if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
-    let Some(row) = hive.db.get("select agent_id, status, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
-    let (aid, cur_st, is_settled, has_out, cur_prog, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), matches!(s(&row["status"]).as_str(), "done" | "needs" | "dropped"), !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), now());
+    let Some(row) = hive.db.get("select agent_id, status, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress, coalesce(started_at,0) as started_at, coalesce(active_ms,0) as active_ms from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
+    let (aid, cur_st, is_settled, has_out, cur_prog, prev_started, prev_active_ms, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), matches!(s(&row["status"]).as_str(), "done" | "needs" | "dropped"), !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), row["started_at"].as_i64().unwrap_or(0), row["active_ms"].as_i64().unwrap_or(0), now());
     let (who, txt, prog, mut new_prog, mut reopen_sub) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]), None::<String>, false);
     if who == "subagent" {
         let sv = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({})); let (sid, sst, mut snm, ssum, mut updated) = (s(&sv["id"]), s(&sv["status"]), s(&sv["name"]), s(&sv["summary"]), false);
@@ -1376,7 +1376,9 @@ pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
     }
     // Never bump `updated` (or overwrite progress) on already-settled (`done`/`needs`/`dropped`) tasks from background heartbeats or log-only posts; only explicit `resume: true` transitions `needs` -> `working`.
     if !is_settled && (b["log_only"] != true || reopen_sub || new_prog.is_some()) {
-        if let Some(p) = new_prog { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), p, ts, ts, tid)); } else { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), ts, ts, tid)); }
+        let refresh_start = prev_started <= 0 || (reopen_sub && crate::db::catchup_view::should_refresh_started_at(hive, tid, &cur_st, prev_started, prev_active_ms, ts));
+        if let Some(p) = new_prog { hive.db.run("update tasks set status=case when ?1=1 then 'working' else status end, progress=?2, started_at=case when ?3=1 then ?4 else started_at end, active_ms=case when ?1=1 and ?3=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 and ?3=1 then 0 else human_wait_ms end, phase_changed_at=case when ?1=1 then ?4 else phase_changed_at end, updated=?4 where id=?5", args!(i64::from(reopen_sub), p, i64::from(refresh_start), ts, tid)); }
+        else { hive.db.run("update tasks set status=case when ?1=1 then 'working' else status end, started_at=case when ?2=1 then ?3 else started_at end, active_ms=case when ?1=1 and ?2=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 and ?2=1 then 0 else human_wait_ms end, phase_changed_at=case when ?1=1 then ?3 else phase_changed_at end, updated=?3 where id=?4", args!(i64::from(reopen_sub), i64::from(refresh_start), ts, tid)); }
     }
     if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, updated=? where id=? and status='needs'", args!(now(), tid)); }
     if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
