@@ -87,6 +87,7 @@ pub(crate) struct TokenCache {
 pub(crate) type RuleRefsPair = (HashMap<i64, Vec<Value>>, Vec<Value>);
 type RuleRefsKey = (String, String, u128, u64);
 type UiElementsCache = HashMap<String, (String, String, HashMap<i64, (String, String)>)>;
+type DiskModelCatalog = (i64, Vec<String>, HashMap<String, Vec<String>>);
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct CoordinatorMeta { pub(crate) kind: String, pub(crate) watcher_only: bool, pub(crate) aliases: HashSet<String> }
@@ -114,7 +115,9 @@ pub struct Hive {
     pub(crate) mcp: Mutex<HashMap<String, (i64, u64)>>,
     pub(crate) runner_epoch: Mutex<HashMap<i64, u64>>,
     pub moved_to: Mutex<Option<String>>,
-    model_cache: Mutex<HashMap<String, ModelCatalog>>,
+    model_cache: Arc<Mutex<HashMap<String, ModelCatalog>>>,
+    catalog_refreshing: Arc<Mutex<HashSet<String>>>,
+    catalog_disk_lock: Arc<Mutex<()>>,
     pub(super) call_loops: Mutex<HashMap<i64, Vec<(String, bool)>>>,
     pub(super) ui_elements: Mutex<UiElementsCache>,
     pub(super) agent_tabs: Mutex<HashMap<i64, Vec<browser_tabs::TrackedAgentTab>>>,
@@ -234,7 +237,9 @@ impl Hive {
             mcp: Mutex::new(HashMap::new()),
             runner_epoch: Mutex::new(HashMap::new()),
             moved_to: Mutex::new(None),
-            model_cache: Mutex::new(HashMap::new()),
+            model_cache: Arc::new(Mutex::new(HashMap::new())),
+            catalog_refreshing: Arc::new(Mutex::new(HashSet::new())),
+            catalog_disk_lock: Arc::new(Mutex::new(())),
             call_loops: Mutex::new(HashMap::new()),
             ui_elements: Mutex::new(HashMap::new()),
             agent_tabs: Mutex::new(HashMap::new()),
@@ -309,108 +314,140 @@ impl Hive {
             && self.local.is_empty()
     }
 
-    fn probe_cli_help_efforts(&self, provider: &str) -> Vec<String> {
-        if self.is_stub() { return vec![]; }
-        let Some(bin) = crate::setup::find_bin(&self.state, provider) else { return vec![] };
-        if cfg!(test) && !bin.starts_with(&self.state) { return vec![]; }
-        let Ok(out) = Command::new(bin).arg("--help").env("BROWSER", "/usr/bin/false").envs(crate::setup::engine_env(&self.state, provider)).output() else { return vec![] };
+    fn probe_cli_help_efforts_in(state: &Path, is_stub: bool, provider: &str) -> Vec<String> {
+        if is_stub { return vec![]; }
+        let Some(bin) = crate::setup::find_bin(state, provider) else { return vec![] };
+        if cfg!(test) && !bin.starts_with(state) { return vec![]; }
+        let Ok(out) = Command::new(bin).arg("--help").env("BROWSER", "/usr/bin/false").envs(crate::setup::engine_env(state, provider)).output() else { return vec![] };
         parse_help_efforts(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
     // Read the same profile the subprocess uses, including on Windows.
-    fn provider_dir(&self, provider: &str, variable: &str) -> PathBuf {
-        if self.is_stub() || cfg!(test) {
-            return self.state.join(provider);
+    fn provider_dir_in(state: &Path, is_stub: bool, provider: &str, variable: &str) -> PathBuf {
+        if is_stub || cfg!(test) {
+            return state.join(provider);
         }
-        crate::setup::engine_env(&self.state, provider).into_iter()
+        crate::setup::engine_env(state, provider).into_iter()
             .find(|(key, _)| key == variable).map(|(_, value)| PathBuf::from(value))
             .or_else(|| std::env::var_os(variable).filter(|v| !v.is_empty()).map(PathBuf::from))
             .unwrap_or_else(|| crate::setup::home().join(format!(".{provider}")))
     }
 
-    pub(crate) fn invalidate_model_catalog(&self, provider: &str) {
-        self.model_cache.lock().unwrap().remove(provider);
+    fn read_disk_catalog(state: &Path, provider: &str) -> Option<DiskModelCatalog> {
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(state.join("provider-catalog-cache.json")).ok()?).ok()?;
+        let e = root.get(provider)?;
+        let models: Vec<String> = e["models"].as_array()?.iter().filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from)).collect();
+        if models.is_empty() { return None; }
+        let effs = e["efforts"].as_object().into_iter().flatten().filter_map(|(k, v)| {
+            let vals: Vec<String> = v.as_array()?.iter().filter_map(|x| x.as_str().filter(|s| !s.is_empty()).map(String::from)).collect();
+            (!vals.is_empty()).then(|| (k.clone(), vals))
+        }).collect();
+        Some((e["updated_ms"].as_i64().unwrap_or(0), models, effs))
     }
 
-    fn load_provider_catalog(&self, provider: &str) -> (Vec<String>, HashMap<String, Vec<String>>) {
-        if let Some((at, list, effs)) = self.model_cache.lock().unwrap().get(provider) {
-            if at.elapsed() < MODEL_CACHE_TTL { return (list.clone(), effs.clone()); }
+    fn update_disk_catalog(state: &Path, lock: &Mutex<()>, provider: &str, entry: Option<(&[String], &HashMap<String, Vec<String>>)>) {
+        let _g = lock.lock().unwrap();
+        let path = state.join("provider-catalog-cache.json");
+        let mut root: Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        match entry {
+            Some((m, e)) if !m.is_empty() => root[provider] = json!({"updated_ms": now(), "models": m, "efforts": e}),
+            None if root.as_object_mut().is_some_and(|m| m.remove(provider).is_some()) => {}
+            _ => return,
         }
+        let tmp = state.join(format!("provider-catalog-cache.{}.tmp", crate::api::random(8)));
+        if std::fs::write(&tmp, root.to_string()).is_ok() && std::fs::rename(&tmp, &path).is_err() { let _ = std::fs::remove_file(&tmp); }
+    }
+
+    fn probe_provider_catalog_live(state: &Path, is_stub: bool, provider: &str) -> (Vec<String>, HashMap<String, Vec<String>>) {
         let (mut out, mut effs): (Vec<String>, HashMap<String, Vec<String>>) = (Vec::new(), HashMap::new());
         match provider {
             "antigravity" => {
-                if !self.is_stub() {
-                    if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
-                        let env = crate::setup::engine_env(&self.state, "antigravity");
-                        let signed_in = cfg!(test)
-                            || Command::new(&bin).args(["login", "--status"]).envs(env.iter().map(|(k, v)| (k, v))).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-                        if signed_in && (!cfg!(test) || bin.starts_with(&self.state)) {
-                            out = discover_agy_models(Command::new(&bin).envs(env));
-                        }
+                if !is_stub {
+                    if let Some(bin) = crate::setup::find_bin(state, "antigravity") {
+                        let env = crate::setup::engine_env(state, "antigravity");
+                        let signed_in = cfg!(test) || Command::new(&bin).args(["login", "--status"]).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                        if signed_in && (!cfg!(test) || bin.starts_with(state)) { out = discover_agy_models(Command::new(&bin).envs(env)); }
                     }
                 }
-                let cli_eff = self.probe_cli_help_efforts("antigravity");
+                let cli_eff = Self::probe_cli_help_efforts_in(state, is_stub, "antigravity");
                 if !cli_eff.is_empty() { effs.insert("*".into(), cli_eff); }
             }
             "codex" => {
-                let cache = self.provider_dir(provider, "CODEX_HOME").join("models_cache.json");
-                if let Ok(text) = std::fs::read_to_string(cache) {
-                    out = parse_codex_models(&text);
-                    effs = parse_codex_model_efforts(&text);
+                if let Ok(text) = std::fs::read_to_string(Self::provider_dir_in(state, is_stub, provider, "CODEX_HOME").join("models_cache.json")) {
+                    out = parse_codex_models(&text); effs = parse_codex_model_efforts(&text);
                 }
-                let mut union: Vec<String> = effs.values().flatten().cloned().collect();
-                sort_efforts(&mut union);
-                if union.is_empty() { union = self.probe_cli_help_efforts("codex"); }
+                let mut union: Vec<String> = effs.values().flatten().cloned().collect(); sort_efforts(&mut union);
+                if union.is_empty() { union = Self::probe_cli_help_efforts_in(state, is_stub, "codex"); }
                 if !union.is_empty() { effs.insert("*".into(), union); }
             }
             "claude" => {
-                let settings = self.provider_dir(provider, "CLAUDE_CONFIG_DIR").join("settings.json");
-                if let Some(v) = std::fs::read_to_string(settings).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-                    if let Some(model) = v["model"].as_str() { push_unique(&mut out, model.trim()); }
-                    for model in v["availableModels"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        push_unique(&mut out, model.trim());
-                    }
+                if let Some(v) = std::fs::read_to_string(Self::provider_dir_in(state, is_stub, provider, "CLAUDE_CONFIG_DIR").join("settings.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                    if let Some(m) = v["model"].as_str() { push_unique(&mut out, m.trim()); }
+                    for m in v["availableModels"].as_array().into_iter().flatten().filter_map(Value::as_str) { push_unique(&mut out, m.trim()); }
                 }
-                let cli_eff = self.probe_cli_help_efforts("claude");
+                let cli_eff = Self::probe_cli_help_efforts_in(state, is_stub, "claude");
                 if !cli_eff.is_empty() { effs.insert("*".into(), cli_eff); }
             }
             _ => {}
         }
-        // A live catalog takes precedence over offline fixtures. Claude's
-        // portable alias follows the installed CLI's recommended Sonnet release.
-        if self.is_stub() {
-            for m in static_raw_models(provider) { push_unique(&mut out, m); }
-        } else if out.is_empty() {
-            match provider {
-                "codex" => out.push(PLANNER_MODEL.0.into()),
-                "claude" => out.push("sonnet".into()),
-                _ => {}
-            }
-        }
-        self.cache_provider_catalog(provider, out, effs)
+        if is_stub { for m in static_raw_models(provider) { push_unique(&mut out, m); } }
+        else if out.is_empty() { match provider { "codex" => out.push(PLANNER_MODEL.0.into()), "claude" => out.push("sonnet".into()), _ => {} } }
+        (out, effs)
     }
 
-    fn cache_provider_catalog(&self, provider: &str, out: Vec<String>, mut effs: HashMap<String, Vec<String>>) -> (Vec<String>, HashMap<String, Vec<String>>) {
+    fn normalize_and_cache_catalog(cache: &Mutex<HashMap<String, ModelCatalog>>, provider: &str, out: Vec<String>, mut effs: HashMap<String, Vec<String>>) -> (Vec<String>, HashMap<String, Vec<String>>) {
         if provider == "antigravity" {
-            for m in &out {
-                let base = strip_effort_suffix(m);
-                if base != m { push_unique(effs.entry(base.to_string()).or_default(), m[base.len() + 1..].to_ascii_lowercase()); }
-            }
+            for m in &out { let base = strip_effort_suffix(m); if base != m { push_unique(effs.entry(base.to_string()).or_default(), m[base.len() + 1..].to_ascii_lowercase()); } }
             for v in effs.values_mut() { sort_efforts(v); }
-            if !effs.contains_key("*") {
-                let mut all: Vec<String> = effs.values().flatten().cloned().collect();
-                sort_efforts(&mut all);
-                if !all.is_empty() { effs.insert("*".into(), all); }
+            if !effs.contains_key("*") { let mut all: Vec<String> = effs.values().flatten().cloned().collect(); sort_efforts(&mut all); if !all.is_empty() { effs.insert("*".into(), all); } }
+        }
+        cache.lock().unwrap().insert(provider.to_string(), (Instant::now(), out.clone(), effs.clone()));
+        (out, effs)
+    }
+
+    pub(crate) fn invalidate_model_catalog(&self, provider: &str) {
+        self.model_cache.lock().unwrap().remove(provider);
+        Self::update_disk_catalog(&self.state, &self.catalog_disk_lock, provider, None);
+    }
+
+    fn load_provider_catalog(&self, provider: &str) -> (Vec<String>, HashMap<String, Vec<String>>) {
+        let had_ram = {
+            let g = self.model_cache.lock().unwrap();
+            match g.get(provider) {
+                Some((at, list, effs)) if at.elapsed() < MODEL_CACHE_TTL => return (list.clone(), effs.clone()),
+                Some(_) => true,
+                None => false,
+            }
+        };
+        let is_stub = self.is_stub();
+        if !is_stub && !had_ram {
+            if let Some((updated_ms, models, effs)) = Self::read_disk_catalog(&self.state, provider) {
+                let cached = Self::normalize_and_cache_catalog(&self.model_cache, provider, models, effs);
+                if now().saturating_sub(updated_ms) >= MODEL_CACHE_TTL.as_millis() as i64 && self.catalog_refreshing.lock().unwrap().insert(provider.to_string()) {
+                    let (st, p, cache, refr, lk) = (self.state.clone(), provider.to_string(), self.model_cache.clone(), self.catalog_refreshing.clone(), self.catalog_disk_lock.clone());
+                    std::thread::spawn(move || {
+                        let (o, e) = Self::probe_provider_catalog_live(&st, false, &p);
+                        if !o.is_empty() { let (no, ne) = Self::normalize_and_cache_catalog(&cache, &p, o, e); Self::update_disk_catalog(&st, &lk, &p, Some((&no, &ne))); }
+                        refr.lock().unwrap().remove(&p);
+                    });
+                }
+                return cached;
             }
         }
-        self.model_cache.lock().unwrap().insert(provider.to_string(), (Instant::now(), out.clone(), effs.clone()));
-        (out, effs)
+        let (out, effs) = Self::probe_provider_catalog_live(&self.state, is_stub, provider);
+        let res = Self::normalize_and_cache_catalog(&self.model_cache, provider, out, effs);
+        if !is_stub && !res.0.is_empty() { Self::update_disk_catalog(&self.state, &self.catalog_disk_lock, provider, Some((&res.0, &res.1))); }
+        res
     }
 
     pub fn raw_provider_models(&self, provider: &str) -> Vec<String> { self.load_provider_catalog(provider).0 }
     pub(crate) fn catalog_default(&self, provider: &str) -> Result<(String, String), String> {
         let (_, effort) = provider_default(provider).ok_or("Unknown model provider.")?;
         automatic_model(provider, &self.raw_provider_models(provider), effort)
+    }
+    #[cfg(test)]
+    fn cache_provider_catalog(&self, provider: &str, out: Vec<String>, effs: HashMap<String, Vec<String>>) -> (Vec<String>, HashMap<String, Vec<String>>) {
+        Self::normalize_and_cache_catalog(&self.model_cache, provider, out, effs)
     }
     #[cfg(test)]
     pub(crate) fn seed_agy_models(&self, slugs: &[&str]) {
@@ -687,7 +724,7 @@ impl Hive {
     }
 
     pub(crate) fn maybe_schedule_monitor(&self, task: i64, reason: &str, prompt: &str) -> bool {
-        if task <= 0 || !self.bg_budget_ok("monitor", 24) { return false; }
+        if task <= 0 || !self.bg_budget_ok("monitor", 24) || self.db.get("select coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as role, coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer),0) as pid from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(task)).is_some_and(|r| r["pid"].as_i64().unwrap_or(0) > 0 || s(&r["role"]) == "subagent" || s(&r["mode"]) == "subagent") { return false; }
         let node = format!("monitor:#{task}");
         if self.db.get("select 1 from requests where node=? and status in ('new','planning')", args!(node.clone())).is_some() { return false; }
         let (t_now, rhash) = (now(), Self::norm_hash(prompt));

@@ -500,7 +500,10 @@ pub fn request_help_with_preview(hive: &Hive, actor: Actor, kind: &str, text: &s
         let row = create_approval_with_html(hive, (actor.task_id, actor.agent_id), ("publish_approval", "publish_action"), (text, &detail, &ph), (app, url), preview_html);
         return Ok(format!("Floating approval popup shown [approval={}]: waiting for owner to respond in the floating window. Stop now — do NOT call ask_owner or end_tasks(done=false, options=...) to create a duplicate Workspace prompt; Hive will wake you automatically once they decide.", s(&row["id"])));
     }
-    if kind == "capability" && node.is_empty() { return Err("Name the needed node kind.".into()); }
+    if kind == "capability" {
+        if node.is_empty() { return Err("Name the needed node kind.".into()); }
+        if let Some(msg) = hive.try_grant_capability_deterministically(actor.agent_id, actor.task_id, node)? { return Ok(msg); }
+    }
     if actor.task_id > 0 && hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id))).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= MAX_HELP_PER_TASK {
         return Err(format!("Orchestrator help limit ({MAX_HELP_PER_TASK}) reached."));
     }

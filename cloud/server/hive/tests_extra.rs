@@ -1484,6 +1484,27 @@ fn mac_background_window_guard_blocks_popups_and_allows_safe_or_takeover() {
     assert!(hive.check_mac_background_window_guard("mac_shell", &json!({"command": "open -a Safari"}), aid + 1).is_some());
 }
 
+#[test]
+fn mac_background_window_guard_blocks_popups_and_allows_safe_or_takeover() {
+    let hive = make_test_hive();
+    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('mac-g','mac','Mac','',?,?,'1')", args!(json!([{"name":"mac_shell","inputSchema":{"type":"object","properties":{}}},{"name":"mac_apple","inputSchema":{"type":"object","properties":{}}}]).to_string(), now()));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','w','working',1,1)", &[]);
+    let tid = hive.add_task(0, &json!({"title":"T","quote":"q","nodes":["mac"],"status":"working"}));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+    let repro = "cat << 'EOF' > /tmp/wk_repro2.swift\nimport AppKit\nimport WebKit\nlet app = NSApplication.shared\nlet win = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 640, height: 480), styleMask: [.titled], backing: .buffered, defer: false)\nwin.orderBack(nil)\napp.run()\nEOF\nswiftc /tmp/wk_repro2.swift -o /tmp/wk_repro2 && /tmp/wk_repro2";
+    for bad in [repro, "swift -e 'import AppKit; let w = NSWindow(); w.makeKeyAndOrderFront(nil); NSApplication.shared.run()'", "osascript -e 'tell application \"Safari\" to activate'", "open -a Safari", "npx playwright test --headed"] {
+        let err = hive.tool_inner("mac_shell", &json!({"command": bad, "timeout": 10}), aid, tid).unwrap_err();
+        assert!(err.starts_with("Blocked background macOS window launch") && Hive::is_policy_gate_error(&err));
+    }
+    assert!(hive.tool_inner("mac_apple", &json!({"action":"osascript","script":"tell application \"Safari\" to activate"}), aid, tid).unwrap_err().starts_with("Blocked background macOS window launch") && hive.db.get("select id from calls where node='mac-g'", &[]).is_none());
+    for safe in ["swiftc -parse-as-library -typecheck automation/desktop/mac/*.swift", "bash automation/desktop/chat.test.sh", "osascript -e 'tell application \"Mail\" to get sender of every message of inbox'", "rg \"NSWindow\" automation/desktop/mac/"] { assert!(hive.check_mac_background_window_guard("mac_shell", &json!({"command": safe}), aid).is_none()); }
+    hive.locks.lock().unwrap().insert("mac-g input".into(), (aid, now()));
+    assert!(hive.check_mac_background_window_guard("mac_apple", &json!({"action":"list_reminders"}), aid).is_none() && hive.holds_mac_takeover_lock(aid) && !hive.holds_mac_takeover_lock(aid + 1) && hive.check_mac_background_window_guard("mac_shell", &json!({"command": "open -a Safari"}), aid).is_none() && hive.check_mac_background_window_guard("mac_shell", &json!({"command": "open -a Safari"}), aid + 1).is_some());
+}
+
+#[path = "tests_recovery_hygiene.rs"]
+mod recovery_hygiene_tests;
+
 #[path = "tests_steer.rs"]
 mod steer_tests;
 

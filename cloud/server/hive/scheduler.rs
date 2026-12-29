@@ -114,11 +114,8 @@ impl Hive {
             &[],
         );
         self.db.run("update requests set status='new' where status='planning'", &[]);
+        self.resume_working();
         self.reconcile_statuses();
-        {
-            let me = self.clone();
-            std::thread::spawn(move || me.resume_working());
-        }
         {
             let state = self.state.clone();
             std::thread::spawn(move || loop {
@@ -345,12 +342,9 @@ impl Hive {
     }
 
     pub(crate) fn reconcile_statuses(self: &Arc<Self>) {
-        // Hive-managed workers consume turns directly via spawn_turn, never /api/inbox; clear any
-        // legacy orphaned kind='inbox' rows on non-external workers so delivery receipts stay accurate.
-        self.db.run(
-            "update messages set seen=1 where kind='inbox' and seen=0 and to_agent in (select id from agents where coalesce(role,'')!='external' and coalesce(kind,'')!='claude')",
-            &[],
-        );
+        if self.db.get("select 1 from messages m join agents a on a.id=m.to_agent where m.kind='inbox' and m.seen=0 and coalesce(a.role,'')!='external' and coalesce(a.kind,'')!='claude' limit 1", &[]).is_some() {
+            self.db.run("update messages set seen=1 where kind='inbox' and seen=0 and to_agent in (select id from agents where coalesce(role,'')!='external' and coalesce(kind,'')!='claude')", &[]);
+        }
         // A stopped worker cannot leave its task claiming to be running. Keep the
         // activity timestamp so the watchdog can still supervise unfinished work.
         for row in self.db.all(
@@ -505,6 +499,7 @@ impl Hive {
 
     fn pause_orphaned_worker(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) {
         let ts = now();
+        let is_sub = self.is_subagent_task(agent, task) || self.owning_lead_task_for(task, agent).is_some();
         self.db.run(
             "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
             args!(why, need, format!("[needs] {}", short(why, 220)), ts, task),
@@ -517,9 +512,11 @@ impl Hive {
         self.close_agent_tabs(task, "orphaned_worker");
         self.close_agent_tabs_for_agent(agent, "orphaned_worker", false);
         self.nudges.lock().unwrap().remove(&agent);
-        self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
-        if self.is_subagent_task(agent, task) {
+        if is_sub {
+            self.log(agent, task, 0, "handoff", &format!("Orphaned subagent routed to lead agent: {why}"));
             self.notify_parent_subagent_paused(task, "error", why, need);
+        } else {
+            self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
         }
         self.bump();
     }
@@ -860,7 +857,7 @@ impl Hive {
             let id = t["id"].as_i64().unwrap_or(0);
             if bp_defer && s(&t["req_node"]) != "vitals" && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
             self.db.run("update tasks set resume_at=0, needs_is_error=0, needs_kind='' where id=?", args!(id));
-            let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue right where you left off.", "orchestrator");
+            let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue right where you left off.", "hive");
         }
         let rep_now = now();
         for t in self.db.all(
@@ -911,7 +908,9 @@ impl Hive {
             if self.running.lock().unwrap().contains_key(&aid) {
                 if t_now - last_act >= STALL_MS {
                     let (title, mins) = (s(&t["title"]), ((t_now - last_act).max(0) / 60_000).max(1));
-                    self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
+                    if !self.notify_parent_subagent_stall(id, aid, mins, &title) {
+                        self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
+                    }
                 }
                 continue;
             }
@@ -970,18 +969,19 @@ impl Hive {
     }
 
     pub(crate) fn resume_working(self: &Arc<Self>) {
-        for a in self.db.all(
-            "select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status='working' and coalesce(t.mode,'worker')!='external' order by case when t.id=a.task_id then 0 else 1 end, t.id desc limit 1), a.task_id) as eff_tid, coalesce(a.task_id,0) as root_tid from agents a where a.kind!='claude' and coalesce(a.role,'')!='external' and a.status='working' and (exists (select 1 from tasks t where (t.id=a.task_id or t.agent_id=a.id) and t.status='working' and coalesce(t.mode,'worker')!='external') or exists (select 1 from tasks t where t.id=a.task_id and t.status='done' and coalesce(t.mode,'worker')!='external'))",
-            &[],
-        ) {
+        let ts = now();
+        for a in self.db.all("select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status='working' and coalesce(t.mode,'worker')!='external' and coalesce(t.progress,'')!='Paused by owner.' order by case when t.id=a.task_id then 0 else 1 end, t.id desc limit 1), a.task_id) as eff_tid, coalesce(a.task_id,0) as root_tid from agents a where a.kind!='claude' and coalesce(a.role,'')!='external' and a.status='working' and coalesce(a.task_id,0)>0 and not exists (select 1 from tasks t where t.id=a.task_id and (t.status='dropped' or coalesce(t.progress,'')='Paused by owner.'))", &[]) {
             let (aid, eff_tid, root_tid) = (a["id"].as_i64().unwrap_or(0), a["eff_tid"].as_i64().unwrap_or(0), a["root_tid"].as_i64().unwrap_or(0));
             let tid = if eff_tid > 0 { eff_tid } else { root_tid };
-            if aid <= 0 || self.running.lock().unwrap().contains_key(&aid) { continue; }
-            if tid > 0 { self.db.run("update tasks set updated=? where id=? and status='working'", args!(now(), tid)); }
+            if aid <= 0 || tid <= 0 || self.running.lock().unwrap().contains_key(&aid) { continue; }
+            if self.db.get("select 1 from log where agent_id=?1 and who='hive' and text='Paused by owner.' and id>coalesce((select max(id) from log where agent_id=?1 and who in ('owner','agent','model input')),0) limit 1", args!(aid)).is_some() {
+                self.db.run("update agents set status='idle', updated=? where id=? and status='working'", args!(ts, aid)); continue;
+            }
+            self.db.run("update agents set updated=? where id=?", args!(ts, aid));
+            self.db.run("update tasks set updated=?1 where (id=?2 or id=?3) and status='working'", args!(ts, tid, root_tid));
+            self.nudges.lock().unwrap().remove(&aid);
             if self.drain_queued_messages(aid, tid) { continue; }
-            let has_working = self.db.get("select 1 from tasks where (id=?1 or agent_id=?2) and status='working' and coalesce(mode,'worker')!='external' limit 1", args!(tid, aid)).is_some();
             let pending = self.db.get("select text from log where agent_id=?1 and who='owner' and id>coalesce((select max(id) from log where agent_id=?1 and who in ('agent','done')),0) order by id desc limit 1", args!(aid)).map(|r| s(&r["text"])).unwrap_or_default();
-            if !has_working && pending.trim().is_empty() { continue; }
             let kids = ops::active_children_resume_note(self, tid, aid);
             let prompt = if pending.trim().is_empty() { format!("Hive restarted while you were working. Carry on with your task.{kids}") } else { format!("Hive restarted while you were working. Handle this unanswered owner message right away: {}{kids}", short(pending.trim(), 1200)) };
             self.spawn_turn(aid, prompt);

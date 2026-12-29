@@ -1165,7 +1165,7 @@ impl Hive {
                 if !me.db.get("select status from tasks where id=?", args!(task)).is_some_and(|r| s(&r["status"]) == "queued") { return; }
             }
             if me.db.get("select status from tasks where id=?", args!(task)).is_some_and(|r| s(&r["status"]) == "queued") {
-                let _ = me.message_task(task, 0, "Quota limit reset window reached — continue your /goal right where you left off.", "orchestrator");
+                let _ = me.message_task(task, 0, "Quota limit reset window reached — continue your /goal right where you left off.", "hive");
             }
         });
     }

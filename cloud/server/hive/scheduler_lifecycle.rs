@@ -690,6 +690,36 @@ impl Hive {
         agent > 0 && self.db.get("select coalesce(role,'') as role from agents where id=?", args!(agent)).is_some_and(|r| s(&r["role"]) == "subagent")
     }
 
+    pub(super) fn owning_lead_task_for(&self, task: i64, agent: i64) -> Option<i64> {
+        let r = self.db.get("select coalesce(t.project,'') as project, coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as role, coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer),0) as pid from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(task))?;
+        let pid = r["pid"].as_i64().unwrap_or(0);
+        if pid > 0 && pid != task { return Some(pid); }
+        let proj = s(&r["project"]);
+        ((s(&r["role"]) == "subagent" || s(&r["mode"]) == "subagent" || self.is_subagent_task(agent, task)) && !proj.trim().is_empty())
+            .then(|| super::project_lead::resolve_project_lead(self, &proj).map(|(_, lt)| lt).filter(|&lt| lt > 0 && lt != task)).flatten()
+    }
+
+    pub(crate) fn notify_parent_subagent_stall(self: &Arc<Self>, task: i64, agent: i64, mins: i64, title: &str) -> bool {
+        let Some(lead_tid) = self.owning_lead_task_for(task, agent) else { return false; };
+        let t_now = now();
+        { let mut m = self.monitors.lock().unwrap(); let e = m.entry(task).or_insert((0, 0)); if e.1 >= super::MAX_STALL_CHECKS || (e.0 > 0 && t_now - e.0 < super::STALL_MS) { return true; } *e = (t_now, e.1 + 1); }
+        self.log(agent, task, 0, "handoff", &format!("Stall (~{mins}m) routed directly to lead task #{lead_tid}."));
+        let _ = self.message_task(lead_tid, 0, &format!("Subagent #{task} ({}) has been silent for ~{mins}m. Check progress via inspect/handoff, steer/switch model, or drop & take over.", short(title, 80)), "handoff");
+        true
+    }
+
+    pub(crate) fn try_grant_capability_deterministically(&self, agent_id: i64, task_id: i64, node: &str) -> Result<Option<String>, String> {
+        let req = node.trim().to_ascii_lowercase();
+        let Some(tr) = (task_id > 0 && !req.is_empty()).then(|| self.db.get("select t.nodes, coalesce(t.project,'') as project, coalesce(t.status,'') as status, coalesce((select json_extract(r.context,'$.folder') from requests r where r.id=t.request_id),'') as folder from tasks t where t.id=?", args!(task_id))).flatten() else { return Ok(None); };
+        let ok_hive = req == "hive" && (s(&tr["project"]).eq_ignore_ascii_case("hive") || self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&s(&tr["folder"]), &r.to_string_lossy())));
+        if matches!(s(&tr["status"]).as_str(), "done" | "dropped") || !self.kinds().iter().any(|k| k.eq_ignore_ascii_case(&req)) || (!matches!(req.as_str(), "vm" | "browser" | "mac" | "windows" | "phone") && !ok_hive) { return Ok(None); }
+        let online = matches!(req.as_str(), "vm" | "hive") || self.db.all("select id, seen from nodes where lower(kind)=?", args!(&req)).iter().any(super::node_online);
+        if list(&tr["nodes"]).iter().any(|k| k.eq_ignore_ascii_case(&req)) { return Ok(Some(format!("Capability '{req}' is already granted to task #{task_id} ({}).", if online { "and is online" } else { "but no matching device is currently online" }))); }
+        ops::grant_nodes(self, ops::Actor::orchestrator(), task_id, std::slice::from_ref(&req))?;
+        self.log(agent_id, task_id, 0, "hive", &format!("Deterministically granted '{req}' capability to task #{task_id}."));
+        Ok(Some(format!("Granted '{req}' capability to task #{task_id}. {}", if online { "Your updated tools are now active." } else { "Granted, though no matching device is currently online." })))
+    }
+
     pub(super) fn notify_parent_subagent_paused(self: &Arc<Self>, task: i64, kind: &str, why: &str, need: &str) {
         self.demote_assigned_target_tasks(task, now());
         let Some(row) = self.db.get(
@@ -930,7 +960,7 @@ impl Hive {
                     } else {
                         self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
                         self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
-                        if !self.local.is_empty() {
+                        if !self.local.is_empty() && (needs_kind == "error" || e["is_error"] == true) {
                             self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear).", short(&title, 100)));
                         }
                     }
