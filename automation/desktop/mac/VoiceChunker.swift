@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Deterministic PCM WAV chunking and word-overlap transcript stitching for long voice recordings (5–30+ minutes).
@@ -275,13 +276,21 @@ extension VoiceEngine {
 /// and stays resident in RAM (~100-200ms per dictation instead of 3-4s cold reload every time).
 final class WarmParakeetWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "hive.voice.warm", qos: .userInitiated)
+    private let customCommand: (executable: String, arguments: [String])?
     private let sttCmd = NSHomeDirectory() + "/.config/hive/stt-cmd"
     private let parakeetPy = NSHomeDirectory() + "/.config/hive/addons/parakeet-voice/.venv/bin/python3"
     private let parakeetDir = NSHomeDirectory() + "/.config/hive/addons/parakeet-voice/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
     private let stateLock = NSLock()
     private var proc: Process?, activeProc: Process?, stdinHandle: FileHandle?, stdoutHandle: FileHandle?
     private var activeStdin: FileHandle?
-    private var buffer = Data(), ready = false, inFlightSeq: UInt64 = 0, inFlightFinish: ((String?) -> Void)?, inFlightTimeout: DispatchWorkItem?
+    private enum AttemptResult { case text(String), failed, cancelled }
+    private var buffer = Data(), ready = false, inFlightSeq: UInt64 = 0, inFlightFinish: ((AttemptResult) -> Void)?, inFlightTimeout: DispatchWorkItem?
+
+    init(executable: String? = nil, arguments: [String] = []) {
+        if let executable { self.customCommand = (executable, arguments) } else { self.customCommand = nil }
+    }
+
+    deinit { Self.killProcess(proc) }
 
     private static let serveScript = """
     import array, gc, json, os, sys, wave, sherpa_onnx
@@ -322,10 +331,10 @@ final class WarmParakeetWorker: @unchecked Sendable {
     def normalize_quiet(samples):
         if not samples:
             return samples
-        peak = max((abs(x) for x in samples), default=0.0)
+        peak = max(abs(min(samples)), abs(max(samples)))
         if 0.0005 < peak < 0.18:
             gain = min(18.0, 0.55 / peak)
-            return [max(-1.0, min(1.0, x * gain)) for x in samples]
+            return [x * gain for x in samples]
         return samples
     def decode_full(sr, samples):
         samples = normalize_quiet(samples)
@@ -365,13 +374,16 @@ final class WarmParakeetWorker: @unchecked Sendable {
         gc.collect()
         return join_chunks(parts)
     def load_samples(wav):
+        inv = 1.0 / 32768.0
         try:
             with wave.open(wav, "rb") as w:
                 sr, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
                 raw = w.readframes(n) if n > 0 else b""
             if raw:
                 pcm = array.array("h", raw)
-                return sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), max(1, ch))]
+                if ch > 1:
+                    pcm = pcm[::ch]
+                return sr, [x * inv for x in pcm]
         except Exception:
             pass
         # Fallback for audio interrupted before WAV header finalized (e.g. abrupt kill): 16 kHz mono s16le after 44B header.
@@ -380,7 +392,7 @@ final class WarmParakeetWorker: @unchecked Sendable {
             return 16000, []
         body = data[44:len(data) - ((len(data) - 44) % 2)]
         pcm = array.array("h", body)
-        return 16000, [x / 32768.0 for x in pcm]
+        return 16000, [x * inv for x in pcm]
     print("READY", flush=True)
     for line in sys.stdin:
         wav = line.strip()
@@ -397,7 +409,16 @@ final class WarmParakeetWorker: @unchecked Sendable {
     """
 
     func warmup() { queue.async { [weak self] in self?.ensureReadyLocked() } }
-    func shutdown() { cancelInFlight(rewarm: false); queue.async { [weak self] in self?.resetLocked() } }
+    func shutdown() {
+        cancelInFlight(rewarm: false)
+        stateLock.lock()
+        let p = activeProc, sIn = activeStdin
+        activeProc = nil; activeStdin = nil
+        stateLock.unlock()
+        try? sIn?.close()
+        Self.killProcess(p)
+        queue.async { [weak self] in self?.resetLocked() }
+    }
     func restart() { queue.async { [weak self] in self?.resetLocked(); self?.ensureReadyLocked() } }
     static func killProcess(_ p: Process?) {
         guard let p else { return }
@@ -410,7 +431,7 @@ final class WarmParakeetWorker: @unchecked Sendable {
     }
 
     func cancelInFlight(rewarm: Bool = false) {
-        stateLock.lock(); inFlightSeq &+= 1
+        stateLock.lock(); inFlightSeq &+= 1; let cancelSeq = inFlightSeq
         let finish = inFlightFinish; inFlightFinish = nil
         let timeout = inFlightTimeout; inFlightTimeout = nil
         let p = activeProc, sIn = activeStdin
@@ -420,28 +441,39 @@ final class WarmParakeetWorker: @unchecked Sendable {
         if finish != nil {
             try? sIn?.close()
             Self.killProcess(p)
+            if rewarm {
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock(); let stillLatest = self.inFlightSeq == cancelSeq; self.stateLock.unlock()
+                    if stillLatest { self.resetLocked(); self.ensureReadyLocked() }
+                }
+            }
         }
-        finish?(nil)
-        if rewarm && finish != nil { queue.async { [weak self] in self?.resetLocked(); self?.ensureReadyLocked() } }
+        finish?(.cancelled)
     }
 
     func transcribe(_ wavPath: String, timeoutSeconds: Double = 10.0) async -> String? {
         if Task.isCancelled { return nil }
         let t0 = ProcessInfo.processInfo.systemUptime
-        if let first = await transcribeOnce(wavPath, timeoutSeconds: timeoutSeconds) { return first }
-        let elapsed = ProcessInfo.processInfo.systemUptime - t0
-        guard !Task.isCancelled, elapsed < min(3.0, timeoutSeconds * 0.5) else { return nil }
-        return await transcribeOnce(wavPath, timeoutSeconds: max(2.0, timeoutSeconds - elapsed))
+        switch await transcribeOnce(wavPath, timeoutSeconds: timeoutSeconds) {
+        case .text(let s): return s
+        case .cancelled: return nil
+        case .failed:
+            let elapsed = ProcessInfo.processInfo.systemUptime - t0
+            guard !Task.isCancelled, elapsed < min(3.0, timeoutSeconds * 0.5) else { return nil }
+            if case .text(let s) = await transcribeOnce(wavPath, timeoutSeconds: max(2.0, timeoutSeconds - elapsed)) { return s }
+            return nil
+        }
     }
 
-    private func transcribeOnce(_ wavPath: String, timeoutSeconds: Double) async -> String? {
-        if Task.isCancelled { return nil }
+    private func transcribeOnce(_ wavPath: String, timeoutSeconds: Double) async -> AttemptResult {
+        if Task.isCancelled { return .cancelled }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
                 stateLock.lock(); let early = Task.isCancelled; inFlightSeq &+= 1; let seq = inFlightSeq; stateLock.unlock()
-                if early { cont.resume(returning: nil); return }
+                if early { cont.resume(returning: .cancelled); return }
                 let resumeLock = NSLock(); var resumed = false
-                let finish: (String?) -> Void = { [weak self] val in
+                let finish: (AttemptResult) -> Void = { [weak self] val in
                     resumeLock.lock(); let go = !resumed; resumed = true; resumeLock.unlock()
                     if let self {
                         self.stateLock.lock(); var t: DispatchWorkItem?
@@ -451,7 +483,7 @@ final class WarmParakeetWorker: @unchecked Sendable {
                     if go { cont.resume(returning: val) }
                 }
                 let timeout = DispatchWorkItem { [weak self] in
-                    guard let self else { finish(nil); return }
+                    guard let self else { finish(.failed); return }
                     self.stateLock.lock()
                     let cur = self.inFlightSeq == seq
                     let p = cur ? self.activeProc : nil
@@ -462,24 +494,24 @@ final class WarmParakeetWorker: @unchecked Sendable {
                         try? sIn?.close()
                         Self.killProcess(p)
                     }
-                    finish(nil)
+                    finish(.failed)
                 }
                 stateLock.lock()
-                if Task.isCancelled || inFlightSeq != seq { stateLock.unlock(); finish(nil); return }
+                if Task.isCancelled || inFlightSeq != seq { stateLock.unlock(); finish(.cancelled); return }
                 inFlightFinish = finish; inFlightTimeout = timeout; stateLock.unlock()
                 DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(2.0, timeoutSeconds), execute: timeout)
                 queue.async { [weak self] in
-                    guard let self else { finish(nil); return }
+                    guard let self else { finish(.failed); return }
                     let alive: () -> Bool = { self.stateLock.lock(); defer { self.stateLock.unlock() }; return self.inFlightSeq == seq && self.inFlightFinish != nil }
                     guard alive(), self.ensureReadyLocked(), alive(), let input = self.stdinHandle, let payload = (wavPath + "\n").data(using: .utf8) else {
                         if !alive() { self.resetLocked() }
-                        finish(nil); return
+                        finish(alive() ? .failed : .cancelled); return
                     }
-                    do { try input.write(contentsOf: payload) } catch { self.resetLocked(); finish(nil); return }
+                    do { try input.write(contentsOf: payload) } catch { self.resetLocked(); finish(alive() ? .failed : .cancelled); return }
                     guard let line = self.readLineLocked(), alive(), let data = line.data(using: .utf8),
                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let text = obj["text"] as? String else { self.resetLocked(); finish(nil); return }
-                    finish(text)
+                          let text = obj["text"] as? String else { self.resetLocked(); finish(alive() ? .failed : .cancelled); return }
+                    finish(.text(text))
                 }
             }
         } onCancel: { self.cancelInFlight(rewarm: true) }
@@ -494,14 +526,21 @@ final class WarmParakeetWorker: @unchecked Sendable {
 
     private func readLineLocked() -> String? {
         guard let out = stdoutHandle else { return nil }
+        let fd = out.fileDescriptor
+        guard fd >= 0 else { return nil }
+        var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             if let nl = buffer.firstIndex(of: 0x0a) {
                 let lineData = buffer.subdata(in: buffer.startIndex..<nl)
                 buffer.removeSubrange(buffer.startIndex...nl)
                 return String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            guard let chunk = try? out.read(upToCount: 4096), !chunk.isEmpty else { return nil }
-            buffer.append(chunk)
+            var n: ssize_t = 0
+            repeat {
+                n = Darwin.read(fd, &chunk, chunk.count)
+            } while n < 0 && errno == EINTR
+            if n <= 0 { return nil }
+            buffer.append(chunk, count: Int(n))
         }
     }
 
@@ -510,7 +549,9 @@ final class WarmParakeetWorker: @unchecked Sendable {
         if ready, let p = proc, p.isRunning { return true }
         resetLocked()
         let fm = FileManager.default, p = Process()
-        if fm.isExecutableFile(atPath: parakeetPy), fm.fileExists(atPath: parakeetDir + "/encoder.int8.onnx") {
+        if let custom = customCommand {
+            p.executableURL = URL(fileURLWithPath: custom.executable); p.arguments = custom.arguments
+        } else if fm.isExecutableFile(atPath: parakeetPy), fm.fileExists(atPath: parakeetDir + "/encoder.int8.onnx") {
             p.executableURL = URL(fileURLWithPath: parakeetPy); p.arguments = ["-u", "-c", Self.serveScript, parakeetDir]
         } else if fm.isExecutableFile(atPath: sttCmd), (try? String(contentsOfFile: sttCmd, encoding: .utf8))?.contains("--serve") == true {
             p.executableURL = URL(fileURLWithPath: sttCmd); p.arguments = ["--serve"]
@@ -521,6 +562,7 @@ final class WarmParakeetWorker: @unchecked Sendable {
         p.standardError = FileHandle.nullDevice; p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
         do { try p.run() } catch { return false }
         let inH = inPipe.fileHandleForWriting, outH = outPipe.fileHandleForReading
+        if inH.fileDescriptor >= 0 { _ = fcntl(inH.fileDescriptor, F_SETNOSIGPIPE, 1) }
         proc = p; stdinHandle = inH; stdoutHandle = outH; buffer.removeAll()
         stateLock.lock(); activeProc = p; activeStdin = inH; stateLock.unlock()
         while let line = readLineLocked() { if line == "READY" { ready = true; return true } }

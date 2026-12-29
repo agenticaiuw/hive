@@ -38,6 +38,8 @@ grep -qF 'playDeadMicAlert()' automation/desktop/mac/VoiceEngine.swift
 grep -qF 'enum VoiceChunker' automation/desktop/mac/VoiceChunker.swift
 grep -qF 'func planChunks(' automation/desktop/mac/VoiceChunker.swift
 grep -qF 'func stitchTranscripts(' automation/desktop/mac/VoiceChunker.swift
+grep -qF 'Darwin.read(' automation/desktop/mac/VoiceChunker.swift
+! grep -qF 'out.read(upToCount:' automation/desktop/mac/VoiceChunker.swift
 grep -qF 'transcribingProgress' automation/desktop/mac/VoiceEngine.swift
 
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -197,8 +199,59 @@ struct MediaAudioTests {
         precondition(ms.durations.allSatisfy { $0 <= 48.0 }, "Every transcribed chunk must stay <=48s: \(ms.durations)")
         precondition(ms.progress.contains(where: { $0.contains("Transcribing part 1/\(planned.count)") }) && ms.progress.contains(where: { $0.contains("Transcribing part 2/\(planned.count)") }), "Long transcription must publish part progress: \(ms.progress)")
         precondition(veLong.lastTranscript.contains("Part one introduces") && veLong.lastTranscript.contains("past five full minutes") && !veLong.lastTranscript.contains("long voice pipeline long voice pipeline"), "Stitched transcript must join all >5m chunks cleanly without duplicate overlaps: \(veLong.lastTranscript)")
-        // Verify WarmParakeetWorker clean cancelInFlight/shutdown without deadlocking or leaking
+        // Verify WarmParakeetWorker persistent stdout pipe returns short lines (<4096B) immediately across back-to-back calls
         let idleWorker = WarmParakeetWorker(); idleWorker.cancelInFlight(rewarm: false); idleWorker.shutdown()
+        let persistentScript = """
+        import json, os, sys
+        print("READY", flush=True)
+        count = 0
+        for line in sys.stdin:
+            wav = line.strip()
+            if not wav:
+                continue
+            count += 1
+            print(json.dumps({"text": f"hello-{count}:{os.getpid()}:{wav}"}), flush=True)
+        """
+        let fastWorker = WarmParakeetWorker(executable: "/usr/bin/python3", arguments: ["-u", "-c", persistentScript])
+        defer { fastWorker.shutdown() }
+        var fastDone = false, fastResults: [String?] = [], fastElapsed = 0.0, warmCallsElapsed = 0.0
+        Task {
+            let tStart = ProcessInfo.processInfo.systemUptime
+            let r1 = await fastWorker.transcribe("clip-1.wav", timeoutSeconds: 2.0)
+            let tAfter1 = ProcessInfo.processInfo.systemUptime
+            let r2 = await fastWorker.transcribe("clip-2.wav", timeoutSeconds: 2.0)
+            let r3 = await fastWorker.transcribe("clip-3.wav", timeoutSeconds: 2.0)
+            let tEnd = ProcessInfo.processInfo.systemUptime
+            await MainActor.run {
+                fastResults = [r1, r2, r3]
+                fastElapsed = tEnd - tStart
+                warmCallsElapsed = tEnd - tAfter1
+                fastDone = true
+            }
+        }
+        while !fastDone && Date() < Date().addingTimeInterval(3.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(fastDone, "WarmParakeetWorker persistent pipe calls must not block waiting for 4096 bytes")
+        precondition(fastElapsed < 1.5 && warmCallsElapsed < 0.4, "WarmParakeetWorker back-to-back short-line calls must return immediately: total=\(fastElapsed)s warm=\(warmCallsElapsed)s")
+        let unwrapped = fastResults.compactMap { $0 }
+        precondition(unwrapped.count == 3 && unwrapped[0].hasPrefix("hello-1:") && unwrapped[0].hasSuffix(":clip-1.wav") && unwrapped[1].hasPrefix("hello-2:") && unwrapped[1].hasSuffix(":clip-2.wav") && unwrapped[2].hasPrefix("hello-3:") && unwrapped[2].hasSuffix(":clip-3.wav"), "Unexpected WarmParakeetWorker responses: \(fastResults)")
+        let pids = Set(unwrapped.compactMap { $0.split(separator: ":").dropFirst().first.map(String.init) })
+        precondition(pids.count == 1, "Back-to-back WarmParakeetWorker calls must reuse the same persistent subprocess PID: \(unwrapped)")
+        // Verify cancelling an in-flight read unblocks immediately without crashing or leaking
+        let slowScript = "import sys, time\nprint('READY', flush=True)\nfor _ in sys.stdin:\n    time.sleep(10)\n"
+        let slowWorker = WarmParakeetWorker(executable: "/usr/bin/python3", arguments: ["-u", "-c", slowScript])
+        defer { slowWorker.shutdown() }
+        var cancelDone = false, cancelRes: String? = "unexpected", cancelElapsed = 0.0
+        Task {
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let task = Task { await slowWorker.transcribe("hang.wav", timeoutSeconds: 5.0) }
+            try? await Task.sleep(for: .milliseconds(120))
+            slowWorker.cancelInFlight(rewarm: false)
+            let res = await task.value
+            let dt = ProcessInfo.processInfo.systemUptime - t0
+            await MainActor.run { cancelRes = res; cancelElapsed = dt; cancelDone = true }
+        }
+        while !cancelDone && Date() < Date().addingTimeInterval(3.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(cancelDone && cancelRes == nil && cancelElapsed < 1.0, "Cancelling in-flight WarmParakeetWorker read must unblock cleanly and quickly: done=\(cancelDone) res=\(String(describing: cancelRes)) dt=\(cancelElapsed)s")
         // Mid-chunk failure must enter .retry and NEVER delete the saved >5-minute WAV
         let veLongFail = VoiceEngine(loadHistory: false)
         var doneLongFail = false
