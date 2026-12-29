@@ -13,7 +13,11 @@ use std::path::{Path, PathBuf};
 const MAX_TEXT_PREVIEW_BYTES: usize = 1_500_000;
 const MAX_RAW_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_MEDIA_RAW_BYTES: u64 = 250 * 1024 * 1024;
-const MEDIA_RANGE_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MEDIA_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) fn is_media_name(name: &str) -> bool { matches!(classify_ext(&ext_of(name)), Some(("video" | "audio", _))) }
+pub(super) fn should_trade_preview_key(req: &Req) -> bool {
+    !matches!(req.q("raw"), "1" | "true") && !req.headers.contains_key("range") && !req.headers.contains_key("authorization")
+}
 
 pub(super) enum ByteRange {
     Full,
@@ -110,9 +114,10 @@ pub(super) fn serve_local_range(
     Ok(res)
 }
 
-fn serve_memory_range(req: &Req, bytes: &[u8], ctype: &'static str, disp: &str) -> Res {
+fn serve_memory_range(req: &Req, bytes: &[u8], ctype: &'static str, disp: &str, max_chunk: Option<u64>, cap_unranged: bool) -> Res {
     let total = bytes.len() as u64;
-    let (status, start, end) = match parse_byte_range(req, total, None) {
+    let range = if cap_unranged { ByteRange::Partial(0, max_chunk.unwrap_or(total).min(total)) } else { parse_byte_range(req, total, max_chunk) };
+    let (status, start, end) = match range {
         ByteRange::Unsatisfiable => return range_unsatisfiable(total),
         ByteRange::Partial(a, b) => (206u16, a, b),
         ByteRange::Full => (200u16, 0, total),
@@ -873,42 +878,38 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
     };
 
     if want_raw {
-        let disp_kind = if want_download { "attachment" } else { "inline" };
+        let (disp_kind, is_head) = (if want_download { "attachment" } else { "inline" }, req.method.eq_ignore_ascii_case("HEAD"));
         let res = match resolved {
             ResolvedFile::Local { disk_path, name, .. } => {
-                let total = match std::fs::metadata(&disk_path) {
-                    Ok(m) => m.len(),
-                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
+                let Ok(total) = std::fs::metadata(&disk_path).map(|m| m.len()) else {
+                    return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path);
                 };
-                let is_media = matches!(classify_ext(&ext_of(&name)), Some(("video" | "audio", _)));
+                let is_media = is_media_name(&name);
                 let limit = if is_media { MAX_MEDIA_RAW_BYTES } else { MAX_RAW_BYTES };
                 if total > limit {
                     let msg = if is_media { "Media file exceeds 250 MB raw preview limit." } else { "File exceeds 50 MB raw preview limit." };
                     return err_with_path(413, msg, &resolved_path);
                 }
-                let range = if is_media && total > MAX_RAW_BYTES && !req.headers.contains_key("range") {
-                    ByteRange::Partial(0, MEDIA_RANGE_CHUNK_BYTES.min(total))
-                } else {
-                    parse_byte_range(req, total, is_media.then_some(MEDIA_RANGE_CHUNK_BYTES))
-                };
-                let safe_name = sanitize_header_filename(&name);
-                let disp = format!("{disp_kind}; filename=\"{safe_name}\"");
+                let cap_unranged = is_media && !is_head && !req.headers.contains_key("range") && ((!want_download && total > MEDIA_RANGE_CHUNK_BYTES) || total > MAX_RAW_BYTES);
+                let range = if cap_unranged { ByteRange::Partial(0, MEDIA_RANGE_CHUNK_BYTES.min(total)) } else { parse_byte_range(req, total, is_media.then_some(MEDIA_RANGE_CHUNK_BYTES)) };
+                let disp = format!("{disp_kind}; filename=\"{}\"", sanitize_header_filename(&name));
                 match serve_local_range(req, &disk_path, range, total, |probe| preview_mime(&name, probe), &disp) {
                     Ok(r) => r,
                     Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 }
             }
             ResolvedFile::Remote { bytes, name, .. } => {
-                if bytes.len() as u64 > MAX_RAW_BYTES {
-                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &resolved_path);
-                }
-                let ctype = preview_mime(&name, &bytes);
-                let safe_name = sanitize_header_filename(&name);
-                let disp = format!("{disp_kind}; filename=\"{safe_name}\"");
-                serve_memory_range(req, &bytes, ctype, &disp)
+                let total = bytes.len() as u64;
+                if total > MAX_RAW_BYTES { return err_with_path(413, "File exceeds 50 MB raw preview limit.", &resolved_path); }
+                let is_media = is_media_name(&name);
+                let cap_unranged = is_media && !is_head && !req.headers.contains_key("range") && !want_download && total > MEDIA_RANGE_CHUNK_BYTES;
+                let disp = format!("{disp_kind}; filename=\"{}\"", sanitize_header_filename(&name));
+                serve_memory_range(req, &bytes, preview_mime(&name, &bytes), &disp, is_media.then_some(MEDIA_RANGE_CHUNK_BYTES), cap_unranged)
             }
         };
-        return if res.status == 416 { res } else { res.header("X-Content-Type-Options", "nosniff") };
+        if res.status == 416 { return res; }
+        let res = res.header("X-Content-Type-Options", "nosniff");
+        return if !req.q("key").is_empty() && !should_trade_preview_key(req) { res.header("Cache-Control", "private, no-store") } else { res };
     }
 
     let disk_for_diff = match &resolved { ResolvedFile::Local { disk_path, .. } => Some(disk_path.clone()), ResolvedFile::Remote { .. } => None };
@@ -971,7 +972,13 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         }
     };
 
-    let raw_url = format!("/api/file-preview?path={}&raw=1", url_encode(&resolved_path));
+    let raw_url = if resolved_path.starts_with("/api/files/") {
+        resolved_path.clone()
+    } else if matches!(kind, "video" | "audio" | "image" | "pdf") {
+        format!("/api/file-preview/{}?path={}&raw=1", url_encode(&name), url_encode(&resolved_path))
+    } else {
+        format!("/api/file-preview?path={}&raw=1", url_encode(&resolved_path))
+    };
     let mut payload = json!({
         "ok": true,
         "path": resolved_path,
@@ -1135,12 +1142,17 @@ mod tests {
         assert_eq!(dl_res.status, 200);
         assert!(dl_res.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "attachment; filename=\"GUIDE.md\""));
 
-        // ?key= auth trades for HttpOnly cookie and preserves path + raw query params
-        let key_res = api_handle(&hive, make_req("/api/file-preview", &[("path", &md_s), ("raw", "1"), ("key", &tok)], &[]));
+        // ?key= auth trades for HttpOnly cookie and preserves path + extra query params (never raw/Range/Bearer)
+        let key_res = api_handle(&hive, make_req("/api/file-preview", &[("path", &md_s), ("project", "demo"), ("key", &tok)], &[]));
         assert_eq!(key_res.status, 302);
         let loc = key_res.headers.iter().find(|(k, _)| k == "Location").map(|(_, v)| v.as_str()).unwrap_or("");
-        assert!(loc.starts_with("/api/file-preview?") && loc.contains("raw=1") && loc.contains("path=") && !loc.contains("key="));
+        assert!(loc.starts_with("/api/file-preview?") && loc.contains("project=demo") && loc.contains("path=") && !loc.contains("key="));
         assert!(key_res.headers.iter().any(|(k, v)| k == "Set-Cookie" && v.contains("HttpOnly")));
+        assert!(should_trade_preview_key(&make_req("/api/file-preview", &[("path", &md_s), ("key", &tok)], &[])));
+        assert!(!should_trade_preview_key(&make_req("/api/file-preview", &[("path", &md_s), ("raw", "1"), ("key", &tok)], &[]))
+            && !should_trade_preview_key(&make_req("/api/file-preview", &[("path", &md_s), ("raw", "true")], &[]))
+            && !should_trade_preview_key(&make_req("/api/file-preview", &[("path", &md_s)], &[("range", "bytes=0-1")]))
+            && !should_trade_preview_key(&make_req("/api/file-preview", &[("path", &md_s)], &[("authorization", &auth)])));
 
         // Code classification
         let sql_s = sql_path.to_string_lossy().to_string();
@@ -1191,8 +1203,7 @@ mod tests {
         let j: Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(j["source"], "files");
         assert_eq!(j["name"], "report.md");
-        assert_eq!(j["kind"], "markdown");
-        assert_eq!(j["content"], "# Saved Report\n");
+        assert_eq!((j["kind"].as_str(), j["content"].as_str(), j["raw_url"].as_str()), (Some("markdown"), Some("# Saved Report\n"), Some(api_path.as_str())));
 
         // Direct filename in files dir
         let direct_name = "direct-note.txt";
@@ -1200,9 +1211,7 @@ mod tests {
         let direct_res = api_handle(&hive, make_req("/api/file-preview", &[("path", &format!("/api/files/{direct_name}"))], &[("authorization", &auth)]));
         assert_eq!(direct_res.status, 200);
         let dj: Value = serde_json::from_slice(&direct_res.body).unwrap();
-        assert_eq!(dj["source"], "files");
-        assert_eq!(dj["kind"], "text");
-        assert_eq!(dj["content"], "Direct note body");
+        assert_eq!((dj["source"].as_str(), dj["kind"].as_str(), dj["content"].as_str(), dj["raw_url"].as_str()), (Some("files"), Some("text"), Some("Direct note body"), Some("/api/files/direct-note.txt")));
 
         std::fs::remove_dir_all(state).ok();
     }
@@ -1391,12 +1400,38 @@ mod tests {
         std::fs::write(&mp4, b"0123456789ABCDEF").unwrap();
         let mp4_s = mp4.to_string_lossy().to_string();
 
-        // Metadata call reports video kind without reading text content
+        // Metadata call reports video kind, preserves extension in raw_url, and keeps /api/files/* direct
         let meta = api_handle(&hive, make_req("/api/file-preview", &[("path", &mp4_s)], &[("authorization", &auth)]));
         assert_eq!(meta.status, 200);
         let mj: Value = serde_json::from_slice(&meta.body).unwrap();
-        assert_eq!((mj["kind"].as_str(), mj["size"].as_u64()), (Some("video"), Some(16)));
-        assert!(mj["content"].is_null());
+        assert_eq!((mj["kind"].as_str(), mj["size"].as_u64(), mj["content"].is_null()), (Some("video"), Some(16), true));
+        assert_eq!(mj["raw_url"], format!("/api/file-preview/demo.mp4?path={}&raw=1", url_encode(&mp4_s)));
+        assert_eq!(MEDIA_RANGE_CHUNK_BYTES, 4 * 1024 * 1024);
+        assert!(is_media_name("clip.mp4") && is_media_name("voice.m4a") && !is_media_name("notes.md"));
+        let named_raw = handle(&hive, &make_req("/api/file-preview/demo.mp4", &[("path", &mp4_s), ("raw", "1")], &[("authorization", &auth)]));
+        assert_eq!((named_raw.status, named_raw.ctype.as_str(), named_raw.body.as_slice()), (200, "video/mp4", &b"0123456789ABCDEF"[..]));
+        std::fs::create_dir_all(state.join("files")).unwrap();
+        std::fs::write(state.join("files").join("launch-demo.mp4"), b"0123456789ABCDEF").unwrap();
+        let api_vid_j: Value = serde_json::from_slice(&api_handle(&hive, make_req("/api/file-preview", &[("path", "/api/files/launch-demo.mp4")], &[("authorization", &auth)])).body).unwrap();
+        assert_eq!((api_vid_j["kind"].as_str(), api_vid_j["raw_url"].as_str()), (Some("video"), Some("/api/files/launch-demo.mp4")));
+
+        // Media > 4 MB returns 206 capped to 4 MB on unranged GET & open-ended Range, full 200 on HEAD & download=1
+        let (big_mp4, big_len) = (state.join("big-demo.mp4"), MEDIA_RANGE_CHUNK_BYTES + 4096);
+        std::fs::write(&big_mp4, vec![0x42u8; big_len as usize]).unwrap();
+        let big_s = big_mp4.to_string_lossy().to_string();
+        let unranged = api_handle(&hive, make_req("/api/file-preview", &[("path", &big_s), ("raw", "1")], &[("authorization", &auth)]));
+        assert_eq!((unranged.status, unranged.body.len() as u64), (206, MEDIA_RANGE_CHUNK_BYTES));
+        assert!(unranged.headers.contains(&("Content-Range".into(), format!("bytes 0-{}/{big_len}", MEDIA_RANGE_CHUNK_BYTES - 1))));
+        let open_rng = api_handle(&hive, make_req("/api/file-preview", &[("path", &big_s), ("raw", "1")], &[("authorization", &auth), ("range", "bytes=1024-")]));
+        assert_eq!((open_rng.status, open_rng.body.len() as u64), (206, MEDIA_RANGE_CHUNK_BYTES));
+        assert!(open_rng.headers.contains(&("Content-Range".into(), format!("bytes 1024-{}/{big_len}", 1024 + MEDIA_RANGE_CHUNK_BYTES - 1))));
+        let mut h_big = make_req("/api/file-preview", &[("path", &big_s), ("raw", "1")], &[("authorization", &auth)]);
+        h_big.method = "HEAD".into();
+        let hbr = api_handle(&hive, h_big);
+        assert_eq!((hbr.status, hbr.body.len()), (200, 0));
+        assert!(hbr.headers.contains(&("Content-Length".into(), big_len.to_string())));
+        let dl_big = api_handle(&hive, make_req("/api/file-preview", &[("path", &big_s), ("raw", "1"), ("download", "1")], &[("authorization", &auth)]));
+        assert_eq!((dl_big.status, dl_big.body.len() as u64), (200, big_len));
 
         // Range 206 GET
         let r206 = api_handle(&hive, make_req("/api/file-preview", &[("path", &mp4_s), ("raw", "1")], &[("authorization", &auth), ("range", "bytes=4-9")]));

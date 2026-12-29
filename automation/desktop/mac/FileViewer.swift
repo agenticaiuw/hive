@@ -514,7 +514,11 @@ struct FileViewerTarget: Equatable {
         if let localURL, FileManager.default.fileExists(atPath: localURL.path) { try? FileManager.default.removeItem(at: dest); try? FileManager.default.copyItem(at: localURL, to: dest); return }
         if !content.isEmpty, let d = content.data(using: .utf8) { try? d.write(to: dest, options: .atomic); return }
         guard let rawURL = remoteRawURL else { return }
-        Task { if let (data, resp) = try? await URLSession.shared.data(from: rawURL), (resp as? HTTPURLResponse)?.statusCode == 200 { try? data.write(to: dest, options: .atomic) } }
+        let fname = displayName.isEmpty ? "file" : displayName, isMedia = kind == .video || kind == .audio
+        Task {
+            if isMedia, let cached = try? await FileViewerMediaView.downloadToCache(remoteURL: rawURL, fileName: fname, forceRefresh: false, onProgress: { _ in }) { try? FileManager.default.removeItem(at: dest); try? FileManager.default.copyItem(at: cached, to: dest); return }
+            if let (data, resp) = try? await URLSession.shared.data(from: rawURL), (resp as? HTTPURLResponse)?.statusCode == 200 { try? data.write(to: dest, options: .atomic) }
+        }
     }
 
     func openInEditor() { openFile(preferEditor: true) }
@@ -523,15 +527,14 @@ struct FileViewerTarget: Equatable {
         if let localURL, FileManager.default.fileExists(atPath: localURL.path) { launchLocal(localURL, preferEditor: preferEditor); return }
         guard let rawURL = remoteRawURL, !openingExternal else { return }
         openingExternal = true
-        let safeName = displayName.isEmpty ? "hive-file" : displayName.replacingOccurrences(of: "/", with: "_")
+        let safeName = displayName.isEmpty ? "hive-file" : displayName.replacingOccurrences(of: "/", with: "_"), isMedia = kind == .video || kind == .audio
         Task {
             defer { Task { @MainActor in self.openingExternal = false } }
             do {
+                if isMedia { let cached = try await FileViewerMediaView.downloadToCache(remoteURL: rawURL, fileName: safeName, forceRefresh: false, onProgress: { _ in }); await MainActor.run { self.launchLocal(cached, preferEditor: preferEditor) }; return }
                 let (data, resp) = try await URLSession.shared.data(from: rawURL); guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hive-preview", isDirectory: true)
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let dest = dir.appendingPathComponent(safeName); try data.write(to: dest, options: .atomic)
-                await MainActor.run { self.launchLocal(dest, preferEditor: preferEditor) }
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hive-preview", isDirectory: true); try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = dir.appendingPathComponent(safeName); try data.write(to: dest, options: .atomic); await MainActor.run { self.launchLocal(dest, preferEditor: preferEditor) }
             } catch {}
         }
     }
@@ -726,15 +729,16 @@ struct FileViewerTarget: Equatable {
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 guard status == 200, let obj, obj["ok"] as? Bool == true else {
-                    let msg = (obj?["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                        ?? (status == 404 ? "File not found on this Mac or Hive server." : "Couldn’t load file (HTTP \(status)).")
-                    self.error = msg
-                    self.loading = false
-                    return
+                    if next.isServerApiFile && (next.kind == .video || next.kind == .audio) && ![401, 403, 404].contains(status),
+                       let direct = IdeStore.serverFileURL(for: next.path, base: node.base, token: node.token) {
+                        self.kind = next.kind; self.sourceLabel = "Hive Files"; self.remoteRawURL = direct; self.loading = false; return
+                    }
+                    self.error = (obj?["error"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (status == 404 ? "File not found on this Mac or Hive server." : "Couldn’t load file (HTTP \(status)).")
+                    self.loading = false; return
                 }
-                let rawUrlPath = obj["raw_url"] as? String ?? ""
-                let rawURL = rawUrlPath.isEmpty ? nil : IdeStore.serverFileURL(for: rawUrlPath, base: node.base, token: node.token)
-                let serverKind = FileViewerKind(rawValue: (obj["kind"] as? String ?? "").lowercased()) ?? next.kind
+                let rawUrlPath = obj["raw_url"] as? String ?? "", serverKind = FileViewerKind(rawValue: (obj["kind"] as? String ?? "").lowercased()) ?? next.kind
+                let effRawPath = (next.isServerApiFile && (serverKind == .video || serverKind == .audio) && !rawUrlPath.hasPrefix("/api/files/")) ? next.path : rawUrlPath
+                let rawURL = effRawPath.isEmpty ? nil : IdeStore.serverFileURL(for: effRawPath, base: node.base, token: node.token)
                 self.displayName = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? next.name
                 self.resolvedPath = (obj["path"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? next.path
                 self.fileSize = (obj["size"] as? NSNumber)?.intValue ?? 0
@@ -928,62 +932,133 @@ private struct FileViewerWebView: NSViewRepresentable {
     }
 }
 
-private struct FileViewerMediaView: NSViewRepresentable {
-    let localURL: URL?
-    let remoteURL: URL?
-    let isAudio: Bool
+struct FileViewerMediaView: View {
+    let localURL: URL?; let remoteURL: URL?; let fileName: String; let isAudio: Bool; var onOpenExternal: () -> Void = {}
+    private enum Phase: Equatable { case streaming, downloading(Double?), localFallback(URL), failed(String) }
+    @State private var phase: Phase = .streaming; @State private var retrySeq = 0; @State private var cachedURL: URL?
+    private var sourceKey: String { "\(localURL?.path ?? remoteURL?.absoluteString ?? "")|\(retrySeq)" }
+    private var downloadKey: String { if case .downloading = phase { return sourceKey }; return "" }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> AVPlayerView {
-        let pv = AVPlayerView()
-        pv.controlsStyle = .inline
-        pv.showsFullScreenToggleButton = !isAudio
-        pv.showsSharingServiceButton = false
-        load(pv, context: context)
-        return pv
-    }
-
-    func updateNSView(_ pv: AVPlayerView, context: Context) {
-        pv.showsFullScreenToggleButton = !isAudio
-        load(pv, context: context)
-    }
-
-    static func dismantleNSView(_ pv: AVPlayerView, coordinator: Coordinator) {
-        pv.player?.pause()
-        pv.player = nil
-        coordinator.loadedKey = ""
-    }
-
-    private func load(_ pv: AVPlayerView, context: Context) {
-        let key = localURL?.path ?? remoteURL?.absoluteString ?? ""
-        guard !key.isEmpty, context.coordinator.loadedKey != key else { return }
-        context.coordinator.loadedKey = key
-        pv.player?.pause()
-        if let localURL {
-            pv.player = AVPlayer(url: localURL)
-        } else if let remoteURL {
-            let token = IdeStore.shared.node?.token ?? ""
-            if !token.isEmpty {
-                let authURL = Self.urlWithoutKeyQuery(remoteURL)
-                let asset = AVURLAsset(url: authURL, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]])
-                pv.player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-            } else {
-                pv.player = AVPlayer(url: remoteURL)
+    var body: some View {
+        ZStack {
+            switch phase {
+            case .streaming:
+                MediaPlayerRepresentable(localURL: localURL, remoteURL: remoteURL, fileName: fileName, isAudio: isAudio, reloadToken: retrySeq) { err in
+                    phase = (localURL == nil && remoteURL != nil) ? .downloading(nil) : .failed(err)
+                }.frame(height: isAudio ? 44 : nil)
+            case .localFallback(let url):
+                MediaPlayerRepresentable(localURL: url, remoteURL: nil, fileName: fileName, isAudio: isAudio, reloadToken: retrySeq) { phase = .failed($0) }.frame(height: isAudio ? 44 : nil)
+            case .downloading(let p):
+                VStack(spacing: 10) {
+                    Spinner()
+                    Text(p.map { "Loading \(isAudio ? "audio" : "video")… \(Int(($0 * 100).rounded()))%" } ?? "Loading \(isAudio ? "audio" : "video")…").font(Ink.metaFont).foregroundStyle(Ink.muted)
+                    if let p { GeometryReader { g in ZStack(alignment: .leading) { Capsule().fill(Ink.line); Capsule().fill(Ink.honey).frame(width: max(6, g.size.width * CGFloat(p))) } }.frame(width: 160, height: 4) }
+                }.padding(20).frame(maxWidth: .infinity, maxHeight: isAudio ? nil : .infinity)
+            case .failed(let msg):
+                VStack(spacing: 10) {
+                    Image(systemName: isAudio ? "waveform.slash" : "play.slash").font(.system(size: 22)).foregroundStyle(Ink.faint)
+                    Text("Couldn’t play \(isAudio ? "audio" : "video") inline.").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
+                    Text(msg).font(Ink.metaFont).foregroundStyle(Ink.muted).multilineTextAlignment(.center).lineLimit(3).frame(maxWidth: 360)
+                    HStack(spacing: 8) {
+                        Button("Retry") { retrySeq += 1; phase = .streaming }.buttonStyle(Pill(primary: true))
+                        Button("Open in Default App") { if let cachedURL, FileManager.default.fileExists(atPath: cachedURL.path) { NSWorkspace.shared.open(cachedURL) } else { onOpenExternal() } }.buttonStyle(Pill())
+                    }
+                }.padding(24).frame(maxWidth: .infinity, maxHeight: isAudio ? nil : .infinity)
             }
+        }
+        .onChange(of: sourceKey) { _, _ in resetPhase() }.onAppear { resetPhase() }
+        .task(id: downloadKey) {
+            guard !downloadKey.isEmpty, let remoteURL else { return }
+            do {
+                let url = try await Self.downloadToCache(remoteURL: remoteURL, fileName: fileName, forceRefresh: retrySeq > 0) { frac in Task { @MainActor in if case .downloading = phase { phase = .downloading(frac) } } }
+                guard !Task.isCancelled else { return }; cachedURL = url; phase = .localFallback(url)
+            } catch is CancellationError {} catch { if !Task.isCancelled { phase = .failed(error.localizedDescription) } }
         }
     }
 
-    private static func urlWithoutKeyQuery(_ url: URL) -> URL {
-        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let items = comps.queryItems, items.contains(where: { $0.name == "key" }) else { return url }
-        let filtered = items.filter { $0.name != "key" }
-        comps.queryItems = filtered.isEmpty ? nil : filtered
-        return comps.url ?? url
+    private func resetPhase() {
+        cachedURL = nil; guard localURL == nil, let remoteURL else { phase = .streaming; return }
+        if retrySeq == 0, let existing = Self.existingCachedFile(remoteURL: remoteURL, fileName: fileName) { cachedURL = existing; phase = .localFallback(existing); return }
+        let ext = Self.mediaExtension(forPathOrURL: fileName) ?? Self.mediaExtension(forPathOrURL: remoteURL.path) ?? ""
+        phase = ["webm", "ogv", "ogg"].contains(ext) ? .downloading(nil) : .streaming
     }
+    static func mediaExtension(forPathOrURL value: String) -> String? {
+        let ext = ((value.split(separator: "?", maxSplits: 1).first.map(String.init) ?? value) as NSString).pathExtension.lowercased(); return ext.isEmpty ? nil : ext
+    }
+    static func mimeType(forPathOrURL value: String) -> String? {
+        switch mediaExtension(forPathOrURL: value) ?? "" {
+        case "mp4": "video/mp4"; case "m4v": "video/x-m4v"; case "mov": "video/quicktime"; case "webm": "video/webm"; case "ogv": "video/ogg"
+        case "mp3": "audio/mpeg"; case "m4a": "audio/mp4"; case "wav": "audio/wav"; case "ogg": "audio/ogg"; case "flac": "audio/flac"; case "aac": "audio/aac"
+        default: nil
+        }
+    }
+    static func urlWithoutKeyQuery(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false), let items = comps.queryItems, items.contains(where: { $0.name == "key" }) else { return url }
+        let filtered = items.filter { $0.name != "key" }; comps.queryItems = filtered.isEmpty ? nil : filtered; return comps.url ?? url
+    }
+    static func cacheFileURL(remoteURL: URL, fileName: String) -> URL {
+        var h: UInt64 = 14695981039346656037; for b in urlWithoutKeyQuery(remoteURL).absoluteString.utf8 { h ^= UInt64(b); h = h &* 1099511628211 }
+        let safe = (fileName.isEmpty ? remoteURL.lastPathComponent : fileName).replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+        return FileManager.default.temporaryDirectory.appendingPathComponent("hive-media-cache", isDirectory: true).appendingPathComponent("\(String(format: "%016llx", h))-\(safe.isEmpty ? "media.mp4" : safe)")
+    }
+    private static func existingCachedFile(remoteURL: URL, fileName: String) -> URL? {
+        let u = cacheFileURL(remoteURL: remoteURL, fileName: fileName); return (((try? FileManager.default.attributesOfItem(atPath: u.path))?[.size] as? NSNumber)?.int64Value ?? 0) > 0 ? u : nil
+    }
+    static func parseContentRangeTotal(_ header: String?) -> Int64? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), let slash = raw.lastIndex(of: "/") else { return nil }
+        let tail = String(raw[raw.index(after: slash)...]).trimmingCharacters(in: .whitespaces); return tail == "*" ? nil : Int64(tail)
+    }
+    static func downloadToCache(remoteURL: URL, fileName: String, forceRefresh: Bool, onProgress: @escaping @Sendable (Double?) -> Void) async throws -> URL {
+        if !forceRefresh, let existing = existingCachedFile(remoteURL: remoteURL, fileName: fileName) { return existing }
+        let token = await MainActor.run { IdeStore.shared.node?.token ?? "" }, reqURL = token.isEmpty ? remoteURL : urlWithoutKeyQuery(remoteURL)
+        let dest = cacheFileURL(remoteURL: remoteURL, fileName: fileName), dir = dest.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let part = dir.appendingPathComponent("\(UUID().uuidString).part"); FileManager.default.createFile(atPath: part.path, contents: nil); defer { try? FileManager.default.removeItem(at: part) }
+        let fh = try FileHandle(forWritingTo: part); defer { try? fh.close() }; let chunkBytes: Int64 = 4 * 1024 * 1024; var offset: Int64 = 0, totalBytes: Int64? = nil
+        while true {
+            try Task.checkCancellation(); var req = URLRequest(url: reqURL, timeoutInterval: 60)
+            if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }; req.setValue("bytes=\(offset)-\(offset + chunkBytes - 1)", forHTTPHeaderField: "Range")
+            let (data, resp) = try await URLSession.shared.data(for: req); let http = resp as? HTTPURLResponse, status = http?.statusCode ?? 0
+            if status == 200 { if offset > 0 { try fh.truncate(atOffset: 0) }; try fh.write(contentsOf: data); onProgress(1.0); break }
+            else if status == 206 {
+                guard !data.isEmpty else { throw NSError(domain: "HiveMedia", code: 206, userInfo: [NSLocalizedDescriptionKey: "Empty media chunk received."]) }
+                if let t = parseContentRangeTotal(http?.value(forHTTPHeaderField: "Content-Range")) { totalBytes = t }
+                try fh.write(contentsOf: data); offset += Int64(data.count)
+                if let t = totalBytes { onProgress(min(1.0, Double(offset) / Double(max(1, t)))); if offset >= t { break } } else if Int64(data.count) < chunkBytes { break }
+            } else if status == 416 && offset > 0 { break }
+            else { throw NSError(domain: "HiveMedia", code: status, userInfo: [NSLocalizedDescriptionKey: status == 404 ? "Media file not found on server." : "Server returned HTTP \(status)."]) }
+        }
+        try fh.close(); try? FileManager.default.removeItem(at: dest); try FileManager.default.moveItem(at: part, to: dest); return dest
+    }
+}
 
+private struct MediaPlayerRepresentable: NSViewRepresentable {
+    let localURL: URL?; let remoteURL: URL?; let fileName: String; let isAudio: Bool; let reloadToken: Int; let onFailure: (String) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(onFailure: onFailure) }
+    func makeNSView(context: Context) -> AVPlayerView { let pv = AVPlayerView(); pv.controlsStyle = .inline; pv.showsFullScreenToggleButton = !isAudio; pv.showsSharingServiceButton = false; load(pv, context: context); return pv }
+    func updateNSView(_ pv: AVPlayerView, context: Context) { pv.showsFullScreenToggleButton = !isAudio; load(pv, context: context) }
+    static func dismantleNSView(_ pv: AVPlayerView, coordinator: Coordinator) { coordinator.invalidate(); pv.player?.pause(); pv.player = nil; coordinator.loadedKey = "" }
+    private func load(_ pv: AVPlayerView, context: Context) {
+        let coord = context.coordinator; coord.onFailure = onFailure
+        let rawKey = localURL?.path ?? remoteURL?.absoluteString ?? "", key = rawKey.isEmpty ? "" : "\(rawKey)|\(reloadToken)"
+        guard !key.isEmpty, coord.loadedKey != key else { return }; coord.loadedKey = key; coord.invalidate(); pv.player?.pause()
+        let item: AVPlayerItem
+        if let localURL { item = AVPlayerItem(url: localURL) }
+        else if let remoteURL {
+            let token = IdeStore.shared.node?.token ?? "", authURL = token.isEmpty ? remoteURL : FileViewerMediaView.urlWithoutKeyQuery(remoteURL); var opts: [String: Any] = [:]
+            if !token.isEmpty { opts["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": "Bearer \(token)"] }
+            if #available(macOS 14.0, *), let mime = FileViewerMediaView.mimeType(forPathOrURL: fileName) ?? FileViewerMediaView.mimeType(forPathOrURL: authURL.path) { opts[AVURLAssetOverrideMIMETypeKey] = mime }
+            item = AVPlayerItem(asset: AVURLAsset(url: authURL, options: opts.isEmpty ? nil : opts))
+        } else { return }
+        coord.statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak coord] obs, _ in
+            guard obs.status == .failed else { return }; let msg = obs.error?.localizedDescription ?? "Media playback failed."
+            DispatchQueue.main.async { guard let coord, coord.loadedKey == key else { return }; coord.onFailure(msg) }
+        }
+        pv.player = AVPlayer(playerItem: item)
+    }
     final class Coordinator {
-        var loadedKey = ""
+        var loadedKey = ""; var statusObservation: NSKeyValueObservation?; var onFailure: (String) -> Void
+        init(onFailure: @escaping (String) -> Void) { self.onFailure = onFailure }; func invalidate() { statusObservation?.invalidate(); statusObservation = nil }
     }
 }
 
@@ -1187,11 +1262,11 @@ struct FileViewerContentView: View {
                     } else { FileViewerCodeView(text: model.content, ext: fileExt) }
                 case .pdf, .html: FileViewerWebView(localURL: model.localURL, remoteURL: model.remoteRawURL)
                 case .image: FileViewerImageView(localURL: model.localURL, remoteURL: model.remoteRawURL, name: model.displayName)
-                case .video: FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: false).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
+                case .video: FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, fileName: model.displayName, isAudio: false, onOpenExternal: { model.openInExternalApp() }).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
                 case .audio:
                     VStack(spacing: 16) {
                         Image(systemName: "waveform").font(.system(size: 28)).foregroundStyle(Ink.honey); Text(model.displayName).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1)
-                        FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: true).frame(height: 44).padding(.horizontal, 16)
+                        FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, fileName: model.displayName, isAudio: true, onOpenExternal: { model.openInExternalApp() }).padding(.horizontal, 16)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .binary:
                     VStack(spacing: 12) {

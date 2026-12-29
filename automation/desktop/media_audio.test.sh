@@ -27,7 +27,7 @@ grep -qF 'TaskDashboard.sharedMediaDataStore' automation/desktop/mac/FileViewer.
 grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/FileViewer.swift
 grep -qF 'urlWithoutKeyQuery(' automation/desktop/mac/FileViewer.swift
 grep -qF 'should_trade_key' cloud/server/api/mod.rs
-grep -qF 'preload="auto"' product-design/web/calm-rail-v5-right-panel.js
+grep -qF 'preload="metadata"' product-design/web/calm-rail-v5-right-panel.js
 grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/web/panels.js
 grep -qF 'upgradeOutcomeMedia' product-design/web/mcp-tasks.html
 grep -qF 'primeMedia' product-design/web/hive-kit.html

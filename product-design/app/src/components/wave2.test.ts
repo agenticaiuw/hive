@@ -98,6 +98,14 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     expect(host.querySelectorAll('.code-line').length).toBe(4); expect(host.textContent).not.toContain('Diffs only');
     host.querySelector<HTMLButtonElement>('.code-line.is-add .line-quote')!.click();
     expect(quotes[0]).toMatchObject({ kind: 'file-line', path: 'src/app.ts', line: 2 }); unmount(fv);
+    const vfv = mount(FullFileDiffViewer, { target: host, props: { path: '/api/files/demo.mp4', initialData: { path: '/api/files/demo.mp4', name: 'demo.mp4', kind: 'video', content: null, raw_url: '/api/files/demo.mp4' } } });
+    flushSync();
+    const vid = host.querySelector<HTMLVideoElement>('video');
+    expect(vid?.getAttribute('src')).toBe('/api/files/demo.mp4'); expect(vid?.getAttribute('preload')).toBe('metadata'); expect(vid?.hasAttribute('playsinline')).toBe(true); unmount(vfv);
+    const afv = mount(FullFileDiffViewer, { target: host, props: { path: '/api/files/clip.mp3', initialData: { path: '/api/files/clip.mp3', name: 'clip.mp3', kind: 'audio', content: null, raw_url: '/api/files/clip.mp3' } } });
+    flushSync();
+    const aud = host.querySelector<HTMLAudioElement>('audio');
+    expect(aud?.getAttribute('src')).toBe('/api/files/clip.mp3'); expect(aud?.getAttribute('preload')).toBe('metadata'); unmount(afv);
     const rp = createRightPanelStore(localStorage); rp.openFiles('alpha');
     const panel = mount(RightPanel, { target: host, props: { projectSlug: 'alpha', panel: rp.getState('alpha'), subagents: [], devMode: false, initialFiles: sorted, onnewtab: vi.fn(), onactivate: vi.fn(), onclose: vi.fn(), onresize: vi.fn(), onlaunch: vi.fn(), onopenfile: vi.fn(), onfocussubagent: vi.fn(), onquote: vi.fn() } });
     flushSync(); expect(host.querySelector('[data-file-entry]')?.getAttribute('data-file-entry')).toBe('src/z-mod.ts');

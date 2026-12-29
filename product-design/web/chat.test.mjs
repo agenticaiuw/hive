@@ -1043,7 +1043,7 @@ test('createImageLightboxController navigates multi-image galleries and taskOutc
   const panelsSrc = fs.readFileSync(new URL('./panels.js', import.meta.url), 'utf8');
   assert.ok(panelsSrc.includes('allow="autoplay; fullscreen" allowfullscreen'), 'outcome-frame iframe in panels.js must allow autoplay & fullscreen');
   const rpSrc = fs.readFileSync(new URL('./calm-rail-v5-right-panel.js', import.meta.url), 'utf8');
-  assert.ok(rpSrc.includes('v5-rp-video" controls playsinline preload="auto"') && rpSrc.includes('v5-rp-audio" controls preload="auto"'), 'right-panel video/audio preview must use preload="auto"');
+  assert.ok(rpSrc.includes('v5-rp-video" controls playsinline preload="metadata"') && rpSrc.includes('v5-rp-audio" controls preload="metadata"'), 'right-panel video/audio preview must use preload="metadata"');
   const kitSrc = fs.readFileSync(new URL('./hive-kit.html', import.meta.url), 'utf8');
   assert.ok(kitSrc.includes('primeMedia') && kitSrc.includes("preload', 'auto'"), 'hive-kit.html must upgrade deferred media preload before first play');
 });

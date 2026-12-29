@@ -21,6 +21,7 @@
     })();
     return () => { active = false; };
   });
+  const isMedia = $derived(data?.kind === 'image' || data?.kind === 'video' || data?.kind === 'audio');
   const merged = $derived(mergeFileWithInlineDiff(data?.content ?? '', inlineDiff || data?.diff || ''));
   const qLow = $derived(findQuery.trim().toLowerCase()), jumpLn = $derived(findQuery.trim().startsWith(':') ? Number(findQuery.trim().slice(1)) : (initialLine ?? 0));
   const diffRows = $derived(merged.lines.map((row, idx) => ({
@@ -42,10 +43,14 @@
       {#if merged.hunkRowIndices.length > 0}<button type="button" class="btn ghost" onclick={() => stepHunk(-1)}>Prev</button><span class="faint">{hunkIdx + 1}/{merged.hunkRowIndices.length}</span><button type="button" class="btn ghost" onclick={() => stepHunk(1)}>Next</button>{/if}
     </span>
   </div>
-  <div style="padding:6px 12px;border-bottom:1px solid var(--line)"><input class="in-field" type="search" placeholder="Find in file or :line…" bind:value={findQuery} aria-label="Find in file" /></div>
+  {#if !isMedia}
+    <div style="padding:6px 12px;border-bottom:1px solid var(--line)"><input class="in-field" type="search" placeholder="Find in file or :line…" bind:value={findQuery} aria-label="Find in file" /></div>
+  {/if}
   {#if loading && !data}<div class="rp-scroll muted">Loading file…</div>
   {:else if error && !merged.hasDiff}<div class="rp-scroll diff-del">{error}</div>
   {:else if data?.kind === 'image' && data.raw_url}<div class="rp-scroll"><img src={data.raw_url} alt={data.name} style="max-width:100%;border-radius:8px" /></div>
+  {:else if data?.kind === 'video' && data.raw_url}<div class="rp-scroll"><!-- svelte-ignore a11y_media_has_caption --><video controls playsinline preload="metadata" src={data.raw_url} style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>
+  {:else if data?.kind === 'audio' && data.raw_url}<div class="rp-scroll"><audio controls preload="metadata" src={data.raw_url} style="width:100%"></audio></div>
   {:else}
     <div class="code-scroll" data-inline-diff-lines="1">
       {#each diffRows as r (r.idx)}
