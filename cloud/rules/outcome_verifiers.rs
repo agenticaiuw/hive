@@ -706,18 +706,26 @@ fn is_ui_surface_word(w: &str) -> bool {
 }
 fn is_backend_only_word(w: &str) -> bool {
     let b = if w.ends_with("ss") { w } else { w.strip_suffix('s').unwrap_or(w) };
-    matches!(b, "rust" | "server" | "backend" | "verifier" | "scheduler" | "orchestrator" | "worker" | "harness" | "hook" | "planner" | "database" | "sqlite" | "sql" | "migration" | "schema" | "endpoint" | "graphql" | "cli" | "cargo" | "clippy" | "parser" | "detector" | "classifier" | "mcp")
+    matches!(b, "rust" | "server" | "backend" | "verifier" | "scheduler" | "orchestrator" | "worker" | "harness" | "hook" | "planner" | "database" | "sqlite" | "sql" | "migration" | "schema" | "endpoint" | "graphql" | "cli" | "cargo" | "clippy" | "parser" | "detector" | "classifier" | "mcp" | "gate" | "deterministically")
+}
+fn is_backend_gate_meta_task(title_low: &str, raw_quote_low: &str) -> bool {
+    let has_fe_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/"].iter().any(|p| raw_quote_low.contains(p));
+    if has_fe_path { return false; }
+    let has_meta_target = ["end_tasks", "end_turn", "gates.rs", "verifiers.rs", "outcome_verifiers", "rules.json", "completion gate", "verifier gate"].iter().any(|k| title_low.contains(k) || raw_quote_low.contains(k));
+    let has_enforce_verb = ["enforce", "deterministically", "reject ", "block ", "gate ", "gates "].iter().any(|k| title_low.contains(k));
+    has_meta_target && (has_enforce_verb || has_backend_only(title_low))
 }
 fn has_ui_surface(s: &str) -> bool {
     s.split(|c: char| !c.is_ascii_alphanumeric()).any(is_ui_surface_word) || s.contains("ui cleanup") || s.contains("visual cleanup") || s.contains("visual change") || s.contains("visual polish") || s.contains("web ui") || s.contains("mac ui") || s.contains("ios ui")
 }
 fn has_backend_only(s: &str) -> bool {
-    s.split(|c: char| !c.is_ascii_alphanumeric()).any(is_backend_only_word) || s.contains(".rs") || s.contains("rules.json") || s.contains("habit miner") || s.contains("preference detection") || s.contains("model routing") || s.contains("model selection") || s.contains("rest api") || s.contains("unit test") || s.contains("rule engine")
+    s.split(|c: char| !c.is_ascii_alphanumeric()).any(is_backend_only_word) || s.contains(".rs") || s.contains("end_tasks") || s.contains("rules.json") || s.contains("habit miner") || s.contains("preference detection") || s.contains("model routing") || s.contains("model selection") || s.contains("rest api") || s.contains("unit test") || s.contains("rule engine")
 }
 
 /// True when `title`/`quote` explicitly asks for Before & After visual/UI/screenshot proof.
 pub fn requests_before_after_visual(title: &str, quote: &str) -> bool {
     let (title_low, quote_low, raw_quote_low) = clean_task_spec_parts(title, quote);
+    if is_backend_gate_meta_task(&title_low, &raw_quote_low) { return false; }
     let spec_low = format!("{title_low} {quote_low}");
     if !["before & after", "before and after", "before/after", "before-and-after", "before vs after", "before vs. after"].iter().any(|p| spec_low.contains(p)) { return false; }
     if !has_ui_surface(&spec_low) && !["screenshot", "screenshots", "visual", "preview", "rendered", "screen", "image", "images", "snapshot", "ui ", " ui", "desktop", "mobile"].iter().any(|k| spec_low.contains(k)) { return false; }

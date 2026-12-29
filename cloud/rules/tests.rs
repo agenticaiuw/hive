@@ -769,6 +769,11 @@ fn before_after_screenshot_verifier_blocks_prose_only_after_only_and_duplicate_u
     // Backend .rs task with policy=true -> NOT rejected (no screenshots forced on backend tasks).
     assert!(!verifiers::is_ui_visual_task("Fix quote-aware parser in guards.rs", "update cloud/rules/guards.rs and run cargo test", rs_diff));
     assert!(verifiers::check_task_outcome_alignment_with_policy("Fix quote-aware parser in guards.rs", "update cloud/rules/guards.rs and run cargo test", "Root cause: raw split broke on quoted pipes; switched git_push_target to shell_segments and added regression tests.", "", rs_diff, true).is_none());
+
+    // Meta backend gate task enforcing before/after screenshots in end_tasks -> NOT misclassified as a UI task needing screenshots of itself.
+    let meta_title = "Enforce real Before AND After screenshots (not text-only or After-only) deterministically in end_tasks for UI tasks";
+    assert!(!verifiers::requests_before_after_visual(meta_title, meta_title));
+    assert!(verifiers::check_task_outcome_alignment_with_policy(meta_title, meta_title, "Implemented check_before_after_screenshots and wired it into end_tasks completion gates with regression tests.", "", rs_diff, true).is_none());
 }
 
 #[allow(unexpected_cfgs)]

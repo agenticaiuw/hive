@@ -900,6 +900,18 @@ fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
     let clean_title = strip_attachment_wrappers(title);
     let clean_quote = strip_attachment_wrappers(quote);
     let title_low = strip_markdown_code(&clean_title).to_ascii_lowercase();
+    let raw_quote = strip_markdown_code(&clean_quote);
+    let raw_quote_low = raw_quote.to_ascii_lowercase();
+    let has_frontend_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/"]
+        .iter().any(|p| raw_quote_low.contains(p));
+    if !has_frontend_path
+        && ["end_tasks", "end_turn", "gates.rs", "verifiers.rs", "outcome_verifiers", "rules.json", "completion gate", "verifier gate"]
+            .iter().any(|k| title_low.contains(k) || raw_quote_low.contains(k))
+        && ["enforce", "deterministically", "reject ", "block ", "gate ", "gates ", "verifier"]
+            .iter().any(|k| title_low.contains(k))
+    {
+        return false;
+    }
     if has_direct_visual_phrase(&title_low) { return true; }
     const UI_CHANGE: &[&str] = &[
         "redesign", "ui cleanup", "visual cleanup", "visual redesign", "visual change", "visual polish",
@@ -922,7 +934,6 @@ fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
     ];
     let title_has_ui = UI_CHANGE.iter().any(|k| title_low.contains(k))
         || ["screenshot", "video", "screencast", "visual", "preview", "ui ", " ui"].iter().any(|k| title_low.contains(k));
-    let raw_quote = strip_markdown_code(&clean_quote);
     let quote_no_examples = strip_quoted_examples(&raw_quote);
     let quote_lines_clean: String = quote_no_examples.lines().filter(|line| {
         let l = line.trim().to_ascii_lowercase();
@@ -933,8 +944,6 @@ fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
             && !l.contains("requests_visual_deliverable")
     }).collect::<Vec<_>>().join(" ");
     let quote_low = quote_lines_clean.to_ascii_lowercase();
-    let has_frontend_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/"]
-        .iter().any(|p| raw_quote.to_ascii_lowercase().contains(p));
     let is_backend_only = !title_has_ui && !has_frontend_path && (
         BACKEND_TITLE.iter().any(|k| title_low.contains(k))
         || [".rs", "cloud/server/", "cloud/rules/", "cargo test", "cargo clippy"].iter().any(|k| raw_quote.to_ascii_lowercase().contains(k))
