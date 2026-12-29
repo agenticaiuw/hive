@@ -22,16 +22,9 @@ import UniformTypeIdentifiers
 extension IdeStore {
     // Moving between chats and pages.
     func openHive() {
-        selectedChat = nil; direct = false; viewingOrchestrator = false; attachedPath = ""; runTarget = "all"
+        selectedChat = nil; direct = false; attachedPath = ""; runTarget = "all"
         loadActiveDraft()
         show(.agents)
-    }
-    func openOrchestrator() {
-        focusLogId = 0; viewingOrchestrator = true
-        selectedChat = nil; direct = false; attachedPath = ""; runTarget = "all"
-        page = .chat; sessionTab = .activity
-        resetRemoteChat(keepCached: nil)
-        refreshChat()
     }
     func isTaskOutcomeCached(_ id: Int) -> Bool {
         guard id > 0, let cur = taskOutcomes[id] else { return false }
@@ -88,7 +81,6 @@ extension IdeStore {
             let stepRows: [TaskLogStep] = (r["steps"] as? [[String: Any]] ?? []).map { m in
                 TaskLogStep(id: (m["id"] as? NSNumber)?.intValue ?? 0, at: (m["at"] as? NSNumber)?.int64Value ?? 0, who: m["who"] as? String ?? "tool", text: m["text"] as? String ?? "", subagentName: m["subagent_name"] as? String ?? "", source: m["source"] as? String ?? "", filePath: m["file_path"] as? String ?? m["path"] as? String ?? "", diff: m["diff"] as? String ?? m["patch"] as? String ?? "", added: (m["added"] as? NSNumber)?.intValue ?? 0, removed: (m["removed"] as? NSNumber)?.intValue ?? 0)
             }
-            OwnerTaskOutcomeCache.update(taskId: id, from: r)
             taskOutcomes[id] = TaskOutcomeDetail(
                 id: id,
                 title: r["title"] as? String ?? "",
@@ -173,7 +165,6 @@ extension IdeStore {
         }
     }
     func openHiveTarget(_ target: String, projectSlug: String? = nil, baseDir: String? = nil) {
-        if target == "hive://orchestrator" { openOrchestrator(); return }
         if target == "hive://apps" { show(.apps); return }
         if target == "hive://devices" || target == "hive://settings" || target.hasPrefix("hive://settings?") {
             if let q = target.split(separator: "?", maxSplits: 1).dropFirst().first,
@@ -182,18 +173,16 @@ extension IdeStore {
             }
             show(.devices); return
         }
-        if target == "hive://memory/vault" { expandSavedLogins = true; show(.devices); return }
-        if target == "hive://memory/index" { showIndexLife.toggle(); return }
+        if target == "hive://memory/vault" { expandSavedLogins = true; settingsTab = "rules"; show(.devices); return }
         if target.hasPrefix("hive://knowledge") {
             if let q = target.split(separator: "?", maxSplits: 1).dropFirst().first,
                let tab = q.split(separator: "&").first(where: { $0.hasPrefix("tab=") }) {
                 let t = String(tab.dropFirst(4))
                 switch t {
-                case "rules": settingsOverlay = .rules; show(.devices); return
-                case "brief": settingsOverlay = .brief; show(.devices); return
-                case "playbooks": settingsOverlay = .playbooks; show(.devices); return
-                case "diagnostics": settingsOverlay = .diagnostics; show(.devices); return
-                case "agents": showAlwaysOnInspector = true; show(.agents); return
+                case "rules": settingsTab = "rules"; settingsOverlay = .rules; show(.devices); return
+                case "brief": settingsTab = "rules"; settingsOverlay = .brief; show(.devices); return
+                case "playbooks": settingsTab = "rules"; settingsOverlay = .playbooks; show(.devices); return
+                case "diagnostics": settingsTab = "advanced"; settingsOverlay = .diagnostics; show(.devices); return
                 default: kbViewTab = t; kbViewRev += 1
                 }
             }
@@ -304,10 +293,10 @@ extension IdeStore {
     }
     private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false, preferActivity: Bool = false) {
         let prevDraftKey = sessionDraftKey
-        page = .chat; selectedChat = id; viewingOrchestrator = false
+        page = .chat; selectedChat = id
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
-        showTerm = false; termLog = ""; termInput = ""; auditPlan = nil
+        termLog = ""; termInput = ""
         resetRemoteChat(keepCached: id); direct = fresh || (id == nil && inFolder)
         let openTasks = id.flatMap { tid in sessions.first { $0.focus.id == tid || $0.tasks.contains { $0.id == tid } }?.tasks }.map(BoardSession.visiblePanelTasks) ?? []
         sessionTab = (fresh || inFolder || preferActivity) ? .activity : (!openTasks.isEmpty ? .tasks : .workspace)
@@ -343,9 +332,8 @@ extension IdeStore {
     }
     func show(_ p: Page, result: String = "") {
         let prevKey = sessionDraftKey; searchResult = result
-        if p != .chat { viewingOrchestrator = false }
         if p == .agents && (selectedChat != nil || direct || !attachedPath.isEmpty) { selectedChat = nil; direct = false; attachedPath = ""; runTarget = "all" }
-        if p == .rules { settingsOverlay = .rules; page = .devices; if sessionDraftKey != prevKey { loadActiveDraft() }; refreshState(); return }
+        if p == .rules { settingsTab = "rules"; settingsOverlay = .rules; page = .devices; if sessionDraftKey != prevKey { loadActiveDraft() }; refreshState(); return }
         page = p
         if sessionDraftKey != prevKey { loadActiveDraft() }
         refreshState()
@@ -496,15 +484,14 @@ extension IdeStore {
         else { AntigravityBridge.markInboxDirty(agentName: agent) }
         return ok
     }
-    nonisolated static func newSessionRequestBody(prompt: String, project: String, folder: String, provider: String, model: String, effort: String, mode: String, onMac: Bool, workspaceTransferred: Bool, clientMsgId: String, auditPlan: [String: Any]? = nil) -> [String: Any] {
+    nonisolated static func newSessionRequestBody(prompt: String, project: String, folder: String, provider: String, model: String, effort: String, mode: String, onMac: Bool, workspaceTransferred: Bool, clientMsgId: String) -> [String: Any] {
         var sb: [String: Any] = ["prompt": prompt, "folder": folder, "project": project, "provider": provider, "model": model, "effort": effort, "node": "mac", "edit_on_device": onMac, "workspace_transferred": workspaceTransferred, "nodes": onMac ? ["vm", "mac"] : ["vm"], "client_msg_id": clientMsgId]
         if mode == "plan" { sb["mode"] = "plan" }
-        if let auditPlan { sb["audit_plan"] = auditPlan }
         return sb
     }
-    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil, projectOverride: String? = nil, folderOverride: String? = nil, forceNewSession: Bool = false, deduplicatedByUI: Bool = false) async -> Bool {
+    func send(_ draft: String, files: [URL], option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil, projectOverride: String? = nil, folderOverride: String? = nil, forceNewSession: Bool = false, deduplicatedByUI: Bool = false) async -> Bool {
         lastApiFailureWasTransient = false
-        let uiChat = forceNewSession ? nil : selectedChat, tid = forceNewSession ? nil : (targetTaskId ?? selectedChat), proj = projectOverride ?? selectedProject, cwd = activeCwd, folder = folderOverride ?? chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = forceNewSession || (tid == nil && (direct || !folder.isEmpty))
+        let uiChat = forceNewSession ? nil : selectedChat, tid = forceNewSession ? nil : (targetTaskId ?? selectedChat), proj = projectOverride ?? selectedProject, folder = folderOverride ?? chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = forceNewSession || tid == nil
         let draftKey = draftKeyOverride ?? (tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)"))
         let clientMsgId = DurableOutboxStore.shared.activeClientMsgId(forDraftKey: draftKey) ?? UUID().uuidString
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -587,11 +574,11 @@ extension IdeStore {
                     if let qarr = resp["queued_messages"] as? [[String: Any]], selectedChat == tid { queuedMessages = qarr.map(QueuedMessageItem.init) }
                     if resp["queued"] as? Bool == true { wasQueued = true; flash("Queued for next turn") }
                 }
-            } else if fresh {
+            } else {
                 let reqProj = projectOverride != nil ? proj : (folder.isEmpty ? "" : proj)
-                let sb = Self.newSessionRequestBody(prompt: text, project: reqProj, folder: sessionFolder, provider: prov, model: mod, effort: reqEff, mode: m, onMac: onMac, workspaceTransferred: transferredPath != nil, clientMsgId: clientMsgId, auditPlan: auditPlan)
+                let sb = Self.newSessionRequestBody(prompt: text, project: reqProj, folder: sessionFolder, provider: prov, model: mod, effort: reqEff, mode: m, onMac: onMac, workspaceTransferred: transferredPath != nil, clientMsgId: clientMsgId)
                 ok = await api("POST", "/api/sessions", body: sb, timeout: 30, idempotent: true)
-            } else { ok = await api("POST", "/api/requests", body: ["text": text, "node": "mac", "client_msg_id": clientMsgId, "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30, idempotent: true) }
+            }
             let createdId = (ok as? [String: Any])?["id"] as? Int ?? ((ok as? [String: Any])?["id"] as? NSNumber)?.intValue
             if ok == nil {
                 PromptTimelineStore.shared.removeOptimistic(clientMsgId: clientMsgId)
@@ -676,60 +663,6 @@ extension IdeStore {
             }
             refreshState()
         }
-    }
-    func dismissAuditPlan() { auditPlan = nil }
-    func toggleAuditStep(_ id: String) {
-        guard var plan = auditPlan, let i = plan.steps.firstIndex(where: { $0.id == id }) else { return }
-        plan.steps[i].enabled.toggle(); auditPlan = plan
-    }
-    func loadAuditPlan() {
-        guard inFolder, !loadingAuditPlan else { return }
-        loadingAuditPlan = true
-        let cwd = activeCwd, proj = selectedProject, bin = Self.hiveBin, pe = loginPath, me = self
-        Task {
-            defer { me.loadingAuditPlan = false }
-            if FileManager.default.fileExists(atPath: cwd) {
-                let raw = await Task.detached { Self.runSync(bin, ["audit", cwd], cwd: cwd, pathEnv: pe) }.value
-                if raw.0, let obj = try? JSONSerialization.jsonObject(with: Data(raw.1.utf8)) as? [String: Any] {
-                    me.auditPlan = CodebaseAuditPlan.parse(obj); return
-                }
-            }
-            if let obj = await me.api("POST", "/api/audit/plan", body: ["folder": cwd, "project": proj], timeout: 30) as? [String: Any] {
-                me.auditPlan = CodebaseAuditPlan.parse(obj)
-            } else {
-                me.flash("Couldn’t scan this folder for an audit plan.")
-            }
-        }
-    }
-    func startCodebaseAudit() {
-        guard let plan = auditPlan else { return }
-        guard plan.steps.contains(where: \.enabled) else { flash("Select at least one audit step."); return }
-        let prompt = "Audit codebase: \(plan.name)", payload = plan.payload
-        auditPlan = nil
-        Task { _ = await send(prompt, files: [], auditPlan: payload) }
-    }
-    func startPersonalAudit(exclude: [String], focus: String, continuous: Bool = true, provider chosenProvider: String? = nil, model chosenModel: String? = nil, effort chosenEffort: String? = nil) {
-        let p = (chosenProvider?.isEmpty == false ? chosenProvider : nil) ?? provider
-        let m = chosenModel ?? (chosenProvider == nil ? activeModel : "")
-        let e = chosenEffort ?? (chosenProvider == nil ? activeEffort : "")
-        var body: [String: Any] = [
-            "title": "Index My Life",
-            "node": "mac",
-            "personal_audit": ["exclude": exclude, "mode": "full", "focus": focus.trimmingCharacters(in: .whitespacesAndNewlines), "continuous": continuous],
-        ]
-        if !p.isEmpty { body["provider"] = p }
-        if !m.isEmpty { body["model"] = m }
-        if !e.isEmpty && e != "default" { body["effort"] = e }
-        Task {
-            guard let r = await api("POST", "/api/sessions", body: body, timeout: 30) as? [String: Any],
-                  let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 else { return }
-            flash("Started Index My Life")
-            open(task: tid)
-            refreshState()
-        }
-    }
-    func setIndexLifeContinuous(_ enabled: Bool) {
-        Task { _ = await api("POST", "/api/index-life/config", body: ["enabled": enabled]); refreshState() }
     }
     private var macPasswordKeychainQuery: [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.personal-agent.authentication", kSecAttrAccount as String: "mac"] }
     func refreshMacPasswordStatus() {
@@ -1281,54 +1214,6 @@ extension IdeStore {
                     me.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90)))
                 }
             }
-        }
-    }
-    func summonSpecialist(_ sp: SpecialistItem) {
-        if sp.taskId > 0 {
-            open(task: sp.taskId)
-            if sp.id > 0 { Task { _ = await api("POST", "/api/specialists/\(sp.id)/state", body: ["status": "active", "task_id": sp.taskId]); refreshState() } }
-            return
-        }
-        Task {
-            let prompt = sp.prompt.isEmpty ? (sp.description.isEmpty ? sp.title : sp.description) : sp.prompt
-            guard let r = await api("POST", "/api/tasks", body: ["title": sp.title, "quote": prompt, "mode": "specialist"]) as? [String: Any],
-                  let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 else { flash("Could not summon \(sp.title)"); return }
-            if sp.id > 0 { _ = await api("POST", "/api/specialists/\(sp.id)/state", body: ["status": "active", "task_id": tid]) }
-            refreshState(); open(task: tid)
-        }
-    }
-    func setSpecialistState(_ sp: SpecialistItem, status: String) {
-        guard sp.id > 0 else { return }
-        Task {
-            if await api("POST", "/api/specialists/\(sp.id)/state", body: ["status": status]) != nil {
-                flash(status == "archived" ? "Archived \(sp.title)" : (status == "dormant" ? "Marked \(sp.title) dormant" : "Activated \(sp.title)"))
-                refreshState()
-            }
-        }
-    }
-    func completeOwnerTask(_ item: TaskItem, note: String = "", onDone: ((Bool) -> Void)? = nil) {
-        guard item.id > 0 else { onDone?(false); return }
-        let clean = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            let res = await api("POST", "/api/tasks/\(item.id)/complete", body: clean.isEmpty ? [:] : ["outcome": clean], timeout: 20, idempotent: true) as? [String: Any]
-            let ok = res != nil && (res?["ok"] as? Bool != false)
-            let unblocked = (res?["unblocked"] as? [Any])?.count ?? 0
-            flash(ok ? (unblocked > 0 ? "Marked done — unblocked \(unblocked) \(unblocked == 1 ? "task" : "tasks")." : "Marked done.") : "Couldn’t complete task.")
-            refreshState(); fetchTaskOutcome(item.id, force: true); onDone?(ok)
-        }
-    }
-    func replyToOwnerTask(_ item: TaskItem, text: String, onDone: ((Bool) -> Void)? = nil) {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard item.id > 0, !clean.isEmpty else { onDone?(false); return }
-        let projIdx = FastProjectIndex(projects: projects), canon = projIdx.canonicalSlug(item.project)
-        let leadTaskId = item.agentId > 0 ? item.id : (projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame })?.leadTaskId ?? 0)
-        let targetId = leadTaskId > 0 ? leadTaskId : item.id, cmid = UUID().uuidString
-        var body: [String: Any] = ["text": clean, "client_msg_id": cmid]
-        if targetId != item.id { body["follows_up_task_id"] = item.id }
-        Task {
-            let ok = await api("POST", "/api/tasks/\(targetId)/message", body: body, timeout: 25, idempotent: true) != nil
-            flash(ok ? "Sent reply." : "Couldn’t send reply.")
-            refreshState(); fetchTaskOutcome(item.id, force: true); onDone?(ok)
         }
     }
     func markAllDoneTasksRead(projectSlug: String? = nil, agentId: Int? = nil, taskIds: [Int]? = nil, nowMs: Int64? = nil) {

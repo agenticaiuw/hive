@@ -716,7 +716,7 @@ struct DiffOutcomeView: View {
 
 private struct CollapsibleOutcomeSection: View {
     let summary: String; let bodyMarkdown: String; var baseDir: String? = nil; var projectSlug: String? = nil; var gallery: [OutcomeImageItem] = []
-    let onQuote: (String) -> Void; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false; let onOpenLink: (String) -> Void
+    let onQuote: (String) -> Void; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false; let onOpenLink: (String) -> Void; var onOpenFileDiff: ((String, String) -> Void)? = nil
     @State private var open = false
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -729,7 +729,7 @@ private struct CollapsibleOutcomeSection: View {
             }.buttonStyle(HandPlain()).handCursor()
             if open {
                 Hair()
-                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, projectSlug: projectSlug, sharedGallery: gallery, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink)
+                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, projectSlug: projectSlug, sharedGallery: gallery, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink, onOpenFileDiff: onOpenFileDiff)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -867,7 +867,7 @@ struct RichOutcomeView: View {
     let onQuote: (String) -> Void
     var onPickElement: ((WorkspaceElementRef) -> Void)? = nil
     var selectMode: Bool = false
-    let onOpenLink: (String) -> Void
+    let onOpenLink: (String) -> Void; var onOpenFileDiff: ((String, String) -> Void)? = nil
     private let galleryCols = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 10, alignment: .top)]
     var body: some View {
         let blocks = RichOutcomeParser.parse(markdown)
@@ -879,7 +879,7 @@ struct RichOutcomeView: View {
                     UnifiedMarkdownView(markdown: doc, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case let .diff(patch):
-                    DiffOutcomeView(diff: patch, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode)
+                    DiffOutcomeView(diff: patch, onOpenFileDiff: onOpenFileDiff, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode)
                 case let .image(caption, path):
                     OutcomeImageCard(caption: caption, source: path, compact: false, gallery: allImages, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink)
                 case let .imageGallery(items):
@@ -891,7 +891,7 @@ struct RichOutcomeView: View {
                         }
                     }
                 case let .collapsible(summary, body):
-                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, projectSlug: projectSlug, gallery: allImages, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink)
+                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, projectSlug: projectSlug, gallery: allImages, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink, onOpenFileDiff: onOpenFileDiff)
                 }
             }
         }
@@ -905,20 +905,22 @@ struct TaskSettingControl: Identifiable, Equatable {
 }
 
 private struct InlineNeedsErrorCard: View {
-    let task: TaskItem
+    let task: TaskItem; var detailWhy = ""; var detailNeed = ""
     @ObservedObject var s: IdeStore
     var body: some View {
         let providerId = Composer.inferredProvider(for: task).isEmpty ? s.provider : Composer.inferredProvider(for: task)
+        let whyText = TaskOutcomeWorkspaceView.stripBlockedPrefix(detailWhy.isEmpty ? task.why : detailWhy)
+        let needText = TaskOutcomeWorkspaceView.stripBlockedPrefix(detailNeed.isEmpty ? task.need : detailNeed)
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Circle().fill(Ink.alert).frame(width: 6, height: 6)
                 Text("Needs attention").font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert)
             }
-            if !task.why.isEmpty {
-                Text(task.why).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if !whyText.isEmpty {
+                Text(whyText).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
-            if !task.need.isEmpty && (task.why.isEmpty || !task.need.localizedCaseInsensitiveContains(task.why.prefix(24))) {
-                Text(task.need).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if !needText.isEmpty && (whyText.isEmpty || !TaskOutcomeWorkspaceView.isDuplicateWaitingCopy(needText, of: [whyText])) {
+                Text(needText).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             if task.agentRole != "external" {
                 if task.isProviderError {
@@ -986,14 +988,17 @@ struct TaskOutcomeWorkspaceView: View {
     private func commitPickedElement(_ ref: WorkspaceElementRef) {
         if let onPickElement { onPickElement(ref) } else { onQuote(ref.markdownQuote) }
     }
+    private func openOutcomeFileDiff(_ path: String, _ slice: String) {
+        _ = s.openFileTab(path: path, projectSlug: taskProjectSlug, baseDir: taskBaseDir, inlineDiff: slice.isEmpty ? nil : slice, preferDiff: true)
+    }
     @ViewBuilder private func outcomeLabeled(_ label: String, markdown: String) -> some View {
-        if !markdown.isEmpty { VStack(alignment: .leading, spacing: 5) { Text(label).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: markdown, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) } }
+        if !markdown.isEmpty { VStack(alignment: .leading, spacing: 5) { Text(label).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: markdown, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }, onOpenFileDiff: openOutcomeFileDiff) } }
     }
     @ViewBuilder private func outcomeEmbed(html: String, path: String, version: Int64, loading: Binding<Bool>) -> some View {
         if !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let widgetLabel = CalmRailModel.cleanTitle(item.title.isEmpty ? "HTML widget" : item.title)
             ZStack(alignment: .topTrailing) {
-                TaskDashboard(id: item.id, version: version, customPath: path, loading: loading, onQuote: onQuote, onPickElement: commitPickedElement) // @rule-exempt:immune-62
+                TaskDashboard(id: item.id, version: version, customPath: path, loading: loading, onQuote: onQuote, onPickElement: commitPickedElement)
                     .frame(minHeight: 380, idealHeight: 500).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
                 if hoveringWidget {
                     Button("Quote") { commitPickedElement(WorkspaceElementRef(label: widgetLabel, selector: "widget", tag: "widget", text: widgetLabel, frameHref: path, cropPath: "")) }
@@ -1006,7 +1011,7 @@ struct TaskOutcomeWorkspaceView: View {
     }
     @ViewBuilder private func outcomeDiffBlock(_ diff: String) -> some View {
         if !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            DiffOutcomeView(diff: diff, onOpenFileDiff: { p, slice in _ = s.openFileTab(path: p, projectSlug: taskProjectSlug, baseDir: taskBaseDir, inlineDiff: slice.isEmpty ? nil : slice, preferDiff: true) }, onQuote: onQuote, onPickElement: commitPickedElement).padding(.top, 22) // @rule-exempt:immune-62
+            DiffOutcomeView(diff: diff, onOpenFileDiff: openOutcomeFileDiff, onQuote: onQuote, onPickElement: commitPickedElement).padding(.top, 22)
         }
     }
 
@@ -1040,15 +1045,16 @@ struct TaskOutcomeWorkspaceView: View {
             return c.count <= r.count + 24 && (c.hasPrefix(r) || (r.count >= 20 && c.contains(r)))
         }
     }
-    static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?, isLoading: Bool = false) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool, liveProgress: String) {
+    static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?, isLoading: Bool = false, hasInlineErrorCard: Bool = false) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool, liveProgress: String) {
         let detailOutcome = detail?.outcome ?? "", fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome), cleanProg = stripBlockedPrefix(item.progress)
         guard item.status == "needs" else { return ("", "", fullOutcome, false, (item.status != "done" && !cleanProg.isEmpty && !isDuplicateWaitingCopy(cleanProg, of: [fullOutcome, item.title])) ? cleanProg : "") }
         if item.hasPendingApproval { return ("", "", stripBlockedPrefix(fullOutcome), false, "") }
         let hasOwnClarify = item.clarifyTaskId == 0 || item.clarifyTaskId == item.id
         let prompt = item.decisionPrompt, hasClarify = hasOwnClarify && !item.effectiveNeedsIsError && (!item.clarifyFields.isEmpty || (item.workspaceDecision && (!item.clarifyOptions.isEmpty || !item.question.isEmpty || !prompt.isEmpty)))
         let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
-        let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
-        let showNeed = (!cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
+        let suppressForErrCard = hasInlineErrorCard && item.effectiveNeedsIsError
+        let showWhy = (!suppressForErrCard && !cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
+        let showNeed = (!suppressForErrCard && !cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
         let refs = [cleanNeed, cleanWhy, prompt], cleanOutcome = stripBlockedPrefix(fullOutcome), detailPending = isLoading || detail == nil || (item.updated > 0 && detail!.updated < item.updated)
         let bodyText = !cleanOutcome.isEmpty ? (isDuplicateWaitingCopy(cleanOutcome, of: refs) ? "" : cleanOutcome) : (detailPending ? "" : ((!cleanProg.isEmpty && cleanProg.count < 225 && !cleanProg.hasSuffix("…") && !isDuplicateWaitingCopy(cleanProg, of: refs)) ? cleanProg : ""))
         return (showWhy, showNeed, bodyText, hasClarify, "")
@@ -1090,7 +1096,6 @@ struct TaskOutcomeWorkspaceView: View {
     }
     static func resolvedStatusLabel(for item: TaskItem, detail: TaskOutcomeDetail?, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> String {
         if item.status == "done" { return "Done" }
-        if item.isOwnerTask && item.status != "dropped" { return item.status == "waiting_on" ? "Up next" : "Your turn" }
         if resolvedBackingSubagent(for: item, detail: detail, allTasks: allTasks, subagents: subagents, projects: projects) != nil || item.status == "working" { return "In progress" }
         if item.status == "waiting_on" { return "Up next" }
         if item.status == "needs" && item.effectiveNeedsIsError { return "Needs attention" }
@@ -1099,7 +1104,7 @@ struct TaskOutcomeWorkspaceView: View {
     }
 
     var body: some View {
-        let detail = s.taskOutcomes[item.id], isDone = item.status == "done", isNeeds = item.status == "needs", isWaitingOn = item.status == "waiting_on", isWorking = item.status == "working", isUnread = IdeStore.isPanelTaskUnread(item), isOwnerPending = item.isOwnerTask && !isDone && item.status != "dropped"
+        let detail = s.taskOutcomes[item.id], isDone = item.status == "done", isNeeds = item.status == "needs", isWaitingOn = item.status == "waiting_on", isWorking = item.status == "working", isUnread = IdeStore.isPanelTaskUnread(item)
         let isErr = isNeeds && item.effectiveNeedsIsError
         let backingSub = Self.resolvedBackingSubagent(for: item, detail: detail, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects), isSubBackedWorking = backingSub != nil
         let revState = Self.resolveDisplayedRevision(history: detail?.outcomeHistory ?? [], pinnedRev: pinnedRev, showAll: false)
@@ -1107,8 +1112,8 @@ struct TaskOutcomeWorkspaceView: View {
         let fullHtml = archivedRev?.outcomeHtml ?? (detail?.outcomeHtml ?? ""), fullDiff = archivedRev?.outcomeDiff ?? (detail?.outcomeDiff ?? ""), fullQuote = (detail?.quote.isEmpty == false) ? detail!.quote : item.quote
         let htmlPath = (archivedRev.map { $0.id > 0 ? "/api/tasks/\(item.id)/outcome/view?rev=\($0.id)" : "/api/tasks/\(item.id)/outcome/view" }) ?? "/api/tasks/\(item.id)/outcome/view"
         let htmlVersion: Int64 = archivedRev.map { $0.id > 0 ? Int64($0.id) : max($0.at, 1) } ?? max(detail?.updated ?? 0, item.updated, 1)
-        let isFetching = s.loadingTaskOutcomes.contains(item.id)
-        let w = Self.waitingDisplay(item: item, detail: detail, isLoading: isFetching)
+        let isFetching = s.loadingTaskOutcomes.contains(item.id), showInlineErrCard = isErr && !item.hasPendingApproval && showInlineDecisionSubmit
+        let w = Self.waitingDisplay(item: item, detail: detail, isLoading: isFetching, hasInlineErrorCard: showInlineErrCard)
         let archWhy = archivedRev.map { Self.stripBlockedPrefix($0.why) } ?? ""
         let archNeed = archivedRev.map { Self.stripBlockedPrefix($0.need) } ?? ""
         let showWhy = archivedRev != nil ? ((!archWhy.isEmpty && !Self.isDuplicateWaitingCopy(archWhy, of: [archivedRev!.outcome])) ? archWhy : "") : w.showWhy
@@ -1118,7 +1123,7 @@ struct TaskOutcomeWorkspaceView: View {
         let activeSubs: [SubagentItem] = (backingSub.map { [$0] } ?? []) + folded.activeSubs.filter { sub in backingSub.map { $0.id != sub.id && (sub.taskId <= 0 || $0.taskId != sub.taskId) } ?? true }
         let inlineDecision = Self.inlineDecision(for: item, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
         let statusLabel = Self.resolvedStatusLabel(for: item, detail: detail, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
-        let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : ((isNeeds || isWorking || isSubBackedWorking || (isOwnerPending && !isWaitingOn)) ? Ink.honey : Ink.muted))
+        let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : ((isNeeds || isWorking || isSubBackedWorking) ? Ink.honey : Ink.muted))
         let durText = Self.cleanDisplayDuration(CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects))
         let latestActivityAt = max(item.updated, backingSub?.updated ?? 0, stepRows.last?.step.at ?? 0)
         let agoRaw = latestActivityAt > 0 ? IdeStore.ago(s.now, latestActivityAt) : ""
@@ -1141,7 +1146,8 @@ struct TaskOutcomeWorkspaceView: View {
         let timedOut = loadTimedOut && stale
         let showQuietProgress = bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent"))
         let primarySubNames: Set<String> = Set(activeSubs.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty } + [detail?.activeSubagent?.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""].filter { !$0.isEmpty })
-        let showSecondaryHair = !earlierRevs.isEmpty || !deltaRecalled.isEmpty || !stepRows.isEmpty || (!isOwnerPending && !fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines))
+        let hasOutcomeAbove = !bodyText.isEmpty || !fullHtml.isEmpty || !fullDiff.isEmpty || !showWhy.isEmpty || !showNeed.isEmpty
+        let showSecondaryHair = !earlierRevs.isEmpty || !deltaRecalled.isEmpty || !stepRows.isEmpty || (!fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines))
 
         ScrollViewReader { scrollProxy in
         VStack(spacing: 0) {
@@ -1154,25 +1160,23 @@ struct TaskOutcomeWorkspaceView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         outcomeControlsSection(controls)
                         if revState.hasNewerUpdate, let latest = revState.latest { outcomeNewerBanner(latest: latest) }
-                        if isOwnerPending && archivedRev == nil {
-                            OwnerTaskActionBlockView(item: item, detail: detail, extra: OwnerTaskOutcomeCache.extras[item.id], allTasks: s.allTasks, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }, onSelectTask: { tid in if let onSelectTask, sessionTasks.contains(where: { $0.id == tid }) { onSelectTask(tid) } else { s.open(task: tid) } })
-                        } else if isNeeds || archivedRev != nil {
+                        if isNeeds || archivedRev != nil {
                             outcomeLabeled("Context", markdown: showWhy)
                             outcomeLabeled("Waiting on", markdown: showNeed)
                         }
                         outcomeEmbed(html: fullHtml, path: htmlPath, version: htmlVersion, loading: $htmlLoading)
-                        outcomeBodyContent(bodyText: isOwnerPending && archivedRev == nil ? "" : bodyText, fullHtml: fullHtml, fullDiff: fullDiff, showQuietProgress: isOwnerPending ? false : showQuietProgress, liveProgress: isOwnerPending ? "" : w.liveProgress, activeSubs: activeSubs, isFetching: isFetching, stale: isOwnerPending ? false : stale, timedOut: timedOut, isNeeds: isNeeds, isDone: isDone, isWaitingOn: isWaitingOn, isSubBackedWorking: isSubBackedWorking, hasClarifyCard: hasClarifyCard, archivedRev: archivedRev, showWhy: showWhy, showNeed: showNeed, inlineDecision: inlineDecision, isOwnerPending: isOwnerPending)
+                        outcomeBodyContent(bodyText: bodyText, fullHtml: fullHtml, fullDiff: fullDiff, showQuietProgress: showQuietProgress, liveProgress: w.liveProgress, activeSubs: activeSubs, isFetching: isFetching, stale: stale, timedOut: timedOut, isNeeds: isNeeds, isDone: isDone, isWaitingOn: isWaitingOn, isSubBackedWorking: isSubBackedWorking, hasClarifyCard: hasClarifyCard, archivedRev: archivedRev, showWhy: showWhy, showNeed: showNeed, inlineDecision: inlineDecision)
                         if let dec = inlineDecision {
-                            if !dec.clarifyFields.isEmpty { StructuredReviewCard(task: dec, s: s).id("inline-decision").padding(.top, 4) }
-                            else { ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true).id("inline-decision").padding(.top, 4) }
-                        } else if isErr && !item.hasPendingApproval && showInlineDecisionSubmit {
-                            InlineNeedsErrorCard(task: item, s: s).id("inline-decision").padding(.top, 4)
+                            if !dec.clarifyFields.isEmpty { StructuredReviewCard(task: dec, s: s, hasOutcomeAbove: hasOutcomeAbove).id("inline-decision").padding(.top, 4) }
+                            else { ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true, hasOutcomeAbove: hasOutcomeAbove).id("inline-decision").padding(.top, 4) }
+                        } else if showInlineErrCard {
+                            InlineNeedsErrorCard(task: item, detailWhy: detail?.why ?? "", detailNeed: detail?.need ?? "", s: s).id("inline-decision").padding(.top, 4)
                         }
                     }
 
                     if showSecondaryHair {
                         Hair().opacity(0.65).padding(.top, 24).padding(.bottom, 16)
-                        outcomeSecondarySection(earlierRevs: earlierRevs, revState: revState, deltaRecalled: deltaRecalled, stepRows: stepRows, primarySubNames: primarySubNames, fullQuote: isOwnerPending ? "" : fullQuote)
+                        outcomeSecondarySection(earlierRevs: earlierRevs, revState: revState, deltaRecalled: deltaRecalled, stepRows: stepRows, primarySubNames: primarySubNames, fullQuote: fullQuote)
                     }
                 }
                 .frame(maxWidth: centeredMaxWidth ?? .infinity, alignment: .leading)
@@ -1310,7 +1314,7 @@ struct TaskOutcomeWorkspaceView: View {
         }.padding(.horizontal, 12).padding(.vertical, 6).background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35)))
     }
 
-    @ViewBuilder private func outcomeBodyContent(bodyText: String, fullHtml: String, fullDiff: String, showQuietProgress: Bool, liveProgress: String, activeSubs: [SubagentItem], isFetching: Bool, stale: Bool, timedOut: Bool, isNeeds: Bool, isDone: Bool, isWaitingOn: Bool, isSubBackedWorking: Bool, hasClarifyCard: Bool, archivedRev: TaskOutcomeRevision?, showWhy: String, showNeed: String, inlineDecision: TaskItem?, isOwnerPending: Bool = false) -> some View {
+    @ViewBuilder private func outcomeBodyContent(bodyText: String, fullHtml: String, fullDiff: String, showQuietProgress: Bool, liveProgress: String, activeSubs: [SubagentItem], isFetching: Bool, stale: Bool, timedOut: Bool, isNeeds: Bool, isDone: Bool, isWaitingOn: Bool, isSubBackedWorking: Bool, hasClarifyCard: Bool, archivedRev: TaskOutcomeRevision?, showWhy: String, showNeed: String, inlineDecision: TaskItem?) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if showQuietProgress {
                 let cleanProg = SubagentHistoryBody.compactFailoverNote(liveProgress) ?? liveProgress
@@ -1330,7 +1334,7 @@ struct TaskOutcomeWorkspaceView: View {
                     }.padding(.vertical, 3).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor().help("Open live subagent transcript in right panel")
             }
-            if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
+            if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }, onOpenFileDiff: openOutcomeFileDiff) }
             if isFetching && stale && !timedOut {
                 HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }
             } else if (s.taskOutcomeErrors.contains(item.id) || timedOut) && stale {
@@ -1338,7 +1342,7 @@ struct TaskOutcomeWorkspaceView: View {
                     Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(Ink.metaFont).foregroundStyle(Ink.faint)
                     Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
                 }
-            } else if !isOwnerPending && bodyText.isEmpty && liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && inlineDecision == nil && (archivedRev != nil ? (showWhy.isEmpty && showNeed.isEmpty) : (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty))) {
+            } else if bodyText.isEmpty && liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && inlineDecision == nil && (archivedRev != nil ? (showWhy.isEmpty && showNeed.isEmpty) : (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty))) {
                 Text(archivedRev != nil ? "No details recorded for this update." : (isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : ((isWaitingOn && !isSubBackedWorking) ? "Waiting — starts automatically once its prerequisite finishes." : ((item.status == "working" || isSubBackedWorking) ? "In progress — updates will appear here." : (item.status == "idle" ? "Paused — resume to continue." : "Queued — updates will appear once work starts."))))))
                     .font(Ink.bodyFont).foregroundStyle(Ink.faint)
             }
@@ -1367,7 +1371,7 @@ struct TaskOutcomeWorkspaceView: View {
                                     outcomeLabeled("Context", markdown: (!rWhy.isEmpty && !Self.isDuplicateWaitingCopy(rWhy, of: [rev.outcome])) ? rWhy : "")
                                     outcomeLabeled("Waiting on", markdown: (!rNeed.isEmpty && !Self.isDuplicateWaitingCopy(rNeed, of: [rWhy, rev.outcome])) ? rNeed : "")
                                     outcomeEmbed(html: rev.outcomeHtml, path: rev.id > 0 ? "/api/tasks/\(item.id)/outcome/view?rev=\(rev.id)" : "/api/tasks/\(item.id)/outcome/view", version: rev.id > 0 ? Int64(rev.id) : max(rev.at, item.updated, 1), loading: .constant(false))
-                                    if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
+                                    if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }, onOpenFileDiff: openOutcomeFileDiff) }
                                     outcomeDiffBlock(rev.outcomeDiff)
                                 }
                             }

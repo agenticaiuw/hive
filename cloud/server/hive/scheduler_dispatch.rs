@@ -53,7 +53,7 @@ impl Hive {
             return;
         };
         if s(&task["assignee"]) == "owner" || !matches!(s(&task["status"]).as_str(), "open" | "working" | "queued" | "waiting_on")
-            || (task["agent_id"].as_i64().is_some() && s(&task["status"]) == "working") { return; }
+            || (task["agent_id"].as_i64().filter(|&a| a > 0).is_some() && s(&task["status"]) == "working") { return; }
         if !self.is_stub() {
             let req_id = task["request_id"].as_i64().unwrap_or(0);
             let is_vitals = req_id > 0 && self.db.get("select coalesce(node,'') as node from requests where id=?", args!(req_id)).is_some_and(|r| s(&r["node"]) == "vitals");
@@ -87,7 +87,7 @@ impl Hive {
         };
         let kind = Self::worker_kind_for(&eng);
         let model = super::model_family(&eng, &resolved_m);
-        let owner = task["agent_id"].as_i64().or_else(|| {
+        let owner = task["agent_id"].as_i64().filter(|&a| a > 0).or_else(|| {
             let cont = task["continue_agent"].as_i64().unwrap_or(0);
             (cont > 0
                 && self.db.get("select 1 from agents where id=? and kind=? and coalesce(role,'')!='external'", args!(cont, kind)).is_some()
@@ -668,7 +668,7 @@ impl Hive {
             if explicit_fu > 0 && explicit_fu != task_id {
                 if let Some(ft) = self.db.get("select * from tasks where id=?", args!(explicit_fu)) { let fa = ft["agent_id"].as_i64(); if fa == agent_opt || fa.is_none() || (req_id > 0 && ft["request_id"].as_i64() == Some(req_id)) { task_id = explicit_fu; task = ft; if fa.is_some() { agent_opt = fa; } self.reset_spin_breaker(task_id); } }
             }
-        } else if let Err(reason) = self.check_spin_breaker(task_id) {
+        } else if let Some(reason) = self.is_spin_breaker_tripped(task_id) {
             self.trip_spin_breaker(agent_opt.unwrap_or(0), task_id, &reason);
             return Ok(DispatchOutcome::Deferred);
         }
@@ -678,13 +678,13 @@ impl Hive {
             self.mark_delivered_msg_ids(opts.existing_msg_ids);
             return Ok(DispatchOutcome::Delivered);
         }
-        let Some(agent) = agent_opt else {
+        let Some(agent) = agent_opt.filter(|&a| a > 0) else {
             if !(from == "owner" && opts.skip_owner_log) {
                 self.log(0, task_id, request, from, text);
             }
             let ts = now();
             if (from == "owner" && (dep_dropped || s(&task["status"]) == "done")) || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "queued" | "waiting_on") {
-                self.db.run(if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, updated=? where id=?" }, args!(ts, task_id));
+                self.db.run(if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=?" }, args!(ts, task_id));
             } else { self.db.run("update tasks set updated=? where id=?", args!(ts, task_id)); }
             if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
             self.mark_delivered_msg_ids(opts.existing_msg_ids);
@@ -858,14 +858,21 @@ impl Hive {
                     }
                 }
                 return Ok(if sid > 0 { DispatchOutcome::Steered } else { DispatchOutcome::Deferred });
+            } else if opts.existing_msg_ids.is_empty() {
+                self.db.run(
+                    "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_event',1,?,0)",
+                    args!(ts, agent, task_id, format!("[{from}] {}", text.trim())),
+                );
             }
             self.bump();
             return Ok(DispatchOutcome::Deferred);
         }
         if !is_done_item && (matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on" | "error" | "failed") || (is_ck && from == "hive-dependency" && s(&task["status"]) == "open" && !self.is_pure_lead_agent(agent))) {
             let next_st = if is_ck && self.is_pure_lead_agent(agent) && !self.has_active_checklist_subagent(task_id, ts) { "open" } else { "working" };
-            let sql = if was_needs { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
-            self.db.run(sql, args!(next_st, ts, task_id));
+            if !(from == "hive-dependency" && next_st == s(&task["status"]) && !was_needs) {
+                let sql = if was_needs { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
+                self.db.run(sql, args!(next_st, ts, task_id));
+            }
         }
         if from == "owner" && !is_done_item {
             self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
@@ -942,6 +949,14 @@ impl Hive {
             (aid, canon_prov, stored_m, effort, mode)
         };
         let lbl = crate::setup::label(canon_prov);
+        if resume_mode > 0 {
+            self.reset_spin_breaker(tid);
+            if aid > 0 {
+                if let Some(head_tid) = self.db.get("select task_id from agents where id=?", args!(aid)).and_then(|r| r["task_id"].as_i64()).filter(|&n| n > 0 && n != tid) {
+                    self.reset_spin_breaker(head_tid);
+                }
+            }
+        }
         if resume_mode == 1 {
             self.kill_running(aid);
             self.bump_runner_epoch(aid);
@@ -1068,9 +1083,9 @@ mod followup_thread_tests {
 
         let hop1 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,follows_up_id,thread_root_id,at,updated) values(1,'hive','v3.1 step','q','done',?,'checklist',?,0,2,2)", args!(aid, root_id));
         let hop2 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,follows_up_id,thread_root_id,at,updated) values(1,'hive','v3.2 step','q','done',?,'checklist',?,?,3,3)", args!(aid, hop1, hop1));
-        assert_eq!(hive.resolve_thread_root_id(0), 0); // @rule-exempt:immune-67
-        assert_eq!(hive.resolve_thread_root_id(root_id), root_id); // @rule-exempt:immune-67
-        assert_eq!(hive.resolve_thread_root_id(hop1), hop1, "1-hop follow-up on hop1 must group under hop1, not walk back to root_id"); // @rule-exempt:immune-67
-        assert_eq!(hive.resolve_thread_root_id(hop2), hop2, "1-hop follow-up on hop2 must group strictly under hop2"); // @rule-exempt:immune-67
+        assert_eq!(hive.resolve_thread_root_id(0), 0);
+        assert_eq!(hive.resolve_thread_root_id(root_id), root_id);
+        assert_eq!(hive.resolve_thread_root_id(hop1), hop1, "1-hop follow-up on hop1 must group under hop1, not walk back to root_id");
+        assert_eq!(hive.resolve_thread_root_id(hop2), hop2, "1-hop follow-up on hop2 must group strictly under hop2");
     }
 }

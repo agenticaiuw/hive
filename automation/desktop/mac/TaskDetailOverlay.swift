@@ -15,22 +15,6 @@ struct UnreadReviewSnapshot: Equatable {
     func label(for slug: String) -> String { CalmRailModel.projectLabel(for: slug, lookup: lookup) }
 }
 
-struct OwnerBlockedTaskRef: Identifiable, Equatable { let id: Int; let title, status: String }
-struct OwnerTaskOutcomeExtra: Equatable { let blockedTasks: [OwnerBlockedTaskRef]; let latestContext: String }
-
-@MainActor enum OwnerTaskOutcomeCache {
-    static var extras: [Int: OwnerTaskOutcomeExtra] = [:]
-    static func update(taskId: Int, from r: [String: Any]) {
-        let blocked = (r["blocked_tasks"] as? [[String: Any]] ?? []).compactMap { m -> OwnerBlockedTaskRef? in
-            let bid = (m["id"] as? NSNumber)?.intValue ?? 0; guard bid > 0 else { return nil }
-            return OwnerBlockedTaskRef(id: bid, title: m["title"] as? String ?? "", status: m["status"] as? String ?? "")
-        }
-        let ctx = (r["latest_context"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !blocked.isEmpty || !ctx.isEmpty { extras[taskId] = OwnerTaskOutcomeExtra(blockedTasks: blocked, latestContext: ctx) }
-        else { extras.removeValue(forKey: taskId) }
-    }
-}
-
 enum TaskStepDisplayHelpers {
     private static let runningStates: Set<String> = ["inprogress", "in_progress", "running", "pending", "started", "working"]
     private static func canonJSON(_ v: Any) -> String {
@@ -91,107 +75,6 @@ enum TaskStepDisplayHelpers {
         if idx > 0, rows[idx - 1].sub == nil, rows[idx - 1].step.source == "subagent",
            rows[idx - 1].step.subagentName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == low { return "" }
         return raw
-    }
-}
-
-struct OwnerTaskActionBlockView: View {
-    let item: TaskItem; let detail: TaskOutcomeDetail?; let extra: OwnerTaskOutcomeExtra?; let allTasks: [TaskItem]
-    let baseDir: String?; let projectSlug: String?; let onQuote: (String) -> Void; let onOpenLink: (String) -> Void; let onSelectTask: (Int) -> Void
-
-    private static func cleanOwnerCopy(_ raw: String) -> String {
-        let s = TaskOutcomeWorkspaceView.stripBlockedPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        let low = s.lowercased()
-        let boilerplate = ["[ready]", "[unblocked]", "[done]", "prerequisite #", "new task #", "starting…", "completed by owner"]
-        return (s.isEmpty || boilerplate.contains(where: { low.hasPrefix($0) })) ? "" : s
-    }
-    static func blockedTasks(for item: TaskItem, extra: OwnerTaskOutcomeExtra?, allTasks: [TaskItem]) -> [OwnerBlockedTaskRef] {
-        var map: [Int: OwnerBlockedTaskRef] = [:]
-        for t in allTasks where t.id != item.id && t.status != "done" && t.status != "dropped" && t.dependsOn.contains(item.id) {
-            map[t.id] = OwnerBlockedTaskRef(id: t.id, title: t.title.isEmpty ? t.displayTitle : t.title, status: t.status)
-        }
-        for b in extra?.blockedTasks ?? [] where b.id != item.id && b.status != "done" && b.status != "dropped" && map[b.id] == nil { map[b.id] = b }
-        return map.values.sorted { $0.id < $1.id }
-    }
-    static func contextSections(item: TaskItem, detail: TaskOutcomeDetail?, extra: OwnerTaskOutcomeExtra?) -> [(label: String, body: String)] {
-        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let need = cleanOwnerCopy((detail?.need.isEmpty == false) ? detail!.need : item.need)
-        let why = cleanOwnerCopy((detail?.why.isEmpty == false) ? detail!.why : item.why)
-        let rawQuote = cleanOwnerCopy((detail?.quote.isEmpty == false) ? detail!.quote : item.quote)
-        let quote = rawQuote.caseInsensitiveCompare(title) == .orderedSame ? "" : rawQuote
-        let out = cleanOwnerCopy((detail?.outcome.isEmpty == false) ? detail!.outcome : (!item.outcome.isEmpty ? item.outcome : item.progress))
-        let latest = cleanOwnerCopy(extra?.latestContext ?? "")
-        let ordered: [(String, String)] = [("What’s needed", need), ("Context", why), ("Request", quote), ("Latest update", out), ("Context", latest)]
-        var sections: [(String, String)] = [], seen: [String] = []
-        for (lbl, text) in ordered where !text.isEmpty && !TaskOutcomeWorkspaceView.isDuplicateWaitingCopy(text, of: seen) {
-            sections.append((sections.isEmpty ? "What’s needed" : lbl, text)); seen.append(text)
-            if sections.count >= 2 { break }
-        }
-        return sections
-    }
-    private func statusText(_ st: String) -> String { st == "waiting_on" ? "Up next" : (st == "working" ? "In progress" : (st == "needs" ? "Waiting" : "Queued")) }
-
-    var body: some View {
-        let blocked = Self.blockedTasks(for: item, extra: extra, allTasks: allTasks)
-        let sections = Self.contextSections(item: item, detail: detail, extra: extra)
-        VStack(alignment: .leading, spacing: 16) {
-            if !sections.isEmpty {
-                ForEach(Array(sections.enumerated()), id: \.offset) { _, sec in
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(sec.label).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey)
-                        RichOutcomeView(markdown: sec.body, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
-                    }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("What’s needed").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey)
-                    Text(blocked.isEmpty ? "Waiting on your action. Reply below or click Mark done when finished." : "Waiting on your review or go-ahead to unblock the \(blocked.count == 1 ? "task" : "tasks") below. Reply below or click Mark done when ready.")
-                        .font(Ink.bodyFont).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            if !blocked.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Blocking \(blocked.count) \(blocked.count == 1 ? "task" : "tasks")").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(blocked.enumerated()), id: \.element.id) { idx, b in
-                            if idx > 0 { Hair().opacity(0.6) }
-                            Button { onSelectTask(b.id) } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Ink.honey)
-                                    Text(CalmRailModel.cleanTitle(b.title.isEmpty ? "Task #\(b.id)" : b.title)).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(statusText(b.status)).font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize()
-                                    Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint)
-                                }.padding(.horizontal, 12).padding(.vertical, 9).contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
-                        }
-                    }.background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
-                }
-            }
-        }
-    }
-}
-
-struct OwnerTaskReplyBar: View {
-    let item: TaskItem; @ObservedObject var s: IdeStore
-    @State private var draft = ""; @State private var busy = false
-    var body: some View {
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let blockedCount = OwnerTaskActionBlockView.blockedTasks(for: item, extra: OwnerTaskOutcomeCache.extras[item.id], allTasks: s.allTasks).count
-        VStack(alignment: .leading, spacing: 8) {
-            TextField("Reply, leave a decision note, or mark done…", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain).font(Ink.bodyFont).foregroundStyle(Ink.text).lineLimit(1...4)
-                .padding(.horizontal, 12).padding(.vertical, 9).background(Ink.bg, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                if !trimmed.isEmpty {
-                    Button("Send reply") {
-                        busy = true; s.replyToOwnerTask(item, text: trimmed) { ok in busy = false; if ok { draft = "" } }
-                    }.buttonStyle(Pill()).disabled(busy)
-                }
-                Button(blockedCount > 0 ? "Mark done & unblock" : "Mark done") {
-                    busy = true; s.completeOwnerTask(item, note: trimmed) { ok in busy = false; if ok { draft = "" } }
-                }.buttonStyle(Pill(primary: true)).disabled(busy)
-            }
-        }.padding(.horizontal, 24).padding(.vertical, 12)
     }
 }
 
@@ -361,11 +244,7 @@ struct TaskDetailOverlayCard: View {
             Hair()
             if let item {
                 TaskOutcomeWorkspaceView(item: item, sessionTasks: sessTasks, keptUnread: keptUnread, centeredMaxWidth: CalmRailModel.readableColumnMaxWidth, showInlineDecisionSubmit: true, s: s, onQuote: onQuote, onPickElement: onPickElement, onSelectTask: onSelectTask, onToggleKeepUnread: { onToggleKeepUnread(item) }).id(item.id)
-                if item.isOwnerTask && item.status != "done" && item.status != "dropped" {
-                    Hair()
-                    OwnerTaskReplyBar(item: item, s: s).id("owner-reply-bar-\(item.id)")
-                        .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity).background(Ink.card)
-                } else if !item.isOwnerTask {
+                if !item.isOwnerTask {
                     Hair()
                     Composer(s: s, files: s.filesBinding(for: IdeStore.taskDetailDraftKey(for: item.id)), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true, associatedTask: item, docked: true)
                         .id("task-overlay-composer-\(item.id)").frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity).background(Ink.card)

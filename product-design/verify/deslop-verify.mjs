@@ -160,6 +160,38 @@ export function buildDeslopDomExpression(opts = {}) {
         if (okPair && normTxt(a.innerText).length >= 3 && normTxt(a.innerText) === normTxt(b.innerText)) duplicateAdjacent.push({ parent: tagCls(parent), text: (a.innerText || '').trim().slice(0, 40) });
       }
     }
+    const tokSet = s => new Set(normTxt(s).replace(/[^a-z0-9\\s]+/g, ' ').split(/\\s+/).filter(w => w.length >= 3));
+    const redundantRowSubtitles = [];
+    for (const row of els.filter(el => el.matches('.row,.app-row,.list-row,.v5-srow,li'))) {
+      const subs = [...row.querySelectorAll('small,.subtitle,.sub')].filter(s => visOpaque(s) && !s.closest('button.btn,.acts,.ov-menu'));
+      if (!subs.length) continue;
+      const titleEl = row.querySelector('strong,b,.app-row-body > strong') || row.querySelector(':scope > span');
+      let titleTxt = '';
+      if (titleEl) {
+        if (titleEl.tagName === 'SPAN') titleTxt = [...titleEl.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join(' ');
+        else titleTxt = titleEl.innerText || '';
+      }
+      const tl = normTxt(titleTxt), tTok = tokSet(tl);
+      const pillTxts = [...row.querySelectorAll('.pill,.badge,.tag')].filter(visOpaque).map(p => normTxt(p.innerText)).filter(x => x.length >= 3);
+      for (const sub of subs) {
+        const sl = normTxt(sub.innerText);
+        if (sl.length < 3) continue;
+        const dupPill = pillTxts.find(pt => sl === pt || sl.endsWith(' ' + pt) || sl.includes('— ' + pt) || sl.includes('- ' + pt));
+        if (dupPill) { redundantRowSubtitles.push({ el: tagCls(row), reason: 'repeats-badge', text: sl.slice(0, 40) }); break; }
+        if (tl.length >= 3) {
+          const sTok = [...tokSet(sl)];
+          const overlap = sTok.length && tTok.size ? sTok.filter(w => tTok.has(w)).length / sTok.length : 0;
+          if (sl === tl || (sTok.length <= 5 && overlap >= 0.75)) { redundantRowSubtitles.push({ el: tagCls(row), reason: 'repeats-title', text: sl.slice(0, 40) }); break; }
+        }
+      }
+    }
+    const sprawlingDecisionOptions = [];
+    for (const opt of els.filter(el => el.matches('.decision-options button,.inline-decision [data-option],.sr-opt'))) {
+      const words = normTxt(opt.innerText).split(/\\s+/).filter(Boolean).length;
+      const r = opt.getBoundingClientRect();
+      const lines = new Set([...opt.querySelectorAll('div,p,small,span,strong,b')].filter(e => visOpaque(e) && [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())).map(e => Math.round(e.getBoundingClientRect().top / 8))).size;
+      if (words > 24 || r.height > 88 || lines > 2) sprawlingDecisionOptions.push({ el: tagCls(opt), words, height: Math.round(r.height), lines });
+    }
 
     const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
     const OVERLAY_SEL = 'dialog,[role=dialog],[role=menu],[role=tooltip],.popover,.tooltip,.modal,.lightbox,.overlay,.sheet,details > :not(summary)';
@@ -201,7 +233,7 @@ export function buildDeslopDomExpression(opts = {}) {
       if (on.length && off.length && Math.abs(Math.round(parseFloat(getComputedStyle(on[0]).fontWeight)) - Math.round(parseFloat(getComputedStyle(off[0]).fontWeight))) > 1) weightShifts.push(tagCls(nav));
     }
     const fadeTraps = allVis.filter(el => !el.matches('script,style,meta,link,input,select,textarea,option,[hidden],[aria-hidden="true"],.sr-only,.visually-hidden,.tooltip,[role=tooltip],.popover,[role=menu]') && getComputedStyle(el).pointerEvents !== 'none' && (() => { const s = getComputedStyle(el), r = el.getBoundingClientRect(); return r.width >= 40 && r.height >= 16 && parseFloat(s.opacity) === 0 && (el.innerText || '').trim().length > 0 && /opacity/i.test(s.transitionProperty || s.transition || ''); })()).map(tagCls);
-    const visibleModals = els.filter(el => el.matches('dialog,[role=dialog],.modal')).length, stackedToasts = els.filter(el => el.matches('.toast,[role=status].toast,[data-toast]')).length, nonClickableRows = [];
+    const visibleModals = els.filter(el => el.matches('dialog[open],[role=dialog],.modal,.v5-modal')).length, stackedToasts = els.filter(el => el.matches('.toast,[role=status].toast,[data-toast]')).length, nonClickableRows = [];
     for (const row of els.filter(el => el.matches('li,.row,.list-row'))) {
       if (row.matches('a,button') || getComputedStyle(row).cursor === 'pointer' || row.hasAttribute('onclick')) continue;
       const acts = [...row.querySelectorAll('a,button')].filter(visOpaque);
@@ -247,7 +279,7 @@ export function buildDeslopDomExpression(opts = {}) {
     }
     return {
       nestedBorders, borderClutterCards, coloredLeftBorders, cornerMismatches,
-      denseCards, crowdedCards, excessivePillContainers, viewportControls, multiLabelInputs, rowClutter, routineBadgeLists, duplicateAdjacent,
+      denseCards, crowdedCards, excessivePillContainers, viewportControls, multiLabelInputs, rowClutter, routineBadgeLists, duplicateAdjacent, redundantRowSubtitles, sprawlingDecisionOptions,
       overflow, severeOverlaps, clippedTexts, raggedAlignments, unalignedNumbers, weightShifts, fadeTraps,
       nestedModals: visibleModals > 1, visibleModals, stackedToasts, nonClickableRows,
       bgLum, bannedHueHits, rawSelects, unusualGlyphs, uppercaseEyebrows, decorativeGradients, gridBackgrounds,
@@ -273,6 +305,8 @@ export function collectDomViolations(m, group = 'all', opts = {}) {
     if (m.rowClutter?.length) add('anti-slop', 'density', 'row-line-clutter', `list row lines exceeded: ${m.rowClutter.map(x => `${x.el}(${x.lines})`).join(', ')}`);
     if (m.routineBadgeLists?.length) add('anti-slop', 'density', 'routine-badge-ratio', `badges on >=50% of rows: ${m.routineBadgeLists.map(x => `${x.el}(${x.badgedRows}/${x.totalRows})`).join(', ')}`);
     if (m.duplicateAdjacent?.length) add('anti-slop', 'density', 'duplicate-adjacent-content', `duplicate adjacent headings/metrics: ${m.duplicateAdjacent.slice(0, 4).map(x => `"${x.text}"`).join(', ')}`);
+    if (m.redundantRowSubtitles?.length) add('anti-slop', 'density', 'redundant-row-subtitle', `redundant row subtitle(s): ${m.redundantRowSubtitles.slice(0, 4).map(x => `${x.el}(${x.reason}:"${x.text}")`).join(', ')}`);
+    if (m.sprawlingDecisionOptions?.length) add('anti-slop', 'density', 'sprawling-decision-options', `sprawling multi-line decision option(s): ${m.sprawlingDecisionOptions.slice(0, 4).map(x => `${x.el}(${x.words}w,${x.height}px,${x.lines}L)`).join(', ')}`);
     if (m.overflow > 1) add('anti-slop', 'layout-geometry', 'horizontal-overflow', `horizontal viewport overflow ${m.overflow}px`);
     if (m.severeOverlaps?.length) add('anti-slop', 'layout-geometry', 'severe-overlap', `severe element overlap(s): ${m.severeOverlaps.slice(0, 4).join('; ')}`);
     if (m.clippedTexts?.length) add('anti-slop', 'layout-geometry', 'clipped-text', `off-screen/clipped text: ${m.clippedTexts.slice(0, 4).join(', ')}`);
@@ -564,7 +598,8 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
       if (p.anti_slop && isStaticScrollFadeTrap(tag, attrs, sourceLines, tagLine)) add('anti-slop', 'layout-geometry', 'scroll-fade-trap', tagLine, `inline opacity:0 content (<${tag}>)`);
       for (const anc of stack) { if (anc.isCard && !CONTAINER_TAGS.has(tag)) anc.leafCount++; if (anc.isCard && PILL_CLASS_RE.test(cls)) anc.pillCount++; }
       const isBordered = (CONTAINER_TAGS.has(tag) || tag === 'span' || tag === 'p') && elementHasInlineFullBorder(attrs, borderedClasses);
-      const isModal = tag === 'dialog' || /\brole\s*=\s*["']dialog["']/i.test(attrs);
+      const clsList = cls ? cls.trim().split(/\s+/) : [];
+      const isModal = tag === 'dialog' || /\brole\s*=\s*["']dialog["']/i.test(attrs) || clsList.some(c => c === 'v5-modal' || c === 'modal');
       if (p.anti_slop && isBordered) { const bAnc = stack.filter(x => x.isBordered); if (bAnc.length) add('anti-slop', 'nested-borders', 'nested-border-depth', tagLine, `nested bordered container depth=${bAnc.length + 1}: ${[...bAnc.map(x => x.label), label].join(' > ')}`); }
       if (p.anti_slop && isModal && stack.some(x => x.isModal)) add('anti-slop', 'interaction', 'nested-modals', tagLine, `nested modal <${label}> inside open modal`);
       if (!selfClose) stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, isCard: (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard), leafCount: 0, pillCount: 0 });
@@ -575,6 +610,40 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
         const txt = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), norm = txt.toLowerCase();
         if (prevH && norm.length >= 3 && prevH.norm === norm && !markup.slice(prevH.end, m.index).replace(/<[^>]+>/g, '').trim()) add('anti-slop', 'density', 'duplicate-adjacent-content', lineAt(m.index), `duplicate adjacent heading "${txt.slice(0, 40)}"`);
         prevH = { norm, end: m.index + m[0].length };
+      }
+      const stripTags = s => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      const staticToks = s => stripTags(s).toLowerCase().replace(/[^a-z0-9\s]+/g, ' ').split(/\s+/).filter(w => w.length >= 3);
+      for (const m of markup.matchAll(/<(div|li)\b[^>]*class\s*=\s*["'][^"']*\b(?:row|app-row|list-row)\b[^"']*["'][^>]*>([\s\S]*?)<\/\1>/gi)) {
+        const inner = m[2];
+        if (/\$\{/.test(inner)) continue;
+        const smallM = inner.match(/<small\b[^>]*>([\s\S]*?)<\/small>/i);
+        if (!smallM) continue;
+        const subTxt = stripTags(smallM[1]), subLow = subTxt.toLowerCase();
+        if (subLow.length < 3) continue;
+        const pillM = inner.match(/<(?:i|span)\b[^>]*class\s*=\s*["'][^"']*\b(?:pill|badge)\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:i|span)>/i);
+        const pillLow = pillM ? stripTags(pillM[1]).toLowerCase() : '';
+        if (pillLow.length >= 3 && (subLow === pillLow || subLow.endsWith(` ${pillLow}`) || subLow.includes(`— ${pillLow}`) || subLow.includes(`- ${pillLow}`))) {
+          add('anti-slop', 'density', 'redundant-row-subtitle', lineAt(m.index), `row subtitle "${subTxt.slice(0, 40)}" repeats adjacent status badge "${pillLow}"`);
+          continue;
+        }
+        const titleM = inner.match(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/i) || inner.match(/<span\b[^>]*>([^<]+)<small\b/i);
+        const titleLow = titleM ? stripTags(titleM[1]).toLowerCase() : '';
+        if (titleLow.length >= 3) {
+          const sT = staticToks(subLow), tSet = new Set(staticToks(titleLow));
+          const ov = sT.length && tSet.size ? sT.filter(w => tSet.has(w)).length / sT.length : 0;
+          if (subLow === titleLow || (sT.length <= 5 && ov >= 0.75)) {
+            add('anti-slop', 'density', 'redundant-row-subtitle', lineAt(m.index), `row subtitle "${subTxt.slice(0, 40)}" repeats row title "${titleLow.slice(0, 40)}"`);
+          }
+        }
+      }
+      for (const m of markup.matchAll(/<button\b[^>]*\bdata-option\s*=[^>]*>([\s\S]*?)<\/button>/gi)) {
+        const inner = m[1];
+        if (/\$\{/.test(inner)) continue;
+        const words = stripTags(inner).split(/\s+/).filter(Boolean).length;
+        const blocks = (inner.match(/<(?:p|div|small|br)\b/gi) || []).length;
+        if (words > 24 || blocks > 2) {
+          add('anti-slop', 'density', 'sprawling-decision-options', lineAt(m.index), `decision option button has ${words} words / ${blocks} text blocks (max 24 words, <=2 blocks)`);
+        }
       }
     }
     if (p.ban_button_arrows) for (const m of markup.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/gi)) { const txt = m[1].replace(/<[^>]+>/g, '').trim(); if (/(?:→|->|➜|➔)\s*$/.test(txt)) add('style-pack', 'style-pack', 'button-arrow', lineAt(m.index), `decorative arrow in <button>: "${txt.slice(0, 32)}"`); }
@@ -692,9 +761,10 @@ function getGitDiffTargets(baseRef, cwd = process.cwd()) {
     } catch {}
   }
 
+  const TEST_FILE_RE = /(?:^|[\\/])(?:__tests__[\\/]|[^\\/]+\.(?:test|spec)\.[a-z0-9]+$)/i;
   const targets = [];
   for (const [rel, addedLines] of addedByRel) {
-    if (!UI_EXT_RE.test(rel)) continue;
+    if (!UI_EXT_RE.test(rel) || TEST_FILE_RE.test(rel)) continue;
     if (addedLines !== null && addedLines.size === 0) continue;
     const abs = path.resolve(repoRoot, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;

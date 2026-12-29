@@ -243,22 +243,26 @@ pub fn resolve_project_lead(hive: &Hive, slug: &str) -> Option<(i64, i64)> {
             max(coalesce(t.updated, t.at, 0)) as latest,
             coalesce(
                 (select pt.id from tasks pt
+                 left join agents pa on pa.id=pt.agent_id
                  where pt.agent_id=t.agent_id
                    and (lower(trim(pt.project))=lower(?1)
                         or (?2!='' and lower(trim(pt.project))=lower(?2))
                         or (?3!='' and lower(rtrim(trim(pt.project),'/'))=lower(?3)))
                    and pt.status!='dropped'
                    and coalesce(pt.assignee,'agent')!='owner'
-                 order by case
-                     when pt.status='needs' and coalesce(pt.needs_is_error,0)=0 then 0
-                     when pt.status='working' then 1
-                     when pt.status='open' then 2
-                     when pt.status='queued' then 3
-                     when pt.status='idle' then 4
-                     when pt.status='waiting_on' then 5
-                     when pt.status='done' then 6
-                     else 7
-                 end, coalesce(pt.updated, pt.at, 0) desc, pt.id desc limit 1),
+                 order by case when coalesce(pt.mode,'worker')!='checklist' then 0 else 1 end,
+                          case when coalesce(pt.mode,'worker')!='checklist' and coalesce(pa.task_id,0)>0 and pt.id=pa.task_id and not (pt.status='needs' and coalesce(pt.needs_is_error,0)=0) then 0 else 1 end,
+                          case
+                              when pt.status='working' then 0
+                              when pt.status='open' then 1
+                              when pt.status='queued' then 2 --
+                              when pt.status='idle' then 3
+                              when pt.status='waiting_on' then 4
+                              when pt.status='done' then 5
+                              when pt.status='needs' and coalesce(pt.needs_is_error,0)!=0 then 6
+                              when pt.status='needs' and coalesce(pt.needs_is_error,0)=0 then 8
+                              else 7
+                          end, coalesce(pt.updated, pt.at, 0) desc, pt.id desc limit 1),
                 max(t.id)
             ) as rep_tid
            from tasks t
@@ -389,15 +393,34 @@ pub fn worker_role_for_task(hive: &Hive, task: &Value) -> &'static str {
 
 fn rep_task_status_rank(status: &str, needs_is_error: i64) -> u8 {
     match status {
-        "needs" if needs_is_error == 0 => 0,
-        "working" => 1,
-        "open" => 2,
-        "queued" => 3,
-        "idle" => 4,
-        "waiting_on" => 5,
-        "done" => 6,
+        "working" => 0,
+        "open" => 1,
+        "queued" => 2,
+        "idle" => 3,
+        "waiting_on" => 4,
+        "done" => 5,
+        "needs" if needs_is_error != 0 => 6,
+        "needs" => 8,
         _ => 7,
     }
+}
+
+type RepTaskKey = (u8, u8, u8, std::cmp::Reverse<i64>, std::cmp::Reverse<i64>);
+
+fn rep_task_sort_key(
+    tid: i64,
+    mode: &str,
+    agent_task_id: i64,
+    status: &str,
+    needs_is_error: i64,
+    updated: i64,
+) -> RepTaskKey {
+    let is_checklist = mode == "checklist";
+    let is_owner_needs = status == "needs" && needs_is_error == 0;
+    let mode_rank = u8::from(is_checklist);
+    let root_rank = u8::from(!(!is_checklist && agent_task_id > 0 && tid == agent_task_id && !is_owner_needs));
+    let status_rank = rep_task_status_rank(status, needs_is_error);
+    (mode_rank, root_rank, status_rank, std::cmp::Reverse(updated), std::cmp::Reverse(tid))
 }
 
 /// Annotates each project row with its resolved `lead_agent_id` and `lead_task_id`
@@ -537,9 +560,10 @@ pub fn annotate_projects_with_leads(hive: &Hive, projects: &mut [Value]) -> Hash
                 (aid, if non_err > 0 { 0 } else { 1 }, prio, cnt, latest, max_tid)
             })
             .collect();
+        let prio_tier = |p: i64| if p >= 3 { 2 } else if p >= 2 { 1 } else { 0 };
         cands.sort_by(|a, b| {
             a.1.cmp(&b.1)
-                .then_with(|| (b.2 >= 2).cmp(&(a.2 >= 2)))
+                .then_with(|| prio_tier(b.2).cmp(&prio_tier(a.2)))
                 .then_with(|| (b.3 >= 3).cmp(&(a.3 >= 3)))
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
@@ -551,7 +575,15 @@ pub fn annotate_projects_with_leads(hive: &Hive, projects: &mut [Value]) -> Hash
         let chosen = if stored > 0 {
             cands
                 .iter()
-                .find(|c| c.0 == stored && c.1 <= top_err && (c.2 >= 2 || c.2 >= top_prio || c.3 >= 3))
+                .find(|c| {
+                    c.0 == stored
+                        && c.1 <= top_err
+                        && if top_prio >= 3 {
+                            c.2 >= top_prio
+                        } else {
+                            c.2 >= top_prio || c.2 >= 2 || c.3 >= 3
+                        }
+                })
                 .unwrap_or(&cands[0])
         } else {
             &cands[0]
@@ -562,18 +594,25 @@ pub fn annotate_projects_with_leads(hive: &Hive, projects: &mut [Value]) -> Hash
         }
     }
     // Fetch representative tasks for all chosen lead agents in a single indexed query (`tasks_agent_id`).
-    let mut tasks_by_agent: HashMap<i64, Vec<(String, i64, u8, i64)>> = HashMap::new();
+    let mut tasks_by_agent: HashMap<i64, Vec<(String, i64, RepTaskKey)>> = HashMap::new();
     for chunk in chosen_aids.chunks(200) {
         let in_list = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let sql = format!(
-            "select agent_id, lower(trim(project)) as proj, id, status, coalesce(needs_is_error,0) as needs_is_error, coalesce(updated, at, 0) as upd from tasks where agent_id in ({in_list}) and status!='dropped' and coalesce(assignee,'agent')!='owner' and trim(coalesce(project,''))!=''"
+            "select t.agent_id, lower(trim(t.project)) as proj, t.id, coalesce(t.mode,'worker') as mode, coalesce(a.task_id,0) as agent_task_id, t.status, coalesce(t.needs_is_error,0) as needs_is_error, coalesce(t.updated, t.at, 0) as upd from tasks t left join agents a on a.id=t.agent_id where t.agent_id in ({in_list}) and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and trim(coalesce(t.project,''))!=''"
         );
         for r in hive.db.all(&sql, &[]) {
             let aid = r["agent_id"].as_i64().unwrap_or(0);
             let tid = r["id"].as_i64().unwrap_or(0);
             if aid <= 0 || tid <= 0 { continue; }
-            let rank = rep_task_status_rank(&s(&r["status"]), r["needs_is_error"].as_i64().unwrap_or(0));
-            tasks_by_agent.entry(aid).or_default().push((s(&r["proj"]), tid, rank, r["upd"].as_i64().unwrap_or(0)));
+            let key = rep_task_sort_key(
+                tid,
+                &s(&r["mode"]),
+                r["agent_task_id"].as_i64().unwrap_or(0),
+                &s(&r["status"]),
+                r["needs_is_error"].as_i64().unwrap_or(0),
+                r["upd"].as_i64().unwrap_or(0),
+            );
+            tasks_by_agent.entry(aid).or_default().push((s(&r["proj"]), tid, key));
         }
     }
     for (mi, meta) in metas.iter().enumerate() {
@@ -582,8 +621,8 @@ pub fn annotate_projects_with_leads(hive: &Hive, projects: &mut [Value]) -> Hash
             .get(&aid)
             .into_iter()
             .flatten()
-            .filter(|(rp, _, _, _)| matches_proj(rp, meta))
-            .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)).then_with(|| b.1.cmp(&a.1)))
+            .filter(|(rp, _, _)| matches_proj(rp, meta))
+            .min_by_key(|x| x.2)
             .map(|x| x.1)
             .unwrap_or(fallback_tid);
         if rep_tid <= 0 { continue; }
@@ -1214,16 +1253,14 @@ mod tests {
         assert_eq!(s(&agent_row["session_title"]), "API Specification");
         assert_eq!(agent_row["is_subagent"].as_bool(), Some(false));
 
-        // All owner tasks remain cleanly available in `/api/state` and `/api/owner-tasks` with
-        // assignee='owner', is_subagent=false, and parent_task_id=0, while `/api/state/popup` excludes them.
+        // Personal assignee='owner' tasks are excluded from `/api/state` and `/api/state?view=popup`, and `/api/owner-tasks` is retired (404).
         for &otid in &owner_tids {
-            let row = tasks.iter().find(|t| t["id"].as_i64() == Some(otid)).expect("owner task available in /api/state");
-            assert_eq!(s(&row["assignee"]), "owner");
-            assert_eq!(row["is_subagent"].as_bool(), Some(false));
-            assert_eq!(row["parent_task_id"].as_i64(), Some(0));
+            assert!(!tasks.iter().any(|t| t["id"].as_i64() == Some(otid)), "personal assignee='owner' task must be excluded from /api/state");
         }
-        let owner_res = api_get_json(&hive, "/api/owner-tasks");
-        assert_eq!(owner_res["tasks"].as_array().unwrap().len(), owner_tids.len());
+        let tok = "p".repeat(48);
+        hive.db.run("insert or ignore into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), now()));
+        let owner_res = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: "/api/owner-tasks".into(), query: Default::default(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(owner_res.status, 404);
         let popup_res = api_get_json(&hive, "/api/state?view=popup");
         assert!(
             popup_res["tasks"].as_array().unwrap().iter().all(|t| s(&t["assignee"]) != "owner"),

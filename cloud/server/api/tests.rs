@@ -122,34 +122,33 @@ fn requested_worker_inputs_remain_available_alongside_task_context() {
 }
 
 #[test]
-fn folder_chat_survives_restart_with_pagination_and_incremental_updates() {
-    let (hive, state) = test_hive("folder-chat", false);
-    let folder = "/tmp/example project";
-    for i in 1..=30 {
-        let rid = hive.db.run("insert into requests(text,context) values(?,?)", args!(format!("Request {i}"), json!({"folder":folder})));
-        hive.log(0, 0, rid, "owner via mac", &format!("Request {i}"));
-        hive.log(0, 0, rid, "hive", &format!("Reply {i}"));
-    }
-    let other = hive.db.run("insert into requests(text,context) values(?,?)", args!("Other folder", json!({"folder":"/tmp/other"})));
-    hive.log(0, 0, other, "owner via mac", "Other folder");
-    drop(hive);
-    let (hive, _) = test_hive("folder-chat", false);
+fn retired_legacy_endpoints_return_404() {
+    let (hive, state) = test_hive("retired-routes", true);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
-    let fetch = |query: &[(&str, &str)]| -> Vec<Value> {
-        let r = handle(&hive, req("GET", "/api/orchestrator", query, &[("authorization", &auth)], &[], "127.0.0.1"));
-        assert_eq!(r.status, 200);
-        serde_json::from_slice(&r.body).unwrap()
-    };
-    let recent = fetch(&[("page", "recent"), ("folder", folder)]);
-    assert_eq!((recent.len(), recent.last().unwrap()["text"].as_str()), (25, Some("Reply 30")));
-    let oldest = recent[0]["id"].to_string();
-    let older = fetch(&[("page", "recent"), ("folder", folder), ("before", &oldest)]);
-    assert!(older.len() == 25 && older.last().unwrap()["id"].as_i64() < recent[0]["id"].as_i64());
-    let after = recent[recent.len() - 2]["id"].to_string();
-    let incremental = fetch(&[("folder", folder), ("after", &after)]);
-    assert_eq!((incremental.len(), incremental[0]["text"].as_str()), (1, Some("Reply 30")));
-    let all = fetch(&[]);
-    assert_eq!((all.len(), all.last().unwrap()["text"].as_str()), (61, Some("Other folder")));
+    for (m, p) in [
+        ("GET", "/api/orchestrator"),
+        ("GET", "/api/instructions/worker"),
+        ("PUT", "/api/instructions/worker"),
+        ("GET", "/api/inspect"),
+        ("GET", "/api/tools"),
+        ("GET", "/api/owner-tasks"),
+        ("GET", "/api/specialists"),
+        ("POST", "/api/specialists"),
+        ("GET", "/api/index-life/config"),
+        ("POST", "/api/index-life/config"),
+        ("POST", "/api/audit/plan"),
+        ("POST", "/api/audit/intent"),
+        ("GET", "/api/sync/peer"),
+        ("POST", "/api/sync/peer"),
+        ("GET", "/api/tasks/analytics"),
+        ("GET", "/api/tasks/analytics/view"),
+        ("POST", "/api/rules/consolidate"),
+        ("GET", "/api/telemetry/tools"),
+        ("POST", "/api/memory/backfill"),
+    ] {
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], b"{}", "127.0.0.1"));
+        assert_eq!(r.status, 404, "expected retired route {m} {p} to return 404, got {}", r.status);
+    }
     drop(hive);
     std::fs::remove_dir_all(state).ok();
 }
@@ -235,12 +234,10 @@ fn unified_control_plane_routes_projects_inspect_grant_and_tools() {
     assert_eq!(call("GET", "/api/projects", &[], Value::Null).1[0]["slug"], "web");
     let tid = hive.add_task(0, &json!({"title":"UI","project":"web","nodes":["vm"]}));
     hive.db.run("insert into nodes(id,kind,name,tools,seen) values('b1','browser','Safari','[]',?)", args!(now()));
-    assert_eq!(call("POST", &format!("/api/tasks/{tid}/grant"), &[], json!({"nodes":["browser"]})).1["nodes"], json!(["vm", "browser"]));
-    assert_eq!(call("GET", "/api/inspect", &[("kind", "project"), ("name", "web")], Value::Null).1["project"]["title"], "Web App");
-    let tools = call("GET", "/api/tools", &[], Value::Null).1;
-    let has = |node: &str, name: &str| tools.as_array().unwrap().iter().any(|g| g["node"] == node && g["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
-    assert!(has("orchestrator (agent)", "inspect") && has("worker (cloud)", "handoff"));
-    assert_eq!(call("GET", "/api/instructions/worker", &[], Value::Null).1["text"], call("GET", "/api/instructions/agent", &[], Value::Null).1["text"]);
+    assert_eq!(call("POST", &format!("/api/tasks/{tid}/grant"), &[], json!({"nodes":["browser"]})).0, 404);
+    assert_eq!(call("GET", "/api/inspect", &[("kind", "project"), ("name", "web")], Value::Null).0, 404);
+    assert_eq!(call("GET", "/api/tools", &[], Value::Null).0, 404);
+    assert_eq!(call("GET", "/api/instructions/worker", &[], Value::Null).0, 404);
     let models = call("GET", "/api/models", &[], Value::Null).1;
     for a in call("GET", "/api/accounts", &[], Value::Null).1["accounts"].as_array().unwrap() {
         let (id, dm, de) = (a["id"].as_str().unwrap(), a["default_model"].as_str().unwrap(), a["default_effort"].as_str().unwrap());
@@ -333,17 +330,7 @@ fn external_session_requests_stay_out_of_orchestrator_chat_and_queue() {
     assert_eq!(got["status"], "external");
     assert!(got["rules"].as_array().unwrap().iter().any(|r| r["text"] == "Keep vm under cloud/"));
     assert!(!hive.is_planning());
-    assert_eq!(hive.next_request_to_plan(), None);
-
-    // Even legacy external logs already in the DB stay hidden from the orchestrator chat feed.
-    hive.log(0, 0, rid, "owner via mac", "legacy leaked prompt");
-    hive.log(0, 0, rid, "hive", "legacy leaked reply");
-    for q in [&[("page", "recent"), ("folder", "/repo/hive")][..], &[("folder", "/repo/hive")][..]] {
-        let r = handle(&hive, req("GET", "/api/orchestrator", q, &[("authorization", &auth)], &[], "127.0.0.1"));
-        assert_eq!(r.status, 200);
-        let rows: Vec<Value> = serde_json::from_slice(&r.body).unwrap();
-        assert!(rows.is_empty(), "expected no external session rows in orchestrator chat: {rows:?}");
-    }
+    assert_eq!(handle(&hive, req("GET", "/api/orchestrator", &[], &[("authorization", &auth)], &[], "127.0.0.1")).status, 404);
 
     // External add_tasks still attaches to the external session and records the prompt in its own task chat.
     let tid = hive.add_task(rid, &json!({"title":"Move vm folder","quote":"why did vm go back to root?","nodes":["mac"]}));
@@ -354,7 +341,7 @@ fn external_session_requests_stay_out_of_orchestrator_chat_and_queue() {
     .unwrap();
     assert!(tchat["log"].as_array().unwrap().iter().any(|l| l["who"] == "owner" && l["text"] == "why did vm go back to root?"));
 
-    // Explicit handoff has empty agent and still queues normally for the orchestrator.
+    // Legacy agent-less POST /api/requests now routes directly to a Project/Session Lead without Orchestrator.
     let handoff = json!({
         "text": "External agent claude sends on the owner's behalf: check Safari\n\nContext: verified PR #25",
         "node": "mac",
@@ -364,9 +351,9 @@ fn external_session_requests_stay_out_of_orchestrator_chat_and_queue() {
     .into_bytes();
     let hres = handle(&hive, req("POST", "/api/requests", &[], &[("authorization", &auth)], &handoff, "127.0.0.1"));
     assert_eq!(hres.status, 200);
-    let hrid = serde_json::from_slice::<Value>(&hres.body).unwrap()["id"].as_i64().unwrap();
-    assert!(hive.is_planning());
-    assert_eq!(hive.next_request_to_plan(), Some(hrid));
+    let hv: Value = serde_json::from_slice(&hres.body).unwrap();
+    assert_eq!(hv["status"], "direct");
+    assert!(hv["id"].as_i64().unwrap_or(0) > 0 && hv["task_id"].as_i64().unwrap_or(0) > 0);
     std::fs::remove_dir_all(state).ok();
 }
 
@@ -400,14 +387,12 @@ fn instructions_symlink_rules_direct_sessions_task_views_and_p2p_apps_work_end_t
     let sess: Value = serde_json::from_slice(&sres.body).unwrap();
     let tid = sess["id"].as_i64().unwrap();
     assert_eq!(sess["mode"], "direct");
-    assert_eq!(hive.next_request_to_plan(), None);
-    // Folderless + New Agent direct session starts cleanly without hitting global orchestrator planning.
+    // Folderless + New Agent direct session starts cleanly.
     let blank_body = json!({"prompt":"Solve P vs NP","folder":"","project":""}).to_string().into_bytes();
     let blank_res = handle(&hive, req("POST", "/api/sessions", &[], &[("authorization", &auth)], &blank_body, "127.0.0.1"));
     assert_eq!(blank_res.status, 200);
     let blank_sess: Value = serde_json::from_slice(&blank_res.body).unwrap();
     assert!(blank_sess["id"].as_i64().unwrap_or(0) > 0 && blank_sess["mode"] == "direct");
-    assert_eq!(hive.next_request_to_plan(), None);
 
     // Local Antigravity/Claude/Codex transcript streaming + incremental tail seek.
     let thome = state.join("transcript-home");
@@ -530,13 +515,13 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     let installed = json(&call("GET", "/api/apps", &[], Value::Null));
     assert!(installed.as_array().unwrap().iter().all(|a| a["kind"] == "interface" && a["tweakable"] == true && a["author"] == "Hive" && a.get("meta").is_none()));
     assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"not-installed"}), 2, tid).is_err());
+    assert_eq!(call("POST", &format!("/api/tasks/{tid}/use_interface"), &[], json!({"slug":"compare-decide"})).status, 404);
     let clips = json!({"clips":[{"id":"b","name":"Beach","file":7,"duration":9,"start":0,"end":9}]});
-    assert!(ops::use_interface(&hive, tid, "video-clip-studio", &clips).unwrap().contains("window.hive.action"));
+    assert_eq!(call("PUT", &view, &[], json!({"html":"<title>Video Clip Studio</title><main id=studio></main>","state":clips})).status, 200);
     let studio = text(&call("GET", &view, &[], Value::Null));
-    assert!(studio.contains("<title>Video Clip Studio</title>") && studio.contains("\"name\":\"Beach\"") && !studio.contains("\"crop\":\"9:16\""), "the interface shows this task's state, replacing the old one");
-    assert_eq!(call("POST", &format!("/api/tasks/{tid}/use_interface"), &[], json!({"slug":"compare-decide"})).status, 200);
-    assert_eq!(json(&call("GET", &st, &[], Value::Null))["state"], clips, "hydrating without state keeps what the task had");
-    assert_eq!(json(&call("GET", "/api/state", &[], Value::Null))["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["view_rev"], 3);
+    assert!(studio.contains("<title>Video Clip Studio</title>") && studio.contains("\"name\":\"Beach\"") && !studio.contains("\"crop\":\"9:16\""), "the view shows this task's state");
+    assert_eq!(json(&call("GET", &st, &[], Value::Null))["state"], clips);
+    assert!(json(&call("GET", "/api/state", &[], Value::Null))["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["view_rev"].as_i64().unwrap_or(0) >= 2);
     hive.tool_inner("ui", &json!({"action":"publish_app","slug":"compare-decide","html":"<h1>mine</h1>","tags":["mine"]}), 2, tid).unwrap();
     let bundle = json(&call("GET", "/api/apps/compare-decide/export", &[], Value::Null));
     assert_eq!((&bundle["app"]["kind"], &bundle["app"]["tags"], &bundle["app"]["author"]), (&json!("interface"), &json!(["mine"]), &json!("Hive")), "a re-publish keeps the metadata it doesn't restate");
@@ -553,7 +538,7 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     assert_eq!(call("POST", &view, &[], json!({"html":"<script src=\"https://cdn.example/d3.js\"></script><svg></svg><button>Go</button>","enforce":true})).status, 400);
     assert_eq!(call("POST", &view, &[], json!({"html":"<div class=\"hive-split\"><div class=\"hive-stage\" id=\"g\"></div><div class=\"hive-inspector\"><button onclick=\"hive.action({kind:'focus'})\">Focus</button></div></div><script>hive.viz.graph('#g',{nodes:[{id:'a',label:'A',status:'ok'}],edges:[]});</script>","enforce":true})).status, 200);
     let raw_v = json(&handle(&hive, req("GET", &view, &[("raw", "1")], &[("authorization", auth.as_str())], &[], "127.0.0.1")));
-    assert!(raw_v["html"].as_str().unwrap_or("").contains("hive.viz.graph") && raw_v["rev"].as_i64().unwrap_or(0) >= 4);
+    assert!(raw_v["html"].as_str().unwrap_or("").contains("hive.viz.graph") && raw_v["rev"].as_i64().unwrap_or(0) >= 3);
     assert!(json(&call("GET", "/api/ui/kit-guide", &[], Value::Null))["guide"].as_str().unwrap_or("").contains("hive.viz.graph"));
     let dev_nodes = vec![json!({"id":"mac-1","kind":"mac","name":"MacBook Air"})];
     assert_eq!(task_device_label(&json!({"mode":"external","nodes":"[\"mac\"]"}), &dev_nodes), "MacBook Air");
@@ -786,8 +771,7 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
     hive.db.run("update rules set active=0, superseded_by=? where id=?", args!(child_rule, trule));
     assert_eq!(call_j("GET", "/api/telemetry/usage", &[("kind","rule"),("id",&child_rule.to_string())], Value::Null)["events"].as_array().unwrap().len(), 2);
     assert!(!ops::is_needs_error_row(&json!({"status":"needs","needs_is_error":0,"why":"Owner choice","need":"Pick one"})) && ops::is_needs_error_row(&json!({"status":"needs","needs_is_error":1,"why":"Provider failure","need":"Retry"})) && ops::is_needs_error_row(&json!({"status":"queued","needs_is_error":0,"why":"Rate limit","need":""})) && !ops::is_needs_error_row(&json!({"status":"waiting_on","needs_is_error":1,"why":"ignored"})));
-    let orch_rule = tools::orchestrator().into_iter().find(|t| t["name"] == "rule").unwrap();
-    assert!(orch_rule["inputSchema"]["properties"]["check_cmd"].is_object() && orch_rule["inputSchema"]["properties"]["when"].is_object());
+    assert_eq!(handle(&hive, req("GET", "/api/tools", &[], &[("authorization", &auth)], &[], "127.0.0.1")).status, 404);
     let pre_id = call_j("POST", "/api/tasks", &[], json!({"title":"Build API","mode":"external","agent":"antigravity:dep-api"}))["id"].as_i64().unwrap();
     let dep_id = call_j("POST", "/api/tasks", &[], json!({"title":"Run E2E","mode":"external","agent":"antigravity:dep-api","depends_on":[pre_id]}))["id"].as_i64().unwrap();
     let dep_st = call_j("GET", "/api/state", &[], Value::Null)["tasks"].as_array().unwrap().iter().find(|t| t["id"] == dep_id).unwrap().clone();
@@ -869,16 +853,9 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!(st_r_code, 200);
     assert!(!state_refs_v["rules"].as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap()["code_refs"].as_array().unwrap().is_empty());
 
-    // POST /api/audit/intent reports both inactive and missing orphan tags and persists summary into objects(kind="intent_audit").
-    let (au_st, au_v) = call("POST", "/api/audit/intent", &[], json!({"folder": repo_s}));
-    assert_eq!((au_st, au_v["ok"].clone()), (200, json!(true)));
-    let findings = au_v["findings"].as_array().unwrap();
-    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == dead_rid && f["reason"] == "inactive rule" && f["line"] == 2), "got: {findings:?}");
-    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == 99 && f["reason"] == "missing rule" && f["line"] == 3), "got: {findings:?}");
-    assert!(findings.iter().any(|f| f["kind"] == "stale_todo"));
-    let saved = ops::list_objects(&hive, "intent_audit", "", "", "", 10);
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0]["data"]["total"], json!(findings.len()));
+    // Retired audit endpoints return 404 while scan_rule_refs stays live via GET /api/rules?include_refs=1.
+    assert_eq!(call("POST", "/api/audit/intent", &[], json!({"folder": repo_s})).0, 404);
+    assert_eq!(call("POST", "/api/audit/plan", &[], json!({"folder": repo_s})).0, 404);
 
     // Health, extension OPTIONS/pair CORS works over Edge, authed remote browser auto-pairs, and /api/tasks/:id returns subagents.
     let h_res = handle(&hive, req("GET", "/health", &[], &[("origin", "safari-web-extension://hive")], &[], "cf-edge"));
@@ -928,8 +905,6 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let (ts2, tv2) = call("GET", &format!("/api/tasks/{parent}"), &[], Value::Null);
     assert_eq!(ts2, 200);
     assert!(tv2["subagents"].as_array().unwrap().iter().any(|x| x["id"] == "sub-uuid-1" && x["name"] == "Hubble (worker)" && x["activity"] == "Found 3 unused rules." && x["summary"] == "Found 3 unused rules." && x["model"] == "test-model-a" && x["effort"] == "max" && x["has_history"] == true));
-    let pa_prompt = hive_protocol::rules::personal_audit_prompt(&hive_protocol::rules::personal_audit_plan());
-    assert!(pa_prompt.contains("list_apps") && pa_prompt.contains("mac_input") && pa_prompt.contains("type_password") && pa_prompt.contains("NEVER limit yourself to a preset checklist") && pa_prompt.contains("human-authored") && pa_prompt.contains("NEVER create, infer, edit, or delete `objects(kind=\"life_goal\")`"));
     let (hs, hv) = call("GET", &format!("/api/tasks/{parent}/subagent/sub-uuid-1"), &[], Value::Null);
     assert_eq!(hs, 200);
     let hlog = hv["log"].as_array().unwrap();
@@ -1174,7 +1149,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     assert!(call("GET", "/api/tts/status", &[], b"").status == 200 && call_j("POST", "/api/tts/settings", &[], br#"{"speed":1.15,"voice_id":2}"#)["settings"]["speed"] == 1.15 && call_j("GET", "/api/tts/unread", &[], b"")["items"].is_array() && call_j("GET", "/api/apps", &[], b"").as_array().unwrap().iter().all(|a| a["slug"] != "kokoro-tts") && call_j("GET", "/api/accounts", &[], b"")["health"].is_object());
     let k_inst = call_j("POST", "/api/addons/install", &[], br#"{"slug":"kokoro-tts"}"#);
     assert_eq!((k_inst["app"]["slug"].as_str(), k_inst["app"]["kind"].as_str(), call_j("GET", "/api/tts/status", &[], b"")["settings"]["speed"].as_f64()), (Some("kokoro-tts"), Some("system"), Some(1.15)));
-    assert_eq!((call("GET", "/api/index-life/config", &[], b"").status, call_j("POST", "/api/index-life/config", &[], br#"{"enabled":false,"cooldown_hours":24}"#)["enabled"].as_bool()), (200, Some(false)));
+    assert_eq!((call("GET", "/api/index-life/config", &[], b"").status, call("POST", "/api/index-life/config", &[], br#"{"enabled":false}"#).status), (404, 404));
     let au = call_j("GET", "/api/autonomy", &[], b"");
     assert!(au["autonomy_mode"].is_string() && au["approval_policies"].is_array() && call("POST", "/api/autonomy", &[], br#"{"mode":"full"}"#).status == 200 && call_j("GET", "/api/autonomy", &[], b"")["autonomy_mode"] == "autopilot");
     let (big_out, big_why, big_need) = ("Detailed outcome paragraph. ".repeat(160), "Long reason context. ".repeat(30), "Long need detail. ".repeat(40));

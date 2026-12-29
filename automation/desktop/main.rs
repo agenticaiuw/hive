@@ -254,12 +254,6 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
-        Some("audit") => {
-            let dir = args.get(1).cloned().unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-            if dir.trim().is_empty() || !std::path::Path::new(&dir).is_dir() { fail("Give an existing folder path to audit.".into()); }
-            let rules = mcp::call("GET", "/api/rules", None, 5).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-            println!("{}", hive_protocol::rules::audit_plan(&dir, &rules));
-        }
         Some("addon") => match args.get(1).map(|s| s.as_str()) {
             Some("install") => match hive_protocol::addon::install(args.get(2).map(|s| s.as_str()).unwrap_or("")) {
                 Ok(m) => println!("{m}"),

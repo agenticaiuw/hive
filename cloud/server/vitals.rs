@@ -58,20 +58,26 @@ fn chk_hi(a: &mut Vec<Value>, p: &mut PressureLevel, v: Option<f64>, w: f64, c: 
 }
 fn eval_quota(a: &mut Vec<Value>, p: &mut PressureLevel, name: &str, e: &Value) {
     if e["available"] == false || e["connected"] == false || e["usable"] == false { return; }
-    let mut chk = |bid: &str, lbl: &str, exp: bool, rem: Option<f64>| {
+    let mut chk = |bid: &str, lbl: &str, exp: bool, rem: Option<f64>, agy_3p_only: bool| {
         if exp { push_a(a, p, format!("quota_expired_{bid}"), "warn", "quotas", format!("Provider auth expired ({lbl})"), format!("Reconnect {name} or switch provider.")); }
         if let Some(r) = rem {
-            if r <= 5.0 { push_a(a, p, format!("quota_{bid}"), "crit", "quotas", format!("Quota critical: {lbl} ({r:.0}% left)"), format!("Fail over off {name} until reset.")); }
+            if agy_3p_only {
+                if r <= 5.0 { push_a(a, p, format!("quota_{bid}"), "warn", "quotas", format!("3P quota exhausted: {lbl} ({r:.0}% left)"), "Use native Gemini models on antigravity until 3P reset."); }
+                else if r <= 15.0 { push_a(a, p, format!("quota_{bid}"), "warn", "quotas", format!("3P quota low: {lbl} ({r:.0}% left)"), "Prefer native Gemini models on antigravity."); }
+            } else if r <= 5.0 { push_a(a, p, format!("quota_{bid}"), "crit", "quotas", format!("Quota critical: {lbl} ({r:.0}% left)"), format!("Fail over off {name} until reset.")); }
             else if r <= 15.0 { push_a(a, p, format!("quota_{bid}"), "warn", "quotas", format!("Quota low: {lbl} ({r:.0}% left)"), format!("Prefer alternate provider off {name}.")); }
         }
     };
-    if e["expired"] == true { chk(name, name, true, None); }
+    if e["expired"] == true { chk(name, name, true, None, false); }
     if let Some(bs) = e["buckets"].as_array() {
+        let is_agy = name.eq_ignore_ascii_case("antigravity");
+        let agy_has_healthy_gem = is_agy && bs.iter().any(|b| b["disabled"] != true && !crate::hive::model_routing::is_third_party_quota_bucket(b) && b["remaining_pct"].as_f64().is_some_and(|r| r > 15.0));
         for b in bs.iter().filter(|b| b["disabled"] != true) {
             let (bid, lbl) = (b["id"].as_str().or_else(|| b["label"].as_str()).unwrap_or(name), b["label"].as_str().or_else(|| b["id"].as_str()).unwrap_or(name));
-            chk(bid, lbl, b["expired"] == true, b["remaining_pct"].as_f64());
+            let tp_only = agy_has_healthy_gem && crate::hive::model_routing::is_third_party_quota_bucket(b);
+            chk(bid, lbl, b["expired"] == true, b["remaining_pct"].as_f64(), tp_only);
         }
-    } else { chk(name, name, false, e["remaining_pct"].as_f64()); }
+    } else { chk(name, name, false, e["remaining_pct"].as_f64(), false); }
 }
 pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel) {
     let (mut a, mut p) = (Vec::new(), PressureLevel::Ok);
@@ -222,7 +228,25 @@ fn format_vitals_brief(snap: &Value, p: PressureLevel, alerts: &[Value]) -> Stri
     if let Some(l1) = snap["vm"]["cpu"]["load1"].as_f64() { parts.push(format!("load {l1:.2}/{}c", snap["vm"]["cpu"]["cores"].as_u64().unwrap_or(1))); }
     parts.push(format!("DB {:.1}MB (WAL {:.1}MB)", snap["db"]["db_mb"].as_f64().unwrap_or(0.0), snap["db"]["wal_mb"].as_f64().unwrap_or(0.0)));
     if let Some(n) = snap["nodes"].as_array().and_then(|a| a.iter().find(|n| n["seen_age_s"].as_i64().is_none_or(|x| x <= 600))) { if let Some(g) = n["disk"]["free_gb"].as_f64() { parts.push(format!("{} {g:.0}GB free{}", n["kind"].as_str().unwrap_or("node"), n["ram"]["used_pct"].as_f64().map(|u| format!(", {u:.0}% RAM")).unwrap_or_default())); } }
-    if let Some(pm) = snap["quotas"]["providers"].as_object() { let qs: Vec<String> = pm.iter().filter(|(_, v)| v["available"] != false).filter_map(|(k, v)| v["buckets"].as_array().and_then(|b| b.iter().filter(|x| x["disabled"] != true).filter_map(|x| x["remaining_pct"].as_f64()).reduce(f64::min)).or_else(|| v["remaining_pct"].as_f64()).map(|r| format!("{}:{r:.0}%", if k == "antigravity" { "agy" } else { k.as_str() }))).collect(); if !qs.is_empty() { parts.push(format!("Quotas {}", qs.join(" "))); } }
+    if let Some(pm) = snap["quotas"]["providers"].as_object() {
+        let mut qs: Vec<String> = Vec::new();
+        for (k, v) in pm.iter().filter(|(_, v)| v["available"] != false) {
+            if k.eq_ignore_ascii_case("antigravity") {
+                if let Some(bs) = v["buckets"].as_array() {
+                    let active: Vec<&Value> = bs.iter().filter(|x| x["disabled"] != true).collect();
+                    let gem_min = active.iter().filter(|x| !crate::hive::model_routing::is_third_party_quota_bucket(x)).filter_map(|x| x["remaining_pct"].as_f64()).reduce(f64::min);
+                    let tp_min = active.iter().filter(|x| crate::hive::model_routing::is_third_party_quota_bucket(x)).filter_map(|x| x["remaining_pct"].as_f64()).reduce(f64::min);
+                    if let Some(r) = gem_min { qs.push(format!("agy:{r:.0}%")); }
+                    if let Some(r) = tp_min { qs.push(format!("agy-3p:{r:.0}%")); }
+                    if gem_min.is_some() || tp_min.is_some() { continue; }
+                }
+            }
+            if let Some(r) = v["buckets"].as_array().and_then(|b| b.iter().filter(|x| x["disabled"] != true).filter_map(|x| x["remaining_pct"].as_f64()).reduce(f64::min)).or_else(|| v["remaining_pct"].as_f64()) {
+                qs.push(format!("{}:{r:.0}%", if k == "antigravity" { "agy" } else { k.as_str() }));
+            }
+        }
+        if !qs.is_empty() { parts.push(format!("Quotas {}", qs.join(" "))); }
+    }
     if snap["sleep_window"]["in_sleep_window"] == true { parts.push(format!("Sleep {}", snap["sleep_window"]["window"].as_str().unwrap_or("active"))); }
     if !alerts.is_empty() { parts.push(format!("Alerts: {}", alerts.iter().take(2).filter_map(|a| a["summary"].as_str()).collect::<Vec<_>>().join("; "))); }
     let out = format!("[System Vitals | {}]", parts.join(" | ")); if out.chars().count() > 400 { format!("{}…]", out.chars().take(398).collect::<String>()) } else { out }
@@ -352,17 +376,33 @@ impl Hive {
     }
     pub fn mac_compute_eligible(&self) -> Result<MacNodeInfo, String> { evaluate_mac_compute_eligibility(&self.mac_nodes_for_compute()) }
     pub fn mac_failover_reason(&self) -> Option<String> { mac_compute_failover_reason(&self.mac_nodes_for_compute()) }
+    pub fn is_spin_breaker_tripped(&self, task_id: i64) -> Option<String> {
+        if task_id <= 0 { return None; }
+        self.vitals.lock().unwrap().tripped_spins.get(&task_id).cloned()
+    }
+    fn spin_breaker_limit(&self, task_id: i64) -> usize {
+        let is_lead = self.db.get(
+            "select 1 from projects p join tasks t on t.id=?1 where p.lead_task_id=t.id or (coalesce(p.lead_agent_id,0)>0 and p.lead_agent_id=coalesce(t.agent_id,0)) limit 1",
+            args!(task_id),
+        ).is_some() || self.session_subagent_pool_counts(task_id).total_running() > 0;
+        if is_lead { 24 } else { 12 }
+    }
     pub fn check_spin_breaker(&self, task_id: i64) -> Result<(), String> {
         if task_id <= 0 { return Ok(()); }
+        let limit = self.spin_breaker_limit(task_id);
         let (mut g, ts) = (self.vitals.lock().unwrap(), now());
         if let Some(r) = g.tripped_spins.get(&task_id) { return Err(r.clone()); }
         if g.spin_history.len() > 256 { g.spin_history.retain(|_, q| q.back().is_some_and(|&t| ts - t <= 600_000)); }
-        if record_spin_attempt(g.spin_history.entry(task_id).or_default(), ts, 600_000, 12) { let r = format!("Spin circuit breaker tripped on task #{task_id}: >12 automated turns within 10 minutes."); g.tripped_spins.insert(task_id, r.clone()); return Err(r); }
+        if record_spin_attempt(g.spin_history.entry(task_id).or_default(), ts, 600_000, limit) {
+            let r = "Paused automatically: too many rapid automated turns within 10 minutes.".to_string();
+            g.tripped_spins.insert(task_id, r.clone());
+            return Err(r);
+        }
         Ok(())
     }
     pub fn reset_spin_breaker(&self, task_id: i64) { let mut g = self.vitals.lock().unwrap(); g.spin_history.remove(&task_id); g.tripped_spins.remove(&task_id); }
     pub fn trip_spin_breaker(self: &Arc<Self>, agent: i64, task_id: i64, reason: &str) {
-        let (ts, why) = (now(), if reason.trim().is_empty() { "Spin circuit breaker tripped (>12 automated turns in 10m)." } else { reason.trim() });
+        let (ts, why) = (now(), if reason.trim().is_empty() { "Paused automatically: too many rapid automated turns within 10 minutes." } else { reason.trim() });
         if task_id > 0 { self.vitals.lock().unwrap().tripped_spins.insert(task_id, why.into()); self.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need='Inspect spin loop or reply to reset circuit breaker.', progress=?, updated=? where id=? and status not in ('done','dropped')", args!(why, format!("Paused by spin breaker: {}", short(why, 120)), ts, task_id)); }
         if agent > 0 { self.bump_runner_epoch(agent); self.kill_running(agent); self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent)); }
         self.log(agent, task_id, 0, "hive", &format!("Spin breaker tripped: {why}")); self.bump();

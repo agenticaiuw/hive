@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Deterministic zero-LLM-cost UI & Workspace Ergonomics verifier for Hive (zero npm dependencies).
-// Modes: default (headless-Chromium DOM/HIG/deslop/ergonomic audit across Home, Task Detail, Catchup + KLM-GOMS),
+// Modes: default (headless-Chromium DOM/HIG/deslop/ergonomic audit across Home, Project, Agent, Task Detail, Settings + KLM-GOMS),
 // --klm (KLM-GOMS only), --json (pure JSON for --klm), --r=<sec>, --shot-dir=<dir> (save desktop screenshots).
 import http from 'node:http';
 import fs from 'node:fs';
@@ -73,32 +73,19 @@ const FIXTURE_TASKS = [
   { id: 102, request_id: 10, title: 'Follow-up task', status: 'done', agent_id: 1, updated: now - 20000, reviewed_at: 0, follows_up_id: 101, thread_root_id: 101, outcome_complete: true, outcome: 'Follow-up outcome verified.\n\n![Verified preview](/api/files/501)' },
   { id: 103, request_id: 10, title: 'Active follow-on work', status: 'working', agent_id: 1, updated: now - 5000, reviewed_at: 0, follows_up_id: 0, thread_root_id: 103, outcome: '' },
   { id: 104, request_id: 11, title: 'Review release checklist', assignee: 'owner', status: 'working', estimated_mins: 30, started_at: now - 600000, updated: now - 3000 },
-  { id: 105, request_id: 12, title: 'Staging rollout', session_title: 'Staging rollout', project: 'demo-app', status: 'needs', agent_id: 2, need: 'Choose rollout strategy', clarify: { question: 'Choose rollout strategy', options: [{ label: 'Canary 10%', recommended: true }, { label: 'Full rollout' }] }, updated: now - 4000 },
+  { id: 105, request_id: 12, title: 'Staging rollout', session_title: 'Staging rollout', project: 'demo-app', status: 'needs', agent_id: 2, outcome_complete: true, outcome: 'Staging build is green and ready for rollout.', need: 'Choose rollout strategy', clarify: { question: 'Choose rollout strategy', why: 'Staging build is green and ready for rollout.', options: [{ label: 'Canary 10%', detail: 'Roll out to 10% of users first', recommended: true }, { label: 'Full rollout', detail: 'Ship immediately to everyone' }] }, updated: now - 4000 },
   { id: 106, request_id: 13, title: 'Ship release notes', session_title: 'Release rollout', project: 'demo-app', status: 'needs', agent_id: 3, agent_role: 'external', agent_name: 'claude:demo', outcome_complete: true, outcome: 'Drafted the release checklist and verified dark-mode contrast across desktop, tablet, and mobile.', need: 'Confirm release settings before publishing', clarify: { id: 'clar-106', task_id: 106, question: 'Confirm release settings before publishing', why: 'Defaults are pre-selected based on your previous launch.', fields: [{ id: 'channel', label: 'Rollout ring', kind: 'choice', default: 'canary', options: [{ value: 'canary', label: 'Canary (10%)', recommended: true }, { value: 'beta', label: 'Beta testers' }, { value: 'prod', label: 'All users' }] }, { id: 'note', label: 'Release summary', kind: 'text', default: 'Unified layout and structured multi-field review.', required: true }, { id: 'notify', label: 'Notify team channel after deploy', kind: 'toggle', default: true }, { id: 'confirm', label: 'I verified staging checks passed', kind: 'confirm', default: true, required: true }] }, updated: now - 2000 },
   { id: 107, request_id: 13, title: 'Verify mobile navigation drawer', session_title: 'Release rollout', project: 'demo-app', status: 'working', agent_id: 3, agent_role: 'external', agent_name: 'claude:demo', updated: now - 1500 },
 ];
 const FIXTURE_PROJECTS = [{ slug: 'demo-app', name: 'Demo App', path: '/tmp/demo-app' }, { slug: 'hive', name: 'Hive', path: '/tmp/hive' }], FIXTURE_APPS = [{ slug: 'code-atlas', title: 'Code Atlas', kind: 'addon', description: 'Visual dependency map for repositories.' }, { slug: 'notes-board', title: 'Notes Board', kind: 'app', description: 'Structured workspace notes and checklists.' }], FIXTURE_OBJECTS = [{ id: 1, kind: 'note', title: 'Launch checklist', summary: 'Verify desktop and mobile layouts.', updated: now - 9000 }, { id: 2, kind: 'life_goal', title: 'Ship Calm Rail v5', summary: 'Keep interface focused and readable.', updated: now - 12000 }];
-const FIXTURE_CATCHUP = {
-  task_id: 102, title: 'Follow-up task', status: 'needs', harness: 'Hive', updated: now - 20000,
-  baseline_kind: 'checked', checked_at: now - 120000,
-  queue: { pos: 1, total: 2, prev_id: 0, next_id: 103 },
-  waiting: { need: 'Approve staging deploy?', why: 'Staging tests passed.', is_error: false, options: [
-    { label: 'Deploy to staging', detail: 'Push build to staging environment', recommended: true },
-    { label: 'Hold for review', detail: 'Keep changes local for now' },
-  ] },
-  done_since: [{ title: 'Applied obsidian blue tokens', outcome: 'Updated web tokens and verified contrast.' }],
-  proof: { files_since: ['tokens.json', 'app.css'], diff: '+24 -18', checks_passed: 3, checks_failed: 0, stale_after_edit: false },
-  influences_since: [{ kind: 'rule', title: 'Obsidian dark palette', default_action: 'Used warm amber accent', changed_to: 'Used obsidian blue surface tokens' }],
-};
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'application/javascript', '.woff2': 'font/woff2', '.png': 'image/png', '.json': 'application/json' };
 const server = http.createServer((req, res) => {
   const p = new URL(req.url, 'http://127.0.0.1').pathname;
   const sendFile = fp => { res.writeHead(200, { 'Content-Type': MIME[path.extname(fp)] || 'application/octet-stream' }); res.end(fs.readFileSync(fp)); };
   if (p === '/' || p === '/index.html') return sendFile(path.join(WEB, 'index.html'));
-  if (p === '/catchup.html') {
-    const raw = fs.readFileSync(path.join(WEB, 'catchup.html'), 'utf8').replace('/*catchup*/{}', JSON.stringify(FIXTURE_CATCHUP));
+  if (p === '/api/knowledge/view') {
     res.writeHead(200, { 'Content-Type': MIME['.html'] });
-    return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>${raw}</body></html>`);
+    return res.end('<!doctype html><html><body style="margin:0;background:#0e0f12;color:#f3f4f6;font:13.5px Inter,sans-serif;padding:14px">Inline Knowledge View</body></html>');
   }
   if (p === '/inter.woff2' || p === '/icon.png') return sendFile(path.join(PD, p.slice(1)));
   if (p === '/api/files/501') return sendFile(path.join(PD, 'icon.png'));
@@ -108,8 +95,14 @@ const server = http.createServer((req, res) => {
   const API = {
     '/manifest.json': { name: 'Hive' }, '/api/me': { ok: true }, '/api/drafts': { drafts: {} }, '/api/models': {},
     '/api/accounts': { accounts: [], health: {} }, '/api/voice/status': { vm_installed: true }, '/api/tts/status': { vm_installed: true },
-    '/api/state': { now, tasks: FIXTURE_TASKS, approvals: [], nodes: [], apps: FIXTURE_APPS, rules: [], objects: FIXTURE_OBJECTS, projects: FIXTURE_PROJECTS, agents: [], always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status_label: 'Watching', summary: 'Monitoring active sessions' }, { id: 'index-my-life', name: 'Index My Life', status_label: 'Syncing', summary: 'Updating Knowledge Base' }], developer_mode: false },
+    '/api/settings/catalog': { settings: [{ key: 'auto_verify', title: 'Auto verify', summary: 'Run deterministic checks before finishing', kind: 'toggle', section: 'general', current: true }] },
+    '/api/pair/ticket': { ticket: 'https://hive.example/#pair-test' }, '/api/changelog': { changes: ['Unified inline diff viewer'] },
+    '/api/credentials': { credentials: [] }, '/api/quota': { providers: {} },
+    '/api/autopilot/status': { config: { server_host: 'hive.local', santa_enabled: true }, crx: { ext_id: 'demo-crx' }, devices: [], rootd_installed: false, supervision_guide: {} },
+    '/api/lan/status': { direct_urls: ['https://192.168.1.10:8443'] },
+    '/api/state': { now, tasks: FIXTURE_TASKS, approvals: [], nodes: [], apps: FIXTURE_APPS, rules: [], objects: FIXTURE_OBJECTS, projects: FIXTURE_PROJECTS, agents: [], developer_mode: false },
     '/api/addons/marketplace': { addons: [...FIXTURE_APPS, { slug: 'web-highlighter', title: 'Web Highlighter', kind: 'addon', description: 'Highlight and save passages from web pages.' }] },
+    '/api/tasks/105/outcome': { ...FIXTURE_TASKS[5], outcome_diff: 'diff --git a/rollout.js b/rollout.js\n@@ -1,2 +1,2 @@\n-const pct = 0;\n+const pct = 10;\n export const ring = pct;\n', thread_chain: [], follow_ups: [], controls: [], recalled: [], steps: [] },
     '/api/tasks/106/outcome': { ...FIXTURE_TASKS[6], thread_chain: [], follow_ups: [], controls: [], recalled: [], steps: [] },
     '/api/tasks/101/outcome': { ...FIXTURE_TASKS[1], thread_chain: [], follow_ups: [], controls: [], recalled: [], steps: [] },
     '/api/tasks/102/outcome': { ...FIXTURE_TASKS[2], thread_chain: [FIXTURE_TASKS[1], FIXTURE_TASKS[2]], follow_ups: [], controls: [],
@@ -129,10 +122,11 @@ const server = http.createServer((req, res) => {
       ],
     },
     '/api/tasks/106/subagent/sub-run-1': {
-      subagent: { id: 'sub-run-1', name: 'UI Auditor', status: 'working' },
+      subagent: { id: 'sub-run-1', name: 'UI Auditor', status: 'working', updated: now - 1500 },
       log: [
-        { id: 1, who: 'owner', text: 'Audit dark palette' },
-        { id: 2, who: 'agent', text: 'Contrast verified across all surfaces.' },
+        { id: 1, at: now - 9000, who: 'owner', text: 'You are a worker subagent.\n### STRICT FILE OWNERSHIP\n- product-design/web/*\n### REQUIRED DELIVERABLES\nAudit dark palette tokens across desktop, tablet, and mobile viewports and confirm contrast passes.' },
+        { id: 2, at: now - 2500, who: 'command', text: 'node product-design/verify/ui-verify.mjs' },
+        { id: 3, at: now - 2000, who: 'agent', text: 'Contrast verified across all surfaces.' },
       ],
     },
     '/api/projects/demo-app/timeline': {
@@ -158,7 +152,7 @@ const server = http.createServer((req, res) => {
     },
   };
   if (p in API) return j(API[p]);
-  if (p === '/api/file-preview') return j({ path: 'product-design/web/calm-rail-v5.css', name: 'calm-rail-v5.css', kind: 'code', content: '.v5-shell { display: flex; }\n', diff: '@@ -1 +1 @@\n-.v5-shell { display: block; }\n+.v5-shell { display: flex; }\n' });
+  if (p === '/api/file-preview') return j({ path: 'product-design/web/calm-rail-v5.css', name: 'calm-rail-v5.css', kind: 'code', content: '.v5-shell { display: flex; }\n.v5-rail { width: 232px; }\n', diff: '@@ -1,2 +1,2 @@\n-.v5-shell { display: block; }\n+.v5-shell { display: flex; }\n .v5-rail { width: 232px; }\n' });
   if (p.endsWith('/timeline')) return j({ prompts: [], has_more: false, next_before_at: 0 });
   if (p.endsWith('/terminal')) return j({ ok: true, stdout: 'ok\n', stderr: '', exit_code: 0, cwd: '/tmp/demo-app' });
   if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100' || /^\/api\/tasks\/\d+$/.test(p)) return j({ log: [], subagents: [] });
@@ -322,7 +316,7 @@ try {
   const routineBadges = [...document.querySelectorAll('.tag,.badge,.pill,.v5-pill')].filter(vis).filter(el => /^(?:done|active|on time|completed|working|idle)$/i.test((el.innerText || '').trim())).map(el => (el.innerText || '').trim());
   const svgChartViolations = [...document.querySelectorAll('svg.chart,[data-chart] svg,svg[data-chart]')].filter(vis).filter(svg => svg.querySelector('linearGradient,radialGradient') || [...svg.querySelectorAll('path')].some(p => /[CSQ]/i.test(p.getAttribute('d') || ''))).map(tagCls);
   const monoControls = [...document.querySelectorAll('nav button,nav a,[role=tab],[role=menuitem],.v5-tab,.v5-dd-item')].filter(vis).filter(el => /mono|courier|menlo|consolas/i.test(getComputedStyle(el).fontFamily)).map(tagCls);
-  const nestedModals = [...document.querySelectorAll('.modal,[role=dialog],.v5-modal')].filter(vis).length > 1;
+  const nestedModals = [...document.querySelectorAll('dialog[open],[role=dialog],.modal,.v5-modal')].filter(vis).length > 1;
   const visibleSidebars = [...document.querySelectorAll('aside,#v5-rail,#sub-rail')].filter(vis).length, listRowSubtitles = [...document.querySelectorAll('.v5-row,.v5-srow')].filter(vis).reduce((n, r) => n + r.querySelectorAll('small,p,.sub,.subtitle,.preview').length, 0);
   const sidebarProjDots = [...document.querySelectorAll('#v5-rail [data-v5-proj] .v5-proj-dot')].filter(vis).length;
   const openAgentBtns = [...document.querySelectorAll('.v5-tl button,.v5-tl a,.v5-tl-card button')].filter(vis).filter(el => /^open agent\\b/i.test((el.innerText || '').trim())).length;
@@ -345,8 +339,8 @@ try {
     { id: 'project', url: `${base}/#project/demo-app`, ready: '#v5-proj-q' },
     { id: 'agent', url: `${base}/#agent/${encodeURIComponent('x:claude:demo')}`, ready: '#v5-session-composer' },
     { id: 'task', url: `${base}/#task=106`, ready: '#structured-review', shot: 'web-structured-review-live.png' },
+    { id: 'task-decision', url: `${base}/#task=105`, ready: '#inline-decision' },
     { id: 'task-outcome', url: `${base}/#task=102`, ready: '.task-ws', shot: 'web-task-composer-live.png' },
-    { id: 'catchup', url: `${base}/catchup.html`, ready: '.cu-wait' },
   ];
   const VIEWPORTS = [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }];
   if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
@@ -361,9 +355,9 @@ try {
       await cdp('Runtime.evaluate', { expression: 'document.fonts?.ready', awaitPromise: true });
       const r = (await cdp('Runtime.evaluate', { returnByValue: true, expression: auditExpr(vp.mobile) })).result?.value;
       console.log(`[ui-verify] ${label}:`, JSON.stringify(r));
-      if (shotDir && vp.name === 'desktop-1440' && (rt.shot || rt.id === 'catchup')) {
+      if (shotDir && vp.name === 'desktop-1440' && rt.shot) {
         const shot = await cdp('Page.captureScreenshot', { format: 'png' });
-        fs.writeFileSync(path.join(shotDir, rt.shot || `web-deslop-${rt.id}.png`), Buffer.from(shot.data, 'base64'));
+        fs.writeFileSync(path.join(shotDir, rt.shot), Buffer.from(shot.data, 'base64'));
       }
       const checks = [
         [r.bgLum > 0.035, `bg lum ${r.bgLum} > 0.035`],
@@ -523,13 +517,58 @@ try {
     await new Promise(r => setTimeout(r, 250));
     const subText = document.querySelector('#v5-rpanel')?.innerText || '';
     const subNoReplyForm = !document.querySelector('#v5-rpanel #v5-sub-reply-form, #v5-rpanel .v5-sub-reply-form');
+    const hasSubLiveBar = Boolean(document.querySelector('#v5-rpanel .v5-sub-live-bar'));
+    const collapsedSubPrompt = Boolean(document.querySelector('#v5-rpanel details.v5-sub-prompt:not([open])'));
     stepFile?.click();
     await new Promise(r => setTimeout(r, 250));
     const fhead = document.querySelector('#v5-rpanel .v5-rp-fhead-compact');
     const compactFileHead = Boolean(fhead && document.querySelector('#v5-rpanel .v5-rp-fmenu') && fhead.getBoundingClientRect().height <= 54);
-    return { noLegacyTopSub, noStandaloneLogs, noViewUnread, noLeadReplies, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher && launcherSubtitles === 0 && !dupNewTabHeading, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') && subNoReplyForm, compactFileHead };
+    const unifiedInlineDiff = Boolean(document.querySelector('#v5-rpanel .v5-udiff-lines') && document.querySelector('#v5-rpanel .v5-diff-add') && document.querySelector('#v5-rpanel .v5-diff-del') && document.querySelector('#v5-rpanel .v5-ft-ico'));
+    return { noLegacyTopSub, noStandaloneLogs, noViewUnread, noLeadReplies, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher && launcherSubtitles === 0 && !dupNewTabHeading, hasSubTranscript: subText.includes('Contrast verified') && subNoReplyForm && hasSubLiveBar && collapsedSubPrompt, compactFileHead, unifiedInlineDiff };
   })()` })).result?.value;
-  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.noViewUnread || !agRes?.noLeadReplies || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript || !agRes?.compactFileHead) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
+  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.noViewUnread || !agRes?.noLeadReplies || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript || !agRes?.compactFileHead || !agRes?.unifiedInlineDiff) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
+
+  // Verify Home == Sidebar canonical waiting parity, inline Settings sub-views (zero nested modals, Autopilot preserved, clean iOS row), and compact decision options.
+  await cdp('Page.navigate', { url: `${base}/` });
+  await waitReady('#v5-home-composer');
+  const antiClutterRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
+    const parseNum = el => { const m = String(el?.textContent || '').match(/\\d+/); return m ? Number(m[0]) : 0; };
+    const homeBadge = parseNum(document.querySelector('#v5-rail [data-v5-route="home"] .v5-meta'));
+    const projWaitSum = [...document.querySelectorAll('#v5-rail [data-v5-proj] .v5-meta.v5-accent')].reduce((s, el) => s + parseNum(el), 0);
+    const homeEqualsSidebar = homeBadge === projWaitSum && homeBadge > 0;
+    window.__hiveSetIOSApp?.({ version: '1.2', build: '42', updateAvailable: false });
+    document.querySelector('[data-v5-settings]')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    const visModals = () => [...document.querySelectorAll('dialog[open],[role=dialog],.v5-modal')].filter(el => { const s = getComputedStyle(el), r = el.getBoundingClientRect(); return s.display !== 'none' && r.width > 0 && r.height > 0; }).length;
+    const iosSmall = [...document.querySelectorAll('.settings-pane .row small')].map(el => (el.textContent || '').trim()).join(' | ');
+    const iosClean = !/up to date/i.test(iosSmall);
+    const modalsGeneral = visModals();
+    window.setSettingsTab?.('rules');
+    await new Promise(r => setTimeout(r, 120));
+    window.openSettingsSubView?.('kb', 'Agent Rules', 'rules');
+    await new Promise(r => setTimeout(r, 150));
+    const kbInline = Boolean(document.querySelector('.settings-pane .settings-sub-bar') && document.querySelector('.settings-pane iframe.kb-inline-frame'));
+    const modalsKb = visModals();
+    window.openSettingsSubView?.('autopilot', 'Autopilot & Device Management');
+    await new Promise(r => setTimeout(r, 200));
+    const autopilotInline = Boolean(document.querySelector('.settings-pane #ap-body') && document.querySelector('.settings-pane #ap-save'));
+    const modalsAutopilot = visModals();
+    document.querySelector('[data-v5-close-modal="btn"]')?.click();
+    return { homeEqualsSidebar, homeBadge, projWaitSum, iosClean, kbInline, autopilotInline, modalsGeneral, modalsKb, modalsAutopilot };
+  })()` })).result?.value;
+  if (!antiClutterRes?.homeEqualsSidebar || !antiClutterRes?.iosClean || !antiClutterRes?.kbInline || !antiClutterRes?.autopilotInline || antiClutterRes.modalsGeneral !== 1 || antiClutterRes.modalsKb !== 1 || antiClutterRes.modalsAutopilot !== 1) {
+    failures.push(`interactive: canonical waiting + inline Settings anti-clutter failed (${JSON.stringify(antiClutterRes)})`);
+  }
+
+  await cdp('Page.navigate', { url: `${base}/#task=105` });
+  await waitReady('#inline-decision');
+  const decRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(() => {
+    const opts = [...document.querySelectorAll('#inline-decision .decision-options button')];
+    const allCompact = opts.length === 2 && opts.every(b => b.getBoundingClientRect().height <= 84 && (b.innerText || '').trim().split(/\\s+/).length <= 24);
+    const noDupWhy = !document.querySelector('#inline-decision .dec-why');
+    return { optCount: opts.length, allCompact, noDupWhy };
+  })()` })).result?.value;
+  if (!decRes?.allCompact || !decRes?.noDupWhy) failures.push(`interactive: compact decision card check failed (${JSON.stringify(decRes)})`);
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);
@@ -540,5 +579,5 @@ try {
   server.close();
 }
 if (failures.length) { console.error('ui-verify FAILED:\n- ' + failures.join('\n- ')); process.exit(1); }
-console.log(`ui-verify PASSED (Home, Project, Agent, Task Detail, Catchup + Lightbox × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);
+console.log(`ui-verify PASSED (Home, Project, Agent, Task Detail, Settings + Lightbox × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);
 process.exit(0);

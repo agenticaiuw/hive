@@ -50,6 +50,7 @@ pub fn is_antigravity_third_party_model(model: &str) -> bool {
     ["claude", "opus", "sonnet", "haiku", "gpt", "o1-", "o3-", "o4-"]
         .iter()
         .any(|k| low.contains(k))
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| matches!(t, "o1" | "o3" | "o4"))
 }
 
 pub fn classify_provider_error(err: &str) -> ProviderErrorKind {
@@ -384,29 +385,14 @@ pub fn recent_db_quota_drops(hive: &Hive) -> HashMap<String, (String, i64)> {
 }
 
 fn bucket_matches_model(provider: &str, model_fam: &str, bucket: &Value) -> bool {
-    let prov = provider.trim().to_ascii_lowercase();
-    if prov != "antigravity" || model_fam.is_empty() {
-        return true;
-    }
-    let hay = format!("{} {} {} {}", s(&bucket["group"]), s(&bucket["id"]), s(&bucket["label"]), s(&bucket["description"])).to_ascii_lowercase();
-    let is_3p_model = is_antigravity_third_party_model(model_fam);
-    let is_3p_bucket = hay.contains("claude") || hay.contains("third-party") || hay.contains("third party") || hay.contains("anthropic") || hay.contains("gpt") || hay.contains("openai");
-    let is_gem_bucket = hay.contains("gemini") || hay.contains("google") || hay.contains("neon") || hay.contains("carbon") || hay.contains("helium") || hay.contains("pro") || hay.contains("flash");
-    if is_3p_model {
-        return is_3p_bucket || (!is_gem_bucket && hay.contains(model_fam));
-    }
-    // Gemini model on Antigravity: never match a third-party/Claude-only bucket.
-    if is_3p_bucket && !is_gem_bucket {
+    if bucket["disabled"] == true {
         return false;
     }
-    // Match specific Gemini tier bucket if named (e.g. flash/helium vs pro/neon), else match general Gemini bucket.
-    let is_flash_model = model_fam.contains("flash") || model_fam.contains("helium");
-    let is_pro_model = model_fam.contains("neon") || model_fam.contains("carbon") || model_fam.contains("pro");
-    let mentions_flash = hay.contains("flash") || hay.contains("helium");
-    let mentions_pro = hay.contains("pro") || hay.contains("neon") || hay.contains("carbon");
-    if mentions_flash && !mentions_pro && is_pro_model { return false; }
-    if mentions_pro && !mentions_flash && is_flash_model { return false; }
-    true
+    let prov = provider.trim().to_ascii_lowercase();
+    if prov != "antigravity" {
+        return true;
+    }
+    super::model_routing::bucket_matches_antigravity_model(model_fam, bucket)
 }
 
 fn parse_bucket_reset_hint(bucket: &Value, ts: i64) -> String {
@@ -755,5 +741,44 @@ mod tests {
             pick_best_failover_target_for_task(&hive, tid, "antigravity", "claude-opus-5-5", "high"),
             Some(("antigravity".into(), "gemini-helium".into(), "medium".into()))
         );
+    }
+
+    #[test]
+    fn antigravity_3p_weekly_bucket_never_taints_gemini_availability_or_failover() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&["claude-opus-5-5-high", "gpt-5-high", "o3", "o4-mini", "gemini-4-neon-high", "gemini-4-carbon-medium", "gemini-helium-low"]);
+        let _ = ops::put_object(&hive, &json!({
+            "kind": "quota_snapshot",
+            "scope": "",
+            "status": "open",
+            "title": "Quota snapshot",
+            "data": {
+                "providers": {
+                    "antigravity": {
+                        "available": true,
+                        "buckets": [
+                            {"group": "Gemini", "id": "gemini-weekly", "label": "Gemini Weekly", "remaining_pct": 58, "reset_time": "3d"},
+                            {"group": "Gemini", "id": "gemini-5h", "label": "Gemini 5h", "remaining_pct": 25, "reset_time": "2h"},
+                            {"group": "Claude and GPT", "id": "3p-weekly", "label": "Claude and GPT Weekly", "description": "Third-party provider Pro quota", "remaining_pct": 0, "reset_time": "4d"}
+                        ]
+                    }
+                }
+            }
+        }));
+        assert!(is_model_available(&hive, "antigravity", "gemini-4-neon"));
+        assert!(is_model_available(&hive, "antigravity", "gemini-4-carbon"));
+        assert!(is_model_available(&hive, "antigravity", "gemini-helium"));
+        for tp in ["claude-opus-5-5", "gpt-5", "o3", "o4-mini"] {
+            assert!(!is_model_available(&hive, "antigravity", tp), "3P model {tp} must be exhausted by 3p-weekly");
+        }
+        assert_eq!(
+            pick_best_failover_target(&hive, "antigravity", "claude-opus-5-5", "high"),
+            Some(("antigravity".into(), "gemini-4-neon".into(), "high".into()))
+        );
+        // Bare `3p-weekly` without "Claude"/"GPT" words also isolates 3P vs Gemini cleanly.
+        let bare = json!({"providers": {"antigravity": {"available": true, "buckets": [{"id": "gemini-weekly", "remaining_pct": 58}, {"id": "3p-weekly", "label": "3p-weekly", "remaining_pct": 0, "reset_time": "4d"}]}}});
+        let drops = HashMap::new();
+        assert_eq!(model_quota_status(&hive, "antigravity", "gemini-4-neon", &bare, &drops), ModelQuotaState::Healthy { remaining_pct: Some(58) });
+        assert!(matches!(model_quota_status(&hive, "antigravity", "claude-opus-5-5", &bare, &drops), ModelQuotaState::Exhausted { ref reset_hint, .. } if reset_hint == "4d"));
     }
 }

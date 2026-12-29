@@ -214,7 +214,7 @@ pub fn is_edit_tool(tool_name: &str) -> bool {
 
 pub fn is_ui_file(path: &str) -> bool {
     let low = path.trim().to_ascii_lowercase();
-    [".swift", ".css", ".html", ".htm", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".kt", ".cs", ".xml"]
+    [".svelte", ".css", ".scss", ".html", ".htm", ".swift", ".tsx", ".jsx", ".vue", ".storyboard", ".xib"]
         .iter()
         .any(|ext| low.ends_with(ext))
 }
@@ -277,19 +277,36 @@ pub fn rule_category(r: &Value, low: &str) -> &'static str {
     let ns = provenance::rule_namespace(r);
     if ns == "design" || ns.starts_with("design/") { return "ui"; }
     if !r["scope"].as_str().unwrap_or("").trim().is_empty() { return ""; }
-    if ["dark-mode", "hig", "ellips", "overflow", "dropdown", "popover", "scrim", "backdrop", "keyboard shortcut", "viewport", "master-detail", "pointing-hand", "cursor: pointer", "pill/badge"].iter().any(|k| low.contains(k)) { return "ui"; }
+    if ["dark-mode", "dark mode", "middle-dot", "middle dot", "interpunct", "hig", "ellips", "overflow", "dropdown", "popover", "scrim", "backdrop", "keyboard shortcut", "viewport", "master-detail", "pointing-hand", "cursor: pointer", "pill/badge"].iter().any(|k| low.contains(k)) { return "ui"; }
     if ["mac computer control", "virtual display", "desktop control"].iter().any(|k| low.contains(k)) { return "mac_control"; }
     if ["video edit", "video export", "video render", "video clip", "ffmpeg", "framerate", "keyframe", "motion graphics", "audio sync", "timeline cut"].iter().any(|k| low.contains(k)) { return "video"; }
     if ["outbound email", "newsletter", "calendar", "reminder", "compose or rewrite", "never compose", "on my behalf", "behalf", "email or message", "announcement"].iter().any(|k| low.contains(k)) { return "comms"; }
     ""
 }
+fn has_word_or_phrase(hay: &str, needle: &str) -> bool {
+    if hay.is_empty() || needle.is_empty() { return false; }
+    if needle.contains(' ') || needle.contains('-') { return hay.contains(needle); }
+    hay.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').any(|w| w == needle)
+}
 pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low: &str, tool_name: &str) -> bool {
     if cat.is_empty() { return true; }
     let has_ext = target_path.rsplit('/').next().is_some_and(|f| f.contains('.') && !f.starts_with('.'));
-    if !explicit && prompt_low.is_empty() && tool_name.is_empty() && !has_ext { return true; }
+    if !explicit && cat != "ui" && prompt_low.is_empty() && tool_name.is_empty() && !has_ext { return true; }
     let tl = tool_name.to_ascii_lowercase();
     match cat {
-        "ui" => (prompt_low.is_empty() && tool_name.is_empty() && !target_path.trim().is_empty() && !has_ext) || is_ui_file(target_path) || tl == "ui" || ["ui", "ux", "html", "css", "dashboard", "workspace", "layout", "page", "modal", "popover", "button", "sidebar", "design", "screen", "frontend", "view", "swift", "widget", "theme", "visual", "render", "website", ".org", ".com"].iter().any(|k| prompt_low.contains(k)),
+        "ui" => {
+            is_ui_file(target_path)
+                || tl == "ui"
+                || [
+                    "ui", "ux", "html", "css", "scss", "svelte", "tsx", "jsx", "vue",
+                    "swiftui", "frontend", "dashboard", "sidebar", "navbar", "modal",
+                    "popover", "dropdown", "tooltip", "button", "layout", "stylesheet",
+                    "widget", "mockup", "dark-mode", "dark mode", "tailwind",
+                    "ui component", "web ui", "web page", "css styling",
+                ]
+                .iter()
+                .any(|k| has_word_or_phrase(prompt_low, k))
+        }
         "mac_control" => tl.starts_with("mac_") || tl == "device" || ["mac", "computer control", "screen", "virtual display", "desktop", "window", "click", "keyboard"].iter().any(|k| prompt_low.contains(k)),
         "video" => [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wav", ".mp3", ".aac", ".flac"].iter().any(|e| target_path.to_ascii_lowercase().ends_with(e)) || ["video", "audio", "music", "ffmpeg", "ffprobe", "codec", "player", "framerate", "keyframe", "timeline", "clip", "render"].iter().any(|k| prompt_low.contains(k)),
         "comms" => tl.contains("email") || tl == "mac_apple" || ["email", "mail", "message", "announcement", "newsletter", "calendar", "reminder", "discord", "send", "reply", "otp", "post", "threads", "tweet", "social", "publish", "draft", "copy", "write", "outreach", "share", "viral", "launch", "caption", "bio", "reddit", "linkedin", "instagram", "slack", "line", "wechat", "x.com"].iter().any(|k| prompt_low.contains(k)),
@@ -441,10 +458,6 @@ pub use provenance::*;
 #[path = "../audit.rs"]
 mod audit;
 pub use audit::*;
-
-#[path = "../personal_audit.rs"]
-mod personal_audit;
-pub use personal_audit::*;
 
 #[cfg(test)]
 mod tests;

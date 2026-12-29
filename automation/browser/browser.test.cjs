@@ -1097,10 +1097,11 @@ test('AbortController hung-poll timeout, 502/503/504 fast reconnect, and stale-p
   } finally { h.dispose(); }
 });
 
-test('popup persists Ask Hive direct replies across close/reopen with clickable URLs and dismiss button', () => {
+test('popup persists Ask Hive direct replies across close/reopen and routes submissions to POST /api/sessions (never /api/requests)', () => {
   const html = code('popup.html'), js = code('popup.js');
   assert.ok(html.includes('id="askBox"') && html.includes('id="askBody"') && html.includes('id="askDismiss"'), 'popup.html must provide persistent Latest answer card with dismiss button');
   assert.ok(js.includes("LAST_ASK_KEY = 'popupLastAsk'") && js.includes('syncLastAsk(prevAsk, true)') && js.includes('renderLastAsk(') && js.includes("a.target = '_blank'"), 'popup.js must persist, resume, and render clickable direct Ask Hive replies across popup close/reopen');
+  assert.ok(js.includes("api(c, '/api/sessions', { prompt,") && js.includes('/api/tasks/${taskId}?view=popup') && !js.includes('/api/requests'), 'popup.js must submit directly to POST /api/sessions and poll /api/tasks/:id?view=popup (zero /api/requests calls)');
 });
 
 test('strict agent-only tab ownership refuses all interaction/read/close tools on pre-existing owner tabs (active & background) and allows them on agent-opened tabs', async () => {

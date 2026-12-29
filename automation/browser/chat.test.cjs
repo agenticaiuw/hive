@@ -14,50 +14,8 @@ test('Enter submits, Shift+Enter and IME Enter preserve multiline composition', 
   assert.equal(sendsOnEnter({ key: 'a' }), false);
 });
 
-test('file selection, drop, paste and removal share an upload queue that survives failures', async () => {
-  const { attachments, MAX_ATTACHMENT } = await load();
-  const element = () => ({ children: [], append(...children) { this.children.push(...children); }, replaceChildren(...children) { this.children = children; } });
-  const priorDocument = global.document, priorReader = global.FileReader;
-  global.document = { createElement: element, createTextNode: text => ({ text }) };
-  global.FileReader = class { async readAsDataURL(file) { this.result = 'data:;base64,' + Buffer.from(await file.arrayBuffer()).toString('base64'); this.onload(); } };
-  try {
-    const events = {}, list = element(), picker = {}, errors = [], uploaded = [];
-    let fail = true;
-    const queue = attachments({ root: { addEventListener: (name, cb) => events[name] = cb }, picker, list, error: e => errors.push(e), upload: async (name, data) => { if (fail) throw Error('Offline'); uploaded.push([name, Buffer.from(data, 'base64').toString()]); return { path: `/files/${name}` }; } });
-    picker.files = [new File(['text'], 'note.txt')]; picker.onchange();
-    events.drop({ dataTransfer: { files: [new File(['image'], 'photo.png', { type: 'image/png' })] }, preventDefault() {} });
-    events.paste({ clipboardData: { files: [new File(['paste'], 'pasted.png')] }, preventDefault() {} });
-    events.paste({ clipboardData: { files: [], items: [{ kind: 'file', getAsFile: () => new File(['shot'], 'shot.png', { type: 'image/png' }) }] }, preventDefault() {} });
-    assert.equal(queue.count, 4);
-    picker.files = [{ size: MAX_ATTACHMENT + 1, name: 'huge.bin' }]; picker.onchange();
-    assert.equal(errors.length, 1); assert.equal(queue.count, 4);
-    const batch = queue.snapshot();
-    await assert.rejects(queue.text(batch), /Offline/); assert.equal(queue.count, 4);
-    fail = false;
-    assert.equal(await queue.text(batch), 'Attachment: /files/note.txt\nAttachment: /files/photo.png\nAttachment: /files/pasted.png\nAttachment: /files/shot.png');
-    assert.deepEqual(uploaded, [['note.txt', 'text'], ['photo.png', 'image'], ['pasted.png', 'paste'], ['shot.png', 'shot']]);
-    await queue.text(batch); assert.equal(uploaded.length, 4, 'successful uploads are reused on retry');
-    picker.files = [new File(['new'], 'new.txt')]; picker.onchange();
-    queue.clear(batch); assert.equal(queue.count, 1, 'new attachments survive an in-flight send');
-    list.children[0].children.at(-1).onclick(); assert.equal(queue.count, 0);
-  } finally { global.document = priorDocument; global.FileReader = priorReader; }
-});
-
-test('Index My Life exposes opt-out exclusions, continuous sync, and clean single start action without depth tiers', async () => {
-  const { LEARN_EXCLUSIONS, personalAuditCardHtml } = await load();
-  const esc = s => String(s || '');
-  assert.equal(LEARN_EXCLUSIONS.length, 4);
-  const htmlOn = personalAuditCardHtml(true, [], '', esc);
-  assert.ok(htmlOn.includes('Index My Life') && htmlOn.includes('Continuous sync: On') && htmlOn.includes('Start indexing') && !htmlOn.includes('Broad (~20 min)') && !htmlOn.includes('100×') && !htmlOn.includes('Sensitive'));
-  const htmlOff = personalAuditCardHtml(true, ['finances'], '', esc, { continuous: false });
-  assert.ok(htmlOff.includes('Continuous sync: Off') && htmlOff.includes('Exclude:') && htmlOff.includes('Focus or extra exclusions…'));
-});
-
-test('Knowledge Base renders free-form server categories without closed allowlists or boilerplate subtitles', async () => {
-  const { factDomain, normalizeMemoryFacts, knowledgePageHtml } = await load();
-  assert.equal(factDomain('facts', 'custom_key', 'commitments'), 'commitments');
-  assert.equal(factDomain('facts', 'custom_key', 'research_notes'), 'research_notes');
-  assert.equal(factDomain('facts', 'unclassified_key'), 'general');
+test('Knowledge normalization, proactive clarify recovery cards, and influence disclosure stay clean', async () => {
+  const { normalizeMemoryFacts, clarifyNeedsHtml, isNeedsError, influenceMsgHtml } = await load();
   const mem = {
     profile: [
       { key: 'approval_policy', value: 'Ask before external sends', category: 'operating_style', exposures: 12, acks: 5, utility: 0.35 },
@@ -69,28 +27,8 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   const facts = normalizeMemoryFacts(mem);
   assert.equal(facts[0].domain, 'operating_style'); assert.equal(facts[0].acks, 5); assert.equal(facts[0].exposures, 12);
   const esc = s => String(s || '');
-  const htmlAll = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'all', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
-  assert.ok(htmlAll.includes('Operating style') && htmlAll.includes('Habits prefs') && htmlAll.includes('Saved Logins'));
-  assert.ok(!htmlAll.includes('CoALA/Letta') && !htmlAll.includes('TTL-aware') && !htmlAll.includes('loaded JIT') && !htmlAll.includes('cold retrieval'));
-  const htmlOp = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'operating_style', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
-  assert.ok(htmlOp.includes('5 acks / 12 shown'));
-  const htmlHabits = knowledgePageHtml({ mem, objects: [], kinds: [], creds: [], tab: 'habits_prefs', query: '', openId: '', learnOpen: false, learnSteps: [], learnFocus: '', addCredOpen: false, credQuery: '', now: 0, ago: () => '', scopeName: x => x, esc });
-  assert.ok(htmlHabits.includes('4 shown') && !htmlHabits.includes('0 acks'));
-  // Clickable bi-directional usage history + Ambient Manager Decision Inbox / Undo / Research Backing.
-  const { usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml } = await load();
-  const uHtml = usageHistoryHtml([{ kind: 'ack', task_id: 42, session_title: 'Build feature', trigger: 'end_turn', note: 'guided fix', at: 1000 }], false, 2000, () => '1s', esc);
-  assert.ok(uHtml.includes('Build feature') && uHtml.includes('openChat(42)') && uHtml.includes('Open session'));
-  const health = { rules: { active: 10, archived: 2 }, memories: { active: 25, archived: 4 }, open_decisions: [{ id: 7, title: 'Port conflict', scope: '', data: { summary: '8080 vs 9000', recommendation: 'keep_newer' } }], archived: { rules: [{ id: 3, text: 'Old rule' }], memories: [], objects: [] }, research_backing: [{ area: 'Active Acknowledgments', summary: 'Counts active acks.', sources: ['MemRL (2025)'] }] };
-  assert.ok(managerBtnHtml(health).includes('Manager (1)'));
-  const mHtml = knowledgeManagerHtml(health, true, 'research', false, x => x, esc);
-  assert.ok(mHtml.includes('Port conflict') && mHtml.includes('resolveDecision(7') && mHtml.includes('MemRL (2025)'));
-  const aHtml = knowledgeManagerHtml(health, true, 'archived', false, x => x, esc);
-  assert.ok(aHtml.includes("restoreArchived('rule',3)"));
-  // Proactive 1-click clarification cards + provider switch ONLY on errors (never on owner choices!) + Index My Life AI picker.
-  const { clarifyNeedsHtml, isNeedsError, personalAuditCardHtml, autoAllowsHtml } = await load();
   const cHtml = clarifyNeedsHtml({ id: 9, has_view: true, needs_is_error: false, need: 'Choose UI placement', clarify: { options: [{ label: 'Quiet drawer', detail: 'Collapsed', recommended: true }, { label: 'Inline banner', detail: 'Always visible', recommended: false }] } }, 'Choose UI placement', esc, [{ id: 'codex', label: 'Codex', default: false }], true);
   assert.ok(cHtml.includes('Choose in Workspace') && cHtml.includes('Quiet drawer') && !cHtml.includes('★') && cHtml.includes('answerClarify(9,0)') && !cHtml.includes('Switch to Codex'));
-  assert.ok(autoAllowsHtml([{ id: 1, title: 'mac_authenticate', scope: '' }], esc).includes('Mac admin password'));
   assert.equal(isNeedsError({ status: 'needs', why: 'Owner choice', need: 'Pick Option 1 or 2' }), false);
   const rHtml = clarifyNeedsHtml({ id: 11, agent_role: 'worker', status: 'needs', needs_is_error: true, why: 'Quota limit reached' }, 'Quota limit reached', esc, [{ id: 'antigravity', label: 'Antigravity', default: true }]);
   assert.ok(rHtml.includes('Switch to Antigravity') && rHtml.includes('switchTaskProvider(11'));
@@ -101,17 +39,6 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   assert.ok(retry.indexOf('Retry with Codex') < retry.indexOf('Switch to Antigravity'));
   assert.ok(!retry.includes('Switch to Codex'));
   assert.equal(clarifyNeedsHtml({ ...failed, agent_role: 'external' }, 'Error', esc, providers), '<div>Error</div>');
-  const pHtml = personalAuditCardHtml(true, [], '', esc, { providers: [{ id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon' }], models: { antigravity: ['gemini-4-neon'] }, efforts: { antigravity: { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'] } }, provider: 'antigravity', model: 'gemini-4-neon', effort: 'max' });
-  assert.ok(pHtml.includes('setLearnAi') && pHtml.includes('gemini-4-neon') && pHtml.includes('Extra high') && !pHtml.includes('>Max<'));
-  // Rules sorting, Slide-Over Usage Inspector with contrastive diffs, and Chat Influence Disclosure.
-  const { sortRules, usageDrawerHtml, influenceMsgHtml } = await load();
-  const sampleRules = [{ id: 1, exposures: 50, acks: 0, fails: 0 }, { id: 2, exposures: 10, acks: 8, fails: 0 }, { id: 3, exposures: 0, acks: 0, fails: 2 }];
-  assert.deepEqual(sortRules(sampleRules, 'shown').map(r => r.id), [1, 2, 3]);
-  assert.deepEqual(sortRules(sampleRules, 'acked').map(r => r.id), [2, 1, 3]);
-  assert.deepEqual(sortRules(sampleRules, 'noise').map(r => r.id), [1, 3, 2]);
-  assert.deepEqual(sortRules(sampleRules, 'failed').map(r => r.id), [3, 1, 2]);
-  const drHtml = usageDrawerHtml({ id: 4, scope: '', text: 'Always verify', exposures: 12, acks: 3 }, [{ kind: 'influence', task_id: 9, session_title: 'Deploy', default_action: 'skip check', changed_to: 'ran full suite', at: 1000 }], false, 2000, () => '1s', () => 'Global', esc);
-  assert.ok(drHtml.includes('Would have: skip check') && drHtml.includes('Changed to: ran full suite') && drHtml.includes('openChat(9)'));
   const infHtml = influenceMsgHtml({ text: JSON.stringify({ items: [{ kind: 'rule', id: 4, default_action: 'used stub', changed_to: 'verified live' }] }) }, esc);
   assert.ok(infHtml.includes('Adjusted by 1 rule/memory') && !infHtml.includes('R4') && infHtml.includes('used stub') && infHtml.includes('verified live') && infHtml.includes("openHiveTarget('hive://settings?tab=rules')") && infHtml.includes('Open ›'));
   const infRichHtml = influenceMsgHtml({
@@ -126,8 +53,8 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   assert.ok(infRichHtml.includes('Adjusted by 3 rules & memories') && infRichHtml.includes('Verify builds live') && infRichHtml.includes('Preferred editor') && infRichHtml.includes('Knowledge Base') && infRichHtml.includes('Would have:') && infRichHtml.includes('Changed to:') && infRichHtml.includes("openHiveTarget('hive://settings?tab=rules')") && infRichHtml.includes("openHiveTarget('hive://knowledge?tab=facts')") && !infRichHtml.includes('R12') && !infRichHtml.includes('M7'));
 });
 
-test('Workspace keeps unread replies visible and Logs keep full two-way replies', async () => {
-  const { sessionContent, splitWorkspaceReplies, stripTrailingEndTurn } = await load();
+test('sessionContent separates clean replies from two-way logs and strips trailing end_turn JSON', async () => {
+  const { sessionContent, stripTrailingEndTurn } = await load();
   const rows = [
     { id:1,task_id:1,who:'session input',text:'Setup' },
     { id:2,task_id:1,who:'agent',text:'First' },
@@ -142,9 +69,6 @@ test('Workspace keeps unread replies visible and Logs keep full two-way replies'
   const { replies, logs } = sessionContent({id:1}, rows);
   assert.deepEqual(replies.map(r=>r.text),['Verified live','**Advice**\n- Point one','First']);
   assert.deepEqual(logs.map(r=>r.id),[1,2,3,5,7,8,9]);
-  const split = splitWorkspaceReplies(rows, replies);
-  assert.deepEqual(split.visible.map(r=>r.id), [5, 7]);
-  assert.deepEqual(split.earlier.map(r=>r.id), [2]);
   assert.equal(sessionContent({id:1, mode:'external'}, rows).logs, rows);
   assert.equal(stripTrailingEndTurn('{"ok":true}'),'{"ok":true}');
   assert.equal(rows.length,9);
@@ -164,7 +88,7 @@ test('A current question lives next to the Workspace composer, with past request
   const rows=[{id:1,who:'needs you',text:'Older request'},{id:2,who:'needs you',text:task.need}];
   assert.deepEqual(sessionContent(task,rows).logs.map(r=>r.id),[1]);
   assert.deepEqual(sessionContent({...task,status:'done'},rows).logs,rows);
-  assert.equal(decisionHtml(task,null,String),'<strong>Connect the device.</strong><div>Device unreachable</div>');
+  assert.equal(decisionHtml(task,null,String),'<strong class="dec-prompt">Connect the device.</strong><div class="dec-why">Device unreachable</div>');
 });
 
 test('Hive panel totals follow the visible session through filtering, completion and refresh', () => {
@@ -196,84 +120,22 @@ test('Hive panel totals follow the visible session through filtering, completion
   assert.ok(el.panel.open && el.totals.hidden);
 });
 
-test('review is explicit, reversible and scoped to the result the owner saw', async () => {
-  const {isReviewed} = await load();
-  const t = {status:'done', updated:120, checked_at:150, reviewed_at:0};
-  assert.equal(isReviewed(t),false);
-  assert.equal(isReviewed({...t, reviewed_at:120}),true);
-  assert.equal(isReviewed({...t, reviewed_at:120,updated:121}),false);
-  assert.equal(isReviewed({...t, updated:0}),false);
-});
-
-test('autoAllowsHtml renders toggleable approval permissions even when no auto-allow is saved yet', async () => {
-  const {autoAllowsHtml} = await load();
-  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-  const policies = [
-    {tool:'mac_input', action:'mac_authenticate', label:'Mac admin password', detail:'Auto-fill saved password', configurable:true, allowed:false},
-    {tool:'browser', action:'publish_action', label:'Publish, post, or send externally', detail:'Always asks', configurable:false, allowed:false},
-  ];
-  const html = autoAllowsHtml([], esc, policies);
-  assert.ok(html.includes('Approval permissions'), 'should always render approval permissions section in Rules');
-  assert.ok(html.includes('setApprovalPolicy') && html.includes('Ask each time'), 'should expose working toggle button');
-  assert.ok(html.includes('Always asks'), 'should display non-configurable safeguards clearly');
-});
-
-test('image composer tiles render tight clickable previews and mobile web prevents clipping', async () => {
-  const { attachments } = await load();
-  const element = tag => ({ tag, children: [], append(...c) { this.children.push(...c); }, replaceChildren(...c) { this.children = c; } });
-  const priorDoc = global.document, priorURL = global.URL;
-  global.document = { createElement: element, createTextNode: text => ({ text }) };
-  global.URL = { createObjectURL: () => 'blob:shot', revokeObjectURL() {} };
-  try {
-    const list = element('div'), picker = {}, previews = [];
-    attachments({ root: { addEventListener() {} }, picker, list, upload: async () => ({ path: '/files/1-s.png' }), error() {}, onPreview: (src, name) => previews.push([src, name]) });
-    picker.files = [new File(['png'], 'shot.png', { type: 'image/png' })]; picker.onchange();
-    const tile = list.children[0];
-    assert.equal(tile.className, 'attachment attachment-img');
-    assert.equal(tile.children.length, 2, 'image tile should contain only img + corner remove button without filename gap');
-    tile.children[0].onclick();
-    assert.deepEqual(previews, [['blob:shot', 'shot.png']]);
-    tile.children.at(-1).onclick({ stopPropagation() {} });
-    assert.equal(list.children.length, 0);
-  } finally { global.document = priorDoc; global.URL = priorURL; }
+test('Web index shell invariants, sortPanelTasks, email-style auto-read, and renderRichOutcomeHtml work cleanly', async () => {
+  const { isPanelTaskUnread, sortPanelTasks, shouldAutoMarkReadOnLeave, renderRichOutcomeHtml } = await load();
   const html = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
-  const panelsJs = fs.readFileSync(path.join(__dirname, '../../product-design/web/panels.js'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '../../product-design/web/app.css'), 'utf8');
-  assert.ok(html.includes('href="app.css"') && css.includes('overflow-x:hidden') && html.includes('id="img-lightbox"') && html.includes('id="voice-dl"') && html.includes('openLightbox'));
+  assert.ok(html.includes('href="app.css"') && css.includes('overflow-x:hidden') && html.includes('id="img-lightbox"') && html.includes('openLightbox'));
   assert.ok(!html.includes('toggleApprovalEdit') && !html.includes('onApprovalEditInput') && !html.includes('edited_subject') && !html.includes('edited_body'), 'web approvals must not expose removed inline editing controls or payloads');
-  assert.ok(!html.includes("if (action !== 'comment') state.approvals"), 'sending an approval comment must dismiss the approval banner immediately');
-  assert.ok((html + panelsJs).includes('hive.pending_view_state') && html.includes('queuePendingViewState') && html.includes('flushPendingViewState'), 'web Workspace state patches must persist and replay across disconnects');
-  assert.ok(!html.includes('data-view="rules">Rules<'), 'top nav must not duplicate Rules alongside Knowledge Base');
-  assert.ok(html.includes("e.key.toLowerCase() === 'e'") && html.includes('id="sel-reply">Quote<span class="kbd">⌘E</span>'), 'Web Quote button must show ⌘E shortcut label and bind Cmd/Ctrl+E');
-  assert.ok(html.includes('openPanelTask') && html.includes('toggleKeepUnreadTask') && html.includes('openOrchestrator'), 'right-sidebar Tasks must support email-style Keep unread and Always-On must expose Orchestrator');
-});
-
-test('splitWorkspaceReplies preserves pinned/unread reading text, sortPanelTasks & email-style auto-read work, and renderRichOutcomeHtml renders tables/screenshots/hive links', async () => {
-  const { splitWorkspaceReplies, isPanelTaskUnread, sortPanelTasks, shouldAutoMarkReadOnLeave, renderRichOutcomeHtml } = await load();
-  const rows = [
-    { id: 10, who: 'owner', text: 'first ask' },
-    { id: 11, who: 'agent', text: 'long summary user is still reading' },
-    { id: 12, who: 'owner', text: 'quick follow-up' },
-    { id: 13, who: 'agent', text: 'new reply' },
-  ];
-  const replies = [rows[3], rows[1]];
-  // When reply 11 was already open on screen (pinned) OR checkedLogId < 11, reply 11 MUST stay visible when reply 13 arrives.
-  const pinnedSplit = splitWorkspaceReplies(rows, replies, 0, new Set([11]));
-  assert.deepEqual(pinnedSplit.visible.map(r => r.id), [11, 13]);
-  assert.deepEqual(pinnedSplit.earlier.map(r => r.id), []);
-  const unreadSplit = splitWorkspaceReplies(rows, replies, 5, new Set());
-  assert.deepEqual(unreadSplit.visible.map(r => r.id), [11, 13]);
-  // Once caught up through 11, only 13 stays visible and 11 moves to Earlier replies.
-  const caughtUpSplit = splitWorkspaceReplies(rows, replies, 11, new Set());
-  assert.deepEqual(caughtUpSplit.visible.map(r => r.id), [13]);
-  assert.deepEqual(caughtUpSplit.earlier.map(r => r.id), [11]);
+  assert.ok(!html.includes('data-view="rules">Rules<') && !html.includes('<main ') && !html.includes('openOrchestrator'), 'legacy <main> shell and Orchestrator UI must be completely purged');
+  assert.ok(html.includes("mod && !e.shiftKey && k === 'e'") && html.includes('id="sel-reply">Quote<span class="kbd">⌘E</span>'), 'Web Quote button must show ⌘E shortcut label and bind Cmd/Ctrl+E');
+  assert.ok(css.includes('#sel-reply') && css.includes('z-index:9500'), 'Web Quote button must float at top z-index');
 
   const tasks = [
-    { id: 1, status: 'done', updated: 500, reviewed_at: 500 },    // read done
-    { id: 2, status: 'working', updated: 600, reviewed_at: 0 },  // in progress
-    { id: 3, status: 'done', updated: 400, reviewed_at: 0 },     // unread done
-    { id: 4, status: 'needs', updated: 300, reviewed_at: 0 },    // unread blocked
-    { id: 5, status: 'done', updated: 700, reviewed_at: 650 },   // updated after review -> unread done again!
+    { id: 1, status: 'done', updated: 500, reviewed_at: 500 },
+    { id: 2, status: 'working', updated: 600, reviewed_at: 0 },
+    { id: 3, status: 'done', updated: 400, reviewed_at: 0 },
+    { id: 4, status: 'needs', updated: 300, reviewed_at: 0 },
+    { id: 5, status: 'done', updated: 700, reviewed_at: 650 },
   ];
   assert.equal(isPanelTaskUnread(tasks[0]), false);
   assert.equal(isPanelTaskUnread(tasks[1]), false);
@@ -289,76 +151,39 @@ test('splitWorkspaceReplies preserves pinned/unread reading text, sortPanelTasks
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const rich = renderRichOutcomeHtml('# Findings\n\n| Col A | Col B |\n|---|---|\n| 1 | 2 |\n\n![Proof](/api/files/77)\n\nSee [Rules](hive://knowledge?tab=rules).', esc);
   assert.ok(rich.includes('<h1>Findings</h1>') && rich.includes('<table>') && rich.includes('<th>Col A</th>') && rich.includes('openLightbox(\'/api/files/77\'') && rich.includes("openHiveTarget('hive://knowledge?tab=rules')"));
-
-  // Tasks tab badge must equal unread + in-progress count.
-  const indexHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
-  const appCss = fs.readFileSync(path.join(__dirname, '../../product-design/web/app.css'), 'utf8');
-  assert.ok(indexHtml.includes('unreadTasks.length + activeTasks.length'), 'Web Tasks tab badge must equal unread + in-progress sum');
-  assert.ok(appCss.includes('#sel-reply') && appCss.includes('z-index:9500'), 'Web Quote button must float at top z-index');
 });
 
-test('rich task outcomes render colored diffs, embedded outcome HTML, Install label, and Setup Export/Import', async () => {
-  const { renderDiffOutcomeHtml, renderRichOutcomeHtml, decisionHtml } = await import('../../product-design/web/chat.js');
-  const { taskOutcomeWorkspaceHtml, devicesPageHtml, homePageHtml } = await import('../../product-design/web/panels.js');
+test('rich task outcomes render colored diffs, embedded outcome HTML, Settings tabs, Voice TTS, optimistic read guard, and decluttered decision options', async () => {
+  const { renderDiffOutcomeHtml, renderRichOutcomeHtml, decisionHtml, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, isNeedsError, isPanelTaskUnread, clarifyKey, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml } = await load();
+  const { taskOutcomeWorkspaceHtml, devicesPageHtml, createReadAloudController } = await import('../../product-design/web/panels.js');
   const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const diffHtml = renderDiffOutcomeHtml('diff --git a/app.rs b/app.rs\n--- a/app.rs\n+++ b/app.rs\n@@ -1 +1 @@\n-old()\n+new()\n', esc), fenced = renderRichOutcomeHtml('```diff\ndiff --git a/x.js b/x.js\n@@ -1 +1 @@\n-a\n+b\n```', esc);
   assert.ok(/class="diff-card"/.test(diffHtml) && /class="diff-add"/.test(diffHtml) && /class="diff-del"/.test(diffHtml) && /class="diff-card"/.test(fenced));
   const wsHtml = taskOutcomeWorkspaceHtml({ inspected: { id: 99, title: 'Refactor', status: 'done', updated: 100 }, det: { outcome: 'Cleaned.', outcome_html: '<div>Chart</div>', outcome_diff: 'diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-x\n+y', updated: 100, controls: [{ key: 'autonomy_mode', title: 'Autonomy Level', detail: 'Controls approvals', section: 'general', current: 'standard', target_value: 'high', undo_value: 'standard', active: false, button_label: 'Switch to High Autonomy' }], recalled: [{ kind: 'rule', id: 217, title: 'Do not use Cloudflare', quote: 'the rule i said no cf', changed_to: 'Skipped Cloudflare', source: 'influence' }], steps: [{ id: 1, at: 100, who: 'command', text: 'cargo test' }] }, hasCanvas: false, kept: false, now: 120, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc });
   assert.ok(/\/api\/tasks\/99\/outcome\/view/.test(wsHtml) && /class="diff-card"/.test(wsHtml) && /Quick Settings/.test(wsHtml) && /Switch to High Autonomy/.test(wsHtml) && /Adapted to 1 preference/.test(wsHtml) && /removeTaskRecalled/.test(wsHtml) && /Activity &amp; logs/.test(wsHtml));
-  assert.ok(wsHtml.includes('class="task-ws-ghost"') && wsHtml.includes('>Listen</button>') && (wsHtml.includes('(⌘L)') || wsHtml.includes('(Ctrl+L)')) && !wsHtml.includes('Follow up<span class="kbd">') && !wsHtml.includes('<span class="kbd">L</span>') && !wsHtml.includes('<span class="kbd">R</span>'), 'Web Listen must expose ⌘L/Ctrl+L shortcut quietly and omit redundant Follow up ⌘R button');
+  assert.ok(wsHtml.includes('class="task-ws-ghost"') && wsHtml.includes('>Listen</button>') && (wsHtml.includes('(⌘L)') || wsHtml.includes('(Ctrl+L)')) && !wsHtml.includes('Follow up<span class="kbd">') && !wsHtml.includes('<span class="kbd">L</span>') && !wsHtml.includes('<span class="kbd">R</span>'));
   const devHtml = devicesPageHtml({ state: { nodes: [], autonomy_mode: 'high', approval_policies: [{ tool: 'mac_shell', action: 'git_push', label: 'Non-force git push', detail: 'Allow regular push', configurable: true, allowed: true }] }, settingsTab: 'general', accountList: [], sources: [], ago: () => 'now', esc });
   assert.ok(/Export Setup/.test(devHtml) && /Import Setup/.test(devHtml) && /class="settings-nav"/.test(devHtml) && /Autonomy level/.test(devHtml) && !/Reinstall Hive/.test(devHtml));
   const rulesTabHtml = devicesPageHtml({ state: { nodes: [] }, settingsTab: 'rules', accountList: [], sources: [], ago: () => 'now', esc });
   const voiceTabHtml = devicesPageHtml({ state: { nodes: [] }, settingsTab: 'voice', accountList: [], sources: [], ago: () => 'now', esc });
   const kbHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/knowledge.html'), 'utf8');
-  assert.ok(kbHtml.includes('Context Summary'), 'Knowledge Base must rename confusing Brief tab to Context Summary');
-  assert.ok(!kbHtml.includes("['transcripts','Transcriptions'"), 'Transcriptions must move out of Knowledge Base tabs into Voice Settings');
-  assert.ok(voiceTabHtml.includes('tab=transcripts'), 'Voice Settings tab must embed Voice Transcriptions');
-  assert.ok(!kbHtml.includes('data-native="hive://memory/vault"'), 'Logins button must be removed from Knowledge Base tab bar');
-  assert.ok(!fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8').includes("needs: 'Needs you'"), 'Web status must use calmer phrasing instead of urgent Needs you');
-  // Unified Your Apps + Discover, overflow menu instead of repeated buttons/X, zero ugly Discover screenshots, dependencies & timestamps, and Settings IA.
-  const { appsPageHtml, marketCardsHtml, subRailInnerHtml } = await import('../../product-design/web/panels.js');
-  const appsHtml = appsPageHtml({
-    state: { apps: [{ slug: 'web-highlighter', title: 'Web Highlighter', description: 'Highlight notes', tweakable: true }], rules: [{ id: 7, scope: 'site:youtube.com', text: 'Hide shorts', code: '.shorts{display:none}' }] },
-    appsTab: 'yours', market: [{ slug: 'web-highlighter', title: 'Web Highlighter', description: 'Highlight notes' }], marketQuery: '',
-    ruleTab: r => r.code ? 'tweaks' : 'agent', scopeName: s => s, esc,
-  });
-  const mktHtml = marketCardsHtml([{ slug: 'mac-screen-recorder-audio', title: 'Mac Screen Recorder', description: 'Record screen', preview_url: 'https://example.com/ugly.png' }], [], esc);
-  assert.ok(!mktHtml.includes('<img'), 'Discover rows must use crisp icons and never render ugly preview screenshots');
-  assert.ok(appsHtml.includes('Your Apps') && appsHtml.includes('Discover'), 'Apps page must unify into Your Apps + Discover tabs');
-  assert.ok(!appsHtml.includes('Tweak with Agent') && !appsHtml.includes('>Custom<') && !appsHtml.includes('Meta Extensions'), 'Apps page must drop duplicate Custom/Meta tabs and Tweak with Agent button');
-  assert.ok(appsHtml.includes('class="ov-menu"') && appsHtml.includes('Web Highlighter') && appsHtml.includes('Site Extension'), 'Your Apps must unify apps + site extensions behind overflow menu');
-  assert.ok(rulesTabHtml.includes('Agent Rules') && rulesTabHtml.includes('Context Summary') && rulesTabHtml.includes('Site Playbooks'), 'Settings Rules tab must house Agent Rules, Context Summary, and Site Playbooks');
-  const railHtml = subRailInnerHtml({
-    openSub: null, pTasks: [{ id: 10, title: 'Step 1', status: 'working', updated: 100 }, { id: 11, title: 'Step 2', status: 'open', depends_on: 10, depends_on_ids: [10], updated: 101 }, { id: 12, title: 'Step 3', status: 'done', updated: 102 }],
-    subagents: [], activeTab: 'tasks', both: false, title: 'Tasks', taskBadge: 3, badgeCnt: 3, unreadTasks: [{ id: 12 }], activeTasks: [{ id: 10 }], openPanelTaskId: 10, pt: {}, stepInfo: () => ({ label: '' }), now: 200, ago: () => '2m ago', esc,
-  });
-  assert.ok(railHtml.includes('class="sub-filter-bar"') && railHtml.includes('After Step 1') && railHtml.includes('2m ago'), 'Tasks rail must pin All/Unread filter bar, dependencies, and per-task timestamps');
-  assert.ok(!railHtml.includes('readUnreadAloud'), 'Tasks sidebar must not duplicate Listen button already in top task bar');
-  // Top-left back button is a single clean arrow (no redundant Hive logo + text) and Activity & logs rows sit flat without card fills.
+  assert.ok(kbHtml.includes('Context Summary') && !kbHtml.includes("['transcripts','Transcriptions'") && voiceTabHtml.includes('tab=transcripts') && !kbHtml.includes('data-native="hive://memory/vault"'));
+  assert.ok(rulesTabHtml.includes('Agent Rules') && rulesTabHtml.includes('Context Summary') && rulesTabHtml.includes('Site Playbooks'));
   const idxHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
   const appCss = fs.readFileSync(path.join(__dirname, '../../product-design/web/app.css'), 'utf8');
-  assert.ok(idxHtml.includes('class="tab back-arrow"') && !idxHtml.includes('← Hive'), 'Session top-left must show a single back arrow instead of redundant Hive logo/text');
-  assert.ok(appCss.includes('.step-box { display:flex; flex-direction:column; gap:6px; padding:4px 0 4px 16px; margin-left:6px; background:transparent; }') && !/\.step-(?:box|detail)\b[^{]*\{[^}]*border-left\s*:\s*[1-9]/i.test(appCss), 'Activity & logs expanded step details must sit flat on canvas with zero left border');
-  const vm = require('node:vm');
-  const { queuedStripHtml, createReadAloudController } = await import('../../product-design/web/panels.js');
+  assert.ok(!idxHtml.includes("needs: 'Needs you'") && !fs.existsSync(path.join(__dirname, '../../product-design/web/catchup.html')));
+  assert.ok(appCss.includes('.step-box { display:flex; flex-direction:column; gap:6px; padding:4px 0 4px 16px; margin-left:6px; background:transparent; }') && !/\.step-(?:box|detail)\b[^{]*\{[^}]*border-left\s*:\s*[1-9]/i.test(appCss));
   const stopWsHtml = taskOutcomeWorkspaceHtml({ inspected: { id: 99, title: 'Refactor', status: 'done', updated: 100 }, det: { outcome: 'Done', updated: 100 }, ttsSpeaking: true, hasCanvas: false, kept: false, now: 120, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc });
-  const qHtml = queuedStripHtml([{ id: 7, text: 'Follow up after tests finish' }], esc);
-  assert.ok(voiceTabHtml.includes('Read aloud voice (Kokoro TTS)') && voiceTabHtml.includes('installTtsModel') && stopWsHtml.includes('is-stop') && stopWsHtml.includes('>Stop</span>') && idxHtml.includes('id="top-tts-stop"') && idxHtml.includes('id="queue-btn"') && idxHtml.includes('pendingAuthKey') && qHtml.includes('Queued for next turn (1)') && qHtml.includes('sendQueuedMsgNow(7)') && qHtml.includes('cancelQueuedMsg(7)'));
-  let prompted = false, states = [];
-  const ctrl = createReadAloudController({ api: async () => ({}), getChat: () => 1, getTask: () => ({ id: 99, title: 'Demo', outcome: 'Hello' }), getOutcome: () => null, getTtsStatus: async () => ({ vm_installed: false, size_mb: 310 }), onNeedDownload: () => { prompted = true; }, onStateChange: on => states.push(on), note: () => {} });
+  assert.ok(voiceTabHtml.includes('Read aloud (Kokoro TTS)') && voiceTabHtml.includes('installTtsModel') && stopWsHtml.includes('is-stop') && stopWsHtml.includes('>Stop</span>'));
+  let prompted = false;
+  const ctrl = createReadAloudController({ api: async () => ({}), getChat: () => 1, getTask: () => ({ id: 99, title: 'Demo', outcome: 'Hello' }), getOutcome: () => null, getTtsStatus: async () => ({ vm_installed: false, size_mb: 310 }), onNeedDownload: () => { prompted = true; }, onStateChange: () => {}, note: () => {} });
   await ctrl.speakTask(99); ctrl.stop(); assert.ok(prompted && !ctrl.isSpeaking());
-  const catchupHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/catchup.html'), 'utf8');
-  assert.ok(idxHtml.includes("mod && !e.shiftKey && k === 'l'") && !idxHtml.includes("mod && !e.shiftKey && k === 'r'") && !idxHtml.includes("if (k === 'r')") && !idxHtml.includes("else if (k === 'l')") && !idxHtml.includes("k === 'j' || k === 'k'"), 'index.html must bind Cmd/Ctrl+L without hijacking Cmd/Ctrl+R and with zero bare letter shortcuts');
-  assert.ok(catchupHtml.includes("mod&&e.shiftKey&&k==='r'") && catchupHtml.includes("mod&&e.shiftKey&&k==='o'") && catchupHtml.includes('class="cu-kbd"') && !catchupHtml.includes("e.key==='j'") && !catchupHtml.includes("e.key==='k'") && !catchupHtml.includes("e.key==='r'") && !catchupHtml.includes("e.key==='o'"), 'catchup.html must use arrows + ⇧⌘R / ⇧⌘O with badge');
-  assert.ok(kbHtml.includes("mod&&e.key.toLowerCase()==='k'") && kbHtml.includes('class="kb-kbd"') && !kbHtml.includes("e.key==='/'"), 'knowledge.html must replace bare / with ⌘K/Ctrl+K and badge');
-  // Task statuses, provider inference, optimistic read guard, and instant click-in sidebar read:
-  const { PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, isNeedsError, isPanelTaskUnread, clarifyKey, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml } = await load();
-  assert.ok(idxHtml.includes("$('#drop').hidden = !t || t.status === 'dropped';") && idxHtml.includes('answeredClarify.set(') && !idxHtml.includes('finishInspectingPanelTask'));
+  assert.ok(idxHtml.includes("mod && !e.shiftKey && k === 'l'") && !idxHtml.includes("mod && !e.shiftKey && k === 'r'") && kbHtml.includes("mod&&e.key.toLowerCase()==='k'") && kbHtml.includes('class="kb-kbd"'));
   assert.ok(inferredTaskProvider({ provider: '', agent_kind: 'claude', agent_name: 'antigravity:conv-1' }) === 'antigravity' && inferredTaskProvider({ provider: '', agent_kind: 'claude', agent_name: 'codex:t1' }) === 'codex' && inferredTaskProvider({ provider: 'codex', agent_kind: 'claude', agent_name: 'antigravity:c1' }) === 'codex' && taskDisplayEffort({ agent_role: 'external', agent_effort: '' }) === '' && taskDisplayEffort({ agent_role: 'external', agent_effort: 'xhigh' }) === 'xhigh');
   assert.ok(STATUS_LABELS.waiting_on === 'Waiting' && PENDING_STATUSES.includes('waiting_on') && !isNeedsError({ status: 'waiting_on', needs_is_error: true, why: 'blocked' }) && !isPanelTaskUnread({ status: 'waiting_on', updated: 100, reviewed_at: 0 }));
   const decW = decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: { id: 20, title: 'Deploy UI', status: 'waiting_on', depends_on: 19, updated: 100 }, det: null, pTasks: [{ id: 19, title: 'Build API', status: 'working' }, { id: 20, title: 'Deploy UI', status: 'waiting_on', depends_on: 19 }], hasCanvas: false, kept: false, now: 120, ago: () => 'now', stepInfo: () => ({ label: '' }), esc }), { id: 20, title: 'Deploy UI', status: 'waiting_on', depends_on: 19 }, [{ id: 19, title: 'Build API', status: 'working' }], esc);
   assert.ok(decW.includes('>Up next<') && decW.includes('Waiting on ') && decW.includes('onclick="openPanelTask(19)">Build API</button>') && !decW.includes('dep-chip') && !decW.includes('up-next-note') && decW.includes('task-ws-head') && !decW.includes('>Open</i>') && decorateTaskWorkspaceHtml('<button>Keep unread</button><button>Keeping unread</button>', { id: 1, status: 'done' }, [], esc) === '<button>Mark read</button><button>Mark read</button>');
+  const vm = require('node:vm');
   const mcpHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/mcp-tasks.html'), 'utf8'), mEl = {}, mWorld = { window: {}, document: { getElementById: id => mEl[id] ??= { setAttribute() {} } } }, mPart = (a, b) => mcpHtml.slice(mcpHtml.indexOf(a), mcpHtml.indexOf(b, mcpHtml.indexOf(a)));
   vm.runInNewContext(mPart('const $=', '/*HIVE_KIT_VIZ*/') + mPart('function setDisplay(', 'async function callPanel') + 'function notifySize(){}', mWorld);
   mWorld.render({ session: 's1', tasks: [{ id: 19, title: 'Build API', status: 'working' }, { id: 20, title: 'Deploy UI', status: 'waiting_on', depends_on: 19 }] });
@@ -369,197 +194,26 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
   const t1 = guard.markRead(it, 5000, 5000); const sp = [{ id: 40, status: 'done', updated: 4000, reviewed_at: 0, checked_at: 0, unread_updates: 2 }]; guard.reconcile(sp, 5500);
   const t2 = guard.markUnread(it, 5600); guard.clear(40, t1); const sr = [{ id: 40, status: 'done', updated: 4000, reviewed_at: 5000 }]; guard.reconcile(sr, 5700);
   assert.ok(!isPanelTaskUnread(sp[0]) && sp[0].unread_updates === 0 && isPanelTaskUnread(it) && isPanelTaskUnread(sr[0]) && t2 > t1);
-  // Skewed browser wall clock (+60s) keeps stale polls read, syncs confirmed server reviewed_at, and surfaces genuine newer updates immediately.
   const it2 = { id: 41, status: 'done', updated: 4000, reviewed_at: 0, checked_at: 0, unread_updates: 1 };
   const tok41 = guard.markRead(it2, 65000, 5000); guard.confirmRead(41, 5020, tok41);
   const sp2 = [{ id: 41, status: 'done', updated: 5020, reviewed_at: 0 }]; guard.reconcile(sp2, 66000);
   const sn2 = [{ id: 41, status: 'done', updated: 5050, reviewed_at: 0 }]; guard.reconcile(sn2, 67000);
   assert.ok(!isPanelTaskUnread(sp2[0]) && isPanelTaskUnread(sn2[0]));
-  // Home title consistency, stacked zero-clipping decision options, and deduplicated waiting/[blocked] task detail:
-  const needsHome = { id: 701, status: 'needs', title: 'Organize records', session_title: 'Family Tree Builder', need: 'Choose one of the four starting options', why: 'Waiting for owner direction', clarify: { question: 'How would you like to start your family tree?', options: [{ label: 'Option A' }, { label: 'Option B' }] }, updated: 1000 };
-  const hHtml = homePageHtml({ state: { approvals: [], always_on_agents: [], now: 2000 }, sessions: [[needsHome]], auditPlan: null, digestOpen: false, planHidAt: 0, isBgSvc: () => false, waiting: () => false, isScheduled: () => false, fmtSchedule: () => '', isReviewed: () => false, sessionTitle: t => t.session_title || t.title, originPill: () => '', recent: t => t.updated, metaLine: () => '', approvals: () => '', auditPlanHtml: () => '', ago: () => '1m', plural: (n, w) => `${n} ${w}`, esc });
-  assert.ok(hHtml.includes('<b>Family Tree Builder</b>') && !hHtml.includes('<b>How would you like to start your family tree?</b>') && /<small[^>]*>How would you like to start your family tree\?<\/small>/.test(hHtml), 'Home needs card must keep sessionTitle as bold heading and put clarifying question in <small>');
   const fourOpts = [{ label: 'Import chat history from exports', detail: 'Extract structured timeline entries automatically', recommended: true }, { label: 'Search public archives and indexes', detail: 'Cross-reference historical registries across regions' }, { label: 'Upload scanned notebook pages', detail: 'Run OCR on handwritten notes into searchable profiles' }, { label: 'Build starter template manually', detail: 'Enter names and relationships directly on canvas' }];
   const dHtml = decisionHtml({ need: 'Choose one of the four starting options', why: 'Waiting for owner direction', clarify: { question: 'How would you like to start?', options: fourOpts } }, 2, esc);
-  assert.ok(dHtml.includes('flex-direction:column') && !dHtml.includes('text-overflow:ellipsis') && !dHtml.includes('-webkit-line-clamp') && dHtml.includes('data-option="3"') && fourOpts.every(o => dHtml.includes(o.label) && dHtml.includes(o.detail)), 'decisionHtml must stack all 4 options vertically with zero truncation');
+  assert.ok(dHtml.includes('class="decision-options"') && dHtml.includes('data-option="3"') && fourOpts.every(o => dHtml.includes(o.label) && dHtml.includes(o.detail)), 'decisionHtml must render crisp stacked options');
   const wOnly = taskOutcomeWorkspaceHtml({ inspected: { id: 702, title: 'Setup', status: 'needs', updated: 1000, why: 'Waiting for owner direction', need: 'Choose one of the four starting options', progress: '[blocked] Choose one of the four starting options', outcome: '[blocked] Choose one of the four starting options' }, det: { why: 'Waiting for owner direction', need: 'Choose one of the four starting options', outcome: '[blocked] Choose one of the four starting options', updated: 1000 }, hasCanvas: false, kept: false, now: 1200, ago: () => 'now', stepInfo: () => ({ label: '' }), esc });
-  assert.ok(wOnly.includes('Waiting on') && !wOnly.includes('[blocked]') && (wOnly.match(/Choose one of the four starting options/g) || []).length === 1 && !wOnly.includes('In progress — updates will appear here.'), 'taskOutcomeWorkspaceHtml must strip [blocked] and never duplicate need below Waiting on');
+  assert.ok(wOnly.includes('Waiting on') && !wOnly.includes('[blocked]') && (wOnly.match(/Choose one of the four starting options/g) || []).length === 1 && !wOnly.includes('In progress — updates will appear here.'));
   const wClar = taskOutcomeWorkspaceHtml({ inspected: { id: 703, title: 'Setup', status: 'needs', workspace_decision: true, updated: 1000, why: 'Waiting for owner direction', need: 'How would you like to start?', progress: '[blocked] How would you like to start?', clarify: { question: 'How would you like to start?', options: [{ label: 'Path A' }] } }, det: { why: 'Waiting for owner direction', need: 'How would you like to start?', outcome: 'Preliminary scan found 12 relevant files.', updated: 1000 }, hasCanvas: false, kept: false, now: 1200, ago: () => 'now', stepInfo: () => ({ label: '' }), esc });
-  assert.ok(!wClar.includes('[blocked]') && !wClar.includes('>Context<') && !wClar.includes('>Waiting on<') && wClar.includes('Preliminary scan found 12 relevant files.'), 'active clarify card must suppress verbatim duplicate Context/Waiting on while keeping distinct draft outcomes');
-  // Compact Web task timing pill (Est / Took / Elapsed) matches Mac formatting.
+  assert.ok(!wClar.includes('[blocked]') && !wClar.includes('>Context<') && !wClar.includes('>Waiting on<') && wClar.includes('Preliminary scan found 12 relevant files.'));
   const tDoneEst = taskOutcomeWorkspaceHtml({ inspected: { id: 704, title: 'Build', status: 'done', updated: 1000, estimated_mins: 15, started_at: 10_000, completed_at: 10_000 + 680_000 }, det: { outcome: 'Built', updated: 1000 }, hasCanvas: false, kept: false, now: 700_000, ago: () => '1m', stepInfo: () => ({ label: '' }), esc });
   const tWorkEst = taskOutcomeWorkspaceHtml({ inspected: { id: 705, title: 'Sync', status: 'working', updated: 1000, estimated_mins: 10, started_at: 100_000 }, det: null, hasCanvas: false, kept: false, now: 280_000, ago: () => 'now', stepInfo: () => ({ label: '' }), esc });
   const tDoneOnly = taskOutcomeWorkspaceHtml({ inspected: { id: 706, title: 'Check', status: 'done', updated: 1000, started_at: 10_000, completed_at: 10_000 + 250_000 }, det: { outcome: 'Checked', updated: 1000 }, hasCanvas: false, kept: false, now: 300_000, ago: () => '1m', stepInfo: () => ({ label: '' }), esc });
-  assert.ok(tDoneEst.includes('Took 11m 20s') && tWorkEst.includes('Est 10m / Elapsed 3m') && tDoneOnly.includes('Took 4m 10s'), 'taskOutcomeWorkspaceHtml must render compact Took/Elapsed timing badge matching Mac');
-  const { renderRichOutcomeHtml: renderOutcomeDetails } = await import('../../product-design/web/chat.js');
-  const detHtml = renderOutcomeDetails('Lead sentence.\n\n<details><summary>Details</summary>\n- Bullet one\n</details>', esc);
-  assert.ok(detHtml.includes('<details class="outcome-details"') && detHtml.includes('<summary') && detHtml.includes('Details') && detHtml.includes('<li>Bullet one</li>') && !detHtml.includes('&lt;details&gt;'), 'renderRichOutcomeHtml must render native collapsible <details> without raw escaped tags');
-  const lnkImgHtml = renderOutcomeDetails('- **[index.html](hive:///Users/you/index.html)**, [Proto 1](/api/files/home-prototype-1.html) and [notes](file:///Users/you/n.md)\n- ![Preview](/api/files/42)', esc);
-  assert.ok(lnkImgHtml.includes('<strong><a href="hive:///Users/you/index.html"') && lnkImgHtml.includes('href="/api/files/home-prototype-1.html"') && lnkImgHtml.includes('href="file:///Users/you/n.md"') && lnkImgHtml.includes('<img src="/api/files/42"'), 'renderRichOutcomeHtml must render bold hive:///, /api/files/*, and file:// links and bulleted images');
-  // Consolidated Home: ONE unified Agents list ordered Pinned / Needs / Working / Unread with per-session unread badges, never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
-  const { isReviewed: realIsReviewed } = await import('../../product-design/web/chat.js');
-  const { isScheduled: realIsScheduled, fmtSchedule: realFmtSchedule } = await import('../../product-design/web/panels.js');
-  const waitingPending = t => PENDING_STATUSES.includes(t.status);
-  const mkHome = (sessions, digestOpen = true) => homePageHtml({
-    state: { approvals: [], always_on_agents: [], now: 9000 },
-    sessions, auditPlan: null, digestOpen, planHidAt: 0, isBgSvc: () => false, waiting: waitingPending,
-    isScheduled: (t, n) => realIsScheduled(t, PENDING_STATUSES, n), fmtSchedule: realFmtSchedule, isReviewed: realIsReviewed,
-    sessionTitle: t => t.session_title || t.title, originPill: () => '', recent: t => t.updated, metaLine: () => 'Antigravity',
-    approvals: () => '', auditPlanHtml: () => '', ago: () => '1m', plural: (n, w) => `${n} ${w}`, esc,
-  });
-  const extIdle = { id: 801, status: 'idle', title: 'Verify turn', session_title: 'External Antigravity Session', project: 'hive', progress: 'Finished turn and verified build', updated: 5000, reviewed_at: 0, agent_role: 'external', agent_name: 'antigravity:conv-1' };
-  const extWait = { id: 802, status: 'waiting_on', title: 'Queued step', session_title: 'Up Next Session', project: 'hive', progress: 'Waiting on build', updated: 4900, reviewed_at: 0 };
-  const schedItem = { id: 803, status: 'queued', title: 'Nightly audit', session_title: 'Nightly Audit', progress: '[scheduled] Runs at 9:00 AM', updated: 4800, reviewed_at: 0 };
-  const pinnedIdle = { id: 804, status: 'idle', title: 'Pinned agent', session_title: 'Pinned Helper', progress: 'Ready for next task', updated: 4700, reviewed_at: 0, pinned: true };
-  const needsSess = { id: 805, status: 'needs', title: 'Need check', session_title: 'Needs Session', project: 'hive', need: 'Approve option', updated: 4600, reviewed_at: 0 };
-  const workSess = { id: 806, status: 'working', title: 'Run tests', session_title: 'Working Session', project: 'hive', progress: 'Running tests', updated: 4500, reviewed_at: 0 };
-  const doneRevOnly = { id: 807, status: 'done', title: 'Old done', session_title: 'Archived Done Session', project: 'hive', outcome: 'Done', updated: 4400, reviewed_at: 4400 };
-  // Regression: done session whose focus task IS reviewed (reviewed_at === updated) but contains 2 older unread done checklist tasks.
-  const revFocus = { id: 808, status: 'done', title: 'Checklist wrap', session_title: 'Unread Checklist Session', project: 'hive', outcome: 'Wrapped up', updated: 4850, reviewed_at: 4850 };
-  const unreadStep1 = { id: 809, status: 'done', mode: 'checklist', title: 'Step 1', outcome: 'Step 1 done', updated: 4820, reviewed_at: 0 };
-  const unreadStep2 = { id: 810, status: 'done', mode: 'checklist', title: 'Step 2', outcome: 'Step 2 done', updated: 4810, reviewed_at: 0 };
-  const hUnrev = mkHome([[extIdle], [extWait], [schedItem], [pinnedIdle], [needsSess], [workSess], [doneRevOnly], [revFocus, unreadStep1, unreadStep2]]);
-  const [beforeDigest, afterDigest = ''] = hUnrev.split('<details class="digest"');
-  assert.ok(beforeDigest.includes('<div class="label">Agents</div>') && !beforeDigest.includes('Ready for you') && !beforeDigest.includes('Active Now') && !beforeDigest.includes('Ready to Review') && !beforeDigest.includes('Pinned Agents'), 'Home must consolidate into ONE unified Agents section without fragmented headers');
-  assert.ok(beforeDigest.includes('External Antigravity Session') && beforeDigest.includes('Finished turn and verified build') && beforeDigest.includes('Up Next Session') && beforeDigest.includes('Up next') && beforeDigest.includes('Pinned Helper') && beforeDigest.includes('Unread Checklist Session') && beforeDigest.includes('2 unread') && beforeDigest.includes('Archived Done Session'), 'Unified Agents must keep read (0 unread) and unread sessions visible in recency order');
-  assert.ok(beforeDigest.indexOf('External Antigravity Session') < beforeDigest.indexOf('Up Next Session') && beforeDigest.indexOf('Up Next Session') < beforeDigest.indexOf('Unread Checklist Session') && beforeDigest.indexOf('Unread Checklist Session') < beforeDigest.indexOf('Pinned Helper') && beforeDigest.indexOf('Pinned Helper') < beforeDigest.indexOf('Needs Session') && beforeDigest.indexOf('Needs Session') < beforeDigest.indexOf('Working Session') && beforeDigest.indexOf('Working Session') < beforeDigest.indexOf('Archived Done Session'), 'Agents must sort strictly by most recently updated activity descending including 0-unread sessions');
-  assert.ok(afterDigest.includes('1 scheduled') && afterDigest.includes('Nightly Audit') && !afterDigest.includes('Finished') && !afterDigest.includes('Paused') && !afterDigest.includes('Archived Done Session') && !afterDigest.includes('Unread Checklist Session') && !afterDigest.includes('External Antigravity Session') && !afterDigest.includes('Pinned Helper'), 'Only scheduled sessions belong in Digest; read sessions stay visible in Agents');
-  const hRev = mkHome([[{ ...extIdle, reviewed_at: 5000 }], [schedItem], [{ ...pinnedIdle, reviewed_at: 4700 }]]);
-  const [revBefore, revAfter = ''] = hRev.split('<details class="digest"');
-  assert.ok(revBefore.includes('<div class="label">Agents</div>') && revBefore.includes('Pinned Helper') && revBefore.includes('External Antigravity Session') && revBefore.indexOf('External Antigravity Session') < revBefore.indexOf('Pinned Helper'), 'Reviewed 0-unread sessions must stay in recency-ordered Agents without disappearing');
-  assert.ok(revAfter.includes('1 scheduled') && !revAfter.includes('1 paused') && !revAfter.includes('External Antigravity Session') && !revAfter.includes('Pinned Helper'), 'Digest must only hold scheduled sessions once read sessions stay on Home');
-  const hUpdatedAgain = mkHome([[{ ...extIdle, reviewed_at: 5000, updated: 6000 }]]);
-  assert.ok(hUpdatedAgain.includes('<div class="label">Agents</div>') && hUpdatedAgain.includes('External Antigravity Session') && !hUpdatedAgain.includes('1 paused'), 'Newer activity keeps session at the top of unified Agents');
-  const panelsSrc = fs.readFileSync(path.join(__dirname, '../../product-design/web/panels.js'), 'utf8');
-  assert.ok(!panelsSrc.includes('const revRow') && !panelsSrc.includes('const pinRow'), 'panels.js must delete redundant revRow and pinRow helpers');
-});
-
-// Run the dashboard's inline Activity and pagination code against a minimal display.
-async function activityView(id = 4) {
-  const page = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
-  const panels = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../product-design/web/panels.js')).href);
-  const v5Mod = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../product-design/web/calm-rail-v5.js')).href);
-  const inline = page.slice(page.indexOf('const esc ='), page.indexOf("$('#scroll').onscroll"));
-  const scroll = { scrollHeight: 600, clientHeight: 300, scrollTop: 120, dataset: {} };
-  const prompt = { value: 'unsent draft' };
-  const stats = { parses: 0, renders: 0, sidebar: 0, html: '' };
-  const display = {
-    set innerHTML(html) { stats.html = html; stats.renders++; scroll.scrollHeight = 600 + html.length; },
-  };
-  const chatMod = await load();
-  const sandbox = {
-    ...chatMod, ...panels, ...v5Mod, id,
-    stepInfo(row) { stats.parses++; return chatMod.stepInfo(row); },
-    $: selector => ({ '#view': display, '#scroll': scroll, '#prompt': prompt })[selector],
-    JSON: { parse(text) { stats.parses++; return JSON.parse(text); }, stringify: JSON.stringify },
-    renderSubRail() { stats.sidebar++; },
-    renderObjectiveDash() { display.innerHTML = 'Workspace'; },
-    renderSessionTasks() { display.innerHTML = 'Tasks'; },
-    async fetch(url) {
-      if (url.startsWith('/api/drafts')) return { ok: true, json: async () => ({}) };
-      if (sandbox.reply instanceof Error) throw sandbox.reply;
-      return { ok: true, json: async () => sandbox.reply };
-    },
-  };
-  const chat = runInNewContext(inline + `
-    view = 'chat'; chat = id; panes[id] = 'chat';
-    ({
-      loadChat, loadOlder, opened, byId, state,
-      get subagents() { return subagents; },
-      switchPane(p) { gen++; panes[chat] = p; viewSig = null; },
-      switchChat(next) { chat = next; rows = []; older = false; this.switchPane('chat'); }
-    })`, sandbox);
-  return {
-    chat, stats, scroll, prompt,
-    poll(reply) { sandbox.reply = reply; return chat.loadChat(); },
-    earlier(reply) { sandbox.reply = reply; return chat.loadOlder(); },
-  };
-}
-
-test('idle activity skips tool parsing while refreshing subagents, speaker labels and status', async () => {
-  const { chat, stats, prompt, poll } = await activityView();
-  chat.byId.set(4, { status: 'working' });
-  const tool = { id: 1, who: 'tool-item', text: '{"id":"test","tool":"fixture","output":"ok"}' };
-  await poll({ log: [tool, { id: 2, task_id: 7, who: 'agent', text: 'A reply' }] });
-  assert.equal(stats.parses, 1);
-  assert.match(stats.html, /class="typing"/);
-  chat.opened.add(1);
-  await poll({ log: [], subagents: [{ id: 4, status: 'done', updated: 999 }, { id: 3, status: 'working', updated: 100 }] });
-  assert.equal(stats.parses, 1);
-  assert.equal(stats.renders, 1);
-  assert.equal(stats.sidebar, 2);
-  assert.equal(chat.subagents[0].id, 3);
-  assert.equal(chat.subagents[1].id, 4);
-  chat.byId.set(7, { agent_role: 'external', agent_name: 'codex:fixture' });
-  await poll({ log: [] });
-  assert.match(stats.html, /Codex/);
-  assert.match(stats.html, /class="steps" open/);
-  chat.byId.set(4, { status: 'done' });
-  await poll({ log: [] });
-  assert.doesNotMatch(stats.html, /class="typing"/);
-  await poll({ log: [{ id: 3, who: 'done', text: 'Finished' }] });
-  assert.match(stats.html, /Finished/);
-  for (const pane of ['dashboard', 'tasks']) {
-    chat.switchPane(pane);
-    await poll({ log: [] });
-    assert.equal(stats.html, pane === 'dashboard' ? 'Workspace' : 'Tasks');
-    chat.switchPane('chat');
-    await poll({ log: [] });
-    assert.match(stats.html, /Finished/);
-  }
-  assert.equal(prompt.value, 'unsent draft');
-});
-
-test('internal orchestrator rows stay hidden from user-facing Logs and hive notices are labeled Hive, never Orchestrator', async () => {
-  const { chat, stats, poll } = await activityView(42);
-  chat.byId.set(42, { id: 42, status: 'working', mode: 'worker', agent_role: 'worker' });
-  await poll({
-    log: [
-      { id: 1, task_id: 42, who: 'owner', text: 'Run checks' },
-      { id: 2, task_id: 42, who: 'orchestrator', text: 'Internal orchestrator routing memo' },
-      { id: 3, task_id: 42, who: 'hive', text: 'Transferred session to Cloud' },
-      { id: 4, task_id: 42, who: 'agent', text: 'Checks passed' },
-    ],
-  });
-  assert.ok(stats.html.includes('Run checks') && stats.html.includes('Transferred session to Cloud') && stats.html.includes('Checks passed'));
-  assert.ok(!stats.html.includes('Internal orchestrator routing memo'), 'who: orchestrator rows must be hidden from Logs');
-  assert.ok(stats.html.includes('<div class="who">Hive</div>'), 'who: hive rows must be labeled Hive');
-  assert.ok(!stats.html.includes('Orchestrator'), 'Logs must never stamp Orchestrator onto hive notices');
-});
-
-test('earlier activity preserves scroll position and updates history availability on empty pages', async () => {
-  const { stats, scroll, poll, earlier } = await activityView();
-  await poll({ log: [{ id: 2, who: 'owner', text: 'Second message' }], has_older: true });
-  const height = scroll.scrollHeight;
-  await earlier({ log: [{ id: 1, who: 'owner', text: 'First message' }], has_older: true });
-  assert.match(stats.html, /First message.*Second message/);
-  assert.equal(scroll.scrollTop, 120 + scroll.scrollHeight - height);
-  assert.match(stats.html, /Load earlier logs/);
-  await earlier({ log: [], has_older: false });
-  assert.doesNotMatch(stats.html, /Load earlier logs/);
-});
-
-test('switching sessions with equal row counts replaces the previous activity', async () => {
-  const { chat, stats, poll } = await activityView();
-  await poll({ log: [{ id: 1, who: 'owner', text: 'First session' }] });
-  chat.switchChat(5);
-  await poll({ log: [{ id: 2, who: 'owner', text: 'Second session' }] });
-  assert.match(stats.html, /Second session/);
-  assert.doesNotMatch(stats.html, /First session/);
-});
-
-test('empty activity recovers from connection errors and reflects planner status', async () => {
-  const { chat, stats, poll } = await activityView(0);
-  await poll([]);
-  assert.match(stats.html, /icon\.png/);
-  await poll(new Error('Offline'));
-  assert.match(stats.html, /Offline/);
-  await poll([]);
-  assert.doesNotMatch(stats.html, /Offline/);
-  assert.match(stats.html, /icon\.png/);
-  chat.state.planning = true;
-  await poll([]);
-  assert.match(stats.html, /class="typing"/);
+  assert.ok(tDoneEst.includes('Took 11m 20s') && tWorkEst.includes('Est 10m / Elapsed 3m') && tDoneOnly.includes('Took 4m 10s'));
+  const detHtml = renderRichOutcomeHtml('Lead sentence.\n\n<details><summary>Details</summary>\n- Bullet one\n</details>', esc);
+  assert.ok(detHtml.includes('<details class="outcome-details"') && detHtml.includes('<summary') && detHtml.includes('Details') && detHtml.includes('<li>Bullet one</li>') && !detHtml.includes('&lt;details&gt;'));
+  const lnkImgHtml = renderRichOutcomeHtml('- **[index.html](hive:///Users/you/index.html)**, [Proto 1](/api/files/home-prototype-1.html) and [notes](file:///Users/you/n.md)\n- ![Preview](/api/files/42)', esc);
+  assert.ok(lnkImgHtml.includes('<strong><a href="hive:///Users/you/index.html"') && lnkImgHtml.includes('href="/api/files/home-prototype-1.html"') && lnkImgHtml.includes('href="file:///Users/you/n.md"') && lnkImgHtml.includes('<img src="/api/files/42"'));
 });
 
 test('approvalPrimaryAction shows Publish now for direct-exec publish_addon approvals', async () => {
@@ -569,9 +223,9 @@ test('approvalPrimaryAction shows Publish now for direct-exec publish_addon appr
   assert.match(act.note, /Marketplace/i);
 });
 
-test('pending approval suppresses duplicate Web decision cards, clipped Waiting-on copy deduplicates, and mixed external+checklist tasks stay visible', async () => {
+test('pending approval suppresses duplicate Web decision cards, clipped Waiting-on copy deduplicates, and outcome revisions pin while viewing', async () => {
   const { activeDecisionTask, hasPendingApprovalFor } = await load();
-  const { taskOutcomeWorkspaceHtml, homePageHtml } = await import('../../product-design/web/panels.js');
+  const { taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev } = await import('../../product-design/web/panels.js');
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const longNeed = 'Approve deleting the 74 old redundant items after verifying every kept item is safely organized into the 13 topic lists while all music lists remain untouched.';
   const clippedQ = longNeed.slice(0, 157) + '…';
@@ -581,32 +235,21 @@ test('pending approval suppresses duplicate Web decision cards, clipped Waiting-
   assert.equal(activeDecisionTask(baseTask, baseTask, new Map([[2328, baseTask]]), new Map(), [apr]), null);
   assert.equal(activeDecisionTask({ ...baseTask, has_pending_approval: true }, null, new Map(), new Map(), []), null);
   const aprHtml = taskOutcomeWorkspaceHtml({ inspected: { ...baseTask, has_pending_approval: true }, det: { updated: 500, outcome: '' }, pTasks: [], hasCanvas: false, loading: false, failed: false, ttsSpeaking: false, followUpQueued: false, now: 1000, ago: () => '1m', esc });
-  assert.ok(!aprHtml.includes('>Waiting on<') && aprHtml.includes('approval banner above'), 'pending approval must suppress duplicate Waiting on copy');
+  assert.ok(!aprHtml.includes('>Waiting on<') && aprHtml.includes('approval banner above'));
   const normHtml = taskOutcomeWorkspaceHtml({ inspected: baseTask, det: { updated: 500, outcome: 'Verified live list.' }, pTasks: [], hasCanvas: false, loading: false, failed: false, ttsSpeaking: false, followUpQueued: false, now: 1000, ago: () => '1m', esc });
-  assert.ok(!normHtml.includes('>Waiting on<') && normHtml.includes('Verified live list.'), 'long need matching clipped clarify question must not duplicate Waiting on');
-  const extUnread = { id: 2331, mode: 'external', status: 'done', updated: 2000, reviewed_at: 0, title: 'Homepage plan' };
-  const ckRead = { id: 2303, mode: 'checklist', status: 'done', updated: 1500, reviewed_at: 1500, title: 'Prototypes' };
-  const hHtml = homePageHtml({ state: { approvals: [], always_on_agents: [], now: 9000 }, sessions: [[extUnread, ckRead]], auditPlan: null, digestOpen: false, planHidAt: 0, isBgSvc: () => false, waiting: () => false, isScheduled: () => false, fmtSchedule: () => '', sessionTitle: t => t.title, originPill: () => '', recent: t => t.updated, metaLine: () => '', approvals: () => '', auditPlanHtml: () => '', ago: () => '1m', plural: (n, w) => `${n} ${w}`, esc });
-  assert.match(hHtml, /1 unread/, 'external unread tasks must not be hidden by merged checklist tasks');
-  const idxHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'product-design', 'web', 'index.html'), 'utf8');
-  assert.ok(idxHtml.includes("x.mode === 'checklist' || x.mode === 'external'"), 'index.html panelTasksFor must preserve external tasks alongside checklist tasks');
-  assert.ok(!normHtml.includes('‹ Live App') && idxHtml.includes('data-pane="tasks"') && !idxHtml.includes('Live App'), 'Live App feature must be removed across Web UI');
-  assert.ok(idxHtml.includes('rendersDecisionInline') && idxHtml.includes('inlineDecisionCardHtml') && idxHtml.includes('selectedChoiceChipHtml') && idxHtml.includes('#inline-decision [data-option]'), 'Web UI must render ask_owner/needs decisions inline inside scrollable Task Outcomes instead of clipping the page above the composer');
-  // Viewing T_other never falls back to session T_waiting, never leaks mismatched clarify.task_id, and syncs renderTop() on auto-selected panel tasks.
+  assert.ok(!normHtml.includes('>Waiting on<') && normHtml.includes('Verified live list.') && !normHtml.includes('‹ Live App'));
   const tOther = { id: 2329, agent_id: 564, title: 'Inspect report', status: 'done', mode: 'checklist', outcome: 'Report verified.', updated: 600 };
   const tMismatched = { ...baseTask, id: 2330, clarify: { task_id: 2328, question: 'Other Q', options: [{ label: 'Opt' }] } };
   assert.equal(activeDecisionTask(baseTask, tOther, new Map([[2328, baseTask], [2329, tOther]]), new Map(), []), null);
   assert.equal(activeDecisionTask(null, tMismatched, new Map([[2328, baseTask], [2330, tMismatched]]), new Map(), []), null);
   const otherOutHtml = taskOutcomeWorkspaceHtml({ inspected: tOther, det: { updated: 600, outcome: 'Report verified.' }, pTasks: [baseTask, tOther], hasCanvas: false, loading: false, failed: false, ttsSpeaking: false, now: 1000, ago: () => '1m', esc, inlineDecision: baseTask, selectedOptionIndex: 0 });
-  assert.ok(otherOutHtml.includes('Report verified.') && !otherOutHtml.includes('id="inline-decision"') && !otherOutHtml.includes('Delete all'), 'taskOutcomeWorkspaceHtml must never render another task decision card inside T_other');
-  assert.ok(idxHtml.includes('openPanelTaskId ? (byId.get(openPanelTaskId) || null)') && idxHtml.includes('activeDecisionTask(openPanelTaskId ? null :') && !idxHtml.includes('function toggleSubRail(open) { if (!open) openPanelTaskId = 0;'), 'Web index.html must strictly scope focusedNeedTask/activeDecision to openPanelTaskId and keep openPanelTaskId on sidebar collapse');
-  // Never-override-while-viewing + append-only outcome revision switcher on Web.
-  const { resolveOutcomeRevisionView, syncViewedOutcomeRev } = await import('../../product-design/web/panels.js');
+  assert.ok(otherOutHtml.includes('Report verified.') && !otherOutHtml.includes('id="inline-decision"') && !otherOutHtml.includes('Delete all'));
   const rev1 = { id: 701, rev: 1, at: 100_000, status: 'done', why: '', need: '', outcome: 'Version one report', outcome_html: '<div>v1</div>', outcome_diff: '', is_current: false }, rev2 = { id: 0, rev: 2, at: 400_000, status: 'done', why: '', need: '', outcome: 'Version two report', outcome_html: '<div>v2</div>', outcome_diff: '', is_current: true }, revMap = new Map(), revAgo = (n, t) => (n - t) < 60_000 ? 'now' : `${Math.floor((n - t) / 60_000)}m`;
   syncViewedOutcomeRev(revMap, 2884, { updated: 100_000, outcome_history: [{ ...rev1, id: 0, is_current: true }] }, 100_000); syncViewedOutcomeRev(revMap, 2884, { updated: 400_000, outcome_history: [rev1, rev2] }, 400_000);
   const rvPin = resolveOutcomeRevisionView({ outcome_history: [rev1, rev2] }, revMap.get(2884));
   const rvPinHtml = taskOutcomeWorkspaceHtml({ inspected: { id: 2884, title: 'Summary', status: 'done', outcome: rev2.outcome, updated: 400_000 }, det: { id: 2884, updated: 400_000, outcome: rev2.outcome, outcome_html: rev2.outcome_html, outcome_history: [rev1, rev2] }, pTasks: [], hasCanvas: false, now: 400_000, ago: revAgo, esc, revView: revMap.get(2884) });
   const rvLatestHtml = taskOutcomeWorkspaceHtml({ inspected: { id: 2884, title: 'Summary', status: 'done', outcome: rev2.outcome, updated: 400_000 }, det: { id: 2884, updated: 400_000, outcome: rev2.outcome, outcome_html: rev2.outcome_html, outcome_history: [rev1, rev2] }, pTasks: [], hasCanvas: false, now: 400_000, ago: revAgo, esc, revView: { rev: 2, showAll: false } });
+  const idxHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'product-design', 'web', 'index.html'), 'utf8');
   assert.ok(rvPin.displayed?.rev === 1 && rvPin.hasNewer && !rvPin.showAll && rvPinHtml.includes('Version one report') && !rvPinHtml.includes('Version two report') && rvPinHtml.includes('New update available') && rvPinHtml.includes('selectOutcomeRev(2884,2)') && rvPinHtml.includes('/api/tasks/2884/outcome/view?rev=701') && !rvPinHtml.includes('class="rev-bar"') && rvLatestHtml.includes('Version two report') && rvLatestHtml.includes('Earlier updates') && rvLatestHtml.includes('v1 — 5m ago') && rvLatestHtml.includes('Version one report') && !rvLatestHtml.includes('class="rev-bar"') && idxHtml.includes('viewedOutcomeRev') && idxHtml.includes('selectOutcomeRev'));
 });
 

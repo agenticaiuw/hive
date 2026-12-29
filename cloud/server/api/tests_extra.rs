@@ -29,27 +29,23 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let call = |m: &str, p: &str, body: Value| { let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() }; let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1")); (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null)) };
     let (s_a, v_a) = call("POST", "/api/tasks", json!({"title":"Draft release notes","mode":"external","agent":"antigravity:g1","project":"demo-graph","estimated_mins":10}));
-    let (tid_a, (s_b, v_b)) = (v_a["id"].as_i64().unwrap(), call("POST", "/api/tasks", json!({"title":"Review release notes","assignee":"owner","estimated_mins":20,"due_at":"2026-12-28T17:00:00Z","depends_on":[v_a["id"]],"project":"demo-graph"})));
+    let tid_a = v_a["id"].as_i64().unwrap();
+    // Personal assignee='owner' tasks are retired and rejected; /api/owner-tasks returns 404.
+    assert_eq!(call("POST", "/api/tasks", json!({"title":"Review release notes","assignee":"owner","project":"demo-graph"})).0, 400);
+    assert_eq!(call("GET", "/api/owner-tasks", Value::Null).0, 404);
+    let (s_b, v_b) = call("POST", "/api/tasks", json!({"title":"Verify release notes","assignee":"agent","estimated_mins":20,"due_at":"2026-12-28T17:00:00Z","depends_on":[tid_a],"project":"demo-graph"}));
     let (tid_b, (s_c, v_c)) = (v_b["id"].as_i64().unwrap(), call("POST", "/api/tasks", json!({"title":"Publish release","assignee":"agent","depends_on":[v_b["id"]],"project":"demo-graph"})));
     let tid_c = v_c["id"].as_i64().unwrap();
     assert_eq!((s_a, s_b, s_c), (200, 200, 200));
     let b0 = hive.db.get("select status, assignee, agent_id, estimated_mins, due_at, started_at from tasks where id=?", args!(tid_b)).unwrap();
-    assert_eq!((s(&b0["status"]), s(&b0["assignee"]), b0["agent_id"].is_null(), b0["estimated_mins"].as_i64(), b0["due_at"].as_i64().unwrap_or(0) > 0, b0["started_at"].as_i64()), ("waiting_on".into(), "owner".into(), true, Some(20), true, Some(0)));
+    assert_eq!((s(&b0["status"]), s(&b0["assignee"]), b0["agent_id"].is_null(), b0["estimated_mins"].as_i64(), b0["due_at"].as_i64().unwrap_or(0) > 0, b0["started_at"].as_i64()), ("waiting_on".into(), "agent".into(), true, Some(20), true, Some(0)));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_c)).unwrap()["status"]), "waiting_on");
-    let ot0 = call("GET", "/api/owner-tasks", Value::Null).1["tasks"].as_array().unwrap().clone();
-    let ot0_b = ot0.iter().find(|t| t["id"] == tid_b).unwrap();
-    assert_eq!((&ot0_b["unblocked"], &ot0_b["estimated_mins"], &ot0_b["depends_on"], &ot0_b["project"], &ot0_b["has_view"]), (&json!(false), &json!(20), &json!([tid_a]), &json!("demo-graph"), &json!(false)));
     assert_eq!(call("POST", &format!("/api/tasks/{tid_a}/end"), json!({"done":true,"outcome":"Draft complete"})).0, 200);
     let a_done = hive.db.get("select status, started_at, completed_at from tasks where id=?", args!(tid_a)).unwrap();
     assert!(s(&a_done["status"]) == "done" && a_done["started_at"].as_i64().unwrap_or(0) > 0 && a_done["completed_at"].as_i64().unwrap_or(0) > 0);
-    hive.tick();
-    let b1 = hive.db.get("select status, agent_id from tasks where id=?", args!(tid_b)).unwrap();
-    assert_eq!((s(&b1["status"]), b1["agent_id"].is_null()), ("open".into(), true));
-    let ot1_b = call("GET", "/api/owner-tasks", Value::Null).1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid_b).unwrap().clone();
-    assert_eq!((&ot1_b["status"], &ot1_b["unblocked"], &ot1_b["estimated_mins"]), (&json!("open"), &json!(true), &json!(20)));
     let st_b = call("GET", "/api/state", Value::Null).1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid_b).unwrap().clone();
     let out_b = call("GET", &format!("/api/tasks/{tid_b}/outcome"), Value::Null).1;
-    assert_eq!((&st_b["assignee"], st_b["due_at"].as_i64().unwrap_or(0) > 0, &out_b["assignee"], out_b["due_at"].as_i64().unwrap_or(0) > 0), (&json!("owner"), true, &json!("owner"), true));
+    assert_eq!((&st_b["assignee"], st_b["due_at"].as_i64().unwrap_or(0) > 0, &out_b["assignee"], out_b["due_at"].as_i64().unwrap_or(0) > 0), (&json!("agent"), true, &json!("agent"), true));
     let (sc_b, comp_b) = call("POST", &format!("/api/tasks/{tid_b}/complete"), json!({"outcome":"Approved release notes"}));
     assert_eq!((sc_b, &comp_b["ok"], &comp_b["id"], &comp_b["unblocked"]), (200, &json!(true), &json!(tid_b), &json!([tid_c])));
     let b2 = hive.db.get("select status, completed_at, reviewed_at from tasks where id=?", args!(tid_b)).unwrap();
@@ -59,12 +55,11 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Timing','working',1,1)", &[]);
     let root = hive.add_task(0, &json!({"title":"Timing Root","mode":"direct"}));
     hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
-    let ck_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Human check","quote":"Human check","assignee":"owner","estimated_mins":15},{"title":"Follow-up step","quote":"Follow-up step","after":0}]}), aid, root).unwrap())).unwrap();
+    let ck_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Verification check","quote":"Verification check","estimated_mins":15},{"title":"Follow-up step","quote":"Follow-up step","after":0}]}), aid, root).unwrap())).unwrap();
     let (ck_o, ck_a) = (ck_add["tasks"][0]["id"].as_i64().unwrap(), ck_add["tasks"][1]["id"].as_i64().unwrap());
-    assert_eq!((&ck_add["tasks"][0]["status"], hive.db.get("select started_at from tasks where id=?", args!(ck_o)).unwrap()["started_at"].as_i64()), (&json!("open"), Some(0)));
     let started_v: Value = serde_json::from_str(&s(&hive.tool_inner("start_tasks", &json!({"task":ck_o,"estimated_mins":25}), aid, root).unwrap())).unwrap();
     assert!(started_v["started"][0]["started_at"].as_i64().unwrap_or(0) > 0 && started_v["started"][0]["estimated_mins"] == 25);
-    let _ = hive.tool_inner("end_tasks", &json!({"task":ck_o,"done":true,"outcome":"Verified by owner"}), aid, root).unwrap();
+    let _ = hive.tool_inner("end_tasks", &json!({"task":ck_o,"done":true,"outcome":"Verified"}), aid, root).unwrap();
     let ck_done = hive.db.get("select started_at, completed_at from tasks where id=?", args!(ck_o)).unwrap();
     assert!(ck_done["started_at"].as_i64().unwrap_or(0) > 0 && ck_done["completed_at"].as_i64().unwrap_or(0) > 0 && s(&hive.db.get("select status from tasks where id=?", args!(ck_a)).unwrap()["status"]) == "open");
     ops::save_app(&hive, &json!({"slug":"clip-editor","title":"Clip Editor","description":"Trim video and edit audio clips","tags":["video","audio","trim"],"html":"<main>Clip</main>"})).unwrap();
@@ -495,11 +490,12 @@ fn subagent_resume_succeeds_across_paused_errored_quota_stale_working_and_missin
     assert_eq!((s(&r3["status"]).as_str(), r3["needs_is_error"].as_i64()), ("working", Some(0)));
     assert!(r3["agent_id"].as_i64().unwrap_or(0) > 0 && r3["agent_id"].as_i64() != Some(999999));
 
-    // 4. Explicit /retry on a done/error/open subagent also succeeds cleanly with 200.
+    // 4. Legacy /retry route returns 404; /resume with retry=true on a done subagent succeeds cleanly with 200.
     let a4 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','subagent','Sub Done','done',1,1)", &[]);
     let t4 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,provider,model,effort,agent_id,mode,at,updated) values(0,'hive','Sub Done','q','[\"vm\"]','done','antigravity','gemini-helium','low',?,'direct',1,1)", args!(a4));
     hive.db.run("update agents set task_id=? where id=?", args!(t4, a4));
-    let (st4, v4) = call("POST", &format!("/api/tasks/{t4}/retry"), json!({}));
+    assert_eq!(call("POST", &format!("/api/tasks/{t4}/retry"), json!({})).0, 404);
+    let (st4, v4) = call("POST", &format!("/api/tasks/{t4}/resume"), json!({"retry": true}));
     assert_eq!((st4, v4["ok"].as_bool()), (200, Some(true)));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t4)).unwrap()["status"]), "working");
 
@@ -799,8 +795,9 @@ fn state_dashboard_slims_payload_while_preserving_compat_fields_and_exact_done_c
     assert!(s(&wrow["context_inject"]["note"]).chars().count() <= 161 && ["blocked_by", "depends_on_ids", "depends_on_titles", "dropped_prereq_titles", "depends_on_json"].iter().all(|k| wrow.get(*k).is_none()));
     let cm_d = dash["always_on_agents"].as_array().unwrap().iter().find(|a| a["id"] == "consolidation_manager").unwrap();
     assert!(["live_overruns", "friction_themes", "workflow_preferences", "adaptation_scorecard", "spare_quota_suggestions"].iter().all(|k| cm_d.get(*k).is_none()) && cm_d["history"][0].get("changes").is_none() && cm_d["history"][0].get("summary_text").is_some());
-    let cm_f = get("/api/knowledge/health", &[])["always_on_agents"].as_array().unwrap().iter().find(|a| a["id"] == "consolidation_manager").unwrap().clone();
-    assert!(["live_overruns", "friction_themes", "workflow_preferences", "adaptation_scorecard", "spare_quota_suggestions"].iter().all(|k| cm_f.get(*k).is_some()) && cm_f["history"][0].get("changes").is_some());
+    let health = get("/api/knowledge/health", &[]);
+    let cm_f = health["always_on_agents"].as_array().unwrap().iter().find(|a| a["id"] == "consolidation_manager").unwrap().clone();
+    assert!(["live_overruns", "friction_themes", "workflow_preferences", "adaptation_scorecard"].iter().all(|k| cm_f.get(*k).is_some()) && health.get("spare_quota_suggestions").is_some() && cm_f["history"][0].get("changes").is_some());
     std::fs::remove_dir_all(state_dir).ok();
 }
 

@@ -95,7 +95,7 @@ struct HomeComposer: View {
         let composed = parsed.text, dk = f.isEmpty ? "chat:new" : "folder:\(f)", maxIdBefore = s.tasks.map(\.id).max() ?? 0
         s.selectedChat = nil; s.direct = true; s.attachedPath = f; s.runTarget = f.isEmpty ? "all" : "local"; s.selectedProject = slug
         let extraKeys = dk != "chat:new" ? ["chat:new"] : []
-        let sendId = s.beginOptimisticSend(draftKey: dk, extraDraftKeys: extraKeys, raw: raw, draftFiles: batch, text: composed, uploadFiles: uploadFiles, taskId: nil, projectSlug: slug, folder: f, forceNewSession: !f.isEmpty)
+        let sendId = s.beginOptimisticSend(draftKey: dk, extraDraftKeys: extraKeys, raw: raw, draftFiles: batch, text: composed, uploadFiles: uploadFiles, taskId: nil, projectSlug: slug, folder: f, forceNewSession: true)
         folder = ""; focused = false; imeMarked = false
         let tempId = Self.beginOptimisticSession(in: s, text: composed, files: uploadFiles, folder: f, project: slug)
         Task {
@@ -340,8 +340,6 @@ struct AppsPage: View {
                 Spacer()
                 if tab == 1 {
                     FilterField(prompt: "Search apps & extensions…", text: $query).frame(width: 240)
-                } else if s.settingsTab == "knowledge" {
-                    KnowledgeSettingsSection(s: s)
                 } else {
                     Button("+ New Mac App") { genStatus = ""; genError = false; showGenMacApp = true }.buttonStyle(Pill())
                 }
@@ -488,13 +486,15 @@ struct DevicesPage: View {
     @State private var voice = IdeStore.shared.voiceSettings; @State private var savingVoice = false; @State private var revealPair = false; @State private var showChanges = false; @State private var showPairQr = false
     @State private var showAddLogin = false; @State private var credQuery = ""; @State private var loginSite = ""; @State private var loginUser = ""; @State private var loginPass = ""
     @State private var savingLogin = false; @State private var showMacPw = false; @State private var macPw = ""
-    private func navRow(_ sym: String, _ title: String, _ detail: String, badge: String = "", action: @escaping () -> Void) -> some View {
+    private func navRow(_ sym: String, _ title: String, _ detail: String = "", badge: String = "", action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: sym).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
-                    Text(detail).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
+                    if !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(detail).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
+                    }
                 }
                 Spacer()
                 if !badge.isEmpty { Tag(text: badge) }
@@ -514,12 +514,14 @@ struct DevicesPage: View {
         let k = kind.lowercased()
         return k.contains("phone") || k.contains("android") ? "iphone" : k.contains("browser") ? "globe" : k.contains("vm") || k.contains("server") ? "server.rack" : k.contains("win") ? "pc" : k.contains("wear") ? "applewatch" : "laptopcomputer"
     }
-    private func devRow<A: View>(_ sym: String, _ title: String, _ detail: String, monoDetail: Bool = false, @ViewBuilder actions: () -> A) -> some View {
+    private func devRow<A: View>(_ sym: String, _ title: String, _ detail: String = "", monoDetail: Bool = false, @ViewBuilder actions: () -> A) -> some View {
         HStack(spacing: 12) {
             Image(systemName: sym).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(Ink.bodyFont(.medium))
-                Text(detail).font(monoDetail ? mono(12) : Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(monoDetail ? 1 : 3).truncationMode(.middle)
+                if !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(detail).font(monoDetail ? mono(12) : Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(monoDetail ? 1 : 2).truncationMode(.middle)
+                }
             }
             Spacer()
             actions()
@@ -539,7 +541,7 @@ struct DevicesPage: View {
             VStack(alignment: .leading, spacing: 3) {
                 ForEach(Self.tabs, id: \.0) { id, label, sym in
                     let on = s.settingsTab == id
-                    Button { s.settingsTab = id } label: {
+                    Button { s.settingsTab = id; s.settingsOverlay = nil; showPairQr = false } label: {
                         HStack(spacing: 9) {
                             Image(systemName: sym).font(.system(size: 13.5)).foregroundStyle(on ? Ink.honey : Ink.muted).frame(width: 18)
                             Text(label).font(Ink.bodyFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted).lineLimit(1)
@@ -552,12 +554,34 @@ struct DevicesPage: View {
                 Spacer()
             }.padding(12).frame(width: 232).background(Ink.bg)
             Rectangle().fill(Ink.line).frame(width: 1)
+            if let ov = s.settingsOverlay {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Button { s.settingsOverlay = nil } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "chevron.left").font(.system(size: 11.5, weight: .semibold))
+                                Text("Back").font(Ink.metaFont(.medium))
+                            }.foregroundStyle(Ink.muted).padding(.horizontal, 9).frame(height: 28)
+                                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
+                        }.buttonStyle(HandPlain()).handCursor()
+                        Text(ov.title).font(Ink.subheadFont).foregroundStyle(Ink.text).textSelection(.enabled)
+                        Spacer()
+                    }.padding(.horizontal, 16).padding(.vertical, 10).background(Ink.card)
+                    Hair()
+                    if ov == .autopilot {
+                        AutopilotOverlayContent(s: s)
+                    } else {
+                        EmbeddedSingleKBView(tab: ov.rawValue, version: s.kbViewRev)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
+            } else {
             PageColumn(maxWidth: 780) {
                 if s.settingsTab == "general" {
                     SectionLabel(text: "Agent Autonomy").padding(.leading, -6)
                     Card {
                         let m = s.autonomyMode
-                        let desc = m == "autopilot" ? "Auto-allows Mac auth, Calendar/Reminders delete, rename, non-force git push & Hive.app relaunch. Outbound sends, payments & destructive deletes always ask." : (m == "high" ? "Auto-allows Mac auth, Calendar/Reminders delete, session rename & non-force git push. Outbound sends, payments & Hive.app restart ask first." : "Safe default — asks before Mac auth, deletes, renames, git push, Hive.app restarts & all outbound/destructive actions.")
+                        let desc = m == "autopilot" ? "Auto-allows routine Mac & git actions; outbound & destructive actions ask." : (m == "high" ? "Auto-allows routine actions; outbound sends & app restarts ask." : "Asks before Mac auth, deletes, git push, and outbound sends.")
                         devRow("bolt.shield", "Autonomy level", desc) {
                             HStack(spacing: 4) {
                                 filterPill("Standard", active: m == "standard") { s.setAutonomyMode("standard") }
@@ -570,15 +594,16 @@ struct DevicesPage: View {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(p.label).font(Ink.bodyFont(.medium))
-                                    Text(p.detail).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(2)
+                                    let cleanDetail = p.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !cleanDetail.isEmpty && cleanDetail.caseInsensitiveCompare(p.label) != .orderedSame {
+                                        Text(cleanDetail).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
+                                    }
                                 }
                                 Spacer()
                                 if p.configurable {
                                     Button(p.allowed ? "Auto-allow" : "Ask first") { s.setApprovalPolicy(tool: p.tool, action: p.action, allow: !p.allowed) }
                                         .buttonStyle(Pill(primary: p.allowed)).fixedSize()
-                                } else if s.settingsTab == "knowledge" {
-                    KnowledgeSettingsSection(s: s)
-                } else {
+                                } else {
                                     Tag(text: "Always asks", color: Ink.muted, fill: Ink.hover).fixedSize()
                                 }
                             }.padding(.horizontal, 14).padding(.vertical, 10)
@@ -586,21 +611,18 @@ struct DevicesPage: View {
                     }
                     SectionLabel(text: "Hive App & Updates").padding(.leading, -6)
                     Card {
-                        devRow("arrow.down.circle", "Hive for Mac (\(s.appVersionLabel))", (s.macUpdateAvailable || s.macUpdateInstalling || s.macUpdateNeedsRestart) ? s.macUpdateDetail : "Up to date (install stages updates without restarting; drafts save automatically)") {
+                        let updateSub = IdeStore.settingsUpdateSubtitle(available: s.macUpdateAvailable, installing: s.macUpdateInstalling, needsRestart: s.macUpdateNeedsRestart, detail: s.macUpdateDetail)
+                        devRow("arrow.down.circle", "Hive for Mac (\(s.appVersionLabel))", updateSub) {
                             if s.macUpdateAvailable || s.macUpdateInstalling {
                                 Tag(text: "New version available", color: Ink.honey, fill: Ink.honeyBg); Button(s.macUpdateInstalling ? "Installing…" : "Install Update") { s.installMacApp() }.buttonStyle(Pill(primary: true)).disabled(s.macUpdateInstalling)
                             } else if s.macUpdateNeedsRestart {
                                 Tag(text: "Restart ready", color: Ink.honey, fill: Ink.honeyBg); Button("Restart Hive") { s.restartToApplyMacUpdate() }.buttonStyle(Pill(primary: true))
-                            } else if s.settingsTab == "knowledge" {
-                    KnowledgeSettingsSection(s: s)
-                } else {
+                            } else {
                                 Tag(text: "Up to date", color: Ink.good, fill: Ink.goodBg); Button("Check for Updates") { s.refreshMacUpdateAvailability(announce: true) }.buttonStyle(Pill())
                             }
                         }
                         Hair()
-                        navRow("dot.radiowaves.left.and.right", "Always-On Monitors", "Background monitors, Consolidation Manager & Index My Life", badge: s.alwaysOnAgents.isEmpty ? "" : "\(s.alwaysOnAgents.count)") { s.requestWorkspaceRoute("alwaysOn") }
-                        Hair()
-                        devRow("square.and.arrow.up", "Share & Migrate Hive Setup", "Export PII-scrubbed Apps, rules & theme, or import with automatic migration") {
+                        devRow("square.and.arrow.up", "Share & Migrate Hive Setup") {
                             Button("Export Setup") { s.exportHiveSetup() }.buttonStyle(Pill())
                             Button("Import Setup") { s.importHiveSetup() }.buttonStyle(Pill())
                         }
@@ -628,20 +650,32 @@ struct DevicesPage: View {
                 } else if s.settingsTab == "devices" {
                     SectionLabel(text: "Pair Devices & Cloud Server").padding(.leading, -6)
                     Card {
-                        devRow("link", "Pairing link", s.pairTicket.isEmpty ? "Generating pairing link…" : (revealPair ? s.pairTicket : "https://••••#••••"), monoDetail: true) {
-                            Button("QR Code") { showPairQr = true }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty); Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
+                        devRow("link", "Pairing link", s.pairTicket.isEmpty ? "Generating…" : (revealPair ? s.pairTicket : "https://••••#••••"), monoDetail: true) {
+                            Button(showPairQr ? "Hide QR" : "QR Code") { showPairQr.toggle() }.buttonStyle(Pill(primary: !showPairQr)).disabled(s.pairTicket.isEmpty); Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
                             OverflowMenuButton(help: "Pairing link options") { close in
                                 DarkPopoverRow(title: revealPair ? "Hide link" : "Reveal link", icon: revealPair ? "eye.slash" : "eye", disabled: s.pairTicket.isEmpty) { close(); revealPair.toggle() }
                                 DarkPopoverRow(title: "Generate new code", icon: "arrow.clockwise") { close(); s.loadPairTicket(rotate: true) }
                             }
                         }
+                        if showPairQr && !s.pairTicket.isEmpty {
+                            Hair()
+                            HStack(spacing: 16) {
+                                QrCodeImage(text: s.pairTicket, size: 168)
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("Scan with Hive on iPhone").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
+                                    HStack(spacing: 8) {
+                                        Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill(primary: true))
+                                        Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
+                                    }
+                                }
+                                Spacer()
+                            }.padding(.horizontal, 14).padding(.vertical, 14)
+                        }
                         Hair()
                         if s.vmConnected {
-                            devRow("cloud", "24/7 Cloud VM", "Connected") { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
-                        } else if s.settingsTab == "knowledge" {
-                    KnowledgeSettingsSection(s: s)
-                } else {
-                            devRow("cloud", "24/7 Cloud VM (Free on Oracle)", "Optional always-on server via Cloudflare Edge.") {
+                            devRow("cloud", "24/7 Cloud VM") { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
+                        } else {
+                            devRow("cloud", "24/7 Cloud VM (Free on Oracle)", "Optional always-on server") {
                                 Button("Deploy to Oracle") {
                                     s.copyPairTicket()
                                     if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://hive-releases.pages.dev/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
@@ -660,22 +694,20 @@ struct DevicesPage: View {
                     SectionLabel(text: "Permissions & Browser").padding(.leading, -6)
                     Card {
                         let missing: [(String, String)] = [(!s.tccAx ? ("Accessibility", "Privacy_Accessibility") : nil), (!s.tccScreen ? ("Screen Recording", "Privacy_ScreenCapture") : nil), (!s.tccFda ? ("Full Disk Access", "Privacy_AllFiles") : nil)].compactMap { $0 }
-                        devRow("checkmark.shield", "Mac Permissions", missing.isEmpty ? "Accessibility, Screen Recording & Full Disk Access granted" : "Missing: \(missing.map(\.0).joined(separator: ", "))") {
+                        devRow("checkmark.shield", "Mac Permissions", missing.isEmpty ? "" : "Missing: \(missing.map(\.0).joined(separator: ", "))") {
                             if let first = missing.first {
                                 Tag(text: "\(3 - missing.count)/3", color: Ink.honey, fill: Ink.hover)
                                 Button("Enable \(first.0)") { s.openPrivacyPane(first.1) }.buttonStyle(Pill(primary: true))
-                            } else if s.settingsTab == "knowledge" {
-                    KnowledgeSettingsSection(s: s)
-                } else { Tag(text: "All granted", color: Ink.good, fill: Ink.goodBg) }
+                            } else { Tag(text: "All granted", color: Ink.good, fill: Ink.goodBg) }
                         }
                         Hair()
                         let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.isOnline(now: s.now) && (n.engine == "safari" || (n.engine.isEmpty && n.name.localizedCaseInsensitiveContains("safari"))) }
-                        devRow("safari", "Safari Extension", safariConnected ? "Connected" : "Bundled in Hive — turn on once in Safari Settings.") {
+                        devRow("safari", "Safari Extension", safariConnected ? "" : "Enable once in Safari Settings") {
                             if safariConnected { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
                             else { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill()) }
                         }
                         Hair()
-                        devRow("globe", "Chrome, Edge, or Brave", "Connect another browser on this Mac.") { Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill()) }
+                        devRow("globe", "Chrome, Edge, or Brave") { Button("Set Up Chrome Extension") { s.getChromeExtension() }.buttonStyle(Pill()) }
                     }
                     SectionLabel(text: "Connected Devices").padding(.leading, -6)
                     Card {
@@ -727,7 +759,7 @@ struct DevicesPage: View {
                     SectionLabel(text: "Voice & Dictation").padding(.leading, -6)
                     Card {
                         let localReady = VoiceEngine.shared.localReady, vmReady = voice.vmInstalled == true, ready = localReady || vmReady
-                        let statusText = localReady ? (vmReady ? "Local & Server ready" : "Local ready") : (vmReady ? "Server ready" : "Download local model (~640 MB) for offline dictation")
+                        let statusText = ready ? ((localReady && vmReady) ? "Local & Server" : "") : "~640 MB offline model"
                         let routeControls = HStack(spacing: 6) {
                             if !localReady {
                                 Button(VoiceEngine.shared.phase == .installing ? "Downloading…" : "Download (~640 MB)") { VoiceEngine.shared.installLocal() }
@@ -746,7 +778,7 @@ struct DevicesPage: View {
                             Image(systemName: "mic").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) { Text("On-device voice dictation (NVIDIA Parakeet)").font(Ink.bodyFont(.medium)); Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover) }
-                                Text(statusText).font(Ink.metaFont).foregroundStyle(Ink.faint)
+                                if !statusText.isEmpty { Text(statusText).font(Ink.metaFont).foregroundStyle(Ink.faint) }
                             }
                         }
                         ViewThatFits(in: .horizontal) {
@@ -754,14 +786,14 @@ struct DevicesPage: View {
                             VStack(alignment: .leading, spacing: 10) { voiceInfo; routeControls.padding(.leading, 36) }
                         }.padding(.horizontal, 14).padding(.vertical, 12)
                         Hair()
-                        let wakeDetail = !wake.statusNote.isEmpty ? wake.statusNote : (wake.enabled ? (wake.active ? "Listening on-device for “Hive” — opens Quick Bar automatically" : "Enabled — pauses automatically during fn dictation") : "Say “Hive” hands-free on your Mac to open Quick Bar for quick questions")
+                        let wakeDetail = !wake.statusNote.isEmpty ? wake.statusNote : (wake.enabled ? "" : "Opens Quick Bar hands-free")
                         devRow("waveform", "Wake word “Hive”", wakeDetail) {
                             if wake.enabled { Tag(text: wake.active ? "Listening" : "Paused", color: wake.active ? Ink.good : Ink.muted, fill: wake.active ? Ink.goodBg : Ink.hover) }
                             Button(wake.enabled ? "Turn Off" : "Enable") { wake.setEnabled(!wake.enabled) }.buttonStyle(Pill(primary: !wake.enabled))
                         }
                         Hair()
                         let tts = s.ttsStatus, ttsReady = tts.anyReady
-                        let ttsSub = tts.localInstalled ? (tts.vmInstalled ? "Local & Server ready" : "Local ready") : (tts.vmInstalled ? "Server ready" : "Download Kokoro-82M (~\(tts.sizeMb) MB) for natural read-aloud")
+                        let ttsSub = ttsReady ? ((tts.localInstalled && tts.vmInstalled) ? "Local & Server" : "") : "~\(tts.sizeMb) MB voice model"
                         let ttsControls = HStack(spacing: 6) {
                             if !tts.localInstalled {
                                 Button(s.ttsInstallingLocal ? "Downloading…" : "Download (~\(tts.sizeMb) MB)") { s.installLocalTts() }
@@ -779,7 +811,7 @@ struct DevicesPage: View {
                             Image(systemName: "speaker.wave.2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) { Text("Read aloud voice (Kokoro TTS)").font(Ink.bodyFont(.medium)); Tag(text: ttsReady ? "Ready" : "Not installed", color: ttsReady ? Ink.good : Ink.faint, fill: ttsReady ? Ink.goodBg : Ink.hover) }
-                                Text(ttsSub).font(Ink.metaFont).foregroundStyle(Ink.faint)
+                                if !ttsSub.isEmpty { Text(ttsSub).font(Ink.metaFont).foregroundStyle(Ink.faint) }
                             }
                         }
                         ViewThatFits(in: .horizontal) {
@@ -796,11 +828,11 @@ struct DevicesPage: View {
                     SectionLabel(text: "Agent Rules, Context & Playbooks").padding(.leading, -6)
                     Card {
                         let ruleCount = s.rules.filter { !$0.isExtension }.count
-                        navRow("checklist", "Agent Rules", "Standing instructions and boundaries followed across sessions", badge: ruleCount > 0 ? "\(ruleCount)" : "") { s.settingsOverlay = .rules }
+                        navRow("checklist", "Agent Rules", badge: ruleCount > 0 ? "\(ruleCount)" : "") { s.settingsOverlay = .rules }
                         Hair()
-                        navRow("doc.text", "Context Summary", "Personal & workspace context shared once at session start") { s.settingsOverlay = .brief }
+                        navRow("doc.text", "Context Summary") { s.settingsOverlay = .brief }
                         Hair()
-                        navRow("book.closed", "Site Playbooks", "Verified browser automation recipes and selectors") { s.settingsOverlay = .playbooks }
+                        navRow("book.closed", "Site Playbooks") { s.settingsOverlay = .playbooks }
                     }
                     SectionLabel(text: "Saved Logins & Mac Password").padding(.leading, -6)
                     Card {
@@ -809,9 +841,10 @@ struct DevicesPage: View {
                                 Image(systemName: "key.fill").font(.system(size: 14)).foregroundStyle(s.macPasswordSaved ? Ink.good : Ink.muted).frame(width: 24)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Mac login password").font(Ink.bodyFont(.medium))
-                                    Text(s.macPasswordSaved ? "Saved in macOS Keychain for blind authentication." : "Save in macOS Keychain for blind authentication.").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                                    if !s.macPasswordSaved { Text("Stored in macOS Keychain").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                                 }
                                 Spacer()
+                                if s.macPasswordSaved { Tag(text: "Saved", color: Ink.good, fill: Ink.goodBg) }
                                 Button(showMacPw ? "Cancel" : (s.macPasswordSaved ? "Update" : "Save password")) { showMacPw.toggle(); macPw = "" }.buttonStyle(Pill())
                                 if s.macPasswordSaved {
                                     OverflowMenuButton(help: "Mac password actions") { close in
@@ -833,7 +866,7 @@ struct DevicesPage: View {
                                         Image(systemName: "lock.shield").font(.system(size: 14)).foregroundStyle(Ink.muted).frame(width: 24)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text("Saved website logins").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
-                                            Text(s.credentials.isEmpty ? "Encrypted vault for blind sign-in" : "\(s.credentials.count) saved logins (encrypted; never shown to agents)").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                                            if !s.credentials.isEmpty { Text("\(s.credentials.count) saved").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                                         }
                                         Spacer()
                                         Image(systemName: s.expandSavedLogins ? "chevron.up" : "chevron.down").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint)
@@ -887,37 +920,19 @@ struct DevicesPage: View {
                 } else {
                     SectionLabel(text: "Advanced").padding(.leading, -6)
                     Card {
-                        devRow("wrench.and.screwdriver", "Developer Mode", s.developerMode ? "Shows AI/model/effort controls on Home and internal rule IDs" : "Auto-routes models cleanly; hides raw model pickers on Home") {
+                        devRow("wrench.and.screwdriver", "Developer Mode", s.developerMode ? "Model pickers visible on Home" : "") {
                             Button(s.developerMode ? "Turn Off" : "Enable") { s.setDeveloperMode(!s.developerMode) }.buttonStyle(Pill())
                         }
                         Hair()
-                        navRow("shield.lefthalf.filled", "Autopilot & Device Management (Optional)", "Zero-prompt Mac permissions, silent browser extensions, Santa guardrails & Supervised iOS") { s.settingsOverlay = .autopilot }
+                        navRow("shield.lefthalf.filled", "Autopilot & Device Management (Optional)") { s.settingsOverlay = .autopilot }
                         Hair()
-                        navRow("chart.bar.xaxis", "Archived & Tool Telemetry", "Restore archived memories and inspect feature & tool usage counts") { s.settingsOverlay = .diagnostics }
+                        navRow("chart.bar.xaxis", "Archived & Tool Telemetry") { s.settingsOverlay = .diagnostics }
                     }
                 }
             }
-        }
-        .onAppear { s.refreshMacUpdateAvailability(); s.scanHarnesses(); s.loadChangelog(); s.refreshProviders(); Task { voice = await s.loadVoiceSettings() }; if s.expandSavedLogins { s.settingsTab = "rules" } }
-        .overlay {
-            if showPairQr { QrPairingModal(s: s) { showPairQr = false } } else if let ov = s.settingsOverlay {
-                ModalBackdrop(onDismiss: { s.settingsOverlay = nil }) {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 10) {
-                            Text(ov.title).font(Ink.subheadFont).textSelection(.enabled)
-                            Spacer()
-                            Button("Done") { s.settingsOverlay = nil }.buttonStyle(Pill())
-                        }.padding(.horizontal, 16).padding(.vertical, 10).background(Ink.card)
-                        Hair()
-                        if ov == .autopilot {
-                            AutopilotOverlayContent(s: s)
-                        } else {
-                            EmbeddedSingleKBView(tab: ov.rawValue, version: s.kbViewRev)
-                        }
-                    }.frame(width: 860, height: 600).background(Ink.bg)
-                }
             }
         }
+        .onAppear { s.refreshMacUpdateAvailability(); s.scanHarnesses(); s.loadChangelog(); s.refreshProviders(); Task { voice = await s.loadVoiceSettings() }; if s.expandSavedLogins { s.settingsTab = "rules" } }
     }
 }
 
@@ -1007,7 +1022,9 @@ struct AccountsCard: View {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(p.label).font(Ink.bodyFont(.medium))
-                            Text(p.detail).font(Ink.metaFont).foregroundStyle(Ink.faint)
+                            let det = p.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let dupSignedIn = p.signedIn && ["signed in", "ready", "connected", "default"].contains(det.lowercased())
+                            if !det.isEmpty && !dupSignedIn { Text(det).font(Ink.metaFont).foregroundStyle(Ink.faint) }
                         }
                         Spacer()
                         if p.signedIn {

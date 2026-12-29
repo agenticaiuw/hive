@@ -171,11 +171,6 @@ fn wave3c_spawn_subagent_writes_lock_verify_cmd_split_wip_pools_and_double_gate_
     hive.seed_agy_models(&["gemini-helium-low", "gemini-helium-medium", "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-neon-xhigh"]);
     let ts = now();
 
-    // 1. orchestrator.md aligns with Wave-3B pure non-blocking Lead/Subagent boundaries.
-    assert!(!crate::hive::planner::PLANNER.contains("owning research, direct code work"));
-    assert!(!crate::hive::planner::PLANNER.contains("Handle focused single-track work directly"));
-    assert!(crate::hive::planner::PLANNER.contains("pure non-blocking Lead Coordinator") && crate::hive::planner::PLANNER.contains("<15s"));
-
     let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Build auth and audit docs',?,'direct','')", args!(ts, json!({"folder": repo.to_string_lossy(), "project": "demo"}).to_string()));
     let p_tid = hive.add_task(p_req, &json!({"title": "Lead", "quote": "Build auth and audit docs", "nodes": ["vm"], "provider": "antigravity", "model": "gemini-4-neon", "effort": "high", "status": "working"}));
     let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Lead','working',?,?)", args!(p_tid, ts, ts));

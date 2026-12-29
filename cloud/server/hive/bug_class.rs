@@ -258,9 +258,9 @@ impl Hive {
         let mut scored: Vec<(i64, i64, Value)> = self.db.all("select id, scope, title, data_json, updated from objects where kind='project_lineage' and status not in ('deleted','archived') order by updated desc, id desc limit 60", &[]).into_iter().filter_map(|r| {
             let (id, sc, title, upd, d) = (r["id"].as_i64().unwrap_or(0), s(&r["scope"]), s(&r["title"]), r["updated"].as_i64().unwrap_or(0), serde_json::from_str::<Value>(&s(&r["data_json"])).unwrap_or(Value::Null));
             let sm = (!pl.is_empty() && sc.eq_ignore_ascii_case(&format!("project:{pl}"))) || (!fc.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&fc, v)));
-            if !sm && !sc.eq_ignore_ascii_case("global") { return None; }
+            if !sm { return None; }
             let sibs = Self::merge_str_lists(&[&d["sibling_surfaces"]], 16, 120, false);
-            let mut score = if sm { 80 } else { 30 };
+            let mut score = 80i64;
             if !ctoks.is_empty() { score += (ctoks.intersection(&Self::outcome_content_tokens(&format!("{title} {} {} {}", s(&d["surface"]), s(&d["upstream_generator"]), sibs.join(" ")))).count().min(4) as i64) * 10; }
             let mut it = json!({"id":id,"title":short(&title,100),"scope":sc});
             for (k, cap) in [("surface", 160), ("upstream_generator", 200), ("audit_cmd", 180)] { if !s(&d[k]).trim().is_empty() { it[k] = json!(short(s(&d[k]).trim(), cap)); } }
@@ -284,12 +284,49 @@ impl Hive {
         }
         ops::put_object(self, &pay).map(|v| v.to_string())
     }
+    fn diff_has_regression_guard(diff: &str) -> bool {
+        if diff.trim().is_empty() { return false; }
+        const TEST_SEGS: &[&str] = &["test", "tests", "spec", "__tests__"];
+        let mut in_test_file = false;
+        for line in diff.lines() {
+            if let Some(p) = line.strip_prefix("+++ b/") {
+                let lp = p.trim().to_ascii_lowercase();
+                in_test_file = lp.split(['/', '_', '.', '-']).any(|seg| TEST_SEGS.contains(&seg));
+                continue;
+            }
+            if let Some(added) = (!line.starts_with("+++")).then(|| line.strip_prefix('+').map(str::trim)).flatten() {
+                if added.is_empty() || added.starts_with("//") || added.starts_with('#') { continue; }
+                if in_test_file { return true; }
+                if added.starts_with("#[test]") || added.starts_with("fn test_") || added.starts_with("def test_") || added.starts_with("mod tests") || added.starts_with("it(") || added.starts_with("test(") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    fn resolve_task_diff_for_hardcode_check(&self, agent: i64, caller_agent: i64, tid: i64, item: &Value) -> String {
+        let direct = s(&item["outcome_diff"]);
+        if !direct.trim().is_empty() { return direct; }
+        let folder = self.task_folder(tid);
+        let dir = if !folder.trim().is_empty() && std::path::Path::new(folder.trim()).join(".git").exists() {
+            Some(std::path::PathBuf::from(folder.trim()))
+        } else {
+            None
+        };
+        let Some(cwd) = dir else { return String::new() };
+        let ev = self.current_evidence(agent);
+        let base_ref = ev.base_head.or_else(|| (caller_agent > 0 && caller_agent != agent).then(|| self.current_evidence(caller_agent).base_head).flatten()).unwrap_or_else(|| "HEAD".into());
+        std::process::Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", "--unified=0", &base_ref, "--"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    }
     pub(crate) fn maybe_log_hardcode_hint(&self, agent: i64, task: i64, task_row: &Value, cwd: &std::path::Path, base_ref: &str) {
         if hive_protocol::rules::verifiers::detect_single_instance_defect(&s(&task_row["title"]), &s(&task_row["quote"])).is_none() { return; }
         let ev = self.current_evidence(agent);
         if self.db.all("select updated, data_json from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc limit 20", &[]).into_iter().any(|r| (ev.turn_started_at > 0 && r["updated"].as_i64().unwrap_or(0) >= ev.turn_started_at) || serde_json::from_str::<Value>(&s(&r["data_json"])).ok().and_then(|d| d["_origin"]["task_id"].as_i64()) == Some(task)) { return; }
         let diff = std::process::Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", "--unified=0", base_ref, "--"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        if let Some(hint) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&diff) { self.log(agent, task, 0, "hint", &hint); }
+        if let Some(hint) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&diff) {
+            let who = if Self::diff_has_regression_guard(&diff) { "hint" } else { "warning" };
+            self.log(agent, task, 0, who, &hint);
+        }
     }
     pub(crate) fn collect_writes_rationale(&self, agent: i64, root_task: i64, proj: &str, folder: &str, paths: &[String]) -> Vec<String> {
         let dir = if !folder.trim().is_empty() && std::path::Path::new(folder.trim()).is_dir() {
@@ -335,6 +372,102 @@ impl Hive {
         }
         self.collect_writes_rationale(agent, root_task, &proj, &folder, &paths)
     }
+    fn scope_explicitly_matches_project(sc: &str, proj: &str, folder: &str) -> bool {
+        let (pl, fc) = (proj.trim().to_ascii_lowercase(), crate::db::canonical_folder(folder));
+        (!pl.is_empty() && sc.eq_ignore_ascii_case(&format!("project:{pl}")))
+            || (!fc.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&fc, v) || (!pl.is_empty() && hive_protocol::infer_project(v).eq_ignore_ascii_case(&pl))))
+    }
+    /// Strict domain-gated bug-class + immune selection for `start_tasks` & `spawn_subagent`:
+    /// never dumps unrelated cross-project `scope='global'` bug classes or unverified global `immune_guards`.
+    /// Caps combined output to `<= max_items` (2) and `<= max_bytes` (1200 bytes).
+    pub(crate) fn strict_domain_bug_classes_and_immune(
+        &self,
+        proj: &str,
+        folder: &str,
+        paths: &[String],
+        ctx: &[String],
+        root_task: i64,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        let raw_bcs = self.matching_bug_classes_for_paths(proj, folder, paths, ctx, 8);
+        let mut kept_bcs: Vec<Value> = Vec::new();
+        let mut kept_bc_ids: HashSet<i64> = HashSet::new();
+        let mut used_bytes = 0usize;
+        for bc in raw_bcs {
+            if kept_bcs.len() >= max_items { break; }
+            let sc = s(&bc["scope"]);
+            let has_path = bc["matched_paths"].as_array().is_some_and(|a| !a.is_empty());
+            let has_proj_hit = bc["matched_in_project"].as_array().is_some_and(|a| !a.is_empty());
+            let exact_scope = Self::scope_explicitly_matches_project(&sc, proj, folder);
+            if !has_path && !has_proj_hit && !exact_scope { continue; }
+            let mut compact = json!({
+                "id": bc["id"],
+                "title": short(&s(&bc["title"]), 80),
+                "scope": sc,
+                "invariant": short(&s(&bc["invariant"]), 160),
+            });
+            if !s(&bc["prevention_guard"]).trim().is_empty() { compact["prevention_guard"] = json!(short(&s(&bc["prevention_guard"]), 120)); }
+            if has_proj_hit { compact["matched_in_project"] = json!(bc["matched_in_project"].as_array().unwrap().iter().take(3).cloned().collect::<Vec<_>>()); }
+            if has_path { compact["matched_paths"] = json!(bc["matched_paths"].as_array().unwrap().iter().take(3).cloned().collect::<Vec<_>>()); }
+            let item_bytes = compact.to_string().len();
+            if used_bytes + item_bytes > max_bytes && !kept_bcs.is_empty() { break; }
+            if used_bytes + item_bytes > max_bytes { continue; }
+            used_bytes += item_bytes;
+            if let Some(id) = bc["id"].as_i64().filter(|&n| n > 0) { kept_bc_ids.insert(id); }
+            kept_bcs.push(compact);
+        }
+        let norm_paths: Vec<String> = paths.iter().map(|p| hive_protocol::normalize_rel_path(p)).filter(|p| !p.is_empty()).collect();
+        let (raw_metas, raw_guards) = crate::db::immune::matching_immune_context(self, proj, folder, paths, ctx, "native", root_task, 4);
+        let mut kept_guards: Vec<Value> = Vec::new();
+        let mut linked_meta_ids: HashSet<i64> = HashSet::new();
+        for g in raw_guards {
+            if kept_guards.len() >= max_items { break; }
+            let verified_blocking = s(&g["stage"]) == "blocking"
+                && g["fp_count"].as_i64().unwrap_or(0) == 0
+                && g["verified_clean_repos"].as_i64().unwrap_or(0) >= 1;
+            if !verified_blocking { continue; }
+            let sc = s(&g["scope"]);
+            let pg = s(&g["path_glob"]);
+            let exact_scope = Self::scope_explicitly_matches_project(&sc, proj, folder);
+            let literal_path = !norm_paths.is_empty() && !pg.trim().is_empty() && pg.trim() != "*"
+                && norm_paths.iter().any(|p| hive_protocol::rules::glob_matches(&pg, p));
+            if !exact_scope && !literal_path { continue; }
+            let compact = json!({
+                "id": g["id"],
+                "title": short(&s(&g["title"]), 72),
+                "stage": g["stage"],
+                "scope": sc,
+                "fix_hint": short(&s(&g["fix_hint"]), 120),
+            });
+            let item_bytes = compact.to_string().len();
+            if used_bytes + item_bytes > max_bytes { break; }
+            used_bytes += item_bytes;
+            if let Some(mid) = g["meta_class_id"].as_i64().filter(|&n| n > 0) { linked_meta_ids.insert(mid); }
+            kept_guards.push(compact);
+        }
+        for &bid in &kept_bc_ids {
+            if let Some(mid) = self.db.get("select meta_class_id from bug_class_links where bug_class_id=? and meta_class_id>0", args!(bid)).and_then(|r| r["meta_class_id"].as_i64()) {
+                linked_meta_ids.insert(mid);
+            }
+        }
+        let mut kept_metas: Vec<Value> = Vec::new();
+        for m in raw_metas {
+            if kept_metas.len() >= max_items { break; }
+            let mid = m["id"].as_i64().unwrap_or(0);
+            if mid <= 0 || !linked_meta_ids.contains(&mid) { continue; }
+            let compact = json!({
+                "id": mid,
+                "title": short(&s(&m["title"]), 72),
+                "root_invariant": short(&s(&m["root_invariant"]), 140),
+            });
+            let item_bytes = compact.to_string().len();
+            if used_bytes + item_bytes > max_bytes { break; }
+            used_bytes += item_bytes;
+            kept_metas.push(compact);
+        }
+        (kept_bcs, kept_metas, kept_guards)
+    }
     pub(crate) fn attach_bug_classes_to_start_tasks(&self, agent: i64, root_task: i64, resp: &mut Value) {
         let Some(arr) = resp["started"].as_array() else { return };
         let started_ids: Vec<i64> = arr.iter().filter_map(|x| x["id"].as_i64()).filter(|&i| i > 0).collect();
@@ -356,9 +489,8 @@ impl Hive {
                 }
             }
         }
-        let bc = self.matching_bug_classes_for_paths(&proj, &folder, &all_paths, &ctx, 5);
+        let (bc, imm_metas, imm_guards) = self.strict_domain_bug_classes_and_immune(&proj, &folder, &all_paths, &ctx, root_task, 2, 1200);
         if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
-        let (imm_metas, imm_guards) = crate::db::immune::matching_immune_context(self, &proj, &folder, &all_paths, &ctx, "native", root_task, 4);
         if !imm_metas.is_empty() { resp["immune_meta_classes"] = json!(imm_metas); }
         if !imm_guards.is_empty() { resp["immune_guards"] = json!(imm_guards); }
         let rats = self.collect_writes_rationale(agent, root_task, &proj, &folder, &writes);
@@ -393,13 +525,32 @@ impl Hive {
             let raw_cat = pick(ncat(&s(&spec["category"])), ncat(&s(&prev_data["category"])));
             let eff_cat = if !raw_cat.is_empty() { raw_cat } else if !eff_up.is_empty() { "upstream_generator".into() } else if !eff_pat.is_empty() { "code_pattern".into() } else { String::new() };
             let merged = json!({"invariant": if inv.len() >= s(&prev_data["invariant"]).len() { inv } else { s(&prev_data["invariant"]) }, "category": eff_cat, "detection_pattern": eff_pat, "upstream_source": eff_up, "population_audit_cmd": eff_pop, "prevention_guard": eff_guard});
-            return Self::validate_bug_class_completeness(&merged, &eff_cmd);
+            Self::validate_bug_class_completeness(&merged, &eff_cmd)?;
+            if touched && !preserve_existing {
+                let eff_diff = self.resolve_task_diff_for_hardcode_check(agent, caller_agent, tid, item);
+                if let Some(hc_msg) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
+                    let quote = { let q = s(&row["quote"]); if !q.is_empty() { q } else { self.db.get("select coalesce(quote,'') as q from tasks where id=?", args!(tid)).map(|r| s(&r["q"])).unwrap_or_default() } };
+                    let has_sweep = !Self::merge_str_lists(&[&prev_data["sibling_sweep"], &spec["sibling_sweep"]], 24, 180, false).is_empty()
+                        && (!eff_guard.is_empty() || !eff_cmd.is_empty());
+                    if Self::is_bug_fix_task_classification(&s(&row["title"]), &quote, out, item) && !has_sweep && !Self::diff_has_regression_guard(&eff_diff) {
+                        return Err(format!("Single-item hardcode gate: {hc_msg} Sweep sibling occurrences (record non-empty `bug_class.sibling_sweep` + `prevention_guard`) and/or add a regression test in the diff — or explain why a one-off override is genuinely required via `not_a_bug_class_reason`."));
+                    }
+                }
+            }
+            return Ok(());
         }
         if !raw_no_bc.trim().is_empty() {
             Self::validate_not_a_bug_class_reason(&raw_no_bc)?;
             return Ok(());
         }
         if !touched || preserve_existing { return Ok(()); }
+        let quote = { let q = s(&row["quote"]); if !q.is_empty() { q } else { self.db.get("select coalesce(quote,'') as q from tasks where id=?", args!(tid)).map(|r| s(&r["q"])).unwrap_or_default() } };
+        let eff_diff = self.resolve_task_diff_for_hardcode_check(agent, caller_agent, tid, item);
+        if let Some(hc_msg) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
+            if Self::is_bug_fix_task_classification(&s(&row["title"]), &quote, out, item) && !Self::diff_has_regression_guard(&eff_diff) {
+                return Err(format!("Bug-fix generalization gate (Single-item hardcode gate): {hc_msg} Sweep sibling occurrences (provide `bug_class` with `sibling_sweep` + `prevention_guard`) and/or add a regression test in the diff — or pass a concrete `not_a_bug_class_reason` if genuinely one-off."));
+            }
+        }
         let turn_start = caller_ev.as_ref().map(|ce| ce.turn_started_at).filter(|&t| t > 0).unwrap_or(ev.turn_started_at);
         let already_recorded = self.db.all("select updated, data_json from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc limit 40", &[]).into_iter().any(|r| {
             (turn_start > 0 && r["updated"].as_i64().unwrap_or(0) >= turn_start) || {
@@ -408,7 +559,6 @@ impl Hive {
             }
         });
         if already_recorded { return Ok(()); }
-        let quote = { let q = s(&row["quote"]); if !q.is_empty() { q } else { self.db.get("select coalesce(quote,'') as q from tasks where id=?", args!(tid)).map(|r| s(&r["q"])).unwrap_or_default() } };
         if Self::is_bug_fix_task_classification(&s(&row["title"]), &quote, out, item) {
             return Err(format!(
                 "Bug-fix generalization gate: closing bug-fix task \"{}\" with code edits requires a non-trivial `bug_class` payload (`title`, `invariant`, `category`, `detection_pattern` or `population_audit_cmd`, and `prevention_guard`) so Hive sweeps siblings and guards future agents — or pass a concrete `not_a_bug_class_reason` (>= 12 chars, >= 3 words) if genuinely one-off/environmental.",
@@ -424,6 +574,14 @@ impl Hive {
         let raw_no_bc = s(&item["not_a_bug_class_reason"]);
         if !has_bc && raw_no_bc.trim().is_empty() && !touched { return Ok(()); }
         let ((proj, folder), quote) = (self.task_project_and_folder(tid), { let q = s(&row["quote"]); if !q.is_empty() { q } else { self.db.get("select coalesce(quote,'') as q from tasks where id=?", args!(tid)).map(|r| s(&r["q"])).unwrap_or_default() } });
+        if touched && entry["kept_outcome"] != true {
+            let eff_diff = self.resolve_task_diff_for_hardcode_check(agent, caller_agent, tid, item);
+            if let Some(h) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
+                entry["generalization_warning"] = json!(h);
+                entry["generalization_hint"] = json!(h);
+                self.log(agent, tid, 0, "warning", &h);
+            }
+        }
         if has_bc {
             let saved = self.upsert_bug_class(&item["bug_class"], &proj, &folder, tid, "end_tasks.bug_class", true)?;
             let mut bc = json!({"id":saved["id"],"scope":saved["scope"],"deduplicated":saved["deduplicated"]});

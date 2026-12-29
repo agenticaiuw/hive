@@ -8,6 +8,8 @@ for f in \
     automation/desktop/sidebar_state.test.sh \
     automation/desktop/mac/ApprovalsHUD.swift \
     automation/desktop/mac/FileViewer.swift \
+    automation/desktop/mac/InlineDiffView.swift \
+    automation/desktop/mac/VoiceChunker.swift \
     automation/desktop/mac/VoiceEngine.swift \
     automation/desktop/mac/Workspace.swift; do
     loc=$(wc -l < "$f" | tr -d ' ')
@@ -33,6 +35,10 @@ grep -qF 'deadMicWatchdogDecision(' automation/desktop/mac/VoiceEngine.swift
 grep -qF 'currentInputDeviceInfo()' automation/desktop/mac/VoiceEngine.swift
 grep -qF 'deadMicNotice(' automation/desktop/mac/VoiceEngine.swift
 grep -qF 'playDeadMicAlert()' automation/desktop/mac/VoiceEngine.swift
+grep -qF 'enum VoiceChunker' automation/desktop/mac/VoiceChunker.swift
+grep -qF 'func planChunks(' automation/desktop/mac/VoiceChunker.swift
+grep -qF 'func stitchTranscripts(' automation/desktop/mac/VoiceChunker.swift
+grep -qF 'transcribingProgress' automation/desktop/mac/VoiceEngine.swift
 
 if [ "$(uname -s)" != "Darwin" ]; then
     echo "PASS: static media/audio guards (skipped Darwin-only swiftc harness on $(uname -s))"
@@ -119,7 +125,120 @@ struct MediaAudioTests {
         Task { await ve.transcribeFileForControl(speechWav, destination: .composer) { _, _ in ("", true) }; doneFail = true }
         while !doneFail && Date() < Date().addingTimeInterval(1.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         precondition(ve.phase == .retry(speechWav, .composer) && FileManager.default.fileExists(atPath: speechWav.path), "Non-zero >0.6s recording must NEVER be discarded on transcription failure")
-        print("PASS: media_audio.test.sh (first-play audio readiness + silent-mic recovery)")
+        // Long-recording (>5 min & 30-min) deterministic synthetic PCM WAV chunk-and-stitch test (25–45s chunks)
+        let sr = 16_000, totalSecs = 360, totalSamples = sr * totalSecs
+        let valleySecs = [33, 68, 103, 138, 173, 208, 243, 278, 313, 348]
+        var oneSecSpeech = [Int16](repeating: 0, count: sr)
+        for j in 0..<sr { oneSecSpeech[j] = Int16(sin(Double(j) * 0.11) * 2600.0) }
+        var longPcm = [Int16](repeating: 0, count: totalSamples)
+        for sIdx in 0..<totalSecs where !valleySecs.contains(sIdx) {
+            longPcm.replaceSubrange((sIdx * sr)..<((sIdx + 1) * sr), with: oneSecSpeech)
+        }
+        let longWav = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hive-long-6m-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: longWav) }
+        precondition((try? VoiceChunker.writePCM16Wav(samples: longPcm[...], sampleRate: sr, to: longWav)) != nil, "Must write 6-minute (>5m) synthetic PCM16 WAV")
+        let planned = VoiceChunker.planChunks(samples: longPcm, sampleRate: sr)
+        precondition(planned.count >= 9 && planned.count <= 14, "6-minute WAV must split into 9-14 clean ~25-45s segments, got \(planned.count)")
+        precondition(planned.first?.range.lowerBound == 0 && planned.last?.range.upperBound == totalSamples, "Planned chunks must cover full 360s recording")
+        for idx in 0..<(planned.count - 1) {
+            let cutSec = planned[idx].range.upperBound / sr
+            let durSec = planned[idx].endSeconds - planned[idx].startSeconds
+            precondition(valleySecs.contains(where: { abs($0 - cutSec) <= 2 }), "Chunk boundary \(idx) must prefer silence valley, cut at \(cutSec)s")
+            precondition(durSec <= 48.0 && durSec >= 18.0, "Each chunk duration must stay cleanly bounded (25-45s target): \(durSec)s")
+        }
+        // Verify CPU-contention-proof timeouts & 30-minute (1800s) / 2-hour (7200s) unbounded support
+        let t15 = VoiceEngine.transcriptionTimeouts(durationSeconds: 15.0)
+        let t35 = VoiceEngine.transcriptionTimeouts(durationSeconds: 35.0)
+        precondition(t15.noPartialSeconds == 6.0 && t15.maxSeconds == 28.0 && t35.maxSeconds >= 60.0 && t35.maxSeconds <= 75.0, "Timeouts must survive CPU contention without killing Parakeet mid-decode: t15=\(t15) t35=\(t35)")
+        precondition(VoiceChunker.chunkThresholdSeconds == 45.0 && VoiceChunker.targetChunkSeconds == 35.0 && VoiceChunker.minChunkSeconds == 25.0 && VoiceChunker.maxChunkSeconds == 45.0 && VoiceChunker.overlapSeconds == 1.5)
+        precondition(VoiceChunker.supportedRecordingDurationSeconds >= 1800.0, "Voice recordings must support at least 30 minutes")
+        precondition(VoiceEngine.perChunkTranscriptionBudget(durationSeconds: 15.0) == 35.0 && VoiceEngine.perChunkTranscriptionBudget(durationSeconds: 35.0) >= 75.0 && VoiceEngine.perChunkTranscriptionBudget(durationSeconds: 45.0) <= 95.0)
+        precondition(VoiceEngine.overallTranscriptionBudget(durationSeconds: 360.0) >= 900.0 && VoiceEngine.overallTranscriptionBudget(durationSeconds: 1800.0) >= 4800.0 && VoiceEngine.overallTranscriptionBudget(durationSeconds: 7200.0) >= 19000.0, "Long recordings must scale transcription budget unbounded without 5m/15m cap")
+        let thirtyMinSamples = sr * 1800
+        let thirtyMinPlans = VoiceChunker.planChunks(sampleCount: thirtyMinSamples, sampleRate: sr) { idx in
+            let sec = idx / sr
+            return (sec > 0 && sec % 35 == 33) ? 0 : oneSecSpeech[idx % sr]
+        }
+        precondition(thirtyMinPlans.count >= 45 && thirtyMinPlans.count <= 70 && thirtyMinPlans.first?.range.lowerBound == 0 && thirtyMinPlans.last?.range.upperBound == thirtyMinSamples, "30-minute audio must plan cleanly into 45-70 chunks covering full 1800s: \(thirtyMinPlans.count)")
+        precondition(VoiceChunker.stitchTranscripts(["Hello team from hive", "from hive we shipped chunking", "shipped chunking cleanly today"]) == "Hello team from hive we shipped chunking cleanly today", "stitchTranscripts must deduplicate overlapping boundary words seamlessly")
+        let veLong = VoiceEngine(loadHistory: false)
+        @MainActor final class MockState { var calls = 0; var progress: [String] = []; var durations: [Double] = []; var failCalls = 0 }
+        let ms = MockState()
+        var doneLongOk = false
+        let partTexts = [
+            "Part one introduces the long voice pipeline",
+            "long voice pipeline now splits cleanly on silence",
+            "cleanly on silence and runs sequentially",
+            "runs sequentially past five full minutes",
+            "five full minutes up to thirty minutes",
+            "thirty minutes without ever dropping audio",
+            "without ever dropping audio across segments",
+            "across segments with generous decode budgets",
+            "generous decode budgets under heavy CPU load",
+            "heavy CPU load never interrupts warm worker",
+            "warm worker completes all the way",
+            "all the way to completion cleanly"
+        ]
+        Task {
+            await veLong.transcribeFileForControl(longWav, destination: .composer) { _, chunkStats in
+                await MainActor.run {
+                    ms.calls += 1
+                    ms.durations.append(chunkStats.durationSeconds)
+                    let prog = veLong.transcribingProgress
+                    if !prog.isEmpty { ms.progress.append(prog) }
+                    let idx = min(ms.calls - 1, partTexts.count - 1)
+                    return (partTexts[idx], false)
+                }
+            }
+            doneLongOk = true
+        }
+        while !doneLongOk && Date() < Date().addingTimeInterval(15.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(doneLongOk && ms.calls == planned.count, "Must transcribe every planned chunk sequentially: \(ms.calls) vs \(planned.count)")
+        precondition(ms.durations.allSatisfy { $0 <= 48.0 }, "Every transcribed chunk must stay <=48s: \(ms.durations)")
+        precondition(ms.progress.contains(where: { $0.contains("Transcribing part 1/\(planned.count)") }) && ms.progress.contains(where: { $0.contains("Transcribing part 2/\(planned.count)") }), "Long transcription must publish part progress: \(ms.progress)")
+        precondition(veLong.lastTranscript.contains("Part one introduces") && veLong.lastTranscript.contains("past five full minutes") && !veLong.lastTranscript.contains("long voice pipeline long voice pipeline"), "Stitched transcript must join all >5m chunks cleanly without duplicate overlaps: \(veLong.lastTranscript)")
+        // Verify WarmParakeetWorker clean cancelInFlight/shutdown without deadlocking or leaking
+        let idleWorker = WarmParakeetWorker(); idleWorker.cancelInFlight(rewarm: false); idleWorker.shutdown()
+        // Mid-chunk failure must enter .retry and NEVER delete the saved >5-minute WAV
+        let veLongFail = VoiceEngine(loadHistory: false)
+        var doneLongFail = false
+        Task {
+            await veLongFail.transcribeFileForControl(longWav, destination: .composer) { _, _ in
+                await MainActor.run {
+                    ms.failCalls += 1
+                    return ms.failCalls == 1 ? ("First chunk ok", false) : ("", true)
+                }
+            }
+            doneLongFail = true
+        }
+        while !doneLongFail && Date() < Date().addingTimeInterval(12.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(doneLongFail && veLongFail.phase == .retry(longWav, .composer) && !veLongFail.isStopping && veLongFail.transcribingProgress.isEmpty && FileManager.default.fileExists(atPath: longWav.path), "Mid-chunk failure on >5m recording must preserve saved WAV on disk, enter .retry, and leave VoiceEngine unwedged: \(veLongFail.phase)")
+        // Subsequent short recording immediately after a failed long recording MUST succeed cleanly (no wedged worker/stopping state)
+        var doneRecoverShort = false
+        Task {
+            await veLongFail.transcribeFileForControl(speechWav, destination: .composer) { _, _ in ("Short recording recovered cleanly after long failure", false) }
+            doneRecoverShort = true
+        }
+        while !doneRecoverShort && Date() < Date().addingTimeInterval(4.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(doneRecoverShort && veLongFail.phase == .idle && !veLongFail.isStopping && veLongFail.lastTranscript == "Short recording recovered cleanly after long failure", "Subsequent short recording after failed long recording must succeed cleanly: phase=\(veLongFail.phase) text=\(veLongFail.lastTranscript)")
+        // Transient single-chunk failure recovers automatically on built-in chunk retry without dropping transcript
+        let veRetryOk = VoiceEngine(loadHistory: false)
+        @MainActor final class FlakyState { var seenChunk2 = false; var calls = 0 }
+        let flaky = FlakyState()
+        var doneFlaky = false
+        Task {
+            await veRetryOk.transcribeFileForControl(longWav, destination: .composer) { _, _ in
+                await MainActor.run {
+                    flaky.calls += 1
+                    if flaky.calls == 2 && !flaky.seenChunk2 { flaky.seenChunk2 = true; return ("", true) }
+                    return ("Chunk \(flaky.calls) decoded", false)
+                }
+            }
+            doneFlaky = true
+        }
+        while !doneFlaky && Date() < Date().addingTimeInterval(12.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(doneFlaky && flaky.seenChunk2 && veRetryOk.phase == .idle && veRetryOk.lastTranscript.contains("Chunk 1 decoded") && veRetryOk.lastTranscript.contains("Chunk 3 decoded"), "Transient chunk failure must auto-retry and recover full transcript: phase=\(veRetryOk.phase) text=\(veRetryOk.lastTranscript)")
+        print("PASS: media_audio.test.sh (first-play audio readiness + silent-mic recovery + >5m/30m streaming chunk-and-stitch + post-failure recovery)")
     }
 }
 SWIFT

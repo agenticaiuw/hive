@@ -10,8 +10,6 @@ struct ParsedDashboardState {
     let objects: [ObjectItem]?
     let apps: [AppItem]?
     let nodes: [NodeItem]?
-    let alwaysOnAgents: [AlwaysOnAgent]?
-    let specialists: [SpecialistItem]?
     let planning: Bool
     let planningFolders: Set<String>
     let now: Int64
@@ -43,6 +41,7 @@ extension IdeStore {
                     doneCount: ($0["done_count"] as? NSNumber)?.intValue ?? 0,
                     unreadDoneCount: ($0["unread_done_count"] as? NSNumber)?.intValue ?? 0,
                     subagentOwnerWaitingCount: ($0["subagent_owner_waiting_count"] as? NSNumber)?.intValue ?? 0,
+                    serverWaitingCount: ($0["waiting_count"] as? NSNumber)?.intValue ?? ($0["owner_waiting_count"] as? NSNumber)?.intValue,
                     lastOutcomeAt: ($0["last_outcome_at"] as? NSNumber)?.int64Value ?? 0,
                     createdAt: ($0["created_at"] as? NSNumber)?.int64Value ?? 0
                 )
@@ -171,8 +170,6 @@ extension IdeStore {
                 return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: d["engine"] as? String ?? "", online: online)
             }
         }
-        let alwaysOnAgents: [AlwaysOnAgent]? = (v["always_on_agents"] as? [[String: Any]]).map { $0.map(AlwaysOnAgent.init).filter { !$0.id.isEmpty } }
-        let specialists: [SpecialistItem]? = (v["specialists"] as? [[String: Any]]).map { $0.map(SpecialistItem.init).filter { !$0.title.isEmpty } }
         let planning = (v["planning"] as? Bool) ?? false
         let planningFolders = Set((v["planning_folders"] as? [String]) ?? [])
         let now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
@@ -186,8 +183,6 @@ extension IdeStore {
             objects: objects,
             apps: apps,
             nodes: nodes,
-            alwaysOnAgents: alwaysOnAgents,
-            specialists: specialists,
             planning: planning,
             planningFolders: planningFolders,
             now: now

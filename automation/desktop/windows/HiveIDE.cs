@@ -94,12 +94,6 @@ sealed record ObjectItem(int Id, string Kind, string Scope, string Status, strin
 sealed record SubagentItem(string Id, string Kind, int TaskId, string Name, string Status, string Prompt, string Summary, string Device, long Updated, string Model = "", string Effort = "", bool HasHistory = false, string Activity = "");
 sealed record ObjectKindCount(string Kind, int Count);
 sealed record RuleCodeRef(string Path, int Line, string Kind) { public string Label => Kind == "tag" && Line > 0 ? $"{Path}:{Line}" : Path; }
-sealed class AuditStep(string id, string title, string detail, bool enabled = true) { public string Id { get; } = id; public string Title { get; } = title; public string Detail { get; } = detail; public bool Enabled { get; set; } = enabled; }
-sealed class CodebaseAuditPlan(string folder, string name, int codeFiles, int totalLoc, int testFiles, int gitCommits, int findingsTotal, bool hasPropertyTests, List<(string Dir, int Files, int Loc)> dirs, List<(string Path, int Loc)> hotspots, List<AuditStep> steps) {
-    public string Folder { get; } = folder; public string Name { get; } = name; public int CodeFiles { get; } = codeFiles; public int TotalLoc { get; } = totalLoc; public int TestFiles { get; } = testFiles;
-    public int GitCommits { get; } = gitCommits; public int FindingsTotal { get; } = findingsTotal; public bool HasPropertyTests { get; } = hasPropertyTests;
-    public List<(string Dir, int Files, int Loc)> Dirs { get; } = dirs; public List<(string Path, int Loc)> Hotspots { get; } = hotspots; public List<AuditStep> Steps { get; } = steps;
-}
 sealed record RuleItem(int Id, string Text, string Scope, string Code, string CheckCmd = "", string WhenJson = "", int Hits = 0, int Fails = 0, int Overrides = 0, bool Noisy = false, string RefsKey = "", List<RuleCodeRef>? CodeRefs = null, int Acks = 0, int Exposures = 0, string EnforcementMode = "active_guidance", bool UnusedNoise = false) { public bool IsExtension => !string.IsNullOrWhiteSpace(Code); }
 sealed record NodeItem(string Name, string Kind, long Seen);
 sealed record AlwaysOnItem(string Id, string Name, string Status, long LastRunAt, int PendingEvents, int IntervalHours);
@@ -166,7 +160,6 @@ public sealed partial class MainWindow : Window {
     private readonly List<SubagentItem> _subagents = [];
     private readonly HashSet<string> _openSubs = [];
     private string _subSig = "";
-    private CodebaseAuditPlan? _auditPlan;
     private List<ProviderInfo> _providers = [new("codex", "Codex", true, false, false, "Checking…"), new("claude", "Claude Code", true, false, false, "Checking…"), new("antigravity", "Antigravity", true, false, false, "Checking…")];
     private readonly Dictionary<string, Dictionary<string, List<string>>> _modelEfforts = [];
     private List<string> EffortsFor(string prov, string model = "") =>
@@ -175,7 +168,7 @@ public sealed partial class MainWindow : Window {
     private string _page = "agents", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
         _dataTab = "all", _confirmApp = "", _buildNote = "", _serverError = "", _lastFailure = "", _bannerSig = "", _voiceRunOn = "auto", _voiceModel = "";
     private int? _selectedChat, _rawTarget;
-    private bool _loadingAuditPlan, _capturing, _voiceLoaded, _voiceVmInstalled, _voiceSaving, _devMode;
+    private bool _capturing, _voiceLoaded, _voiceVmInstalled, _voiceSaving, _devMode;
     private int _nextLocalId = -1, _confirmRule, _confirmObj, _rulesTab, _stateMisses;
     private long _now;
     private bool _pollingState, _pollingChat, _quitting, _showTerm, _wasWaiting, _planning, _rawActive, _hasOlder, _loadingOlder, _direct, _dashboard = true, _online = true, _startingLocal, _digestOpen, _subRailOpen = true;
@@ -296,7 +289,7 @@ public sealed partial class MainWindow : Window {
         Content = root; UpdateSend(); Render();
     }
     // Where you are.
-    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _subagents.Clear(); _openSubs.Clear(); _subSig = ""; _openSubId = null; _openSubLog = []; _direct = false; _auditPlan = null; }
+    private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _subagents.Clear(); _openSubs.Clear(); _subSig = ""; _openSubId = null; _openSubLog = []; _direct = false; }
     private Task OpenHiveAsync() => ShowPageAsync("agents");
     private readonly Dictionary<string, string> _drafts = [];
     private CancellationTokenSource? _draftCts;
@@ -571,7 +564,7 @@ public sealed partial class MainWindow : Window {
             }
             var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_showManager}|{_managerSec}|{_managerBusy}|{_usageKey}|{_usageLoading}|{_kbHealth?.ToJsonString().Length ?? 0}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|{_devMode}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.Acks}{x.Exposures}{x.EnforcementMode}{x.UnusedNoise}{x.RefsKey}"),
-                "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_showAddLogin}{_kbOpenId}"),
+                "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showAddLogin}{_kbOpenId}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),
                 "apps" => _apps.Select(x => x.Slug + x.Title + x.Description), "agents" => new[] { boardSig }, _ => Enumerable.Empty<string>()
             });
@@ -678,7 +671,20 @@ public sealed partial class MainWindow : Window {
                     _tasks[ti] = _tasks[ti] with { Tokens = tok };
                     if (_page == "chat" && _selectedChat == target && _dashboard) RenderChat(false);
                 }
-            } else rows = await ApiAsync("GET", after > 0 ? $"/api/orchestrator?after={after}" : "/api/orchestrator?page=recent") as JsonArray;
+            } else {
+                var sessions = await ApiAsync("GET", "/api/sessions") as JsonArray;
+                rows = new JsonArray();
+                if (sessions != null) {
+                    foreach (var sess in sessions) {
+                        var sid = (int)Num(sess, "id");
+                        var title = Str(sess, "title");
+                        var st = Str(sess, "status");
+                        var summary = Str(sess, "progress");
+                        if (summary.Length == 0) summary = Str(sess, "outcome");
+                        if (sid > 0 && title.Length > 0) rows.Add(new JsonObject { ["id"] = sid, ["task_id"] = sid, ["task_title"] = title, ["who"] = "hive", ["text"] = summary.Length > 0 ? $"{title} ({st}): {summary}" : $"{title} ({st})" });
+                    }
+                }
+            }
             if (_page == "chat" && _selectedChat == target && (target != null || _runTarget == "all") && !_direct && rows != null) {
                 if (!_rawActive || _rawTarget != target || after == 0) {
                     _rawRows.Clear();
@@ -697,30 +703,9 @@ public sealed partial class MainWindow : Window {
         } finally { _pollingChat = false; RefreshAfterReopen(); }
     }
 
-    private async Task LoadOlderAsync() {
-        if (_selectedChat != null || _runTarget != "all" || !_hasOlder || _loadingOlder || _rawRows.Count == 0) return;
-        var oldest = Num(_rawRows[0], "id"); if (oldest <= 0) return;
-        _loadingOlder = true;
-        try {
-            if (await ApiAsync("GET", $"/api/orchestrator?page=recent&before={oldest}") is JsonArray rows && _selectedChat == null && _runTarget == "all") {
-                _hasOlder = rows.Count >= 25;
-                if (rows.Count > 0) {
-                    var seen = _rawRows.Select(x => Num(x, "id")).Where(x => x > 0).ToHashSet();
-                    var fresh = rows.Where(r => r != null && !seen.Contains(Num(r, "id"))).Cast<JsonNode>().ToList();
-                    _rawRows.InsertRange(0, fresh);
-                    _log = Entries(_rawRows, false);
-                    var lastId = _rawRows.Count > 0 ? Num(_rawRows[^1], "id") : 0;
-                    _lastChatSig = $"|{_hasOlder}|False|{_log.Count}|{lastId}|{(_log.Count > 0 ? _log[^1].Text.Length : 0)}";
-                }
-            }
-        } finally {
-            var height = _chatScroll.ExtentHeight;
-            var offset = _chatScroll.VerticalOffset;
-            RenderChat(false);
-            _chatScroll.UpdateLayout();
-            _chatScroll.ScrollToVerticalOffset(offset + _chatScroll.ExtentHeight - height);
-            _loadingOlder = false;
-        }
+    private Task LoadOlderAsync() {
+        _hasOlder = false;
+        return Task.CompletedTask;
     }
 
     private async Task LoadPairTicketAsync(bool rotate) {
@@ -971,38 +956,6 @@ public sealed partial class MainWindow : Window {
         await RefreshStateAsync();
     }
 
-    private async Task LoadAuditPlanAsync() {
-        if (!InFolder || _loadingAuditPlan) return;
-        _loadingAuditPlan = true; Render(false);
-        try {
-            JsonNode? raw = null;
-            if (Directory.Exists(ActiveCwd) && HiveExe is { } bin) {
-                var (ok, outp) = await Task.Run(() => RunSync(bin, ["audit", ActiveCwd], ActiveCwd));
-                if (ok) try { raw = JsonNode.Parse(outp); } catch { }
-            }
-            raw ??= await ApiAsync("POST", "/api/audit/plan", new { folder = ActiveCwd, project = _selectedProject }, 30);
-            if (raw == null) { SetStatus("Couldn't scan this folder for an audit plan."); return; }
-            var dirs = (raw["dirs"] as JsonArray)?.Select(d => (Str(d, "dir"), (int)Num(d, "files"), (int)Num(d, "loc"))).Where(x => x.Item1.Length > 0).ToList() ?? [];
-            var spots = (raw["hotspots"] as JsonArray)?.Select(h => (Str(h, "path"), (int)Num(h, "loc"))).Where(x => x.Item1.Length > 0).ToList() ?? [];
-            var steps = (raw["steps"] as JsonArray)?.Select(s => new AuditStep(Str(s, "id"), Str(s, "title"), Str(s, "detail"), Flag(s, "enabled"))).ToList() ?? [];
-            _auditPlan = new(Str(raw, "folder"), Str(raw, "name"), (int)Num(raw, "code_files"), (int)Num(raw, "total_loc"), (int)Num(raw, "test_files"), (int)Num(raw, "git_commits"), (int)Num(raw, "findings_total"), Flag(raw, "has_property_tests"), dirs, spots, steps);
-        } finally { _loadingAuditPlan = false; Render(false); }
-    }
-
-    private async Task StartAuditAsync() {
-        if (_auditPlan is not { } p) return;
-        var chosen = p.Steps.Where(s => s.Enabled).ToList();
-        if (chosen.Count == 0) { SetStatus("Select at least one audit step."); return; }
-        var prompt = $"Audit codebase: {p.Name}";
-        if (!VmConnected && Directory.Exists(ActiveCwd) && FindCli(_provider == "antigravity" ? "agy" : _provider) != null) { _auditPlan = null; Render(false); await SendLocalAsync(prompt + "\n" + string.Join("\n", chosen.Select((s, i) => $"{i + 1}. {s.Title} — {s.Detail}"))); return; }
-        var plan = new { folder = p.Folder, name = p.Name, code_files = p.CodeFiles, total_loc = p.TotalLoc, test_files = p.TestFiles, git_commits = p.GitCommits, findings_total = p.FindingsTotal, has_property_tests = p.HasPropertyTests, dirs = p.Dirs.Select(d => new { dir = d.Dir, files = d.Files, loc = d.Loc }).ToArray(), hotspots = p.Hotspots.Select(h => new { path = h.Path, loc = h.Loc }).ToArray(), steps = chosen.Select(s => new { id = s.Id, title = s.Title, detail = s.Detail, enabled = true }).ToArray() };
-        var onDev = VmConnected && _runTarget == "local" && !string.IsNullOrEmpty(ActiveCwd);
-        var res = await ApiAsync("POST", "/api/sessions", new { prompt, mode = _mode, provider = _provider, effort = _effort == "default" ? "" : _effort, folder = p.Folder.Length > 0 ? p.Folder : ActiveCwd, project = _selectedProject, node = "windows", edit_on_device = onDev, nodes = onDev ? new[] { "vm", "windows" } : new[] { "vm" }, audit_plan = plan }, 30);
-        if (res == null) { SetStatus(_lastFailure.Length > 0 ? _lastFailure : "Can't reach Hive Server."); return; }
-        _auditPlan = null; await RefreshStateAsync();
-        if (Num(res, "id") is > 0 and var id) await OpenTaskAsync((int)id); else Render(false);
-    }
-
     private async Task SettleTaskAsync(int id) {
         if (await ApiAsync("POST", $"/api/tasks/{id}/end", new { done = true, manual = true, outcome = "Closed from Board" }) == null) SetStatus(_lastFailure);
         await RefreshStateAsync();
@@ -1069,20 +1022,6 @@ public sealed partial class MainWindow : Window {
         _chatStack.MaxWidth = _dashboard ? 840 : 760;
         if (OnBoard) { _ = ShowPageAsync("agents"); return; }
         _chatStack.Children.Clear();
-        if (InFolder && _auditPlan is { } ap) {
-            var box = new StackPanel { Margin = new(16, 14, 16, 14) };
-            box.Children.Add(DockPair(Remove(false, "Close audit plan", () => { _auditPlan = null; Render(false); return Task.CompletedTask; }), Dock.Right, Lbl($"Codebase Audit Plan · {ap.Name}", Fg, 15, true)));
-            box.Children.Add(Lbl($"{ap.CodeFiles} files · {ap.TotalLoc} LOC · {ap.GitCommits} commits · {ap.TestFiles} tests ({(ap.HasPropertyTests ? "property tests present" : "0 property tests")}) · {ap.Hotspots.Count} hotspots · {ap.FindingsTotal} flags", Muted, 12.5, m: new(0, 6, 0, 10)));
-            foreach (var st in ap.Steps) {
-                var row = new StackPanel(); row.Children.Add(Lbl((st.Enabled ? "✓ " : "○ ") + st.Title, st.Enabled ? Fg : Muted, 13.5, true));
-                row.Children.Add(Lbl(st.Detail, Muted, 12, m: new(0, 2, 0, 0)));
-                box.Children.Add(Plain(row, () => { st.Enabled = !st.Enabled; RenderChat(false); return Task.CompletedTask; }, () => st.Enabled, new(10, 8, 10, 8), 10));
-            }
-            var acts = Row(0, 12, 0, 0);
-            var start = Pill("Start audit", StartAuditAsync, true); start.Margin = new(0, 0, 8, 0);
-            AddChildren(acts, start, Pill("Close", () => { _auditPlan = null; Render(false); return Task.CompletedTask; }));
-            box.Children.Add(acts); _chatStack.Children.Add(CardBox(box)); return;
-        }
         var managed = !InFolder && _selectedChat is > 0 && _tasks.Any(t => t.Id == _selectedChat && t.AgentRole != "external" && t.Mode != "external");
         bool IsReply(ChatEntry e) => managed && e.Who == "agent" && (e.Origin == 0 || e.Origin == _selectedChat);
         var replies = _log.Where(IsReply).Reverse().ToList();

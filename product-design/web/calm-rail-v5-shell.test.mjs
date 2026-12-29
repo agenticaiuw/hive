@@ -422,20 +422,21 @@ test('Logs view strips trailing/standalone end_turn JSON, raw JSON blobs, intern
   assert.ok(indexSrc.includes('message(b, null, Boolean(repTask?.id))'), 'V5 session Logs must pass inSession=true so legacy !chat task-tag buttons never render');
 });
 
-test('Life Coach completely removed from Web while keeping Owner tasks, Knowledge Base, Always-On, Add-ons, and Voice (Parakeet + Kokoro TTS) intact', () => {
+test('Legacy Life Coach, Always-On, Orchestrator, catchup.html & owner-task surfaces removed while keeping Knowledge Base, Add-ons, Autopilot/MDM, and Voice intact', () => {
   const webDir = import.meta.dirname;
-  assert.ok(!fs.existsSync(path.join(webDir, 'planner.html')) && !fs.existsSync(path.join(webDir, 'life-os.html')));
+  assert.ok(!fs.existsSync(path.join(webDir, 'planner.html')) && !fs.existsSync(path.join(webDir, 'life-os.html')) && !fs.existsSync(path.join(webDir, 'catchup.html')));
   const devHtml = devicesPageHtml({ state: { nodes: [], rules: [] }, settingsTab: 'voice', voiceStatus: { vm_installed: true, settings: { run_on: 'auto', auto_paste: true } }, ttsStatus: { vm_installed: true }, accountList: [], sources: [], ago: () => 'now', esc });
   assert.ok(!devHtml.includes('Life Coach') && devHtml.includes('Parakeet dictation') && devHtml.includes('Kokoro TTS') && devHtml.includes('tab=transcripts'));
-  const ownerState = { now: Date.now(), tasks: [{ id: 1, assignee: 'owner', status: 'open', project: 'hive', title: 'Buy coffee' }, { id: 2, assignee: 'owner', status: 'needs', project: 'hive', title: 'Review doc' }], approvals: [], apps: [], always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status: 'watching' }], projects: [{ slug: 'hive', name: 'Hive', has_folder: true }], objects: [] };
-  const homeHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'home' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
+  const stWait = { now: Date.now(), tasks: [{ id: 1, agent_id: 10, status: 'needs', project: 'hive', title: 'Approve deploy' }, { id: 2, assignee: 'owner', status: 'open', project: 'hive', title: 'Legacy owner row' }], approvals: [], apps: [], projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }], objects: [] };
+  const homeHtml = renderCalmRailShellHtml({ state: stWait, ui: { route: 'home' }, projects: deriveProjects(stWait), views: [], market: [], esc });
   const railFoot = homeHtml.slice(homeHtml.indexOf('class="v5-foot'), homeHtml.indexOf('</aside>'));
-  assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && homeHtml.includes('Buy coffee') && homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && !railFoot.includes('Always-On') && !railFoot.includes('Knowledge') && railFoot.includes('Settings') && homeHtml.includes('Add-ons') && !homeHtml.includes('data-v5-route="chat"') && !homeHtml.includes('data-v5-route="work"') && !homeHtml.includes('data-v5-route="objects"'));
+  assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && homeHtml.includes('Approve deploy') && !homeHtml.includes('Legacy owner row') && homeHtml.includes('Waiting on you') && homeHtml.includes('id="v5-home-composer"') && !railFoot.includes('Always-On') && !railFoot.includes('Knowledge') && railFoot.includes('Settings') && homeHtml.includes('Add-ons') && !homeHtml.includes('data-v5-route="chat"') && !homeHtml.includes('data-v5-route="work"') && !homeHtml.includes('data-v5-route="objects"'));
   const advHtml = devicesPageHtml({ state: { nodes: [], rules: [] }, settingsTab: 'advanced', accountList: [], sources: [], ago: () => 'now', esc });
-  assert.ok(advHtml.includes('Always-On Monitors') && advHtml.includes('openAlwaysOnRoute'), 'Always-On remains accessible from Settings Advanced tab');
-  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">2<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must count unblocked owner blockers');
-  const projHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'agent', projectSlug: 'hive' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
-  assert.ok(!projHtml.includes('Your tasks') && !projHtml.includes('Owner tasks') && !projHtml.includes('Buy coffee'), 'Project view must never render Your tasks or Owner tasks');
+  assert.ok(!advHtml.includes('Always-On Monitors') && !advHtml.includes('openAlwaysOnRoute'), 'Always-On Monitors must be removed from Settings Advanced tab');
+  assert.ok(advHtml.includes('Autopilot &amp; Device Management') && advHtml.includes("openSettingsSubView('autopilot'"), 'Autopilot / MDM must remain accessible inline from Settings Advanced tab');
+  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">1<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must match canonical sidebar waiting count');
+  const projHtml = renderCalmRailShellHtml({ state: stWait, ui: { route: 'agent', projectSlug: 'hive' }, projects: deriveProjects(stWait), views: [], market: [], esc });
+  assert.ok(!projHtml.includes('Your tasks') && !projHtml.includes('Owner tasks') && !projHtml.includes('Legacy owner row'), 'Project view must never render Your tasks or Owner tasks');
 });
 
 test('Empty project right-click context menu renders actionable items, archives via API, and deriveProjects excludes archived projects', async () => {
@@ -544,7 +545,7 @@ test('Empty project composer (named + general) and Home Ready to review section 
       ...reviewTasks,
       { id: 8790, agent_id: 10, project: 'hive', title: 'Already read task', status: 'done', updated: now - 20_000, reviewed_at: now - 10_000 },
       { id: 8791, agent_id: 10, project: 'hive', title: 'Owner completed', assignee: 'owner', status: 'done', updated: now - 15_000, reviewed_at: 0 },
-      { id: 8792, agent_id: 10, project: 'hive', title: 'Index My Life (Incremental Sync)', status: 'done', updated: now - 10_000, reviewed_at: 0 },
+      { id: 8792, agent_id: 10, project: 'hive', is_system_service: true, title: 'Background service', status: 'done', updated: now - 10_000, reviewed_at: 0 },
       { id: 8793, agent_id: 11, project: 'hive', parent_task_id: 8700, is_subagent: true, title: 'Subagent done', status: 'done', updated: now - 5_000, reviewed_at: 0 },
     ],
   };
@@ -552,7 +553,7 @@ test('Empty project composer (named + general) and Home Ready to review section 
   assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Ready to review') && homeHtml.indexOf('Waiting on you') < homeHtml.indexOf('Ready to review'), 'Ready to review must appear directly below Waiting on you');
   assert.ok(!homeHtml.includes('v5-st-unread') && !homeHtml.includes('class="v5-dot') && homeHtml.includes('data-v5-task="8741" title="Completed result 1"><span class="v5-trunc">Completed result 1</span>') && homeHtml.includes('General, 1m') && homeHtml.includes('hive, 2m') && !homeHtml.includes('·'), 'Home Waiting and Ready to review rows must omit leading status/dot icons and show clean title + project/time without middle dot');
   assert.ok(!homeHtml.includes('Completed result 7') && homeHtml.includes('data-v5-more-review="1"') && homeHtml.includes('Show all 7'), 'Ready to review must cap at 6 visible rows with Show all 7 progressive disclosure');
-  assert.ok(!homeHtml.includes('Already read task') && !homeHtml.includes('Owner completed') && !homeHtml.includes('Index My Life (Incremental Sync)') && !homeHtml.includes('Subagent done'));
+  assert.ok(!homeHtml.includes('Already read task') && !homeHtml.includes('Owner completed') && !homeHtml.includes('Background service') && !homeHtml.includes('Subagent done'));
   assert.ok(!homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'));
 
   // 4. Controller interactions: Show all 7 toggle, 1-click Mark all read on Home, and submitting from both empty named project and General project
@@ -845,9 +846,9 @@ test('Right panel project toggle, localStorage persistence, ⌘\\ shortcut, and 
     await new Promise(r => setTimeout(r, 0));
     assert.ok(html.includes('Solo Researcher') && html.includes('id="v5-rpanel"') && apiCalls.some(u => u.includes('/api/tasks/300/subagent/')), 'standalone subagent click must navigate to parent standalone agent and inspect subagent');
 
-    // index.html exposes openAgentView on window
+    // index.html exposes openAgentView on window directly through v5
     const idxSrc = fs.readFileSync(path.join(import.meta.dirname, 'index.html'), 'utf8');
-    assert.ok(idxSrc.includes('openAgentView: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id)'));
+    assert.ok(idxSrc.includes('openAgentView: id => v5.openAgentForTask(id)'));
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
 });
 
@@ -976,12 +977,11 @@ test('Unified Done, single Send composer, full-canvas detail, threads, right sid
   assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('Est 22m / Elapsed 4m') && !hDurDetail.slice(hDurDetail.indexOf('v5-task-ov-head'), hDurDetail.indexOf('</header>')).includes('Working estimate'), 'Task Detail renders quiet duration in single metadata row under H1 without repeating title in top nav');
 });
 
-test('Composer & Orchestrator: /api/orchestrator bare array, client_msg_id, and in-flight refresh queue (no standalone Logs tab)', async () => {
+test('Composer: purged #alwayson hash falls back cleanly, client_msg_id dedups posts, and in-flight refresh queues (no standalone Logs tab)', async () => {
   const now = 1_767_200_000_000, urls = [], posts = [], listeners = new Map();
   let htmlNow = '', chatFetches = 0, releaseInFlight = null;
   const st = {
     now, approvals: [], apps: [], objects: [], nodes: [],
-    always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status: 'watching' }],
     projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 701 }],
     tasks: [{ id: 701, agent_id: 10, project: 'hive', title: 'Composer perf', status: 'working', mode: 'direct', updated: now - 100 }],
   };
@@ -999,7 +999,6 @@ test('Composer & Orchestrator: /api/orchestrator bare array, client_msg_id, and 
       api: async (url, body, method) => {
         urls.push(url);
         if (method === 'POST') { posts.push({ url, body }); return { ok: true }; }
-        if (url === '/api/orchestrator?page=recent&tail=80') return [{ id: 1, who: 'hive', text: 'Watcher ready' }];
         if (url.startsWith('/api/tasks/701?session=1&after=')) {
           chatFetches += 1;
           if (chatFetches === 2) await new Promise(r => { releaseInFlight = r; });
@@ -1014,7 +1013,7 @@ test('Composer & Orchestrator: /api/orchestrator bare array, client_msg_id, and 
       renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
     });
     ctl.onHash(); await new Promise(r => setTimeout(r, 15));
-    assert.ok(urls.includes('/api/orchestrator?page=recent&tail=80') && !urls.some(u => u.includes('/api/chat?id=0')) && htmlNow.includes('Watcher ready'));
+    assert.ok(!urls.some(u => u.includes('/api/orchestrator')) && !htmlNow.includes('Always-On') && htmlNow.includes('id="v5-home-composer"'), 'purged #alwayson route must fall back to Home without calling /api/orchestrator');
     globalThis.location.hash = '#project/hive';
     ctl.onHash(); await new Promise(r => setTimeout(r, 15));
     assert.ok(!htmlNow.includes('data-v5-atab-sess="logs"') && !htmlNow.includes('>Logs<'), 'standalone Logs tab must not render');

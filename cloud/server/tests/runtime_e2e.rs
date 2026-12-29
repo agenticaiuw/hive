@@ -63,7 +63,7 @@ fn real_tcp_http_wal_db_approvals_sync_and_websocket_upgrade() {
     let _ = bad.read_to_string(&mut resp);
     assert!(resp.contains("400 Bad Request"));
 
-    // 2. Real TCP task + Always-allow vs ASK_FIRST + Peer Sync round-trip.
+    // 2. Real TCP task + Always-allow vs ASK_FIRST check (retired /api/sync/peer returns 404).
     let card = ops::create_approval(&hive, (0, 0), ("type_password", "payment_card"), ("Card", "", "h1"), ("", ""));
     let dec_card = parse_json(
         ureq::post(&format!("{base}/api/approvals/{}/decide", card["id"].as_str().unwrap()))
@@ -74,16 +74,7 @@ fn real_tcp_http_wal_db_approvals_sync_and_websocket_upgrade() {
     );
     assert_eq!(dec_card["always_allow_saved"], false);
 
-    let exported = parse_json(ureq::get(&format!("{base}/api/sync/peer?since=0")).set("Authorization", &auth).call().unwrap());
-    assert_eq!(exported["ok"], true);
-    let imp = parse_json(
-        ureq::post(&format!("{base}/api/sync/peer"))
-            .set("Authorization", &auth)
-            .set("Content-Type", "application/json")
-            .send_string(&exported.to_string())
-            .unwrap(),
-    );
-    assert_eq!(imp["ok"], true);
+    assert!(matches!(ureq::get(&format!("{base}/api/sync/peer?since=0")).set("Authorization", &auth).call(), Err(ureq::Error::Status(404, _))));
 
     // 3. Real TCP /phone/device WebSocket upgrade handshake check (unauthorized rejects 401 cleanly).
     let mut ws = TcpStream::connect(base.trim_start_matches("http://")).unwrap();

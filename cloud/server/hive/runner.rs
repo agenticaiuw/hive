@@ -949,14 +949,14 @@ impl Hive {
         if self.is_external_agent(agent) {
             return;
         }
+        if !["Message from owner", "[URGENT LIVE OWNER MESSAGE", "Start on your task", "Hive restarted", "Model/provider switched", "Resumed on "].iter().any(|p| text.starts_with(p)) {
+            let tid = self.db.get("select task_id from agents where id=?", args!(agent)).and_then(|r| r["task_id"].as_i64()).unwrap_or(0);
+            if tid > 0 { if let Err(reason) = self.check_spin_breaker(tid) { self.trip_spin_breaker(agent, tid, &reason); return; } }
+        }
         if self.is_stub() {
             let tid = self.db.get("select task_id from agents where id=?", args!(agent)).and_then(|r| r["task_id"].as_i64()).unwrap_or(0);
             self.log(agent, tid, 0, "model input", &text);
             return;
-        }
-        if !["Message from owner", "[URGENT LIVE OWNER MESSAGE", "Start on your task", "Hive restarted"].iter().any(|p| text.starts_with(p)) {
-            let tid = self.db.get("select task_id from agents where id=?", args!(agent)).and_then(|r| r["task_id"].as_i64()).unwrap_or(0);
-            if tid > 0 { if let Err(reason) = self.check_spin_breaker(tid) { self.trip_spin_breaker(agent, tid, &reason); return; } }
         }
         // Reserve the agent's running slot synchronously before spawning the launch thread so rapid
         // back-to-back launches (e.g. grant + message) cannot race and spawn duplicate child processes.

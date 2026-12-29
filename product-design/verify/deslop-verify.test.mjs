@@ -477,3 +477,60 @@ test('diff mode flags only newly added (+) lines across HTML and Swift and exits
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('universal anti-clutter catches redundant row subtitles, sprawling decision options, and nested v5-modal dialogs', async t => {
+  const clutteredHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+    body { margin:0; background:#0e0f12; color:#f3f4f6; font:14px system-ui,sans-serif; }
+    .row { display:flex; align-items:center; justify-content:space-between; padding:10px; }
+    .pill { padding:2px 8px; border-radius:999px; background:#17251b; color:#8fc79a; }
+    .v5-modal { position:fixed; inset:20px; background:#15171c; }
+    .decision-options button { display:block; width:260px; padding:12px; text-align:left; }
+  </style></head><body>
+    <div class="row"><span>iPhone App<small>v1.0 — Up to date</small></span><i class="pill">Up to date</i></div>
+    <div class="row"><strong>Auto-verify rules</strong><small>Auto-verify rules</small></div>
+    <div class="decision-options">
+      <button type="button" data-option="0">
+        <b>Use Strategy A</b>
+        <p>This sprawling multi-line wall of text repeats every detail about strategy A across multiple paragraphs so the user has to read an essay inside a single option card.</p>
+        <p>Second paragraph of unnecessary prose inside a button.</p>
+        <small>Third line of redundant helper copy.</small>
+      </button>
+    </div>
+    <div class="v5-modal" role="dialog"><dialog open>Nested floating modal</dialog></div>
+  </body></html>`;
+  const staticRes = auditStaticSource(clutteredHtml, 'cluttered.html');
+  const staticCodes = new Set(staticRes.violations.map(v => v.code));
+  assert.ok(staticCodes.has('redundant-row-subtitle'), `expected redundant-row-subtitle, got: ${[...staticCodes].join(', ')}`);
+  assert.ok(staticCodes.has('sprawling-decision-options'), `expected sprawling-decision-options, got: ${[...staticCodes].join(', ')}`);
+  assert.ok(staticCodes.has('nested-modals'), `expected nested-modals, got: ${[...staticCodes].join(', ')}`);
+
+  const cleanHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+    body { margin:0; background:#0e0f12; color:#f3f4f6; font:14px system-ui,sans-serif; }
+    .row { display:flex; align-items:center; justify-content:space-between; padding:10px; }
+    .pill { padding:2px 8px; border-radius:999px; background:#17251b; color:#8fc79a; }
+    .decision-options button { display:flex; flex-direction:column; gap:2px; padding:9px 12px; text-align:left; }
+  </style></head><body>
+    <div class="row"><span>iPhone App<small>v1.0 (build 42)</small></span><i class="pill">Up to date</i></div>
+    <div class="decision-options">
+      <button type="button" data-option="0"><span class="dec-opt-head"><b>Canary 10%</b></span><small>Roll out to 10% first</small></button>
+    </div>
+  </body></html>`;
+  assert.deepEqual(auditStaticSource(cleanHtml, 'clean.html').violations, []);
+
+  const chrome = findChrome();
+  if (!chrome) return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-clutter-dom-'));
+  try {
+    const badPath = path.join(tmp, 'bad.html'), okPath = path.join(tmp, 'ok.html');
+    fs.writeFileSync(badPath, clutteredHtml);
+    fs.writeFileSync(okPath, cleanHtml);
+    const badDom = await auditDeslopUrl(badPath, { chromePath: chrome });
+    const domCodes = new Set(badDom.violations.map(v => v.code));
+    assert.ok(domCodes.has('redundant-row-subtitle'), `expected DOM redundant-row-subtitle, got: ${[...domCodes].join(', ')}`);
+    assert.ok(domCodes.has('sprawling-decision-options'), `expected DOM sprawling-decision-options, got: ${[...domCodes].join(', ')}`);
+    assert.ok(domCodes.has('nested-modals'), `expected DOM nested-modals, got: ${[...domCodes].join(', ')}`);
+    assert.deepEqual((await auditDeslopUrl(okPath, { chromePath: chrome })).violations, []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

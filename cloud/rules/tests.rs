@@ -86,12 +86,6 @@ fn scans_rule_refs_orphans_globs_citations_and_intent_audit() {
     assert_eq!(r1_refs.iter().filter(|x| x["kind"] == "glob").count(), 8, "glob hits capped at 8");
     assert_eq!(orphans.len(), 1);
     assert_eq!((orphans[0]["rule_id"].as_i64(), orphans[0]["reason"].as_str()), (Some(99), Some("inactive rule")));
-
-    let findings = intent_audit(&root.to_string_lossy(), &rules);
-    let kinds: Vec<&str> = findings.iter().filter_map(|f| f["kind"].as_str()).collect();
-    assert!(kinds.contains(&"orphan_rule_tag") && kinds.contains(&"suppression_hack") && kinds.contains(&"monolith") && kinds.contains(&"stale_todo"), "got: {findings:?}");
-    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == 99 && f["reason"] == "inactive rule"));
-    assert_eq!(findings.iter().filter(|f| f["kind"] == "suppression_hack").count(), 2);
     assert_eq!(extract_rule_citations("Applied [R1] and verified [R42] ([R1] again) and [r7][R9]"), vec![1, 42, 7, 9]);
     std::fs::remove_dir_all(&root).ok();
 }
@@ -442,8 +436,33 @@ fn outbound_approval_decodes_compose_urls_and_hides_raw_js() {
 fn taste_manifesto_ui_session_start_declarative_compiler_jit_and_preflight() {
     let mut rules: Vec<Value> = (1..=11).map(|i| json!({"id":i,"scope":"project:demo","text":format!("Pinned rule #{i}: enforce modular architecture cleanly. {}", "Extra verbose explanation padding to simulate bloated pins. ".repeat(4)),"when_json":r#"{"pin_workspace":true}"#})).collect();
     rules.extend([json!({"id":50,"scope":"","text":"Always verify tests before marking a task complete in any repository."}), json!({"id":51,"scope":"","text":"Always verify tests before marking tasks complete in repositories."}), json!({"id":60,"scope":"","text":"Maintain dark-mode surface luminance with crisp contrast.","when_json":r#"{"category":"ui"}"#}), json!({"id":61,"scope":"","text":"Never use raw native select dropdowns in web views.","when_json":r#"{"pin_workspace":true,"category":"ui"}"#}), json!({"id":70,"scope":"","text":"Never push directly to production without explicit owner confirmation."})]);
-    let (m1, m2, pers) = (compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS), compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS), compile_taste_manifesto(&rules, "session_start", "", "", DEFAULT_MANIFESTO_CHARS));
-    assert!(m1.text == m2.text && (m1.rule_ids.contains(&60) || m1.rule_ids.contains(&61)) && m1.rule_ids.contains(&70) && m1.deduped_count >= 1 && m1.text.contains("[UI]") && m1.text.contains("[Guardrails]") && !pers.rule_ids.contains(&60) && !pers.rule_ids.contains(&61) && !category_matches("ui", true, "/Users/you/demo_app/train.py", "", "edit_file") && category_matches("ui", true, "/Users/you/demo_app", "", ""));
+    let (m1, m2, m_ui, pers) = (
+        compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS),
+        compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS),
+        compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "redesign the sidebar layout", DEFAULT_MANIFESTO_CHARS),
+        compile_taste_manifesto(&rules, "session_start", "", "", DEFAULT_MANIFESTO_CHARS),
+    );
+    assert!(m1.text == m2.text && !m1.rule_ids.contains(&60) && !m1.rule_ids.contains(&61) && m1.rule_ids.contains(&70) && m1.deduped_count >= 1 && m1.text.contains("[Guardrails]") && (m_ui.rule_ids.contains(&60) || m_ui.rule_ids.contains(&61)) && m_ui.text.contains("[UI]") && !pers.rule_ids.contains(&60) && !pers.rule_ids.contains(&61));
+    for non_ui_path in ["/Users/you/demo_app", "/Users/you/video_proj", "/Users/you/demo_app/train.py", "scripts/render_clip.py", "out/promo.mp4"] {
+        assert!(!category_matches("ui", true, non_ui_path, "", ""), "bare folder or non-UI file must not match ui: {non_ui_path}");
+        assert!(!category_matches("ui", false, non_ui_path, "", ""), "inferred ui rule must not match bare folder/non-UI file: {non_ui_path}");
+    }
+    for non_ui_prompt in [
+        "render a 60s video clip with visual storyboard on screen",
+        "draft a system design proposal for workspace view page on example.com",
+        "build linux test suite and require clean git status",
+    ] {
+        assert!(!category_matches("ui", true, "/Users/you/video_proj", non_ui_prompt, ""), "non-UI prompt leaked ui category: {non_ui_prompt}");
+    }
+    for ui_path in ["src/App.svelte", "web/app.css", "web/theme.scss", "web/index.html", "mac/Panel.swift", "src/Card.tsx", "src/Card.jsx", "src/View.vue", "ios/Main.storyboard", "ios/Sheet.xib"] {
+        assert!(category_matches("ui", true, ui_path, "", "edit_file"), "UI file must match ui category: {ui_path}");
+    }
+    let dark_mid = vec![
+        json!({"id": 80, "scope": "", "text": "Keep all surfaces strictly dark mode with crisp contrast."}),
+        json!({"id": 81, "scope": "", "text": "Avoid middle-dot separators in inline metadata bars."}),
+    ];
+    let vid_m = compile_taste_manifesto(&dark_mid, "task_start", "/Users/you/video_proj", "render video visual proposal on screen", DEFAULT_MANIFESTO_CHARS);
+    assert!(!vid_m.rule_ids.contains(&80) && !vid_m.rule_ids.contains(&81), "dark-mode/middle-dot UI rules leaked into video task: {:?}", vid_m.rule_ids);
     let crules = vec![json!({"id":11,"scope":"","text":"Never run `terraform destroy` against shared envs"}), json!({"id":12,"scope":"","text":"Never add dependency `lodash` to any package"}), json!({"id":13,"scope":"","text":"Never use `eval(` in app code","when_json":r#"{"path_glob":"**/*.{js,ts}"}"#}), json!({"id":14,"scope":"","text":"Keep HTTP routes unique with no duplicate route registrations","when_json":r#"{"path_glob":"**/*.rs"}"#}), json!({"id":15,"scope":"","text":"No native <select> in UI","when_json":r#"{"check":{"kind":"dom_assert","forbidden_tags":["<select"],"required_attr":"data-theme","path_glob":"**/*.html"}}"#}), json!({"id":16,"scope":"","text":"Follow Rust error style","when_json":r#"{"path_glob":"**/*.rs"}"#})];
     let checks = compile_rule_checks(&crules);
     let types: Vec<&str> = checks.iter().map(|c| c.check_type).collect();

@@ -399,7 +399,8 @@ fn state_filters_ephemeral_projects_keeps_agent_titles_consistent_and_marks_sess
     let st: Value = serde_json::from_slice(&crate::api::handle(&hive, crate::api::Req { method: "GET".into(), path: "/api/state".into(), query: Default::default(), headers: [("authorization".into(), auth)].into(), body: vec![], peer: "127.0.0.1".into() }).body).unwrap();
     let find_t = |id: i64| st["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(id)).unwrap();
     assert_eq!((s(&find_t(t_g1)["session_title"]).as_str(), s(&find_t(t_g2)["session_title"]).as_str(), s(&find_t(t_m)["session_title"]).as_str()), ("Camera-tracked board game recorder", "Camera-tracked board game recorder", "Local Model 30B"));
-    assert_eq!((&find_t(t_r)["is_session_root"], &find_t(t_ck)["is_session_root"], &find_t(t_s)["is_session_root"], &find_t(t_o)["is_session_root"], &find_t(t_m)["is_session_root"]), (&json!(true), &json!(false), &json!(false), &json!(false), &json!(false)));
+    assert_eq!((&find_t(t_r)["is_session_root"], &find_t(t_ck)["is_session_root"], &find_t(t_s)["is_session_root"], &find_t(t_m)["is_session_root"]), (&json!(true), &json!(false), &json!(false), &json!(false)));
+    assert!(!st["tasks"].as_array().unwrap().iter().any(|t| t["id"].as_i64() == Some(t_o)), "personal assignee='owner' tasks must be excluded from /api/state");
     assert_eq!(st["projects"].as_array().unwrap().iter().find(|p| s(&p["slug"]) == "real-proj").unwrap()["unread_done_count"].as_i64(), Some(0));
     std::fs::remove_dir_all(&dir).ok();
 }

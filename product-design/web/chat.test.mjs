@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
-import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, deduplicateOutcomeHistory, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController, approvalsHtml } from './panels.js';
-import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
+import { renderRichOutcomeHtml, renderDiffOutcomeHtml, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, decisionHtml, inlineDecisionCardHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
+import { devicesPageHtml, autopilotInlineHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, deduplicateOutcomeHistory, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController, approvalsHtml } from './panels.js';
+import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, deriveCanonicalWaiting, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 import './calm-rail-v5-waiting.test.mjs';
 import './calm-rail-v5-shell.test.mjs';
 import { formatPickedElementChip, formatPickedElementPrompt, sortProjectFiles, buildProjectFileTree, createRightPanelController, normalizeProjectLinks } from './calm-rail-v5-right-panel.js';
@@ -55,21 +55,13 @@ test('taskOutcomeWorkspaceHtml preserves existing outcome when working and surfa
   assert.ok(htmlNoOut.includes('class="live-prog"') && htmlNoOut.includes('Running verification pass'), 'live progress renders when no outcome body text is present yet');
 });
 
-test('ask_owner / needs decision cards render inline inside scrollable Task Outcomes without clipping the viewport', () => {
-  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 42 }), true);
-  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: false, openPanelTaskId: 42 }), true);
-  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: false, openPanelTaskId: 0 }), true);
-  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 0, inFocusSummary: true }), true);
-  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 0, webReplyOpen: true }), true);
-  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 0 }), false);
-  assert.equal(rendersDecisionInline({ pane: 'chat', hasCanvas: false, openPanelTaskId: 42 }), false);
-
+test('ask_owner / needs decision cards render crisp compact options inline without repeating outcome text', () => {
   const longDraft = '### Draft A\n\n' + 'Full reviewable draft content that must stay readable without viewport clipping. '.repeat(25);
   const inspected = {
     id: 901, title: 'Review grant drafts', status: 'needs', workspace_decision: true, updated: 6000,
-    why: 'Awaiting owner approval of drafted answers.', need: 'Review Draft A above and confirm whether to submit.',
+    why: 'Full reviewable draft content that must stay readable without viewport clipping.', need: 'Review Draft A above and confirm whether to submit.',
     clarify: { task_id: 901, question: 'Review Draft A above and confirm whether to submit.', options: [
-      { label: 'Submit as drafted (Recommended)', detail: 'Submit via Safari right away.', recommended: true },
+      { label: 'Submit as drafted (Recommended)', detail: 'Submit via Safari right away. Extra verbose second sentence that should be clipped to one compact micro-hint.', recommended: true },
       { label: 'Hold for edits', detail: 'Wait until I send edits.' },
     ] },
   };
@@ -81,11 +73,11 @@ test('ask_owner / needs decision cards render inline inside scrollable Task Outc
   assert.ok(html.includes('id="inline-decision"') && html.includes('class="inline-decision"') && html.includes('Waiting on your decision'));
   assert.ok(html.includes('class="btn decision-jump"') && html.includes('✓ Choice selected'));
   assert.ok(html.includes('data-option="0" aria-pressed="true"') && html.includes('data-option="1" aria-pressed="false"'));
+  assert.ok(html.includes('class="dec-opt-head"') && html.includes('class="dec-rec">Recommended</span>') && !html.includes('(Recommended)'), 'option cards keep single-line head with crisp inline Recommended tag');
+  assert.ok(!html.includes('class="dec-why"'), 'decision card must omit redundant why subtitle already covered by outcome above');
+  assert.ok(html.includes('<small class="dec-hint">Submit via Safari right away.</small>'), 'option visible micro-hint must stay compact and single-sentence');
   assert.ok(html.indexOf('Draft A') < html.indexOf('id="inline-decision"') && html.indexOf('id="inline-decision"') < html.indexOf('Activity &amp; logs'));
   assert.ok(!html.includes('>Waiting on<') && !html.includes('Choose an option below to continue.'));
-  const chip = selectedChoiceChipHtml(inspected, 0, esc);
-  assert.ok(chip.includes('Selected:') && chip.includes('Submit as drafted (Recommended)') && chip.includes('data-clear-choice="1"'));
-  assert.equal(selectedChoiceChipHtml(inspected, null, esc), '');
   assert.ok(inlineDecisionCardHtml({ id: 902, need: 'Reply with your preference' }, null, esc).includes('Waiting on your reply'));
 
   // Viewing T_other MUST NEVER render T_waiting's decision card inside or over T_other, and mismatched clarify.task_id is rejected.
@@ -136,8 +128,8 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.equal(canonicalProjectSlug('Alpha Project', state.projects), 'alpha-proj');
   const projects = deriveProjects(state), views = deriveViews(state);
   const alphaProj = projects.find(p => p.slug === 'alpha-proj'), betaProj = projects.find(p => p.slug === 'beta-proj');
-  const { agents: alphaAgents, ownerTasks: alphaOwners } = groupProjectAgents(alphaProj.tasks, state.projects);
-  assert.deepEqual([alphaAgents.length, alphaOwners.length, alphaAgents[0].title, alphaAgents[0].tasks.map(t => t.id)], [1, 1, 'Alpha Sprint', [401, 403]]);
+  const { agents: alphaAgents } = groupProjectAgents(alphaProj.tasks, state.projects);
+  assert.deepEqual([alphaAgents.length, alphaAgents[0].title, alphaAgents[0].tasks.map(t => t.id)], [1, 'Alpha Sprint', [401, 403]]);
   assert.equal(stableSessionTitle([{ id: 10, at: 1000, title: 'Original Session', status: 'done' }, { id: 11, at: 2000, title: 'Later Task', status: 'needs' }]), 'Original Session');
   assert.equal(deriveProjectAgents(betaProj.tasks, state.projects).length, 1);
   assert.equal(deriveProjectAgents([{ id: 501, project: 'beta-proj', title: 'Solo agent', status: 'working', agent_id: 99, updated: now }], state.projects).length, 1);
@@ -380,7 +372,7 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
   assert.equal(lead.leadAgent.rep.id, 901);
   assert.deepEqual(lead.leadAgent.tasks.map(t => t.id), [901, 905]);
   assert.ok(lead.secondarySubagents.some(s => s.task_id === 902 || s.taskId === 902) && !lead.secondarySubagents.some(s => s.task_id === 905));
-  assert.deepEqual(lead.ownerTasks.map(t => t.id), [904]);
+  assert.equal(lead.ownerTasks, undefined, 'legacy ownerTasks must be removed from deriveProjectLead');
 
   const derivedProjs = deriveProjects(state);
   const derivedViews = deriveViews(state);
@@ -653,11 +645,11 @@ test('Persistent offscreen file picker survives background renders, supports Hom
   }
 });
 
-test('Always-On agents open consistent full pages and waiting/idle items never inflate Active counts', () => {
+test('Waiting/idle items never inflate Active counts, Settings sub-views render inline (zero nested modals, Autopilot/MDM preserved), and row subtitles stay clean', () => {
   const tasks = [
     { id: 1, agent_id: 10, project: '', title: 'Idle General Session', status: 'idle', mode: 'direct', updated: 5000 },
     { id: 2, agent_id: 11, project: '', title: 'Waiting General Session', status: 'needs', mode: 'direct', updated: 5100 },
-    { id: 3, agent_id: 11, project: '', title: 'Owner Draft Task', status: 'needs', assignee: 'owner', mode: 'checklist', updated: 5200 },
+    { id: 3, agent_id: 11, project: '', title: 'Legacy Owner Task', status: 'needs', assignee: 'owner', mode: 'checklist', updated: 5200 },
     { id: 4, agent_id: 12, project: 'alpha', title: 'Running Alpha Work', status: 'working', mode: 'direct', updated: 5300 },
     { id: 5, agent_id: 12, project: 'alpha', title: 'Queued Alpha Follow-up', status: 'waiting_on', mode: 'checklist', updated: 5250 },
   ];
@@ -665,37 +657,38 @@ test('Always-On agents open consistent full pages and waiting/idle items never i
     now: 6000,
     projects: [{ slug: 'alpha', title: 'Alpha', lead_agent_id: 12, lead_task_id: 4 }],
     tasks, approvals: [], apps: [], objects: [], facts: [],
-    always_on_agents: [
-      { id: 'consolidation_manager', name: 'Consolidation Manager', status: 'watching', status_label: 'Watching', last_run_at: 5500, pending_events: 3, open_decisions: 1, summary: '2 dupes merged', history: [{ at: 5500, summary_text: '2 dupes merged', llm_error: '' }] },
-      { id: 'continuous_indexer', name: 'Index My Life (Continuous)', enabled: true, status: 'watching', status_label: 'Watching', active_task_id: 99, last_run_at: 5800, open_gaps: 1, gaps: [{ id: 1, scope: 'email', summary: 'Sync recent inbox', updated: 5700 }], recent_runs: [{ id: 99, title: 'Index My Life — Incremental sync', status: 'done', updated: 5800 }] },
-      { id: 'orchestrator', name: 'Orchestrator', status: 'watching', status_label: 'Watching', last_run_at: 5990, summary: 'Routing ambient requests' },
-    ],
   };
   const projects = deriveProjects(st);
   const gen = projects.find(p => p.slug === '');
   const alpha = projects.find(p => p.slug === 'alpha');
-  assert.equal(gen.active, 0, 'General with only idle + waiting + owner tasks must have 0 active');
-  assert.equal(gen.waiting, 2, 'General waiting count includes non-owner needs task plus unblocked owner task');
+  assert.equal(gen.active, 0, 'General with only idle + waiting tasks must have 0 active');
+  assert.equal(gen.waiting, 1, 'General waiting count includes non-owner needs task and ignores legacy owner rows');
   assert.equal(alpha.active, 1, 'Alpha active count excludes waiting_on tasks');
   const genAgents = deriveProjectAgents(gen.tasks, st.projects);
   assert.equal(genAgents.filter(a => a.active > 0).length, 0, 'Waiting/idle sessions must not appear active');
   assert.equal(genAgents.filter(a => a.waiting > 0).length, 1);
 
-  // Sidebar & Home show Waiting on you without inflating Active counts
   const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'sessions' }, projects, views: [], market: [], esc });
-  assert.ok(homeHtml.includes('1 waiting') && !homeHtml.includes('2 active'), 'Standalone waiting session sidebar badge must say 1 waiting, not 2 active');
-  assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Waiting General Session') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'), 'Home must show Waiting on you and composer without Active tasks or Your tasks');
-  assert.ok(homeHtml.includes('data-v5-route="home"') && /data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">2<\/span>/.test(homeHtml), 'Home sidebar badge counts waiting tasks plus unblocked owner tasks (2)');
+  assert.ok(homeHtml.includes('1 waiting') && !homeHtml.includes('2 active'), 'Standalone waiting session sidebar badge must say 1 waiting');
+  assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Waiting General Session') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'));
+  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">1<\/span>/.test(homeHtml), 'Home sidebar badge equals canonical sidebar waiting sum (1)');
 
-  // Always-On list makes all 3 monitors consistently clickable with data-v5-alwayson
-  const aoHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'alwayson' }, projects, views: [], market: [], esc });
-  assert.ok(aoHtml.includes('data-v5-alwayson="consolidation_manager"') && aoHtml.includes('data-v5-alwayson="continuous_indexer"') && aoHtml.includes('data-v5-alwayson="orchestrator"'), 'All 3 Always-On agents must use unified clickable full-page triggers');
-
-  // Full-page Always-On detail renders consistently for all 3 monitors
-  for (const [id, marker] of [['consolidation_manager', 'data-v5-run-consolidation'], ['continuous_indexer', 'data-v5-run-index-sync'], ['orchestrator', 'data-v5-orch-refresh']]) {
-    const det = renderCalmRailShellHtml({ state: st, ui: { route: 'alwayson_agent', alwaysOnId: id }, projects, views: [], market: [], orchestratorLogsHtml: '<div>Orch log</div>', esc });
-    assert.ok(det.includes('data-v5-route="alwayson"') && det.includes(marker), `Always-On full page for ${id} must render consistent breadcrumb and controls`);
-  }
+  // Inline Settings sub-views: zero nested <dialog>, Autopilot/MDM preserved inline, clean iPhone row without contradictory subtitle
+  const origWin = globalThis.window;
+  globalThis.window = { __hiveIOSApp: { version: '1.2', build: '42', updateAvailable: false } };
+  try {
+    const devGen = devicesPageHtml({ state: { nodes: [] }, settingsTab: 'general', accountList: [], sources: [], ago: () => 'now', esc });
+    assert.ok(devGen.includes('Hive iPhone App') && devGen.includes('v1.2 (build 42)') && !devGen.includes('<small>Up to date</small>'), 'iOS device row shows clean version subtitle without redundant Up to date subtitle');
+  } finally { globalThis.window = origWin; }
+  const devDevices = devicesPageHtml({ state: { nodes: [] }, settingsTab: 'devices', pairTicket: 'https://hive.example/#t1', accountList: [], sources: [], ago: () => 'now', esc });
+  assert.ok(devDevices.includes("openSettingsSubView('pair_qr'") && !devDevices.includes('showPairQrDialog'));
+  const qrInline = devicesPageHtml({ state: { nodes: [] }, settingsTab: 'devices', pairTicket: 'https://hive.example/#t1', settingsSubView: { kind: 'pair_qr', title: 'Pair iPhone' }, accountList: [], sources: [], ago: () => 'now', esc });
+  assert.ok(qrInline.includes('class="settings-sub-bar"') && qrInline.includes('id="hive-pair-qr-box"') && !qrInline.includes('<dialog'), 'Pair QR renders inline inside Settings pane with zero nested dialog');
+  const kbInline = devicesPageHtml({ state: { nodes: [] }, settingsTab: 'rules', settingsSubView: { kind: 'kb', title: 'Agent Rules', tab: 'rules' }, accountList: [], sources: [], ago: () => 'now', esc });
+  assert.ok(kbInline.includes('class="settings-sub-bar"') && kbInline.includes('/api/knowledge/view?tab=rules&chrome=single') && !kbInline.includes('<dialog'), 'Knowledge Rules sub-view renders inline with zero nested dialog');
+  const apInline = devicesPageHtml({ state: { nodes: [] }, settingsTab: 'advanced', settingsSubView: { kind: 'autopilot', title: 'Autopilot & Device Management' }, autopilotState: { status: { config: { server_host: 'hive.example.com' }, devices: [{ id: 1 }, { id: 2 }], crx: { ext_id: 'abc' }, rootd_installed: true } }, accountList: [], sources: [], ago: () => 'now', esc });
+  assert.ok(apInline.includes('class="settings-sub-bar"') && apInline.includes('Devices:</strong> 2') && apInline.includes('saveAutopilotConfig') && apInline.includes('Download Mac Profile') && !apInline.includes('<dialog'), 'Autopilot / MDM renders 100% intact inline inside Settings Advanced tab');
+  assert.ok(autopilotInlineHtml({ autopilotState: { status: { config: {}, devices: [] } }, esc }).includes('Download Mac Profile'), 'autopilotInlineHtml preserves MDM enrollment controls');
 });
 
 test('Web UI Redesign: Live App removed, unified right panel, sidebar New Session + Projects|Sessions + Knowledge, right-click context menu & Cloud/Local badges', async () => {
@@ -930,7 +923,8 @@ test('Approval cards stay minimal with Expand toggle, inline detail preview, ZER
   assert.ok(!ctxHtml.includes('·'), 'approval cards must never use middle dot separators');
 
   const webDir = path.dirname(new URL(import.meta.url).pathname);
-  for (const file of ['app.css', 'calm-rail-v5.css', 'catchup.html', 'knowledge.html', 'mcp-tasks.html']) {
+  assert.ok(!fs.existsSync(path.join(webDir, 'catchup.html')), 'legacy catchup.html must be deleted');
+  for (const file of ['app.css', 'calm-rail-v5.css', 'knowledge.html', 'mcp-tasks.html']) {
     const src = fs.readFileSync(path.join(webDir, file), 'utf8');
     assert.ok(src.includes('::-webkit-details-marker'), `${file} must strip native WebKit disclosure triangles`);
     assert.ok(!/[▸▶]/.test(src), `${file} must not contain hardcoded primitive triangle markers`);
@@ -1110,7 +1104,7 @@ test('Universal Task Outcome selection and commenting across HTML widgets, image
   const kitSrc = fs.readFileSync(new URL('./hive-kit.html', import.meta.url), 'utf8');
   assert.ok(kitSrc.includes("send('selection',") && kitSrc.includes("send('quote',") && kitSrc.includes('hive:clearSelection') && kitSrc.includes('user-select:text'));
   const idxSrc = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
-  assert.ok(idxSrc.includes("document.querySelectorAll('iframe.outcome-frame, #dash')") && idxSrc.includes("type === 'selection'") && idxSrc.includes('id="lb-comment" aria-label="Quote image" title="Quote image">Quote</button>') && idxSrc.includes('toggleOutcomeSelect') && idxSrc.includes('#v5-root .task-ws'));
+  assert.ok(idxSrc.includes("document.querySelectorAll('iframe.outcome-frame')") && idxSrc.includes("type === 'selection'") && idxSrc.includes('id="lb-comment" aria-label="Quote image" title="Quote image">Quote</button>') && idxSrc.includes('toggleOutcomeSelect') && idxSrc.includes('#v5-root .task-ws'));
   const appCss = fs.readFileSync(new URL('./app.css', import.meta.url), 'utf8');
   assert.match(appCss, /\.md-rich \.ev-shot\s*\{[^}]*padding:0;[^}]*border:0;[^}]*background:transparent;/, '.ev-shot wrapper must be borderless with zero card padding');
   assert.match(appCss, /\.md-rich \.ev-shot img\s*\{[^}]*border-radius:10px;[^}]*border:1px solid var\(--line\);/, '.ev-shot img must carry the single clean hairline border');
@@ -1124,27 +1118,31 @@ test('renderRichOutcomeHtml renders single-asterisk *italic* safely alongside **
   assert.ok(html.includes('foo*bar*baz') && html.includes('2 * 3 * 4') && html.includes('lone *star.'), 'mid-word, spaced, and unmatched asterisks must not become <em>');
 });
 
-test('Owner task detail renders Your turn, What’s needed fallback, Blocking N tasks, and inline reply bar', async () => {
-  const { taskOutcomeWorkspaceHtml } = await import('./panels.js');
-  const pTasks = [
-    { id: 3615, title: 'Review staging fixes and approve production deploy', status: 'open', assignee: 'owner', updated: 500 },
-    { id: 3616, title: 'Fix GET /api/font-pack Worker memory OOM', status: 'waiting_on', assignee: 'agent', depends_on: 3615 },
-    { id: 3617, title: 'Investigate prod Worker scriptThrowException', status: 'waiting_on', assignee: 'agent', depends_on_json: '[3615]' },
-    { id: 3618, title: 'Already finished', status: 'done', assignee: 'agent', depends_on: 3615 },
-  ];
-  const blankHtml = taskOutcomeWorkspaceHtml({ inspected: pTasks[0], det: null, pTasks, now: 1000, ago: () => '1m', esc });
-  assert.ok(blankHtml.includes('class="task-ws-st is-wait">Your turn<'), 'owner task must show Your turn waiting badge');
-  assert.ok(!blankHtml.includes('Queued — updates will appear once work starts.') && !blankHtml.includes('>Queued<'), 'never show Queued copy on owner tasks');
-  assert.ok(blankHtml.includes('What’s needed') && blankHtml.includes('Waiting on your review or go-ahead to unblock the tasks below'), 'blank legacy owner task gets crisp actionable explanation');
-  assert.ok(blankHtml.includes('Blocking 2 tasks') && blankHtml.includes('openPanelTask(3616)') && blankHtml.includes('openPanelTask(3617)') && !blankHtml.includes('openPanelTask(3618)'), '0ms Blocking N tasks links exclude done tasks');
-  assert.ok(blankHtml.includes('class="owner-reply-box"') && blankHtml.includes('__hiveSubmitOwnerTask') && blankHtml.includes('Mark done &amp; unblock'), 'renders inline reply and Mark done & unblock controls');
-
-  const ctxHtml = taskOutcomeWorkspaceHtml({
-    inspected: pTasks[0],
-    det: { id: 3615, updated: 500, latest_context: 'Staging Worker build is ready at staging.example.com — verify glyph weights.', blocked_tasks: [{ id: 3619, title: 'Server-reported downstream task', status: 'waiting_on' }] },
-    pTasks, now: 1000, ago: () => '1m', esc,
+test('Needs-attention error recovery suppresses duplicate Context/Waiting-on text above it and task diffs open in Right Side Panel', async () => {
+  const { clarifyNeedsHtml } = await import('./chat.js');
+  const errTask = {
+    id: 3650, agent_id: 10, project: 'hive', title: 'Sync release branch', status: 'needs', needs_is_error: true, updated: 500,
+    why: 'Quota limit reached on current provider',
+    need: 'Switch provider or retry once quota resets',
+  };
+  const wsHtml = taskOutcomeWorkspaceHtml({
+    inspected: errTask, det: { id: 3650, updated: 500, why: errTask.why, need: errTask.need, outcome: '' },
+    pTasks: [errTask], now: 1000, ago: () => '1m', esc,
   });
-  assert.ok(ctxHtml.includes('staging.example.com') && ctxHtml.includes('Blocking 3 tasks') && ctxHtml.includes('openPanelTask(3619)'), 'merges server latest_context and blocked_tasks');
+  assert.ok(!wsHtml.includes('>Context<') && !wsHtml.includes('>Waiting on<'), 'taskOutcomeWorkspaceHtml must NOT repeat Context (why) or Waiting on (need) above error recovery');
+  assert.ok(!wsHtml.includes('owner-reply-box'), 'legacy .owner-reply-box must be purged');
+  const recHtml = clarifyNeedsHtml(errTask, `${errTask.why} — ${errTask.need}`, esc, [{ id: 'codex', label: 'Codex', default: true }], false);
+  const fullHtml = renderCalmRailShellHtml({
+    state: { now: 1000, tasks: [errTask], projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 3650 }], approvals: [], apps: [], objects: [], nodes: [] },
+    ui: { route: 'task', taskId: 3650 }, projects: deriveProjects({ tasks: [errTask], projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 3650 }] }),
+    views: [], market: [], taskOutcomeHtml: wsHtml, taskErrorRecoveryHtml: recHtml, esc,
+  });
+  assert.ok(fullHtml.includes('aria-label="Recovery actions"') && fullHtml.includes('Switch to Codex'));
+  assert.equal((fullHtml.match(/Quota limit reached on current provider/g) || []).length, 1, 'error why text appears exactly once');
+  assert.equal((fullHtml.match(/Switch provider or retry once quota resets/g) || []).length, 1, 'error need text appears exactly once');
+
+  const diffCardHtml = renderDiffOutcomeHtml('diff --git a/src/ui.js b/src/ui.js\n@@ -1 +1 @@\n-old()\n+new()\n', esc);
+  assert.ok(diffCardHtml.includes('data-v5-open-diff="src/ui.js"') && diffCardHtml.includes('data-v5-open-file="src/ui.js"'), 'task diff file header button opens directly in Right Side Panel inline-diff view');
 });
 
 test('Activity & logs coalesces duplicate running+done tool steps and omits repeated subagent names', async () => {

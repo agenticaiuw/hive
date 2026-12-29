@@ -21,6 +21,72 @@ pub(super) struct FootprintMatchPlan {
 }
 
 impl Hive {
+    pub(crate) fn resolve_end_status(v: &Value, allow_subagents_yield: bool, require_explicit: bool) -> Result<(bool, Option<&'static str>), String> {
+        let raw_st = s(&v["status"]).trim().to_ascii_lowercase();
+        let done_opt = v.get("done").and_then(Value::as_bool);
+        if raw_st.is_empty() {
+            return match done_opt {
+                Some(b) => Ok((b, None)),
+                None if !require_explicit => Ok((false, None)),
+                None => Err(if allow_subagents_yield {
+                    "Give `status` (\"done\"|\"waiting_for_owner\"|\"blocked\"|\"waiting_for_subagents\") or `done` (true/false).".into()
+                } else {
+                    "Give `status` (\"done\"|\"waiting_for_owner\"|\"blocked\") or `done` (true/false).".into()
+                }),
+            };
+        }
+        let (st, implied_done) = match raw_st.as_str() {
+            "done" => ("done", true),
+            "waiting_for_owner" => ("waiting_for_owner", false),
+            "blocked" => ("blocked", false),
+            "waiting_for_subagents" if allow_subagents_yield => ("waiting_for_subagents", false),
+            other => return Err(if allow_subagents_yield {
+                format!("Invalid `status` '{other}': expected \"done\", \"waiting_for_owner\", \"blocked\", or \"waiting_for_subagents\".")
+            } else {
+                format!("Invalid `status` '{other}': expected \"done\", \"waiting_for_owner\", or \"blocked\".")
+            }),
+        };
+        if let Some(d) = done_opt {
+            if d != implied_done {
+                return Err(format!("Conflicting `status=\"{st}\"` and `done={d}`: omit `done` or pass matching values."));
+            }
+        }
+        Ok((implied_done, Some(st)))
+    }
+
+    pub(crate) fn normalize_end_payload(v: &Value, allow_subagents_yield: bool) -> Result<Value, String> {
+        Self::normalize_end_payload_opts(v, allow_subagents_yield, false)
+    }
+
+    pub(crate) fn normalize_end_payload_opts(v: &Value, allow_subagents_yield: bool, require_explicit: bool) -> Result<Value, String> {
+        let (done, st) = Self::resolve_end_status(v, allow_subagents_yield, require_explicit)?;
+        let mut out = if v.is_object() { v.clone() } else { json!({}) };
+        if let Some(m) = out.as_object_mut() {
+            m.insert("done".into(), json!(done));
+            if let Some(st) = st {
+                m.insert("status".into(), json!(st));
+                if st == "waiting_for_owner" {
+                    m.insert("human_required".into(), json!(true));
+                    if s(m.get("needs_kind").unwrap_or(&Value::Null)).trim().is_empty() {
+                        m.insert("needs_kind".into(), json!("owner"));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn validate_field_option_details(fields: &[Value]) -> Result<(), String> {
+        for f in fields {
+            for o in f["options"].as_array().into_iter().flatten() {
+                if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(&s(&o["label"]), &s(&o["detail"])) {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn normalize_quote_key(raw: &str) -> String {
         raw.to_ascii_lowercase()
             .split(|c: char| !c.is_alphanumeric())
@@ -329,6 +395,7 @@ impl Hive {
             }
             let fwhy = s(&fu["why"]).trim().to_string();
             let ffields = ops::normalize_clarify_fields(&fu["fields"])?;
+            Self::validate_field_option_details(&ffields)?;
             let fopts = if !ffields.is_empty() && fu["options"].as_array().is_none_or(Vec::is_empty) {
                 vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
             } else {
@@ -635,14 +702,16 @@ impl Hive {
 
     pub(crate) fn handoff_resume_subagent(self: &Arc<Self>, actor: ops::Actor, to_tid: i64, a: &Value) -> Result<Value, String> {
         self.can_manage_subagent(actor, to_tid)?;
-        let row = self.db.get("select status from tasks where id=?", args!(to_tid)).ok_or_else(|| format!("No such task #{to_tid}."))?;
+        let row = self.db.get("select status, coalesce(agent_id,0) as agent_id, coalesce(mode,'worker') as mode from tasks where id=?", args!(to_tid)).ok_or_else(|| format!("No such task #{to_tid}."))?;
         if s(&row["status"]) == "dropped" { return Err(format!("Task #{to_tid} was dropped and cannot be resumed.")); }
+        let t_aid = row["agent_id"].as_i64().unwrap_or(0);
+        let agent_exists = t_aid > 0 && self.db.get("select 1 from agents where id=?", args!(t_aid)).is_some();
         let has_cfg = ["provider", "model", "effort"].iter().any(|k| !s(&a[*k]).trim().is_empty());
         let text = s(&a["text"]).trim().to_string();
         if has_cfg {
             let mut cfg_a = a.clone();
-            if !text.is_empty() {
-                // Apply config without double-spawning a turn; `message_task` below wakes with `text`.
+            if !text.is_empty() || !agent_exists {
+                // Apply config without double-spawning a turn; launch/message path below starts or wakes it.
                 let cur = self.db.get("select provider, model, effort from tasks where id=?", args!(to_tid));
                 let (prov, mdl, eff) = super::model_routing::resolve_direct_runtime(self, a, cur.as_ref());
                 let mut cfg = json!({"resume": false});
@@ -655,7 +724,13 @@ impl Hive {
             }
             if cfg_a.is_object() { cfg_a["reconfigured"] = json!(true); }
         }
-        if !text.is_empty() {
+        if !agent_exists && s(&row["mode"]) != "checklist" {
+            if !text.is_empty() {
+                let from_lbl = if actor.is_control_plane() { "orchestrator".into() } else { format!("worker #{}", actor.task_id) };
+                self.log(0, to_tid, 0, &from_lbl, &text);
+            }
+            self.resume_task(to_tid)?;
+        } else if !text.is_empty() {
             let from_lbl = if actor.is_control_plane() { "orchestrator".into() } else { format!("worker #{}", actor.task_id) };
             self.message_task(to_tid, 0, &text, &from_lbl)?;
         } else if !has_cfg {
@@ -740,7 +815,7 @@ impl Hive {
         let sql = format!("select id, title, status from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by {ord}");
         self.db.all(&sql, args!(agent, exclude_task)).into_iter().filter(|r| {
             let tid = r["id"].as_i64().unwrap_or(0);
-            !(s(&r["status"]) == "working" && tid > 0 && self.live_subagent_for_target_task(tid, 0, false).is_some())
+            !(tid > 0 && self.has_active_or_pending_subagent_for_target(tid))
         }).collect()
     }
     pub(super) fn collect_cited_ids_with_influences(outcome_txt: &str, end: &Value) -> (Vec<i64>, Vec<i64>) {
@@ -888,14 +963,18 @@ impl Hive {
         if why.trim().is_empty() || need.trim().is_empty() { return Err(format!("Give both `why` and `need` when pausing task #{tid}.")); }
         self.check_browser_autonomy_before_punt(agent, tid, &format!("{why} {need}"))?;
         let fields = ops::normalize_clarify_fields(&item["fields"])?;
+        Self::validate_field_option_details(&fields)?;
+        let st_enum = s(&item["status"]);
         let opts = if !fields.is_empty() && item["options"].as_array().is_none_or(Vec::is_empty) {
             vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
+        } else if st_enum == "blocked" && item["options"].as_array().is_none_or(Vec::is_empty) {
+            Vec::new()
         } else { Self::normalize_pause_options(&item["options"])? };
         let (out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
         if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
         let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
         let is_sub = self.is_subagent_task(agent, tid);
-        let pause_kind = if is_sub { "parent" } else { "owner" };
+        let pause_kind = if is_sub { "parent" } else if st_enum == "waiting_for_owner" { "owner" } else if st_enum == "blocked" && opts.is_empty() && fields.is_empty() { ops::infer_needs_kind("blocked", false, &why, &need, false) } else { "owner" };
         let prog = format!("[blocked] {}", short(need.trim(), 240));
         let repause = self.is_semantic_repause(tid, row, why.trim(), need.trim(), &out, &out_html, &out_diff, &opts, &fields);
         let changed = i64::from(!repause && (s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
@@ -1132,8 +1211,7 @@ impl Hive {
                 if !sub_paths.iter().any(|x| x == &p) { sub_paths.push(p); }
             }
         }
-        let sub_bcs = self.matching_bug_classes_for_paths(&parent_proj, &folder_norm, &sub_paths, &[title.trim().to_string(), prompt.trim().to_string()], 5);
-        let (sub_metas, sub_guards) = crate::db::immune::matching_immune_context(self, &parent_proj, &folder_norm, &sub_paths, &[title.trim().to_string(), prompt.trim().to_string()], "native", task, 3);
+        let (sub_bcs, sub_metas, sub_guards) = self.strict_domain_bug_classes_and_immune(&parent_proj, &folder_norm, &sub_paths, &[title.trim().to_string(), prompt.trim().to_string()], task, 2, 1200);
         let mut eff_prompt = prompt.trim().to_string();
         if !sub_bcs.is_empty() {
             let lines: Vec<String> = sub_bcs.iter().map(|b| {
@@ -1166,9 +1244,19 @@ impl Hive {
         if !a["edit_on_device"].is_null() { req["edit_on_device"] = a["edit_on_device"].clone(); }
         if !dep_ids.is_empty() { req["depends_on"] = json!(dep_ids); }
         if let Some(&ttid) = target_tasks.first() { req["target_tasks"] = json!(target_tasks); req["backing_task_id"] = json!(ttid); }
-        let started = self.start_direct_session(&req)?;
+        let mut started = self.start_direct_session(&req)?;
         let sub_id = started["id"].as_i64().unwrap_or(0);
         if sub_id > 0 {
+            if queue_for_balance && dep_ids.is_empty() {
+                let db_st = self.db.get("select status from tasks where id=?", args!(sub_id)).map(|r| s(&r["status"])).unwrap_or_default();
+                if db_st == "waiting_on" || s(&started["status"]) == "waiting_on" {
+                    self.db.run(
+                        "update tasks set status='queued', agent_id=null, depends_on=null, depends_on_json='', updated=? where id=? and status='waiting_on'",
+                        args!(crate::db::now(), sub_id),
+                    );
+                    started["status"] = json!("queued");
+                }
+            }
             let sub_aid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(sub_id)).and_then(|r| r["aid"].as_i64()).unwrap_or(0);
             self.save_task_footprint_with_meta((sub_id, sub_aid, crate::db::now()), (&parent_proj, &folder_norm), (&writes, &reads), &auto_deps, sub_mode, &verify_cmd, true);
             self.serialize_deferred_waiting_after(sub_id, &defer_after_new);

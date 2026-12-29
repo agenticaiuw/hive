@@ -577,6 +577,8 @@ struct FileViewerTarget: Equatable {
             let (_, noIdxOut) = IdeStore.runSync("/usr/bin/git", ["diff", "--no-index", "--", "/dev/null", nm], cwd: dir, pathEnv: "", mergeStderr: false)
             if !noIdxOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return noIdxOut }
         }
+        let (okPrev, prevOut) = IdeStore.runSync("/usr/bin/git", ["diff", "HEAD~1", "HEAD", "--", nm], cwd: dir, pathEnv: "", mergeStderr: false)
+        if okPrev && !prevOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return prevOut }
         return ""
     }
 
@@ -622,14 +624,15 @@ struct FileViewerTarget: Equatable {
         let cleanInline = inlineDiff?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !loading && error == nil && !content.isEmpty, let cur = target, cur.path == next.path, cur.isServerApiFile == next.isServerApiFile {
             target = next; jumpSeq &+= 1; showDiff = preferDiff
-            if !cleanInline.isEmpty { diffText = cleanInline; diffFetchedKey = "\(effSlug ?? "")|\(next.path)" } else if preferDiff { loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
+            if !cleanInline.isEmpty { diffText = cleanInline; diffFetchedKey = "\(effSlug ?? "")|\(next.path)" }
+            else if [.markdown, .code, .text].contains(kind) { loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
             return
         }
         if pushHistory, let cur = target, cur != next { history.append(cur); if history.count > 24 { history.removeFirst() } }
         loadTask?.cancel(); loadSeq += 1; let seq = loadSeq
         target = next; displayName = next.name; resolvedPath = next.path; kind = next.kind; sourceLabel = ""; fileSize = 0; content = ""; truncated = false; localURL = nil; remoteRawURL = nil; showRawMarkdown = false; copied = false; error = nil; loading = true
         showDiff = preferDiff; diffText = cleanInline; loadingDiff = false; diffFetchedKey = cleanInline.isEmpty ? "" : "\(effSlug ?? "")|\(next.path)"
-        if preferDiff && cleanInline.isEmpty { loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
+        if (preferDiff || [.markdown, .code, .text].contains(next.kind)) && cleanInline.isEmpty { loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
 
         loadTask = Task {
             // 1. Check local Mac disk first for immediate zero-latency preview
@@ -652,7 +655,6 @@ struct FileViewerTarget: Equatable {
                         self.fileSize = size
                         self.kind = extKind
                         self.loading = false
-                        if self.showDiff && self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !self.loadingDiff { self.diffFetchedKey = ""; self.loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
                         return
                     }
                     let result: (Data?, Int, String?) = await Task.detached(priority: .userInitiated) {
@@ -681,7 +683,7 @@ struct FileViewerTarget: Equatable {
                             self.content = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
                         }
                         self.loading = false
-                        if self.showDiff && self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !self.loadingDiff { self.diffFetchedKey = ""; self.loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
+                        if [.markdown, .code, .text].contains(detectedKind) && self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !self.loadingDiff { self.diffFetchedKey = ""; self.loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
                         return
                     } else if let err = result.2 {
                         self.error = "Couldn’t read local file: \(err)"
@@ -745,6 +747,7 @@ struct FileViewerTarget: Equatable {
                 default: "Hive"
                 }
                 self.loading = false
+                if [.markdown, .code, .text].contains(serverKind) && self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !self.loadingDiff { self.diffFetchedKey = ""; self.loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
             } catch {
                 guard !Task.isCancelled, seq == self.loadSeq else { return }
                 self.error = "Couldn’t reach Hive Server to preview this file."
@@ -1036,58 +1039,20 @@ private struct FileViewerImageView: View {
     }
 }
 
-private struct FileViewerLinesView: View {
-    let text: String, path: String, query: String; var ext: String = ""
-    var highlightRange: ClosedRange<Int>? = nil, jumpTrigger = 0
-    let onQuote: (String) -> Void
-    @State private var hoveredLine: Int? = nil
-
-    private func scrollToHighlighted(_ proxy: ScrollViewProxy, lineCount: Int) {
-        guard let range = highlightRange, lineCount > 0 else { return }
-        let target = min(max(1, range.lowerBound), lineCount)
-        DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(target, anchor: .center) } }
-    }
-
-    var body: some View {
-        let lines = text.components(separatedBy: "\n"), q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        let lineNum = idx + 1, anchored = highlightRange?.contains(lineNum) == true, matched = !q.isEmpty && line.lowercased().contains(q), isHover = hoveredLine == lineNum
-                        HStack(alignment: .top, spacing: 8) {
-                            Text("\(lineNum)").font(mono(11).monospacedDigit()).foregroundStyle((anchored || matched) ? Ink.honey : Ink.faint).frame(width: 40, alignment: .trailing)
-                            Text(SyntaxHighlighter.highlightLine(line, ext: ext)).font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            if isHover {
-                                Button("Quote") { onQuote("> `\(path):\(lineNum)` \(line.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))") }
-                                    .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
-                                    .padding(.horizontal, 6).frame(height: 18).background(Ink.card, in: RoundedRectangle(cornerRadius: 4)).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Ink.line))
-                            }
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 2)
-                        .background(anchored ? Ink.honeyBg : (matched ? Ink.honeyBg.opacity(0.6) : (isHover ? Ink.hover : Color.clear)))
-                        .id(lineNum).onHover { on in hoveredLine = on ? lineNum : (hoveredLine == lineNum ? nil : hoveredLine) }
-                    }
-                }.padding(.vertical, 10)
-            }
-            .onAppear { scrollToHighlighted(proxy, lineCount: lines.count) }
-            .onChange(of: highlightRange) { _, _ in scrollToHighlighted(proxy, lineCount: lines.count) }
-            .onChange(of: jumpTrigger) { _, _ in scrollToHighlighted(proxy, lineCount: lines.count) }
-            .onChange(of: text.count) { _, _ in scrollToHighlighted(proxy, lineCount: lines.count) }
-        }
-    }
-}
-
 struct FileViewerContentView: View {
     @ObservedObject var model: FileViewerModel
     var embedded = false, projectSlug: String? = nil
     let onClose: () -> Void, onOpenLink: (String) -> Void
     var onShowFilesList: (() -> Void)? = nil, onOpenBreadcrumbDir: ((String) -> Void)? = nil, onQuote: ((String) -> Void)? = nil
     @State private var showFind = false; @State private var findQuery = ""; @State private var jumpTrigger = 0
+    @State private var activeChangeIndex = 0; @State private var changeJumpTrigger = 0
 
     private var canSearch: Bool { !model.loading && model.error == nil && [.markdown, .code, .text].contains(model.kind) && !model.content.isEmpty }
     private var findLineRange: ClosedRange<Int>? { let t = findQuery.trimmingCharacters(in: .whitespacesAndNewlines); return t.hasPrefix(":") ? TraceCraftHelpers.parseLineAnchor(t) : nil }
     private var activeLineRange: ClosedRange<Int>? { findLineRange ?? TraceCraftHelpers.parseLineAnchor(model.target?.anchor) }
+    private var inlineDiffResult: UnifiedInlineDiff.Result {
+        UnifiedInlineDiff.buildRows(fullContent: model.content, unifiedDiff: model.diffText, fileName: model.displayName, path: model.resolvedPath.isEmpty ? (model.target?.path ?? "") : model.resolvedPath)
+    }
     private var findMatchCount: Int {
         guard findLineRange == nil else { return 0 }
         let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !q.isEmpty else { return 0 }
@@ -1106,11 +1071,13 @@ struct FileViewerContentView: View {
     }
 
     var body: some View {
+        let diffRes = inlineDiffResult
         VStack(spacing: 0) {
-            headerBar; Hair()
+            headerBar(diffRes); Hair()
             if showFind && canSearch { findBar; Hair() }
-            bodyArea
+            bodyArea(diffRes)
         }.background(Ink.bg).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: model.resolvedPath) { _, _ in activeChangeIndex = 0 }
     }
 
     private var findBar: some View {
@@ -1129,10 +1096,9 @@ struct FileViewerContentView: View {
         }.padding(.horizontal, 12).frame(height: 30).background(Ink.side)
     }
 
-    private var headerBar: some View {
+    private func headerBar(_ diffRes: UnifiedInlineDiff.Result) -> some View {
         let crumbs = breadcrumbSegments, dirPrefix = crumbs.count > 1 ? crumbs.dropLast().joined(separator: "/") + "/" : ""
-        let trimmedDiff = model.diffText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dc = (trimmedDiff.isEmpty || (model.showDiff && DiffParser.split(trimmedDiff).count > 1)) ? (0, 0) : ChatEntry.diffCounts(fromDiff: trimmedDiff)
+        let changeCount = diffRes.changeRowIds.count
         return HStack(spacing: embedded ? 6 : 8) {
             if !embedded { Spacer().frame(width: 58) }
             if !model.history.isEmpty {
@@ -1142,15 +1108,21 @@ struct FileViewerContentView: View {
                 if !dirPrefix.isEmpty { Text(dirPrefix).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.head) }
                 FileTypeIcon(path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, size: 13)
                 Text(model.displayName.isEmpty ? "File" : model.displayName).font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                if dc.0 > 0 { Text("+\(dc.0)").font(mono(11)).foregroundStyle(Ink.good).fixedSize() }
-                if dc.1 > 0 { Text("-\(dc.1)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
+                if diffRes.added > 0 { Text("+\(diffRes.added)").font(mono(11)).foregroundStyle(Ink.good).fixedSize() }
+                if diffRes.removed > 0 { Text("-\(diffRes.removed)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
             }.help(model.resolvedPath)
             Spacer(minLength: 4)
-            if !model.loading && model.error == nil && ([.markdown, .code, .text].contains(model.kind) || model.showDiff || !model.diffText.isEmpty) {
+            if changeCount > 0 {
                 HStack(spacing: 2) {
-                    segBtn("Diff", on: model.showDiff) { model.showDiff = true; model.loadDiffIfNeeded(projectSlug: projectSlug ?? model.target?.projectSlug, baseDir: model.target?.baseDir) }
-                    segBtn("Full file", on: !model.showDiff) { model.showDiff = false }
-                }.padding(2).background(Ink.bg, in: Capsule())
+                    let displayIdx = ((activeChangeIndex % changeCount) + changeCount) % changeCount + 1
+                    Text("\(displayIdx)/\(changeCount)").font(mono(10.5).monospacedDigit()).foregroundStyle(Ink.faint).padding(.horizontal, 4)
+                    Button { activeChangeIndex -= 1; changeJumpTrigger += 1 } label: {
+                        Image(systemName: "chevron.up").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 22, height: 22).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor().help("Previous change")
+                    Button { activeChangeIndex += 1; changeJumpTrigger += 1 } label: {
+                        Image(systemName: "chevron.down").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 22, height: 22).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor().help("Next change")
+                }.padding(.horizontal, 3).background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
             }
             OverflowMenuButton(help: "File actions") { close in
                 if model.localURL != nil { DarkPopoverRow(title: "Reveal in Finder", icon: "folder") { model.revealInFinder(); close() } }
@@ -1158,8 +1130,8 @@ struct FileViewerContentView: View {
                 if !model.resolvedPath.isEmpty { DarkPopoverRow(title: "Copy path", icon: "doc.on.doc") { model.copyPath(); close() } }
                 if model.localURL != nil || model.remoteRawURL != nil || !model.content.isEmpty { DarkPopoverRow(title: "Download", icon: "arrow.down.circle") { model.downloadFile(); close() } }
                 if let onShowFilesList { DarkPopoverRow(title: "Project files", icon: "folder.badge.gearshape") { onShowFilesList(); close() } }
-                if canSearch { DarkPopoverRow(title: "Jump to line", icon: "number") { model.showDiff = false; showFind = true; if findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { findQuery = ":" }; close() } }
-                if model.kind == .markdown && !model.showDiff && !model.loading && model.error == nil { DarkPopoverRow(title: model.showRawMarkdown ? "Show rendered Markdown" : "Show raw Markdown", icon: "doc.plaintext") { model.showRawMarkdown.toggle(); close() } }
+                if canSearch { DarkPopoverRow(title: "Jump to line", icon: "number") { showFind = true; if findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { findQuery = ":" }; close() } }
+                if model.kind == .markdown && !model.loading && model.error == nil { DarkPopoverRow(title: model.showRawMarkdown ? "Show rendered Markdown" : "Show source & inline diff", icon: "doc.plaintext") { model.showRawMarkdown.toggle(); close() } }
                 if !model.content.isEmpty { DarkPopoverRow(title: model.copied ? "Copied" : "Copy contents", icon: "doc.on.clipboard") { model.copyContent(); close() } }
                 if model.localURL != nil || model.remoteRawURL != nil { DarkPopoverRow(title: "Open in Default App", icon: "arrow.up.right.square", disabled: model.openingExternal) { model.openInExternalApp(); close() } }
             }
@@ -1170,28 +1142,25 @@ struct FileViewerContentView: View {
         }.padding(.horizontal, embedded ? 12 : 16).padding(.vertical, embedded ? 7 : 9).background(Ink.card)
     }
 
-    @ViewBuilder private var bodyArea: some View {
-        if model.showDiff {
-            if model.loadingDiff && model.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                VStack(spacing: 10) { Spinner(); Text("Loading diff…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !model.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let raw = model.diffText.trimmingCharacters(in: .whitespacesAndNewlines), norm = (raw.contains("diff --git ") || raw.contains("+++ ")) ? raw : "--- a/\(model.displayName)\n+++ b/\(model.displayName)\n\(raw)"
-                ScrollView { DiffOutcomeView(diff: norm, hideSingleFileHeader: true, onQuote: { sendQuote($0) }).padding(12) }.scrollIndicators(.never)
-            } else {
-                VStack(spacing: 10) { Text("No git diff available for \(model.displayName).").font(Ink.bodyFont).foregroundStyle(Ink.faint); Button("View full file") { model.showDiff = false }.buttonStyle(Pill()) }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        } else if model.loading {
+    @ViewBuilder private func bodyArea(_ diffRes: UnifiedInlineDiff.Result) -> some View {
+        let fileExt = model.target?.ext.isEmpty == false ? model.target!.ext : ((model.resolvedPath as NSString).pathExtension.lowercased())
+        let displayPath = model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath
+        if model.loading && diffRes.rows.isEmpty {
             VStack(spacing: 10) { Spinner(); Text("Loading \(model.displayName)…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let err = model.error {
-            VStack(spacing: 12) {
-                Image(systemName: "doc.questionmark").font(.system(size: 24)).foregroundStyle(Ink.faint)
-                Text(err).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).multilineTextAlignment(.center)
-                if !model.resolvedPath.isEmpty { Text(model.resolvedPath).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).multilineTextAlignment(.center).padding(.horizontal, 24) }
-                HStack(spacing: 8) {
-                    Button("Retry") { model.reload() }.buttonStyle(Pill(primary: true))
-                    if !model.resolvedPath.isEmpty { Button(model.copied ? "Copied path" : "Copy path") { model.copyPath() }.buttonStyle(Pill()) }
-                }
-            }.padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !diffRes.rows.isEmpty {
+                UnifiedInlineDiffLinesView(result: diffRes, path: displayPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, activeChangeIndex: activeChangeIndex, changeJumpTrigger: changeJumpTrigger, autoJumpToFirstChange: true, onQuote: { sendQuote($0) })
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "doc.questionmark").font(.system(size: 24)).foregroundStyle(Ink.faint)
+                    Text(err).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).multilineTextAlignment(.center)
+                    if !model.resolvedPath.isEmpty { Text(model.resolvedPath).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).multilineTextAlignment(.center).padding(.horizontal, 24) }
+                    HStack(spacing: 8) {
+                        Button("Retry") { model.reload() }.buttonStyle(Pill(primary: true))
+                        if !model.resolvedPath.isEmpty { Button(model.copied ? "Copied path" : "Copy path") { model.copyPath() }.buttonStyle(Pill()) }
+                    }
+                }.padding(32).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         } else {
             VStack(spacing: 0) {
                 if model.truncated {
@@ -1201,7 +1170,7 @@ struct FileViewerContentView: View {
                     }.padding(.horizontal, 20).padding(.vertical, 7).background(Ink.card); Hair()
                 }
                 switch model.kind {
-                case .markdown where !model.showRawMarkdown && findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeLineRange == nil:
+                case .markdown where !model.showRawMarkdown && diffRes.changeRowIds.isEmpty && findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeLineRange == nil:
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) { RichOutcomeView(markdown: model.content, baseDir: model.parentDir, projectSlug: projectSlug ?? model.target?.projectSlug, onQuote: { sendQuote($0) }, onOpenLink: onOpenLink) }
                             .padding(.horizontal, embedded ? 16 : 32).padding(.vertical, embedded ? 14 : 24)
@@ -1209,9 +1178,8 @@ struct FileViewerContentView: View {
                     }.scrollIndicators(.never)
                 case .markdown, .code, .text:
                     let qActive = !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let fileExt = model.target?.ext.isEmpty == false ? model.target!.ext : ((model.resolvedPath as NSString).pathExtension.lowercased())
-                    if qActive || activeLineRange != nil || model.content.count <= 120_000 {
-                        FileViewerLinesView(text: model.content, path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, onQuote: { sendQuote($0) })
+                    if !diffRes.changeRowIds.isEmpty || qActive || activeLineRange != nil || model.content.count <= 160_000 {
+                        UnifiedInlineDiffLinesView(result: diffRes, path: displayPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, activeChangeIndex: activeChangeIndex, changeJumpTrigger: changeJumpTrigger, autoJumpToFirstChange: model.showDiff, onQuote: { sendQuote($0) })
                     } else { FileViewerCodeView(text: model.content, ext: fileExt) }
                 case .pdf, .html: FileViewerWebView(localURL: model.localURL, remoteURL: model.remoteRawURL)
                 case .image: FileViewerImageView(localURL: model.localURL, remoteURL: model.remoteRawURL, name: model.displayName)
@@ -1233,17 +1201,6 @@ struct FileViewerContentView: View {
                 }
             }
         }
-    }
-
-    private func segBtn(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(Ink.metaFont(.medium))
-                .foregroundStyle(on ? Ink.text : Ink.muted)
-                .padding(.horizontal, 10)
-                .frame(height: 22)
-                .background(on ? Ink.on : Color.clear, in: Capsule())
-        }.buttonStyle(HandPlain()).handCursor()
     }
 }
 

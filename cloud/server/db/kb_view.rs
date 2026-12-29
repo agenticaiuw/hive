@@ -376,8 +376,6 @@ mod tests {
         assert!(cm["history"][0]["changes"].as_array().is_some_and(|c| c.iter().any(|x| x["kind"] == "opportunity")));
         let arch = handle_action(&hive, &json!({"kind":"archive_object","id":opp_id})).unwrap();
         assert!(!arch["snapshot"]["objects"].as_array().unwrap().iter().any(|o| o["id"] == opp_id));
-        let sync_prompt = hive_protocol::rules::personal_audit_prompt(&json!({"mode":"sync","since_ms":1000}));
-        assert!(sync_prompt.contains("NEVER list active coding sessions") && sync_prompt.contains("ONE single missing data source"));
         let def = snap["defaults"].as_array().unwrap().iter().find(|d| s(&d["title"]) == "Flight Defaults").unwrap();
         assert!(s(&def["summary_text"]).contains("EVA Air") && !s(&def["summary_text"]).contains("[object Object]"));
         let sis = snap["contacts"].as_array().unwrap().iter().find(|c| s(&c["email"]) == "alex@example.com").unwrap();

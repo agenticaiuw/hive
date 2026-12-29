@@ -35,8 +35,8 @@ fn subagent_parity_binding_exit_demotion_vitals_and_live_outcome_logs() {
     let (h, tok, _t) = setup("e2e");
     let (aid, root, ck1, ck2, ck3) = seed(&h, "parity-proj");
     let ts = db::now();
-    let st0 = catchup_view::start_tasks_batch(&h, &json!({"task": ck1})).unwrap();
-    assert_eq!((st0["started"].as_array().unwrap().len(), st0["deferred_to_open"].as_array().unwrap().len(), st(&h, ck1).as_str()), (0, 1, "open"));
+    let st0_err = catchup_view::start_tasks_batch(&h, &json!({"task": ck1})).unwrap_err();
+    assert!(st0_err.contains("active concurrency cap is 0") && st0_err.contains("spawn_subagent") && st(&h, ck1) == "open", "got: {st0_err}");
     h.db.run("update tasks set status='working', updated=? where id in (?,?)", &[json!(ts), json!(ck1), json!(ck2)]); h.bump();
     let vis_w = |v: &Value| v["tasks"].as_array().unwrap().iter().filter(|t| t["agent_id"].as_i64() == Some(aid) && t["mode"] == "checklist" && t["status"] == "working").count();
     assert_eq!(vis_w(&get(&h, &tok, "/api/state")), 0);

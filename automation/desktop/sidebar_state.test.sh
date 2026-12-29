@@ -133,7 +133,46 @@ struct SidebarStateTests {
         var fieldNeeds = TaskItem(id: 943, title: "Fill form", status: "needs", project: "hive", need: "Form", updated: 100); fieldNeeds.clarifyFields = [ClarifyField(id: "k", label: "Key", kind: "text", options: [], defaultValue: "", placeholder: "", hint: "", required: true)]
         var qNeeds = TaskItem(id: 944, title: "Question card", status: "needs", project: "hive", need: "Answer", updated: 100); qNeeds.question = "Which region?"
         precondition(IdeStore.shouldOptimisticallyClearWaitingOnFreeText(plainNeeds) && !IdeStore.shouldOptimisticallyClearWaitingOnFreeText(optNeeds) && !IdeStore.shouldOptimisticallyClearWaitingOnFreeText(fieldNeeds) && !IdeStore.shouldOptimisticallyClearWaitingOnFreeText(qNeeds), "Free-text follow-up must preserve open clarify/question cards")
-        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty composer, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard)")
+        // Canonical server waiting counts: Home badge == exact sum of sidebar Projects + standalone Sessions ALWAYS, excluding archived projects & owner tasks
+        let canonJSON = Data(#"{"projects":[{"slug":"p1","title":"P1","path":"/Users/you/p1","status":"active","waiting_count":2},{"slug":"p2","title":"P2","path":"/Users/you/p2","status":"active","waiting_count":1},{"slug":"p-arch","title":"Archived","path":"/Users/you/p-arch","status":"archived","waiting_count":5}],"tasks":[{"id":9501,"title":"P1 wait","status":"needs","project":"p1","need":"Reply","updated":1000},{"id":9502,"title":"Solo wait","status":"needs","project":"","agent_id":77,"need":"Confirm","updated":1100},{"id":9503,"title":"Personal owner task","status":"open","project":"p1","assignee":"owner","need":"","updated":1200},{"id":9504,"title":"Archived wait","status":"needs","project":"p-arch","need":"Ignore","updated":1300}],"now":2000}"#.utf8)
+        let canonParsed = IdeStore.parseDashboardState(data: canonJSON, prevTok: [:])!
+        let canonProjs = CalmRailModel.buildProjects(tasks: canonParsed.tasks!, projects: canonParsed.projects!)
+        let canonFolderProjs = CalmRailModel.buildFolderProjects(tasks: canonParsed.tasks!, projects: canonParsed.projects!)
+        let canonSolo = CalmRailModel.buildStandaloneSessions(tasks: canonParsed.tasks!, projects: canonParsed.projects!)
+        let canonSum = canonFolderProjs.reduce(0) { $0 + $1.waitingCount } + canonSolo.reduce(0) { $0 + $1.waitingCount }
+        precondition(canonProjs.first { $0.slug == "p1" }?.waitingCount == 2 && canonProjs.first { $0.slug == "p2" }?.waitingCount == 1 && !canonProjs.contains { $0.slug == "p-arch" }, "Server waiting_count must drive sidebar projects and exclude archived")
+        precondition(CalmRailModel.homeWaitingBadgeCount(folderProjects: canonFolderProjs, standaloneSessions: canonSolo) == canonSum && canonSum == 4, "Home waiting badge must ALWAYS equal exact sum of sidebar Projects + standalone Sessions: \(canonSum)")
+        precondition(!canonParsed.tasks!.first { $0.id == 9503 }!.countsAsWaiting, "Personal assignee=owner tasks must never count as waiting")
+        // Optimistic waiting clear decrements project serverWaitingCount too
+        let optStore = IdeStore(defaults: defaults, startPolling: false); optStore.projects = canonParsed.projects!; optStore.tasks = canonParsed.tasks!
+        let g0 = optStore.stateMutationGen
+        _ = optStore.markWaitingClearedOptimistically(taskIds: [9501], nowMs: 2500)
+        var nextCanonTasks = canonParsed.tasks!, nextCanonApprovals: [ApprovalItem] = [], nextCanonProjs = canonParsed.projects!
+        optStore.applyOptimisticWaitingState(to: &nextCanonTasks, approvals: &nextCanonApprovals, projects: &nextCanonProjs, requestGen: g0, nowMs: 2600)
+        precondition(nextCanonProjs.first { $0.slug == "p1" }?.serverWaitingCount == 1, "Optimistic waiting clear must decrement serverWaitingCount during stale polls")
+        // Live Right-Panel Subagent auto-poll gating, server completion merge, live 1-line activity preview, and failover dedup
+        let liveWorkingSub = SubagentItem(["id": "task:5001", "name": "Build Worker", "status": "working", "activity": "Running suite", "updated": 100_000, "task_id": 5001])
+        let doneSub5000 = SubagentItem(["id": "task:5002", "name": "Finished Worker", "status": "done", "updated": 100_000, "task_id": 5002])
+        precondition(IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: true, activeTabKind: .subagent, sub: liveWorkingSub), "Open .subagent tab inspecting working subagent must auto-poll")
+        precondition(IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: true, activeTabKind: .subagents, sub: liveWorkingSub), "Open .subagents tab inspecting working subagent must auto-poll")
+        precondition(!IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: false, activeTabKind: .subagent, sub: liveWorkingSub), "Closed right panel must not auto-poll")
+        precondition(!IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: true, activeTabKind: .file, sub: liveWorkingSub), "File tab must not auto-poll subagent")
+        precondition(!IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: true, activeTabKind: .subagent, sub: doneSub5000), "Completed subagent must stop auto-polling")
+        let mergedFinished = IdeStore.mergedSubagentFromServer(liveWorkingSub, payload: ["status": "done", "summary": "All tests green", "updated": 166_000])
+        precondition(!mergedFinished.isWorking && mergedFinished.status == "done" && mergedFinished.summary == "All tests green" && mergedFinished.updated == 166_000, "mergedSubagentFromServer must immediately flip completed subagent out of working")
+        let liveEntries: [ChatEntry] = [ChatEntry(id: 1, who: "tool", text: "node --test suite.mjs", at: 108_000)]
+        let actLine = SubagentHistoryBody.liveActivityLine(from: liveEntries, sub: liveWorkingSub, nowMs: 110_000)
+        precondition(actLine == "Working — node --test suite.mjs (2s ago)" && !actLine.contains("·"), "liveActivityLine must surface latest tool + relative age with zero middle dots: \(actLine)")
+        let thinkLine = SubagentHistoryBody.liveActivityLine(from: [ChatEntry(id: 2, who: "thinking", text: "Checking diff", at: 105_000)], sub: liveWorkingSub, nowMs: 110_000)
+        precondition(thinkLine == "Working — Thinking (5s ago)", "liveActivityLine must surface Thinking + age: \(thinkLine)")
+        precondition(SubagentHistoryBody.shouldSuppressConsecutiveFailover(previousNote: "Switched to Codex", nextNote: "Switched to Codex") && !SubagentHistoryBody.shouldSuppressConsecutiveFailover(previousNote: "Switched to Codex", nextNote: "Switched to Claude"))
+        // Deduplicate Needs attention copy above red card + collapse raw subagent delegation prompt wall behind Instructions
+        let errNeedsTask = TaskItem(id: 5020, title: "Fix build", status: "needs", project: "p1", need: "Retry with alternate provider", updated: 2000, why: "Provider quota reached", needsIsError: true)
+        let errWithCard = TaskOutcomeWorkspaceView.waitingDisplay(item: errNeedsTask, detail: nil, isLoading: false, hasInlineErrorCard: true)
+        let errNoCard = TaskOutcomeWorkspaceView.waitingDisplay(item: errNeedsTask, detail: nil, isLoading: false, hasInlineErrorCard: false)
+        precondition(errWithCard.showWhy.isEmpty && errWithCard.showNeed.isEmpty && errNoCard.showWhy == "Provider quota reached" && errNoCard.showNeed == "Retry with alternate provider", "InlineNeedsErrorCard must suppress duplicate Context/Waiting on sections above it: \(errWithCard)")
+        precondition(SubagentHistoryBody.isDelegationPrompt("You own task #99.\n### 1. Inspect\nVerify files.", who: "owner", isFirstEntry: true) && !SubagentHistoryBody.isDelegationPrompt("Please rerun tests", who: "owner", isFirstEntry: false), "Raw subagent delegation prompt must collapse behind Instructions while short replies stay expanded")
+        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty composer, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions)")
     }
 }
 SWIFT

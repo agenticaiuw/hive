@@ -69,9 +69,10 @@ struct ProjectItem: Identifiable, Equatable {
     var doneCount: Int = 0
     var unreadDoneCount: Int = 0
     var subagentOwnerWaitingCount: Int = 0
+    var serverWaitingCount: Int? = nil
     var lastOutcomeAt: Int64 = 0
     var createdAt: Int64 = 0
-    init(slug: String, title: String, path: String, status: String = "active", leadAgentId: Int = 0, leadTaskId: Int = 0, hasFolder: Bool? = nil, vmPath: String = "", defaultNodes: [String] = [], doneCount: Int = 0, unreadDoneCount: Int = 0, subagentOwnerWaitingCount: Int = 0, lastOutcomeAt: Int64 = 0, createdAt: Int64 = 0) {
+    init(slug: String, title: String, path: String, status: String = "active", leadAgentId: Int = 0, leadTaskId: Int = 0, hasFolder: Bool? = nil, vmPath: String = "", defaultNodes: [String] = [], doneCount: Int = 0, unreadDoneCount: Int = 0, subagentOwnerWaitingCount: Int = 0, serverWaitingCount: Int? = nil, lastOutcomeAt: Int64 = 0, createdAt: Int64 = 0) {
         self.slug = slug; self.title = title; self.path = path
         self.status = status
         self.leadAgentId = leadAgentId; self.leadTaskId = leadTaskId
@@ -79,6 +80,7 @@ struct ProjectItem: Identifiable, Equatable {
         self.hasFolder = hasFolder ?? (!path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vmPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         self.doneCount = doneCount; self.unreadDoneCount = unreadDoneCount
         self.subagentOwnerWaitingCount = subagentOwnerWaitingCount
+        self.serverWaitingCount = serverWaitingCount
         self.lastOutcomeAt = lastOutcomeAt; self.createdAt = createdAt
     }
 }
@@ -224,11 +226,8 @@ struct TaskItem: Identifiable, Equatable {
         return k == "owner" || (k.isEmpty && !effectiveNeedsIsError)
     }
     var blockedBy: [Int] { status == "waiting_on" ? dependsOn : [] }
-    var isActionableOwnerTask: Bool {
-        isOwnerTask && !["done", "dropped", "waiting_on"].contains(status) && blockedBy.isEmpty
-    }
     var countsAsWaiting: Bool {
-        (status == "needs" && !isPausedNonOwner) || subagentOwnerWaitingCount > 0 || isActionableOwnerTask
+        !isOwnerTask && ((status == "needs" && !isPausedNonOwner) || subagentOwnerWaitingCount > 0)
     }
     var needsStatusLabel: String {
         hiveNeedsKindLabel(needsKind, isError: effectiveNeedsIsError)
@@ -851,40 +850,6 @@ struct RuleCodeRef: Identifiable, Equatable, Hashable {
     var id: String { "\(kind):\(path):\(line)" }
     var label: String { kind == "tag" && line > 0 ? "\(path):\(line)" : path }
 }
-struct AuditHotspot: Identifiable, Equatable { var id: String { path }; let path: String; let loc: Int }
-struct AuditStep: Identifiable, Equatable { let id, title, detail: String; var enabled: Bool }
-struct AuditDir: Identifiable, Equatable { var id: String { dir }; let dir: String; let files, loc: Int }
-struct CodebaseAuditPlan: Equatable {
-    let folder, name: String
-    let codeFiles, totalLoc, testFiles, gitCommits, findingsTotal: Int
-    let hasPropertyTests: Bool
-    let dirs: [AuditDir]
-    let hotspots: [AuditHotspot]
-    var steps: [AuditStep]
-    var payload: [String: Any] {
-        ["folder": folder, "name": name, "code_files": codeFiles, "total_loc": totalLoc, "test_files": testFiles,
-         "git_commits": gitCommits, "findings_total": findingsTotal, "has_property_tests": hasPropertyTests,
-         "dirs": dirs.map { ["dir": $0.dir, "files": $0.files, "loc": $0.loc] },
-         "hotspots": hotspots.map { ["path": $0.path, "loc": $0.loc] },
-         "steps": steps.map { ["id": $0.id, "title": $0.title, "detail": $0.detail, "enabled": $0.enabled] }]
-    }
-    static func parse(_ r: [String: Any]) -> CodebaseAuditPlan {
-        let num = { (k: String) in (r[k] as? NSNumber)?.intValue ?? 0 }
-        let dirs = (r["dirs"] as? [[String: Any]] ?? []).compactMap { d -> AuditDir? in
-            let n = d["dir"] as? String ?? ""; return n.isEmpty ? nil : AuditDir(dir: n, files: (d["files"] as? NSNumber)?.intValue ?? 0, loc: (d["loc"] as? NSNumber)?.intValue ?? 0)
-        }
-        let spots = (r["hotspots"] as? [[String: Any]] ?? []).compactMap { h -> AuditHotspot? in
-            let p = h["path"] as? String ?? ""; return p.isEmpty ? nil : AuditHotspot(path: p, loc: (h["loc"] as? NSNumber)?.intValue ?? 0)
-        }
-        let steps = (r["steps"] as? [[String: Any]] ?? []).map { s in
-            AuditStep(id: s["id"] as? String ?? "", title: s["title"] as? String ?? "", detail: s["detail"] as? String ?? "", enabled: (s["enabled"] as? Bool) ?? true)
-        }
-        return CodebaseAuditPlan(folder: r["folder"] as? String ?? "", name: r["name"] as? String ?? "project",
-                                 codeFiles: num("code_files"), totalLoc: num("total_loc"), testFiles: num("test_files"),
-                                 gitCommits: num("git_commits"), findingsTotal: num("findings_total"),
-                                 hasPropertyTests: (r["has_property_tests"] as? Bool) ?? false, dirs: dirs, hotspots: spots, steps: steps)
-    }
-}
 struct RuleItem: Identifiable, Equatable {
     let id: Int; let text, scope, code: String
     var checkCmd = "", whenJson = ""; var hits = 0, fails = 0, acks = 0, exposures = 0
@@ -947,60 +912,6 @@ struct Fact: Identifiable, Equatable {
         if section == "Playbooks" { return "playbooks" }
         let c = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return c.isEmpty ? "general" : c
-    }
-}
-struct AlwaysOnRun: Identifiable, Equatable {
-    let id: Int; let title, status, summary: String; let updated: Int64
-    init(_ r: [String: Any]) {
-        id = (r["id"] as? NSNumber)?.intValue ?? 0
-        title = r["title"] as? String ?? "Run"
-        status = r["status"] as? String ?? ""
-        summary = r["summary"] as? String ?? ""
-        updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
-    }
-}
-struct AlwaysOnHistoryItem: Identifiable, Equatable {
-    var id: String { "\(at)-\(summaryText)" }
-    let at: Int64; let summaryText, llmError: String
-    init(_ r: [String: Any]) {
-        at = (r["at"] as? NSNumber)?.int64Value ?? 0
-        summaryText = r["summary_text"] as? String ?? ""
-        llmError = r["llm_error"] as? String ?? ""
-    }
-}
-struct AlwaysOnGap: Identifiable, Equatable {
-    let id: Int; let scope, summary: String; let updated: Int64
-    init(_ r: [String: Any]) {
-        id = (r["id"] as? NSNumber)?.intValue ?? 0
-        scope = r["scope"] as? String ?? ""
-        summary = r["summary"] as? String ?? ""
-        updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
-    }
-}
-struct AlwaysOnAgent: Identifiable, Equatable {
-    let id, name, status, statusLabel, summary: String; let lastRunAt: Int64; let pendingEvents, openDecisions, openGaps, activeTaskId: Int
-    let enabled: Bool; let recentRuns: [AlwaysOnRun]; let history: [AlwaysOnHistoryItem]; let gaps: [AlwaysOnGap]
-    init(_ r: [String: Any]) {
-        id = r["id"] as? String ?? ""; name = r["name"] as? String ?? id; status = r["status"] as? String ?? "watching"
-        statusLabel = (r["status_label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (status == "consolidating" ? "Consolidating…" : status == "indexing" ? "Indexing live" : status == "paused" ? "Paused" : "Watching")
-        lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0; pendingEvents = (r["pending_events"] as? NSNumber)?.intValue ?? 0
-        openDecisions = (r["open_decisions"] as? NSNumber)?.intValue ?? 0
-        openGaps = (r["open_gaps"] as? NSNumber)?.intValue ?? 0; activeTaskId = (r["active_task_id"] as? NSNumber)?.intValue ?? 0
-        enabled = (r["enabled"] as? Bool) ?? (status != "paused")
-        recentRuns = (r["recent_runs"] as? [[String: Any]] ?? []).map(AlwaysOnRun.init)
-        history = (r["history"] as? [[String: Any]] ?? []).map(AlwaysOnHistoryItem.init)
-        gaps = (r["gaps"] as? [[String: Any]] ?? []).map(AlwaysOnGap.init)
-        if let s = r["summary"] as? String, !s.isEmpty { summary = s }
-        else if let m = r["last_summary"] as? [String: Any] {
-            let cm = (m["contacts_merged"] as? NSNumber)?.intValue ?? 0, ou = (m["orgs_unified"] as? NSNumber)?.intValue ?? 0, pr = (m["pruned"] as? NSNumber)?.intValue ?? 0
-            summary = [cm > 0 ? "\(cm) dupes merged" : "", ou > 0 ? "\(ou) orgs unified" : "", pr > 0 ? "\(pr) pruned" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
-        } else { summary = "" }
-    }
-}
-struct KnowledgeHealth: Equatable {
-    let indexLifeEnabled: Bool
-    static func parse(_ d: [String: Any]) -> KnowledgeHealth {
-        KnowledgeHealth(indexLifeEnabled: (d["index_life"] as? [String: Any])?["enabled"] as? Bool ?? false)
     }
 }
 struct SavedCredential: Identifiable, Equatable {
@@ -1482,17 +1393,4 @@ struct PendingTtsDownload: Equatable {
     let text: String
     let label: String
     let sizeMb: Int
-}
-
-struct SpecialistItem: Identifiable, Equatable {
-    let id: Int; let domain, title, description, status, prompt: String
-    let taskId, agentId, useCount: Int; let lastUsedAt: Int64; let projects: [String]
-    var itemKey: String { id > 0 ? "obj:\(id)" : "dom:\(domain):\(taskId)" }
-    init(_ r: [String: Any]) {
-        id = (r["id"] as? NSNumber)?.intValue ?? 0; domain = r["domain"] as? String ?? ""; title = r["title"] as? String ?? ""
-        description = r["description"] as? String ?? ""; status = r["status"] as? String ?? "dormant"; prompt = r["prompt"] as? String ?? ""
-        taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0; agentId = (r["agent_id"] as? NSNumber)?.intValue ?? 0
-        useCount = (r["use_count"] as? NSNumber)?.intValue ?? 0; lastUsedAt = (r["last_used_at"] as? NSNumber)?.int64Value ?? 0
-        projects = (r["projects"] as? [String]) ?? []
-    }
 }

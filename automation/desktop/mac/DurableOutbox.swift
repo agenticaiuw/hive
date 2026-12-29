@@ -117,7 +117,6 @@ final class DurableOutboxStore {
 private struct OutboxFileBody: Encodable { let data: String }
 private struct OutboxFileResp: Decodable { let path: String? }
 private struct OutboxMsgBody: Encodable { let text: String; let client_msg_id: String; let queue: Bool? }
-private struct OutboxReqBody: Encodable { let text: String; let node: String; let client_msg_id: String }
 private struct OutboxSessBody: Encodable { let prompt, folder, project, provider, model, effort, node, client_msg_id: String; let edit_on_device, workspace_transferred: Bool; let nodes: [String] }
 
 @MainActor
@@ -174,10 +173,10 @@ extension IdeStore {
         let text = parts.joined(separator: "\n\n"); guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
         let res: (ok: Bool, transient: Bool, data: Data?)
         if let tid = entry.taskId, tid > 0 { res = await postOutbox("/api/tasks/\(tid)/message", body: OutboxMsgBody(text: text, client_msg_id: entry.clientMsgId, queue: entry.queue == true ? true : nil), timeout: 30) }
-        else if entry.forceNewSession == true || !(entry.folder ?? "").isEmpty || !entry.projectSlug.isEmpty {
+        else {
             let folder = entry.folder ?? "", onMac = vmConnected && !folder.isEmpty && transferredWorkspaces[folder] == nil
             res = await postOutbox("/api/sessions", body: OutboxSessBody(prompt: text, folder: transferredWorkspaces[folder] ?? folder, project: entry.projectSlug, provider: provider, model: model, effort: effort == "default" ? "" : effort, node: "mac", client_msg_id: entry.clientMsgId, edit_on_device: onMac, workspace_transferred: transferredWorkspaces[folder] != nil, nodes: onMac ? ["vm", "mac"] : ["vm"]), timeout: 30)
-        } else { res = await postOutbox("/api/requests", body: OutboxReqBody(text: text, node: "mac", client_msg_id: entry.clientMsgId), timeout: 30) }
+        }
         return res.ok ? 0 : (res.transient ? 1 : 2)
     }
     private func postOutbox<T: Encodable>(_ path: String, body: T, timeout: TimeInterval) async -> (ok: Bool, transient: Bool, data: Data?) {

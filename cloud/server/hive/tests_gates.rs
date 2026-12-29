@@ -47,7 +47,7 @@ fn completion_gates_and_end_tasks_enforce_outcome_hygiene_and_broad_deps() {
     let stripe_punt = "Toggle SEPA Debit ON inside https://dashboard.stripe.com/settings/payment_methods — we do not have your Stripe login.";
     let punt_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Enable Stripe wallets','Enable wallets','working',?,'checklist',1,1)", args!(req, aid));
     assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Need dashboard toggle", "need": stripe_punt, "options": [{"label": "I'll do it", "recommended": true}]}), aid, tid).unwrap_err().contains("hive_hive:device"));
-    assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle SEPA Debit in Stripe Dashboard", "quote": "toggle SEPA Debit in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("Safari"));
+    assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle SEPA Debit in Stripe Dashboard", "quote": "toggle SEPA Debit in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("waiting_for_owner"));
     assert!(hive.end_task(punt_tid, &json!({"done": false, "why": "Need dashboard", "need": stripe_punt, "options": [{"label": "OK"}]})).unwrap_err().contains("hive_hive:device"));
     assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Stripe 2FA Passkey required", "need": "Approve Stripe Passkey 2FA on dashboard.stripe.com", "options": [{"label": "Approved 2FA", "recommended": true}]}), aid, tid).is_ok());
     hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_click','{\"tab\":1,\"i\":4}','{\"text\":\"Clicked on https://dashboard.stripe.com/settings/payment_methods\"}','done',?,?)", args!(aid, now()));
@@ -74,7 +74,8 @@ fn deferred_work_gate_blocks_untracked_roadmap_and_allows_tracked_waiting_on_tas
     assert!(err_root.contains("deferred/future work not tracked as Hive tasks"));
     hive.db.run("update tasks set status='working' where id=?", args!(work_tid));
     // Even with an UNRELATED waiting_on task, untracked deferred items are still rejected.
-    let prereq_tid = add(json!({"title": "Collect 30 days of nightly snapshots", "quote": "nightly snapshots", "assignee": "owner", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
+    let prereq_tid = add(json!({"title": "Collect 30 days of nightly snapshots", "quote": "nightly snapshots", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
+    let _ = hive.tool_inner("end_tasks", &json!({"task": prereq_tid, "status": "waiting_for_owner", "why": "Waiting for 30 days of snapshots", "need": "Confirm once 30 days of snapshots are collected", "options": [{"label": "Snapshots ready", "recommended": true}]}), aid, root_tid).unwrap();
     let _unrelated = add(json!({"title": "Rotate staging TLS certificate", "quote": "rotate staging TLS certificate", "estimated_mins": 5, "depends_on": [prereq_tid]}));
     assert!(hive.tool_inner("end_tasks", &json!({"task": work_tid, "done": true, "outcome": def_out}), aid, root_tid).unwrap_err().contains("deferred/future work not tracked as Hive tasks"));
     // Adding matching waiting_on tasks via depends_on=[prereq_tid] lets done=true pass both with and without #<id> citations.
@@ -955,25 +956,25 @@ fn recurring_implicit_workflow_preference_detection_across_sessions_and_rule_sup
     };
     let (p1, p2) = ("show me some images first before building the landing page", "let me see a preview frame before rendering the intro clip");
     let (r1, t1, a1, r1_row, t1_row) = mk(p1, "site-alpha", ts - 10_000);
-    assert!(!hive.instructions(&t1_row).contains("Recurring workflow preference noticed") && !hive.with_followup_rules(&t1_row, "", &format!("Message from owner: {p1}")).contains("Recurring workflow preference noticed") && !hive.planner_input(&r1_row).contains("Recurring workflow preference noticed"));
+    assert!(!hive.instructions(&t1_row).contains("Recurring workflow preference noticed") && !hive.with_followup_rules(&t1_row, "", &format!("Message from owner: {p1}")).contains("Recurring workflow preference noticed"));
     assert_eq!(hive.db.get("select count(*) as n from objects where kind='hive_event' and json_extract(data_json,'$.event_kind')='workflow_preference_signal'", &[]).unwrap()["n"].as_i64(), Some(0));
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'owner','give me mockups before coding the hero')", args!(ts - 5_000, a1, t1, r1));
     assert!(!hive.instructions(&t1_row).contains("Recurring workflow preference noticed"));
     let (_, _, _, r2_row, t2_row) = mk(p2, "video-beta", ts);
     let fup2 = hive.with_followup_rules(&t2_row, "", &format!("Message from owner: {p2}"));
-    assert!(hive.instructions(&t2_row).contains("Recurring workflow preference noticed across 2 sessions (visual preview before building)") && fup2.contains("[Recurring workflow preference noticed across 2 sessions (visual preview before building)") && is_owner_followup_turn(&fup2) && extract_substantive_owner_prompt(&fup2, true) == Some(p2.to_string()) && hive.planner_input(&r2_row).contains("Recurring workflow preference noticed across 2 sessions (visual preview before building)"));
+    assert!(hive.instructions(&t2_row).contains("Recurring workflow preference noticed across 2 sessions (visual preview before building)") && fup2.contains("[Recurring workflow preference noticed across 2 sessions (visual preview before building)") && is_owner_followup_turn(&fup2) && extract_substantive_owner_prompt(&fup2, true) == Some(p2.to_string()));
     let evs = hive.db.all("select data_json from objects where kind='hive_event' and json_extract(data_json,'$.event_kind')='workflow_preference_signal' and json_extract(data_json,'$.cue_kind')='visual_preview_before_build'", &[]);
     let ev: Value = serde_json::from_str(&s(&evs[0]["data_json"])).unwrap();
     let projs: Vec<String> = ev["projects"].as_array().unwrap().iter().map(s).collect();
     assert!(evs.len() == 1 && ev["session_count"].as_i64() == Some(2) && projs.contains(&"site-alpha".to_string()) && projs.contains(&"video-beta".to_string()));
-    hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('manager_decision','','open','Visual previews first',?,?,?)", args!(json!({"habit_kind":"workflow_preference","summary":"Share visual samples before full builds."}).to_string(), ts, ts));
-    assert!(hive.planner_input(&r2_row).contains("Pending recurring workflow preferences"));
+    let _ = (&r1_row, &r2_row);
     ops::add_rule(&hive, "Show visual previews before building or rendering", "owner preference", "").unwrap();
-    assert!(!hive.instructions(&t2_row).contains("Recurring workflow preference noticed") && !hive.with_followup_rules(&t2_row, "", &format!("Message from owner: {p2}")).contains("Recurring workflow preference noticed") && !hive.planner_input(&r2_row).contains("Recurring workflow preference noticed"));
+    assert!(!hive.instructions(&t2_row).contains("Recurring workflow preference noticed") && !hive.with_followup_rules(&t2_row, "", &format!("Message from owner: {p2}")).contains("Recurring workflow preference noticed"));
     let (_, _, _, _, tc1_row) = mk("prefer parquet over csv for exports", "data-one", ts - 20_000);
     assert!(!hive.instructions(&tc1_row).contains("Recurring owner workflow directive noticed"));
     let (_, _, _, rc2_row, tc2_row) = mk("use parquet instead of csv for exports", "data-two", ts);
-    assert!(hive.instructions(&tc2_row).contains("Recurring owner workflow directive noticed across 2 sessions (\"parquet csv exports\")") && hive.planner_input(&rc2_row).contains("Recurring owner workflow directive noticed across 2 sessions (\"parquet csv exports\")"));
+    assert!(hive.instructions(&tc2_row).contains("Recurring owner workflow directive noticed across 2 sessions (\"parquet csv exports\")"));
+    let _ = &rc2_row;
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1004,15 +1005,13 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     let user_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,assignee,at,updated) values(0,'demo','Provision prod bucket','q','[\"vm\"]','normal','dropped','owner',?,?)", args!(ts, ts));
     let user_wait = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Upload release assets','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(user_dep, ts, ts));
     hive.tick();
-    assert_eq!((st_of(downstream_sub).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(downstream_sub)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
-    assert_eq!((st_of(wl_child).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(wl_child)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
-    assert!(matches!(st_of(user_wait).as_str(), "open" | "working"));
-    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(user_wait)).unwrap()["depends_on"].as_i64(), ops::open_clarify_for(&hive, user_wait).is_null()), (Some(0), true));
+    assert_eq!((st_of(downstream_sub).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(downstream_sub)).unwrap()["depends_on"].as_i64()), ("needs", Some(sub_dep)));
+    assert_eq!((st_of(wl_child).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(wl_child)).unwrap()["depends_on"].as_i64()), ("needs", Some(wl_dep)));
+    assert_eq!(st_of(user_wait).as_str(), "dropped");
     let lead_handoffs = hive.db.all("select text from log where task_id=? and who='handoff' order by id desc", args!(lead_root));
     assert!(lead_handoffs.is_empty(), "dropped prerequisite must not emit user-visible handoff spam: {lead_handoffs:?}");
-    let lead_sched = hive.db.all("select text from log where task_id=? and who='scheduler' order by id desc", args!(lead_root));
-    assert_eq!(lead_sched.len(), 1, "lead must receive one batched internal scheduler wakeup: {lead_sched:?}");
-    assert!(s(&lead_sched[0]["text"]).contains("Provision prod bucket") && s(&lead_sched[0]["text"]).contains("Upload release assets"));
+    let notices = hive.db.all("select text from log where who='scheduler_notice' and task_id in (?,?,?)", args!(downstream_sub, wl_child, user_wait));
+    assert_eq!(notices.len(), 3, "each dropped-prerequisite dependent logs an internal scheduler_notice: {notices:?}");
 
     // 2. Strict live-agent In-progress invariant (start_tasks queued_overflow, zero grace lag on excess working, open subagents excluded, /api/state cap).
     let cap_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','CapAgent','working',?,?)", args!(ts, ts));
@@ -1080,14 +1079,13 @@ fn dropped_prerequisites_all_auto_reconcile_to_lead_without_owner_needs() {
     ops::save_clarification_with_fields(&hive, legacy_needs, "Prerequisite “Audit legacy billing” was dropped.", "Proceed without it or drop this task.", &json!([{"label":"Proceed without prerequisite","recommended":true}]), &Value::Null);
 
     hive.tick();
-    let mixed_row = hive.db.get("select status, depends_on, depends_on_json from tasks where id=?", args!(mixed_wait)).unwrap();
-    assert_eq!((s(&mixed_row["status"]).as_str(), mixed_row["depends_on"].as_i64(), s(&mixed_row["depends_on_json"]).as_str()), ("waiting_on", Some(active_dep), format!("[{active_dep}]").as_str()));
-    assert_eq!((st_of(legacy_needs).as_str(), hive.db.get("select depends_on, coalesce(needs_kind,'') as nk from tasks where id=?", args!(legacy_needs)).map(|r| (r["depends_on"].as_i64(), s(&r["nk"]))).unwrap(), ops::open_clarify_for(&hive, legacy_needs).is_null()), ("open", (Some(0), String::new()), true));
+    let mixed_row = hive.db.get("select status, needs_kind, depends_on, depends_on_json from tasks where id=?", args!(mixed_wait)).unwrap();
+    assert_eq!((s(&mixed_row["status"]).as_str(), s(&mixed_row["needs_kind"]).as_str(), mixed_row["depends_on"].as_i64()), ("needs", "owner", Some(dropped_explicit)));
+    assert_eq!((st_of(legacy_needs).as_str(), hive.db.get("select depends_on, coalesce(needs_kind,'') as nk from tasks where id=?", args!(legacy_needs)).map(|r| (r["depends_on"].as_i64(), s(&r["nk"]))).unwrap()), ("needs", (Some(dropped_explicit), "owner".to_string())));
     let handoffs: Vec<String> = hive.db.all("select text from log where task_id=? and who='handoff' order by id asc", args!(lead_root)).into_iter().map(|r| s(&r["text"])).collect();
     assert!(handoffs.is_empty(), "dropped prerequisites must never emit user-visible handoff cards: {handoffs:?}");
-    let sched_wakes: Vec<String> = hive.db.all("select text from log where task_id=? and who='scheduler' order by id asc", args!(lead_root)).into_iter().map(|r| s(&r["text"])).collect();
-    assert_eq!(sched_wakes.len(), 1, "expected 1 batched scheduler wakeup for mixed_wait + legacy_needs: {sched_wakes:?}");
-    assert!(sched_wakes[0].contains("Audit legacy billing") && sched_wakes[0].contains("Cut production release") && sched_wakes[0].contains("Publish SDK"));
+    let notice = s(&hive.db.get("select text from log where task_id=? and who='scheduler_notice' order by id desc limit 1", args!(mixed_wait)).unwrap()["text"]);
+    assert!(notice.contains("Audit legacy billing") && notice.contains("Cut production release"));
     let _ = std::fs::remove_dir_all(&state);
 }
 

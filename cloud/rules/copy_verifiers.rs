@@ -198,6 +198,24 @@ pub fn check_no_n_layer_prose(text: &str) -> Option<String> {
     }
     numbered.iter().enumerate().find(|(_, nums)| nums.len() >= 2).map(|(ni, nums)| format!("Avoid framing designs as arbitrary N-layer / N-tier / N-pillar taxonomies (numbered labels: {}); describe concrete mechanisms and data flows directly.", nums.iter().take(4).map(|n| format!("{} {n}", ["Layer", "Tier", "Pillar"][ni])).collect::<Vec<_>>().join(", ")))
 }
+pub const MAX_OPTION_DETAIL_CHARS: usize = 180;
+
+/// Enforces crisp scannable `options[].detail` lengths on decision cards (<= 180 chars and <= 2 lines)
+/// so agents keep full rationale in `outcome` instead of stuffing essay walls inside option buttons.
+pub fn check_option_detail_concise(label: &str, detail: &str) -> Option<String> {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() { return None; }
+    let chars = trimmed.chars().count();
+    let lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+    if chars > MAX_OPTION_DETAIL_CHARS || lines > 2 {
+        return Some(format!(
+            "Option \"{}\" `detail` is too long ({chars} chars, {lines} line(s); max {MAX_OPTION_DETAIL_CHARS} chars and <= 2 lines). Keep option card details to 1 crisp line and put full rationale in `outcome`.",
+            crate::short(label.trim(), 48)
+        ));
+    }
+    None
+}
+
 pub fn eval_schema_check(fn_name: &str, text: &str, owner_tz_label: Option<&str>, owner_offset_mins: Option<i32>) -> Option<String> {
     match fn_name.trim() { "check_raw_utc_timestamps" => check_raw_utc_timestamps(text, owner_tz_label, owner_offset_mins), "check_unexplained_internal_ids" => check_unexplained_internal_ids(text), "check_buried_decision_prose" => check_buried_decision_prose(text), _ => None }
 }
@@ -247,5 +265,15 @@ mod tests {
         assert!(check_raw_utc_timestamps("No change since 10:09 UTC", None, None).is_some_and(|e| e.contains("10:09 UTC") && e.contains("owner's active device timezone")));
         for ok in ["No change since 4:09 AM CST.", "Owner device time: 2026-12-29 06:30 UTC-6 (America/Chicago).", "America/Chicago (UTC-6) vs UTC+8.", "Converted from UTC, not in UTC.", "Code `10:09 UTC` and `2026-12-29T10:09:00Z`.", "```json\n{\"at\":\"2026-12-29T10:09:00Z\"}\n```", "See [log](https://example.com/run?ts=2026-12-29T10:09:00Z) or https://example.com/2026-12-29T10:09:00Z."] { assert!(check_raw_utc_timestamps(ok, Some("America/Chicago (UTC-6)"), Some(-360)).is_none(), "false positive on {ok:?}"); }
         assert!(check_raw_utc_timestamps("No change since 10:09 UTC.", Some("Europe/London (UTC)"), Some(0)).is_none() && eval_schema_check("check_raw_utc_timestamps", "No change since 10:09 UTC", Some("America/Chicago (UTC-6)"), Some(-360)).is_some() && eval_schema_check("unknown_fn", "10:09 UTC", None, None).is_none());
+    }
+
+    #[test]
+    fn option_detail_concise_rejects_essay_walls_and_multiline_blocks() {
+        assert!(check_option_detail_concise("Compact", "Tighter spacing — less scrolling").is_none());
+        assert!(check_option_detail_concise("Compact", "Line one summary\nLine two tradeoff").is_none());
+        let wall = "This option rewrites the entire pipeline, migrates every historical table, rebuilds three caches, and introduces a second worker pool with custom retry schedules and fallback metrics for every tenant across all regions.";
+        assert!(check_option_detail_concise("Full rewrite", wall).unwrap().contains("too long"));
+        let three_lines = "First point\nSecond point\nThird point";
+        assert!(check_option_detail_concise("Multi", three_lines).unwrap().contains("3 line(s)"));
     }
 }

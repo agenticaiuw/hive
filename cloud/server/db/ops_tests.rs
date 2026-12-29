@@ -321,3 +321,23 @@ fn rule_replacement_and_synthesis_note_preserve_deterministic_checks_unless_allo
     assert_eq!((s(&row4["check_cmd"]).as_str(), s(&row4["verifier_kind"]).as_str(), s(&row4["when_json"]).as_str()), ("", "", ""));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn coding_workspace_memory_search_isolates_personal_memories_while_preserving_curated_durable_memory() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    crate::memory::save_profile_with_origin(&hive.db, "dining_noodle_order", "Prefers spicy miso ramen with extra noodles", &json!({"category": "dining"})).unwrap();
+    crate::memory::save_contact(&hive.db, &json!({"name": "Ramen Chef", "relation": "Friend", "notes": "Knows spicy miso ramen recipe"})).unwrap();
+    crate::memory::save_profile_with_origin(&hive.db, "rust_ramen_bench", "Use cargo bench for ramen parser performance checks", &json!({"category": "engineering"})).unwrap();
+
+    // Coding workspace search filters out personal dining profile & contacts while keeping engineering memory.
+    let ws = memory(&hive, &json!({"action": "search", "query": "ramen", "project": "demo-api"})).unwrap();
+    let ws_keys: Vec<String> = ws["results"].as_array().unwrap().iter().map(|r| s(&r["key"])).collect();
+    assert!(ws_keys.iter().any(|k| k == "rust_ramen_bench"), "expected engineering memory in workspace search: {ws_keys:?}");
+    assert!(!ws_keys.iter().any(|k| k == "dining_noodle_order"), "personal dining memory leaked into workspace search: {ws_keys:?}");
+    assert!(ws["results"].as_array().unwrap().iter().all(|r| s(&r["tier"]) != "contact"), "personal contact leaked into workspace search");
+
+    // Non-workspace / personal search keeps curated durable memories & contacts intact and searchable.
+    let all = memory(&hive, &json!({"action": "search", "query": "ramen"})).unwrap();
+    let all_keys: Vec<String> = all["results"].as_array().unwrap().iter().map(|r| s(&r["key"])).collect();
+    assert!(all_keys.iter().any(|k| k == "dining_noodle_order") && all_keys.iter().any(|k| k == "rust_ramen_bench"), "curated durable memory must remain intact: {all_keys:?}");
+}

@@ -9,7 +9,7 @@ impl Hive {
     pub fn mcp(self: &Arc<Self>, token: &str, m: &Value) -> Result<Option<Value>, String> {
         let (agent, tok_epoch) = self.mcp.lock().unwrap().get(token).copied().ok_or("no such agent")?;
         if agent == 0 {
-            return Ok(hive_protocol::mcp::answer(m, "", || tools::orchestrator().iter().map(tools::for_mcp).collect(), |n, a| self.run_orchestrator_tool(n, a)));
+            return Err("Legacy orchestrator MCP endpoint has been removed.".into());
         }
         let cur_epoch = self.runner_epoch(agent);
         if tok_epoch != cur_epoch {
@@ -24,21 +24,28 @@ impl Hive {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
+                p.insert("status".into(), json!({"type":"string","enum":["done","waiting_for_owner","blocked","waiting_for_subagents"],"description":"First-class turn outcome status (preferred over done:bool): 'done' (completed), 'waiting_for_owner' (needs owner decision/input), 'blocked' (blocked on prerequisite/external), or 'waiting_for_subagents' (Lead yielding cleanly while child subagents run)."}));
                 p.insert("outcome".into(), json!({"type":"string","description":"If deliverables were already recorded in checklist task(s) via end_tasks, pass ONLY a <=12-word turn wrap-up here (NEVER repeat or copy a checklist task's answer into end_turn.outcome or end_turn.reply). Only put a full verified result here when closing a single-task session directly without separate checklist tasks (1-3 short scannable lines + visible screenshots/links above any <details>)."}));
                 p.insert("reply".into(), json!({"type":"string","description":"Concise 1-line pointer or empty string — NEVER repeat answers already written in end_tasks.outcome or end_turn.outcome."}));
                 p.insert("session_title".into(), json!({"type":"string","description":"Optional concise 2-4 word noun-phrase name for this Agent Session's role/workspace when unnamed — NEVER an imperative task sentence starting with Fix/Add/Explain/Switch."}));
-                p.insert("task".into(), json!({"type":"integer","description":"Target task ID when pausing with done=false and options/fields/need in a multi-task session so the question attaches to the right task (never an unrelated checklist item)."}));
-                p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input (done=false): [{label, detail?, recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
+                p.insert("task".into(), json!({"type":"integer","description":"Target task ID when pausing with status='waiting_for_owner'/'blocked' (or done=false) and options/fields/need in a multi-task session so the question attaches to the right task (never an unrelated checklist item)."}));
+                p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input: [{label, detail? (<=180 chars, 1-2 lines), recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
                 p.insert("fields".into(), json!({"type":"array","description":"Optional structured multi-field review inputs (preferred for 2+ decisions/parameters): [{id, label, kind:'choice'|'text'|'toggle'|'confirm', options?, default?, placeholder?, hint?, required?}]","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
             }
+            es["required"] = json!([]);
             es["additionalProperties"] = json!(true);
-            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (or done=false with concise 1-sentence why/need and structured options[]/fields[]).","inputSchema":es}));
+            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (status='done' or done=true), when yielding cleanly while delegated subagents run (status='waiting_for_subagents'), or when pausing (status='waiting_for_owner'|'blocked' or done=false with concise 1-sentence why/need and structured options[]/fields[]).","inputSchema":es}));
             t
         };
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
             if name != "end_turn" { return self.run_tool(name, a, agent, tid); }
-            if !a["done"].is_boolean() { return (false, "Give done (true/false), with outcome or why+need.".into(), vec![]); }
+            let norm = match Self::normalize_end_payload_opts(a, true, true) {
+                Ok(v) => v,
+                Err(e) => return (false, e, vec![]),
+            };
+            let done_flag = norm["done"] == true;
+            let status_str = s(&norm["status"]);
             if let Some(steer_banner) = self.consume_live_owner_steers(agent, tid) {
                 return (
                     false,
@@ -48,21 +55,56 @@ impl Hive {
                     vec![],
                 );
             }
-            if let Some(infs) = a["influences"].as_array().filter(|x| !x.is_empty()) {
+            if let Some(infs) = norm["influences"].as_array().filter(|x| !x.is_empty()) {
                 crate::db::catchup_view::record_influences(self, agent, tid, "end_turn", infs);
             }
-            let st = s(&a["session_title"]);
+            let st = s(&norm["session_title"]);
             if !st.trim().is_empty() && tid > 0 { ops::refine_initial_session_title(self, tid, &st); }
-            let explicit_tid = a["task"].as_i64().unwrap_or(0);
+            let explicit_tid = norm["task"].as_i64().unwrap_or(0);
             let mut resolved_tid = explicit_tid;
             let mut already_paused = 0i64;
-            let is_clarify_pause = a["done"] == false
-                && a["is_error"] != true
-                && (!s(&a["need"]).trim().is_empty()
-                    || a["human_required"] == true
-                    || a["options"].as_array().is_some_and(|x| !x.is_empty())
-                    || a["fields"].as_array().is_some_and(|x| !x.is_empty()));
+            let is_clarify_pause = !done_flag
+                && status_str != "waiting_for_subagents"
+                && norm["is_error"] != true
+                && (status_str == "waiting_for_owner"
+                    || !s(&norm["need"]).trim().is_empty()
+                    || norm["human_required"] == true
+                    || norm["options"].as_array().is_some_and(|x| !x.is_empty())
+                    || norm["fields"].as_array().is_some_and(|x| !x.is_empty()));
+            let can_yield = self.can_lead_yield_to_subagents(agent, tid);
+            if status_str == "waiting_for_subagents" && !can_yield {
+                return (false, "Cannot yield with `status=\"waiting_for_subagents\"`: either no child subagent is actively running or un-delegated ready tasks/owner messages remain.".into(), vec![]);
+            }
+            if !is_clarify_pause && (status_str == "waiting_for_subagents" || (can_yield && (done_flag || s(&norm["need"]).trim().is_empty()))) {
+                let out_folder = if tid > 0 { self.task_folder(tid) } else { String::new() };
+                let out_uploaded = self.auto_upload_outcome_images(&s(&norm["outcome"]), &out_folder);
+                let reply_s = s(&norm["reply"]);
+                self.yield_lead_for_subagents(agent, tid, &reply_s, &out_uploaded);
+                let rec = json!({
+                    "done": false,
+                    "status": "waiting_for_subagents",
+                    "handled_by_ask_owner": true,
+                    "lead_yield_subagents": true,
+                    "task": tid,
+                    "reply": reply_s,
+                    "outcome": out_uploaded,
+                    "_from_mcp_end_turn": true
+                });
+                self.last.lock().unwrap().insert(agent, rec.to_string());
+                return (true, "Yielded cleanly while child subagents are running. End your turn now.".into(), vec![]);
+            }
             if is_clarify_pause {
+                if let Some(arr) = norm["options"].as_array() {
+                    for o in arr {
+                        let lbl = o.as_str().unwrap_or_else(|| o["label"].as_str().unwrap_or(""));
+                        if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(lbl, &s(&o["detail"])) {
+                            return (false, err, vec![]);
+                        }
+                    }
+                }
+                if let Some(arr) = norm["fields"].as_array() {
+                    if let Err(err) = Self::validate_field_option_details(arr) { return (false, err, vec![]); }
+                }
                 if explicit_tid <= 0 {
                     if let Some(pid) = self.recently_paused_checklist_in_turn(agent) {
                         already_paused = pid;
@@ -81,20 +123,21 @@ impl Hive {
             }
             let out_tid = if resolved_tid > 0 { resolved_tid } else { tid };
             let out_folder = if out_tid > 0 { self.task_folder(out_tid) } else { String::new() };
-            let out_uploaded = self.auto_upload_outcome_images(&s(&a["outcome"]), &out_folder);
+            let out_uploaded = self.auto_upload_outcome_images(&s(&norm["outcome"]), &out_folder);
             let mut rec = json!({
-                "done": a["done"],
-                "reply": s(&a["reply"]),
+                "done": done_flag,
+                "status": status_str,
+                "reply": s(&norm["reply"]),
                 "outcome": out_uploaded,
-                "outcome_html": s(&a["outcome_html"]),
-                "outcome_diff": s(&a["outcome_diff"]),
-                "setting_controls": a["setting_controls"],
-                "influences": a["influences"],
-                "why": s(&a["why"]),
-                "need": s(&a["need"]),
-                "options": a["options"],
-                "fields": a["fields"],
-                "human_required": a["human_required"],
+                "outcome_html": s(&norm["outcome_html"]),
+                "outcome_diff": s(&norm["outcome_diff"]),
+                "setting_controls": norm["setting_controls"],
+                "influences": norm["influences"],
+                "why": s(&norm["why"]),
+                "need": s(&norm["need"]),
+                "options": norm["options"],
+                "fields": norm["fields"],
+                "human_required": norm["human_required"],
                 "_from_mcp_end_turn": true
             });
             if resolved_tid > 0 { rec["task"] = json!(resolved_tid); }
@@ -183,64 +226,6 @@ impl Hive {
                 self.db.run("update calls set status='timeout' where id=?", args!(call));
                 Err(if here().is_none() { format!("The {kind} went offline during {tool}: check, then try again.") } else { format!("The {kind} didn't answer {tool} within {secs}s.") })
             }
-        }
-    }
-    pub(crate) fn run_orchestrator_tool(self: &Arc<Self>, name: &str, a: &Value) -> (bool, String, Vec<String>) {
-        let id = crate::api::random(12);
-        let rec = |st: &str, out: &str| self.log(0, 0, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":a,"status":st,"output":short(out, 2000)}).to_string());
-        rec("inProgress", "");
-        let res = match name {
-            "inspect" => ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"])).map(|v| self.annotate_inspect_coordinator(v).to_string()),
-            "history" => Ok(serde_json::to_string(&self.history(&s(&a["query"]), &s(&a["project"]), a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX), 10)).unwrap_or_default()),
-            "memory" => ops::memory(self, a).map(|v| v.to_string()),
-            "objects" => self.run_objects_tool(a),
-            "manage_worker" => {
-                let (act, tid) = (s(&a["action"]), a["task"].as_i64().unwrap_or(0));
-                match act.trim() {
-                    "check_in" => {
-                        let t = s(&a["text"]);
-                        let msg = if t.trim().is_empty() { "Orchestrator check-in: call report_progress with your current phase, progress, and any blockers." } else { &t };
-                        self.message_task(tid, 0, msg, "orchestrator").map(|_| format!("Check-in sent to task #{tid}."))
-                    }
-                    "message" => self.message_task(tid, 0, &s(&a["text"]), "orchestrator").map(|_| format!("Sent message to task #{tid}.")),
-                    "grant" => ops::grant_nodes(self, Actor::orchestrator(), tid, &list(&a["nodes"])).map(|ns| {
-                        let _ = self.message_task(tid, 0, "Orchestrator granted additional device nodes; updated tools are active.", "hive");
-                        format!("Task #{tid} nodes: {}", ns.join(", "))
-                    }),
-                    "start" => self.start_now(tid).map(|_| format!("Started queued task #{tid}.")),
-                    "drop" => { self.drop_task(tid); Ok(format!("Dropped task #{tid}.")) }
-                    other => Err(format!("Unknown manage_worker action '{other}' (use check_in|message|grant|start|drop).")),
-                }
-            }
-            "rule" => match s(&a["action"]).trim() {
-                "" | "add" => {
-                    let ns = { let v = s(&a["namespace"]); if !v.trim().is_empty() { v } else { s(&a["when"]["namespace"]) } };
-                    let sk = { let v = s(&a["source_kind"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_kind"]) } };
-                    let su = { let v = s(&a["source_url"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_url"]) } };
-                    let meta = crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: a["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&a["source_quote"]), enforce_provenance: true, allow_downgrade: a["allow_downgrade"] == true };
-                    ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &s(&a["folder"]), a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), meta).map(|(r, _, note)| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); match note { Some(n) => format!("Saved as R{r}. {n}"), None => format!("Saved as R{r}.") } })
-                }
-                "update" => ops::update_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0), a["text"].as_str(), a["scope"].as_str()).map(|v| { let rid = v["id"].as_i64().unwrap_or(0); ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]); format!("Updated R{rid}.") }),
-                "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0)).map(|_| "Deleted rule.".into()),
-                other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
-            },
-            "lock" => self.lock_files(&list(&a["files"]), 0).map(|v| s(&v)),
-            "reinstall" => ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message),
-            "launch_agent" => self.launch_agent_tool(a, 0),
-            "schedule_task" => self.schedule_task_tool(a, 0),
-            "ui" => {
-                let tid = a["task"].as_i64().unwrap_or(0);
-                if matches!(s(&a["action"]).trim(), "install_addon" | "publish_addon") {
-                    self.tool_inner_opts("ui", a, 0, tid, false).map(|v| if v.is_string() { s(&v) } else { v.to_string() })
-                } else {
-                    self.run_ui_tool(a)
-                }
-            }
-            _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
-        };
-        match res {
-            Ok(t) => { rec("completed", &t); (true, t, vec![]) }
-            Err(e) => { rec("failed", &e); (false, e, vec![]) }
         }
     }
     pub fn run_tool(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> (bool, String, Vec<String>) {
@@ -535,7 +520,10 @@ impl Hive {
             if lbl.is_empty() { return Err(err.into()); }
             let (det, tr) = (s(&o["detail"]).trim().to_string(), s(&o["tradeoff"]).trim().to_string());
             let detail = if det.is_empty() { tr } else if tr.is_empty() { det } else { format!("{det} — {tr}") };
-            out.push(json!({"label": short(lbl, 180), "detail": short(&detail, 600), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}));
+            if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(lbl, &detail) {
+                return Err(err);
+            }
+            out.push(json!({"label": short(lbl, 180), "detail": short(&detail, hive_protocol::rules::copy_verifiers::MAX_OPTION_DETAIL_CHARS), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}));
         }
         if auto_rec && !out.iter().any(|o| o["recommended"] == true) { out[0]["recommended"] = json!(true); }
         Ok(out)
@@ -632,6 +620,7 @@ impl Hive {
                 self.check_browser_autonomy_before_punt(agent, target_tid, &format!("{grounded} {q}"))?;
                 self.prepare_pause_outcome(target_tid, "", &grounded, &q, false)?;
                 let fields = ops::normalize_clarify_fields(&a["fields"])?;
+                Self::validate_field_option_details(&fields)?;
                 let opts = if !fields.is_empty() && a["options"].as_array().is_none_or(Vec::is_empty) {
                     vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
                 } else { Self::normalize_ask_options(&a["options"])? };
@@ -795,15 +784,8 @@ impl Hive {
                     }
                     let quote = s(&spec["quote"]).trim().to_string();
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
-                    let why_t = s(&spec["why"]).trim().to_string();
-                    let need_t = s(&spec["need"]).trim().to_string();
                     if assignee == "owner" {
-                        self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote} {why_t} {need_t}"))?;
-                        let explicit_ctx = spec.get("why").is_some() || spec.get("need").is_some();
-                        let has_ctx = why_t.chars().count() >= 10 || need_t.chars().count() >= 10 || (!explicit_ctx && quote.chars().count() >= 10);
-                        if !has_ctx {
-                            return Err("Owner tasks (`assignee='owner'`) require a non-empty `why` or `need` (>= 10 chars) explaining concretely what the owner needs to review, decide, or approve.".into());
-                        }
+                        return Err("Cannot create `assignee=\"owner\"` tasks via `add_tasks`. Use `ask_owner` or `end_tasks(status=\"waiting_for_owner\", ...)` when owner input or approval is needed.".into());
                     }
                     if quote.is_empty() {
                         return Err("Each task in `add_tasks` requires a non-empty verbatim `quote` from the owner's prompt. Record 1 task per distinct owner ask and use `spawn_subagent` for internal parallel workstreams.".into());
@@ -1050,8 +1032,18 @@ impl Hive {
             "start_tasks" => return crate::db::catchup_view::start_tasks_batch(self, a).map(|mut v| { self.attach_bug_classes_to_start_tasks(agent, task, &mut v); json!(v.to_string()) }),
             "end_tasks" => {
                 if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
-                let mut items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
-                if items.is_empty() { items.push(a.clone()); } else {
+                let mut raw_items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
+                let is_batch = !raw_items.is_empty();
+                if !is_batch { raw_items.push(a.clone()); }
+                let top_status = s(&a["status"]);
+                let mut items: Vec<Value> = Vec::with_capacity(raw_items.len());
+                for mut it in raw_items {
+                    if is_batch && !top_status.trim().is_empty() && s(&it["status"]).trim().is_empty() && it.get("done").is_none() {
+                        if let Some(m) = it.as_object_mut() { m.insert("status".into(), json!(top_status)); }
+                    }
+                    items.push(Self::normalize_end_payload(&it, false)?);
+                }
+                if is_batch {
                     if a["bug_class"].is_object() && !items.iter().any(|it| it["bug_class"].is_object()) { if let Some(it) = items.iter_mut().find(|it| it["done"] == true) { it["bug_class"] = a["bug_class"].clone(); } }
                     if !s(&a["not_a_bug_class_reason"]).trim().is_empty() { for it in &mut items { if it["done"] == true && s(&it["not_a_bug_class_reason"]).trim().is_empty() { it["not_a_bug_class_reason"] = a["not_a_bug_class_reason"].clone(); } } }
                     if a["follow_up"].is_object() && !items.iter().any(|it| it["follow_up"].is_object()) { if let Some(it) = items.iter_mut().find(|it| it["done"] == true) { it["follow_up"] = a["follow_up"].clone(); } }

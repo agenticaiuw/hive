@@ -280,13 +280,27 @@ extension IdeStore {
             approvals.removeAll { $0.id == aid }
         }
         let hasApr = !(approvalId ?? "").isEmpty
+        var clearedByProject: [String: Int] = [:]
         for i in tasks.indices {
             let t = tasks[i]
             let matchDirect = ids.contains(t.id)
             let matchAprSibling = hasApr && t.agentId > 0 && agentIds.contains(t.agentId) && t.status == "needs" && !t.effectiveNeedsIsError && (t.hasPendingApproval || t.progress.lowercased().contains("waiting for approval"))
             if matchDirect || matchAprSibling {
                 optimisticClearedWaiting[t.id] = (baseUpdated: t.updated, at: wall, gen: gen)
-                if t.status == "needs" { Self.clearWaitingFields(&tasks[i]) }
+                if t.status == "needs" {
+                    if !t.isPausedNonOwner && !t.isOwnerTask {
+                        let canon = CalmRailModel.canonicalProjectSlug(t.project, projects: projects).lowercased()
+                        if !canon.isEmpty { clearedByProject[canon, default: 0] += 1 }
+                    }
+                    Self.clearWaitingFields(&tasks[i])
+                }
+            }
+        }
+        if !clearedByProject.isEmpty {
+            for i in projects.indices {
+                if let dec = clearedByProject[projects[i].slug.lowercased()], let cur = projects[i].serverWaitingCount {
+                    projects[i].serverWaitingCount = max(0, cur - dec)
+                }
             }
         }
         if var lt = loadedTask {
@@ -308,6 +322,10 @@ extension IdeStore {
         optimisticDecidedApprovals = optimisticDecidedApprovals.filter { $0.value.gen != gen }
     }
     func applyOptimisticWaitingState(to next: inout [TaskItem], approvals nextApprovals: inout [ApprovalItem], requestGen: Int, nowMs: Int64? = nil) {
+        var ignoredProjects = projects
+        applyOptimisticWaitingState(to: &next, approvals: &nextApprovals, projects: &ignoredProjects, requestGen: requestGen, nowMs: nowMs)
+    }
+    func applyOptimisticWaitingState(to next: inout [TaskItem], approvals nextApprovals: inout [ApprovalItem], projects nextProjects: inout [ProjectItem], requestGen: Int, nowMs: Int64? = nil) {
         guard !optimisticClearedWaiting.isEmpty || !optimisticDecidedApprovals.isEmpty else { return }
         let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
         let grace: Int64 = 15_000
@@ -320,6 +338,7 @@ extension IdeStore {
                 else if requestGen < rec.gen || (wall - rec.at) < grace { nextApprovals.removeAll { $0.id == aid } }
             }
         }
+        var clearedByProject: [String: Int] = [:]
         for i in next.indices {
             let tid = next[i].id
             guard let rec = optimisticClearedWaiting[tid] else { continue }
@@ -327,7 +346,18 @@ extension IdeStore {
             if requestGen >= rec.gen && rec.baseUpdated > 0 && next[i].updated > rec.baseUpdated {
                 optimisticClearedWaiting.removeValue(forKey: tid); continue
             }
+            if !next[i].isPausedNonOwner && !next[i].isOwnerTask {
+                let canon = CalmRailModel.canonicalProjectSlug(next[i].project, projects: nextProjects).lowercased()
+                if !canon.isEmpty { clearedByProject[canon, default: 0] += 1 }
+            }
             Self.clearWaitingFields(&next[i])
+        }
+        if !clearedByProject.isEmpty {
+            for i in nextProjects.indices {
+                if let dec = clearedByProject[nextProjects[i].slug.lowercased()], let cur = nextProjects[i].serverWaitingCount {
+                    nextProjects[i].serverWaitingCount = max(0, cur - dec)
+                }
+            }
         }
     }
     func scheduleDraftDefaultsPersist() {
@@ -477,6 +507,38 @@ extension IdeStore {
             return (r.prompt, (obj?["found"] as? Bool == true ? obj?["rows"] as? [[String: Any]] : nil) ?? [])
         }.value
     }
+    nonisolated static func shouldAutoPollInspectedSubagent(rightPanelOpen: Bool, activeTabKind: RightPanelTabKind?, sub: SubagentItem?) -> Bool {
+        guard rightPanelOpen, let sub, activeTabKind == .subagent || activeTabKind == .subagents else { return false }
+        let st = sub.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return sub.isWorking || st == "needs" || sub.isPausedOrError
+    }
+    nonisolated static func mergedSubagentFromServer(_ current: SubagentItem, payload: [String: Any]?) -> SubagentItem {
+        guard let d = payload, !d.isEmpty else { return current }
+        let parsed = SubagentItem(d)
+        let str = { (a: String, b: String) in a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? b : a }
+        return SubagentItem(
+            id: current.id,
+            kind: str(parsed.kind, current.kind),
+            name: (parsed.name.isEmpty || parsed.name == "Subagent") ? current.name : parsed.name,
+            status: (d["status"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? current.status,
+            prompt: parsed.prompt.count >= current.prompt.count ? parsed.prompt : current.prompt,
+            summary: str(parsed.summary, current.summary),
+            activity: str(parsed.activity, current.activity),
+            device: str(parsed.device, current.device),
+            model: str(parsed.model, current.model),
+            effort: str(parsed.effort, current.effort),
+            taskId: current.taskId > 0 ? current.taskId : parsed.taskId,
+            updated: max(parsed.updated, current.updated),
+            hasHistory: current.hasHistory || parsed.hasHistory,
+            needsKind: (d["needs_kind"] as? String) ?? current.needsKind,
+            needsIsError: (d["needs_is_error"] as? Bool) ?? current.needsIsError,
+            why: (d["why"] as? String) ?? current.why,
+            need: (d["need"] as? String) ?? current.need,
+            humanRequired: (d["human_required"] as? Bool) ?? current.humanRequired,
+            hasPendingApproval: (d["has_pending_approval"] as? Bool) ?? current.hasPendingApproval,
+            targetTaskIds: parsed.targetTaskIds.isEmpty ? current.targetTaskIds : parsed.targetTaskIds
+        )
+    }
     func openSubagentHistory(_ sub: SubagentItem, parentTaskId: Int? = nil) {
         let tid = (parentTaskId ?? 0) > 0 ? parentTaskId! : (selectedChat ?? sub.taskId)
         guard tid > 0 else { return }
@@ -491,23 +553,36 @@ extension IdeStore {
             }
             let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
             let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
-            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
-            let merged = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
-            if inspectedSubagent?.id == live.id && merged != subagentLog { subagentLog = merged }
+            let updatedSub = Self.mergedSubagentFromServer(live, payload: resp?["subagent"] as? [String: Any])
+            let srvPrompt = updatedSub.prompt
+            let merged = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: updatedSub, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
+            if inspectedSubagent?.id == live.id {
+                if updatedSub != inspectedSubagent { inspectedSubagent = updatedSub }
+                if merged != subagentLog { subagentLog = merged }
+            }
         }
     }
     func refreshInspectedSubagent() {
+        guard !refreshingInspectedSubagent else { return }
         let tid = inspectedSubagentParentTaskId > 0 ? inspectedSubagentParentTaskId : (selectedChat ?? 0)
         guard let sub = inspectedSubagent, tid > 0 else { return }
         let live = subagents.first(where: { $0.id == sub.id }) ?? sub
         if live != sub { inspectedSubagent = live }
+        refreshingInspectedSubagent = true
         Task {
+            defer { refreshingInspectedSubagent = false }
             let local = await fetchLocalSubagent(live, tid: tid)
             let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
             let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
-            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
-            let next = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
-            if inspectedSubagent?.id == live.id && next != subagentLog { subagentLog = next }
+            let updatedSub = Self.mergedSubagentFromServer(live, payload: resp?["subagent"] as? [String: Any])
+            let srvPrompt = updatedSub.prompt
+            let next = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: updatedSub, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
+            if inspectedSubagent?.id == live.id {
+                let flippedDone = live.isWorking && !updatedSub.isWorking
+                if updatedSub != inspectedSubagent { inspectedSubagent = updatedSub }
+                if next != subagentLog { subagentLog = next }
+                if flippedDone { refreshState() }
+            }
         }
     }
     func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }

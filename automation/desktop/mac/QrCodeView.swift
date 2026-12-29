@@ -23,25 +23,3 @@ struct QrCodeImage: View {
         }.frame(width: size, height: size).padding(16).background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
-
-struct QrPairingModal: View {
-    @ObservedObject var s: IdeStore
-    let onDismiss: () -> Void
-    @State private var copied = false
-    var body: some View {
-        ModalBackdrop(onDismiss: onDismiss) {
-            VStack(spacing: 0) {
-                HStack(spacing: 10) { Text("Pair iPhone").font(inter(15, .semibold)).foregroundStyle(Ink.text); Spacer(); Button("Done", action: onDismiss).buttonStyle(Pill()) }.padding(.horizontal, 18).padding(.vertical, 12).background(Ink.card)
-                Hair()
-                VStack(spacing: 16) {
-                    QrCodeImage(text: s.pairTicket, size: 220)
-                    Text("Scan with Hive on iPhone").font(inter(13.5, .medium)).foregroundStyle(Ink.muted)
-                    HStack(spacing: 8) {
-                        Button(copied ? "Copied" : "Copy link") { s.copyPairTicket(); copied = true; DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { copied = false } }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty)
-                        Button("New code") { s.loadPairTicket(rotate: true) }.buttonStyle(Pill())
-                    }
-                }.padding(24)
-            }.frame(width: 340).background(Ink.bg)
-        }
-    }
-}

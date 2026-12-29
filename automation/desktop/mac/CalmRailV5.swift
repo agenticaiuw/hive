@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 enum CalmRailRoute: Equatable {
-    case home, project(String), agent(String, Int), task(Int), view(String), addons, alwaysOn, alwaysOnAgent(String), orchestrator
+    case home, project(String), agent(String, Int), task(Int), addons
 }
 
 @MainActor enum CalmRailModel {
@@ -188,13 +188,10 @@ struct CalmRailV5RootView: View {
     @State var agentTaskFilter = "prompts"
     @State var taskVisibleLimit = 60
     @State var sidebarSection = 0
-    @State var activeViewId = "goals"
     @State var projFilter = "done"
     @State var expandedThreads: Set<Int> = []
     @State var collapsedThreads: Set<Int> = []
     @State var projQuery = ""
-    @State var viewQuery = ""
-    @State var showFullKB = false
     @State var addonsTab = 0
     @State var showQuietProj = false
     @State var showAllReview = false
@@ -217,7 +214,6 @@ struct CalmRailV5RootView: View {
     var folderProjectsList: [CalmRailProjectSummary] { s.cachedFolderProjects }
     var standaloneSessionsList: [CalmRailAgentSession] { s.cachedStandaloneSessions }
     var projectsList: [CalmRailProjectSummary] { s.cachedProjectsList }
-    var viewsList: [CalmRailViewCollection] { CalmRailModel.buildViews(objects: s.objects, facts: s.facts, now: s.now) }
     var activeProjectSlug: String? {
         switch route {
         case .project(let sl): return sl
@@ -477,7 +473,7 @@ struct CalmRailV5RootView: View {
     }
 
     func openHome() { closeTaskOverlay(restoreSession: false); route = .home; s.inspectedSubagent = nil; s.openHive() }
-    func closeSettings() { showSettingsModal = false; if [.devices, .accounts, .rules, .knowledge].contains(s.page) { s.page = .agents } }
+    func closeSettings() { showSettingsModal = false; s.settingsOverlay = nil; if [.devices, .accounts, .rules, .knowledge].contains(s.page) { s.page = .agents } }
     func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; if overlayTaskId != nil { overlayPendingQuote = (focusToken, t) } else { pendingQuote = (focusToken, t) } }
     func addElement(_ r: WorkspaceElementRef) { focusToken += 1; if overlayTaskId != nil { overlayPendingElement = (focusToken, r) } else { pendingElement = (focusToken, r) } }
     func addAttach(_ u: URL) { focusToken += 1; if overlayTaskId != nil { overlayPendingAttachments.append(.init(id: focusToken, url: u)) } else { pendingAttachments.append(.init(id: focusToken, url: u)) } }
@@ -596,13 +592,11 @@ struct CalmRailV5RootView: View {
             let target = s.workspaceRouteNavTarget
             guard !target.isEmpty else { return }
             closeSettings(); closeTaskOverlay(restoreSession: false)
-            if target == "alwaysOn" { route = .alwaysOn }
-            else if target == "home" { openHome() }
+            if target == "home" { openHome() }
         }
         .onChange(of: route) { oldRoute, newRoute in
             taskVisibleLimit = 60
             s.setRightPanelScope(rightPanelScope, projectSlug: activeProjectSlug ?? "")
-            if case .view(let vid) = newRoute { activeViewId = vid }
             if case .project(let sl) = newRoute {
                 let named = CalmRailModel.isNamedProject(sl)
                 let f = CalmRailModel.savedTaskFilter(for: "proj:\(sl.lowercased())", defaultFilter: named ? "prompts" : "done")
@@ -738,9 +732,7 @@ struct CalmRailV5RootView: View {
             route = .addons
             if s.market == nil { s.searchMarket("") }
         case .chat:
-            if s.viewingOrchestrator {
-                route = .alwaysOnAgent("orchestrator")
-            } else if let tid = s.selectedChat {
+            if let tid = s.selectedChat {
                 if overlayTaskId == tid { return }
                 if case .project(let sl) = route, CalmRailModel.isNamedProject(sl) { return }
                 if case .agent(let k, _) = route {
@@ -761,20 +753,13 @@ struct CalmRailV5RootView: View {
         case .agents:
             if case .task = route { route = .home }
             else if case .agent = route { route = .home }
-            else if route == .orchestrator { route = .home }
-            else if case .alwaysOnAgent = route { route = .home }
         }
-    }
-
-    private func computeLeftRailWaitCount() -> Int {
-        let allTasks = s.allTasks
-        return allTasks.filter { $0.countsAsWaiting && $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && (!$0.isOwnerTask || $0.isActionableOwnerTask) }.count
     }
 
     var leftRail: some View {
         let projs = s.cachedFolderProjects
         let sessions = s.cachedStandaloneSessions
-        let waitN = s.cachedLeftRailWaitCount { computeLeftRailWaitCount() }
+        let waitN = CalmRailModel.homeWaitingBadgeCount(folderProjects: projs, standaloneSessions: sessions)
         let curProjectSlug = activeProjectSlug
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -1029,12 +1014,7 @@ struct CalmRailV5RootView: View {
             case .project(let sl): projectCanvas(slug: sl)
             case .agent(let key, let fid): agentCanvas(sessionKey: key, focusTaskId: fid)
             case .task(let tid): taskCanvas(tid: tid)
-            case .view(let vid): viewCanvas(vid: vid)
             case .addons: addonsCanvas
-            case .alwaysOn: alwaysOnCanvas
-            case .alwaysOnAgent(let aid): alwaysOnAgentCanvas(id: aid)
-            case .orchestrator:
-                alwaysOnAgentCanvas(id: "orchestrator")
             }
         }
     }
@@ -1085,14 +1065,6 @@ struct CalmRailV5RootView: View {
             }
         }
     }
-
-
-    func openAlwaysOnAgent(_ a: AlwaysOnAgent) {
-        closeTaskOverlay(restoreSession: false)
-        if a.id == "orchestrator" { s.openOrchestrator() }
-        route = .alwaysOnAgent(a.id)
-    }
-
 }
 
 @MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false, canQuick = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {}, onPanel: () -> Void = {}, onQuickOpen: () -> Void = {} }

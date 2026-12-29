@@ -168,6 +168,64 @@ pub fn match_catalog_model(provider: &str, raw_models: &[String], requested: &st
         .map(|(_, m)| m.clone())
 }
 
+fn quota_bucket_tokens(bucket: &Value) -> Vec<String> {
+    format!("{} {} {} {}", s(&bucket["group"]), s(&bucket["id"]), s(&bucket["label"]), s(&bucket["description"]))
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub(crate) fn is_third_party_quota_bucket(bucket: &Value) -> bool {
+    let toks = quota_bucket_tokens(bucket);
+    let hay = toks.join(" ");
+    hay.contains("third party")
+        || toks.iter().any(|t| {
+            matches!(t.as_str(), "3p" | "thirdparty" | "claude" | "anthropic" | "gpt" | "openai" | "o1" | "o3" | "o4")
+                || t.starts_with("gpt")
+                || t.starts_with("claude")
+                || t.starts_with("3p")
+        })
+}
+
+pub(crate) fn is_third_party_model_slug(model: &str) -> bool {
+    let fam = super::strip_effort_suffix(&canonicalize_display_model(model)).trim().to_ascii_lowercase();
+    if fam.is_empty() || fam.contains("gemini") { return false; }
+    super::router::is_antigravity_third_party_model(&fam)
+        || fam.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
+            matches!(t, "claude" | "opus" | "sonnet" | "haiku" | "gpt" | "o1" | "o3" | "o4")
+                || t.starts_with("gpt")
+                || t.starts_with("claude")
+        })
+}
+
+pub(crate) fn bucket_matches_antigravity_model(model: &str, bucket: &Value) -> bool {
+    let fam = super::strip_effort_suffix(&canonicalize_display_model(model)).trim().to_ascii_lowercase();
+    let is_3p_bucket = is_third_party_quota_bucket(bucket);
+    if fam.is_empty() { return !is_3p_bucket; }
+    if is_third_party_model_slug(&fam) { return is_3p_bucket; }
+    if is_3p_bucket { return false; }
+    let toks = quota_bucket_tokens(bucket);
+    let is_flash_model = fam.contains("flash") || fam.contains("helium");
+    let is_pro_model = fam.contains("neon") || fam.contains("carbon") || fam.contains("pro");
+    let mentions_flash = toks.iter().any(|t| matches!(t.as_str(), "flash" | "helium"));
+    let mentions_pro = toks.iter().any(|t| matches!(t.as_str(), "pro" | "neon" | "carbon"));
+    if mentions_flash && !mentions_pro && is_pro_model { return false; }
+    if mentions_pro && !mentions_flash && is_flash_model { return false; }
+    toks.iter().any(|t| matches!(t.as_str(), "gemini" | "google" | "neon" | "carbon" | "helium" | "flash" | "pro")) || (!mentions_flash && !mentions_pro)
+}
+
+pub(crate) fn scoped_model_quota_status(
+    hive: &Hive,
+    prov: &str,
+    model: &str,
+    quotas: &Value,
+    db_drops: &std::collections::HashMap<String, (String, i64)>,
+) -> super::router::ModelQuotaState {
+    super::router::model_quota_status(hive, prov, model, quotas, db_drops)
+}
+
 fn format_model_annotations(
     hive: &Hive,
     prov: &str,
@@ -177,7 +235,7 @@ fn format_model_annotations(
     scorecard: &std::collections::HashMap<(String, String), super::router::ModelScorecard>,
 ) -> String {
     let mut tags: Vec<String> = Vec::new();
-    match super::router::model_quota_status(hive, prov, model, quotas, db_drops) {
+    match scoped_model_quota_status(hive, prov, model, quotas, db_drops) {
         super::router::ModelQuotaState::Exhausted { reset_hint, .. } => {
             if reset_hint.is_empty() {
                 tags.push("EXHAUSTED".into());
@@ -532,7 +590,7 @@ fn pick_healthy_fast_model(hive: &Hive, provider: &str) -> Option<String> {
     let fams = ranked_fast_families(&prov, &hive.provider_models(&prov));
     if prov.is_empty() || fams.is_empty() { return None; }
     let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
-    fams.into_iter().find(|fam| !quarantined.contains(&(prov.clone(), fam.to_ascii_lowercase())) && matches!(super::router::model_quota_status(hive, &prov, fam, &quotas, &db_drops), super::router::ModelQuotaState::Healthy { .. }))
+    fams.into_iter().find(|fam| !quarantined.contains(&(prov.clone(), fam.to_ascii_lowercase())) && matches!(scoped_model_quota_status(hive, &prov, fam, &quotas, &db_drops), super::router::ModelQuotaState::Healthy { .. }))
 }
 /// Principled adaptive router: healthy fast catalog tier + `medium` ONLY for bounded read-only/research/triage subagents; full rigor otherwise.
 pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Value>, is_subagent: bool) -> AdaptiveRoute {
@@ -706,7 +764,7 @@ pub(crate) fn step_up_subagent_tier(hive: &Hive, cur_prov: &str, cur_model: &str
         if fam.is_empty() || fl == cur_fam || fl.contains("orchestrator") || is_fast_tier_model(&fam) || seen.contains(&fl) { continue; }
         seen.push(fl.clone());
         if quarantined.contains(&(cur_prov.to_ascii_lowercase(), fl.clone())) { continue; }
-        let q_pen = match super::router::model_quota_status(hive, cur_prov, &fam, &quotas, &db_drops) {
+        let q_pen = match scoped_model_quota_status(hive, cur_prov, &fam, &quotas, &db_drops) {
             super::router::ModelQuotaState::Exhausted { .. } => continue,
             super::router::ModelQuotaState::LowQuota { .. } => 10u8,
             super::router::ModelQuotaState::Healthy { .. } => 0u8,
@@ -899,14 +957,9 @@ mod tests {
         assert!(guidance.contains("gemini-4-neon") && guidance.contains("100% done/3") && guidance.contains("5m med"), "expected 14d scorecard on gemini-4-neon:\n{guidance}");
         assert!(!guidance.contains("gemini-4-neon [high] (EXHAUSTED"), "gemini-4-neon must stay healthy when only third-party quota dropped:\n{guidance}");
 
-        // 4. Orchestrator planner_input & Consolidation Manager build_manager_input both surface live quota & scorecard.
-        let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Route next task','{}','new')", crate::args!(ts));
-        let req = hive.db.get("select * from requests where id=?", crate::args!(req_id)).unwrap();
-        let orch_in = hive.planner_input(&req);
-        assert!(orch_in.contains("Live provider/model quotas & 14-day empirical scorecard") && orch_in.contains("EXHAUSTED") && orch_in.contains("LOW QUOTA (<15%"), "orchestrator input missing quota summary:\n{orch_in}");
-        let mgr_in = crate::db::manager::build_manager_input(&hive, 0);
-        let mgr_q = s(&mgr_in["quota_and_scorecard"]);
-        assert!(mgr_q.contains("EXHAUSTED") && mgr_q.contains("LOW QUOTA (<15%") && mgr_q.contains("100% done/3"), "manager input missing quota summary:\n{mgr_q}");
+        // 4. Live quota & scorecard summary surfaces exhausted/low-quota buckets and 14d scorecard cleanly.
+        let summary = build_quota_and_scorecard_summary(&hive);
+        assert!(summary.contains("Live provider/model quotas & 14-day empirical scorecard") && summary.contains("EXHAUSTED") && summary.contains("LOW QUOTA (<15%") && summary.contains("100% done/3"), "quota summary missing expected fields:\n{summary}");
 
         // 5. Failover automatically excludes exhausted claude-opus-5-5 and low-quota gemini-helium in favor of healthy gemini-4-neon.
         let next = crate::hive::router::pick_best_failover_target(&hive, "antigravity", "claude-opus-5-5", "high").unwrap();
@@ -1011,5 +1064,60 @@ mod tests {
         // 4. Guidance mentions phone-control / GUI automation -> healthy fast models.
         let guidance = build_runtime_model_guidance(&hive, &parent, false);
         assert!(guidance.contains("Phone-control") && guidance.contains("gemini-helium"));
+    }
+
+    #[test]
+    fn antigravity_3p_weekly_zero_never_taints_healthy_gemini_models_or_prompt_catalog() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&[
+            "gemini-4-neon-high",
+            "gemini-4-carbon-medium",
+            "gemini-helium-low",
+            "claude-opus-5-5-high",
+            "gpt-5-high",
+            "o3",
+            "o4-mini",
+        ]);
+        let _ = crate::ops::put_object(&hive, &json!({
+            "kind": "quota_snapshot",
+            "scope": "",
+            "status": "open",
+            "title": "Quota snapshot",
+            "data": {
+                "providers": {
+                    "antigravity": {
+                        "available": true,
+                        "buckets": [
+                            {"group": "Gemini", "id": "gemini-weekly", "label": "Gemini Weekly", "remaining_pct": 58, "reset_time": "3d"},
+                            {"group": "Gemini", "id": "gemini-5h", "label": "Gemini 5h", "remaining_pct": 25, "reset_time": "2h"},
+                            {"group": "Claude and GPT", "id": "3p-weekly", "label": "Claude and GPT Weekly", "description": "Third-party provider Pro quota", "remaining_pct": 0, "reset_time": "4d"}
+                        ]
+                    }
+                }
+            }
+        }));
+        let quotas = crate::api::provider_quotas(&hive, false);
+        let drops = super::super::router::recent_db_quota_drops(&hive);
+        for gem in ["gemini-4-neon", "gemini-4-carbon", "gemini-helium"] {
+            assert_eq!(scoped_model_quota_status(&hive, "antigravity", gem, &quotas, &drops), super::super::router::ModelQuotaState::Healthy { remaining_pct: Some(25) }, "healthy Gemini model {gem} must not be tainted by 3p-weekly");
+        }
+        for tp in ["claude-opus-5-5", "gpt-5", "o3", "o4-mini"] {
+            assert!(matches!(scoped_model_quota_status(&hive, "antigravity", tp, &quotas, &drops), super::super::router::ModelQuotaState::Exhausted { ref reset_hint, .. } if reset_hint == "4d"), "3P model {tp} must match 3p-weekly 0% bucket");
+        }
+        // Even a bare `id: "3p-weekly"` bucket without "Claude"/"GPT" words stays strictly scoped to 3P models.
+        let bare_3p = json!({"providers": {"antigravity": {"available": true, "buckets": [{"id": "gemini-weekly", "remaining_pct": 58}, {"id": "3p-weekly", "label": "3p-weekly", "remaining_pct": 0, "reset_time": "4d"}]}}});
+        assert_eq!(scoped_model_quota_status(&hive, "antigravity", "gemini-4-neon", &bare_3p, &drops), super::super::router::ModelQuotaState::Healthy { remaining_pct: Some(58) });
+        assert!(matches!(scoped_model_quota_status(&hive, "antigravity", "claude-opus-5-5", &bare_3p, &drops), super::super::router::ModelQuotaState::Exhausted { .. }));
+
+        // Prompt runtime model catalog keeps native Gemini models healthy while tagging 3P models EXHAUSTED.
+        let parent = json!({"provider": "antigravity", "model": "gemini-4-neon", "effort": "high"});
+        let guidance = build_runtime_model_guidance(&hive, &parent, false);
+        assert!(guidance.contains("gemini-4-neon [high] (25% quota)"), "expected healthy 25% quota on gemini-4-neon:\n{guidance}");
+        assert!(guidance.contains("gemini-helium [low] (25% quota)"), "expected healthy 25% quota on gemini-helium:\n{guidance}");
+        assert!(!guidance.contains("gemini-4-neon [high] (EXHAUSTED") && !guidance.contains("gemini-helium [low] (EXHAUSTED"), "Gemini must never be marked EXHAUSTED by 3p-weekly:\n{guidance}");
+        assert!(guidance.contains("claude-opus-5-5 [high] (EXHAUSTED (resets in 4d))") && guidance.contains("gpt-5 [high] (EXHAUSTED (resets in 4d))"), "3P models must be tagged EXHAUSTED:\n{guidance}");
+        // Fast-tier routing still picks healthy gemini-helium!
+        let fast = select_adaptive_route(&hive, &json!({"read_only": true, "title": "Scan files"}), Some(&parent), true);
+        assert_eq!((fast.provider.as_str(), fast.model.as_str()), ("antigravity", "gemini-helium"));
     }
 }

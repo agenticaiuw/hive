@@ -337,11 +337,12 @@ async function show() {
   $('text').focus?.();
   $('ask').onclick = (e) => { if (e.target === $('ask')) $('text').focus(); };
   $('attach').onclick = () => $('files').click();
+  const isSessionSettled = (st) => st === 'done' || st === 'idle' || st === 'needs' || st === 'failed' || st === 'dropped';
   const renderLastAsk = (rec) => {
     const box = $('askBox'), body = $('askBody'), lbl = $('askLabel');
     if (!box || !body) return;
     if (!rec || !rec.id || (Date.now() - (rec.at || 0)) > 86_400_000) { box.hidden = true; body.replaceChildren(); return; }
-    const pending = !rec.status || rec.status === 'new' || rec.status === 'planning';
+    const pending = !isSessionSettled(rec.status);
     if (lbl) lbl.textContent = pending ? 'Working on your question…' : 'Latest answer';
     body.replaceChildren();
     if (rec.text) body.append(Object.assign(document.createElement('small'), { textContent: [...String(rec.text)].slice(0, 120).join('') }));
@@ -362,32 +363,30 @@ async function show() {
   async function syncLastAsk(rec, poll = false) {
     if (!rec?.id) return;
     renderLastAsk(rec);
-    const res = await api(c, `/api/requests/${rec.id}`).catch(() => null);
-    const st = res?.request?.status;
-    if (st && st !== 'new' && st !== 'planning') {
-      const doneRec = { ...rec, status: st, reply: res.request.reply || 'Hive finished.' };
+    const res = await api(c, `/api/tasks/${rec.id}?view=popup`).catch(() => null);
+    const st = res?.task?.status;
+    if (isSessionSettled(st)) {
+      const doneRec = { ...rec, status: st, reply: res.latest || 'Hive finished.' };
       await chrome.storage.local.set({ [LAST_ASK_KEY]: doneRec }).catch(() => {});
       renderLastAsk(doneRec);
-      const ids = (res.tasks || []).map((t) => t.id);
-      if (ids.length) { await chrome.storage.local.set({ last: ids }); work(c); }
+      work(c);
     } else if (poll) {
       pollReq = rec.id; waitReply(rec.id, rec);
     }
   }
-  async function waitReply(reqId, baseRec = null) {
-    for (let i = 0; i < 180 && pollReq === reqId; i++) {
+  async function waitReply(taskId, baseRec = null) {
+    for (let i = 0; i < 180 && pollReq === taskId; i++) {
       await new Promise(res => setTimeout(res, 2000));
-      if (pollReq !== reqId) return;
-      const res = await api(c, `/api/requests/${reqId}`).catch(() => null);
-      const st = res?.request?.status;
-      if (st && st !== 'new' && st !== 'planning') {
-        const reply = res.request.reply || 'Hive finished.';
-        const saved = { ...(baseRec || {}), id: reqId, at: baseRec?.at || Date.now(), status: st, reply };
+      if (pollReq !== taskId) return;
+      const res = await api(c, `/api/tasks/${taskId}?view=popup`).catch(() => null);
+      const st = res?.task?.status;
+      if (isSessionSettled(st)) {
+        const reply = res.latest || 'Hive finished.';
+        const saved = { ...(baseRec || {}), id: taskId, at: baseRec?.at || Date.now(), status: st, reply };
         await chrome.storage.local.set({ [LAST_ASK_KEY]: saved }).catch(() => {});
         $('reply').textContent = '';
         renderLastAsk(saved);
-        const ids = (res.tasks || []).map((t) => t.id);
-        if (ids.length) { await chrome.storage.local.set({ last: ids }); work(c); }
+        work(c);
         return;
       }
     }
@@ -398,14 +397,18 @@ async function show() {
     e.preventDefault(); const draft = composer.readText(), batch = composer.snapshot(); if (sending || (!draft.trim() && !batch.length)) return;
     sending = true; $('send').disabled = true; $('reply').textContent = batch.length ? 'Uploading…' : 'Sending…';
     try {
-      const text = [draft.trim(), await composer.uploadText(batch)].filter(Boolean).join('\n\n');
-      const r = await api(c, '/api/requests', { text, node: `${c.name} (browser)`, context: { browser: c.id, ...(site ? { site, url: tab.url, title: tab.title } : {}) } });
+      const pageCtx = site ? `[Page context: ${tab.title || site} (${tab.url})]` : '';
+      const prompt = [draft.trim(), await composer.uploadText(batch), pageCtx].filter(Boolean).join('\n\n');
+      const client_msg_id = `popup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const r = await api(c, '/api/sessions', { prompt, node: `${c.name} (browser)`, client_msg_id });
       composer.clearSent(batch, draft);
       $('reply').textContent = '';
       if (r.id) {
-        const rec = { id: r.id, text: draft.trim(), at: Date.now(), status: 'planning', reply: '' };
-        await chrome.storage.local.set({ [LAST_ASK_KEY]: rec }).catch(() => {});
-        renderLastAsk(rec); pollReq = r.id; waitReply(r.id, rec);
+        const { last = [] } = await chrome.storage.local.get('last').catch(() => ({}));
+        const nextLast = [r.id, ...last.filter((id) => id !== r.id)].slice(0, 6);
+        const rec = { id: r.id, text: draft.trim(), at: Date.now(), status: r.status || 'open', reply: '' };
+        await chrome.storage.local.set({ last: nextLast, [LAST_ASK_KEY]: rec }).catch(() => {});
+        renderLastAsk(rec); work(c); pollReq = r.id; waitReply(r.id, rec);
       }
     } catch (err) { $('reply').textContent = err.message; }
     finally { sending = false; $('send').disabled = false; }

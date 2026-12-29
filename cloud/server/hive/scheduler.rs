@@ -104,14 +104,13 @@ impl Hive {
 
     pub fn run(self: &Arc<Self>) {
         self.db.run(
-            "update requests set status='dropped', reply='Retired legacy Orchestrator background turn.' where status in ('new','planning') and (node like 'monitor:#%' or node like 'worker:#%')",
+            "update requests set status='dropped', reply='Retired legacy Orchestrator turn.' where status='planning' or (status='new' and (node like 'monitor:#%' or node like 'worker:#%'))",
             &[],
         );
         self.db.run(
             "update requests set status='external', reply='Handled in source session.' where status in ('new','planning') and coalesce(agent,'')!=''",
             &[],
         );
-        self.db.run("update requests set status='new' where status='planning'", &[]);
         self.resume_working();
         self.reconcile_statuses();
         {
@@ -148,9 +147,7 @@ impl Hive {
                         last_hyg = Some(std::time::Instant::now());
                         last_hyg_ev = latest;
                     }
-                    let _ = crate::db::manager::maybe_run_manager_llm(&me);
                     let _ = me.dispatch_due_scheduled();
-                    let _ = me.maybe_run_continuous_index();
                 }
             });
         }
@@ -444,43 +441,7 @@ impl Hive {
         }
     }
 
-    pub(crate) fn next_request_to_plan(&self) -> Option<i64> {
-        self.db
-            .get(
-                "select id from requests where status='new' and coalesce(agent,'')='' and node not like 'monitor:#%' and node not like 'worker:#%' order by id limit 1",
-                &[],
-            )
-            .and_then(|r| r["id"].as_i64())
-    }
-
-    /// Starts the next planning turn and returns the request it answers. Messages the owner sent to the same chat while
-    /// the planner was busy ride along with the newest of them, so a burst costs one turn instead of one each.
-    pub(crate) fn start_turn(&self) -> Option<i64> {
-        const BURST: &str = "status='new' and coalesce(agent,'')='' and id>=?1 and node not like 'monitor:#%' and node not like 'worker:#%' and node=(select node from requests where id=?1) and coalesce(context,'')=(select coalesce(context,'') from requests where id=?1)";
-        let first = self.next_request_to_plan()?;
-        let id = self
-            .db
-            .get(&format!("select max(id) id from requests where {BURST}"), args!(first))
-            .and_then(|r| r["id"].as_i64())
-            .unwrap_or(first);
-        self.db.run(&format!("update requests set status='planning' where id=?1 or ({BURST})"), args!(first));
-        Some(id)
-    }
-
-    /// Closes the messages that rode along with request `id`: answered by its reply, or back in line if it failed.
-    pub(crate) fn settle_burst(&self, id: i64, answered: bool) {
-        if answered {
-            self.db.run(
-                "update requests set status='planned', reply=? where status='planning' and id<>?",
-                args!(format!("Answered together with request #{id}."), id),
-            );
-        } else {
-            self.db.run("update requests set status='new' where status='planning' and id<>?", args!(id));
-        }
-    }
-
-    /// Restarts the server now, or right after the planning turn in flight has saved its reply: a restart that kills
-    /// a turn makes it run again from the start. True when the restart is waiting for a turn.
+    /// Restarts the server now, or right after the planning turn in flight has saved its reply.
     pub(crate) fn can_auto_update(&self) -> bool {
         !self.planning.load(Ordering::SeqCst) && self.running.lock().unwrap().is_empty()
     }
@@ -630,71 +591,101 @@ impl Hive {
         if demoted { self.bump(); }
     }
 
-    fn reconcile_dropped_deps(self: &Arc<Self>, t: &Value, deps: &[i64], dropped: &[(i64, String, i64)]) -> (Vec<i64>, String, Option<(i64, i64, String, Vec<String>)>) {
-        let (tid, aid, proj, st_now, parent_tid, title) = (
+    pub(crate) fn is_retired_project_agent(&self, aid: i64, project: &str, is_subagent: bool) -> bool {
+        if aid <= 0 || is_subagent { return false; }
+        if self.db.get("select coalesce(role,'') as role from agents where id=?", args!(aid))
+            .is_some_and(|r| s(&r["role"]) == "subagent")
+        {
+            return false;
+        }
+        let proj = if !project.trim().is_empty() {
+            project.trim().to_string()
+        } else {
+            self.db.get("select coalesce(project,'') as p from tasks where agent_id=? and trim(coalesce(project,''))!='' order by id desc limit 1", args!(aid))
+                .map(|r| s(&r["p"])).unwrap_or_default()
+        };
+        let canon = super::project_lead::canonical_project_slug(self, &proj);
+        if !super::project_lead::is_named_project(&canon) { return false; }
+        self.db.get(
+            "select coalesce(lead_agent_id,0) as laid from projects where lower(slug)=lower(?) and coalesce(status,'active')!='archived'",
+            args!(&canon),
+        ).and_then(|r| r["laid"].as_i64()).is_some_and(|lead_aid| lead_aid > 0 && lead_aid != aid)
+    }
+
+    fn superseded_by_task_id(outcome: &str) -> Option<i64> {
+        let rest = outcome.trim().strip_prefix("Superseded by task #")?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<i64>().ok().filter(|&n| n > 0)
+    }
+
+    fn reconcile_dropped_deps(self: &Arc<Self>, t: &Value, deps: &[i64], dropped: &[(i64, String, String, String, String)]) -> (Vec<i64>, String) {
+        let (tid, aid, proj, st_now, title) = (
             t["id"].as_i64().unwrap_or(0),
             t["agent_id"].as_i64().unwrap_or(0),
             s(&t["project"]),
             s(&t["status"]),
-            t["parent_task_id"].as_i64().unwrap_or(0),
             s(&t["title"]),
         );
-        let drop_ids: Vec<i64> = dropped.iter().map(|(d, _, _)| *d).collect();
-        let kept: Vec<i64> = deps.iter().copied().filter(|d| !drop_ids.contains(d)).collect();
-        let (dep_primary, dep_json) = (kept.first().copied().unwrap_or(0), if kept.is_empty() { String::new() } else { json!(kept).to_string() });
-        let rem_unresolved = self.unresolved_deps(&kept);
         let ts = now();
-        let next_prog = if rem_unresolved.is_empty() {
-            "[ready] cleared dropped prerequisite".into()
-        } else {
-            self.dep_wait_label(&rem_unresolved, &proj).unwrap_or_else(|| "Waiting on prerequisite task(s)".into())
-        };
-        let next_st = if st_now == "needs" {
-            if rem_unresolved.is_empty() { "open" } else { "waiting_on" }
-        } else if rem_unresolved.is_empty() && st_now == "waiting_on" {
-            "open"
-        } else {
-            st_now.as_str()
-        };
-        if st_now == "needs" {
-            self.db.run(
-                "update tasks set depends_on=?, depends_on_json=?, status=?, needs_kind='', why=null, need=null, progress=?, updated=? where id=?",
-                args!(dep_primary, dep_json, next_st, next_prog, ts, tid),
-            );
-            ops::resolve_open_clarifications(self, tid, aid, "dropped_prereq_reconciled");
-        } else {
-            self.db.run(
-                "update tasks set depends_on=?, depends_on_json=?, status=?, progress=?, updated=? where id=?",
-                args!(dep_primary, dep_json, next_st, next_prog, ts, tid),
-            );
-        }
-        if let Some(fp) = self.db.get("select id, data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}"))) {
-            if let Ok(mut v) = serde_json::from_str::<Value>(&s(&fp["data_json"])) {
-                if let Some(arr) = v["auto_deps"].as_array_mut() {
-                    arr.retain(|x| !x.as_i64().is_some_and(|d| drop_ids.contains(&d)));
-                    self.db.run("update objects set data_json=?, updated=? where id=?", args!(v.to_string(), ts, fp["id"].clone()));
+        let mut replacements: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        let mut non_superseded: Vec<&(i64, String, String, String, String)> = Vec::new();
+        for item in dropped {
+            let (dep_id, _, outcome, _, _) = item;
+            if let Some(new_id) = Self::superseded_by_task_id(outcome) {
+                let valid = new_id != tid
+                    && self.db.get("select 1 from tasks where id=? and status!='dropped'", args!(new_id)).is_some()
+                    && !self.has_dep_cycle(tid, &[new_id]);
+                if valid {
+                    replacements.insert(*dep_id, new_id);
+                    continue;
                 }
             }
+            non_superseded.push(item);
         }
-        let dep_titles: Vec<String> = dropped.iter().map(|(_, dt, _)| if dt.trim().is_empty() { "prerequisite task".into() } else { short(dt.trim(), 72) }).collect();
-        let notify_tid = if parent_tid > 0 {
-            parent_tid
-        } else if let Some((_, _, dp)) = dropped.iter().find(|(_, _, dp)| *dp > 0) {
-            *dp
-        } else if aid > 0 {
-            self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(aid)).and_then(|r| r["tid"].as_i64()).filter(|&n| n > 0).unwrap_or(tid)
-        } else if !proj.trim().is_empty() {
-            super::project_lead::resolve_project_lead(self, &proj).map(|(laid, ltid)| {
-                self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(laid))
-                    .and_then(|r| r["tid"].as_i64()).filter(|&n| n > 0).unwrap_or(ltid)
-            }).filter(|&n| n > 0 && n != tid).unwrap_or(0)
-        } else { 0 };
-        let notice = json!({"kind":"scheduler_notice","internal":true,"event":"dropped_prereq_cleared","task_id":tid,"title":short(title.trim(), 80),"dropped":dep_titles}).to_string();
+        if non_superseded.is_empty() && !replacements.is_empty() {
+            let mut next_deps: Vec<i64> = Vec::with_capacity(deps.len());
+            for &d in deps {
+                let eff = replacements.get(&d).copied().unwrap_or(d);
+                if eff > 0 && eff != tid && !next_deps.contains(&eff) { next_deps.push(eff); }
+            }
+            let (dep_primary, dep_json) = (next_deps.first().copied().unwrap_or(0), if next_deps.is_empty() { String::new() } else { json!(next_deps).to_string() });
+            let rem_unresolved = self.unresolved_deps(&next_deps);
+            let next_prog = self.dep_wait_label(&rem_unresolved, &proj).unwrap_or_default();
+            self.db.run(
+                "update tasks set depends_on=?, depends_on_json=?, progress=case when ?!='' then ? else progress end, updated=? where id=?",
+                args!(dep_primary, dep_json, next_prog.clone(), next_prog, ts, tid),
+            );
+            self.bump();
+            return (next_deps, st_now);
+        }
+        let dep_titles: Vec<String> = non_superseded.iter().map(|(_, dt, _, _, _)| if dt.trim().is_empty() { "prerequisite task".into() } else { short(dt.trim(), 72) }).collect();
+        let should_cascade_drop = non_superseded.iter().any(|(_, _, outcome, progress, assignee)| {
+            assignee.eq_ignore_ascii_case("owner") || {
+                let low = format!("{} {}", outcome, progress).to_ascii_lowercase();
+                low.contains("archived") || low.contains("archive") || low.contains("canceled by owner") || low.contains("cancelled by owner")
+            }
+        });
+        if should_cascade_drop {
+            let note = format!("Dropped because prerequisite ({}) was dropped/archived without completing.", dep_titles.join(", "));
+            self.db.run(
+                "update tasks set status='dropped', outcome='', progress=?, needs_kind='', why=null, need=null, updated=? where id=? and status not in ('done','dropped')",
+                args!(short(&note, 240), ts, tid),
+            );
+            let notice = json!({"kind":"scheduler_notice","internal":true,"event":"dropped_prereq_cascaded","task_id":tid,"title":short(title.trim(), 80),"dropped":dep_titles}).to_string();
+            self.log(aid, tid, 0, "scheduler_notice", &notice);
+            self.bump();
+            return (deps.to_vec(), "dropped".into());
+        }
+        let why = format!("Prerequisite ({}) was dropped without completing.", dep_titles.join(", "));
+        let need = "Prerequisite was dropped without completing — confirm whether to drop or run anyway";
+        self.db.run(
+            "update tasks set status='needs', needs_kind='owner', needs_is_error=0, why=?, need=?, progress=?, updated=? where id=? and status not in ('done','dropped','needs')",
+            args!(short(&why, 300), need, format!("[needs] {need}"), ts, tid),
+        );
+        let notice = json!({"kind":"scheduler_notice","internal":true,"event":"dropped_prereq_paused","task_id":tid,"title":short(title.trim(), 80),"dropped":dep_titles}).to_string();
         self.log(aid, tid, 0, "scheduler_notice", &notice);
         self.bump();
-        let wake = (notify_tid > 0 && (notify_tid != tid || (aid > 0 && s(&t["assignee"]) != "owner")))
-            .then(|| (notify_tid, tid, short(title.trim(), 64), dep_titles));
-        (kept, next_st.to_string(), wake)
+        (deps.to_vec(), "needs".into())
     }
 
     pub(crate) fn check_mac_vitals_failover(self: &Arc<Self>) -> Vec<i64> {
@@ -733,37 +724,25 @@ impl Hive {
         self.db.run("update agents set status='idle' where kind='claude' and status='working' and coalesce(updated,at,0)<?", args!(stale_ext));
         self.db.run("update tasks set status='dropped', updated=? where status='idle' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') and coalesce(updated,at,0)<?", args!(now(), now() - 7 * 86_400_000));
 
-        if self.planning.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            if let Some(id) = self.start_turn() {
-                self.bump();
-                let me = self.clone();
-                std::thread::spawn(move || me.plan(id));
-            } else {
-                self.planning.store(false, Ordering::SeqCst);
-            }
-        }
         let bp_defer = self.backpressure_deferred();
         let mut woken_agents = std::collections::HashSet::<i64>::new();
-        let mut dropped_wakes: std::collections::HashMap<i64, Vec<(i64, String, Vec<String>)>> = std::collections::HashMap::new();
-        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, coalesce(t.progress,'') as progress, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') or (t.status='needs' and (coalesce(t.depends_on,0)>0 or length(trim(coalesce(t.depends_on_json,'')))>2)) order by t.id", &[]) {
+        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, coalesce(t.progress,'') as progress, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') order by t.id", &[]) {
             let id = t["id"].as_i64().unwrap_or(0);
             let is_remediation = s(&t["req_node"]) == "vitals";
             let mut deps = self.task_deps(&t);
             let mut st_now = s(&t["status"]);
-            let mut dropped_deps: Vec<(i64, String, i64)> = Vec::new();
+            let mut dropped_deps: Vec<(i64, String, String, String, String)> = Vec::new();
             for &dep in &deps {
-                let Some(dr) = self.db.get("select t.status, coalesce(t.title,'') as title, cast(coalesce((select json_extract(r.context,'$.parent_task_id') from requests r where r.id=t.request_id),0) as integer) as parent_task_id from tasks t where t.id=?", args!(dep)) else { continue };
+                let Some(dr) = self.db.get("select status, coalesce(title,'') as title, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress, coalesce(assignee,'agent') as assignee from tasks where id=?", args!(dep)) else { continue };
                 if s(&dr["status"]) == "dropped" {
-                    dropped_deps.push((dep, s(&dr["title"]), dr["parent_task_id"].as_i64().unwrap_or(0)));
+                    dropped_deps.push((dep, s(&dr["title"]), s(&dr["outcome"]), s(&dr["progress"]), s(&dr["assignee"])));
                 }
             }
             if !dropped_deps.is_empty() {
-                let (kept, next_st, wake) = self.reconcile_dropped_deps(&t, &deps, &dropped_deps);
+                let (kept, next_st) = self.reconcile_dropped_deps(&t, &deps, &dropped_deps);
                 deps = kept;
                 st_now = next_st;
-                if let Some((ntid, ctid, cttl, dts)) = wake { dropped_wakes.entry(ntid).or_default().push((ctid, cttl, dts)); }
-            } else if st_now == "needs" {
-                continue;
+                if matches!(st_now.as_str(), "needs" | "dropped") { continue; }
             }
             let mut wait_dep = false;
             for dep in deps {
@@ -789,6 +768,7 @@ impl Hive {
                 continue;
             }
             if st_now == "waiting_on" && aid > 0 && (s(&t["mode"]) == "checklist" || s(&t["mode"]) == "external") {
+                if self.is_retired_project_agent(aid, &s(&t["project"]), parent_tid > 0 || s(&t["mode"]) == "subagent") { continue; }
                 let ts = now();
                 if run_at > ts {
                     self.db.run("update tasks set status='queued', updated=? where id=? and status='waiting_on'", args!(ts, id));
@@ -835,27 +815,20 @@ impl Hive {
                 std::thread::spawn(move || me.start_agent(id));
             }
         }
-        for (ntid, items) in dropped_wakes {
-            let has_aid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=? and status not in ('done','dropped')", args!(ntid)).and_then(|r| r["aid"].as_i64()).unwrap_or(0);
-            if has_aid <= 0 || self.db.get("select 1 from log where task_id=? and who='scheduler' and at>=? limit 1", args!(ntid, now() - 60_000)).is_some() { continue; }
-            let mut dep_names: Vec<String> = Vec::new();
-            for (_, _, dts) in &items { for d in dts { if !dep_names.contains(d) { dep_names.push(d.clone()); } } }
-            let list_s: Vec<String> = items.iter().take(4).map(|(id, t, _)| format!("#{id} ({t})")).collect();
-            let more = if items.len() > 4 { format!(" (+{} more)", items.len() - 4) } else { String::new() };
-            let _ = self.message_task(ntid, 0, &format!("Cleared dropped prerequisite(s) ({}) from {}{more} — reconcile autonomously without involving the owner.", dep_names.join(", "), list_s.join(", ")), "scheduler");
-        }
         let wake_ts = now();
         for a in self.db.all("select id from agents where coalesce(kind,'')!='claude' and coalesce(role,'')!='external' and status in ('idle','done') and exists (select 1 from tasks where id=agents.task_id and status='done') and exists (select 1 from tasks t left join requests r on r.id=t.request_id where t.agent_id=agents.id and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?1 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?1 and coalesce(t.progress,'')!='Paused by owner.')", args!(wake_ts)) {
             let aid = a["id"].as_i64().unwrap_or(0);
             if aid <= 0 || self.is_agent_running(aid) { continue; }
-            for t in self.db.all("select t.id, coalesce(t.project,'') as project, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.agent_id=?1 and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?2 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?2 and coalesce(t.progress,'')!='Paused by owner.' order by t.id", args!(aid, wake_ts)) {
+            for t in self.db.all("select t.id, coalesce(t.project,'') as project, coalesce(t.mode,'worker') as mode, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(r.node,'') as req_node, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.agent_id=?1 and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?2 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?2 and coalesce(t.progress,'')!='Paused by owner.' order by t.id", args!(aid, wake_ts)) {
+                if self.is_retired_project_agent(aid, &s(&t["project"]), t["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&t["mode"]) == "subagent") { continue; }
                 if bp_defer && s(&t["req_node"]) != "vitals" && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
                 if self.unresolved_deps(&self.task_deps(&t)).is_empty() { self.start_agent(t["id"].as_i64().unwrap_or(0)); break; }
             }
         }
         self.wake_idle_lead_checklists(wake_ts, bp_defer, &mut woken_agents);
-        for t in self.db.all("select t.id, coalesce(t.project,'') as project, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node from tasks t where t.status='queued' and coalesce(t.resume_at,0)>0 and t.resume_at<=?", args!(now())) {
-            let id = t["id"].as_i64().unwrap_or(0);
+        for t in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.project,'') as project, coalesce(t.mode,'worker') as mode, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node, cast(coalesce((select json_extract(r.context,'$.parent_task_id') from requests r where r.id=t.request_id),0) as integer) as parent_task_id from tasks t where t.status='queued' and coalesce(t.resume_at,0)>0 and t.resume_at<=?", args!(now())) {
+            let (id, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
+            if self.is_retired_project_agent(aid, &s(&t["project"]), t["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&t["mode"]) == "subagent") { continue; }
             if bp_defer && s(&t["req_node"]) != "vitals" && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
             self.db.run("update tasks set resume_at=0, needs_is_error=0, needs_kind='' where id=?", args!(id));
             let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue right where you left off.", "hive");
@@ -867,6 +840,7 @@ impl Hive {
         ) {
             if bp_defer && s(&t["req_node"]) != "vitals" && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
             let (id, aid, every, rm) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0), t["repeat_mins"].as_i64().unwrap_or(0));
+            if self.is_retired_project_agent(aid, &s(&t["project"]), false) { continue; }
             if aid > 0 && (self.is_agent_running(aid) || self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working")) {
                 continue;
             }
@@ -959,7 +933,7 @@ impl Hive {
                     data["last_status"] = json!("fail");
                     data["last_error"] = json!(short_err.clone());
                     if w["on_fail_task"].as_bool().unwrap_or(false) && prev != short_err {
-                        self.owner_request("trigger", &format!("Watch trigger #{oid} ({title}) failed (`{cmd}`): {short_err}"), &json!({"object_id": oid}));
+                        let _ = self.start_direct_session(&json!({"node": "trigger", "prompt": format!("Watch trigger #{oid} ({title}) failed (`{cmd}`): {short_err}")}));
                     }
                 }
             }
@@ -980,7 +954,7 @@ impl Hive {
             self.db.run("update tasks set updated=?1 where (id=?2 or id=?3) and status='working'", args!(ts, tid, root_tid));
             self.nudges.lock().unwrap().remove(&aid);
             if self.drain_queued_messages(aid, tid) { continue; }
-            let pending = self.db.get("select text from log where agent_id=?1 and who='owner' and id>coalesce((select max(id) from log where agent_id=?1 and who in ('agent','done')),0) order by id desc limit 1", args!(aid)).map(|r| s(&r["text"])).unwrap_or_default();
+            let pending = self.pending_unanswered_owner_message(aid, tid);
             let kids = ops::active_children_resume_note(self, tid, aid);
             let prompt = if pending.trim().is_empty() { format!("Hive restarted while you were working. Carry on with your task.{kids}") } else { format!("Hive restarted while you were working. Handle this unanswered owner message right away: {}{kids}", short(pending.trim(), 1200)) };
             self.spawn_turn(aid, prompt);
@@ -1235,25 +1209,7 @@ impl Hive {
     }
 
     pub fn start_direct_session(self: &Arc<Self>, b: &Value) -> Result<Value, String> {
-        let pa_plan = if b["personal_audit"].is_object() {
-            let mode = hive_protocol::rules::personal_audit_mode(b["personal_audit"]["mode"].as_str().or_else(|| b["personal_audit"]["depth"].as_str()).unwrap_or("full"));
-            let mut p = hive_protocol::rules::personal_audit_plan_for(mode);
-            if b["personal_audit"]["exclude"].is_array() { p["exclude"] = b["personal_audit"]["exclude"].clone(); }
-            if b["personal_audit"]["steps"].is_array() { p["steps"] = b["personal_audit"]["steps"].clone(); }
-            if b["personal_audit"]["allow_screen"].as_bool() == Some(true) { p["allow_screen"] = json!(true); }
-            if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
-            if let Some(ms) = b["personal_audit"]["since_ms"].as_i64().filter(|&x| x > 0) { p["since_ms"] = json!(ms); }
-            if b["personal_audit"]["known_gaps"].is_array() { p["known_gaps"] = b["personal_audit"]["known_gaps"].clone(); }
-            p["mode"] = json!(mode);
-            Some(p)
-        } else if b["personal_audit"].as_bool() == Some(true) {
-            Some(hive_protocol::rules::personal_audit_plan())
-        } else {
-            None
-        };
-        let raw_prompt = if b["audit_plan"].is_object() { hive_protocol::rules::audit_session_prompt(&b["audit_plan"]) }
-            else if let Some(ref pa) = pa_plan { hive_protocol::rules::personal_audit_prompt(pa) }
-            else { let p = s(&b["prompt"]); if p.trim().is_empty() { s(&b["text"]) } else { p } };
+        let raw_prompt = { let p = s(&b["prompt"]); if p.trim().is_empty() { s(&b["text"]) } else { p } };
         let prompt = if s(&b["mode"]) == "plan" && !raw_prompt.starts_with("[PLAN MODE:") { format!("[PLAN MODE: outline a plan and wait before editing]\n{raw_prompt}") } else { raw_prompt };
         if prompt.trim().is_empty() { return Err("Give a starting prompt for the session.".into()); }
         let parent_tid = b["parent_task"].as_i64().or_else(|| b["parent_task_id"].as_i64()).unwrap_or(0).max(0);
@@ -1266,7 +1222,7 @@ impl Hive {
         let title = if raw_title_arg.trim().is_empty() { hive_protocol::derive_session_title(&prompt, &proj) } else { raw_title_arg.trim().into() };
         let mut nodes = if b["nodes"].is_array() { list(&b["nodes"]) } else if let Some(ref pr) = parent_row { list(&pr["nodes"]) } else { vec!["vm".into()] };
         if nodes.is_empty() { nodes.push("vm".into()); }
-        if !b["nodes"].is_array() || pa_plan.is_some() || nodes.iter().any(|n| n == "vm") {
+        if !b["nodes"].is_array() || nodes.iter().any(|n| n == "vm") {
             for r in self.db.all("select distinct kind from nodes order by seen desc", &[]) {
                 let k = s(&r["kind"]);
                 if matches!(k.as_str(), "browser" | "mac" | "windows" | "phone") && !nodes.iter().any(|n| n == &k) {
@@ -1292,21 +1248,18 @@ impl Hive {
         if force_vm && !nodes.iter().any(|n| n == "vm") { nodes.insert(0, "vm".into()); }
         if on_device && !nodes.iter().any(|n| n == &dev_node) { nodes.push(dev_node.clone()); }
         if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") { nodes.push("hive".into()); }
-        let (provider, model, mut effort) = super::model_routing::resolve_direct_runtime(self, b, parent_row.as_ref());
-        let pa_mode = pa_plan.as_ref().map(|p| hive_protocol::rules::personal_audit_mode(&s(&p["mode"])).to_string()).unwrap_or_default();
-        let pa_exclude: Vec<String> = pa_plan.as_ref().map(hive_protocol::rules::personal_audit_exclusions).unwrap_or_default();
-        if effort.trim().is_empty() && !pa_mode.is_empty() { effort = if pa_mode == "sync" { "low" } else { "high" }.into(); }
-        let is_goal = b["goal"].as_bool() == Some(true) || parent_ctx["goal"] == true || pa_plan.is_some() || Self::has_goal_command(&prompt) || Self::has_goal_command(&title);
+        let (provider, model, effort) = super::model_routing::resolve_direct_runtime(self, b, parent_row.as_ref());
+        let is_goal = b["goal"].as_bool() == Some(true) || parent_ctx["goal"] == true || Self::has_goal_command(&prompt) || Self::has_goal_command(&title);
         let now_ms = now();
         let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 525_600);
         let run_at = { let p = Self::parse_schedule_ms(&b["run_at"], now_ms); if p > now_ms { p } else if delay_mins > 0 { now_ms + delay_mins * 60_000 } else { 0 } };
         let repeat_mins = b["repeat_every_mins"].as_i64().or_else(|| b["every"].as_i64()).unwrap_or(0).clamp(0, 43_200);
         let approved_draft = b["approved_draft"].as_bool().unwrap_or(false);
-        let eff_parent_tid = super::project_lead::effective_parent_task_id(self, b, &proj, parent_tid, repeat_mins > 0 || pa_plan.is_some() || b["audit_plan"].is_object());
+        let eff_parent_tid = super::project_lead::effective_parent_task_id(self, b, &proj, parent_tid, repeat_mins > 0);
         let primary_target = Self::parse_depends_on(&b["target_tasks"]).into_iter().find(|&ttid| self.live_subagent_for_target_task(ttid, 0, false).is_none());
         let sub_mode = s(&b["subagent_mode"]).trim().to_ascii_lowercase();
         let verify_cmd = s(&b["verify_cmd"]).trim().to_string();
-        let mut ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_mode": pa_mode, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": eff_parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
+        let mut ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": eff_parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
         if !sub_mode.is_empty() { ctx["subagent_mode"] = json!(sub_mode); }
         if !verify_cmd.is_empty() { ctx["verify_cmd"] = json!(verify_cmd); }
         if let Some(pt) = primary_target { ctx["target_tasks"] = json!([pt]); ctx["backing_task_id"] = json!(pt); }
@@ -1342,19 +1295,6 @@ impl Hive {
         if !b["reads"].is_null() { tspec["reads"] = b["reads"].clone(); }
         if !req_deps.is_empty() { tspec["depends_on"] = json!(req_deps); }
         let tid = self.add_task(rid, &tspec);
-        if b["audit_plan"].is_object() { let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_audit_workspace_html(&b["audit_plan"]), &b["audit_plan"]); }
-        else if let Some(ref pa) = pa_plan {
-            let _ = ops::set_task_view(self, tid, &hive_protocol::rules::render_personal_audit_workspace_html(pa), pa);
-            let mut patch = json!({"last_run_at": now()});
-            if pa_mode != "sync" {
-                patch["enabled"] = json!(b["personal_audit"]["continuous"].as_bool().unwrap_or(true));
-                patch["exclude"] = json!(pa_exclude);
-                if !provider.is_empty() { patch["provider"] = json!(provider); }
-                if !model.is_empty() { patch["model"] = json!(model); }
-                if !effort.is_empty() { patch["effort"] = json!(effort); }
-            }
-            let _ = crate::db::manager::save_index_life_config(self, &patch);
-        }
         self.log(0, tid, 0, "owner", prompt.trim());
         if let Some(mac) = mac_offload { self.log(0, tid, 0, "hive", &format!("Vitals-gated Mac compute offload: routed to {} ({}).", mac.name, mac.id)); }
         if let Some(msg) = delay_msg {
@@ -1415,33 +1355,54 @@ impl Hive {
         if fired > 0 { self.bump(); }
         fired
     }
+}
 
-    pub fn maybe_run_continuous_index(self: &Arc<Self>) -> Option<i64> {
-        let cfg = crate::db::manager::index_life_config(self);
-        if cfg["enabled"] != true || !self.bg_budget_ok("continuous", 2) { return None; }
-        let busy = self.db.get("select 1 from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued','waiting_on') and (coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='') limit 1", &[]).is_some();
-        if busy { return None; }
-        let ts = now();
-        if !self.db.all("select id, seen from nodes where kind in ('browser','mac','windows','phone')", &[]).iter().any(super::node_online) { return None; }
-        let last_done = self.db.get("select coalesce(max(updated),0) as t from tasks where status='done' and coalesce(title,'') like 'Index My Life%'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
-        let last = cfg["last_run_at"].as_i64().unwrap_or(0).max(last_done);
-        let interval_ms = cfg["interval_hours"].as_i64().unwrap_or(24).clamp(12, 168) * 3_600_000;
-        let cooldown_ms = cfg["cooldown_mins"].as_i64().unwrap_or(720).clamp(360, 1440) * 60_000;
-        let elapsed = ts.saturating_sub(last);
-        let gaps = self.db.all("select id, scope, json_extract(data_json,'$.summary') as summary from objects where kind='hive_event' and status='open' and json_extract(data_json,'$.event_kind')='index_gap' order by id desc limit 5", &[]);
-        let focus = gaps.iter().filter_map(|g| { let sum = s(&g["summary"]); (!sum.trim().is_empty()).then(|| format!("{}: {}", s(&g["scope"]), sum.trim())) }).collect::<Vec<_>>().join("; ");
-        let fresh_act = self.db.get("select 1 from objects where kind='note' and status='open' and updated>? limit 1", args!(last)).is_some();
-        if elapsed < interval_ms && ((focus.is_empty() && !fresh_act) || elapsed < cooldown_ms) { return None; }
-        let prov = s(&cfg["provider"]);
-        let sync_effort = { let e = s(&cfg["sync_effort"]); if !e.trim().is_empty() { e } else { "low".into() } };
-        let sync_model = { let m = s(&cfg["sync_model"]); if !m.trim().is_empty() { m } else { let p = self.resolve_engine(&prov).map(|e| Self::engine_id(&e)).unwrap_or(self.engine_name()); self.provider_models(p).into_iter().find(|x| { let l = x.to_ascii_lowercase(); l.contains("flash") || l.contains("mini") || l.contains("haiku") }).unwrap_or_default() } };
-        let started = self.start_direct_session(&json!({
-            "title": "Index My Life (Incremental Sync)", "node": "continuous",
-            "provider": prov, "model": sync_model, "effort": sync_effort,
-            "personal_audit": {"mode": "sync", "since_ms": last, "exclude": cfg["exclude"], "focus": focus, "known_gaps": self.surfaced_connector_gaps()}
-        })).ok()?;
-        for g in &gaps { self.db.run("update objects set status='done', updated=? where id=?", args!(ts, g["id"].clone())); }
-        started["id"].as_i64()
+#[cfg(test)]
+mod dropped_prereq_safety_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_prereq_never_auto_runs_downstream_and_retired_lead_never_wakes() {
+        let dir = std::env::temp_dir().join(format!("hive-dropped-prereq-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, super::super::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = now() - 10_000;
+        let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+
+        let active_aid = hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('codex','codex:lead-new','worker','idle','lead-new',0,?,?)", args!(ts, ts));
+        let retired_aid = hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('codex','codex:lead-old','worker','idle','lead-old',0,?,?)", args!(ts - 5000, ts - 5000));
+        let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'demo-proj','Lead root','q','idle',?,'direct',?,?)", args!(active_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(lead_root, active_aid));
+        hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('demo-proj','Demo Proj','active',?,?,?)", args!(active_aid, lead_root, ts));
+
+        // 1. Dropped prereq with empty outcome -> downstream pauses to `needs` with confirm prompt and NEVER auto-runs or wakes.
+        let draft_t = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated) values(0,'demo-proj','Draft outbound email','q','dropped',?,'checklist','',?,?)", args!(active_aid, ts, ts));
+        let send_t = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,progress,at,updated) values(0,'demo-proj','Send outbound email','q','waiting_on',?,'checklist',?,'Waiting on draft',?,?)", args!(active_aid, draft_t, ts, ts));
+
+        // 2. Dropped owner-assigned / archived prereq -> downstream cascade-drops with zero wakeup.
+        let archived_dep = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,assignee,progress,at,updated) values(0,'demo-proj','Owner archived step','q','dropped',0,'worker','owner','Archived by owner',?,?)", args!(ts, ts));
+        let cascade_t = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,at,updated) values(0,'demo-proj','Follow-up after archived','q','waiting_on',?,'checklist',?,?,?)", args!(active_aid, archived_dep, ts, ts));
+
+        // 3. Retired project agent with a completed prerequisite -> MUST NOT be unblocked or woken by tick().
+        let done_dep = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'demo-proj','Completed dep','q','done',?,'checklist','Finished',?,?,?)", args!(retired_aid, ts, ts, ts));
+        let retired_wait = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,progress,at,updated) values(0,'demo-proj','Legacy session followup','q','waiting_on',?,'checklist',?,'Waiting',?,?)", args!(retired_aid, done_dep, ts, ts));
+
+        let wakes_before = hive.db.get("select count(*) as n from log where who in ('scheduler','hive-dependency')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+        hive.tick();
+        hive.tick(); // second tick must keep paused `needs` task paused, never auto-clearing it!
+        let wakes_after = hive.db.get("select count(*) as n from log where who in ('scheduler','hive-dependency')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+
+        let send_row = hive.db.get("select status, needs_kind, need, depends_on from tasks where id=?", args!(send_t)).unwrap();
+        assert_eq!(s(&send_row["status"]), "needs");
+        assert_eq!(s(&send_row["needs_kind"]), "owner");
+        assert!(s(&send_row["need"]).contains("Prerequisite was dropped without completing — confirm whether to drop or run anyway"));
+        assert_eq!(send_row["depends_on"].as_i64(), Some(draft_t), "dropped prereq must remain recorded, never stripped to unblock");
+        assert_eq!(st_of(cascade_t), "dropped");
+        assert_eq!(st_of(retired_wait), "waiting_on", "retired project agent must never be woken or auto-unblocked");
+        assert_eq!(wakes_before, wakes_after, "no scheduler or dependency wakeups should fire");
+        assert!(!hive.is_agent_running(active_aid) && !hive.is_agent_running(retired_aid));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

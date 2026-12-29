@@ -460,162 +460,73 @@ struct ProjectChangesPane: View {
     @State private var isGit = false
     @State private var branch = ""
     @State private var files: [ProjectChangeItem] = []
-    @State private var selectedFile: ProjectChangeItem? = nil
-    @State private var diffText = ""
-    @State private var loadingDiff = false
     @State private var loadError = ""
     @State private var loadedSlug = ""
-    @State private var showLineQuotes = false
-
-    private var diffLines: [(lineNum: Int, text: String)] {
-        guard !diffText.isEmpty else { return [] }
-        var out: [(Int, String)] = []
-        var cur = 0
-        let hre = try? NSRegularExpression(pattern: #"^@@ -\d+(?:,\d+)? \+(\d+)"#)
-        for raw in diffText.components(separatedBy: "\n") {
-            if let hre, let m = hre.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)),
-               m.range(at: 1).location != NSNotFound,
-               let n = Int((raw as NSString).substring(with: m.range(at: 1))) {
-                cur = n
-                continue
-            }
-            if raw.hasPrefix("diff ") || raw.hasPrefix("index ") || raw.hasPrefix("---") || raw.hasPrefix("+++") { continue }
-            if raw.hasPrefix("+") {
-                out.append((max(1, cur), String(raw.dropFirst())))
-                cur += 1
-            } else if raw.hasPrefix("-") {
-                out.append((max(1, cur), String(raw.dropFirst())))
-            } else if raw.hasPrefix(" ") {
-                cur += 1
-            }
-        }
-        return Array(out.prefix(80))
-    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if let sel = selectedFile {
-                    Button { selectedFile = nil; diffText = ""; showLineQuotes = false } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
-                            Text("Changes").font(Ink.metaFont(.medium))
-                        }.foregroundStyle(Ink.muted).frame(minHeight: 30).contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).handCursor()
-                    Text(sel.name).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    if !diffLines.isEmpty {
-                        Button(showLineQuotes ? "Hide lines" : "Quote line") { showLineQuotes.toggle() }
-                            .buttonStyle(HandPlain()).handCursor()
-                            .font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
-                    }
-                    Button("Open file") { _ = s.openFileTab(path: sel.path, projectSlug: projectSlug, baseDir: localBaseDir) }
-                        .buttonStyle(HandPlain()).handCursor()
-                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                        .padding(.horizontal, 7).frame(height: 22)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 5))
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
-                    Button("Quote file") { onQuote("> `\(sel.path)`") }
-                        .buttonStyle(HandPlain()).handCursor()
-                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                        .padding(.horizontal, 7).frame(height: 22)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 5))
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
-                } else {
-                    Text(isGit ? (branch.isEmpty ? "Changes" : "Changes (\(branch))") : "Recent files")
-                        .font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                    Spacer(minLength: 4)
-                    if !projectSlug.isEmpty {
-                        Button { loadChanges(force: true) } label: {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted)
-                                .frame(width: 30, height: 30)
-                                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
-                        }.buttonStyle(HandPlain()).handCursor().help("Refresh changes")
-                    }
+                Text(isGit ? (branch.isEmpty ? "Changes" : "Changes (\(branch))") : "Recent files")
+                    .font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                Spacer(minLength: 4)
+                if !projectSlug.isEmpty {
+                    Button { loadChanges(force: true) } label: {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted)
+                            .frame(width: 30, height: 30)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
+                    }.buttonStyle(HandPlain()).handCursor().help("Refresh changes")
                 }
             }
             .padding(.horizontal, 12).frame(height: 42)
             .background(Ink.card)
             Hair()
-            if let sel = selectedFile {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if loadingDiff {
-                            HStack(spacing: 8) { Spinner(); Text("Loading diff…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(12)
-                        } else if showLineQuotes && !diffLines.isEmpty {
-                            Card {
-                                ForEach(Array(diffLines.enumerated()), id: \.offset) { idx, row in
-                                    if idx > 0 { Hair() }
-                                    Button {
-                                        let snip = row.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)
-                                        onQuote("> `\(sel.path):\(row.lineNum)` \(snip)")
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Text("\(row.lineNum)").font(mono(11).monospacedDigit()).foregroundStyle(Ink.faint).frame(width: 34, alignment: .trailing)
-                                            Text(row.text.trimmingCharacters(in: .whitespacesAndNewlines)).font(mono(11.5)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                            Text("Quote").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
-                                        }.padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain()).handCursor()
-                                }
-                            }
-                        } else if diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text("No diff available for \(sel.path).").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(12)
-                        } else {
-                            DiffOutcomeView(diff: diffText)
-                        }
-                    }.padding(12)
-                }.scrollIndicators(.never)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if projectSlug.isEmpty {
-                            Text("Open a project to inspect modified files.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                        } else if loading && files.isEmpty {
-                            HStack(spacing: 8) { Spinner(); Text("Checking changes…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(14)
-                        } else if !loadError.isEmpty && files.isEmpty {
-                            Text(loadError).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                        } else if files.isEmpty {
-                            Text(isGit ? "Working tree clean." : "No recent file changes found.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                        } else {
-                            FlatHairlineList {
-                                ForEach(Array(files.enumerated()), id: \.element.id) { idx, item in
-                                    if idx > 0 { Hair() }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if projectSlug.isEmpty {
+                        Text("Open a project to inspect modified files.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                    } else if loading && files.isEmpty {
+                        HStack(spacing: 8) { Spinner(); Text("Checking changes…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(14)
+                    } else if !loadError.isEmpty && files.isEmpty {
+                        Text(loadError).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                    } else if files.isEmpty {
+                        Text(isGit ? "Working tree clean." : "No recent file changes found.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                    } else {
+                        FlatHairlineList {
+                            ForEach(Array(files.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { Hair() }
+                                Button {
+                                    _ = s.openFileTab(path: item.path, projectSlug: projectSlug, baseDir: localBaseDir, preferDiff: item.isGit)
+                                } label: {
                                     HStack(spacing: 8) {
-                                        Button { _ = s.openFileTab(path: item.path, projectSlug: projectSlug, baseDir: localBaseDir) } label: {
-                                            FileTypeIcon(path: item.path)
-                                        }.buttonStyle(HandPlain()).handCursor().help("Open \(item.name)")
-                                        Button {
-                                            if item.isGit { loadDiff(for: item) }
-                                            else { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) }
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                VStack(alignment: .leading, spacing: 1) {
-                                                    Text(item.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                                                    if item.path != item.name { Text(item.path).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
-                                                }.frame(maxWidth: .infinity, alignment: .leading)
-                                                if item.isGit {
-                                                    HStack(spacing: 4) {
-                                                        if item.added > 0 { Text("+\(item.added)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.good) }
-                                                        if item.removed > 0 { Text("-\(item.removed)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.alert) }
-                                                        if item.added == 0 && item.removed == 0 { Text(item.status.capitalized).font(Ink.metaFont).foregroundStyle(Ink.faint) }
-                                                    }.fixedSize()
-                                                } else if item.modifiedMs > 0 { Text(IdeStore.ago(s.now, item.modifiedMs)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
-                                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                            }.contentShape(Rectangle())
-                                        }.buttonStyle(HandPlain()).handCursor().help(item.path)
-                                    }.padding(.horizontal, 6).padding(.vertical, 8)
-                                    .contextMenu { Button("Open file tab") { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) } }
+                                        FileTypeIcon(path: item.path)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                                            if item.path != item.name { Text(item.path).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
+                                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                        if item.isGit {
+                                            HStack(spacing: 4) {
+                                                if item.added > 0 { Text("+\(item.added)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.good) }
+                                                if item.removed > 0 { Text("-\(item.removed)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.alert) }
+                                                if item.added == 0 && item.removed == 0 { Text(item.status.capitalized).font(Ink.metaFont).foregroundStyle(Ink.faint) }
+                                            }.fixedSize()
+                                        } else if item.modifiedMs > 0 { Text(IdeStore.ago(s.now, item.modifiedMs)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
+                                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                    }.padding(.horizontal, 6).padding(.vertical, 8).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain()).handCursor().help(item.path)
+                                .contextMenu {
+                                    Button("Open with inline diff") { _ = s.openFileTab(path: item.path, projectSlug: projectSlug, baseDir: localBaseDir, preferDiff: true) }
+                                    Button("Quote file") { onQuote("> `\(item.path)`") }
                                 }
                             }
                         }
-                    }.padding(12)
-                }.scrollIndicators(.never)
-            }
+                    }
+                }.padding(12)
+            }.scrollIndicators(.never)
         }
         .onAppear { loadChanges(force: false) }
         .onChange(of: projectSlug) { _, _ in
-            selectedFile = nil; diffText = ""; files = []; loadedSlug = ""; showLineQuotes = false
+            files = []; loadedSlug = ""
             loadChanges(force: true)
         }
     }
@@ -651,24 +562,6 @@ struct ProjectChangesPane: View {
                     isGit: gitFlag
                 )
             }
-        }
-    }
-
-    private func loadDiff(for item: ProjectChangeItem) {
-        let slug = projectSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !slug.isEmpty else { return }
-        selectedFile = item
-        diffText = ""
-        showLineQuotes = false
-        loadingDiff = true
-        let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
-        var comps = URLComponents()
-        comps.queryItems = [URLQueryItem(name: "file", value: item.path)]
-        let q = comps.percentEncodedQuery ?? ""
-        Task {
-            defer { loadingDiff = false }
-            guard let res = await s.api("GET", "/api/projects/\(enc)/changes?\(q)", timeout: 15, idempotent: true, silent: true) as? [String: Any] else { return }
-            if selectedFile?.path == item.path { diffText = res["diff"] as? String ?? "" }
         }
     }
 }
@@ -1087,6 +980,14 @@ struct CalmRailRightPanel: View {
             Hair()
             subagentDetailBody(matched)
                 .onAppear { if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } }
+                .task(id: "sub-poll-\(tab.id)-\(matched.id)-\(matched.status)-\(s.rightPanelOpen)-\(s.activeRightPanelTabId)") {
+                    if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) }
+                    while !Task.isCancelled && IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: s.rightPanelOpen, activeTabKind: s.activeRightPanelTab?.kind, sub: s.inspectedSubagent ?? matched) {
+                        try? await Task.sleep(for: .seconds(3))
+                        guard !Task.isCancelled else { break }
+                        s.refreshInspectedSubagent()
+                    }
+                }
         }.id(tab.id)
     }
     @ViewBuilder private var subagentsBody: some View {
@@ -1116,6 +1017,13 @@ struct CalmRailRightPanel: View {
                 }.padding(.horizontal, 14).padding(.vertical, 8).background(Ink.bg)
                 Hair()
                 subagentDetailBody(sub)
+                    .task(id: "subs-poll-\(sub.id)-\(sub.status)-\(s.rightPanelOpen)-\(s.activeRightPanelTabId)") {
+                        while !Task.isCancelled && IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: s.rightPanelOpen, activeTabKind: s.activeRightPanelTab?.kind, sub: s.inspectedSubagent ?? sub) {
+                            try? await Task.sleep(for: .seconds(3))
+                            guard !Task.isCancelled else { break }
+                            s.refreshInspectedSubagent()
+                        }
+                    }
             }
         } else {
             ScrollView {

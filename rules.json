@@ -296,6 +296,20 @@
       }
     },
     {
+      "id": "hive.universal-anti-clutter",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Keep UI surfaces free of nested floating modals, redundant row subtitles, and sprawling multi-line decision walls across changed UI files.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"
+      },
+      "check": {
+        "kind": "command",
+        "cmd": "node product-design/verify/deslop-verify.mjs --diff"
+      }
+    },
+    {
       "id": "hive.harness-eval-suite",
       "severity": "block",
       "exempt_tag": false,

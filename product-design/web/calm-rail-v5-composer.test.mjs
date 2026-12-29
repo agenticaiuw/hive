@@ -389,10 +389,9 @@ test('All image containers preserve aspect ratio without vertical stretching', (
 
   assert.match(appCss, /\.md-rich \.ev-shot\s*\{[^}]*align-items:flex-start/);
   assert.match(appCss, /\.md-rich \.ev-shot img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
-  assert.match(appCss, /#view > img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
   assert.match(appCss, /\.shot, \.owner-shot\s*\{[^}]*display:flex;[^}]*flex-direction:column;[^}]*align-items:flex-start/);
   assert.match(appCss, /\.shot img, \.owner-shot img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
-  assert.match(appCss, /#v5-root \.md-rich img, #view \.md-rich img, #v5-root \.v5-logs-wrap img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
+  assert.match(appCss, /#v5-root \.md-rich img, #v5-root \.v5-logs-wrap img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
   assert.match(v5Css, /\.v5-logs-wrap img, \.v5-task-ov-inner img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
   assert.ok(!rpJs.includes('data-v5-file-lightbox="1" style="width:100%"'), 'Files image preview button must not force width:100% stretch');
   assert.ok(!rpJs.includes('data-v5-machine-img="${esc(imgSrc)}" style="width:100%"'), 'Machine Browser preview button must not force width:100% stretch');
@@ -621,11 +620,11 @@ test('Controller persists offline prompt across reload, hydrates timeline, flush
   }
 });
 
-test('Visual Polish Fixes: no first-load legacy flash, no Audit codebase button, truncated timeline runner label', () => {
+test('Visual Polish Fixes: legacy shell & ?legacy=1 purged, no Audit codebase button, truncated timeline runner label', () => {
   const idxHtml = readRepo('product-design/web/index.html');
-  assert.match(idxHtml, /<style>body\.v5-on>main\{display:none!important\}html,body\{background:#0b0d12\}<\/style>/);
+  assert.match(idxHtml, /<style>html,body\{background:#0b0d12\}<\/style>/);
   assert.match(idxHtml, /<body class="v5-on">/);
-  assert.ok(idxHtml.includes("new URLSearchParams(location.search).get('legacy')==='1'"));
+  assert.ok(!idxHtml.includes('<main ') && !idxHtml.includes("get('legacy')==='1'"), 'Legacy <main> shell and ?legacy=1 toggle must be completely purged from index.html');
   assert.ok(!idxHtml.includes('id="audit-btn"') && !idxHtml.includes('Audit codebase'), 'Legacy Audit codebase button must be removed from index.html');
 
   const v5Css = readRepo('product-design/web/calm-rail-v5.css');

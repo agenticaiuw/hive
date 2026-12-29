@@ -80,10 +80,8 @@ test('v2 Phase 1: flat 1px-hairline list, minimal header, clean core rail (no Ch
 
   const webDir = import.meta.dirname;
   assert.ok(!fs.existsSync(path.join(webDir, 'calm-rail-v5-modes.js')) && !fs.existsSync(path.join(webDir, 'calm-rail-v5-lenses.js')), 'unrequested modes.js and lenses.js files must be deleted');
-  const aoRoute = renderCalmRailShellHtml({ state: st, ui: { route: 'alwayson' }, projects: derived, views: [], market: [], esc });
-  assert.ok(aoRoute.includes('Always-On') && aoRoute.includes('data-v5-alwayson="orchestrator"'), '#alwayson route remains intact');
   const idxSrc = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
-  assert.ok(idxSrc.includes("add('View','Always-On'") && idxSrc.includes('openAlwaysOnRoute'), 'Always-On wired in Cmd+K and Settings');
+  assert.ok(!idxSrc.includes("add('View','Always-On'") && !idxSrc.includes('openAlwaysOnRoute'), 'Always-On must be purged from Cmd+K and index.html');
   assert.ok(!idxSrc.includes("add('View','Chat'") && !idxSrc.includes("add('View','Work'") && !idxSrc.includes("add('View','Objects'") && !idxSrc.includes("add('View','Logs'"), 'Cmd+K palette must omit removed Chat/Work/Objects/Logs views');
 });
 
@@ -663,7 +661,7 @@ test('Web fixes: step diff stats & click-to-diff, SVG language logos, clamped Le
         if (url.startsWith('/api/prompts/p-1/trace')) return { steps: [{ id: 's-edit', tool: 'edit', path: 'src/app.py', diff: '@@ -1,2 +1,3 @@\n-old()\n+new()\n+more()' }] };
         if (url.startsWith('/api/projects/hive/file?') && url.includes('diff=1')) throw new Error('404');
         if (url.startsWith('/api/projects/hive/diff?')) return { diff: '@@ -5 +5 @@\n-a\n+b' };
-        if (url.startsWith('/api/file-preview?')) return { path: 'src/app.py', name: 'app.py', kind: 'code', content: 'print("new")\n', size: 13 };
+        if (url.startsWith('/api/file-preview?')) return { path: 'src/app.py', name: 'app.py', kind: 'code', content: 'new()\nmore()\nprint("ok")\n', size: 26 };
         return { ok: true, log: [], subagents: [] };
       },
       esc, byId: () => byId, getState: () => st,
@@ -674,13 +672,15 @@ test('Web fixes: step diff stats & click-to-diff, SVG language logos, clamped Le
     await new Promise(r => setTimeout(r, 15));
     // Pure task-centric Prompt Timeline: zero Lead prose replies rendered even if present in payload
     assert.ok(!getHtml().includes('v5-tl-replies') && !getHtml().includes('v5-tl-reply') && !getHtml().includes('Line one summary.') && !getHtml().includes('Short ok.'));
-    // Expand trace & verify inline diff stats + click-to-diff opening unified Diff View with Diff / Full file toggle
+    // Expand trace & verify inline diff stats + click-to-diff opening unified Cursor-style Inline Diff view
     await clickAttr({ v5TraceToggle: 'p-1' });
     await new Promise(r => setTimeout(r, 15));
     assert.ok(getHtml().includes('v5-diff-stat-add">+2') && getHtml().includes('v5-diff-stat-del">-1') && getHtml().includes('data-v5-open-diff="src/app.py"'));
     await clickAttr({ v5OpenDiff: 'src/app.py', v5OpenFile: 'src/app.py', v5DiffStep: 'p-1:s-edit' });
     await new Promise(r => setTimeout(r, 15));
-    assert.ok(getHtml().includes('data-v5-file-view="diff"') && getHtml().includes('data-v5-file-view="file"') && getHtml().includes('v5-diff-add') && getHtml().includes('+new()'));
+    assert.ok(getHtml().includes('data-v5-file-view="file"') && getHtml().includes('data-v5-file-view="changes"') && getHtml().includes('v5-udiff-lines') && getHtml().includes('v5-diff-add') && getHtml().includes('class="v5-udiff-sig" aria-hidden="true">+</span>') && getHtml().includes('v5-tok-fn">new</span>') && getHtml().includes('v5-tok-str'));
+    await clickAttr({ v5FileView: 'changes' });
+    assert.ok(getHtml().includes('v5-code-line') && getHtml().includes('v5-diff-add') && getHtml().includes('v5-tok-fn'));
     await clickAttr({ v5FileView: 'file' });
     assert.ok(getHtml().includes('v5-code-line') && getHtml().includes('v5-tok-fn') && getHtml().includes('v5-tok-str'));
     // Done row explicit Mark read / Mark unread toggle + single-line New Tab Subagents + single empty tab reuse
@@ -689,13 +689,13 @@ test('Web fixes: step diff stats & click-to-diff, SVG language logos, clamped Le
     await clickAttr({ v5ToggleRead: '103' });
     assert.ok(getHtml().includes('>Mark unread<') && st.tasks.find(t => t.id === 103).reviewed_at > 0);
     await clickAttr({ v5Atfilt: 'prompts' });
-    // Clicking right-side chevron / row padding ([data-v5-task-row]) opens Task Detail + .v5-step-file-btn edit opens Diff with /diff fallback
+    // Clicking right-side chevron / row padding ([data-v5-task-row]) opens Task Detail + .v5-step-file-btn edit opens unified inline Diff with /diff fallback
     await clickAttr({ v5TaskRow: '101' });
     assert.ok(getHtml().includes('data-v5-task-canvas="101"') && getHtml().includes('v5-step-file-btn'));
     const fakeStepBtn = { dataset: { v5OpenFile: 'src/mod.ts', v5KeepOverlay: '1' }, classList: { contains: c => c === 'v5-step-file-btn' }, textContent: 'Edited src/mod.ts' };
     for (const cb of listeners.get('click') || []) await cb({ preventDefault() {}, stopPropagation() {}, target: { closest: sel => (sel.includes('[data-v5-open-file]') ? fakeStepBtn : null) } });
     await new Promise(r => setTimeout(r, 15));
-    assert.ok(apiUrls.some(u => u.includes('/api/projects/hive/diff?path=src%2Fmod.ts')) && getHtml().includes('v5-diff-add') && getHtml().includes('+b') && getHtml().includes('data-v5-task-canvas="101"'));
+    assert.ok(apiUrls.some(u => u.includes('/api/projects/hive/diff?path=src%2Fmod.ts')) && getHtml().includes('v5-diff-add') && getHtml().includes('class="v5-udiff-sig" aria-hidden="true">+</span>') && getHtml().includes('>b</code>') && getHtml().includes('data-v5-task-canvas="101"'));
     assert.ok(apiUrls.some(u => u.includes('/api/file-preview?') && u.includes('diff=1') && u.includes('project=hive')), 'edited step fallback must query /api/file-preview?path=...&diff=1&project=...');
   });
 
@@ -1086,7 +1086,8 @@ test('Web right-panel diff strips git plumbing headers + hunks, Select absent, a
   assert.ok(!rpDiff.includes('diff --git') && !rpDiff.includes('index 1111111') && !rpDiff.includes('--- a/src/app.js') && !rpDiff.includes('+++ b/src/app.js') && !rpDiff.includes('old mode') && !rpDiff.includes('similarity index'), 'right-panel diff must strip git plumbing headers');
   assert.ok(!rpDiff.includes('@@ -10,3') && !rpDiff.includes('@@ -40,2'), 'right-panel diff must omit raw @@ hunk headers');
   assert.equal((rpDiff.match(/class="diff-sep"/g) || []).length, 1, '2nd+ hunk must render clean hairline .diff-sep divider');
-  assert.ok(rpDiff.includes('class="v5-diff-ln">10</span>') && rpDiff.includes('class="v5-diff-ln">41</span>'), 'line numbers must still track hunk offsets accurately');
+  assert.ok(rpDiff.includes('v5-udiff-lines') && rpDiff.includes('v5-tok-kw">const</span>') && rpDiff.includes('v5-tok-kw">return</span>'), 'unified inline diff must preserve syntax highlighting on added/deleted/context lines');
+  assert.ok(rpDiff.includes('class="v5-code-ln">10</span>') && rpDiff.includes('class="v5-code-ln">41</span>'), 'line numbers must still track hunk offsets accurately');
 
   const rpFiles = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'hive', projectFiles: [{ path: 'src/app.js', relPath: 'src/app.js', name: 'app.js' }], esc });
   assert.ok(rpFiles.includes('data-v5-qopen-open="1"') && rpFiles.includes('<span class="v5-kbd-hint">⌘P</span>'), '⌘P button must wrap hint in .v5-kbd-hint');

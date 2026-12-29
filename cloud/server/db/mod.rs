@@ -424,11 +424,8 @@ impl Db {
     }
 
     pub fn save_usage(&self, thread: &str, agent: i64, usage: &Value) {
-        if !usage["totalTokens"].is_number() || thread.is_empty() {
+        if agent <= 0 || !usage["totalTokens"].is_number() || thread.is_empty() {
             return;
-        }
-        if agent == 0 {
-            self.run("insert or ignore into agents(id,kind,role,name,status,at,updated) values(0,'orchestrator','orchestrator','orchestrator','system',?,?)", args!(now(), now()));
         }
         let mut map = self
             .get("select usage from agents where id=?", args!(agent))
@@ -825,7 +822,6 @@ pub mod brief;
 pub mod builtin_apps;
 pub mod catchup_view;
 pub mod embeddings;
-pub mod habit_miner;
 pub mod immune;
 pub mod kb_view;
 pub mod manager;
@@ -836,7 +832,6 @@ pub(crate) mod outcome_diff;
 pub mod rules_ops;
 pub mod settings_catalog;
 pub mod setup;
-pub mod specialists;
 pub mod voice_tts;
 pub mod timing_analytics;
 pub mod view_guard;

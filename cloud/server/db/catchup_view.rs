@@ -332,7 +332,7 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
     let done = hive.db.get("select title, coalesce(project,'') as project, coalesce(outcome,'') as outcome, coalesce(agent_id,0) as agent_id from tasks where id=?", args!(completed_tid));
     let (done_title, done_proj, outcome, done_aid) = done.map(|r| (s(&r["title"]), s(&r["project"]), s(&r["outcome"]), r["agent_id"].as_i64().unwrap_or(0))).unwrap_or_default();
     let (ts, mut unblocked) = (now(), Vec::new());
-    for row in hive.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t left join requests r on r.id=t.request_id where t.status in ('waiting_on','open','queued','idle','working') and (coalesce(t.depends_on,0)>0 or coalesce(t.depends_on_json,'')!='')", &[]) {
+    for row in hive.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('waiting_on','open','queued','idle','working') and (coalesce(t.depends_on,0)>0 or coalesce(t.depends_on_json,'')!='')", &[]) {
         let (dep_tid, deps) = (row["id"].as_i64().unwrap_or(0), hive.task_deps(&row));
         if dep_tid <= 0 || dep_tid == completed_tid || !deps.contains(&completed_tid) || !hive.unresolved_deps(&deps).is_empty() { continue; }
         let (st, aid, mode, dep_proj) = (s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0), s(&row["mode"]), s(&row["project"]));
@@ -350,7 +350,7 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
             }
             continue;
         }
-        let note = format!("Dependency #{completed_tid} ({done_lbl}) completed! Outcome: {}. Dependent task #{dep_tid} ({}) is now UNBLOCKED — start it now.", short(&outcome, 300), short(&s(&row["title"]), 90));
+        let note = format!("Dependency #{completed_tid} ({done_lbl}) completed! Outcome: {}. Dependent task #{dep_tid} ({}) is now UNBLOCKED — start or delegate it now.", short(&outcome, 300), short(&s(&row["title"]), 90));
         let is_external = aid > 0 && hive.db.get("select role, kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["role"]) == "external" || s(&a["kind"]) == "claude");
         if mode == "checklist" && matches!(st.as_str(), "open" | "waiting_on" | "queued") {
             let wake_other = aid > 0 && aid != done_aid;
@@ -358,8 +358,8 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
             let cap = if aid > 0 { hive.checklist_working_cap(aid) as i64 } else { 0 };
             let next_st = if wake_other && working_now < cap { "working" } else { "open" };
             hive.db.run(
-                "update tasks set status=?, progress=case when ?='open' then ? else '' end, started_at=case when ?='working' and coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?",
-                args!(next_st, next_st, format!("[ready] #{completed_tid} done"), next_st, ts, ts, dep_tid),
+                "update tasks set status=?, progress=case when ?='open' then ? else '' end, started_at=case when ?='working' and coalesce(started_at,0)=0 then ? else started_at end, phase_changed_at=case when ?='working' and status!='working' then ? else phase_changed_at end, updated=? where id=?",
+                args!(next_st, next_st, format!("[ready] #{completed_tid} done"), next_st, ts, next_st, ts, ts, dep_tid),
             );
             if wake_other { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); }
             unblocked.push(dep_tid);
@@ -369,18 +369,34 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
             let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency");
             unblocked.push(dep_tid);
         } else {
-            let run_at = row["run_at"].as_i64().unwrap_or(0);
+            let (run_at, parent_tid) = (row["run_at"].as_i64().unwrap_or(0), row["parent_task_id"].as_i64().unwrap_or(0));
             let wake_native = aid > 0 && run_at <= ts && st == "waiting_on"
                 && (aid != done_aid || hive.db.get("select task_id from agents where id=?", args!(aid)).is_some_and(|a| a["task_id"].as_i64() == Some(dep_tid)));
             if wake_native { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); unblocked.push(dep_tid); continue; }
             if !matches!(st.as_str(), "waiting_on" | "open" | "queued") { continue; }
-            let direct_ready = mode == "direct" && aid == 0 && (run_at <= 0 || run_at <= ts);
+            let due_now = run_at <= 0 || run_at <= ts;
+            let unlaunched_sub = aid == 0 && (parent_tid > 0 || matches!(mode.as_str(), "direct" | "subagent"));
+            if unlaunched_sub && due_now {
+                hive.db.run(
+                    "update tasks set status='queued', agent_id=null, progress=?, updated=? where id=? and status in ('waiting_on','open','queued')",
+                    args!(format!("[unblocked] #{completed_tid} done"), ts, dep_tid),
+                );
+                hive.log(0, dep_tid, 0, "hive", &note);
+                unblocked.push(dep_tid);
+                hive.bump();
+                if parent_tid > 0 {
+                    let _ = hive.drain_ready_subagent_slots(parent_tid);
+                } else if mode == "direct" {
+                    if hive.is_stub() { hive.start_agent(dep_tid); }
+                    else { let me = hive.clone(); std::thread::spawn(move || me.start_agent(dep_tid)); }
+                }
+                continue;
+            }
             let next_st = if aid > 0 || run_at > ts { "queued" } else { "open" };
             hive.db.run("update tasks set status=?, progress=?, updated=? where id=? and status in ('waiting_on','open','queued')", args!(next_st, format!("[unblocked] #{completed_tid} done"), ts, dep_tid));
             hive.log(aid, dep_tid, 0, "hive", &note);
             unblocked.push(dep_tid);
             hive.bump();
-            if direct_ready { let me = hive.clone(); std::thread::spawn(move || me.start_agent(dep_tid)); }
         }
     }
     unblocked
@@ -434,11 +450,11 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
         }
         let is_owner_or_bound = assignee == "owner" || aid > 0;
         let sql = if is_owner_or_bound {
-            "update tasks set status=case when status in ('open','idle','waiting_on','needs','queued') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
+            "update tasks set status=case when status in ('open','idle','waiting_on','needs','queued') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, phase_changed_at=case when status in ('open','idle','waiting_on','needs','queued') then ? else phase_changed_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
         } else {
-            "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
+            "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, phase_changed_at=case when status in ('open','idle','waiting_on','needs') then ? else phase_changed_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
         };
-        hive.db.run(sql, args!(ts, est, est, ts, tid));
+        hive.db.run(sql, args!(ts, ts, est, est, ts, tid));
         if mode == "checklist" && aid > 0 && !title.trim().is_empty() {
             hive.db.run("update tasks set progress=?, updated=? where agent_id=? and coalesce(mode,'worker')!='checklist' and status='working'", args!(format!("Working on {}", short(title.trim(), 180)), ts, aid));
             hive.db.run("update agents set task_id=?1, updated=?2 where id=?3 and exists (select 1 from tasks t where t.id=agents.task_id and coalesce(t.mode,'worker')='checklist' and t.status='done')", args!(tid, ts, aid));
@@ -447,10 +463,20 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
         let eff_started = row["started_at"].as_i64().filter(|&v| v > 0).unwrap_or(ts);
         let eff_est = if est > 0 { est } else { row["estimated_mins"].as_i64().unwrap_or(0) };
         let elapsed_mins = (ts - eff_started).max(0) / 60_000;
-        started.push(json!({"id": tid, "title": title, "status": "working", "started_at": eff_started, "estimated_mins": eff_est, "elapsed_mins": elapsed_mins}));
+        let eff_st = if matches!(s(&row["status"]).as_str(), "done" | "dropped") { s(&row["status"]) } else { "working".into() };
+        started.push(json!({"id": tid, "title": title, "status": eff_st, "started_at": eff_started, "estimated_mins": eff_est, "elapsed_mins": elapsed_mins}));
     }
     let demoted_to_open: Vec<i64> = touched_checklist_agents.into_iter().flat_map(|aid| hive.demote_excess_working_checklists(aid, &kept_ids, ts)).collect();
     hive.bump();
+    if started.is_empty() && !deferred_to_open.is_empty() {
+        let ids = deferred_to_open.iter().filter_map(|x| x["id"].as_i64()).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+        let err = match max_cap_hint {
+            Some((0, _)) => format!("Cannot start {ids}: active concurrency cap is 0 (0 running subagents on this lead). Delegate via `spawn_subagent(..., target_tasks=[task_id])` so the task moves atomically to `working`, or chain prerequisites via `depends_on=[<task_id>]`."),
+            Some((cap, subs)) if subs > 0 => format!("Cannot start {ids}: active concurrency cap reached ({cap} active slot(s) for {subs} running subagent(s) — strict 1:1 parity). Spawn another subagent with `target_tasks=[task_id]` or chain sequential follow-ups via `depends_on=[<current_task_id>]`."),
+            _ => format!("Cannot start {ids}: active concurrency cap reached (1 solo worker slot, 0 running subagents). Finish or pause the current task first, delegate via `spawn_subagent(..., target_tasks=[task_id])`, or chain via `depends_on=[<current_task_id>]`."),
+        };
+        return Err(err);
+    }
     let mut out = json!({"ok": true, "started": started, "demoted_to_open": demoted_to_open});
     if !blocked_by_deps.is_empty() { out["skipped_blocked"] = json!(blocked_by_deps); }
     if !deferred_to_open.is_empty() {

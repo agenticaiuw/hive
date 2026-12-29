@@ -351,7 +351,7 @@ extension IdeStore {
         else if localCheckoutNewer { defaultDetail = checkoutSha.map { "Local checkout (\($0.prefix(7))) is newer — builds, notarizes, and stages locally" } ?? "Local checkout has updates — builds, notarizes, and stages locally" }
         else if newerLocalSource { let fmt = DateFormatter(); fmt.dateFormat = "h:mm a"; defaultDetail = "New build ready (\(fmt.string(from: sourceDate ?? Date()))) — installs without restarting" }
         else { Self.lastInstallError = nil; defaultDetail = "Up to date" }
-        if !(macUpdateInstalling && phase == .available && !macUpdateDetail.isEmpty) {
+        if !macUpdateInstalling {
             let nextDetail = Self.effectiveUpdateDetail(phase: phase, defaultDetail: defaultDetail, lastInstallError: Self.lastInstallError)
             if macUpdateDetail != nextDetail { macUpdateDetail = nextDetail }
         }
@@ -401,6 +401,17 @@ extension IdeStore {
                 if announce { self.flash(fetchedSha == nil && !self.macUpdateAvailable && !self.macUpdateNeedsRestart ? "Couldn’t reach GitHub Releases" : self.macUpdateDetail) }
             }
         }
+    }
+
+    /// Non-contradictory Settings subtitle for Hive for Mac: never displays "Up to date" alongside
+    /// "New version available" / "Installing…" / "Restart ready", and omits redundant copy when up to date.
+    nonisolated static func settingsUpdateSubtitle(available: Bool, installing: Bool, needsRestart: Bool, detail: String) -> String {
+        let clean = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saysUpToDate = clean.lowercased().hasPrefix("up to date") || clean.lowercased() == "up to date"
+        if installing { return (!clean.isEmpty && !saysUpToDate) ? clean : "Installing update…" }
+        if available { return (!clean.isEmpty && !saysUpToDate) ? clean : "" }
+        if needsRestart { return (!clean.isEmpty && !saysUpToDate) ? clean : "Restart Hive to finish updating" }
+        return ""
     }
 
     func flushAllDraftsSynchronously() {

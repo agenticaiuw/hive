@@ -16,19 +16,19 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     assert_eq!(hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"], "needs");
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Build multi-store release\"\n\nGo ahead and start", "owner", f1_id).unwrap();
     let (f2_id, s1_id, s2_id) = (add_t("Open store portals in Safari", "Open store portals"), add_t("UI task A", "UI A"), add_t("UI task B", "UI B"));
-    let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap(); // @rule-exempt:immune-67
-    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0)); // @rule-exempt:immune-67
+    let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap();
+    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0));
     // 2nd-hop explicit follow-up stays 1-hop under f2 (not f1), depends_on a done task never hijacks follows_up_id, and a fresh non-followup prompt clears stale pending_follows_up.
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Open store portals in Safari\"\n\nVerify App Store login screen", "owner", f2_id).unwrap();
     let f3_id = add_t("Verify App Store login screen", "Verify App Store login screen");
-    let f3_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f3_id)).unwrap(); // @rule-exempt:immune-67
-    assert_eq!((f3_id != f2_id, f3_row["follows_up_id"].as_i64(), f3_row["thread_root_id"].as_i64()), (true, Some(f2_id), Some(f2_id))); // @rule-exempt:immune-67
+    let f3_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f3_id)).unwrap();
+    assert_eq!((f3_id != f2_id, f3_row["follows_up_id"].as_i64(), f3_row["thread_root_id"].as_i64()), (true, Some(f2_id), Some(f2_id)));
     hive.tool_inner("end_tasks", &json!({"task":f3_id,"done":true,"outcome":"Done portal check"}), nt_aid, nt_tid).unwrap();
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Build multi-store release\"\n\nCheck status", "owner", f1_id).unwrap();
     hive.message_task(nt_tid, 0, "Brand new unrelated ask about courses cards", "owner").unwrap();
     let dep_only_id = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":"Courses cards","quote":"Brand new unrelated ask about courses cards","depends_on":[f3_id]}), nt_aid, nt_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
-    let dep_only_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(dep_only_id)).unwrap(); // @rule-exempt:immune-67
-    assert_eq!((dep_only_row["follows_up_id"].as_i64(), dep_only_row["thread_root_id"].as_i64()), (Some(0), Some(0))); // @rule-exempt:immune-67
+    let dep_only_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(dep_only_id)).unwrap();
+    assert_eq!((dep_only_row["follows_up_id"].as_i64(), dep_only_row["thread_root_id"].as_i64()), (Some(0), Some(0)));
     let fdir = hive.state.join("files");
     std::fs::create_dir_all(&fdir).unwrap();
     std::fs::write(fdir.join("proof-a.png"), b"\x89PNG\r\n\x1a\na").unwrap();
@@ -75,15 +75,7 @@ fn conditional_prompt_composer_and_always_on_roi_guards() {
     let hive = make_test_hive();
     let (win, mac, vm) = (hive.prompt_for("worker", &["windows".into()]), hive.prompt_for("worker", &["mac".into()]), hive.prompt_for("worker", &["vm".into()]));
     assert!(win.contains("windows_shell") && win.contains("windows_input") && ["mac_shell", "mac_input", "macOS", "Touch ID", "mac_take_over"].iter().all(|t| !win.contains(t)) && mac.contains("mac_shell") && mac.contains("list_apps") && !mac.contains("windows_shell") && ["mac_shell", "windows_shell", "phone_*", "browser_*", "list_apps"].iter().all(|t| !vm.contains(t)));
-    assert!(!hive.prompt_for("orchestrator", &["vm".into()]).contains("life_coach(") && planner::WORKER.len() < 4500 && planner::PLANNER.len() < 3000 && STALL_MS == 25 * 60_000);
-    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('m1','mac','Mac','','[]',?,'1')", args!(now()));
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled":true,"effort":"xhigh","model":"heavy-xhigh","cooldown_mins":360,"last_run_at":now() - 400 * 60_000})).unwrap();
-    let _ = crate::ops::put_object(&hive, &json!({"kind":"calendar_sync","scope":"apple","title":"Cal","data":{}})); assert!(hive.maybe_run_continuous_index().is_none());
-    let _ = crate::ops::put_object(&hive, &json!({"kind":"note","scope":"","title":"Fresh user note","data":{"text":"hi"}}));
-    let ctid = hive.maybe_run_continuous_index().expect("fresh note past 6h triggers low-effort sync");
-    assert_eq!(s(&hive.db.get("select effort from tasks where id=?", args!(ctid)).unwrap()["effort"]), "low");
-    hive.drop_task(ctid); hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'continuous','','sync','{}','direct')", args!(now()));
-    assert!(!hive.bg_budget_ok("continuous", 2) && hive.maybe_run_continuous_index().is_none());
+    assert!(planner::WORKER.len() < 4500 && STALL_MS == 25 * 60_000);
     let hive_loc = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), "http://127.0.0.1:1".into());
     let (r, t1, t2) = (hive_loc.db.run("insert into requests(at,node,agent,text,status) values(1,'mac','','two','planned')", &[]), hive_loc.add_task(1, &json!({"title":"A"})), hive_loc.add_task(1, &json!({"title":"B"})));
     assert!(r == 1 && hive_loc.finish(1, t1, &json!({"done":true,"outcome":"ok"})) && hive_loc.finish(2, t2, &json!({"done":true,"outcome":"ok"})) && hive_loc.db.get("select 1 from requests where node like 'monitor:#%'", &[]).is_none());
@@ -301,14 +293,6 @@ fn session_naming_outbound_grants_and_native_task_gates() {
 
     assert!(hive_protocol::folder_matches("/Users/you/workspace", "/Users/you/workspace/sub"), "repo root must match child-folder rules");
     assert!(!hive_protocol::folder_matches("/Users/you/workspace", "/Users/you/other"), "sibling folders must stay isolated");
-
-    let mgr_applied = crate::db::manager::apply_manager_plan(&hive, &json!({
-        "synthesize_memories": [], "archive_memory": [], "consolidate_objects": [], "retire_dup_rules": [], "decisions": [], "advisories": [], "index_gaps": [],
-        "upsert_action_defaults": [{"domain":"travel","title":"String JSON default","data":"{\"seat\":\"window\"}","reason":"strict schema test","confidence":0.95}],
-        "propose_opportunities": [{"domain":"club","title":"Ignored opportunity","action_kind":"note","priority":50,"rationale":"test","why_now":"now","draft":"{\"body\":\"hello\"}","confidence":0.92}],
-        "compiled_personal_brief": ""
-    }));
-    assert_eq!((mgr_applied["upserted_defaults"].as_u64(), hive.db.get("select count(*) as n from objects where kind='opportunity'", &[]).unwrap()["n"].as_i64()), (Some(1), Some(0)));
 
     // 10. Read-only task (edited == false) in a dirty bloated git repo must NOT be blocked by bloat_report_from / diff_needs_review_from.
     let dirty_dir = std::env::temp_dir().join(format!("hive-readonly-dirty-{}", now()));
@@ -749,7 +733,6 @@ fn metadata_only_app_updates_and_gated_marketplace_republish_work_end_to_end() {
     assert_eq!((&apr["action"], &apr["can_always_allow"], &apr["target_app"]), (&json!("publish_addon"), &json!(false), &json!("Hive Marketplace")));
     let det = s(&apr["detail"]);
     assert!(det.contains("https://github.com/example/demo-app") && det.contains("/api/marketplace/publish") && det.contains("SHA-256"), "unexpected preview: {det}");
-    assert!(!hive.run_orchestrator_tool("ui", &json!({"action":"publish_addon","slug":"demo-app"})).0, "orchestrator publish_addon must also require approval");
 
     // 4. 1-click owner approval triggers direct_exec publishing the updated bundle to Edge Marketplace.
     let dec = ops::decide_approval(&hive, &apr_id, &json!({"action":"approve"})).unwrap();
@@ -1263,7 +1246,7 @@ fn agy_wake_guards_and_single_coordinator_lease_prevent_dual_race() {
     let h_list: Vec<Value> = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action":"list"}), 0, 0).unwrap())).unwrap();
     let h_row = h_list.iter().find(|r| r["id"].as_i64() == Some(tid)).unwrap();
     assert_eq!((h_row["active_coordinator"].as_str(), h_row["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
-    let insp: Value = serde_json::from_str(&hive.run_orchestrator_tool("inspect", &json!({"kind":"task","id":tid})).1).unwrap();
+    let insp = hive.annotate_inspect_coordinator(ops::inspect(&hive, "task", tid, "").unwrap());
     assert_eq!((insp["task"]["active_coordinator"].as_str(), insp["task"]["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
     // Legacy hook without runtime= param remains backward compatible.
     assert!(get("/api/inbox", &[("session", "desk-1")]).get("coordinator_conflict").is_none());
@@ -1447,8 +1430,8 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     let dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,at,updated) values(0,'demo','Set up staging database','q','[\"vm\"]','normal','dropped',?,?)", args!(ts, ts));
     let (w1, w2) = (hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Run migrations','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)), hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Seed fixtures','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)));
     hive.tick();
-    assert!(matches!(st_of(w1).as_str(), "open" | "working") && matches!(st_of(w2).as_str(), "open" | "working"));
-    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), crate::ops::open_clarify_for(&hive, w1).is_null()), (Some(0), true));
+    assert_eq!((st_of(w1).as_str(), st_of(w2).as_str()), ("needs", "needs"));
+    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), crate::ops::open_clarify_for(&hive, w1).is_null()), (Some(dep), true));
     let hlog = s(&hive.db.get("select text from log where task_id=? and who='scheduler_notice' order by id desc limit 1", args!(w1)).unwrap()["text"]);
     assert!(hlog.contains("Set up staging database") && hlog.contains("Run migrations"));
     assert_eq!(hive.db.all("select id from log where who='handoff' and task_id in (?,?)", args!(w1, w2)).len(), 0);

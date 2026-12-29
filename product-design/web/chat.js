@@ -51,19 +51,8 @@ export function sessionContent(task, rows) {
   }
   return { replies: replies.reverse(), logs: markStaleRunning(task, logs) };
 }
-
-export function splitWorkspaceReplies(rows, replies, checkedLogId = 0, pinnedIds = null) {
-  if (!replies?.length) return { visible: [], earlier: [] };
-  let lastOwnerId = 0;
-  for (let i = (rows?.length || 0) - 1; i >= 0; i--) if (String(rows[i]?.who || '').startsWith('owner')) { lastOwnerId = Number(rows[i].id) || 0; break; }
-  const visIds = new Set(pinnedIds ? [...pinnedIds].map(Number).filter(n => n > 0) : []);
-  for (const r of replies) { const id = Number(r.id) || 0; if ((checkedLogId > 0 && id > checkedLogId) || (lastOwnerId > 0 && id > lastOwnerId)) visIds.add(id); }
-  if (!visIds.size) visIds.add(Number(replies[0].id));
-  return { visible: replies.filter(r => visIds.has(Number(r.id))).sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0)), earlier: replies.filter(r => !visIds.has(Number(r.id))) };
-}
 export const isPanelTaskUnread = t => !!t && (t.status === 'done' || t.status === 'needs') && !(Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated));
 export const sortPanelTasks = tasks => [...(tasks || [])].sort((a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0) || (Number(b.id) || 0) - (Number(a.id) || 0));
-export const isReviewed = t => !t || t.status !== 'done' || (t.reviewed_at > 0 && t.reviewed_at >= t.updated);
 export function sendsOnEnter(e) { return e.key === 'Enter' && !e.shiftKey && !e.isComposing; }
 export function voiceWav(blocks, rate) {
   if (!blocks.length) throw new Error('No audio captured. Try recording again.');
@@ -84,85 +73,6 @@ export function voiceWav(blocks, rate) {
   for (let i = 0; i < wav.length; i += 12288) data += btoa(String.fromCharCode(...wav.subarray(i, i + 12288)));
   return data;
 }
-export function attachments({ root, picker, list, upload, changed = () => {}, error, onPreview }) {
-  const buckets = new Map();
-  let curKey = 'default', items = [];
-  buckets.set(curKey, items);
-  const render = () => {
-    let imgIdx = 0;
-    list.replaceChildren(...items.map(item => {
-      const row = document.createElement('span'); row.className = item.preview ? 'attachment attachment-img' : 'attachment';
-      if (item.preview) {
-        imgIdx += 1;
-        const label = `Image ${imgIdx}`, open = document.createElement('button');
-        open.type = 'button'; open.className = 'att-open'; open.textContent = label;
-        open.title = `${label} — ${item.file.name || 'Photo'} (Click to view)`;
-        if (onPreview) open.onclick = () => onPreview(item.preview, item.file.name || 'Photo');
-        row.append(open);
-      } else row.append(document.createTextNode(item.file.name));
-      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'att-x'; remove.textContent = '×'; remove.ariaLabel = `Remove ${item.file.name}`;
-      remove.onclick = e => { e?.stopPropagation?.(); items = items.filter(x => x !== item); buckets.set(curKey, items); if (item.preview) URL.revokeObjectURL(item.preview); render(); };
-      row.append(remove); return row;
-    })); changed();
-  };
-  const addTo = (key, files) => {
-    const target = buckets.get(key) || [];
-    for (const file of files) {
-      if (file.size > MAX_ATTACHMENT) { error(`${file.name}: attachments must be 25 MB or smaller`); continue; }
-      target.push({ file, preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null });
-    }
-    buckets.set(key, target);
-    if (key === curKey) { items = target; render(); }
-  };
-  const add = files => addTo(curKey, files);
-  picker.onchange = () => { add(picker.files); picker.value = ''; };
-  root.addEventListener('dragover', e => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
-  root.addEventListener('drop', e => { if (e.dataTransfer?.files.length) { e.preventDefault(); add(e.dataTransfer.files); } });
-  root.addEventListener('paste', e => { const cd = e.clipboardData, files = cd?.files?.length ? [...cd.files] : [...(cd?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile?.()).filter(Boolean); if (files.length) { e.preventDefault(); add(files); } });
-  return {
-    get count() { return items.length; },
-    switchKey(key) { curKey = String(key || 'default'); items = buckets.get(curKey) || []; buckets.set(curKey, items); render(); },
-    snapshot: () => [...items],
-    async text(batch) {
-      const paths = [];
-      for (const item of batch) {
-        if (!item.path) {
-          const data = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result.split(',')[1]); reader.onerror = () => reject(new Error(`Couldn't read ${item.file.name}`)); reader.readAsDataURL(item.file); });
-          const result = await upload(item.file.name, data); if (!result.path) throw new Error(`Couldn't upload ${item.file.name}`); item.path = result.path;
-        }
-        paths.push(`Attachment: ${item.path}`);
-      }
-      return paths.join('\n');
-    },
-    clear(batch, key = curKey) { const target = buckets.get(key) || []; for (const item of batch) if (item.preview) URL.revokeObjectURL(item.preview); const next = target.filter(x => !batch.includes(x)); buckets.set(key, next); if (key === curKey) { items = next; render(); } },
-    restore(batch, key = curKey) { addTo(key, batch.map(x => x.file)); },
-  };
-}
-
-export const LEARN_EXCLUSIONS = [{ id: 'photos', title: 'Photos' }, { id: 'finances', title: 'Finances' }, { id: 'messages', title: 'Private messages' }, { id: 'public_web', title: 'Public web' }];
-export const factDomain = (section, _key, category = '') => section === 'contacts' || section === 'playbooks' ? section : (String(category || '').trim().toLowerCase() || 'general');
-
-export function personalAuditCardHtml(open, excluded, focus, esc, ai = {}) {
-  if (!open) return '';
-  const excl = new Set(Array.isArray(excluded) ? excluded : []);
-  const exBtns = LEARN_EXCLUSIONS.map(x => `<button type="button" class="rules-pill${excl.has(x.id) ? ' on' : ''}" onclick="toggleLearnExclude('${x.id}')" style="${excl.has(x.id) ? 'text-decoration:line-through;opacity:.85' : ''}">${esc(x.title)}</button>`).join('');
-  const provs = (ai.providers || []).filter(p => p.signed_in);
-  const pList = provs.length ? provs : (ai.providers || []);
-  const curP = ai.provider || pList.find(p => p.default)?.id || pList[0]?.id || '';
-  const models = (ai.models?.[curP] || []);
-  const curM = ai.model || pList.find(p => p.id === curP)?.default_model || models[0] || '';
-  const effList = ai.efforts?.[curP]?.[curM] || ai.efforts?.[curP]?.['*'] || ['low', 'medium', 'high'];
-  const curE = effList.includes(ai.effort) ? ai.effort : (effList.at(-1) || 'high');
-  const effOpts = effList
-    .map(e => `<button type="button" class="rules-pill${e === curE ? ' on' : ''}" onclick="setLearnAi('effort','${esc(e)}')">${esc(e === 'xhigh' ? 'Extra high' : e[0].toUpperCase() + e.slice(1))}</button>`).join('');
-  const aiPick = pList.length
-    ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0">${pList.map(p => `<button type="button" class="rules-pill${p.id === curP ? ' on' : ''}" onclick="setLearnAi('provider','${esc(p.id)}')">${esc(p.label || p.id)}</button>`).join('')}`
-      + (models.length ? models.slice(0, 4).map(m => `<button type="button" class="rules-pill${m === curM ? ' on' : ''}" onclick="setLearnAi('model','${esc(m)}')">${esc(m)}</button>`).join('') : '')
-      + `${effOpts}</div>`
-    : '';
-  const syncOn = ai.continuous !== false;
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Index My Life</b><button type="button" class="rules-pill${syncOn ? ' on' : ''}" onclick="toggleIndexContinuous(${!syncOn})" style="margin-left:auto">${syncOn ? 'Continuous sync: On' : 'Continuous sync: Off'}</button><button type="button" class="x" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:var(--t-meta);color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">Start indexing</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
-}
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
   const form = showAdd ? `<div class="row" style="flex-direction:column;align-items:stretch;gap:8px"><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="cred-site" placeholder="Website (e.g. github.com)" autocomplete="off" style="flex:1;min-width:160px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><input id="cred-user" placeholder="Username or email" autocomplete="username" style="flex:1;min-width:160px;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"></div><div style="display:flex;gap:8px"><input id="cred-pass" type="password" placeholder="Password (encrypted; never shown to agents)" autocomplete="new-password" style="flex:1;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)"><button type="button" class="btn primary" onclick="saveCred(this)">Save login</button></div></div>` : '';
@@ -182,18 +92,6 @@ export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
     body = filter + list;
   }
   return `<div class="label">Saved Logins<span class="count">${creds.length}</span><button type="button" class="btn end" onclick="toggleAddCred()">${showAdd ? 'Cancel' : '+ Add login'}</button></div><div class="card">${form}${body}</div>`;
-}
-
-function originFoot(o, esc) {
-  const lbl = [o?.session_title, o?.source].filter((v, i, a) => v && a.indexOf(v) === i).join(' — ');
-  return lbl ? `<div style="margin-top:4px;font-size:var(--t-meta);color:var(--faint)">From: ${esc(lbl)}</div>` : '';
-}
-
-function originDrawerHtml(o, esc) {
-  if (!o || (!o.task_id && !o.session_title && !o.source && !o.context)) return '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);color:var(--faint)">Origin recorded locally in Hive Knowledge Base.</div>';
-  const bits = [o.source && `Source: ${esc(o.source)}`, o.session_title && `Session: ${esc(o.session_title)}`, o.context && `Context: ${esc(o.context)}`].filter(Boolean).map(b => `<div>${b}</div>`).join('');
-  const jump = o.task_id > 0 ? `<div style="margin-top:6px"><button type="button" class="btn" onclick="event.stopPropagation();openChat(${o.task_id})">Open source session ›</button></div>` : '';
-  return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);display:flex;flex-direction:column;gap:4px">${bits}${jump}</div>`;
 }
 
 export const PENDING_STATUSES = ['open', 'queued', 'idle', 'waiting_on'];
@@ -347,29 +245,47 @@ export function isProviderError(task) {
   return !['completion check', 'missing workspace', 'stale workspace', 'anti-bloat', 'unverified edit', 'unrecovered failure', 'protected path', 'check_cmd failed', 'not a model or quota issue'].some(k => combined.includes(k));
 }
 
-export function rendersDecisionInline({ pane, hasCanvas = false, openPanelTaskId = 0, inFocusSummary = false, webReplyOpen = false } = {}) {
-  if (pane !== 'dashboard') return false;
-  return Boolean(openPanelTaskId) || Boolean(inFocusSummary) || Boolean(webReplyOpen) || !hasCanvas;
+const GENERIC_DEC_HINTS = new Set(['waiting on your decision', 'waiting on you', 'waiting on your reply', 'waiting for input', 'decision needed', 'input required', 'reply requested']);
+const isGenericDecText = s => { const l = String(s || '').trim().toLowerCase().replace(/[.!?]+$/, ''); return !l || GENERIC_DEC_HINTS.has(l) || /^waiting for owner\b/.test(l); };
+const normDecWords = s => String(s || '').toLowerCase().replace(/[^a-z0-9\s]+/g, ' ').trim().split(/\s+/).filter(w => w.length > 2);
+function decTextOverlaps(candidate, reference) {
+  const c = String(candidate || '').trim(), r = String(reference || '').trim();
+  if (!c || !r) return false;
+  const cl = c.toLowerCase().replace(/\s+/g, ' '), rl = r.toLowerCase().replace(/\s+/g, ' ');
+  if (rl.includes(cl) || (cl.length >= 24 && rl.includes(cl.slice(0, 24)))) return true;
+  const cw = normDecWords(cl), rw = new Set(normDecWords(rl));
+  if (!cw.length || !rw.size) return false;
+  let hit = 0; for (const w of cw) if (rw.has(w)) hit++;
+  return (hit / cw.length) >= 0.65;
+}
+function compactOptionHint(detail, label) {
+  const raw = String(detail || '').replace(/[\r\n]+/g, ' ').replace(/^\s*[-*•]\s*/g, '').replace(/\s+/g, ' ').trim();
+  if (!raw || decTextOverlaps(raw, label)) return '';
+  const firstSent = raw.split(/(?<=[.!?])\s+/)[0] || raw;
+  return firstSent.length > 84 ? `${firstSent.slice(0, 81).replace(/[\s,;:-]+$/, '')}…` : firstSent;
 }
 
-export function decisionHtml(task, selected, esc) {
-  const prompt = task.clarify?.question || task.need || task.why || task.title, nc = 'white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere';
-  const why = task.why && !prompt.toLowerCase().includes(task.why.slice(0,24).toLowerCase()) ? `<div>${esc(task.why)}</div>` : '';
-  const options = (task.clarify?.options || []).map((o,i) =>
-    `<button type="button" data-option="${i}" aria-pressed="${selected === i}" style="width:100%;${nc}"><b style="${nc}">${esc(o.label)}</b>${o.detail ? `<small style="${nc}">${esc(o.detail)}</small>` : ''}${o.recommended ? '<small class="rec">Recommended</small>' : ''}</button>`);
-  return `<strong>${esc(prompt)}</strong>${why}${options.length ? `<div class="decision-options" style="display:flex;flex-direction:column;gap:8px;margin-top:10px">${options.join('')}</div>` : ''}`;
+export function decisionHtml(task, selected, esc, opts = {}) {
+  const prompt = String(task.clarify?.question || task.need || task.why || task.title || '').trim();
+  const shown = String(opts.shownText ?? task.outcome ?? '').trim();
+  const rawWhy = String(task.why || '').trim();
+  const showWhy = rawWhy && !isGenericDecText(rawWhy) && !decTextOverlaps(rawWhy, prompt) && !decTextOverlaps(rawWhy, shown);
+  const why = showWhy ? `<div class="dec-why">${esc(rawWhy)}</div>` : '';
+  const showPrompt = prompt && !(opts.hideGenericPrompt && isGenericDecText(prompt));
+  const options = (task.clarify?.options || []).map((o, i) => {
+    const rawLabel = String(o.label || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const label = o.recommended ? rawLabel.replace(/\s*\(recommended\)\s*$/i, '').trim() : rawLabel;
+    const hint = compactOptionHint(o.detail, label);
+    const fullTip = o.detail && String(o.detail).trim() !== hint ? ` title="${esc(String(o.detail).trim())}"` : '';
+    return `<button type="button" data-option="${i}" aria-pressed="${selected === i}"${fullTip}><span class="dec-opt-head"><b class="dec-opt-lbl">${esc(label)}</b>${o.recommended ? '<span class="dec-rec">Recommended</span>' : ''}</span>${hint ? `<small class="dec-hint">${esc(hint)}</small>` : ''}</button>`;
+  });
+  return `${showPrompt ? `<strong class="dec-prompt">${esc(prompt)}</strong>` : ''}${why}${options.length ? `<div class="decision-options">${options.join('')}</div>` : ''}`;
 }
 
-export function inlineDecisionCardHtml(task, selected, esc) {
+export function inlineDecisionCardHtml(task, selected, esc, opts = {}) {
   if (!task) return '';
   const lbl = task.clarify?.options?.length ? 'Waiting on your decision' : 'Waiting on your reply';
-  return `<section id="inline-decision" class="inline-decision" data-task-id="${Number(task.id || 0)}" aria-label="${lbl}"><div class="inline-dec-eyebrow"><i class="dot" aria-hidden="true"></i><span>${lbl}</span></div>${decisionHtml(task, selected, esc)}</section>`;
-}
-
-export function selectedChoiceChipHtml(task, selectedIndex, esc) {
-  const opt = Number.isInteger(selectedIndex) ? task?.clarify?.options?.[selectedIndex] : null;
-  if (!opt) return '';
-  return `<div class="selected-choice-bar"><span class="sc-dot" aria-hidden="true">✓</span><span class="sc-txt">Selected: <b>${esc(opt.label)}</b></span><button type="button" class="sc-clear" data-clear-choice="1" aria-label="Clear selection">✕</button></div>`;
+  return `<section id="inline-decision" class="inline-decision" data-task-id="${Number(task.id || 0)}" aria-label="${lbl}"><div class="inline-dec-eyebrow"><i class="dot" aria-hidden="true"></i><span>${lbl}</span></div>${decisionHtml(task, selected, esc, { ...opts, hideGenericPrompt: true })}</section>`;
 }
 
 export function clarifyNeedsHtml(task, summary, esc, providers = [], inActivity = false) {
@@ -402,43 +318,6 @@ export function clarifyNeedsHtml(task, summary, esc, providers = [], inActivity 
   return acts.length ? `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap">${acts.join('')}</div>` : body;
 }
 
-export const RULE_SORTS = [['default', 'Default'], ['shown', 'Most shown'], ['acked', 'Most acked'], ['noise', '0-ack noise'], ['unused', 'Unused'], ['failed', 'Failed'], ['newest', 'Newest']];
-export function sortRules(list, mode = 'default') {
-  return [...(list || [])].sort((a, b) => {
-    const ea = Math.max(Number(a.exposures || 0), Number(a.hits || 0)), eb = Math.max(Number(b.exposures || 0), Number(b.hits || 0));
-    const aa = Number(a.acks || 0), ab = Number(b.acks || 0), fa = Number(a.fails || 0), fb = Number(b.fails || 0);
-    if (mode === 'shown') return (eb - ea) || (ab - aa);
-    if (mode === 'acked') return (ab - aa) || (eb - ea);
-    if (mode === 'noise') { const na = aa === 0 && a.enforcement_mode !== 'negative_guardrail' ? ea : -1, nb = ab === 0 && b.enforcement_mode !== 'negative_guardrail' ? eb : -1; return (nb - na) || (Number(b.overrides || 0) - Number(a.overrides || 0)); }
-    if (mode === 'unused') return ((eb === 0 && ab === 0 ? 1 : 0) - (ea === 0 && aa === 0 ? 1 : 0)) || (b.id - a.id);
-    if (mode === 'failed') return (fb - fa) || (Number(b.overrides || 0) - Number(a.overrides || 0));
-    if (mode === 'newest') return b.id - a.id;
-    return a.id - b.id;
-  });
-}
-
-export function usageHistoryHtml(events, loading, now, ago, esc) {
-  if (loading && (!events || !events.length)) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);color:var(--faint)">Loading usage history…</div>';
-  if (!events || !events.length) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);color:var(--faint)">No detailed usage context recorded yet.</div>';
-  const rows = events.slice(0, 20).map(ev => {
-    const kind = (ev.kind === 'influenced' || ev.kind === 'influence') ? 'ack' : (ev.kind || 'shown');
-    const cls = kind === 'ack' || kind === 'check' ? ' good' : kind === 'fail' ? ' fail' : '';
-    const title = ev.session_title || (ev.task_id > 0 ? 'Session' : ev.trigger || 'Context');
-    const meta = [ev.trigger, ev.at > 0 ? ago(now, ev.at) : ''].filter(Boolean).join('  ');
-    const diff = ev.default_action || ev.changed_to ? `<div style="font-size:var(--t-meta);color:var(--honey);margin-top:2px">Would have: ${esc(ev.default_action)} → Changed to: ${esc(ev.changed_to)}</div>` : (ev.note ? `<div style="font-size:var(--t-meta);color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : '');
-    const jump = ev.task_id > 0 ? `<button type="button" class="btn end" onclick="event.stopPropagation();openChat(${ev.task_id})">Open session ›</button>` : '';
-    return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(kind)}</i><div style="flex:1;min-width:0"><div style="font-size:var(--t-meta)"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">— ${esc(meta)}</small>` : ''}</div>${diff}</div>${jump}</div>`;
-  }).join('');
-  return `<div style="margin-top:6px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px">${rows}</div>`;
-}
-
-export function usageDrawerHtml(rule, events, loading, now, ago, scopeName, esc) {
-  if (!rule) return '';
-  const exp = Math.max(Number(rule.exposures || 0), Number(rule.hits || 0)), acks = Number(rule.acks || 0);
-  const body = usageHistoryHtml(events, loading, now, ago, esc);
-  return `<div style="position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45)" onclick="toggleUsage('rule',${rule.id})"></div><aside style="position:fixed;top:0;right:0;bottom:0;z-index:41;width:min(460px,92vw);background:var(--surface);border-left:1px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:10px;overflow:auto"><div style="display:flex;align-items:center;gap:8px"><i class="badge">${esc(scopeName(rule.scope || ''))}</i><i class="badge${acks > 0 ? ' good' : ''}">${acks} ack${acks === 1 ? '' : 's'} / ${exp} shown</i><button type="button" class="btn end" onclick="overrideRule(this,${rule.id})">Not useful</button><button type="button" class="x" onclick="toggleUsage('rule',${rule.id})" aria-label="Close">✕</button></div><p style="margin:0;font-size:var(--t-body);line-height:1.5">${esc(rule.text || '')}</p>${body}</aside>`;
-}
-
 export function influenceMsgHtml(r, esc) {
   let d = null; try { d = JSON.parse(r.text || ''); } catch {}
   const items = (Array.isArray(d?.items) ? d.items : (Array.isArray(d?.influences) ? d.influences : []))
@@ -459,50 +338,12 @@ export function influenceMsgHtml(r, esc) {
   return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--honey)">Adjusted by ${items.length} ${items.length === 1 ? 'rule/memory' : 'rules & memories'}</summary><div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;white-space:normal;overflow:visible">${rows}</div></details>`;
 }
 
-export function auditPlanHtml(p, esc) {
-  if (!p) return '';
-  const loc = p.total_loc >= 1000 ? `${(p.total_loc / 1000).toFixed(1)}k` : String(p.total_loc || 0);
-  const steps = (p.steps || []).map((st, i) => `<label class="row session" style="cursor:pointer;padding:8px 10px"><input type="checkbox"${st.enabled ? ' checked' : ''} onchange="toggleAuditStep(${i})"><span><strong>${esc(st.title)}</strong><small>${esc(st.detail)}</small></span></label>`).join('');
-  return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan — ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="display:flex;flex-wrap:wrap;gap:12px;font-size:var(--t-meta);color:var(--muted);margin-bottom:10px"><span>${p.code_files} files</span><span>${loc} LOC</span><span>${p.git_commits} commits</span><span>${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'})</span><span>${(p.hotspots || []).length} hotspots</span><span>${p.findings_total || 0} flags</span></div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
-}
-
-export function managerBtnHtml(health) {
-  const n = health?.open_decisions?.length || 0;
-  return `<button type="button" class="btn" onclick="toggleManager()">${n ? `Manager (${n})` : 'Manager'}</button>`;
-}
-
-export function knowledgeManagerHtml(health, open, sec, busy, scopeName, esc) {
-  if (!open) return '';
-  const rr = health?.rules || {}, mm = health?.memories || {}, decs = health?.open_decisions || [], arch = health?.archived || {}, res = health?.research_backing || [];
-  const archList = [
-    ...(arch.rules || []).slice(0, 12).map(r => ({ kind: 'rule', id: r.id, title: r.text || 'Rule' })),
-    ...(arch.memories || []).slice(0, 15).map(m => ({ kind: 'memory', id: m.id, title: `${String(m.key || '').replace(/_/g, ' ')}: ${m.value || ''}` })),
-    ...(arch.objects || []).slice(0, 10).map(o => ({ kind: 'object', id: o.id, title: `${o.kind || 'item'}: ${o.title || '#' + o.id}` })),
-  ];
-  const stats = `${rr.active || 0} rules, ${mm.active || 0} memories, ${(rr.archived || 0) + (mm.archived || 0)} archived`;
-  const decHtml = decs.map(d => {
-    const dt = d.data || {};
-    const opts = Array.isArray(dt.options) && dt.options.length ? dt.options
-      : dt.decision_kind === 'specialist_proposal' ? [{ choice: 'create_specialist', label: 'Create specialist (Recommended)', recommended: true }, { choice: 'dismiss', label: 'Not now' }]
-      : dt.decision_kind === 'rule_scope' ? [{ choice: 'narrow', label: `Narrow to ${dt.proposed_project || 'project'} (Recommended)`, recommended: true }, { choice: 'keep_global', label: 'Keep global' }]
-      : dt.decision_kind === 'proposed_rule' ? [{ choice: 'approve', label: 'Add rule (Recommended)', recommended: true }, { choice: 'dismiss', label: 'Not now' }]
-      : [{ choice: 'keep_newer', label: 'Keep newer (Recommended)', recommended: true }, { choice: 'keep_older', label: 'Keep older' }, { choice: 'keep_both', label: 'Keep both' }, { choice: 'dismiss', label: 'Dismiss' }];
-    const btns = opts.map(o => `<button type="button" class="btn${o.recommended ? ' primary' : ''}" onclick="resolveDecision(${d.id},'${esc(o.choice)}')">${esc(o.label || o.choice)}</button>`).join('')
-      + (opts.some(o => o.choice === 'dismiss' || o.choice === 'ignore') ? '' : `<button type="button" class="btn" onclick="resolveDecision(${d.id},'dismiss')">Dismiss</button>`);
-    return `<div style="padding:10px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:var(--t-meta);color:var(--muted)">${esc(dt.summary)}</div>` : ''}<div class="acts">${btns}</div></div>`;
-  }).join('');
-  const archHtml = sec === 'archived' && archList.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px">${archList.slice(0, 15).map(a => `<div style="display:flex;gap:8px;align-items:center"><i class="badge">${esc(a.kind)}</i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--t-meta);color:var(--muted)">${esc(a.title)}</span><button type="button" class="btn" onclick="restoreArchived('${a.kind}',${a.id})">Restore</button></div>`).join('')}</div>` : '';
-  const resHtml = sec === 'research' && res.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:var(--t-meta)">${esc(r.area || '')}</b><div style="font-size:var(--t-meta);color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:var(--t-meta);color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(', '))}</div>` : ''}</div>`).join('')}</div>` : '';
-  const toggles = `<div class="acts">${archList.length ? `<button type="button" class="btn" onclick="toggleManagerSec('archived')">${sec === 'archived' ? 'Hide' : 'Archived & Undo'} (${archList.length})</button>` : ''}${res.length ? `<button type="button" class="btn" onclick="toggleManagerSec('research')">${sec === 'research' ? 'Hide' : 'Research backing'} (${res.length})</button>` : ''}</div>`;
-  return `<div class="card" style="padding:14px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Ambient Manager</b><small style="color:var(--faint)">${esc(stats)}</small><button type="button" class="btn end" ${busy ? 'disabled' : ''} onclick="runConsolidation()">${busy ? 'Running…' : 'Run consolidation'}</button></div>${decHtml}${toggles}${archHtml}${resHtml}</div>`;
-}
-
 export function normalizeMemoryFacts(mem) {
   const out = [];
   const tel = x => ({ memId: Number(x.id || 0), exposures: Number(x.exposures || 0), acks: Number(x.acks || 0), utility: Number(x.utility || 0) });
   for (const x of (mem?.profile || [])) {
     if (!x?.key || x.key === 'chat.selection' || String(x.key).startsWith('ledger:')) continue;
-    const domain = factDomain('facts', x.key, x.category);
+    const domain = String(x.category || '').trim().toLowerCase() || 'general';
     out.push({ id: `f:${x.key}`, section: 'facts', category: x.category || domain, domain, key: x.key.replace(/_/g, ' '), value: x.value || '', origin: x.origin || null, ...tel(x) });
   }
   for (const x of (mem?.contacts || [])) {
@@ -513,61 +354,6 @@ export function normalizeMemoryFacts(mem) {
     out.push({ id: `p:${x.id || x.host}`, section: 'playbooks', category: 'playbooks', domain: 'playbooks', key: x.title || x.host || '', value: x.steps || '', origin: x.origin || null, ...tel(x) });
   }
   return out;
-}
-
-export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, query, openId, learnOpen, learnSteps, learnFocus, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
-  const facts = normalizeMemoryFacts(mem), q = String(query || '').trim().toLowerCase();
-  const learnCard = personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true });
-  const backBar = `<div class="rules-bar" style="margin-bottom:10px"><button type="button" class="btn" onclick="setDataTab('kb_view')">← Back to Knowledge Base</button><span class="end" style="display:flex;gap:6px"><button type="button" class="btn" onclick="toggleLearn()">Index My Life</button></span></div>${learnCard}`;
-  const topBar = tab === 'kb_view' ? learnCard : backBar;
-  const factRow = f => {
-    const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
-    const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} / ${f.exposures} shown` : `${f.exposures} shown`;
-    const util = (f.acks > 0 || f.exposures > 0) ? `<button type="button" class="ref-pill${uOpen ? ' on' : ''}" onclick="event.stopPropagation();toggleUsage('memory',${f.memId})" title="Inspect usage">${esc(lbl)}</button>` : '';
-    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span>${util}<span class="kb-row-chev${open ? ' open' : ''}" aria-hidden="true"></span></div>${originFoot(f.origin, esc)}${uOpen ? usageHistoryHtml(usageCache?.[uKey], usageLoading, now, ago, esc) : ''}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
-  };
-  const objCard = o => {
-    const oid = `obj:${o.id}`, open = openId === oid, orig = o.origin || o.data?._origin || null;
-    if (o.kind === 'transcript') {
-      const txt = String(o.data?.text || o.title || '').trim();
-      return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><p>${esc(txt)}</p>${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}<div class="rule-card-top"><small>${ago(now, o.updated)}</small><details class="ov-menu end" onclick="event.stopPropagation()"><summary aria-label="Transcript actions">•••</summary><div class="ov-pop"><button type="button" data-copy="${esc(txt)}" onclick="copyText(this,this.dataset.copy);this.closest('details').open=false">Copy text</button><button type="button" class="danger" onclick="delObj(this,${o.id})">Delete transcript</button></div></details></div></div>`;
-    }
-    const sum = o.summary || '';
-    return `<div class="rule-card" id="obj-${o.id}" style="cursor:pointer" onclick="toggleKbOrigin('${oid}')"><div class="rule-card-top">${o.scope ? `<i class="badge">${esc(scopeName(o.scope))}</i>` : ''}${o.status && o.status !== 'open' ? `<i class="pill">${esc(o.status)}</i>` : ''}<details class="ov-menu end" onclick="event.stopPropagation()"><summary aria-label="Item actions">•••</summary><div class="ov-pop">${o.has_view ? `<a class="ov-link" href="/api/objects/${o.id}/view" target="_blank" rel="noopener">Open view</a>` : ''}<button type="button" class="danger" onclick="delObj(this,${o.id})">Delete item</button></div></details></div><h3>${esc(o.title || `#${o.id}`)}</h3>${sum ? `<p class="obj-sum">${esc(sum)}</p>` : ''}${originFoot(orig, esc)}${open ? originDrawerHtml(orig, esc) : ''}</div>`;
-  };
-  if (q) {
-    const mf = facts.filter(f => `${f.key} ${f.value} ${f.origin?.source || ''} ${f.origin?.session_title || ''}`.toLowerCase().includes(q));
-    const mo = objects.filter(o => `${o.title || ''} ${o.summary || ''} ${o.kind || ''} ${o.data?.text || ''} ${o.origin?.source || ''}`.toLowerCase().includes(q));
-    return topBar + (mf.length ? `<div class="label">Knowledge Base matches<span class="count">${mf.length}</span></div><div class="card">${mf.map(factRow).join('')}</div>` : '') + (mo.length ? `<div class="label">Captured data matches<span class="count">${mo.length}</span></div><div class="rules-grid">${mo.map(objCard).join('')}</div>` : '') + (!mf.length && !mo.length ? '<div class="empty">No matching entries in Knowledge Base.</div>' : '');
-  }
-  const labelFor = id => id === 'vault' ? 'Saved Logins' : id.replace(/[_-]/g, ' ').replace(/^\w/, c => c.toUpperCase());
-  if (tab === 'all') {
-    const cats = [...new Set([...facts.map(f => f.domain), 'contacts', 'playbooks', 'vault'])];
-    const domCards = cats.map(id => `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify(id).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(labelFor(id))}</b><span class="count end">${id === 'vault' ? creds.length : facts.filter(f => f.domain === id).length}</span></div></button>`).join('');
-    const kindCards = (kinds || []).map(k => {
-      const first = objects.find(o => o.kind === k.kind), prev = first ? String(first.kind === 'transcript' ? (first.data?.text || '') : (first.title || first.summary || '')).trim().slice(0, 90) : '';
-      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind === 'action_default' ? 'Action Defaults' : k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div>${prev ? `<p style="margin:6px 0 0;color:var(--muted);font-size:var(--t-meta)">${esc(prev)}</p>` : ''}</button>`;
-    }).join('');
-    return topBar + `<div class="label">Personal Knowledge Base</div><div class="rules-grid">${domCards}</div>` + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
-  }
-  if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'overview')}" style="width:100%;height:calc(100vh - 96px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
-  if (tab === 'vault') return topBar + vaultSectionHtml(creds, addCredOpen, true, credQuery, esc);
-  if (tab.startsWith('obj:')) {
-    const kind = tab.slice(4), list = objects.filter(o => o.kind === kind);
-    return topBar + `<div class="label">${esc(kind.replace(/[_-]/g, ' '))}<span class="count">${list.length}</span></div>` + (list.length ? `<div class="rules-grid">${list.map(objCard).join('')}</div>` : '<div class="empty">No entries yet.</div>');
-  }
-  const rows = facts.filter(f => f.domain === tab || f.section === tab);
-  return topBar + `<div class="label">${esc(labelFor(tab))}<span class="count">${rows.length}</span></div>` + (rows.length ? `<div class="card">${rows.map(factRow).join('')}</div>` : '<div class="empty">No entries in this category yet. Click Index My Life to populate it.</div>');
-}
-export function autoAllowsHtml(list, esc, policies) {
-  const lbl = t => ({ mac_authenticate: 'Mac admin password', delete_apple: 'Delete Apple Calendar or Reminder' })[String(t || '').trim().toLowerCase()] || String(t || '').replace(/_/g, ' ');
-  if (Array.isArray(policies) && policies.length) {
-    const allowedN = policies.filter(p => p.allowed).length;
-    const sum = allowedN ? `Approval permissions (${allowedN} auto-allowed)` : 'Approval permissions';
-    return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);padding:4px 2px">${esc(sum)}</summary><div class="card" style="margin-top:6px">${policies.map(p => `<div class="row" style="padding:8px 12px;align-items:center;gap:10px"><span style="flex:1;min-width:0"><b>${esc(p.label || lbl(p.action))}</b>${p.detail ? `<small style="display:block;color:var(--faint);font-size:var(--t-meta)">${esc(p.detail)}</small>` : ''}</span>${p.configurable ? `<button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:var(--t-meta);${p.allowed ? 'border-color:var(--honey);color:var(--honey)' : ''}" onclick="setApprovalPolicy(this,${JSON.stringify(p.tool).replace(/"/g, '&quot;')},${JSON.stringify(p.action).replace(/"/g, '&quot;')},${!p.allowed})">${p.allowed ? 'Always allow' : 'Ask each time'}</button>` : `<small style="color:var(--faint);font-size:var(--t-meta);white-space:nowrap">Always asks</small>`}</div>`).join('')}</div></details>`;
-  }
-  if (!Array.isArray(list) || !list.length) return '';
-  return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);padding:4px 2px">Auto-approved permissions (${list.length})</summary><div class="card" style="margin-top:6px">${list.map(o => `<div class="row" style="padding:8px 12px;align-items:center"><span style="flex:1"><b>${esc(lbl(o.title))}</b>${o.scope ? ` <small style="color:var(--faint)">(${esc(o.scope)})</small>` : ''}</span><button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:var(--t-meta)" onclick="delObj(this,${o.id})">Ask again</button></div>`).join('')}</div></details>`;
 }
 
 export function stripPreviewHtml(html) {
@@ -637,7 +423,7 @@ export function renderDiffOutcomeHtml(raw, esc, { iconFn } = {}) {
     tAdd += add; tDel += del; return { path: f.path, add, del, rows };
   });
   const sumBar = `<summary class="diff-sum-bar">${DIFF_CHEV_SVG}<span class="diff-sum-l"><span class="diff-sum-title">Changes</span><span class="diff-sum-files">${parsed.length} ${parsed.length === 1 ? 'file' : 'files'}</span></span><span class="diff-stat${parsed.length === 1 ? ' is-single' : ''}">${tAdd ? `<b class="add">+${tAdd}</b>` : ''}${tDel ? `<b class="del">-${tDel}</b>` : ''}</span></summary>`;
-  return `<details class="diff-wrap">${sumBar}<div class="diff-files">${parsed.map(f => `<div class="diff-file-card"><details class="diff-card" data-outcome-el="diff" data-outcome-label="${esc(f.path)}"><summary class="diff-file-head">${DIFF_CHEV_SVG}<span class="diff-f-ico-wrap">${iconFn ? iconFn(f.path) : diffLangSvg(f.path)}</span>${f.path !== 'Changes' ? `<button type="button" class="diff-path diff-path-btn" data-v5-open-file="${esc(f.path)}" data-v5-keep-overlay="1" onclick="event.preventDefault()" title="${esc(`Open ${f.path}`)}">${esc(f.path)}</button>` : '<span class="diff-path">Changes</span>'}<span class="diff-stat">${f.add ? `<b class="add">+${f.add}</b>` : ''}${f.del ? `<b class="del">-${f.del}</b>` : ''}</span><button type="button" class="el-comment-btn diff-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Quote diff" aria-label="Quote diff">Quote</button></summary><div class="diff-body">${f.rows}</div></details></div>`).join('')}</div></details>`;
+  return `<details class="diff-wrap">${sumBar}<div class="diff-files">${parsed.map(f => `<div class="diff-file-card"><details class="diff-card" data-outcome-el="diff" data-outcome-label="${esc(f.path)}"><summary class="diff-file-head">${DIFF_CHEV_SVG}<span class="diff-f-ico-wrap">${iconFn ? iconFn(f.path) : diffLangSvg(f.path)}</span>${f.path !== 'Changes' ? `<button type="button" class="diff-path diff-path-btn" data-v5-open-file="${esc(f.path)}" data-v5-open-diff="${esc(f.path)}" data-v5-keep-overlay="1" onclick="event.preventDefault()" title="${esc(`Open ${f.path} inline diff in panel`)}">${esc(f.path)}</button>` : '<span class="diff-path">Changes</span>'}<span class="diff-stat">${f.add ? `<b class="add">+${f.add}</b>` : ''}${f.del ? `<b class="del">-${f.del}</b>` : ''}</span><button type="button" class="el-comment-btn diff-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Quote diff" aria-label="Quote diff">Quote</button></summary><div class="diff-body">${f.rows}</div></details></div>`).join('')}</div></details>`;
 }
 
 const OUTCOME_IMG_EXT = /\.(?:png|jpe?g|webp|gif|svg)$/i;

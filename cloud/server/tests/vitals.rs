@@ -68,13 +68,33 @@ fn spin_circuit_breaker_trips_latches_and_resets_cleanly() {
     hive.db.run("update tasks set agent_id=? where id=?", &[json!(aid), json!(tid)]);
     for _ in 0..12 { assert!(hive.check_spin_breaker(tid).is_ok()); }
     let err = hive.check_spin_breaker(tid).unwrap_err();
-    assert!(err.contains(&format!("#{tid}")) && err.contains(">12 automated turns") && hive.check_spin_breaker(tid).is_err(), "err={err}");
+    assert!(!err.contains('#') && err.contains("Paused automatically: too many rapid automated turns within 10 minutes.") && hive.check_spin_breaker(tid).is_err(), "err={err}");
     hive.reset_spin_breaker(tid); assert!(hive.check_spin_breaker(tid).is_ok());
     hive.trip_spin_breaker(aid, tid, "Runaway tool loop"); assert!(hive.check_spin_breaker(tid).is_err());
     let row = hive.db.get("select status, needs_is_error, needs_kind, resume_at, why, progress from tasks where id=?", &[json!(tid)]).unwrap();
     assert_eq!((row["status"].as_str(), row["needs_is_error"].as_i64(), row["needs_kind"].as_str(), row["resume_at"].as_i64(), row["why"].as_str()), (Some("needs"), Some(1), Some("error"), Some(0), Some("Runaway tool loop")));
     assert!(row["progress"].as_str().unwrap().contains("Paused by spin breaker") && hive.db.get("select status from agents where id=?", &[json!(aid)]).unwrap()["status"] == "idle" && hive.db.get("select 1 from log where task_id=? and text like '%Spin breaker tripped%'", &[json!(tid)]).is_some());
-    hive.reset_spin_breaker(tid); assert!(hive.check_spin_breaker(tid).is_ok());
+    // Manual switch-provider / retry resets the tripped spin breaker so the resumed turn does not immediately re-trip.
+    hive.update_task_config(tid, &json!({"provider": "codex", "resume": true})).unwrap();
+    assert!(hive.is_spin_breaker_tripped(tid).is_none() && hive.check_spin_breaker(tid).is_ok());
+    hive.trip_spin_breaker(aid, tid, "Runaway tool loop");
+    assert!(hive.is_spin_breaker_tripped(tid).is_some());
+    hive.resume_task(tid).unwrap();
+    assert!(hive.is_spin_breaker_tripped(tid).is_none() && hive.check_spin_breaker(tid).is_ok());
+
+    // Project Lead gets the higher 24-turn/10m ceiling and automated dispatch does not double-count turns.
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Proj Lead','idle',1,1)", &[]);
+    let lead_tid = hive.add_task(0, &json!({"title": "Proj Lead", "project": "demo-lead", "mode": "direct"}));
+    hive.db.run("update tasks set agent_id=? where id=?", &[json!(lead_aid), json!(lead_tid)]);
+    hive.db.run("update agents set task_id=? where id=?", &[json!(lead_tid), json!(lead_aid)]);
+    hive.db.run("insert or replace into projects(slug,title,lead_agent_id,lead_task_id,updated) values('demo-lead','Demo Lead',?,?,1)", &[json!(lead_aid), json!(lead_tid)]);
+    for i in 0..24 {
+        let _ = hive.message_task(lead_tid, 0, &format!("Subagent {i} finished"), "handoff");
+        assert!(hive.is_spin_breaker_tripped(lead_tid).is_none(), "24 automated handoffs must not trip Lead spin breaker (tripped at {i})");
+    }
+    let _ = hive.message_task(lead_tid, 0, "Subagent 25 finished", "handoff");
+    let lead_err = hive.is_spin_breaker_tripped(lead_tid).expect("25th automated turn must trip Lead spin breaker");
+    assert!(!lead_err.contains('#') && lead_err.contains("too many rapid automated turns"));
 }
 
 #[test]
@@ -153,4 +173,33 @@ fn compute_heavy_hint_and_hive_mac_compute_eligible_end_to_end() {
     hive.db.run("update nodes set meta=? where id='mac-dev'", &[json!(meta("awake", 13.1))]);
     let _ = hive.refresh_vitals();
     assert!(hive.mac_compute_eligible().unwrap_err().contains("13.1GB < 20GB") && hive.mac_failover_reason().unwrap().contains("13.1GB < 15GB"));
+}
+
+#[test]
+fn antigravity_3p_zero_quota_never_sets_global_agy_zero_when_gemini_is_healthy() {
+    let (hive, _state) = stub_hive("agy-3p-quota");
+    let _ = hive_server::ops::put_object(&hive, &json!({
+        "kind": "quota_snapshot",
+        "scope": "",
+        "status": "open",
+        "title": "Quota snapshot",
+        "data": {
+            "providers": {
+                "antigravity": {
+                    "available": true,
+                    "buckets": [
+                        {"group": "Gemini", "id": "gemini-weekly", "label": "Gemini Weekly", "remaining_pct": 58, "reset_time": "3d"},
+                        {"group": "Gemini", "id": "gemini-5h", "label": "Gemini 5h", "remaining_pct": 25, "reset_time": "2h"},
+                        {"group": "Claude and GPT", "id": "3p-weekly", "label": "Claude and GPT Weekly", "remaining_pct": 0, "reset_time": "4d"}
+                    ]
+                }
+            }
+        }
+    }));
+    let snap = hive.refresh_vitals();
+    let brief = snap["brief"].as_str().unwrap_or("");
+    assert!(brief.contains("agy:25%") && brief.contains("agy-3p:0%") && !brief.contains("agy:0%"), "brief must keep native Gemini separate from 3p: {brief}");
+    assert_eq!(snap["pressure"], json!("warn"), "0% 3p-weekly with healthy Gemini must be warn, not crit: {snap}");
+    let alerts = snap["alerts"].as_array().unwrap();
+    assert!(alerts.iter().any(|a| a["id"] == "quota_3p-weekly" && a["action"].as_str().unwrap_or("").contains("native Gemini")), "alerts={alerts:?}");
 }

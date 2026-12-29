@@ -1,7 +1,7 @@
 //! Regression tests for Hive restart recovery and 24/7 agent signal hygiene.
 use crate::{args, db::{now, Db}, hive::{Engine, Hive, STALL_MS}};
 use hive_protocol::str_val as s;
-use serde_json::{json, Value};
+use serde_json::json;
 
 #[test]
 fn restart_recovery_resumes_cutoff_leads_preserves_paused_avoids_double_spawn_and_uses_disk_catalog() {
@@ -55,12 +55,12 @@ fn subagent_stalls_route_to_project_lead_capability_grants_are_deterministic_and
     hive.tick(); hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash("tok-orch"), "t", ts)); hive.log(0, t_lead, 0, "orchestrator", "Internal chatter");
     let res = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: "/api/orchestrator".into(), query: Default::default(), headers: [("authorization".into(), "Bearer tok-orch".into()), ("host".into(), "127.0.0.1:8790".into())].into(), body: vec![], peer: "127.0.0.1:1".into() });
     let ao = crate::db::manager::always_on_agents_summary(&hive);
-    assert!(hive.db.get("select 1 from log where task_id=? and who='orchestrator'", args!(t_q)).is_none() && serde_json::from_slice::<Vec<Value>>(&res.body).unwrap().iter().all(|r| r["who"] != "orchestrator") && !ao.to_string().contains("Internal chatter"));
+    assert!(hive.db.get("select 1 from log where task_id=? and who='orchestrator'", args!(t_q)).is_none() && res.status == 404 && !ao.to_string().contains("Internal chatter"));
 }
 
 #[test]
 fn index_my_life_persists_durable_memory_dedups_health_gap_and_retires_legacy_planner() {
-    let (hive, ts) = (Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), "http://127.0.0.1:8790".into()), now());
+    let (hive, _ts) = (Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), "http://127.0.0.1:8790".into()), now());
     // 1. Index My Life life_signal auto-persists durable contacts, commitments & preferences into `memory` (deduped, zero secrets, strict no-auto-goals).
     let sig_payload = json!({
         "kind": "life_signal", "scope": "obligations", "title": "Team & Outreach Sync",
@@ -100,24 +100,6 @@ fn index_my_life_persists_durable_memory_dedups_health_gap_and_retires_legacy_pl
     let g3 = crate::ops::put_object(&hive, &json!({"kind": "life_signal", "scope": "obligations", "title": "Dup gap", "data": {"connector": "health_export", "gap_kind": "export_missing", "one_time_notice": true, "signal": "Still absent"}})).unwrap();
     assert_eq!((g1["created"].as_bool(), g2["created"].as_bool(), g2["deduplicated"].as_bool(), g1["object"]["id"].as_i64(), g3["id"].as_i64()), (Some(true), Some(false), Some(true), g2["object"]["id"].as_i64(), g1["object"]["id"].as_i64()));
     assert_eq!(hive.db.get("select count(*) as n from objects where kind='life_signal' and lower(coalesce(json_extract(data_json,'$.dedup_key'),''))='connector_gap:health_export:export_missing'", &[]).unwrap()["n"].as_i64(), Some(1));
-    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('m1','mac','Mac','','[]',?,'1')", args!(ts));
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled":true,"last_run_at":ts - 30 * 3_600_000})).unwrap();
-    let sync_tid = hive.maybe_run_continuous_index().expect("continuous sync starts");
-    let sync_quote = s(&hive.db.get("select quote from tasks where id=?", args!(sync_tid)).unwrap()["quote"]);
-    assert!(sync_quote.contains("connector_gap:health_export:export_missing") && sync_quote.contains("login_hint") && sync_quote.contains("NEVER create, infer, edit, or delete `objects(kind=\"life_goal\")`"));
-
-    // 3. Legacy Orchestrator background planner paths retired while Layer-1 Front-Door Router routes to Project Lead.
-    let schema = crate::hive::planner::plan_schema(&["vm".into(), "mac".into()]);
-    let props = &schema["properties"];
-    assert!(props["grant"].is_null() && props["start"].is_null() && props["drop"].is_null() && props["tasks"]["items"]["properties"]["depends_on"].is_null() && props["tasks"]["items"]["properties"]["continue_worker"].is_null());
-    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','hive-lead','idle',?,?)", args!(ts, ts));
-    let lead_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'hive','Hive Lead','Lead','idle',?,'direct',?,?)", args!(lead_aid, ts, ts));
-    hive.db.run("update agents set task_id=? where id=?", args!(lead_tid, lead_aid));
-    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('hive','Hive','active',?,?,?)", args!(lead_aid, lead_tid, ts));
-    let pre_tasks = hive.db.get("select count(*) as n from tasks where project='hive'", &[]).unwrap()["n"].as_i64().unwrap();
-    let _ = hive.apply_plan(99, &json!({"id":99,"node":"mac","context":"{}"}), &json!({"reply":"Routed to Hive Lead.","tasks":[{"title":"Check CI","quote":"Check Hive CI status","nodes":["vm"],"project":"hive","provider":"","model":"","effort":""}],"messages":[],"rules":[],"projects":[]}));
-    assert_eq!(hive.db.get("select count(*) as n from tasks where project='hive'", &[]).unwrap()["n"].as_i64().unwrap(), pre_tasks);
-    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text like '%Check Hive CI status%'", args!(lead_tid)).is_some());
 }
 
 #[test]

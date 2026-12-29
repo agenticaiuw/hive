@@ -110,11 +110,15 @@ struct PillWrapLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) { var x = bounds.minX, y = bounds.minY, rh: CGFloat = 0; for s in subviews { let sz = s.sizeThatFits(.unspecified); if x > bounds.minX && x + sz.width > bounds.maxX { x = bounds.minX; y += rh + rowSpacing; rh = 0 }; s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: sz.width, height: sz.height)); x += sz.width + spacing; rh = max(rh, sz.height) } }
 }
 struct StructuredReviewCard: View {
-    let task: TaskItem; @ObservedObject var s: IdeStore
+    let task: TaskItem; @ObservedObject var s: IdeStore; var hasOutcomeAbove = false
     private var review: StructuredReviewState { s.structuredReviewState(for: task) }
     private var attempted: Bool { s.structuredReviewAttemptedIds.contains(task.id) }
     private var sent: Bool { s.answeredClarifyKey == Composer.clarifyKey(for: task) }
-    private var distinctWhy: String { let w = task.why.trimmingCharacters(in: .whitespacesAndNewlines), p = task.decisionPrompt.trimmingCharacters(in: .whitespacesAndNewlines); return (!w.isEmpty && !p.localizedCaseInsensitiveContains(w.prefix(24)) && !w.localizedCaseInsensitiveContains(p.prefix(24))) ? w : "" }
+    private var distinctWhy: String {
+        guard !hasOutcomeAbove else { return "" }
+        let w = task.why.trimmingCharacters(in: .whitespacesAndNewlines), p = task.decisionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (!w.isEmpty && !p.localizedCaseInsensitiveContains(w.prefix(24)) && !w.localizedCaseInsensitiveContains(p.prefix(24))) ? w : ""
+    }
     private func isMono(_ f: ClarifyField) -> Bool { let l = "\(f.id) \(f.placeholder) \(f.defaultValue)".lowercased(); return ["org-", "http://", "https://", "token", "slug", "_id"].contains { l.contains($0) } }
     private func mutate(_ fn: (inout StructuredReviewState) -> Void) { var next = review; fn(&next); s.updateStructuredReview(next, for: task.id) }
     var body: some View {

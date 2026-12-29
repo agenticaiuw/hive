@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount,
+  sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, deriveCanonicalWaiting,
   sessionTransferMeta, deriveProjects, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents,
   sidebarRowMeta, isExtTask, taskOutcomeAt, filterVisibleSessionTasks, isTaskNotStarted, isTaskInProgress,
   isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets, canonicalProjectSlug, projectDisplayLabel,
   renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, createOptimisticWaitingGuard,
+  mergeFileWithInlineDiff, extractLatestSubagentStep, shouldCollapseSubagentPrompt, renderSubagentPromptDisclosureHtml,
 } from './calm-rail-v5.js';
-import { isUnblockedOwnerTask } from './calm-rail-v5-model.js';
+import { sanitizeSubagentLogRows } from './calm-rail-v5-right-panel.js';
 import { createOptimisticReadGuard, findProjectMeta } from './chat.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -52,7 +53,7 @@ test('Load earlier logs pagination, Transfer visibility & context-menu routing, 
   const projWait = deriveProjects(stWait).find(p => p.slug === 'hive');
   assert.equal(projWait.waiting, 1, 'project waiting must roll up 1 owner-waiting subagent once (no double count)');
   assert.equal(projWait.tasks.length, 1, 'subagent must never appear in top-level project tasks');
-  assert.equal(computeOwnerWaitCount(stWait), 1);
+  assert.equal(deriveCanonicalWaiting(stWait).total, 1);
 
   const homeWaitHtml = renderCalmRailShellHtml({ state: stWait, ui: { route: 'home' }, projects: deriveProjects(stWait), views: [], market: [], esc });
   assert.ok(homeWaitHtml.includes('Waiting on you') && homeWaitHtml.includes('1 subagent waiting') && homeWaitHtml.includes('data-v5-open-sub-id="3789"') && homeWaitHtml.includes('1 waiting on you') && homeWaitHtml.includes('v5-flat-list'), 'Home Waiting on you must include parent session once');
@@ -88,7 +89,7 @@ test('Load earlier logs pagination, Transfer visibility & context-menu routing, 
     ],
   };
   assert.equal(deriveProjects(stPaused).find(p => p.slug === 'hive').waiting, 0);
-  assert.equal(computeOwnerWaitCount(stPaused), 0);
+  assert.equal(deriveCanonicalWaiting(stPaused).total, 0);
   const sessPausedHtml = renderCalmRailShellHtml({
     state: stPaused,
     ui: { route: 'agent', projectSlug: 'hive', agentTab: 'tasks', taskLimit: 60 },
@@ -563,13 +564,117 @@ test('filterVisibleSessionTasks, completed vs paused idle classification, Paused
   assert.equal(disAgents.find(a => a.rep.id === 904).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
   assert.equal(disAgents.find(a => a.rep.id === 905).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
 });
-test('Empty-need paused subagent stays Paused and unblocked owner blockers surface in waiting & Not started', () => {
+test('Empty-need paused subagent stays Paused and Home waiting ALWAYS equals sum of sidebar waiting', () => {
   const now = 1_770_100_000_000, emp = { id: 'sub-empty', task_id: 4100, status: 'needs', needs_kind: 'owner', human_required: false, need: '', why: '' };
   assert.equal(isSubOwnerWaiting(emp), false); assert.equal(subNeedsLabel(emp), 'Paused');
-  const oOpen = { id: 3615, assignee: 'owner', status: 'open', project: 'demo-font', title: 'Owner blocker', updated: now - 200 }, oDone = { id: 3616, assignee: 'owner', status: 'done', project: 'demo-font', title: 'Owner done', updated: now - 300 }, agW = { id: 3620, agent_id: 10, project: 'demo-font', mode: 'checklist', status: 'waiting_on', depends_on_ids: [3615], title: 'Blocked agent task', updated: now - 100 };
-  assert.ok(isUnblockedOwnerTask(oOpen) && !isUnblockedOwnerTask(oDone));
-  const st = { now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [{ slug: 'demo-font', name: 'demo-font', has_folder: true, lead_agent_id: 10, lead_task_id: 3620 }], tasks: [oOpen, oDone, agW] };
-  assert.equal(computeOwnerWaitCount(st), 1); assert.equal(deriveProjects(st).find(p => p.slug === 'demo-font').waiting, 1);
-  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'demo-font', agentTaskFilter: 'not_started' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner blocker'));
-  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'demo-font', agentTaskFilter: 'done' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner done'));
+
+  // Canonical Home == Sidebar waiting parity across folder projects, standalone sessions, deduplicated approvals, server waiting_count, and ignored legacy owner rows
+  const st = {
+    now, apps: [], objects: [], nodes: [],
+    projects: [
+      { slug: 'alpha', name: 'Alpha', has_folder: true, lead_agent_id: 10, lead_task_id: 100 },
+      { slug: 'beta', name: 'Beta', has_folder: true, lead_agent_id: 20, lead_task_id: 200, waiting_count: 2 },
+    ],
+    tasks: [
+      { id: 100, agent_id: 10, project: 'alpha', title: 'Alpha review', status: 'needs', updated: now - 200 },
+      { id: 101, assignee: 'owner', status: 'open', project: 'alpha', title: 'Legacy owner row', updated: now - 250 },
+      { id: 200, agent_id: 20, project: 'beta', title: 'Beta deploy', status: 'needs', updated: now - 150 },
+      { id: 201, agent_id: 20, project: 'beta', title: 'Beta schema', status: 'needs', updated: now - 140 },
+      { id: 300, agent_id: 30, project: '', title: 'Solo question', session_title: 'Solo Assistant', status: 'needs', updated: now - 100 },
+    ],
+    // Approval for task 100 is already counted on task 100 (must NOT double-count!)
+    approvals: [{ id: 'apr-100', task_id: 100, summary: 'Approve alpha command', status: 'pending' }],
+  };
+  const fp = deriveFolderProjects(st), ss = deriveStandaloneSessions(st);
+  const sidebarSum = fp.reduce((n, p) => n + p.waiting, 0) + ss.reduce((n, s) => n + s.waiting, 0);
+  const cw = deriveCanonicalWaiting(st, { folderProjects: fp, standaloneSessions: ss });
+  assert.equal(sidebarSum, 4, 'alpha(1) + beta(2) + solo(1) = 4 (deduped approval, ignored legacy owner task)');
+  assert.equal(cw.total, sidebarSum, 'Home canonical waiting MUST ALWAYS equal sum(sidebar waiting)');
+  const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), folderProjects: fp, standaloneSessions: ss, views: [], market: [], esc });
+  assert.ok(homeHtml.includes(`<span>Home</span><span class="v5-meta">${sidebarSum}</span>`), 'Home sidebar badge must equal canonical waiting sum');
+  assert.ok(homeHtml.includes(`<h2 class="v5-h2">Waiting on you</h2><span class="v5-meta v5-accent">${sidebarSum}</span>`), 'Home Waiting on you header must equal canonical waiting sum');
+});
+
+test('Live subagent activity preview, failover dedup, poll-tick auto-refresh, collapsed prompt wall, and unified inline diff merge', async () => {
+  const now = 1_770_200_000_000;
+  // 1. Consecutive identical failover notices deduplicate while distinct transitions remain visible
+  const deduped = sanitizeSubagentLogRows([
+    { id: 1, who: 'hive', text: 'Switched to Codex (rate limited)' },
+    { id: 2, who: 'hive', text: 'Switched to Codex (rate limited)' },
+    { id: 3, who: 'hive', text: 'Switched provider: Gemini (quota)' },
+    { id: 4, who: 'hive', text: 'Switched provider: Gemini (quota)' },
+    { id: 5, who: 'agent', text: 'Running verification suite' },
+  ]);
+  assert.deepEqual(deduped.map(r => r.id), [1, 3, 5], 'consecutive identical failover notices must deduplicate');
+
+  // 2. extractLatestSubagentStep + live .v5-sub-live-bar right beside Working…
+  const liveRows = [
+    { id: 10, who: 'tool-item', at: now - 15_000, text: JSON.stringify({ tool: 'run_command', arguments: { command: 'npm test' } }) },
+    { id: 11, who: 'command', at: now - 4_000, text: 'cargo test --workspace' },
+  ];
+  const latest = extractLatestSubagentStep(liveRows, { status: 'working', updated: now - 4_000 }, now);
+  assert.ok(latest && latest.label.includes('cargo test --workspace') && latest.age === 'now', 'extractLatestSubagentStep must surface latest live step + relative age');
+  const rpHtml = renderRightPanelHtml({
+    open: true, tab: 'subagents', openSubId: 'sub-9', now,
+    subagents: [{ id: 'sub-9', task_id: 909, name: 'Test Runner', status: 'working', updated: now - 4_000 }],
+    openSubTranscript: { loading: false, name: 'Test Runner', rows: liveRows, html: '<div class="msg">Running</div>' },
+    esc,
+  });
+  assert.ok(rpHtml.includes('class="v5-sub-live-bar"') && rpHtml.includes('Working…') && rpHtml.includes('cargo test --workspace'), 'open working subagent must render 1-line live latest-step preview beside Working…');
+
+  // 3. Long/delegation subagent prompts collapse behind quiet disclosure by default (not expanded)
+  const longDelegation = 'You are the verification engineer.\n### STRICT FILE OWNERSHIP\n- product-design/web/*\n' + 'Check every rule.\n'.repeat(12);
+  assert.equal(shouldCollapseSubagentPrompt(longDelegation), true);
+  assert.equal(shouldCollapseSubagentPrompt('Fix typo in header'), false);
+  const discHtml = renderSubagentPromptDisclosureHtml(longDelegation, { esc });
+  assert.ok(discHtml.startsWith('<details class="input-record v5-sub-prompt">') && !discHtml.includes('<details open') && discHtml.includes('Delegated prompt'), 'long delegation prompt must stay collapsed by default behind quiet disclosure');
+
+  // 4. Unified inline diff merges full file with unified diff hunks and tracks old/new line numbers
+  const merged = mergeFileWithInlineDiff('const a = 1;\nconst b = 2;\nconst c = 3;\n', '@@ -1,3 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 20;\n const c = 3;\n');
+  assert.equal(merged.hasDiff, true);
+  assert.deepEqual([merged.added, merged.removed], [1, 1]);
+  assert.deepEqual(merged.lines.map(l => [l.kind, l.oldLn, l.newLn, l.text]), [
+    ['ctx', 1, 1, 'const a = 1;'],
+    ['del', 2, null, 'const b = 2;'],
+    ['add', null, 2, 'const b = 20;'],
+    ['ctx', 3, 3, 'const c = 3;'],
+  ]);
+
+  // 5. Open working subagent tab auto-refreshes logs on poll ticks (ctl.sync())
+  let subPollCount = 0;
+  const stLive = {
+    now, approvals: [], apps: [], objects: [], nodes: [],
+    projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 100 }],
+    tasks: [{ id: 100, agent_id: 10, project: 'hive', title: 'Lead', status: 'working', mode: 'direct', updated: now - 100 }],
+  };
+  let html = '';
+  const fakeRoot = { id: 'v5-root', hidden: false, get innerHTML() { return html; }, set innerHTML(v) { html = v; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [], addEventListener() {} };
+  const od = globalThis.document, oh = globalThis.history, ol = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} }; globalThis.location = { hash: '' };
+  try {
+    const byId = new Map(stLive.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async url => {
+        if (url.includes('/subagent/sub-live')) {
+          subPollCount++;
+          return { subagent: { id: 'sub-live', task_id: 909, name: 'Live Worker', status: 'working', updated: now }, log: [{ id: subPollCount, who: 'command', at: now, text: `step-${subPollCount}` }] };
+        }
+        return { ok: true, log: [], subagents: [{ id: 'sub-live', task_id: 909, name: 'Live Worker', status: 'working', updated: now }] };
+      },
+      esc, byId: () => byId, getState: () => stLive,
+      renderSessionLogs: () => '', renderSubagentLogs: rows => rows.map(r => `<div>${esc(r.text)}</div>`).join(''),
+      renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('hive');
+    await new Promise(r => setTimeout(r, 15));
+    ctl.openRightPanel('subagents');
+    ctl.openSubagent('sub-live');
+    await new Promise(r => setTimeout(r, 15));
+    const afterOpen = subPollCount;
+    assert.ok(afterOpen >= 1 && html.includes('step-1'), 'initial subagent open loads transcript');
+    ctl.sync();
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(subPollCount > afterOpen && html.includes(`step-${subPollCount}`), 'poll tick sync() must auto-refresh open working subagent transcript');
+  } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; }
 });

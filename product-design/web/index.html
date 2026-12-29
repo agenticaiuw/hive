@@ -7,10 +7,10 @@
 <meta name="color-scheme" content="dark">
 <title>Hive</title>
 <link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png"><link rel="manifest" href="manifest.json">
-<style>body.v5-on>main{display:none!important}html,body{background:#0b0d12}</style>
+<style>html,body{background:#0b0d12}</style>
 <link rel="stylesheet" href="app.css"><link rel="stylesheet" href="calm-rail-v5.css">
 </head>
-<body class="v5-on"><script>if(new URLSearchParams(location.search).get('legacy')==='1')document.body.classList.remove('v5-on');</script>
+<body class="v5-on">
 <dialog id="spot" aria-label="Search Hive" onclick="if(event.target===this)this.close()">
   <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and Knowledge Base" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
   <div id="results"></div>
@@ -47,71 +47,21 @@
     <div id="fv-body" class="fv-body"></div>
   </div>
 </dialog>
-<main inert>
-  <header class="top">
-    <nav id="nav"><button class="tab hive-pill" id="home" data-view="agents" aria-label="Hive"><img src="icon.png" alt=""><span>Hive</span><span id="count" class="count" hidden></span></button><button class="tab" data-view="knowledge">Knowledge Base</button><button class="tab" data-view="apps">Apps</button><button class="tab" data-view="devices">Settings</button></nav>
-    <div id="objective" hidden><button class="tab back-arrow" data-view="agents" aria-label="Back to Home" title="Back to Home"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px"><path d="M10.5 3.5 6 8l4.5 4.5"/></svg></button><h1 id="title"></h1><span id="status" class="pill"></span></div>
-    <nav class="end" id="actions">
-      <button id="top-tts-stop" type="button" class="tab tts-stop" hidden onclick="stopReadAloud()" title="Stop reading aloud (Esc)">■ Stop<span class="kbd">Esc</span></button>
-      <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks" hidden>Tasks</button><button class="tab" data-pane="chat">Logs</button></div>
-      <details id="more" hidden><summary class="tab" style="display:inline-flex;align-items:center;gap:5px">Session<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary><div>
-      <button id="pause-btn" class="tab" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
-      <button id="resume-btn" class="tab" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
-      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px"><button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button><span id="cu-pos" style="font-size:var(--t-meta);color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span><button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button></div>
-        <button id="pin-btn" class="tab" hidden>Pin to Home</button>
-        <button id="rename-btn" class="tab" hidden>Rename session…</button>
-        <button class="tab" onclick="handoffSession('mac')">Run Local on Mac</button>
-        <button class="tab" onclick="handoffSession('vm')">Hand off to Cloud VM</button>
-        <button class="tab" onclick="document.getElementById('search').click()">Search</button>
-        <button id="drop" class="tab" hidden>Retire session…</button>
-      </div></details>
-      <button class="tab" id="search" aria-label="Search" title="Search"><svg viewBox="0 0 16 16"><circle cx="6.7" cy="6.7" r="5"/><path d="m10.5 10.5 4 4"/></svg><kbd>⌘K</kbd></button>
-    </nav>
-  </header>
-  <div id="bar" aria-live="polite"></div>
-  <div id="stage"><aside id="sub-rail" hidden></aside><div id="main-col"><button id="sub-rail-reopen" type="button" class="btn" onclick="toggleSubRail(true)" hidden></button>
-  <div id="scroll">
-    <div id="canvas" hidden><iframe id="dash" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="microphone; camera; clipboard-read; clipboard-write; fullscreen" allowfullscreen title="Task workspace"></iframe><div id="ws-bar"><button type="button" id="ws-reply-btn" class="btn" hidden onclick="toggleWebReply(true)">Full reply</button><button type="button" id="ws-reply-prev" class="ws-prev" hidden onclick="toggleWebReply(true)"></button><button type="button" id="ws-point" class="btn end" onclick="toggleWebPoint()" title="Select any element in the Workspace to embed it in the composer">⌖ Select element</button></div></div>
-    <div class="col" id="view"></div>
-  </div>
-  <button type="button" id="workspace-reply" class="btn" hidden style="margin:12px auto 18px">Reply in Workspace</button>
-  <form id="ask">
-    <div id="need" hidden></div>
-    <div id="queued-banner" class="queued-strip" hidden></div>
-    <div id="reply-banner" class="reply-banner" hidden></div>
-    <div id="voice-dl" hidden></div>
-    <div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" oninput="syncComposer()" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><datalist id="s-folders"></datalist>
-      <span id="ai-picks" class="ai-picks" hidden></span><!-- @rule-exempt:hive.no-native-dropdowns-or-sheets reason="hidden backing form controls for custom dark popover #ai-picks" --><select id="provider" aria-label="Provider" hidden><option value="">Provider</option></select><select id="effort" aria-label="Effort" hidden><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option><option>ultra</option></select><select id="model" aria-label="Model" hidden><option value="">Model</option></select>
-    </div><input id="files" type="file" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none">
-    <div class="box">
-      <button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button>
-      <button id="mic" type="button" class="btn mic" aria-label="Dictate" title="Dictate" aria-pressed="false">
-        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>
-      </button>
-      <div class="box-main"><div id="attachments"></div><textarea id="prompt" rows="1" placeholder="Ask or delegate anything…" aria-label="Message"></textarea></div>
-      <button id="queue-btn" type="button" class="btn queue-btn" hidden disabled title="Queue message for after this turn finishes (⌥↵)">Queue<span class="kbd">⌥↵</span></button>
-      <button id="send" aria-label="Send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
-    </div>
-    <div id="note" role="status"></div>
-  </form></div></div>
-</main>
 <button type="button" id="sel-reply">Quote<span class="kbd">⌘E</span></button>
 <div id="outcome-pick-box" aria-hidden="true"></div><div id="outcome-pick-tag" aria-hidden="true"></div>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js'), import('./calm-rail-v5.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, createImageLightboxController, foldLogBlocks, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, reconcileLogDelivery, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, findProjectMeta, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget, createFileViewerController }, { createCalmRailV5Controller, activeBackingSubagent, bindStructuredReviewHandlers, hasStructuredReviewFields, createOptimisticWaitingGuard, createWebDraftStore, renderThoughtDisclosureHtml, isTouchMobileDevice, syncMobileComposerAttrs, syncVisualViewport }]) => {
+Promise.all([import('./chat.js'), import('./panels.js'), import('./calm-rail-v5.js')]).then(([{ stripTrailingEndTurn, sessionContent, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, createImageLightboxController, foldLogBlocks, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, stepInfo, normalizeMemoryFacts, vaultSectionHtml, clarifyNeedsHtml, isNeedsError, clarifyKey, hasPendingApprovalFor, findProjectMeta, createOptimisticReadGuard, decorateTaskWorkspaceHtml, influenceMsgHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, showQuoteDialog, showGenerateMacAppDialog, createReadAloudController, showConfirmOverlay, showTtsDownloadPrompt, resolveHiveTarget, createFileViewerController }, { createCalmRailV5Controller, activeBackingSubagent, bindStructuredReviewHandlers, hasStructuredReviewFields, createOptimisticWaitingGuard, renderThoughtDisclosureHtml, syncMobileComposerAttrs, syncVisualViewport, shouldCollapseSubagentPrompt, renderSubagentPromptDisclosureHtml }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator', 'orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
 const STEPS = new Set(['tool-item', 'tool', 'gate', 'command', 'subagent', 'files', 'progress']);
-const PENDING = PENDING_STATUSES, STATUS = STATUS_LABELS;
 const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['cursor', 'Cursor'], ['gemini', 'Gemini CLI']];
 const sourceLabel = t => {
   const n = String(t?.agent_name || '').toLowerCase();
   const hit = (t?.agent_role === 'external' || t?.mode === 'external' || (t?.agent_role !== 'worker' && n.includes(':'))) && SOURCES.find(([p]) => n.startsWith(p));
   return hit ? hit[1] : t?.agent_role === 'external' || t?.mode === 'external' ? 'External' : t?.mode === 'direct' ? 'Direct' : 'Hive';
 };
-const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const tzHeaders = () => {
   const h = { 'X-Hive-Tz-Offset': String(-new Date().getTimezoneOffset() || 0) };
   try { const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; if (tz) h['X-Hive-Tz'] = tz; } catch {}
@@ -134,197 +84,51 @@ async function api(path, body, method, opts = {}) {
     }
   }
 }
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'agents', chat = 0, rows = [], subagents = [], queuedMessages = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesScope = null, rulesQuery = '', rulesSort = 'default', rulesAddOpen = false, appsTab = 'yours', dataTab = 'kb_view', kbSubTab = 'people', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, pairTicket = '', pairNote = '', pairRevealed = false, build = null, dashAt = '', digestOpen = false, voiceStatus = null, voiceSaving = false, ttsStatus = null, ttsInstalling = false, ttsSpeaking = false, submitAsQueue = false;
-const { draftKeyFor, draftKey, pruneStaleDraftAliases, loadDraft, clearDraftNow, saveDraft, syncRemote: syncRemoteDrafts } = createWebDraftStore({
-  api, getById: () => byId, getChat: () => chat,
-  onClearActive: () => { const b = $('#prompt'); if (b && b.value) { b.value = ''; grow(); } },
-  onRestoreActive: restored => { const b = $('#prompt'); if (b && !b.value && restored) { b.value = restored; grow(); } },
-});
-syncRemoteDrafts();
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, authenticated = false, offline = '', sessions = [], accountList = [], quotaInfo = null, creds = [], credQuery = '', addCredOpen = false, vaultExpanded = false, settingsTab = 'general', settingsSubView = null, autopilotState = null, settingsCatalog = null, pairTicket = '', pairNote = '', pairRevealed = false, build = null, voiceStatus = null, voiceSaving = false, ttsStatus = null, ttsInstalling = false, ttsSpeaking = false, catalogDue = 0, catalogRequest = 0, loadingCatalog = false, tickInFlight = false, tickQueued = false, lastStateReqGen = 0;
 const isSubagentTask = t => !!(t && (t.parent_task_id > 0 || (typeof t.handoff_from === 'string' && t.handoff_from.trim()) || t.agent_role === 'subagent' || t.mode === 'subagent'));
-function catchupQueue() {
-  const prio = st => st === 'needs' ? 0 : st === 'done' ? 2 : 1;
-  return sessions.filter(list => !isBgSvc(list[0]) && !isSubagentTask(list[0])).map(list => {
-    const t = list[0], maxChk = Math.max(...list.map(x => x.checked_at || 0)), unread = list.reduce((a, x) => a + (x.unread_updates || 0), 0);
-    const keep = t.status === 'done' ? !isReviewed(t) : t.status === 'needs' ? (maxChk === 0 || unread > 0 || (t.updated || 0) > maxChk) : ['working', 'open', 'queued', 'waiting_on'].includes(t.status) ? (maxChk === 0 || unread > 0) : false;
-    return keep ? t : null;
-  }).filter(Boolean).sort((a, b) => prio(a.status) - prio(b.status) || (b.updated || 0) - (a.updated || 0));
-}
 async function retireTask(id) {
   const t = byId.get(id); if (!t) return;
   showConfirmOverlay({
     title: 'Retire session?', confirmLabel: 'Retire session', esc,
-    body: `Stops “${sessionTitle(t) || 'this session'}” and removes all of its open or waiting tasks from Hive Home. Files on disk are not touched.`,
+    body: `Stops “${sessionTitle(t) || 'this session'}” and removes its active or waiting tasks from Hive Home. Files on disk are not touched.`,
     onConfirm: async () => {
-      const sameSession = chat === id || (t.agent_id && task()?.agent_id === t.agent_id);
-      try {
-        await api(`/api/tasks/${id}/drop`, {});
-        if (v5?.isActive()) { await tick(); v5.openRoute('home'); }
-        else if (sameSession) await go('agents');
-        else await tick();
-      } catch (e) { note(e.message); }
+      try { await api(`/api/tasks/${id}/drop`, {}); await tick(); v5.openRoute('home'); }
+      catch (e) { note(e.message); }
     },
   });
 }
 const hasCanvas = t => !!(t?.has_custom_view ?? t?.has_view);
-let staged = null;
-const answeredClarify = new Map(), readGuard = createOptimisticReadGuard(), waitingGuard = createOptimisticWaitingGuard(), optHome = createOptimisticHomeStore();
-let tickInFlight = false, tickQueued = false, lastStateReqGen = 0;
-const focusedNeedTask = () => openPanelTaskId ? (byId.get(openPanelTaskId) || null) : (chat ? task() : null);
-const activeDecision = () => pane() === 'dashboard' ? activeDecisionTask(openPanelTaskId ? null : (chat ? task() : null), openPanelTaskId ? byId.get(openPanelTaskId) : null, byId, answeredClarify, state.approvals) : null;
-const currentChoice = (t = activeDecision()) => staged && pane() === 'dashboard' && t?.workspace_decision && t.id === staged.task && staged.key === JSON.stringify([t.need, t.clarify]) ? staged : null;
-const inlineDecisionActive = () => rendersDecisionInline({ pane: pane(), hasCanvas: hasCanvas(chat ? task() : null), openPanelTaskId, inFocusSummary: false, webReplyOpen });
-if ($('#workspace-reply')) $('#workspace-reply').onclick = () => { setPane('dashboard'); $('#prompt').focus(); };
-if ($('#main-col')) $('#main-col').addEventListener('click', e => {
-  if (e.target.closest('[data-clear-choice]')) { staged = null; renderTop(); document.querySelectorAll('#inline-decision [data-option]').forEach(b => b.setAttribute('aria-pressed', 'false')); const jp = document.querySelector('.decision-jump'); if (jp) jp.textContent = activeDecision()?.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed'; if ($('#view')) viewSig = $('#view').innerHTML; return; }
-  const pick = e.target.closest('#need [data-option], #inline-decision [data-option]'), t = activeDecision();
-  if (!pick || !t?.workspace_decision) return;
-  const index = Number(pick.dataset.option);
-  staged = currentChoice(t)?.index === index ? null : { task: t.id, index, key: JSON.stringify([t.need, t.clarify]) };
-  renderTop(); if (inlineDecisionActive()) { document.querySelectorAll('#inline-decision [data-option]').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.option) === staged?.index))); const jp = document.querySelector('.decision-jump'); if (jp) jp.textContent = staged ? '✓ Choice selected' : (t.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed'); if ($('#view')) viewSig = $('#view').innerHTML; }
-  $('#prompt')?.focus({ preventScroll: true });
-});
+const answeredClarify = new Map(), readGuard = createOptimisticReadGuard(), waitingGuard = createOptimisticWaitingGuard();
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
-let offline = '', barSig = '', byId = new Map();
-const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
-const task = () => byId.get(chat), openChat = id => go('chat', id), restoreReview = async id => {
-  try { await api('/api/tasks/'+id+'/review', {reviewed:false}); await tick(); }
-  catch (err) { note(err.message); }
-};
+let byId = new Map();
+const opened = new Set(), fullInputs = new Map();
 const clean = text => /\{\s*"/.test(text) ? '' : (text || '').trim().replace(/^\[working\]\s*/i, '');
 function indexTasks() {
-  state.tasks = optHome.merge(state.tasks);
-  for (const t of state.tasks) { for (const k of ['progress', 'last_log', 'need', 'outcome', 'quote']) t[k] = clean(t[k]); if (STEPS.has(t.last_log_who)) t.last_log = ''; }
-  readGuard.reconcile(state.tasks, Date.now(), state.projects);
-  waitingGuard.reconcile(state.tasks, state.approvals, lastStateReqGen, Date.now());
-  byId = new Map(state.tasks.map(t => [t.id, t])); sessions = groupSessions(state.tasks);
-  pruneStaleDraftAliases();
+  for (const t of state.tasks || []) { for (const k of ['progress', 'last_log', 'need', 'outcome', 'quote']) t[k] = clean(t[k]); if (STEPS.has(t.last_log_who)) t.last_log = ''; }
+  readGuard.reconcile(state.tasks || [], Date.now(), state.projects);
+  waitingGuard.reconcile(state.tasks || [], state.approvals, lastStateReqGen, Date.now());
+  byId = new Map((state.tasks || []).map(t => [t.id, t])); sessions = groupSessions(state.tasks || []);
   for (const [tid, key] of answeredClarify) { const cur = byId.get(tid); if (!cur || cur.status !== 'needs' || clarifyKey(cur) !== key) answeredClarify.delete(tid); }
-}
-const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
-const isBgSvc = t => !!(t && (t.is_system_service || String(t.title || '').startsWith('Index My Life (Incremental')));
-const harness = t => ['Hive','Direct'].includes(sourceLabel(t)) ? 'Hive' : sourceLabel(t);
-const originLabel = t => {
-  const o = String(t?.origin || '').trim();
-  if (o) return `From ${o}`;
-  const low = String(t?.source_node || '').trim().toLowerCase();
-  if (low.startsWith('phone') || low.includes('iphone') || low.includes('android') || low.includes('mobile') || low === 'ios' || low.startsWith('ios:')) return 'From Mobile';
-  if (low.includes('browser')) return 'From Browser';
-  return '';
-};
-const originPill = t => { const o = originLabel(t); return o ? `<i class="badge">${esc(o)}</i>` : ''; };
-const metaLine = t => { const ttl = sessionTitle(t).toLowerCase(); return [harness(t), originLabel(t), t.device || '', t.project && t.project.toLowerCase() !== ttl ? t.project : ''].filter(Boolean).join('  '); };
-let viewingOrchestrator = false;
-function openOrchestrator() { viewingOrchestrator = true; go('chat', 0, 'chat'); }
-async function go(v, id = 0, mode = 'dashboard') {
-  cancelDictation();
-  if (v === 'rules') { kbSubTab = 'rules'; dataTab = 'kb_view'; v = 'knowledge'; }
-  if (v !== 'chat' || id > 0) viewingOrchestrator = false;
-  staged = null; opened.clear(); fullInputs.clear(); webReplyOpen = false; pinnedVisibleReplies.clear(); openPanelTaskId = 0; viewedOutcomeRev.clear(); keepUnreadTasks.clear();
-  $('#scroll')?.classList.remove('ws-reply-open');
-  view = v; chat = id; rows = []; subagents = []; queuedMessages = []; openSub = null; older = false; extra = null; viewSig = null; dashAt = ''; gen++; renderQueuedBanner();
-  panes[id] = mode;
-  $('#dash').classList.remove('ready');
-  const pb = $('#prompt'); if (pb) { pb.value = loadDraft(draftKey()); }
-  files.switchKey(draftKey());
-  if (pb) grow();
-  $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); renderSubRail(); await refresh(true);
-  if (view === v && chat === id && v === 'chat' && !isTouchMobileDevice()) $('#prompt').focus();
 }
 const ago = (now, at) => { const m = (now - at) / 60000; return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
 const sessionKey = t => t.agent_role === 'external' && t.agent_name ? 'x:' + t.agent_name : t.agent_id > 0 ? 'a' + t.agent_id : 't' + t.id;
 const recent = t => t.updated || t.at || 0;
-const waiting = t => PENDING.includes(t.status);
 function groupSessions(tasks) {
-  const live = tasks.filter(t => t.status !== 'dropped'), ids = new Set(live.map(t => t.id));
-  const groups = new Map(), rank = t => t.status === 'needs' ? 0 : t.status === 'working' ? 1 : waiting(t) ? 2 : 3;
+  const live = tasks.filter(t => t.status !== 'dropped');
+  const groups = new Map(), rank = t => t.status === 'needs' ? 0 : t.status === 'working' ? 1 : t.status === 'done' ? 3 : 2;
   for (const t of live) {
     if (isSubagentTask(t)) continue;
     const key = sessionKey(t);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(t);
   }
-  return [...groups.values()].map(ts => ts.sort((a,b) => (a.mode === 'checklist' ? 1 : 0) - (b.mode === 'checklist' ? 1 : 0) || rank(a) - rank(b) || recent(b) - recent(a))).sort(([a],[b]) => recent(b) - recent(a));
+  return [...groups.values()].map(ts => ts.sort((a, b) => (a.mode === 'checklist' ? 1 : 0) - (b.mode === 'checklist' ? 1 : 0) || rank(a) - rank(b) || recent(b) - recent(a))).sort(([a], [b]) => recent(b) - recent(a));
 }
 const siblings = t => t && sessions.find(ts => ts.includes(t)) || [];
 function panelTasksFor(t) {
   const ts = siblings(t), hasCk = ts.some(x => x.mode === 'checklist');
   if (hasCk) return ts.filter(x => x.mode === 'checklist' || x.mode === 'external');
   return ts.length > 1 || (ts.length === 1 && !hasCanvas(t)) ? ts : [];
-}
-function syncComposer(forceOpen) {
-  const ask = $('#ask'), fld = ($('#s-folder')?.value || '').trim();
-  const hasVal = !!($('#prompt')?.value.trim() || files.count || fld);
-  const focused = ask?.contains(document.activeElement);
-  ask?.classList.toggle('open', view !== 'agents' || !!forceOpen || hasVal || focused);
-  renderAiPicks();
-}
-function renderTop() {
-  const t = chat ? task() : null, onHive = view === 'agents', p = pane();
-  const needsCnt = (state.approvals || []).length + sessions.filter(([x]) => x.status === 'needs').length;
-  const count = needsCnt + sessions.filter(([x]) => !isBgSvc(x) && x.status === 'working').length;
-  $('#count').hidden = !count; $('#count').textContent = count; $('#count').classList.toggle('urgent', needsCnt > 0);
-  document.querySelectorAll('#nav [data-view]').forEach(b => b.classList.toggle('on', !chat && !viewingOrchestrator && b.dataset.view === view));
-  $('#nav').hidden = !!(chat || viewingOrchestrator); $('#objective').hidden = !(chat || viewingOrchestrator); $('#panes').hidden = !chat;
-  const isSub = isSubagentTask(t);
-  const q = chat && t && !isSub ? catchupQueue() : [], qIdx = t && !isSub ? q.findIndex(x => x.id === t.id || (t.agent_id > 0 && x.agent_id === t.agent_id)) : -1;
-  const nav = $('#cu-nav');
-  if (nav) {
-    nav.hidden = !(chat && t && !isSub && q.length > 1);
-    if (!nav.hidden) {
-      const prevId = qIdx > 0 ? q[qIdx - 1].id : 0, nextId = qIdx >= 0 && qIdx + 1 < q.length ? q[qIdx + 1].id : (q.find(x => x.id !== t.id)?.id || 0);
-      $('#cu-pos').textContent = `${(qIdx >= 0 ? qIdx : 0) + 1}/${q.length}`;
-      $('#cu-prev').disabled = !prevId; $('#cu-prev').onclick = () => prevId && openChat(prevId);
-      $('#cu-next').disabled = !nextId; $('#cu-next').onclick = () => nextId && openChat(nextId);
-    }
-  }
-  $('#pause-btn').hidden = !(chat && t && (t.status === 'working' || t.status === 'open'));
-  $('#resume-btn').hidden = !(chat && t && t.status === 'idle');
-  const pinBtn = $('#pin-btn'), renBtn = $('#rename-btn');
-  if (pinBtn) { pinBtn.hidden = !(chat && t); if (chat && t) { pinBtn.textContent = t.pinned ? 'Unpin from Home' : 'Pin to Home'; pinBtn.onclick = () => { $('#more').open = false; togglePin(t.id, !t.pinned); }; } }
-  if (renBtn) { renBtn.hidden = !(chat && t); if (chat && t) renBtn.onclick = () => { $('#more').open = false; renameSession(t.id, sessionTitle(t)); }; }
-  const tc = $('#tasks-cnt'), sCount = chat && t ? siblings(t).length : 0;
-  if (tc) { tc.hidden = !sCount; tc.textContent = sCount; }
-  const projPrefix = !viewingOrchestrator && t?.project ? `${t.project} / ` : '';
-  $('#title').textContent = viewingOrchestrator ? 'Orchestrator' : `${projPrefix}${sessionTitle(t) || 'Session'}`;
-  $('#title').title = viewingOrchestrator ? 'Always-On Router & Monitor' : (t ? [sessionTitle(t), originLabel(t), harness(t)].filter(Boolean).join(' — ') : '');
-  const focusT = focusedNeedTask(), decTask = activeDecision(), nt = needsText(focusT), isErr = isNeedsError(focusT), tErr = isNeedsError(t), providers = accountList.filter(a => a.signed_in);
-  $('#status').textContent = viewingOrchestrator ? 'Router & Monitor' : (t ? (t.status === 'needs' ? (tErr ? 'Needs attention' : (t.has_pending_approval ? 'Approval' : (t.clarify?.options?.length ? 'Choose' : 'Waiting'))) : (t.status === 'done' ? '' : (STATUS[t.status] || ''))) : ''); $('#status').className = `pill ${viewingOrchestrator ? 'done' : (t?.status || '')}${tErr ? ' err' : ''}`;
-  $('#drop').hidden = !t || t.status === 'dropped';
-  $('#more').hidden = !chat;
-  $('#search').hidden = !!(chat || viewingOrchestrator);
-  if ($('#ask')) $('#ask').hidden = viewingOrchestrator;
-  const decision = !!decTask, choice = currentChoice(decTask), answeredPlain = !!(focusT && answeredClarify.get(Number(focusT.id)) === clarifyKey(focusT)), pendingApr = hasPendingApprovalFor(focusT, state.approvals);
-  const inlineDec = decision && inlineDecisionActive(), inlinePlainNeed = !decision && !isErr && p === 'dashboard' && Boolean(openPanelTaskId);
-  const hideInWs = p === 'dashboard' && !!focusT?.has_view && !isErr && !openPanelTaskId;
-  const need = $('#need'), chipHtml = inlineDec && choice ? selectedChoiceChipHtml(decTask, choice.index, esc) : '';
-  need.hidden = pendingApr || (inlineDec ? !chipHtml : (inlinePlainNeed || answeredPlain || hideInWs || !nt || !(focusT?.status === 'needs' || (focusT?.status === 'queued' && focusT?.why))));
-  need.classList.toggle('err', !inlineDec && isErr); need.classList.toggle('compact-choice', inlineDec && Boolean(chipHtml));
-  if (!need.hidden) {
-    const rawHtml = inlineDec ? chipHtml : (decision ? decisionHtml(decTask, choice?.index, esc) : p === 'dashboard' && !isErr && focusT?.need ? `<strong>${esc(focusT.clarify?.question || focusT.need)}</strong>` : clarifyNeedsHtml(focusT, nt, esc, providers, p !== 'dashboard'));
-    const html = (!inlineDec && decision && p === 'dashboard' && hasCanvas(t) && !openPanelTaskId) ? `<details class="ws-need-pill"><summary style="cursor:pointer;font-size:var(--t-meta);font-weight:500">${esc(decTask.clarify?.question || decTask.need || 'Options')} — click to choose</summary><div style="margin-top:8px">${rawHtml}</div></details>` : rawHtml;
-    if (need.innerHTML !== html) need.innerHTML = html;
-  }
-  const replyInWorkspace = view === 'chat' && p !== 'dashboard' && focusT?.status === 'needs' && !isErr && !pendingApr && !answeredPlain;
-  $('#workspace-reply').hidden = !replyInWorkspace;
-  $('#ask').hidden = replyInWorkspace || !(onHive || view === 'chat'); $('#ask').classList.toggle('top-composer', onHive);
-  $('#choices').hidden = !(onHive || chat); $('#s-folder').hidden = !!chat; $('#view').hidden = false;
-  syncComposer();
-  if (chat && t) syncTaskPickers(t);
-  $('#prompt').placeholder = decision ? (choice ? 'Add optional details or send your choice…' : decTask.clarify?.options?.length ? 'Choose above or type your own answer…' : 'Type your reply…') : chat ? 'Steer or reply…' : 'Ask or delegate anything…';
-  const blank = !choice && !$('#prompt').value.trim() && !files.count;
-  $('#send').disabled = blank;
-  syncMobileComposerAttrs();
-  const qb = $('#queue-btn'), canQueue = Boolean(chat && t && t.status === 'working' && !choice);
-  if (qb) { qb.hidden = !canQueue; qb.disabled = blank; }
-  $('#send').title = canQueue ? 'Send now (steers active run)' : 'Send';
-  if (onHive) $('#s-folders').innerHTML = [...new Set((state.projects || []).map(x => x.path).filter(Boolean))].map(v => `<option value="${esc(v)}">`).join('');
-  for (const el of [$('#view'), $('#bar')]) el.classList.toggle('wide', ['screen', 'rules', 'knowledge', 'apps'].includes(view));
-  const showIframe = view === 'chat' && !!chat && p === 'dashboard' && hasCanvas(t);
-  $('#canvas').hidden = !showIframe;
-  $('#view').classList.toggle('workspace', !!chat && p === 'dashboard');
-  const splitLive = !!chat && hasCanvas(t) && panelTasksFor(t).length > 0, activePane = (splitLive && p === 'dashboard' && openPanelTaskId) ? 'tasks' : p;
-  document.querySelectorAll('#panes .tab').forEach(b => { if (b.dataset.pane === 'tasks') b.hidden = !splitLive; if (b.dataset.pane === 'dashboard') b.textContent = 'Workspace'; b.classList.toggle('on', b.dataset.pane === activePane); b.setAttribute('aria-pressed', b.dataset.pane === activePane); });
 }
 const needsText = t => [t?.why, t?.need].map(x => (x || '').trim()).filter((x, i, a) => x && (!i || !x.toLowerCase().includes(a[0].slice(0, 24).toLowerCase()))).join(' — ');
 const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'install_addon', 'publish_addon', 'outbound_message', 'publish_action', 'restart_hive', 'one_way_door']);
@@ -342,17 +146,12 @@ function toggleApprovalComment(btn) {
   }
 }
 const approvals = list => approvalsHtml(list, { openApprovalComments, cleanApprovalSummary, canAlwaysAllow, esc });
-function renderBar() {
-  const aps = view === 'agents' ? [] : (state.approvals || []);
-  const html = (offline ? `<div class="banner off"><span><b>Can't reach Hive</b><small>${esc(offline)}</small></span><button class="btn" onclick="retry(this)">Retry</button></div>` : '') + approvals(aps);
-  if (html !== barSig) $('#bar').innerHTML = barSig = html;
-}
 async function decide(btn, action, alwaysAllow = false) {
   const box = btn.closest('[data-id]'), id = box.dataset.id, field = box.querySelector('.approval-comment input'), comment = field?.value.trim() || '';
   if (action === 'comment' && !comment) return field?.focus();
   box.querySelectorAll('button,input,textarea').forEach(b => b.disabled = true);
   const wg = waitingGuard.markCleared({ approvalId: id, tasks: state.tasks, approvals: state.approvals });
-  indexTasks(); renderBar(); renderTop(); refresh();
+  indexTasks(); v5.render(true);
   try {
     const payload = { action, decision: action, comment, approved: action === 'approve', ...(alwaysAllow && action === 'approve' ? { always_allow: true } : {}) };
     await api(`/api/approvals/${encodeURIComponent(id)}/decide`, payload);
@@ -368,28 +167,21 @@ async function setApprovalPolicy(btn, tool, action, allow) {
     const r = await api('/api/approvals/policy', { tool, action, allow: Boolean(allow) });
     if (r?.approval_policies) state.approval_policies = r.approval_policies;
     if (r?.auto_allows) state.auto_allows = r.auto_allows;
-    viewSig = null; renderExtra(true);
-    refresh();
+    v5.render(true);
   } catch (e) { alert(e.message); }
   finally { btn.disabled = false; }
 }
-async function retry(btn) { btn.disabled = true; btn.textContent = 'Retrying…'; await tick(); barSig = ''; renderBar(); }
-const md = t => renderRichOutcomeHtml(t, esc);
-let showRawAgentLogs = false;
-function blocks() {
-  const t = task(), hasChecklist = t && panelTasksFor(t).length > 0;
-  return foldLogBlocks(sessionContent(t, rows).logs.filter(r => !(hasChecklist && !showRawAgentLogs && r.who === 'agent')), { hidden: HIDDEN, steps: STEPS, clean, stepInfoFn: stepInfo });
-}
-function message(r, sources, inSession = Boolean(chat)) {
+const note = msg => { const m = String(msg || '').trim(); if (m && typeof console !== 'undefined') console.debug?.('[hive]', m); };
+function message(r, sources, inSession = true) {
   if (r.thinking) return renderThoughtDisclosureHtml(r, esc);
   if (r.steps) {
-    const single = r.steps.length === 1, s0 = r.steps[0], stepProj = String(byId.get(r.task_id || chat)?.project || (typeof v5 !== 'undefined' && v5?.isActive?.() ? v5.getActiveProject?.() : '') || '').trim(), stepOpts = stepProj ? { project: stepProj } : {};
+    const single = r.steps.length === 1, s0 = r.steps[0], stepProj = String(byId.get(r.task_id)?.project || (typeof v5 !== 'undefined' && v5?.isActive?.() ? v5.getActiveProject?.() : '') || '').trim(), stepOpts = stepProj ? { project: stepProj } : {};
     if (single && !s0.detail && !s0.input && !s0.output) return stepRowHtml(s0, false, esc, stepOpts);
     const body = r.steps.map(s => stepRowHtml(s, single, esc, stepOpts)).join(''), stat0 = single ? ((s0.added > 0 ? ` <span class="step-add">+${s0.added}</span>` : '') + (s0.removed > 0 ? ` <span class="step-del">-${s0.removed}</span>` : '')) : '', title = single ? `${esc(s0.label)}${stat0}` : esc(r.summaryLabel || `${r.steps.length} steps`);
     return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
   }
   if (r.who === 'orchestrator') return '';
-  const id = r.task_id || chat, src = sourceLabel(byId.get(id)), ext = !['Hive', 'Direct'].includes(src);
+  const id = r.task_id || 0, src = sourceLabel(byId.get(id)), ext = !['Hive', 'Direct'].includes(src);
   sources?.set(id, src);
   if (r.who === 'session input') return `<details class="input-record" data-log="${Number(r.id)}"${opened.has(r.id) ? ' open' : ''}><summary>Agent instructions</summary><small>The task, rules and context Hive gave the agent.</small><pre>${esc(fullInputs.get(r.id) ?? r.text)}</pre></details>`;
   if (r.who === 'influence') return influenceMsgHtml(r, esc);
@@ -413,237 +205,131 @@ function message(r, sources, inSession = Boolean(chat)) {
   const author = (r.who === 'hive' ? 'Hive' : (ext ? src : 'Worker')) + (r.who === 'handoff' ? ' handoff' : '');
   return `<div class="msg"><div class="who">${esc(author)}${tag}</div>${renderRichOutcomeHtml(text, esc, { baseDir: projObj?.path || '', project: msgProj })}</div>`;
 }
-const fullInputs = new Map();
-$('#view')?.addEventListener?.('toggle', async ({target:el}) => {
-  if (!el.matches('details.input-record') || !el.isConnected) return;
-  const id = Number(el.dataset.log), row = rows.find(r => r.id === id);
-  if (!el.open) { opened.delete(id); return; }
-  opened.add(id); if (!row?.truncated || !row.task_id || fullInputs.has(id)) return;
-  const pre = el.querySelector('pre'); pre.textContent = row.text + '\nLoading full input…';
-  try { const result = await api(`/api/tasks/${row.task_id}/inputs/${id}`); if (!el.isConnected) return; fullInputs.set(id, result.text); pre.textContent = result.text; }
-  catch { pre.textContent = row.text + '\nCouldn’t load full input. Close and reopen to retry.'; }
-}, true);
-// Within a view generation, rows only grow by appending new activity or prepending history.
-let lastActivity = null;
-function sameSpeakers(sources) { for (const [id, label] of sources) if (sourceLabel(byId.get(id)) !== label) return false; return true; }
-function renderChat(stick) {
-  renderSubRail();
-  const status = chat ? task()?.status : undefined, waiting = chat ? status === 'working' : !!state.planning, proof = chat && task() && taskProof(task(), state.agents), dlvSig = rows.filter(r => r?.who === 'owner' && r.delivery).map(r => `${r.id}:${r.delivery}`).join(',');
-  const key = JSON.stringify([gen, chat, rows.length, dlvSig, older, status, waiting, proof?.line || '']);
-  if (lastActivity?.key === key && sameSpeakers(lastActivity.sources)) return;
-  const sources = new Map(), el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
-  let html = (older ? '<div style="text-align:center;padding:0 0 12px"><button class="btn" onclick="loadOlder(false,true)">Load earlier logs</button></div>' : '') + list.map(row => message(row, sources)).join('');
-  if (proof?.line) html = `<div class="proof${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` + html;
-  if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
-  if (!list.length && !waiting && !older) { const st = chat ? STATUS[status] : ''; html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:var(--t-body)">${esc(st)}</div>` : ''}</div></div>`; }
-  lastActivity = { key, sources }; if (html === viewSig) return;
-  $('#view').innerHTML = viewSig = html;
-  if (atEnd) { if (el.dataset) el.dataset.stickBottom = '1'; el.scrollTop = el.scrollHeight; }
-}
-$('#view')?.addEventListener?.('load', e => { if (e.target?.tagName === 'IMG' && pane() === 'chat' && $('#scroll').dataset?.stickBottom === '1') $('#scroll').scrollTop = $('#scroll').scrollHeight; }, true);
-$('#scroll')?.addEventListener?.('scroll', () => { const el = $('#scroll'); if (el.dataset) el.dataset.stickBottom = (el.scrollHeight - el.scrollTop - el.clientHeight < 80) ? '1' : '0'; }, { passive: true });
-const subRank = s => { const st = String(s?.status || '').trim().toLowerCase(); return /^(working|running|active|in_?progress)$/.test(st) ? 0 : /^(needs|waiting_on|open|queued)$/.test(st) ? 1 : 2; };
-const sortSubagents = list => [...(list || [])].sort((a, b) => subRank(a) - subRank(b) || (Number(b?.updated) || 0) - (Number(a?.updated) || 0) || String(a?.id || '').localeCompare(String(b?.id || '')));
-const normSubRows = (r, s) => { const out = (Array.isArray(r?.log) ? r.log : []).map(x => (x && STEPS.has(x.who) ? { ...x, who: 'tool' } : x)).filter(Boolean); if (out.length) return out; const src = r?.subagent || s || {}; return [...(src.prompt ? [{ id: 1, who: 'owner', text: src.prompt }] : []), ...(src.summary ? [{ id: 2, who: 'agent', text: src.summary }] : [])]; };
-async function loadChat(stick) {
-  if (busy) return; busy = true; const g = gen, after = rows.at(-1)?.id || 0;
+function setSettingsTab(t) { settingsSubView = null; if (t !== 'knowledge') window.__hiveV5SettingsTab?.(''); settingsTab = t || 'general'; v5.render(true); }
+function closeSettingsSubView() { settingsSubView = null; v5.render(true); }
+async function loadAutopilotStatus() {
+  autopilotState = { loading: true, status: null, lan: null, error: '', saving: false, savedNote: '' };
+  v5.render(true);
   try {
-    const res = chat ? await api(`/api/tasks/${chat}?session=1&after=${after}`) : null;
-    const got = chat ? (res.log || []) : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent&tail=80');
-    if (g !== gen) return;
-    if (chat && res) {
-      if (Array.isArray(res.subagents)) { subagents = sortSubagents(res.subagents); if (openSub && !openSub.loading && typeof refreshSubHistory === 'function') refreshSubHistory(); }
-      if (Array.isArray(res.queued_messages)) { queuedMessages = res.queued_messages; renderQueuedBanner(); }
-      const t = task(); if (t) { const tot = Number(res.usage?.total ?? res.tokens ?? 0); if (tot > Number(t.tokens || 0)) t.tokens = tot; if (res.receipt?.context_inject && !t.context_inject) t.context_inject = res.receipt.context_inject; }
-    }
-    if (!after) older = chat ? Boolean(res?.has_older) : got.length >= 80;
-    if (got.length) { const seen = new Set(rows.map(r => r.id)); rows.push(...got.filter(r => !seen.has(r.id))); }
-    if (chat && res?.delivery_state) reconcileLogDelivery(rows, res.delivery_state);
-    if (pane() === 'dashboard') renderObjectiveDash(); else if (pane() === 'tasks' && typeof renderSessionTasks === 'function') renderSessionTasks(); else renderChat(stick);
-  } catch (e) { if (g === gen && pane() === 'chat' && !rows.length) { lastActivity = null; $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; } }
-  finally { busy = false; }
-  if (g === gen && pane() === 'chat' && !chat) loadOlder();
+    const [status, lan] = await Promise.all([api('/api/autopilot/status'), api('/api/lan/status').catch(() => null)]);
+    autopilotState = { loading: false, status, lan, error: '', saving: false, savedNote: '' };
+  } catch (e) {
+    autopilotState = { loading: false, status: null, lan: null, error: e.message || 'Couldn’t load Autopilot status.', saving: false, savedNote: '' };
+  }
+  v5.render(true);
 }
-async function loadOlder(workspace = false, force = false) {
-  const el = $('#scroll');
-  if (pane() !== (workspace ? 'dashboard' : 'chat') || view !== 'chat' || !older || busy || !rows.length || (!force && !chat && el.scrollTop > 160)) return;
-  busy = true; const g = gen;
+async function saveAutopilotConfig(btn) {
+  if (!autopilotState) return;
+  const body = { server_host: $('#ap-host')?.value.trim() || '', team_id: $('#ap-team')?.value.trim() || '', santa_enabled: Boolean($('#ap-santa')?.checked), santa_auto_allow_generated: Boolean($('#ap-gen')?.checked), browser_forcelist: Boolean($('#ap-ext')?.checked) };
+  autopilotState = { ...autopilotState, saving: true, savedNote: '' };
+  if (btn) btn.disabled = true;
+  v5.render(true);
   try {
-    const res = chat ? await api(`/api/tasks/${chat}?session=1&before=${rows[0].id}&tail=120`) : await api(`/api/orchestrator?page=recent&tail=80&before=${rows[0].id}`);
-    const got = chat ? (res.log || []) : res;
-    if (g === gen) {
-      const height = el.scrollHeight, offset = el.scrollTop;
-      older = chat ? Boolean(res.has_older) : got.length >= 80;
-      const seen = new Set(rows.map(r => r.id));
-      rows.unshift(...got.filter(r => !seen.has(r.id)));
-      if (workspace) return renderObjectiveDash();
-      renderChat(false);
-      el.scrollTop = offset + el.scrollHeight - height;
-    }
-  } catch (e) { note(e.message); } finally { busy = false; }
-  if (g === gen && !chat && el.scrollHeight <= el.clientHeight) loadOlder();
+    await api('/api/autopilot/config', body);
+    const status = await api('/api/autopilot/status').catch(() => autopilotState.status);
+    autopilotState = { ...autopilotState, status, saving: false, savedNote: 'Saved ✓' };
+  } catch (e) { autopilotState = { ...autopilotState, saving: false, savedNote: '' }; alert(e.message); }
+  v5.render(true);
 }
-$('#scroll').onscroll = () => loadOlder();
-const scopeName = s => {
-  if (!s) return 'Global';
-  if (!s.startsWith('folder:')) return s;
-  const p = s.slice(7), parts = p.split('/').filter(Boolean);
-  return parts.length >= 3 && (parts[0] === 'Users' || parts[0] === 'home') ? `~/${parts.slice(2).join('/')}` : p;
-};
-const rootScope = s => {
-  if (!s || !s.startsWith('folder:')) return s || '';
-  const parts = s.slice(7).split('/').filter(Boolean);
-  return parts.length >= 3 && (parts[0] === 'Users' || parts[0] === 'home') ? `folder:/${parts[0]}/${parts[1]}/${parts[2]}` : s;
-};
-let vaultExpanded = false, settingsTab = 'general', settingsCatalog = null;
-function setSettingsTab(t) { settingsTab = t || 'general'; viewSig = null; renderDevices(); }
-const loadSettingsCatalog = () => api('/api/settings/catalog').then(r => { settingsCatalog = r; viewSig = null; if (view === 'devices' || v5?.isActive()) renderDevices(); }).catch(() => {});
-async function toggleCatalogSetting(key, val, btn) { if (btn) btn.disabled = true; try { const r = await api('/api/settings/apply', { key, value: !!val }); const it = settingsCatalog?.settings?.find(x => x.key === key); if (it) it.current = r?.value ?? !!val; if (r?.summary) note(r.summary); viewSig = null; renderDevices(); tick(); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
-async function setAutonomyMode(mode) { try { const r = await api('/api/autonomy', { mode }); state.autonomy_mode = r.autonomy_mode || mode; if (r.approval_policies) state.approval_policies = r.approval_policies; viewSig = null; renderDevices(); } catch (e) { alert(e.message); } }
-async function toggleApprovalPolicy(tool, action, allow) { try { const r = await api('/api/approvals/policy', { tool, action, allow }); if (r.approval_policies) state.approval_policies = r.approval_policies; viewSig = null; renderDevices(); } catch (e) { alert(e.message); } }
-function renderDevices() { if (v5?.isActive()) return v5.render(true);
-  const vaultHtml = vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc);
-  const html = devicesPageHtml({ state, settingsTab, settingsCatalog, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml, ago, esc });
-  if (html !== viewSig) $('#view').innerHTML = viewSig = html;
+function openSettingsSubView(kind, title, tab = '', focus = '') {
+  window.__hiveV5SettingsTab?.('');
+  if (kind === 'autopilot') settingsTab = 'advanced';
+  else if (kind === 'pair_qr') settingsTab = 'devices';
+  else if (kind === 'kb') settingsTab = tab === 'diagnostics' ? 'advanced' : 'rules';
+  v5.openSettings();
+  settingsSubView = { kind, title, tab, focus };
+  if (kind === 'pair_qr' && !pairTicket) loadPairTicket(false);
+  if (kind === 'autopilot') return void loadAutopilotStatus();
+  v5.render(true);
 }
-function openSingleKbDialog(tab, title, focus = '') { showSingleKbDialog(tab, title, esc, focus); }
+const loadSettingsCatalog = () => api('/api/settings/catalog').then(r => { settingsCatalog = r; v5.render(true); }).catch(() => {});
+async function toggleCatalogSetting(key, val, btn) { if (btn) btn.disabled = true; try { const r = await api('/api/settings/apply', { key, value: !!val }); const it = settingsCatalog?.settings?.find(x => x.key === key); if (it) it.current = r?.value ?? !!val; if (r?.summary) note(r.summary); v5.render(true); tick(); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
+async function setAutonomyMode(mode) { try { const r = await api('/api/autonomy', { mode }); state.autonomy_mode = r.autonomy_mode || mode; if (r.approval_policies) state.approval_policies = r.approval_policies; v5.render(true); } catch (e) { alert(e.message); } }
+async function toggleApprovalPolicy(tool, action, allow) { try { const r = await api('/api/approvals/policy', { tool, action, allow }); if (r.approval_policies) state.approval_policies = r.approval_policies; v5.render(true); } catch (e) { alert(e.message); } }
 async function loadVoiceStatus() {
   try { voiceStatus = await api('/api/voice/status'); }
   catch { voiceStatus = { vm_installed: false, settings: { run_on: 'auto', auto_paste: true } }; }
-  api('/api/tts/status').then(r => { ttsStatus = r; if (view === 'devices') { viewSig = null; renderDevices(); } }).catch(() => {});
-  viewSig = null; if (view === 'devices') renderDevices();
+  api('/api/tts/status').then(r => { ttsStatus = r; v5.render(true); }).catch(() => {});
+  v5.render(true);
 }
 async function getTtsStatus(force = false) {
   if (ttsStatus && !force) return ttsStatus;
   try { ttsStatus = await api('/api/tts/status'); } catch { ttsStatus = { vm_installed: false, size_mb: 310 }; }
-  if (view === 'devices') { viewSig = null; renderDevices(); }
+  v5.render(true);
   return ttsStatus;
 }
 async function installTtsModel(btn) {
   if (ttsInstalling) return;
-  ttsInstalling = true; if (btn) btn.disabled = true; note('Downloading Kokoro TTS (~310 MB, once)…');
-  if (view === 'devices') { viewSig = null; renderDevices(); }
-  try { await api('/api/tts/install', {}); await getTtsStatus(true); note('Read Aloud voice ready.'); }
+  ttsInstalling = true; if (btn) btn.disabled = true; v5.render(true);
+  try { await api('/api/tts/install', {}); await getTtsStatus(true); }
   catch (e) { note(e.message); }
-  finally { ttsInstalling = false; if (view === 'devices') { viewSig = null; renderDevices(); } }
+  finally { ttsInstalling = false; v5.render(true); }
 }
 async function setVoiceSetting(patch) {
   if (voiceSaving) return;
   voiceSaving = true;
   try { voiceStatus = await api('/api/voice/settings', patch); }
   catch (e) { note(e.message); }
-  finally { voiceSaving = false; viewSig = null; if (view === 'devices') renderDevices(); }
+  finally { voiceSaving = false; v5.render(true); }
 }
 async function loadChangelog() {
   const b = build = { head: "What's in this build", changes: [] };
   b.changes = await api('/api/changelog').then(r => r.changes || [], () => []);
-  viewSig = null; if (view === 'devices') renderDevices();
+  v5.render(true);
 }
 async function loadPairTicket(rotate = false) {
   try {
     const r = await api('/api/pair/ticket', rotate ? {} : undefined, rotate ? 'POST' : 'GET');
     pairTicket = r.ticket || ''; pairNote = rotate ? 'Generated a new pairing code.' : '';
   } catch (e) { pairNote = e.message; }
-  viewSig = null; if (view === 'devices') renderDevices();
+  v5.render(true);
 }
-function toggleRevealPair() { pairRevealed = !pairRevealed; viewSig = null; if (view === 'devices') renderDevices(); }
+function toggleRevealPair() { pairRevealed = !pairRevealed; v5.render(true); }
 function copyPairTicket() {
   if (!pairTicket) return;
-  navigator.clipboard?.writeText(pairTicket).then(() => { const prev = pairNote; pairNote = 'Copied to clipboard.'; viewSig = null; renderDevices(); setTimeout(() => { pairNote = prev; viewSig = null; if (view === 'devices') renderDevices(); }, 2000); });
+  navigator.clipboard?.writeText(pairTicket).then(() => { const prev = pairNote; pairNote = 'Copied to clipboard.'; v5.render(true); setTimeout(() => { pairNote = prev; v5.render(true); }, 2000); });
 }
 function deployOracleVm() {
   if (!pairTicket) return;
   navigator.clipboard?.writeText(pairTicket);
   window.open('https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://hive-releases.pages.dev/latest/hive-oracle-stack.zip', '_blank');
-  note('Pairing link copied — paste it in Oracle Resource Manager and click Create.');
 }
 function copyOracleRetry() {
   if (!pairTicket) return;
   navigator.clipboard?.writeText(`curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '${pairTicket}'`);
-  note('Copied — paste into Oracle Cloud Shell (>_) to auto-retry until Free ARM opens.');
 }
 const openQuotePreview = text => showQuoteDialog(text, esc);
-const ruleTab = r => String(r.code || '').trim() ? 'tweaks' : 'agent';
-const refLabel = ref => ref.kind === 'tag' && Number(ref.line) > 0 ? `${ref.path}:${ref.line}` : String(ref.path || '');
-function renderExtra(force = false) {
-  const html = knowledgePageHtml({ mem: extra, objects: state.objects || [], kinds: state.object_kinds || [], creds, tab: dataTab, kbSubTab, query: kbQuery, openId: kbOpenId, learnOpen, learnSteps: learnExclude, learnFocus, learnAi: { providers: accountList, models: catalog, efforts: effortCatalog, ...learnAi }, addCredOpen, credQuery, health: kbHealth, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now: state.now || Date.now(), ago, scopeName, esc });
-  const typing = $('#view').contains(document.activeElement) && ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
-  if (html !== viewSig && (force || !typing)) $('#view').innerHTML = viewSig = html;
-}
-function setDataTab(t, sub) { if (t === 'vault') { vaultExpanded = true; viewSig = null; return void go('devices'); } dataTab = t; kbSubTab = sub || (t === 'kb_view' ? 'people' : kbSubTab); kbOpenId = ''; viewSig = null; if (extra) renderExtra(true); }
-function openAlwaysOn(focus = '', title = 'Always-On Agents') { openSingleKbDialog('agents', title || 'Always-On Agents', focus); }
-function setKbQuery(q) { kbQuery = q; viewSig = null; if (extra) renderExtra(true); const el = $('#kb-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
-function toggleKbOrigin(id) { kbOpenId = kbOpenId === id ? '' : id; viewSig = null; if (extra) renderExtra(true); }
-async function toggleUsage(kind, id) {
-  const k = `${kind}:${id}`;
-  if (!id) return;
-  if (usageKey === k) { usageKey = ''; viewSig = null; if (extra) renderExtra(true); return; }
-  usageKey = k; usageLoading = true; viewSig = null; if (extra) renderExtra(true);
-  try { const r = await api(`/api/telemetry/usage?kind=${encodeURIComponent(kind)}&id=${id}`); usageCache[k] = r.events || []; } catch { usageCache[k] = usageCache[k] || []; }
-  finally { usageLoading = false; viewSig = null; if (extra) renderExtra(true); }
-}
-function toggleManager() { managerOpen = !managerOpen; viewSig = null; if (extra) renderExtra(true); }
-function toggleManagerSec(sec) { managerSec = managerSec === sec ? '' : sec; viewSig = null; if (extra) renderExtra(true); }
-async function runConsolidation() { if (managerBusy) return; managerBusy = true; viewSig = null; renderExtra(true); try { await api('/api/knowledge/consolidate', {}); } catch (e) { alert(e.message); } finally { managerBusy = false; viewSig = null; await refresh(); } }
-async function resolveDecision(id, choice) { try { await api('/api/knowledge/resolve', { id, choice }); viewSig = null; await refresh(); } catch (e) { alert(e.message); } }
-async function restoreArchived(kind, id) { try { await api('/api/knowledge/restore', { kind, id }); viewSig = null; await refresh(); } catch (e) { alert(e.message); } }
 async function answerClarify(tid, idx) {
   const t = byId.get(tid), o = t?.clarify?.options?.[idx], key = t ? clarifyKey(t) : '';
   const wg = waitingGuard.markCleared({ taskIds: [Number(tid)], tasks: state.tasks, approvals: state.approvals });
-  if (key) { answeredClarify.set(Number(tid), key); staged = null; }
-  indexTasks(); renderTop(); refresh();
+  if (key) answeredClarify.set(Number(tid), key);
+  indexTasks(); v5.render(true);
   try { await api(`/api/tasks/${tid}/clarify`, { option_index: idx, choice: o?.label || '', detail: o?.detail || '' }); await tick(); }
   catch (e) { waitingGuard.rollback(wg); if (answeredClarify.get(Number(tid)) === key) answeredClarify.delete(Number(tid)); await tick(); alert(e.message); }
 }
-function toggleLearn() { learnOpen = !learnOpen; viewSig = null; renderExtra(true); }
-function toggleLearnExclude(id) { learnExclude = learnExclude.includes(id) ? learnExclude.filter(x => x !== id) : [...learnExclude, id]; viewSig = null; renderExtra(true); }
-function setLearnFocus(v) { learnFocus = v; }
-let learnAi = { provider: '', model: '', effort: 'xhigh' }, accountList = [];
-function setLearnAi(k, v) { learnAi[k] = v; if (k === 'provider') learnAi.model = ''; viewSig = null; renderExtra(true); }
-async function switchTaskProvider(tid, prov) { try { const r = await api(`/api/tasks/${tid}/config`, { provider: prov, resume: true }); note(r.resumed ? 'Switched — resuming now' : 'Updated'); await tick(); } catch (e) { note(e.message); } }
-async function toggleIndexContinuous(on) { try { const cfg = await api('/api/index-life/config', { enabled: !!on }); kbHealth = { ...(kbHealth || {}), index_life: cfg }; viewSig = null; renderExtra(true); } catch (e) { alert(e.message); } }
-async function toggleDevMode() { try { const r = await api('/api/dev-mode', { enabled: !state.developer_mode }); state.developer_mode = !!r.enabled; viewSig = null; renderAiPicks(); if (view === 'devices') renderDevices(); } catch (e) { alert(e.message); } }
-async function startLearn(btn) { if (btn) btn.disabled = true; try { const p = learnAi.provider || accountList.find(a => a.default && a.signed_in)?.id || provider.value || ''; const s = await api('/api/sessions', { title: 'Index My Life', node: 'dashboard', provider: p, model: learnAi.model || '', effort: learnAi.effort || '', personal_audit: { exclude: learnExclude, mode: 'full', focus: learnFocus.trim(), continuous: kbHealth?.index_life?.enabled ?? true } }); learnOpen = false; learnFocus = ''; await tick(); go('chat', s.id); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
-function toggleAddCred() { addCredOpen = !addCredOpen; if (addCredOpen) vaultExpanded = true; viewSig = null; view === 'devices' ? renderDevices() : renderExtra(true); }
-function setCredQuery(q) { credQuery = q; viewSig = null; view === 'devices' ? renderDevices() : renderExtra(true); const el = $('#cred-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
-async function saveCred(btn) { const site = $('#cred-site')?.value.trim() || '', username = $('#cred-user')?.value.trim() || '', password = $('#cred-pass')?.value || ''; if (!site || !password) return; if (btn) btn.disabled = true; try { await api('/api/credentials', { site, username, password }); if ($('#cred-pass')) $('#cred-pass').value = ''; addCredOpen = false; creds = (await api('/api/credentials')).credentials || []; viewSig = null; view === 'devices' ? renderDevices() : renderExtra(); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
-async function delCred(btn, site, username) { await api('/api/credentials', { site, username }, 'DELETE').catch(e => alert(e.message)); creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; viewSig = null; view === 'devices' ? renderDevices() : renderExtra(); }
-async function delObj(btn, id) { if (!sure(btn)) return; await api(`/api/objects/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); }
-async function togglePin(tid, pinned) { if (!tid) return; try { await api(`/api/tasks/${tid}/pin`, { pinned: !!pinned }); note(pinned ? 'Pinned to Home' : 'Unpinned from Home'); await tick(); } catch (e) { note(e.message); } }
+async function switchTaskProvider(tid, prov) { try { await api(`/api/tasks/${tid}/config`, { provider: prov, resume: true }); await tick(); } catch (e) { note(e.message); } }
+async function toggleDevMode() { try { const r = await api('/api/dev-mode', { enabled: !state.developer_mode }); state.developer_mode = !!r.enabled; v5.render(true); } catch (e) { alert(e.message); } }
+function toggleAddCred() { addCredOpen = !addCredOpen; if (addCredOpen) vaultExpanded = true; v5.render(true); }
+function setCredQuery(q) { credQuery = q; v5.render(true); const el = $('#cred-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
+async function saveCred(btn) { const site = $('#cred-site')?.value.trim() || '', username = $('#cred-user')?.value.trim() || '', password = $('#cred-pass')?.value || ''; if (!site || !password) return; if (btn) btn.disabled = true; try { await api('/api/credentials', { site, username, password }); if ($('#cred-pass')) $('#cred-pass').value = ''; addCredOpen = false; creds = (await api('/api/credentials')).credentials || []; v5.render(true); } catch (e) { alert(e.message); if (btn) btn.disabled = false; } }
+async function delCred(btn, site, username) { await api('/api/credentials', { site, username }, 'DELETE').catch(e => alert(e.message)); creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; v5.render(true); }
+function setDataTab(t) { if (t === 'vault') { vaultExpanded = true; settingsTab = 'rules'; settingsSubView = null; window.__hiveV5SettingsTab?.(''); v5.openSettings(); v5.render(true); } }
+async function togglePin(tid, pinned) { if (!tid) return; try { await api(`/api/tasks/${tid}/pin`, { pinned: !!pinned }); await tick(); } catch (e) { note(e.message); } }
 async function renameSession(tid, cur = '') {
   if (!tid) return;
   const next = prompt('Rename session:', cur);
   if (next === null || !next.trim() || next.trim() === cur.trim()) return;
-  try { await api(`/api/tasks/${tid}/rename`, { title: next.trim() }); note('Session renamed'); await tick(); } catch (e) { note(e.message); }
+  try { await api(`/api/tasks/${tid}/rename`, { title: next.trim() }); await tick(); } catch (e) { note(e.message); }
 }
-async function pauseTask(tid = chat) { if (!tid) return; try { await api(`/api/tasks/${tid}/pause`, {}); note('Paused'); await tick(); } catch (e) { note(e.message); } }
-async function resumeTask(tid = chat) { if (!tid) return; try { await api(`/api/tasks/${tid}/resume`, {}); note('Resumed'); await tick(); } catch (e) { note(e.message); } }
-function paint(html) {
-  const el = document.activeElement, inside = $('#view').contains(el) && el.id;
-  if (html === viewSig || (inside && el.value)) return;
-  $('#view').innerHTML = viewSig = html;
-  if (inside) $(`#${inside}`)?.focus();
-}
-const isScheduled = (t, now = state.now || Date.now()) => isScheduledBase(t, PENDING, now);
-const fmtSchedule = (t, now = state.now || Date.now()) => fmtScheduleBase(t, now);
-function renderHome() { const ctx = { state, sessions, digestOpen, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, ago, plural, esc, api, openChat, tick, note }; paint(homePageHtml(ctx)); }
-const newAgent = folder => go('agents').then(() => { syncComposer(true); $(folder ? '#s-folder' : '#prompt').focus(); });
-const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');
-const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
-async function endTasks(btn, tasks, outcome) {
-  btn.disabled = true; note('');
-  try { for (const t of tasks) await api(`/api/tasks/${t.id}/end`, {done:true, manual:true, outcome}); }
+async function pauseTask(tid) { if (!tid) return; try { await api(`/api/tasks/${tid}/pause`, {}); await tick(); } catch (e) { note(e.message); } }
+async function resumeTask(tid) { if (!tid) return; try { await api(`/api/tasks/${tid}/resume`, {}); await tick(); } catch (e) { note(e.message); } }
+async function markDone(btn, id) {
+  if (btn) btn.disabled = true;
+  try { await api(`/api/tasks/${id}/end`, { done: true, manual: true, outcome: 'Completed from Hive' }); }
   catch (e) { note(e.message); }
-  finally { await tick(); btn.disabled = false; if (btn.type === 'checkbox') btn.checked = btn.defaultChecked; }
+  finally { await tick(); if (btn) btn.disabled = false; }
 }
-let subRailOpen = true, subRailTab = 'tasks', webReplyOpen = false;
-let openPanelTaskId = 0;
-const pinnedVisibleReplies = new Set();
-const taskOutcomes = new Map(), taskOutcomeLoading = new Set(), taskOutcomeErrors = new Set(), viewedOutcomeRev = new Map();
-const keepUnreadTasks = new Set();
-function toggleSubRail(open) { subRailOpen = open; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
-function setSubRailTab(tab) { if (tab !== 'tasks') { if (openPanelTaskId) viewedOutcomeRev.delete(openPanelTaskId); openPanelTaskId = 0; } subRailTab = tab; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
-function toggleWebReply(open) { webReplyOpen = typeof open === 'boolean' ? open : !webReplyOpen; $('#scroll')?.classList.toggle('ws-reply-open', webReplyOpen); renderTop(); renderObjectiveDash(); }
+const taskOutcomes = new Map(), taskOutcomeLoading = new Set(), taskOutcomeErrors = new Set(), viewedOutcomeRev = new Map(), keepUnreadTasks = new Set();
 function taskOutcomeFreshnessTs(t, sessSubs = []) {
   if (!t) return 0;
   const sub = activeBackingSubagent(t, { allTasks: state.tasks || [], subagents: sessSubs, projects: state.projects || [] });
@@ -660,123 +346,55 @@ function fetchPanelTaskOutcome(id, force = false, retryCount = 0) {
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : 0;
   return api(`/api/tasks/${num}/outcome`, undefined, 'GET', { idempotent: true, signal: ctrl?.signal }).then(r => {
     clearTimeout(timer); taskOutcomeLoading.delete(num); taskOutcomes.set(num, r);
-    if (openPanelTaskId === num) { syncViewedOutcomeRev(viewedOutcomeRev, num, r, byId.get(num)?.updated); renderObjectiveDash(); } if (v5?.isActive()) v5.render(true);
+    v5.render(true);
     return r;
   }).catch(() => {
     clearTimeout(timer); taskOutcomeLoading.delete(num);
     if (retryCount < 1) return void setTimeout(() => fetchPanelTaskOutcome(num, true, retryCount + 1), 1200);
-    taskOutcomeErrors.add(num); if (openPanelTaskId === num) renderObjectiveDash(); if (v5?.isActive()) v5.render(true);
+    taskOutcomeErrors.add(num); v5.render(true);
     return null;
   });
 }
-let taskRailFilter = 'all', replyTargets = [];
 const readAloud = createReadAloudController({
-  api, getChat: () => chat, getTask: id => byId.get(id), getOutcome: id => taskOutcomes.get(id), getTtsStatus,
+  api, getChat: () => v5?.getTaskId?.() || 0, getTask: id => byId.get(id), getOutcome: id => taskOutcomes.get(id), getTtsStatus,
   onNeedDownload: opts => showTtsDownloadPrompt({ ...opts, esc }),
-  onStateChange: (on, lbl) => {
-    ttsSpeaking = on;
-    const sb = $('#top-tts-stop'); if (sb) { sb.hidden = !on; sb.title = lbl ? `Stop reading “${lbl}” (Esc)` : 'Stop reading aloud (Esc)'; }
-    if (view === 'chat' && pane() === 'dashboard' && openPanelTaskId) renderObjectiveDash();
-    if (view === 'devices') { viewSig = null; renderDevices(); }
-  },
-  note: m => note(m),
+  onStateChange: on => { ttsSpeaking = on; v5.render(true); },
+  note,
 });
-function renderQueuedBanner() {
-  const b = $('#queued-banner'); if (!b) return;
-  b.hidden = !chat || !queuedMessages.length;
-  b.innerHTML = b.hidden ? '' : queuedStripHtml(queuedMessages, esc);
-}
-async function cancelQueuedMsg(mid) {
-  if (!chat) return;
-  try { const r = await api(`/api/tasks/${chat}/queue/${mid}`, undefined, 'DELETE'); queuedMessages = r.queued_messages || []; renderQueuedBanner(); }
-  catch (e) { note(e.message); }
-}
-async function sendQueuedMsgNow(mid) {
-  if (!chat) return;
-  try { const r = await api(`/api/tasks/${chat}/queue/${mid}/send`, {}); queuedMessages = r.queued_messages || []; renderQueuedBanner(); await tick(); if (v5?.isActive()) v5.render(true); }
-  catch (e) { note(e.message); }
-}
-window.__hiveOpenThreads = new Set();
-window.toggleTaskThread = r => { const k = Number(r) || 0; if (!k) return; window.__hiveOpenThreads.has(k) ? window.__hiveOpenThreads.delete(k) : window.__hiveOpenThreads.add(k); renderSubRail(); };
-function renderReplyBanner() { const b = $('#reply-banner'); if (!b) return; b.hidden = !replyTargets.length; b.innerHTML = replyBannerHtml(replyTargets, esc); }
-function removeReplyTarget(id) { replyTargets = replyTargets.filter(x => x.id !== Number(id)); renderReplyBanner(); renderObjectiveDash(); }
-function clearReplyTarget() { replyTargets = []; renderReplyBanner(); renderObjectiveDash(); }
-Object.assign(window, { removeReplyTarget, clearReplyTarget });
-const setTaskRailFilter = f => { taskRailFilter = f === 'unread' ? 'unread' : 'all'; renderSubRail(); };
-const readLastPanelTasks = () => { try { return JSON.parse(localStorage.getItem('hive.last_panel_task') || '{}') || {}; } catch { return {}; } };
-const saveLastPanelTask = (s, t) => { if (!s || !t) return; const m = readLastPanelTasks(); m[String(s)] = Number(t); try { localStorage.setItem('hive.last_panel_task', JSON.stringify(m)); } catch {} };
-function openPanelTask(id) {
-  const num = Number(id) || 0, prevId = openPanelTaskId;
-  if (prevId && prevId !== num) { viewedOutcomeRev.delete(prevId); const prev = byId.get(prevId); if (shouldAutoMarkReadOnLeave(prev, keepUnreadTasks)) setPanelTaskReviewed(prevId, true); }
-  openPanelTaskId = num; openSub = null;
-  if (num) {
-    keepUnreadTasks.delete(num); saveLastPanelTask(chat, num); if (pane() === 'chat') panes[chat] = 'dashboard'; if (window.innerWidth <= 960) subRailOpen = false;
-    const item = byId.get(num); if (item && isPanelTaskUnread(item)) setPanelTaskReviewed(num, true);
-    fetchPanelTaskOutcome(num);
-  }
-  renderTop(); renderSubRail(); renderObjectiveDash();
-}
-function selectOutcomeRev(id, rev) { const num = Number(id) || 0; if (!num) return; viewedOutcomeRev.set(num, rev === 'all' ? { rev: 0, showAll: true } : { rev: Number(rev) || 0, showAll: false }); if (v5?.isActive()) v5.render(true); else renderObjectiveDash(); }
-function followUpPanelTask(id) {
-  if (v5?.isActive()) return v5.followUpTask(id);
-  const item = byId.get(Number(id)); if (!item) return;
-  const num = Number(item.id), title = item.title || 'Task', tag = `> Follow up on “${title}”`, box = $('#prompt');
-  const exists = replyTargets.some(x => x.id === num) || Boolean(box?.value.includes(tag));
-  replyTargets = exists ? replyTargets.filter(x => x.id !== num) : [...replyTargets, { id: num, title }];
-  if (box) { box.value = exists ? box.value.replace(tag + '\n\n', '').replace(tag + ' ', '').replace(tag, '').trimStart() : (box.value.trim() ? `${box.value.trimEnd()}\n${tag} ` : `${tag} `); saveDraft(draftKey(), box.value); grow(); if (!exists) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); } }
-  renderObjectiveDash();
-}
-Object.assign(window, { followUpPanelTask, readUnreadAloud: () => readAloud.readUnread(), speakTaskOutcome: id => readAloud.speakTask(id), stopReadAloud: () => readAloud.stop(), testReadAloud: () => readAloud.speakText('Hive Read Aloud is ready. Press Stop or Escape anytime.', 'Voice test'), installTtsModel, cancelQueuedMsg, sendQueuedMsgNow });
+function selectOutcomeRev(id, rev) { const num = Number(id) || 0; if (!num) return; viewedOutcomeRev.set(num, rev === 'all' ? { rev: 0, showAll: true } : { rev: Number(rev) || 0, showAll: false }); v5.render(true); }
+Object.assign(window, { followUpPanelTask: id => v5.followUpTask(id), readUnreadAloud: () => readAloud.readUnread(), speakTaskOutcome: id => readAloud.speakTask(id), stopReadAloud: () => readAloud.stop(), testReadAloud: () => readAloud.speakText('Hive Read Aloud is ready. Press Stop or Escape anytime.', 'Voice test'), installTtsModel });
 window.applyTaskSetting = async (k, v, extra, tid) => { try { const r = await api('/api/settings/apply', { key: k, value: v, ...(extra ? { extra } : {}) }); if (settingsCatalog) loadSettingsCatalog(); if (r?.summary) note(r.summary); await tick(); if (tid) fetchPanelTaskOutcome(tid, true); } catch (e) { note(e.message); } };
-window.removeTaskRecalled = async (kind, id, tid) => { if (!id) return; try { if (kind === 'memory') await api('/api/memory', { action: 'archive', id, reason: 'Removed inline from Task Workspace' }); else await api(`/api/rules/${id}`, undefined, 'DELETE'); note(kind === 'memory' ? 'Removed context item' : 'Removed rule'); await tick(); if (tid) fetchPanelTaskOutcome(tid, true); } catch (e) { note(e.message); } };
-const closePanelTask = () => { if (openPanelTaskId) viewedOutcomeRev.delete(openPanelTaskId); openPanelTaskId = 0; renderTop(); renderSubRail(); renderObjectiveDash(); };
+window.removeTaskRecalled = async (kind, id, tid) => { if (!id) return; try { if (kind === 'memory') await api('/api/memory', { action: 'archive', id, reason: 'Removed inline from Task Workspace' }); else await api(`/api/rules/${id}`, undefined, 'DELETE'); await tick(); if (tid) fetchPanelTaskOutcome(tid, true); } catch (e) { note(e.message); } };
 function toggleKeepUnreadTask(id) { const num = Number(id), item = byId.get(num); if (!item) return; if (isPanelTaskUnread(item)) { keepUnreadTasks.delete(num); setPanelTaskReviewed(num, true); } else { keepUnreadTasks.add(num); setPanelTaskReviewed(num, false); } }
-const openHiveTarget = target => resolveHiveTarget(target, { go, openOrchestrator, toggleLearn, openSingleKbDialog, openFileViewer, openBrowserUrl: u => { if (v5?.isActive() && v5.openBrowserUrl) v5.openBrowserUrl(u); else open(u, '_blank', 'noopener'); }, setSettingsTab: t => { settingsTab = t; }, setVaultExpanded: v => { vaultExpanded = v; }, setKbTab: tab => { kbSubTab = tab; dataTab = 'kb_view'; viewSig = null; } });
+const openHiveTarget = target => resolveHiveTarget(target, {
+  go: (v, id) => {
+    if (v === 'apps') return void v5.openRoute('addons');
+    if (v === 'devices') return void v5.openSettings();
+    if (v === 'knowledge') { window.__hiveV5SettingsTab?.('knowledge'); return void v5.openSettings(); }
+    if (v === 'chat' && id) return void v5.openTask(id);
+    v5.openRoute('home');
+  },
+  openSettingsSubView, openFileViewer,
+  openBrowserUrl: u => v5.openBrowserUrl ? v5.openBrowserUrl(u) : open(u, '_blank', 'noopener'),
+  setSettingsTab: t => { settingsSubView = null; window.__hiveV5SettingsTab?.(''); settingsTab = t || 'general'; },
+  setVaultExpanded: v => { vaultExpanded = !!v; },
+});
 async function setPanelTaskReviewed(id, reviewed) {
-  const num = Number(id), item = byId.get(num), wasUnread = Boolean(item && item.status === 'done' && item.assignee !== 'owner' && !item.is_subagent && isPanelTaskUnread(item));
+  const num = Number(id), item = byId.get(num), wasUnread = Boolean(item && item.status === 'done' && !item.is_subagent && isPanelTaskUnread(item));
   const wall = Date.now(), tok = item ? (reviewed ? readGuard.markRead(item, wall, state.now || 0) : readGuard.markUnread(item, wall, state.projects)) : 0;
-  if (item && item.status === 'done' && item.assignee !== 'owner' && !item.is_subagent) {
+  if (item && item.status === 'done' && !item.is_subagent) {
     const delta = reviewed ? (wasUnread ? -1 : 0) : (!wasUnread ? 1 : 0);
     if (delta) { const pm = findProjectMeta(item.project, state.projects); if (pm && typeof pm.unread_done_count === 'number') pm.unread_done_count = Math.max(0, pm.unread_done_count + delta); }
   }
-  renderSubRail(); if (v5?.isActive()) v5.render(true); else if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash();
+  v5.render(true);
   try {
     const res = await api(`/api/tasks/${num}/review`, { reviewed: !!reviewed }, 'POST', { idempotent: true });
     if (reviewed && res?.reviewed_at) { readGuard.confirmRead(num, res.reviewed_at, tok); const cur = byId.get(num); if (cur && cur.reviewed_at > 0) cur.reviewed_at = Math.max(cur.reviewed_at, Number(res.reviewed_at)); }
   } catch (e) { readGuard.clear(num, tok); note(e.message); await tick(); }
 }
-function renderSubRail() {
-  const rail = $('#sub-rail'), reopen = $('#sub-rail-reopen'), t = task(), rawTasks = t ? panelTasksFor(t) : [];
-  const pTasks = sortPanelTasks(rawTasks);
-  const show = view === 'chat' && !!chat && (subagents.length > 0 || pTasks.length > 0);
-  if (!show) { rail.hidden = true; reopen.hidden = true; return; }
-  const focusMode = false, railSrc = pTasks, unreadTasks = railSrc.filter(isPanelTaskUnread), activeTasks = railSrc.filter(x => !['done', 'dropped', 'needs'].includes(x.status));
-  const both = pTasks.length > 0 && subagents.length > 0, activeTab = !pTasks.length ? 'subagents' : (!subagents.length ? 'tasks' : subRailTab);
-  const title = both ? 'Tasks & Subagents' : (pTasks.length ? 'Tasks' : 'Subagents'), taskBadge = (unreadTasks.length + activeTasks.length) || railSrc.length, badgeCnt = pTasks.length ? taskBadge : subagents.length;
-  if (!subRailOpen) { rail.hidden = true; reopen.hidden = false; reopen.innerHTML = `${title} <span class="count">${badgeCnt}</span>`; return; }
-  if (openPanelTaskId && !pTasks.some(x => Number(x.id) === openPanelTaskId)) openPanelTaskId = 0;
-  reopen.hidden = true; rail.hidden = false; rail.classList.toggle('hist', !!openSub);
-  rail.innerHTML = subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, title, taskBadge, badgeCnt, unreadTasks, activeTasks, openPanelTaskId, taskFilter: taskRailFilter, focusMode, pt: task(), stepInfo, now: state.now || Date.now(), ago, esc });
-  if (openSub && !openSub.loading) { const sb = $('#sub-rail-body'); if (sb) sb.scrollTop = sb.scrollHeight; }
-}
-function isRedundantLive(live, latest) {
-  const l = String(live || '').trim(), r = String(latest || '').trim();
-  if (!l || !r) return false;
-  if (l === r) return true;
-  const stem = l.replace(/(?:…|\.\.\.)$/, '').trim();
-  return stem.length >= 20 && r.startsWith(stem);
-}
 function quoteIntoPrompt(snippet) {
-  const clean = String(snippet || '').trim(); if (!clean) return;
-  if (v5?.isActive() && v5.quoteText?.(clean)) { hideSelReply(); return; }
-  const box = $('#prompt'); if (!box) return;
-  const quoted = clean.split('\n').map(line => line ? `> ${line}` : '>').join('\n');
-  const cur = box.value;
-  box.value = cur.trim() ? `${cur.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`;
-  box.dispatchEvent(new Event('input'));
-  box.focus();
-  box.setSelectionRange(box.value.length, box.value.length);
-  box.scrollTop = box.scrollHeight;
+  const txt = String(snippet || '').trim(); if (!txt) return;
+  v5.quoteText?.(txt);
   hideSelReply();
 }
 function hideSelReply() { const b = $('#sel-reply'); if (b) b.style.display = 'none'; }
@@ -790,14 +408,8 @@ function showSelReplyAt(rect, onCommit) {
 }
 function pickElementIntoPrompt(picked) {
   if (!picked || typeof picked !== 'object') return;
-  if (v5?.isActive() && v5.pickElement?.(picked)) { hideSelReply(); return; }
-  const label = String(picked.label || picked.chip || picked.tag || 'element').trim();
-  const src = String(picked.src || '').trim();
-  const txt = String(picked.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-  const ref = (picked.kind === 'image' || src)
-    ? `[Selected image: \`${label}\`${src ? ` (${src})` : ''}]${txt && txt !== label ? ` "${txt}"` : ''}`
-    : `[Selected element: \`${picked.selector || picked.tag || label}\`]${txt ? ` "${txt}"` : ''}`;
-  quoteIntoPrompt(ref);
+  v5.pickElement?.(picked);
+  hideSelReply();
 }
 function describeOutcomeElement(el) {
   if (!el || el.nodeType !== 1) return null;
@@ -860,7 +472,7 @@ document.addEventListener('pointermove', e => {
 document.addEventListener('click', e => {
   if (!outcomeSelectOn && !e.altKey) return;
   const raw = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
-  if (!raw || raw.closest?.('.task-ws-meta, [data-comment-el], #sel-reply, #v5-session-composer, .v5-composer-dock, #bar, #ask') || raw.tagName === 'IFRAME') return;
+  if (!raw || raw.closest?.('.task-ws-meta, [data-comment-el], #sel-reply, #v5-session-composer, .v5-composer-dock') || raw.tagName === 'IFRAME') return;
   if (!raw.closest?.('.task-ws')) return;
   const target = raw.closest?.('[data-outcome-el], .ev-shot-wrap, pre, table, svg, .md-math-block, .ctrl-card, .diff-card, p, li, h1, h2, h3, blockquote') || raw;
   e.preventDefault(); e.stopImmediatePropagation();
@@ -868,7 +480,7 @@ document.addEventListener('click', e => {
   setOutcomeSelect(false);
   if (info) pickElementIntoPrompt(info);
 }, true);
-const QUOTE_SCOPE = '#view .msg, #view .md-rich, #view .task-ws, #view .live-progress, #view .reply-preview, #v5-task-canvas, #v5-root .v5-task-ov-body, #v5-root .v5-overlay, #v5-root .v5-outcome, #v5-root .rich-md, #v5-root .msg, #v5-root .md-rich, #v5-root .task-ws, #v5-root .task-ws-body, #v5-root .live-progress, #v5-root .reply-preview, #v5-root .v5-tl-body';
+const QUOTE_SCOPE = '#v5-task-canvas, #v5-root .v5-task-ov-body, #v5-root .v5-overlay, #v5-root .v5-outcome, #v5-root .rich-md, #v5-root .msg, #v5-root .md-rich, #v5-root .task-ws, #v5-root .task-ws-body, #v5-root .live-progress, #v5-root .reply-preview, #v5-root .v5-tl-body';
 const getQuotableSelection = () => {
   const sel = window.getSelection?.(); if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
   const text = sel.toString().trim(); if (!text) return null;
@@ -885,313 +497,57 @@ document.addEventListener('selectionchange', () => {
   if (!rect || (!rect.width && !rect.height)) { b.style.display = 'none'; return; }
   showSelReplyAt(rect, () => { quoteIntoPrompt(q.text); q.sel.removeAllRanges(); });
 });
-let webPointOn = false;
-function setWebPointBtn(on) {
-  webPointOn = !!on;
-  const btn = $('#ws-point'); if (!btn) return;
-  btn.classList.toggle('primary', webPointOn);
-  btn.textContent = webPointOn ? '⌖ Stop selecting' : '⌖ Select element';
-}
-function toggleWebPoint(force) {
-  const next = typeof force === 'boolean' ? force : !webPointOn;
-  setWebPointBtn(next);
-  try { $('#dash')?.contentWindow?.postMessage({ type: 'hive:point', on: next }, '*'); } catch {}
-}
-function renderObjectiveDash() {
-  const t = task();
-  if (!t) { renderSubRail(); return paint('<div class="ws-skel" aria-busy="true" aria-label="Loading workspace"><div class="ws-skel-head"></div><div class="ws-skel-card"></div></div>'); }
-  const pTasks = sortPanelTasks(panelTasksFor(t));
-  if (!openPanelTaskId && pTasks.length && !hasCanvas(t)) {
-    const saved = Number(readLastPanelTasks()[String(chat)] || 0);
-    openPanelTaskId = pTasks.some(x => Number(x.id) === saved) ? saved : Number(pTasks[0].id);
-    saveLastPanelTask(chat, openPanelTaskId);
-    const autoItem = byId.get(openPanelTaskId); if (autoItem && isPanelTaskUnread(autoItem)) setPanelTaskReviewed(openPanelTaskId, true);
-    renderTop();
-  }
-  renderSubRail();
-  const decT = activeDecision(), decChoice = currentChoice(decT), decIdx = decChoice?.index ?? null;
-  const inspected = openPanelTaskId ? pTasks.find(x => Number(x.id) === openPanelTaskId) : null;
-  if (inspected) {
-    $('#scroll')?.classList.add('ws-reply-open');
-    const iid = Number(inspected.id), det = taskOutcomes.get(iid), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, inspected.updated);
-    if ((!det || (taskOutcomeFreshnessTs(inspected) > Math.max(Number(det.updated || 0), Number(det.active_subagent?.updated || 0)))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid, Boolean(det));
-    return paint(decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected, det, pTasks, replyTargets, ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision: decT && Number(decT.id) === iid ? decT : null, selectedOptionIndex: decIdx, revView }), inspected, pTasks, esc));
-  }
-  if (!webReplyOpen) $('#scroll')?.classList.remove('ws-reply-open');
-  const { replies } = sessionContent(t, rows);
-  const { visible, earlier } = splitWorkspaceReplies(rows, replies, Number(t.checked_log_id) || 0, pinnedVisibleReplies);
-  for (const r of visible) { if (Number(r.id) > 0) pinnedVisibleReplies.add(Number(r.id)); }
-  const fallback = [t.status === 'done' && t.outcome, t.progress, t.outcome, t.quote].find(x => x && x !== t.need && x !== t.why);
-  const latest = replies[0]?.text || fallback || '';
-  const live = t.status === 'working' && t.last_log_who === 'progress' ? t.progress : '';
-  const article = text => `<article class="msg">${renderRichOutcomeHtml(text, esc)}</article>`;
-  const rBtn = $('#ws-reply-btn'), rPrev = $('#ws-reply-prev');
-  if (hasCanvas(t)) {
-    if (rBtn) rBtn.hidden = !latest;
-    if (rPrev) { rPrev.hidden = !latest; rPrev.textContent = latest.replace(/[*#`\n]+/g, ' ').trim().slice(0, 140); }
-  } else {
-    webReplyOpen = false;
-    $('#scroll')?.classList.remove('ws-reply-open');
-  }
-  let body = visible.length ? visible.map(r => article(r.text)).join('') : (latest ? article(latest) : '');
-  if (earlier.length || older) {
-    body += `<details id="earlier"><summary>Earlier replies${earlier.length ? ` (${earlier.length})` : ''}</summary>${earlier.map(r => article(r.text)).join('')}
-      ${older ? '<button class="btn" onclick="loadOlder(true)">Load earlier replies</button>' : ''}</details>`;
-  }
-  const inlineReplyDec = decT && (!hasCanvas(t) || webReplyOpen) ? inlineDecisionCardHtml(decT, decIdx, esc) : '';
-  if (hasCanvas(t) && webReplyOpen) body = `<div style="margin-bottom:14px"><button type="button" class="btn" onclick="toggleWebReply(false)">‹ Back to Workspace</button></div>${body}`;
-  else if (!body && !hasCanvas(t) && !t.workspace_decision && !inlineReplyDec) body = `<div class="empty">${t.status === 'working' ? 'Waiting for a reply…' : esc(sessionTitle(t))}</div>`;
-  const expanded = [...document.querySelectorAll('#view details[open]')].map(el => el.id).filter(Boolean);
-  const showLive = live && (hasCanvas(t) || !isRedundantLive(live, latest));
-  const liveHtml = showLive ? `<div class="live-row"><i class="dot"></i><div class="live-progress">${esc(live)}</div></div>` : '';
-  paint(body + inlineReplyDec + liveHtml);
-  for (const id of expanded) { const el = document.getElementById(id); if (el) el.open = true; }
-}
-function setAppsTab(t) { appsTab = t; viewSig = null; renderApps(); }
-function renderApps() {
-  if (market === undefined) findMarket('');
-  paint(appsPageHtml({ state, appsTab, market, marketQuery, ruleTab, scopeName, esc }));
-}
-let market, marketQuery = '', marketTimer = 0;
-const marketHtml = () => marketCardsHtml(market, state.apps || [], esc);
-const openAddonDetail = slug => showAddonDetailDialog(slug, market, state.apps || [], esc);
-function findMarket(q) {
-  clearTimeout(marketTimer); marketQuery = q; market ??= null;
-  marketTimer = setTimeout(async () => {
-    market = await api(`/api/addons/marketplace?q=${encodeURIComponent(q)}`).then(r => r.addons, () => []);
-    if ($('#market')) $('#market').innerHTML = marketHtml();
-  }, market ? 250 : 0);
-}
-async function installAddon(btn) {
-  btn.disabled = true; btn.textContent = 'Installing…';
-  await api('/api/addons/install', { slug: btn.dataset.slug }).then(tick, e => alert(e.message));
-  if ($('#market')) $('#market').innerHTML = marketHtml();
-}
-async function tweakApp(btn, slug) {
-  btn.disabled = true;
-  await api(`/api/apps/${slug}/tweak`, {}).then(async s => { await tick(); go('chat', s.id); }, e => { alert(e.message); btn.disabled = false; });
-}
-function loadDash() {
-  const t = task(); if (!t) return;
-  const hasWs = hasCanvas(t);
-  if (!hasWs) { dashAt = ''; return; }
-  const sig = `v:${t.id}:${t.view_rev || 1}:${t.status === 'needs' ? 1 : 0}`;
-  if (sig === dashAt) return;
-  const prev = $('#dash');
-  const sameTask = dashAt.startsWith(`v:${t.id}:`);
-  dashAt = sig;
-  const targetId = chat;
-  flushPendingViewState(api, targetId).finally(() => {
-    if (dashAt !== sig || chat !== targetId) return;
-    const cur = $('#dash'); if (!cur) return;
-    const frame = cur.cloneNode(false);
-    if (!sameTask) frame.classList.remove('ready'); else frame.classList.add('ready');
-    const show = () => frame.classList.add('ready');
-    frame.onload = show;
-    setTimeout(show, 350);
-    frame.src = `/api/tasks/${targetId}/view?composer=1`;
-    cur.replaceWith(frame);
-  });
-}
 addEventListener('message', e => {
   const type = String(e.data?.type || '').replace(/^hive:/, ''), body = e.data?.body;
-  if (!['action', 'state', 'openNative', 'draft', 'pointPick', 'pointMode', 'selection', 'quote', 'applySetting'].includes(type)) return;
-  const srcFrame = [...document.querySelectorAll('iframe.outcome-frame, #dash')].find(f => f.contentWindow === e.source) || null;
+  if (!['openNative', 'pointPick', 'pointMode', 'selection', 'quote', 'applySetting'].includes(type)) return;
+  const srcFrame = [...document.querySelectorAll('iframe.outcome-frame, iframe.kb-inline-frame')].find(f => f.contentWindow === e.source) || null;
   if (type === 'selection' && srcFrame) {
     const txt = String(body?.text || '').trim(), r = body?.rect;
     if (!txt || !r || (!r.width && !r.height)) { hideSelReply(); return; }
     const fr = srcFrame.getBoundingClientRect();
     const mapped = { left: fr.left + Number(r.left || 0), top: fr.top + Number(r.top || 0), width: Number(r.width || 0), height: Number(r.height || 0), bottom: fr.top + Number(r.top || 0) + Number(r.height || 0) };
     if (mapped.bottom < fr.top || mapped.top > fr.bottom) { hideSelReply(); return; }
-    showSelReplyAt(mapped, () => {
-      quoteIntoPrompt(txt);
-      try { srcFrame.contentWindow?.postMessage({ type: 'hive:clearSelection' }, '*'); } catch {}
-    });
+    showSelReplyAt(mapped, () => { quoteIntoPrompt(txt); try { srcFrame.contentWindow?.postMessage({ type: 'hive:clearSelection' }, '*'); } catch {} });
     return;
   }
-  if (type === 'quote' && srcFrame) {
-    const txt = String(body?.text || '').trim();
-    if (txt) quoteIntoPrompt(txt);
-    return;
-  }
-  if (type === 'pointMode' && srcFrame) {
-    if (!body?.active && outcomeSelectOn) setOutcomeSelect(false);
-    return;
-  }
-  if (type === 'applySetting' && body?.key) return void applyTaskSetting(body.key, body.value, body.extra || null, openPanelTaskId || chat);
+  if (type === 'quote' && srcFrame) { const txt = String(body?.text || '').trim(); if (txt) quoteIntoPrompt(txt); return; }
+  if (type === 'pointMode' && srcFrame) { if (!body?.active && outcomeSelectOn) setOutcomeSelect(false); return; }
+  if (type === 'applySetting' && body?.key) return void window.applyTaskSetting(body.key, body.value, body.extra || null, v5.getTaskId());
   if (type === 'pointPick' && srcFrame) {
-    if (srcFrame.id === 'dash') setWebPointBtn(false);
     if (outcomeSelectOn) setOutcomeSelect(false);
-    const kind = String(body?.kind || (body?.src ? 'image' : 'element'));
-    const label = String(body?.label || body?.selector || body?.tag || 'Element').trim();
-    const tag = String(body?.tag || '').toLowerCase();
-    const src = String(body?.src || '').trim();
-    const selector = String(body?.selector || tag || 'element');
-    const text = String(body?.text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const kind = String(body?.kind || (body?.src ? 'image' : 'element')), label = String(body?.label || body?.selector || body?.tag || 'Element').trim(), tag = String(body?.tag || '').toLowerCase(), src = String(body?.src || '').trim(), selector = String(body?.selector || tag || 'element'), text = String(body?.text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
     const chip = kind === 'image' ? `Image: ${label.slice(0, 26)}` : (kind === 'chart' ? 'Chart' : (kind === 'table' ? 'Table' : (kind === 'code' ? 'Code block' : (label ? label.slice(0, 28) : `<${tag || 'element'}>`))));
     return void pickElementIntoPrompt({ kind, tag, label, chip, selector, text, ...(src ? { src } : {}) });
   }
-  if (type === 'draft' && body?.key) return void saveDraft(body.key, body.text || '');
   if (type === 'openNative' && body?.target) return void openHiveTarget(body.target);
-  const kf = $('#kb-frame');
-  if (kf && e.source === kf.contentWindow) {
-    if (type !== 'action') return;
-    if (body?.state?.tab) kbSubTab = body.state.tab;
-    api('/api/knowledge/action', body || {}).then(r => { if (r?.task_id) tick().then(() => go('chat', r.task_id)); else if (body?.silent) tick(); else { kf.src = `/api/knowledge/view?tab=${encodeURIComponent(body?.state?.tab || kbSubTab || 'overview')}&v=${Date.now()}`; tick(); } }).catch(err => note(err.message));
-    return;
-  }
-  if (e.source !== $('#dash').contentWindow || !chat) return;
-  if (type === 'state') {
-    queuePendingViewState(chat, body || {});
-    flushPendingViewState(api, chat);
-    return;
-  }
-  const t = task(), isCatchupEmbed = t && !t.has_view && type === 'action';
-  const ep = isCatchupEmbed ? `/api/tasks/${chat}/catchup/action` : `/api/tasks/${chat}/action`;
-  api(ep, body || {}).then(() => { if (isCatchupEmbed) { dashAt = ''; tick(); } }).catch(err => note(err.message));
 });
-function setPane(p) { gen++; if (p === 'tasks') { panes[chat] = 'dashboard'; const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), last = Number(readLastPanelTasks()[String(chat)] || 0), pick = list.find(x => Number(x.id) === last) || list[0]; if (pick) { openPanelTask(pick.id); return; } } else { if (p === 'dashboard') { if (openPanelTaskId) viewedOutcomeRev.delete(openPanelTaskId); openPanelTaskId = 0; } panes[chat] = p; } viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); renderSubRail(); refresh(true); }
-async function refresh(stick) { if (v5?.isActive()) return v5.sync();
-  const g = gen;
-  if (view === 'chat') {
-    if (pane() === 'dashboard') {
-      if (!chat) return renderHome();
-      renderObjectiveDash();
-      loadDash();
-      return loadChat(false);
-    }
-    return loadChat(stick);
-  }
-  if (view === 'agents') return renderHome();
-  if (view === 'apps') return renderApps();
-  if (view === 'devices' || view === 'accounts') { loadSettingsCatalog(); if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; viewSig = null; if (view === 'devices') renderDevices(); }).catch(() => {}); return renderDevices(); }
-  if (view === 'screen') { if (viewSig === null) $('#view').innerHTML = viewSig = '<img alt="">'; const img = $('#view img'); if (img) img.src = `/api/vm/screen?t=${Date.now()}`; return; }
-  try { const [got, hlth] = await Promise.all([api(view === 'rules' ? '/api/rules' : '/api/memory'), api('/api/knowledge/health').catch(() => kbHealth)]); if (view === 'knowledge') creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; if (g === gen) { extra = got; kbHealth = hlth; renderExtra(); } }
-  catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
-}
-async function addRule() { const text = $('#rule').value.trim(), check_cmd = $('#rule-check')?.value.trim() || ''; if (!text) return $('#rule').focus(); try { await api('/api/rules', { text, quote: text, scope: rulesScope || '', check_cmd }); $('#rule').value = ''; if ($('#rule-check')) $('#rule-check').value = ''; rulesAddOpen = false; viewSig = null; await refresh(); } catch (e) { alert(e.message); } }
-const sure = btn => { if (btn.classList.contains('sure')) return true; btn.classList.add('sure'); btn.textContent = 'Delete'; setTimeout(() => { btn.classList.remove('sure'); btn.textContent = '✕'; }, 3000); return false; };
-async function delRule(btn, id) { if (!sure(btn)) return; await api(`/api/rules/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); viewSig = null; refresh(); }
-function copyText(btn, text) { if (!text) return; const span = btn.querySelector('span') || btn, prev = span.textContent; navigator.clipboard?.writeText(text).then(() => { span.textContent = prev === 'Copy' ? 'Copied' : `Copied ${prev}`; setTimeout(() => { if (span.isConnected) span.textContent = prev; }, 1200); }).catch(() => {}); }
-async function overrideRule(btn, id) {
-  if (btn) btn.disabled = true;
-  try { const res = await api(`/api/rules/${id}/override`, {}), item = Array.isArray(extra) && extra.find(x => x.id === id); if (item) { if (res.overrides !== undefined) item.overrides = res.overrides; if (res.noisy !== undefined) item.noisy = res.noisy; } viewSig = null; await refresh(); }
-  catch (e) { alert(e.message); } finally { if (btn && btn.isConnected) btn.disabled = false; }
-}
-async function openSubagentHistory(i) {
-  if (v5?.isActive()) return v5.openSubagent(i);
-  const s = subagents[i]; if (!s) return; if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id); if (!chat) return;
-  subRailOpen = true; openSub = { id: s.id, name: s.name || 'Subagent', loading: true, rows: [] }; renderSubRail();
-  try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(s.id)}`); if (openSub?.id === s.id) { openSub.loading = false; openSub.name = r?.subagent?.name || openSub.name; openSub.rows = normSubRows(r, s); renderSubRail(); } }
-  catch (e) { note(e.message); openSub = null; renderSubRail(); }
-}
-function closeSubHistory() { openSub = null; renderSubRail(); }
-async function refreshSubHistory() { if (!openSub || !chat) return; const id = openSub.id, s = subagents.find(x => x.id === id); try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(id)}`); if (openSub?.id === id) { openSub.loading = false; if (s?.name) openSub.name = s.name; openSub.rows = normSubRows(r, s); renderSubRail(); } } catch {} }
-async function delApp(btn, slug) { await api(`/api/apps/${slug}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); }
-async function importApp(input) { const file = input.files[0]; input.value = ''; if (!file) return; let bundle; try { bundle = JSON.parse(await file.text()); } catch { return alert('That file is not a .hive-addon.json add-on.'); } await api('/api/apps/import', bundle).then(tick, e => alert(e.message)); }
-function copyLink(btn, slug) { const url = new URL(`/app/${slug}`, location.href).href; (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy share link'; }, 2000); }, () => prompt('Share link', url)); }
-let catalog = {}, effortCatalog = {}, syncingPickers = false, openPop = '';
-let catalogDue = 0, catalogRequest = 0, loadingCatalog = false;
-const provider = $('#provider'), model = $('#model'), effortSel = $('#effort');
-function renderAiPicks() {
-  const host = $('#ai-picks'); if (!host) return;
-  const show = !!state.developer_mode && (view === 'agents' || !!chat);
-  host.hidden = !show;
-  if (!show) { openPop = ''; return; }
-  const pick = (id, sel, fallback) => {
-    const opts = [...sel.options].map(o => ({ v: o.value, l: o.textContent || o.value }));
-    const cur = opts.find(o => o.v === sel.value)?.l || fallback;
-    const menu = openPop === id ? `<div class="pop-menu">${opts.map(o => `<button type="button" class="${o.v === sel.value ? 'on' : ''}" onclick="pickAiOpt('${id}',${JSON.stringify(o.v)})"><span>${esc(o.l)}</span>${o.v === sel.value ? '<span>✓</span>' : ''}</button>`).join('')}</div>` : '';
-    return `<span class="pop-wrap"><button type="button" class="pop-btn" onclick="toggleAiPop('${id}')"><span>${esc(cur)}</span><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></button>${menu}</span>`;
-  };
-  host.innerHTML = pick('provider', provider, 'Provider') + pick('model', model, 'Model') + pick('effort', effortSel, 'Effort');
-}
-function toggleAiPop(id) { openPop = openPop === id ? '' : id; renderAiPicks(); }
-function pickAiOpt(id, val) {
-  openPop = '';
-  const el = id === 'provider' ? provider : id === 'model' ? model : effortSel;
-  el.value = val;
-  el.dispatchEvent(new Event('change'));
-  renderAiPicks();
-}
-function populateEfforts(p, m = model.value, selected) {
-  const prev = effortSel.value, opts = effortCatalog[p]?.[m] || effortCatalog[p]?.['*'] || ['low', 'medium', 'high'];
-  effortSel.replaceChildren(new Option('Effort',''), ...opts.map(v => new Option(v === 'xhigh' ? 'Extra high' : v, v)));
-  if (selected && !opts.includes(selected)) effortSel.append(new Option(selected === 'xhigh' ? 'Extra high' : selected, selected));
-  effortSel.value = selected ?? (opts.includes(prev) ? prev : '');
-  renderAiPicks();
-}
-function populateModels(p, selected = '', effort) {
-  model.dataset.provider = p;
-  model.replaceChildren(new Option('Model',''), ...(catalog[p] || []).map(m => new Option(m,m)));
-  if (selected && !catalog[p]?.includes(selected)) model.append(new Option(selected, selected));
-  model.value = selected;
-  populateEfforts(p, selected, effort);
-}
-function syncTaskPickers(t) {
-  syncingPickers = true;
-  const p = inferredTaskProvider(t), m = t.agent_model || '', e = taskDisplayEffort(t);
-  if (p) { if (![...provider.options].some(o => o.value === p)) provider.append(new Option(SOURCES.find(([k]) => k === p)?.[1] || p, p)); provider.value = p; }
-  if (provider.value !== model.dataset.provider) populateModels(provider.value);
-  if (m && ![...model.options].some(o => o.value === m)) model.append(new Option(m, m));
-  model.value = m;
-  populateEfforts(provider.value, m, e === 'default' ? '' : e);
-  syncingPickers = false; renderAiPicks();
-}
-async function saveTaskConfig(changes = { provider: provider.value, model: model.value, effort: effortSel.value }) {
-  if (syncingPickers || !chat) return;
-  try {
-    const r = await api(`/api/tasks/${chat}/config`, changes);
-    const t = task(); if (t) { t.provider = r.provider; t.agent_model = r.model; t.agent_effort = r.effort; }
-    note(r.resumed ? 'Switched — resuming now' : (t?.status === 'working' ? 'Updated — applies on next turn' : 'Updated'));
-    if (r.resumed) tick();
-  } catch (e) { note(e.message); }
-}
-provider.onchange = () => { populateModels(provider.value); saveTaskConfig(); };
-model.onchange = () => { populateEfforts(provider.value, model.value); saveTaskConfig(); };
-// A task in automatic mode also displays its resolved model. Changing effort must keep it automatic.
-effortSel.onchange = () => saveTaskConfig({ effort: effortSel.value });
-let quotaInfo = null;
 async function loadQuota(force = false) {
-  try { quotaInfo = await api('/api/quota' + (force ? '?refresh=1' : '')); }
-  catch {}
-  viewSig = null; if (view === 'devices' || view === 'accounts') renderDevices();
+  try { quotaInfo = await api('/api/quota' + (force ? '?refresh=1' : '')); } catch {}
+  v5.render(true);
 }
 async function accounts(action = '', id) {
-  if (!action && (document.hidden || $('main').inert || loadingCatalog || Date.now() < catalogDue)) return;
+  if (!action && (document.hidden || !authenticated || loadingCatalog || Date.now() < catalogDue)) return;
   const code = action === 'code' ? prompt('Paste the sign-in code or callback URL') : '';
   if (action === 'code' && !code) return;
-  const request = ++catalogRequest, initialProvider = provider.value;
+  const request = ++catalogRequest;
   loadingCatalog = true;
   try {
-    const info = await api('/api/accounts' + (action ? '/' + action : ''), action ? {provider:id,code} : undefined);
-    const models = await api('/api/models').catch(() => null);
+    const info = await api('/api/accounts' + (action ? '/' + action : ''), action ? { provider: id, code } : undefined);
     if (request !== catalogRequest) return;
-    if (models) catalog = models;
-    accountList = info.accounts || []; effortCatalog = info.efforts || {};
+    accountList = info.accounts || [];
     if (!quotaInfo) loadQuota(false);
-    // Read the current selection after the requests finish. Refreshing options must never save a task.
-    const prev = provider.value;
-    const selected = action === 'default' && !chat && prev === initialProvider ? info.default : prev || info.default;
-    provider.replaceChildren(...accountList.map(a => new Option(a.label,a.id,false,a.id === selected)));
-    if (prev && prev === provider.value) populateModels(prev, model.value, effortSel.value);
-    else if (chat && task()) syncTaskPickers(task());
-    else populateModels(provider.value);
-    catalogDue = Date.now() + (models ? 300000 : 30000);
-    if (view === 'devices' || view === 'accounts') { viewSig = null; renderDevices(); }
+    catalogDue = Date.now() + 300000;
+    v5.render(true);
   } catch (e) {
     if (request !== catalogRequest) return;
     catalogDue = Date.now() + 30000;
-    if (action && (view === 'devices' || view === 'accounts')) alert(e.message);
+    if (action) alert(e.message);
   } finally {
     if (request === catalogRequest) loadingCatalog = false;
   }
 }
 addEventListener('focus', () => accounts());
 document.addEventListener('visibilitychange', () => accounts());
-const note = t => { const el = $('#note'); if (el) el.textContent = t; };
-const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '36px'; b.style.height = `${Math.min(Math.max(b.scrollHeight, 36), 200)}px`; if (end) c.scrollTop = c.scrollHeight; const blank = !b.value.trim() && !files.count && !currentChoice(); $('#send').disabled = blank; if ($('#queue-btn')) $('#queue-btn').disabled = blank; syncComposer(); };
-let sendQueue = Promise.resolve();
 const lightbox = createImageLightboxController({ dlg: $('#img-lightbox'), stage: $('#lb-stage'), img: $('#lb-img'), outBtn: $('#lb-out'), pctBtn: $('#lb-pct'), inBtn: $('#lb-in'), nativeBtn: $('#lb-native'), prevBtn: $('#lb-prev'), nextBtn: $('#lb-next'), countEl: $('#lb-count'), commentBtn: $('#lb-comment'), onComment: item => {
   if (!item?.src) return;
   const label = String(item.title || decodeURIComponent(String(item.src).split('?')[0].split('/').pop() || '') || 'Image').trim();
@@ -1206,208 +562,87 @@ const projectContextFor = (projRaw = '') => {
 };
 const fileViewer = createFileViewerController({ dlg: $('#file-viewer'), titleEl: $('#fv-title'), metaEl: $('#fv-meta'), bodyEl: $('#fv-body'), modeEl: $('#fv-mode'), copyBtn: $('#fv-copy'), dlLink: $('#fv-dl'), closeBtn: $('#fv-close'), api, renderMd: renderRichOutcomeHtml, openLightbox, esc });
 const openFileViewer = (path, opts = {}) => {
-  const activeProj = opts?.project || (v5?.isActive() ? v5.getActiveProject?.() : '') || task()?.project || '';
+  const activeProj = opts?.project || v5?.getActiveProject?.() || '';
   const ctx = projectContextFor(activeProj);
   const merged = { project: ctx.project, baseDir: opts?.baseDir || ctx.baseDir };
-  if (v5?.isActive() && typeof v5.openFile === 'function') return v5.openFile(path, merged);
+  if (typeof v5?.openFile === 'function') return v5.openFile(path, merged);
   return fileViewer.open(path, merged);
 };
-let nativeVoice = null, voiceDlDismissed = false;
-function renderVoiceDl() {
-  const bar = $('#voice-dl'); if (!bar) return;
-  if (voiceDlDismissed) return void (bar.hidden = true);
-  if (nativeVoice) {
-    if (nativeVoice.status === 'installed' || nativeVoice.status === 'unsupported') return void (bar.hidden = true);
-    bar.hidden = false;
-    const busy = nativeVoice.status === 'downloading', pct = busy && nativeVoice.progress > 0 ? ` (${Math.round(nativeVoice.progress * 100)}%)` : '';
-    bar.innerHTML = `<span>${busy ? `Downloading local transcription model${pct}…` : 'On-device transcription model'}</span>${busy ? '' : '<button type="button" class="dl-go" onclick="downloadLocalVoice()">Download locally</button>'}<button type="button" class="dl-x" aria-label="Hide" onclick="dismissVoiceDl()">×</button>`;
-    return;
-  }
-  bar.hidden = !(voiceStatus && !voiceStatus.vm_installed);
-  if (!bar.hidden) bar.innerHTML = `<span>Local transcription model (~640 MB)</span><button type="button" class="dl-go" onclick="enableVoice(this)">Download</button><button type="button" class="dl-x" aria-label="Hide" onclick="dismissVoiceDl()">×</button>`;
-}
-const dismissVoiceDl = () => { voiceDlDismissed = true; renderVoiceDl(); };
-const downloadLocalVoice = () => { if (!window.webkit?.messageHandlers?.hiveVoice) return; nativeVoice = { status: 'downloading', progress: 0 }; renderVoiceDl(); window.webkit.messageHandlers.hiveVoice.postMessage({ action: 'download' }); };
-window.__hiveSetNativeVoice = st => { nativeVoice = st || null; renderVoiceDl(); };
-window.__hiveSetIOSApp = info => { window.__hiveIOSApp = info || null; if (view === 'devices') { viewSig = null; renderDevices(); } };
+window.__hiveSetIOSApp = info => { window.__hiveIOSApp = info || null; v5.render(true); };
 const reinstallIOSApp = () => { api('/api/approvals/resolve-event', { event: 'restart_hive', detail: 'Owner clicked Install Update in Hive for iPhone' }).catch(() => {}); window.webkit?.messageHandlers?.hiveApp?.postMessage({ action: 'reinstall' }); };
-const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => {
-  const url = `/api/files?name=${encodeURIComponent(name)}`;
-  if (typeof XMLHttpRequest !== 'function') return api(url, { data });
-  return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest(); x.open('POST', url, true); x.setRequestHeader('content-type', 'application/json');
-    if (x.upload) x.upload.onprogress = ev => note(ev?.lengthComputable && ev.total > 0 ? `Uploading ${name}… ${Math.min(99, Math.round((ev.loaded / ev.total) * 100))}%` : `Uploading ${name}…`);
-    x.onload = () => { let r = {}; try { r = JSON.parse(x.responseText || '{}'); } catch {} x.status >= 200 && x.status < 300 ? resolve(r) : reject(new Error(r.error || `Hive answered ${x.status}`)); };
-    x.onerror = () => reject(new Error('Upload failed')); x.send(JSON.stringify({ data }));
-  });
-}, changed: grow, error: note, onPreview: openLightbox });
-$('#attach').onclick = () => $('#files').click();
-let micBtn = $('#mic'), micBox = $('#prompt'), micNote = $('#note'), stopMic, dictation = 0;
-const cancelDictation = () => { dictation++; stopMic?.(false); };
-addEventListener('pagehide', cancelDictation);
-const micState = (label, busy = false) => { micBtn.title = micBtn.ariaLabel = label; micBtn.disabled = busy; micBtn.setAttribute('aria-pressed', String(!!stopMic)); };
-const voicePrompt = () => { micNote.innerHTML = `Download voice model (~640 MB, once) to dictate? <button type="button" class="btn" style="height:24px;padding:0 10px;margin-left:6px" onclick="enableVoice(this)">Download</button>`; };
-const recordVoice = id => captureMicWav({ voiceWav, isCurrent: () => id === dictation, setStop: (fn, call) => { if (call) stopMic?.(true); else stopMic = fn; }, setState: micState });
-async function dictate(btn) {
-  if (stopMic) return stopMic(true);
-  if (!navigator.mediaDevices?.getUserMedia) return note('Microphone access requires HTTPS or localhost.');
-  [micBtn, micBox, micNote] = [btn, btn.form.querySelector('textarea'), btn.form.querySelector('[role=status]')];
-  const id = ++dictation; note(''); micState('Checking voice…', true);
-  try {
-    const st = await api('/api/voice/status'); if (id !== dictation) return;
-    if (!st.vm_installed) return voicePrompt();
-    micState('Starting microphone…', true); const data = await recordVoice(id); if (!data) return;
-    const { text } = await api('/api/voice/transcribe', { data }); if (id !== dictation) return;
-    const transcript = text.trim(); if (transcript) micBox.value += (/\S$/.test(micBox.value) ? ' ' : '') + transcript;
-    micBox.dispatchEvent(new Event('input')); micBox.focus(); note('');
-  } catch (e) {
-    if (id !== dictation) return;
-    if (/Turn on Voice/i.test(e.message || '')) voicePrompt();
-    else note(e.name === 'NotAllowedError' ? 'Allow microphone access in your browser to dictate.' : e.message);
-  } finally { micState('Dictate'); }
-}
-document.querySelectorAll('.mic').forEach(b => b.onclick = () => dictate(b));
-async function enableVoice(btn) {
-  btn.disabled = true; note('Downloading voice model (~640 MB, once)…');
-  try { await api('/api/voice/install', {}); voiceStatus = await api('/api/voice/status').catch(() => ({ vm_installed: true })); renderVoiceDl(); note('Voice is ready — tap the mic to speak.'); }
-  catch (e) { btn.disabled = false; note(e.message); }
-}
-$('#ask').addEventListener('focusin', () => syncComposer(true));
-$('#ask').addEventListener('focusout', () => setTimeout(() => syncComposer(), 120));
-$('#prompt').oninput = () => { grow(); const v = $('#prompt').value; saveDraft(draftKey(), v); note(v.trim() ? '✓ Draft saved' : ''); };
-addEventListener('beforeunload', () => { const b = $('#prompt'); if (b && b.value.trim()) saveDraft(draftKey(), b.value); });
-$('#prompt').onkeydown = e => {
-  if (e.key === 'Enter' && e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.isComposing && chat && task()?.status === 'working') { e.preventDefault(); submitAsQueue = true; $('#ask').requestSubmit(); return; }
-  if (sendsOnEnter(e) && !isTouchMobileDevice()) { e.preventDefault(); submitAsQueue = false; $('#ask').requestSubmit(); }
-};
-if ($('#queue-btn')) $('#queue-btn').onclick = () => { submitAsQueue = true; $('#ask').requestSubmit(); };
-$('#ask').onsubmit = e => {
-  e.preventDefault();
-  const wantQueue = submitAsQueue; submitAsQueue = false;
-  const box = $('#prompt'), draft = box.value, batch = files.snapshot(), target = chat, dk = draftKey();
-  const context = { provider:provider.value, effort:$('#effort').value, model:model.value };
-  const folder = !target ? $('#s-folder').value.trim() : '';
-  const dt = activeDecision(), picked = currentChoice(dt), option = dt?.clarify?.options?.[picked?.index];
-  if (!draft.trim() && !batch.length && !option) return;
-  const answeredId = dt ? Number(dt.id) : 0, answeredKey = dt ? clarifyKey(dt) : '';
-  const waitClearIds = [answeredId || target, ...replyTargets.map(x => Number(x.id))].filter(n => n > 0);
-  const wg = (option || answeredId || waitClearIds.some(id => byId.get(id)?.status === 'needs')) ? waitingGuard.markCleared({ taskIds: waitClearIds, tasks: state.tasks, approvals: state.approvals }) : 0;
-  if (answeredId && answeredKey) answeredClarify.set(answeredId, answeredKey);
-  staged = null; if (dt || picked || wg) { indexTasks(); renderTop(); if (pane() === 'dashboard') { viewSig = null; renderObjectiveDash(); } }
-  box.value = ''; clearDraftNow(dk); files.clear(batch, dk); grow(); note(batch.length ? 'Uploading attachments…' : '');
-  const clientMsgId = (crypto?.randomUUID ? crypto.randomUUID() : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
-  const flashSent = msg => { clearDraftNow(dk); note(msg); setTimeout(() => { if ($('#note')?.textContent === msg) note(''); }, 2200); };
-  const optTask = !target && (folder || view === 'agents') ? optHome.add({ draft, batch, folder, projects: state.projects }) : null;
-  if (optTask) { indexTasks(); renderTop(); if (view === 'agents') renderHome(); }
-  sendQueue = sendQueue.then(async () => {
-    try {
-      const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
-      const webNode = /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard';
-      if (!target && (folder || view === 'agents')) { const s = await api('/api/sessions', { prompt: text, project: '', folder, node: webNode, client_msg_id: clientMsgId, ...context }, 'POST', { idempotent: true }); const linked = optTask ? optHome.link(optTask.id, s) : s; $('#s-folder').value = ''; state.tasks = state.tasks.filter(t => t.id !== optTask?.id && t.id !== s.id); state.tasks.unshift(linked || s); indexTasks(); return go('chat', s.id); }
-      if (option) await api(`/api/tasks/${answeredId || target}/clarify`, {option_index:picked.index,choice:option.label,detail:option.detail || '',note:text,client_msg_id:clientMsgId}, 'POST', { idempotent: true });
-      else if (answeredId && !wantQueue && !replyTargets.length) await api(`/api/tasks/${answeredId}/clarify`, {choice:text,note:'',client_msg_id:clientMsgId}, 'POST', { idempotent: true });
-      else if (target) {
-        const fus = [...replyTargets], fuId = fus[0]?.id || 0, prefix = fus.map(x => `> Follow up on “${x.title}”`).join('\n');
-        const msgText = fus.length && !text.includes('Follow up on ') ? `${prefix}\n\n${text}` : text;
-        if (fus.length) { for (const x of fus) { const fuItem = byId.get(x.id); if (fuItem && fuItem.status === 'needs') fuItem.status = 'working'; } clearReplyTarget(); renderSubRail(); }
-        const mr = await api(`/api/tasks/${target}/message`, { text: msgText, client_msg_id: clientMsgId, ...(fuId ? { follows_up_task_id: fuId } : {}), ...(wantQueue ? { queue: true } : {}) }, 'POST', { idempotent: true });
-        if (Array.isArray(mr?.queued_messages)) { queuedMessages = mr.queued_messages; renderQueuedBanner(); }
-        if (mr?.queued) { flashSent('Queued for next turn ✓'); await tick(); return; }
-      } else { await api('/api/requests', { text, node: webNode, client_msg_id: clientMsgId, context }, 'POST', { idempotent: true }); }
-      flashSent('Sent ✓'); await tick(); if (pane() === 'chat') await loadChat(true);
-    } catch (err) {
-      waitingGuard.rollback(wg);
-      if (optTask) { optHome.remove(optTask.id); state.tasks = state.tasks.filter(t => t.id !== optTask.id); indexTasks(); renderTop(); if (view === 'agents') renderHome(); }
-      if (answeredId && answeredClarify.get(answeredId) === answeredKey) answeredClarify.delete(answeredId);
-      if ((picked || answeredId) && chat === target && !staged) { staged = picked; renderTop(); if (pane() === 'dashboard') { viewSig = null; renderObjectiveDash(); } }
-      const merged = loadDraft(dk) ? `${draft}\n${loadDraft(dk)}` : draft;
-      if (draftKey() === dk) {
-        box.value = box.value ? `${draft}\n${box.value}` : draft;
-        saveDraft(dk, box.value);
-        if (batch.length) files.restore(batch, dk);
-        grow();
-      } else {
-        saveDraft(dk, merged);
-        if (batch.length) files.restore(batch, dk);
-      }
-      note(err.message);
-    }
-  });
-};
-async function handoffSession(target) { if (!chat) return; try { const r = await api(`/api/tasks/${chat}/handoff-node`, { target }); note(r.note || 'Updated execution node'); await tick(); } catch (e) { note(e.message); } }
 function importHiveSetup() { const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json,application/json'; inp.onchange = async () => { const f = inp.files?.[0]; if (!f) return; try { const j = JSON.parse(await f.text()), r = await api('/api/setup/import', j); note(`Imported ${r.apps_installed || 0} apps & ${r.rules_imported || 0} rules`); await tick(); } catch (e) { alert(e.message); } }; inp.click(); }
-const openAutopilotDialog = () => showAutopilotDialog({ api, esc, note });
 const openGenerateMacAppDialog = () => showGenerateMacAppDialog({ api, esc, note });
 const renderV5LogsHtml = (logRows, repTask) => foldLogBlocks(sessionContent(repTask, logRows || []).logs, { hidden: HIDDEN, steps: STEPS, clean, repTaskId: repTask?.id || 0 }).map(b => message(b, null, Boolean(repTask?.id))).filter(Boolean).join('');
 const renderV5SubagentLogsHtml = (subRows, subName = 'Subagent', subObj = null, repTask = null) => {
-  const mdOpts = projectContextFor(repTask?.project || (v5?.isActive() ? v5.getActiveProject?.() : ''));
+  const mdOpts = projectContextFor(repTask?.project || v5?.getActiveProject?.() || '');
   const raw = Array.isArray(subRows) && subRows.length ? subRows : [...(subObj?.prompt ? [{ id: 1, who: 'owner', text: subObj.prompt }] : []), ...(subObj?.summary ? [{ id: 2, who: 'agent', text: subObj.summary }] : [])];
-  return foldLogBlocks(raw, { hidden: HIDDEN, steps: STEPS, rawSub: true }).map(r => (r.thinking || r.steps || r.who === 'image' || r.who === 'influence' || r.who === 'session input' || String(r.who || '').startsWith('owner') || parseAgentMessage(r)) ? message(r, null, true) : (() => { if (r.who === 'worker' && /^Task #\d+\b.*(?:needs owner:|done:)/.test(String(r.text || ''))) return ''; const txt = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim()); return txt ? `<div class="msg"><div class="who">${esc(subName || 'Subagent')}</div>${renderRichOutcomeHtml(txt, esc, mdOpts)}</div>` : ''; })()).filter(Boolean).join('');
+  let sawOwner = false;
+  return foldLogBlocks(raw, { hidden: HIDDEN, steps: STEPS, rawSub: true }).map(r => {
+    if (String(r.who || '').startsWith('owner')) {
+      const isFirst = !sawOwner; sawOwner = true;
+      const txt = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim());
+      if (shouldCollapseSubagentPrompt(txt, isFirst)) return renderSubagentPromptDisclosureHtml(txt, { renderMd: (m, e) => renderRichOutcomeHtml(m, e, mdOpts), esc });
+      return message(r, null, true);
+    }
+    if (r.thinking || r.steps || r.who === 'image' || r.who === 'influence' || r.who === 'session input' || parseAgentMessage(r)) return message(r, null, true);
+    if (r.who === 'worker' && /^Task #\d+\b.*(?:needs owner:|done:)/.test(String(r.text || ''))) return '';
+    const txt = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim());
+    return txt ? `<div class="msg"><div class="who">${esc(subName || 'Subagent')}</div>${renderRichOutcomeHtml(txt, esc, mdOpts)}</div>` : '';
+  }).filter(Boolean).join('');
 };
 const isOutcomeCached = id => { const n = Number(id) || 0, t = byId.get(n), det = taskOutcomes.get(n); if (!t || t.outcome_complete === true) return true; const w = taskOutcomeFreshnessTs(t), d = Math.max(Number(det?.updated || 0), Number(det?.active_subagent?.updated || 0)); return Boolean(det && d >= w && (d > 0 || w === 0)); };
-const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), openLightbox, renderMd: renderRichOutcomeHtml, renameSession, pauseTask, resumeTask: async id => { const wg = waitingGuard.markCleared({ taskIds: [Number(id)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); v5.render(true); try { await resumeTask(id); } catch (e) { waitingGuard.rollback(wg); throw e; } }, retireTask, togglePin, markWaitingCleared: ({ taskIds = [], approvalId = '' } = {}) => { const g = waitingGuard.markCleared({ taskIds, approvalId, tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); return g; }, rollbackWaitingCleared: g => { waitingGuard.rollback(g); tick(); }, onMarkAllReadLocal: (ids, projKey = '', isGlobal = false, agentId = 0) => { const wall = Date.now(); let maxTs = Number(state.now || 0); for (const id of ids || []) { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t) { maxTs = Math.max(maxTs, Number(t.updated) || 0); readGuard.markRead(t, wall, state.now || 0); } } if (isGlobal) readGuard.markProjectCleared('*', wall, maxTs, state.projects); else if (projKey) { const pm = findProjectMeta(projKey, state.projects); if (!agentId || Number(pm?.lead_agent_id || 0) === Number(agentId)) readGuard.markProjectCleared(pm?.slug || projKey, wall, maxTs, state.projects); } }, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), isOutcomeCached, renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { loadSettingsCatalog(); if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, settingsCatalog, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), getTaskOutcomeText: t => taskOutcomes.get(Number(t?.id))?.outcome || t?.outcome || '', renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated), mdOpts = projectContextFor(t.project), wantTs = taskOutcomeFreshnessTs(t, sessSubs), detTs = Math.max(Number(det?.updated || 0), Number(det?.active_subagent?.updated || 0)); if ((!det || (wantTs > 0 && detTs < wantTs)) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid, Boolean(det)); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView, ...mdOpts }), t, pTasks, esc).replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
-bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid), d = taskOutcomes.get(+tid); return hasStructuredReviewFields(t?.clarify) ? t.clarify : (hasStructuredReviewFields(d?.clarify) ? d.clarify : null); }, onSubmitted: tid => { const t = byId.get(tid); if (t) answeredClarify.set(tid, clarifyKey(t)); waitingGuard.markCleared({ taskIds: [Number(tid)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); tick(); }, note, rerender: () => { viewSig = null; v5.render(true); } });
-const openAlwaysOnRoute = () => { v5?.closeSettings?.(); v5?.openRoute?.('alwayson'); };
-Object.assign(window, { openAlwaysOnRoute, openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, toggleCatalogSetting, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
-  openApprovalTask: (id, aprId = '') => { globalThis.__hiveExpandedApprovals?.delete?.(aprId); if (v5.isActive()) v5.openTask(id, { fromApproval: aprId }); else { openChat(id); openPanelTask(id); } },
-  openAgentView: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id),
-  openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, commentOutcomeElement, toggleOutcomeSelect, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, setApprovalPolicy, retry });
+const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => openSpotlight(), openLightbox, renderMd: renderRichOutcomeHtml, renameSession, pauseTask, resumeTask: async id => { const wg = waitingGuard.markCleared({ taskIds: [Number(id)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); v5.render(true); try { await resumeTask(id); } catch (e) { waitingGuard.rollback(wg); throw e; } }, retireTask, togglePin, markWaitingCleared: ({ taskIds = [], approvalId = '' } = {}) => { const g = waitingGuard.markCleared({ taskIds, approvalId, tasks: state.tasks, approvals: state.approvals }); indexTasks(); return g; }, rollbackWaitingCleared: g => { waitingGuard.rollback(g); tick(); }, onMarkAllReadLocal: (ids, projKey = '', isGlobal = false, agentId = 0) => { const wall = Date.now(); let maxTs = Number(state.now || 0); for (const id of ids || []) { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t) { maxTs = Math.max(maxTs, Number(t.updated) || 0); readGuard.markRead(t, wall, state.now || 0); } } if (isGlobal) readGuard.markProjectCleared('*', wall, maxTs, state.projects); else if (projKey) { const pm = findProjectMeta(projKey, state.projects); if (!agentId || Number(pm?.lead_agent_id || 0) === Number(agentId)) readGuard.markProjectCleared(pm?.slug || projKey, wall, maxTs, state.projects); } }, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), isOutcomeCached, renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { loadSettingsCatalog(); if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, settingsSubView, autopilotState, settingsCatalog, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), getTaskOutcomeText: t => taskOutcomes.get(Number(t?.id))?.outcome || t?.outcome || '', renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated), mdOpts = projectContextFor(t.project), wantTs = taskOutcomeFreshnessTs(t, sessSubs), detTs = Math.max(Number(det?.updated || 0), Number(det?.active_subagent?.updated || 0)); if ((!det || (wantTs > 0 && detTs < wantTs)) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid, Boolean(det)); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView, ...mdOpts }), t, pTasks, esc).replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
+bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid), d = taskOutcomes.get(+tid); return hasStructuredReviewFields(t?.clarify) ? t.clarify : (hasStructuredReviewFields(d?.clarify) ? d.clarify : null); }, onSubmitted: tid => { const t = byId.get(tid); if (t) answeredClarify.set(tid, clarifyKey(t)); waitingGuard.markCleared({ taskIds: [Number(tid)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); tick(); }, note, rerender: () => v5.render(true) });
+Object.assign(window, { openGenerateMacAppDialog, setSettingsTab, openSettingsSubView, closeSettingsSubView, saveAutopilotConfig, toggleCatalogSetting, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, importHiveSetup, showQuoteDialog: t => showQuoteDialog(t, esc), openSubagentHistory: i => v5.openSubagent(i), openPanelTask: id => v5.openTask(id), selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openHiveTarget, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, accounts, answerClarify, switchTaskProvider, fetchPanelTaskOutcome, opened, setDataTab, toggleDevMode, toggleAddCred, setCredQuery, saveCred, delCred, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
+  openApprovalTask: (id, aprId = '') => { globalThis.__hiveExpandedApprovals?.delete?.(aprId); v5.openTask(id, { fromApproval: aprId }); },
+  openAgentView: id => v5.openAgentForTask(id),
+  openChat: id => v5.openAgentForTask(id), retireTask, markDone, openLightbox, openFileViewer, commentOutcomeElement, toggleOutcomeSelect, reinstallIOSApp, decide, toggleApprovalComment, setApprovalPolicy });
 document.addEventListener('click', e => {
-  if (!e.target.closest('#more summary')) $('#more').open = false;
   document.querySelectorAll('.ov-menu[open]').forEach(el => { if (!el.contains(e.target)) el.open = false; });
-  if (openPop && !e.target.closest('.pop-wrap')) { openPop = ''; renderAiPicks(); }
+  if (e.target.closest?.('[data-v5-close-modal]')) settingsSubView = null;
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (outcomeSelectOn) { e.preventDefault(); e.stopImmediatePropagation(); setOutcomeSelect(false); return; }
-    if (ttsSpeaking) { e.preventDefault(); readAloud.stop(); note('Stopped reading.'); }
-    $('#more').open = false; if (openPop) { openPop = ''; renderAiPicks(); } if (replyTargets.length) clearReplyTarget();
+    if (ttsSpeaking) { e.preventDefault(); readAloud.stop(); }
+    if (settingsSubView && !$('#spot')?.open && !$('#img-lightbox')?.open && !$('#file-viewer')?.open) { e.preventDefault(); e.stopImmediatePropagation(); closeSettingsSubView(); return; }
   }
-  if ($('main').inert || $('#spot')?.open || $('#img-lightbox')?.open || $('#file-viewer')?.open) return;
+}, true);
+document.addEventListener('keydown', e => {
+  if (e.isComposing || e.key === 'Unidentified' || e.keyCode === 229) return;
+  if (!authenticated || $('#spot')?.open || $('#img-lightbox')?.open || $('#file-viewer')?.open) return;
   const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
-  if (mod && !e.shiftKey && e.key.toLowerCase() === 'e') {
+  const k = e.key.toLowerCase();
+  if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); openSpotlight(); return; }
+  if (mod && !e.shiftKey && k === 'e') {
     const q = getQuotableSelection(), b = $('#sel-reply');
     if (q) { e.preventDefault(); quoteIntoPrompt(q.text); q.sel.removeAllRanges(); hideSelReply(); return; }
     if (b && b.style.display && b.style.display !== 'none') { e.preventDefault(); b.click(); return; }
   }
-  const activeTaskId = v5?.isActive() ? v5.getTaskId() : (view === 'chat' ? openPanelTaskId : 0);
-  if (activeTaskId) {
-    const k = e.key.toLowerCase();
-    if (mod && !e.shiftKey && k === 'l') { e.preventDefault(); readAloud.speakTask(activeTaskId); return; }
-    const tag = (e.target?.tagName || '').toLowerCase();
-    if (!v5?.isActive() && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !['input', 'textarea', 'select'].includes(tag) && !e.target?.isContentEditable) {
-      const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), idx = list.findIndex(x => Number(x.id) === openPanelTaskId);
-      if (idx >= 0 && list.length > 1) { e.preventDefault(); const nxt = list[(idx + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length]; if (nxt) openPanelTask(nxt.id); }
-    }
-  }
+  const activeTaskId = v5.getTaskId();
+  if (activeTaskId && mod && !e.shiftKey && k === 'l') { e.preventDefault(); readAloud.speakTask(activeTaskId); }
 });
-$('#drop').onclick = () => retireTask(chat);
-document.querySelectorAll('#panes .tab').forEach(b => b.onclick = () => setPane(b.dataset.pane));
-document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => go(b.dataset.view));
 const spot = $('#spot'), find = $('#find'), results = $('#results');
-let screenAvailable = false;
-$('#search').onclick = async () => {
+async function openSpotlight() {
   find.value = ''; spot.showModal(); find.focus();
-  const hits = [], add = (type,label,open,detail='') => hits.push({type,label,open,key:`${label} ${detail}`.toLowerCase()});
-  const jump = async (v,id) => { await go(v); document.getElementById(id)?.scrollIntoView({block:'center'}); };
+  const hits = [], add = (type, label, openFn, detail = '') => hits.push({ type, label, open: openFn, key: `${label} ${detail}`.toLowerCase() });
   function search() {
     const q = find.value.trim().toLowerCase(), matches = hits.filter(h => q ? h.key.includes(q) : h.type === 'View' || h.type === 'Session');
     results.innerHTML = matches.map(h => `<button class="row"><span>${esc(h.label)}</span><small>${h.type}</small></button>`).join('') || '<div class="row">No matches</div>';
-    results.querySelectorAll('button').forEach((b,i) => b.onclick = () => { spot.close(); matches[i].open(); });
+    results.querySelectorAll('button').forEach((b, i) => b.onclick = () => { spot.close(); matches[i].open(); });
   }
-  add('View','Home',() => v5.isActive() ? v5.openRoute('home') : go('agents'));
-  add('View','Always-On',() => v5.isActive() ? v5.openRoute('alwayson') : go('agents'),'monitors background orchestrator');
-  if (screenAvailable) add('View','Screen',() => go('screen'));
-  for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', state.developer_mode ? `#${t.id} ${t.title}` : t.title, () => v5.isActive() ? (i ? v5.openTask(t.id) : v5.openAgentForTask(t.id)) : go('chat',t.id), [`#${t.id}`,t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
-  const data = (tab,id,label,detail) => add('Knowledge Base',label,() => { if (v5.isActive()) return v5.openView(tab.startsWith('obj:') ? `kind:${tab.slice(4)}` : 'notes'); dataTab = tab; return jump('knowledge',id); },detail);
-  for (const o of state.objects || []) data('obj:'+o.kind,'obj-'+o.id,o.title || o.kind,`${o.kind} ${JSON.stringify(o.data)}`);
+  add('View', 'Home', () => v5.openRoute('home'));
+  add('View', 'Add-ons', () => v5.openRoute('addons'));
+  add('View', 'Settings', () => v5.openSettings());
+  for (const ts of sessions) ts.forEach((t, i) => add(i ? 'Task' : 'Session', state.developer_mode ? `#${t.id} ${t.title}` : t.title, () => (i ? v5.openTask(t.id) : v5.openAgentForTask(t.id)), [`#${t.id}`, t.project, t.agent_name, t.quote, t.progress, t.outcome, sourceLabel(t)].join(' ')));
+  for (const o of state.objects || []) add('Knowledge Base', o.title || o.kind, () => v5.openView(`kind:${o.kind}`), `${o.kind} ${JSON.stringify(o.data)}`);
   find.oninput = search; search();
-  const [rules,memory] = await Promise.all([api('/api/rules').catch(() => []),api('/api/memory').catch(() => ({}))]);
+  const [rules, memory] = await Promise.all([api('/api/rules').catch(() => []), api('/api/memory').catch(() => ({}))]);
   if (find.oninput !== search || !spot.open) return;
-  for (const r of rules) add(ruleTab(r) === 'tweaks' ? 'Meta Extension' : 'Rule', state.developer_mode ? `R${r.id} ${r.text}` : r.text, () => { if (ruleTab(r) === 'tweaks') { appsTab = 'meta'; go('apps'); } else { rulesScope = null; rulesQuery = r.text.slice(0, 32); go('knowledge'); } }, [r.scope, ...(Array.isArray(r.code_refs) ? r.code_refs.map(refLabel) : [])].filter(Boolean).join(' '));
-  for (const f of normalizeMemoryFacts(memory)) data(f.domain, f.id, `${f.key} — ${f.value}`, f.origin?.source || '');
+  for (const r of rules) add(String(r.code || '').trim() ? 'Meta Extension' : 'Rule', state.developer_mode ? `R${r.id} ${r.text}` : r.text, () => openSettingsSubView('kb', 'Agent Rules', 'rules'), String(r.scope || ''));
+  for (const f of normalizeMemoryFacts(memory)) add('Knowledge Base', `${f.key} — ${f.value}`, () => { window.__hiveV5SettingsTab?.('knowledge'); v5.openSettings(); }, f.origin?.source || '');
   search();
-};
+}
 spot.onkeydown = e => {
   if (e.target === find && e.key === 'Enter' && !e.isComposing) results.querySelector('button')?.click();
   if (['ArrowDown','ArrowUp'].includes(e.key)) {
@@ -1415,16 +650,7 @@ spot.onkeydown = e => {
     e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
   }
 };
-addEventListener('keydown', e => {
-  const k = e.key.toLowerCase(), tab = document.querySelectorAll('#nav [data-view]')[k - 1];
-  if ($('main').inert || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || (k !== 'k' && k !== 'n' && !tab)) return;
-  e.preventDefault(); tab ? go(tab.dataset.view) : k === 'n' ? newAgent() : $('#search').click();
-});
-if (!/Mac|iPhone|iPad/.test(navigator.platform)) {
-  if ($('#search kbd')) $('#search kbd').textContent = 'Ctrl+K';
-  if ($('#sel-reply .kbd')) $('#sel-reply .kbd').textContent = 'Ctrl+E';
-  if ($('#queue-btn .kbd')) { $('#queue-btn .kbd').textContent = 'Alt+↵'; $('#queue-btn').title = 'Queue message for after this turn finishes (Alt+↵)'; }
-}
+if (!/Mac|iPhone|iPad/.test(navigator.platform) && $('#sel-reply .kbd')) $('#sel-reply .kbd').textContent = 'Ctrl+E';
 let stateEtag = '';
 async function tick() {
   if (tickInFlight) { tickQueued = true; return; }
@@ -1436,7 +662,7 @@ async function tick() {
     const res = await fetch('/api/state?view=dashboard', { headers: { ...tzHeaders(), ...(stateEtag ? { 'If-None-Match': stateEtag } : {}) } });
     if (res.status === 304) {
       state.now = Date.now(); offline = ''; notModified = true;
-      flushPendingViewState(api); v5?.flushOutbox?.();
+      v5.flushOutbox?.();
     } else {
       const s = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(s.error || `Hive answered ${res.status}`);
@@ -1447,42 +673,39 @@ async function tick() {
         if (!t.context_inject && prev?.context_inject) t.context_inject = prev.context_inject;
       }
       lastStateReqGen = reqGen;
-      state = s; offline = ''; indexTasks(); renderTop();
-      flushPendingViewState(api); v5?.flushOutbox?.();
-      if (openPanelTaskId && (wasOffline || taskOutcomeErrors.has(openPanelTaskId)) && !taskOutcomeLoading.has(openPanelTaskId)) {
-        fetchPanelTaskOutcome(openPanelTaskId, true);
-      }
+      state = s; offline = ''; indexTasks();
+      v5.flushOutbox?.();
     }
   } catch (e) { offline = e.message || String(e); }
   finally { tickInFlight = false; }
-  if (!notModified || wasOffline) { renderBar(); refresh(); }
+  if (!notModified || wasOffline) v5.sync();
   if (tickQueued) { tickQueued = false; tick(); }
 }
 addEventListener('online', () => tick());
-function linkedTask() {
-  if (location.hash === '#tasks') { history.replaceState(null, '', location.pathname + location.search); return 0; }
-  return Number(location.hash.match(/(?:^#|&)task=(\d+)/)?.[1]);
-}
 let pendingAuthKey = (() => {
   const m = location.hash.match(/(?:^#|&)key=([^&]+)/) || [null, new URLSearchParams(location.search).get('key')];
   return m[1] ? decodeURIComponent(m[1]) : '';
 })();
 async function start() {
   try { await api('/api/me'); }
-  catch { try { await api('/api/login', pendingAuthKey ? { token: pendingAuthKey } : {}); } catch (e) { $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return setTimeout(start, 5000); } }
-  const tid = linkedTask() || 0;
+  catch {
+    try { await api('/api/login', pendingAuthKey ? { token: pendingAuthKey } : {}); }
+    catch (e) {
+      let host = document.getElementById('v5-root');
+      if (!host) { host = document.createElement('div'); host.id = 'v5-root'; document.body.appendChild(host); }
+      host.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+      return setTimeout(start, 5000);
+    }
+  }
+  const tid = Number(location.hash.match(/(?:^#|&)task=(\d+)/)?.[1]) || 0;
   if (pendingAuthKey) { pendingAuthKey = ''; history.replaceState(null, '', location.pathname + (tid ? `#task=${tid}` : '')); }
-  $('main').inert = false;
-  chat = tid; if (chat) view = 'chat';
-  renderTop(); if (v5.isActive()) v5.onHash(); await tick(); setInterval(tick, 4000);
-  if (view === 'chat' && !isTouchMobileDevice()) $('#prompt').focus();
+  authenticated = true;
+  v5.onHash(); await tick(); setInterval(tick, 4000);
   syncMobileComposerAttrs(); syncVisualViewport();
-  api('/api/voice/status').catch(() => null).then(st => { if (st) { voiceStatus = st; renderVoiceDl(); } });
+  api('/api/voice/status').catch(() => null).then(st => { if (st) voiceStatus = st; });
   api('/api/tts/status').catch(() => null).then(st => { if (st) ttsStatus = st; });
-  if (window.webkit?.messageHandlers?.hiveVoice) window.webkit.messageHandlers.hiveVoice.postMessage({ action: 'status' });
-  fetch('/api/vm/screen').then(r => { screenAvailable = r.ok; }).catch(() => {});
 }
-addEventListener('hashchange', () => { if (v5.isActive()) return v5.onHash(); const id = linkedTask(); if (Number.isFinite(id)) openChat(id); });
+addEventListener('hashchange', () => v5.onHash());
 start();
 });
 </script>

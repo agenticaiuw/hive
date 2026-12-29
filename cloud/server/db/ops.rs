@@ -323,9 +323,30 @@ pub fn set_page_code(hive: &Hive, rule: i64, css: &str, js: &str) -> Result<Stri
     hive.bump(); Ok("Saved Meta-extension: browsers apply it on that site's next page load.".into())
 }
 
+fn is_coding_workspace_memory_query(hive: &Hive, a: &Value) -> bool {
+    if a["include_personal"] == true { return false; }
+    let kind = { let k = s(&a["kind"]); if !k.trim().is_empty() { k } else { s(&a["tier"]) } }.trim().to_ascii_lowercase();
+    if matches!(kind.as_str(), "contact" | "action_default" | "life_goal" | "opportunity") { return false; }
+    if matches!(s(&a["mode"]).trim().to_ascii_lowercase().as_str(), "workspace" | "coding") { return true; }
+    let named = |v: &str| { let t = v.trim(); !t.is_empty() && !matches!(t.to_ascii_lowercase().as_str(), "personal" | "life" | "general" | "_general" | "scratch") };
+    if named(&s(&a["project"])) || (!s(&a["folder"]).trim().is_empty() && !hive_protocol::is_ephemeral_workspace_dir(&s(&a["folder"]))) { return true; }
+    let tid = a["_origin_task_id"].as_i64().or_else(|| a["task_id"].as_i64()).unwrap_or(0).max(resolve_active_session_task(hive, &s(&a["_origin_session"])).map(|(t, _)| t).unwrap_or(0));
+    tid > 0 && hive.db.get("select coalesce(t.project,'') as p, coalesce(json_extract(r.context,'$.folder'),'') as f from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(tid)).is_some_and(|r| named(&s(&r["p"])) || (!s(&r["f"]).trim().is_empty() && !hive_protocol::is_ephemeral_workspace_dir(&s(&r["f"]))))
+}
+fn is_personal_memory_hit(item: &Value) -> bool {
+    let tier = s(&item["tier"]).trim().to_ascii_lowercase();
+    if matches!(tier.as_str(), "contact" | "life_goal" | "opportunity" | "action_default") { return true; }
+    if tier == "playbook" { return false; }
+    let (cat, key) = (s(&item["category"]).trim().to_ascii_lowercase(), s(&item["key"]).trim().to_ascii_lowercase());
+    ["personal", "health", "medical", "family", "relationship", "dining", "food", "travel", "finance", "banking", "lifestyle", "shopping", "media", "hobb", "social", "people", "home", "fitness", "calendar", "life", "obligation", "commitment", "habit"].iter().any(|p| cat.contains(p))
+        || ["personal_", "family_", "dining_", "travel_", "health_", "finance_", "home_address", "birthday", "favorite_restaurant", "allergy"].iter().any(|p| key.starts_with(p))
+}
 pub fn memory(hive: &Hive, a: &Value) -> Result<Value, String> {
     let act = s(&a["action"]);
-    let res = crate::memory::exec(&hive.db, a)?;
+    let mut res = crate::memory::exec(&hive.db, a)?;
+    if matches!(act.trim().to_ascii_lowercase().as_str(), "" | "search") && !s(&a["query"]).trim().is_empty() && is_coding_workspace_memory_query(hive, a) {
+        if let Some(arr) = res["results"].as_array_mut() { arr.retain(|item| !is_personal_memory_hit(item)); }
+    }
     if act.trim() == "ack" && res["acknowledged"].as_u64().unwrap_or(0) > 0 {
         let mut mids: Vec<i64> = a["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|&i| i > 0).collect();
         if let Some(id) = a["id"].as_i64().filter(|&i| i > 0 && !mids.contains(&i)) { mids.push(id); }
@@ -786,18 +807,6 @@ pub fn action_text(view: &str, action: &Value, state: &Value) -> String {
     format!("{lead}\nAction: {action}\nView state: {}", short(&state.to_string(), 6000))
 }
 
-/// Put an installed interface on a task as its live view with this task's own state, instead of writing the HTML again.
-pub fn use_interface(hive: &Hive, task_id: i64, slug: &str, state: &Value) -> Result<String, String> {
-    let slug = clean_slug(slug)?;
-    let app = hive.db.get("select html from apps where slug=?", args!(slug.clone()))
-        .ok_or(format!("Interface '{slug}' isn't installed. Find it with search_addons, then install it with install_addon."))?;
-    if state.as_object().is_some_and(|m| !m.is_empty()) {
-        hive.db.run("update tasks set owner_view_state='{}' where id=?", args!(task_id));
-    }
-    set_task_view(hive, task_id, &s(&app["html"]), state)?;
-    Ok(format!("Task #{task_id} now shows the '{slug}' interface (/api/tasks/{task_id}/view); its controls report back through window.hive.action."))
-}
-
 fn clean_ident(raw: &str, extra: &str, err: &str) -> Result<String, String> {
     let v: String = raw.trim().to_ascii_lowercase().chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || extra.contains(c) { c } else { '-' })
@@ -1109,13 +1118,6 @@ fn object_summary(kind: &str, d: &Value) -> String {
         return if last.is_empty() { format!("{n} activity events") } else { format!("{n} activity events · Latest: {last}") };
     }
     if kind == "action_default" { return crate::memory::action_default_summary(d); }
-    if kind == "intent_audit" {
-        if let Some(m) = d["counts"].as_object().filter(|m| !m.is_empty()) {
-            return m.iter().filter_map(|(k, v)| v.as_i64().map(|n| format!("{n} {}", hu(k)))).collect::<Vec<_>>().join(" · ");
-        }
-        let n = d["findings"].as_array().map(Vec::len).or_else(|| d["total"].as_u64().map(|x| x as usize)).unwrap_or(0);
-        return format!("{n} finding{}", if n == 1 { "" } else { "s" });
-    }
     let Some(m) = d.as_object() else { return String::new() };
     m.iter().filter(|(k, _)| !matches!(k.as_str(), "at" | "ts" | "updated" | "synced_at" | "target" | "mac_synced" | "cloud_snapshots" | "_origin"))
         .filter_map(|(k, v)| match v {
@@ -1220,14 +1222,8 @@ pub fn list_objects(hive: &Hive, kind: &str, scope: &str, status: &str, query: &
 }
 
 pub fn object_kinds_summary(hive: &Hive) -> Vec<Value> {
-    hive.db.all(
-        "select kind, count(*) as count, max(updated) as updated from objects where status not in ('deleted','archived') and kind not in ('hive_event','manager_decision','approval_allow','clarification_trajectory','index_life_config') group by kind order by updated desc limit 50",
-        &[],
-    )
+    hive.db.all("select kind, count(*) as count, max(updated) as updated from objects where status not in ('deleted','archived') and kind not in ('hive_event','manager_decision','approval_allow','clarification_trajectory','index_life_config') group by kind order by updated desc limit 50", &[])
 }
-
-
-
 fn replace_spans(src: &str, spans: Vec<(usize, usize)>, rep: &str) -> (String, usize) {
     if spans.is_empty() { return (src.into(), 0); }
     let (mut out, mut cur, mut n) = (String::with_capacity(src.len()), 0, 0);

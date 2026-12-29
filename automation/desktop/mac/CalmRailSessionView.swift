@@ -107,7 +107,7 @@ extension CalmRailV5RootView {
 
     func projectLeadCanvas(slug: String) -> some View {
         let lead = CalmRailModel.buildProjectLead(slug: slug, allTasks: s.allTasks, projects: s.projects, liveSubagents: s.subagents)
-        return agentSessionBody(agentTitle: lead.label, projSlug: lead.slug, projLabel: lead.label, isNamedProjectLead: true, item: lead.leadAgent?.representative, sessTasks: lead.leadAgent?.tasks ?? [], sortedSubs: lead.secondarySubagents, ownerTasks: lead.ownerTasks)
+        return agentSessionBody(agentTitle: lead.label, projSlug: lead.slug, projLabel: lead.label, isNamedProjectLead: true, item: lead.leadAgent?.representative, sessTasks: lead.leadAgent?.tasks ?? [], sortedSubs: lead.secondarySubagents)
     }
 
     func generalProjectCanvas(canon: String) -> some View {
@@ -173,13 +173,12 @@ extension CalmRailV5RootView {
     func agentCanvas(sessionKey: String, focusTaskId: Int) -> some View {
         let rk = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask })?.groupKey ?? sessionKey
         let sessTasks = IdeStore.sortPanelTasks(s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && ($0.groupKey == rk || $0.groupKey == sessionKey) })
-        let ownerTasks = IdeStore.sortPanelTasks(s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && $0.isOwnerTask && ($0.groupKey == rk || $0.groupKey == sessionKey) })
         let fb = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask }) ?? (s.loadedTask?.id == focusTaskId && s.loadedTask?.isOwnerTask == false ? s.loadedTask : nil) ?? s.task
         let item = sessTasks.first(where: { $0.id == focusTaskId }) ?? sessTasks.first(where: { $0.countsAsWaiting }) ?? sessTasks.first(where: { $0.status == "working" }) ?? sessTasks.first ?? fb
         let slug = CalmRailModel.canonicalProjectSlug(item?.project ?? "", projects: s.projects), projLabel = CalmRailModel.projectLabel(for: slug, projects: s.projects)
         let agentTitle = CalmRailModel.stableSessionTitle(for: sessTasks, fallback: item)
         let named = CalmRailModel.isNamedProject(slug) && (CalmRailModel.projectHasFolder(slug, projects: s.projects) || !s.projects.contains { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
-        return agentSessionBody(agentTitle: named ? projLabel : agentTitle, projSlug: slug, projLabel: projLabel, isNamedProjectLead: named, item: item, sessTasks: sessTasks, sortedSubs: SubagentItem.sorted(s.subagents), ownerTasks: ownerTasks)
+        return agentSessionBody(agentTitle: named ? projLabel : agentTitle, projSlug: slug, projLabel: projLabel, isNamedProjectLead: named, item: item, sessTasks: sessTasks, sortedSubs: SubagentItem.sorted(s.subagents))
     }
 
     func rightPanelToggleButton(ownerWaiting: Int = 0, activeSubs: Int = 0) -> some View {
@@ -191,16 +190,16 @@ extension CalmRailV5RootView {
         }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
     }
 
-    func agentSessionBody(agentTitle: String, projSlug slug: String, projLabel: String, isNamedProjectLead: Bool, item: TaskItem?, sessTasks: [TaskItem], sortedSubs: [SubagentItem], ownerTasks: [TaskItem] = []) -> some View {
+    func agentSessionBody(agentTitle: String, projSlug slug: String, projLabel: String, isNamedProjectLead: Bool, item: TaskItem?, sessTasks: [TaskItem], sortedSubs: [SubagentItem]) -> some View {
         let activeSubs = sortedSubs.filter(\.isWorking), ownerWaitingSubs = sortedSubs.filter(\.isOwnerWaiting)
         let projItem = s.projects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
         let rt = CalmRailModel.sessionRuntimeStatus(for: item, tasks: sessTasks, activeSubsCount: activeSubs.count, project: projItem, vmConnected: s.vmConnected)
         let backedMap = CalmRailModel.activeSubagentTaskMap(allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects)
         let visible = CalmRailModel.filterVisibleSessionTasks(sessTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, backedMap: backedMap), scopeKey = isNamedProjectLead ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? "")"
         let inProgIds = CalmRailModel.inProgressTaskIds(from: visible, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, backedMap: backedMap)
-        let nsT = visible.filter { !inProgIds.contains($0.id) && !CalmRailModel.isTaskDone($0) && $0.status != "dropped" } + ownerTasks.filter { $0.status != "dropped" && !CalmRailModel.isTaskDone($0) }
+        let nsT = visible.filter { !inProgIds.contains($0.id) && !CalmRailModel.isTaskDone($0) && $0.status != "dropped" }
         let ipT = visible.filter { inProgIds.contains($0.id) }
-        let baseDnT = visible.filter { CalmRailModel.isTaskDone($0) } + ownerTasks.filter { CalmRailModel.isTaskDone($0) }
+        let baseDnT = visible.filter { CalmRailModel.isTaskDone($0) }
         let olderDoneExtra: [TaskItem] = {
             guard isNamedProjectLead, !slug.isEmpty else { return [] }
             let extras = s.olderDoneTasks(for: slug)
@@ -268,7 +267,7 @@ extension CalmRailV5RootView {
                 rightPanelToggleButton(ownerWaiting: ownerWaitingSubs.count, activeSubs: activeSubs.count)
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
-            if item != nil || isNamedProjectLead || !ownerTasks.isEmpty {
+            if item != nil || isNamedProjectLead {
                 let timelineScopeKey = PromptTimelineStore.scopeKey(projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id)
                 SessionTimelineScrollWrapper(
                     s: s, timelineScopeKey: timelineScopeKey, isPromptsTab: eff == "prompts",

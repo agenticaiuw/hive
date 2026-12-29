@@ -16,8 +16,6 @@ final class IdeStore: ObservableObject {
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
     @Published var loadedTask: TaskItem? = nil
-    @Published var alwaysOnAgents: [AlwaysOnAgent] = []
-    @Published var specialists: [SpecialistItem] = []
     @Published var nodes: [NodeItem] = []
     @Published var now: Int64 = 0
     @Published var planning = false
@@ -79,6 +77,7 @@ final class IdeStore: ObservableObject {
     var inspectedSubagentParentTaskId: Int = 0
     @Published var subagentLog: [ChatEntry] = []
     @Published var loadingSubagent = false
+    var refreshingInspectedSubagent = false
     var seenOwnerWaitingKeys: Set<String> = []
     var seededOwnerWaitingNotifications = false
     var pendingInspectSubagentId: String? = nil
@@ -130,9 +129,7 @@ final class IdeStore: ObservableObject {
     var ttsSessionSeq: Int = 0
     var ttsWorkTask: Task<Void, Never>? = nil
     var ttsLocalProc: Process? = nil
-    @Published var viewingOrchestrator = false
     @Published var kbViewRev: Int64 = 0
-    @Published var showIndexLife = false
     var uiDrafts: [String: String] = [:]
     var uiDraftTimestamps: [String: Int64] = [:]
     @Published var activeTaskDraftId: Int? = nil
@@ -151,8 +148,6 @@ final class IdeStore: ObservableObject {
     private var lastNowPublish: Date = .distantPast
     var kbViewTab = "people"
     @Published var settingsOverlay: SettingsOverlay? = nil
-    @Published var showAlwaysOnInspector = false
-    @Published var alwaysOnFocus = ""
     @Published var expandSavedLogins = false
     @Published var settingsTab = "general"
     @Published var idea = ""
@@ -243,7 +238,6 @@ final class IdeStore: ObservableObject {
         if !model.isEmpty && !list.contains(model) { list.append(model) }
         return list
     }
-    @Published var showTerm = false
     @Published var log: [ChatEntry] = []
     @Published var loadingChat = false
     @Published var chatError = ""
@@ -263,9 +257,6 @@ final class IdeStore: ObservableObject {
     @Published var statusNote = ""
     @Published var termInput = ""
     @Published var termLog = ""
-    @Published var auditPlan: CodebaseAuditPlan? = nil
-    @Published var loadingAuditPlan = false
-    @Published var knowledgeHealth: KnowledgeHealth? = nil
     // Whether Hive Server answers (from /api/state and the daemon's ~/.config/hive/status.json), and macOS permission resets.
     @Published var serverOnline = true
     @Published var connectionError = ""
@@ -661,8 +652,8 @@ final class IdeStore: ObservableObject {
                 if p.tasks != nil || p.projects != nil {
                     applyOptimisticReadState(to: &nextTasks, projects: &nextProjects)
                 }
-                if p.tasks != nil || p.approvals != nil {
-                    applyOptimisticWaitingState(to: &nextTasks, approvals: &nextApprovals, requestGen: reqGen)
+                if p.tasks != nil || p.approvals != nil || p.projects != nil {
+                    applyOptimisticWaitingState(to: &nextTasks, approvals: &nextApprovals, projects: &nextProjects, requestGen: reqGen)
                 }
                 if p.projects != nil && nextProjects != projects { projects = nextProjects }
                 if p.tasks != nil {
@@ -676,13 +667,14 @@ final class IdeStore: ObservableObject {
                 if let next = p.objects, next != objects { objects = next }
                 if let next = p.apps, next != apps { apps = next }
                 if let next = p.nodes, next != nodes { nodes = next }
-                if let next = p.alwaysOnAgents, next != alwaysOnAgents { alwaysOnAgents = next }
-                if let next = p.specialists, next != specialists { specialists = next }
                 if p.planning != planning { planning = p.planning }
                 if p.planningFolders != planningFolders { planningFolders = p.planningFolders }
                 if abs(p.now - now) >= 30_000 || now == 0 {
                     now = p.now
                     lastNowPublish = Date()
+                }
+                if Self.shouldAutoPollInspectedSubagent(rightPanelOpen: rightPanelOpen, activeTabKind: activeRightPanelTab?.kind, sub: inspectedSubagent) {
+                    refreshInspectedSubagent()
                 }
             }
             if (page == .rules || searching), parsed?.rules == nil, let rs = await api("GET", "/api/rules") as? [[String: Any]] { applyRules(rs) }
@@ -708,10 +700,6 @@ final class IdeStore: ObservableObject {
                     let next = rows.map(SavedCredential.init)
                     if next != credentials { credentials = next }
                 }
-            }
-            if page == .rules || page == .knowledge, let h = await api("GET", "/api/knowledge/health") as? [String: Any] {
-                let parsed = KnowledgeHealth.parse(h)
-                if parsed != knowledgeHealth { knowledgeHealth = parsed }
             }
             if page == .accounts { applyAccounts(await api("GET", "/api/accounts")) }
             if models.isEmpty || providers.allSatisfy({ $0.defaultModel.isEmpty }) { refreshProviders() }
@@ -928,10 +916,16 @@ final class IdeStore: ObservableObject {
     }
 
     nonisolated static func totalOwnerWaitingBadgeCount(tasks: [TaskItem], approvalsCount: Int, projects: [ProjectItem] = []) -> Int {
-        let topLevel = tasks.filter { $0.status != "dropped" && !$0.isSubagentTask }
-        let ownerTasks = topLevel.filter { (!$0.isOwnerTask && $0.isOwnerWaitingTask) || $0.isActionableOwnerTask }.count
-        let subWaiting = topLevel.filter { !$0.isOwnerTask }.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }
-        return max(0, ownerTasks + subWaiting + max(0, approvalsCount))
+        let archivedSlugs = Set(projects.filter { $0.status.lowercased() == "archived" }.map { $0.slug.lowercased() })
+        let topLevel = tasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && !archivedSlugs.contains($0.project.lowercased()) }
+        let serverWaitBySlug: [String: Int] = Dictionary(projects.filter { $0.status.lowercased() != "archived" }.compactMap { p in
+            p.serverWaitingCount.map { (p.slug.lowercased(), max(0, $0)) }
+        }, uniquingKeysWith: max)
+        let serverSum = serverWaitBySlug.values.reduce(0, +)
+        let uncountedTop = topLevel.filter { serverWaitBySlug[$0.project.lowercased()] == nil }
+        let ownerTasks = uncountedTop.filter { $0.isOwnerWaitingTask }.count
+        let subWaiting = uncountedTop.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }
+        return max(0, serverSum + ownerTasks + subWaiting + max(0, approvalsCount))
     }
 
     nonisolated static func ownerWaitingNotificationKey(taskId: Int, updated: Int64) -> String {
@@ -945,15 +939,13 @@ final class IdeStore: ObservableObject {
         seeded: inout Bool
     ) -> [(key: String, taskId: Int, subagentId: String, title: String, body: String)] {
         var current: [(key: String, taskId: Int, subagentId: String, title: String, body: String)] = []
-        for t in tasks where t.status != "dropped" && !t.isSubagentTask {
+        for t in tasks where t.status != "dropped" && !t.isSubagentTask && !t.isOwnerTask {
             let proj = t.project.isEmpty ? "Hive" : t.project
-            if !t.isOwnerTask && t.isOwnerWaitingTask {
+            if t.isOwnerWaitingTask {
                 current.append((ownerWaitingNotificationKey(taskId: t.id, updated: t.updated), t.id, t.waitingSubagentIds.first ?? "", "Waiting on you in \(proj)", t.decisionPrompt.isEmpty ? "Waiting for your input." : t.decisionPrompt))
-            } else if !t.isOwnerTask && t.subagentOwnerWaitingCount > 0 {
+            } else if t.subagentOwnerWaitingCount > 0 {
                 let n = t.subagentOwnerWaitingCount
                 current.append((ownerWaitingNotificationKey(taskId: t.id, updated: t.updated), t.id, t.waitingSubagentIds.first ?? "", "Subagent waiting in \(proj)", n == 1 ? "1 subagent waiting for your reply in \(t.displayTitle)" : "\(n) subagents waiting for your reply in \(t.displayTitle)"))
-            } else if t.isActionableOwnerTask {
-                current.append((ownerWaitingNotificationKey(taskId: t.id, updated: t.updated), t.id, "", "Action needed in \(proj)", t.displayTitle.isEmpty ? "Action needed." : t.displayTitle))
             }
         }
         for a in approvals where a.status == "pending" {

@@ -854,10 +854,29 @@ struct ChatEditor: NSViewRepresentable {
     }
 }
 
-/// Full-width stacked clarification card with zero ellipsis truncation; flows naturally inline inside scrollable views or caps height over live HTML canvas.
+/// Full-width stacked clarification card with scannable single-line option rows and zero duplicated outcome prose.
 struct ComposerDecisionCard: View {
-    let task: TaskItem; @Binding var selection: ClarifyOption?; var inline = false; @State private var expanded = false
+    let task: TaskItem; @Binding var selection: ClarifyOption?; var inline = false; var hasOutcomeAbove = false; @State private var expanded = false
+    static func compactOptionDetail(_ rawDetail: String, label: String) -> String {
+        let collapsed = rawDetail.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lbl = label.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "" }
+        let lowD = collapsed.lowercased(), lowL = lbl.lowercased()
+        if !lowL.isEmpty && (lowD == lowL || lowL.contains(lowD) || (lowD.hasPrefix(lowL) && collapsed.count <= lbl.count + 16)) { return "" }
+        let firstSentence: String = {
+            if let r = collapsed.range(of: #"(?<=[.!?])\s+"#, options: .regularExpression) {
+                let head = String(collapsed[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if head.count >= 16 && head.count <= 115 { return head }
+            }
+            return collapsed
+        }()
+        guard firstSentence.count > 110 else { return firstSentence }
+        let cut = firstSentence.prefix(108)
+        let clean = cut.lastIndex(of: " ").map { String(cut[..<$0]) } ?? String(cut)
+        return clean.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-—")) + "…"
+    }
     private var distinctWhy: String {
+        guard !hasOutcomeAbove else { return "" }
         let w = task.why.trimmingCharacters(in: .whitespacesAndNewlines), p = task.decisionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         return (!w.isEmpty && !p.localizedCaseInsensitiveContains(w.prefix(24)) && !w.localizedCaseInsensitiveContains(p.prefix(24))) ? w : ""
     }
@@ -900,16 +919,19 @@ struct ComposerDecisionCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(task.clarifyOptions) { option in
                     let on = selection == option
+                    let sub = Self.compactOptionDetail(option.detail, label: option.label)
                     Button { selection = on ? nil : option } label: {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 13)).foregroundStyle(on ? Ink.honey : Ink.muted).padding(.top, 1.5)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(option.label).font(inter(13, .semibold)).foregroundStyle(Ink.text).fixedSize(horizontal: false, vertical: true)
-                                if !option.detail.isEmpty { Text(option.detail).font(inter(12)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true) }
-                                if option.recommended { Text("Recommended").font(inter(11.5, .semibold)).foregroundStyle(Ink.honey).fixedSize(horizontal: false, vertical: true) }
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: on ? "checkmark.circle.fill" : "circle").font(.system(size: 13)).foregroundStyle(on ? Ink.honey : Ink.muted)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(option.label).font(inter(13, .semibold)).foregroundStyle(Ink.text).lineLimit(1)
+                                    if option.recommended { Text("Recommended").font(inter(11, .semibold)).foregroundStyle(Ink.honey).fixedSize() }
+                                }
+                                if !sub.isEmpty { Text(sub).font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(1) }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8).background(on ? Ink.honeyBg : Ink.hover, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? Ink.honey : Ink.line)).contentShape(RoundedRectangle(cornerRadius: 10))
-                    }.buttonStyle(HandPlain()).handCursor().accessibilityValue(on ? "Selected" : "Unselected")
+                    }.buttonStyle(HandPlain()).handCursor().help(option.detail.isEmpty ? option.label : option.detail).accessibilityValue(on ? "Selected" : "Unselected")
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1419,76 +1441,5 @@ struct Composer: View {
                 }
             }.padding(8).frame(minWidth: 170).background(Ink.card).preferredColorScheme(.dark)
         }
-    }
-}
-// MARK: - Folder Audit Plan & Terminal
-
-struct CodebaseAuditView: View {
-    let plan: CodebaseAuditPlan
-    @ObservedObject var s: IdeStore
-    private func kpi(_ label: String, _ value: String, warn: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(inter(11)).foregroundStyle(Ink.faint)
-            Text(value).font(inter(14, .semibold)).foregroundStyle(warn ? Ink.honey : Ink.text).lineLimit(1)
-        }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
-    }
-
-    var body: some View {
-        PageColumn(maxWidth: 780) {
-            Card {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 8) {
-                        Text("Codebase Audit Plan — \(plan.name)").font(inter(15.5, .semibold))
-                        Spacer()
-                        IconButton(icon: "xmark", help: "Close audit plan") { s.dismissAuditPlan() }
-                    }
-                    HStack(spacing: 8) {
-                        kpi("Codebase", "\(plan.codeFiles) files, \(plan.totalLoc >= 1000 ? String(format: "%.1fk", Double(plan.totalLoc) / 1000) : "\(plan.totalLoc)") LOC")
-                        kpi("Git history", "\(plan.gitCommits) commits")
-                        kpi("Tests", "\(plan.testFiles) files (\(plan.hasPropertyTests ? "property" : "0 property"))", warn: !plan.hasPropertyTests)
-                        kpi("Hotspots", "\(plan.hotspots.count) large, \(plan.findingsTotal) flags", warn: plan.findingsTotal > 0 || !plan.hotspots.isEmpty)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(plan.steps) { step in
-                            Button { s.toggleAuditStep(step.id) } label: {
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(systemName: step.enabled ? "checkmark.circle.fill" : "circle").font(.system(size: 16))
-                                        .foregroundStyle(step.enabled ? Ink.honey : Ink.faint).padding(.top, 1)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(step.title).font(inter(13.5, .semibold)).foregroundStyle(step.enabled ? Ink.text : Ink.muted)
-                                        Text(step.detail).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2)
-                                    }
-                                    Spacer(minLength: 0)
-                                }.padding(10).background(step.enabled ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
-                            }.buttonStyle(HandPlain())
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        Button("Start audit") { s.startCodebaseAudit() }.buttonStyle(Pill(primary: true)).disabled(!plan.steps.contains(where: \.enabled))
-                        Button("Close") { s.dismissAuditPlan() }.buttonStyle(Pill())
-                        Spacer()
-                        Text("Runs via your active agent and opens an interactive Audit Workspace.").font(inter(11.5)).foregroundStyle(Ink.faint)
-                    }
-                }.padding(18)
-            }
-        }
-    }
-}
-
-struct TerminalPane: View {
-    @ObservedObject var s: IdeStore
-    @FocusState private var focus: Bool
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Hair()
-            ScrollView { Text(s.termLog).font(mono()).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18).padding(.top, 12) }
-                .defaultScrollAnchor(.bottom).frame(height: 150)
-            HStack(spacing: 8) {
-                Text("$").font(mono(12.5)).foregroundStyle(Ink.honey)
-                TextField("", text: $s.termInput).textFieldStyle(.plain).font(mono(12.5)).focused($focus).onSubmit { s.runTerminalCommand() }
-            }.padding(.horizontal, 18).padding(.vertical, 11)
-        }.background(Ink.side).onAppear { focus = true }
     }
 }

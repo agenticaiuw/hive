@@ -50,7 +50,7 @@ export function isSecondaryProjectSubagent(t, projects = []) {
 }
 const isExplicitSub = t => Boolean(t && (t.is_subagent === true || Number(t.parent_task_id || 0) > 0 || Number(t.effective_parent_task_id || 0) > 0 || (typeof t.handoff_from === 'string' && t.handoff_from.trim()) || t.agent_role === 'subagent' || t.mode === 'subagent'));
 export const isSub = (t, projects = []) => isExplicitSub(t) || isSecondaryProjectSubagent(t, projects);
-export const isBg = t => Boolean(t && (t.is_system_service || String(t.title || '').startsWith('Index My Life (Incremental')));
+export const isBg = t => Boolean(t && t.is_system_service);
 export const sessionGroupKey = t => t?.agent_role === 'external' && t?.agent_name ? `x:${t.agent_name}` : (Number(t?.agent_id) > 0 ? `a:${t.agent_id}` : `t:${t?.id || 0}`);
 const taskHarness = t => {
   const n = String(t?.agent_name || '').toLowerCase();
@@ -58,10 +58,9 @@ const taskHarness = t => {
   if (t?.agent_role === 'external' || t?.mode === 'external' || (t?.agent_role !== 'worker' && n.includes(':') && hit)) return hit ? hit[1] : 'External';
   return 'Hive';
 };
-const taskRank = t => (isTaskOwnerWaiting(t) || isUnblockedOwnerTask(t)) ? 0 : t.status === 'needs' ? 1 : t.status === 'working' ? 2 : t.status === 'done' ? 4 : 3;
+const taskRank = t => isTaskOwnerWaiting(t) ? 0 : t.status === 'needs' ? 1 : t.status === 'working' ? 2 : t.status === 'done' ? 4 : 3;
 const sortSessionTasks = list => [...(list || [])].sort((a, b) => taskRank(a) - taskRank(b) || (+(b.updated || b.at || 0) - +(a.updated || a.at || 0)) || (+b.id - +a.id));
 export const isTaskOwnerWaiting = t => Boolean(t && t.status === 'needs' && t.needs_kind !== 'parent' && t.needs_kind !== 'harness');
-export const isUnblockedOwnerTask = t => Boolean(t && t.assignee === 'owner' && !['done', 'dropped', 'waiting_on'].includes(t.status) && !(Array.isArray(t.blocked_by) && t.blocked_by.length > 0));
 export const taskOutcomeAt = t => Number(t?.outcome_at || 0) || (t?.status === 'done' ? Number(t?.completed_at || 0) : 0);
 export const taskSubOwnerWaitingCount = t => Math.max(0, Number(t?.subagent_owner_waiting_count || 0) || 0);
 export const isSubWorking = s => /^(working|running|active|in_?progress)$/i.test(String(s?.status || '').trim());
@@ -212,9 +211,11 @@ export function deriveProjects(state, opts = {}) {
     if (pCreated > 0 && (!g.createdAt || pCreated < g.createdAt)) g.createdAt = pCreated;
     g.label = projectDisplayLabel(sl, { ...(meta.get(sl.toLowerCase()) || p), path: g.path, vm_path: g.vmPath });
   }
-  const rawProjTasksByKey = new Map();
+  const rawProjTasksByKey = new Map(), allTasksById = new Map();
   for (const t of state?.tasks || []) {
-    if (!t || t.status === 'dropped' || (isBg(t) && t.status !== 'needs')) continue;
+    if (!t) continue;
+    if (Number(t.id) > 0) allTasksById.set(Number(t.id), t);
+    if (t.status === 'dropped' || t.assignee === 'owner' || (isBg(t) && t.status !== 'needs')) continue;
     const sl = resolveProjectKey(t.project), lk = String(sl || '').toLowerCase();
     if (isNamedProject(sl)) {
       let arr = rawProjTasksByKey.get(lk);
@@ -224,20 +225,28 @@ export function deriveProjects(state, opts = {}) {
     if (isSub(t, reg)) continue;
     const g = ensure(sl, meta.get(lk));
     g.tasks.push(t);
-    if (t.assignee !== 'owner') {
-      g.agentTaskCount++;
-      if (isTaskOwnerWaiting(t)) g.ownWaiting++;
-      else if (ACTIVE_AGENT_STATUSES.has(t.status)) { g.active++; if (t.status === 'working') g.working++; }
-      else if (t.status === 'done') { g.done++; if (isPanelTaskUnread(t)) g.unreadDone++; }
-      g.subWaitFromTasks += taskSubOwnerWaitingCount(t);
-    } else if (isUnblockedOwnerTask(t)) {
-      g.ownWaiting++;
-    }
+    g.agentTaskCount++;
+    if (isTaskOwnerWaiting(t)) g.ownWaiting++;
+    else if (t.status === 'working') { g.active++; g.working++; }
+    else if (t.status === 'done') { g.done++; if (isPanelTaskUnread(t)) g.unreadDone++; }
+    g.subWaitFromTasks += taskSubOwnerWaitingCount(t);
     const outAt = taskOutcomeAt(t);
     if (outAt > g.lastOutcomeAt) g.lastOutcomeAt = outAt;
     const tAt = Number(t.at || 0);
     if (tAt > 0 && (!g.createdAt || tAt < g.createdAt)) g.createdAt = tAt;
     g.latest = Math.max(g.latest, +(t.updated || t.at || 0));
+  }
+  const approvalsByProjKey = new Map();
+  for (const a of state?.approvals || []) {
+    if (!a) continue;
+    const tid = Number(a.task_id || 0), linked = tid > 0 ? allTasksById.get(tid) : null;
+    const rawP = a.project || linked?.project || '';
+    const sl = resolveProjectKey(rawP);
+    if (!isNamedProject(sl)) continue;
+    const lk = sl.toLowerCase();
+    let arr = approvalsByProjKey.get(lk);
+    if (!arr) { arr = []; approvalsByProjKey.set(lk, arr); }
+    arr.push(a);
   }
   const prefSlugLow = canonicalProjectSlug(opts?.preferredProjectSlug || '', reg).toLowerCase();
   const prefAgentKey = String(opts?.preferredAgentKey || '').trim();
@@ -256,27 +265,43 @@ export function deriveProjects(state, opts = {}) {
       const leadAidMeta = Number(p?.lead_agent_id || 0), chosenAid = Number(lead.rep?.agent_id || 0);
       const leadMatchesServer = leadAidMeta <= 0 || chosenAid <= 0 || leadAidMeta === chosenAid;
       const hasUnloadedDone = leadMatchesServer && otherDone === 0 && serverDone > visLeadDone;
-      g.tasks = sortSessionTasks([...lead.tasks, ...leadInfo.ownerTasks]);
+      g.tasks = sortSessionTasks(lead.tasks);
       g.done = hasUnloadedDone ? serverDone : visLeadDone;
       g.unreadDone = hasUnloadedDone ? Math.max(visLeadUnread, serverUnread) : visLeadUnread;
       g.working = lead.working; g.active = lead.active;
-      g.ownWaiting = lead.ownWaiting;
+      g.waitingTasks = g.tasks.filter(isTaskOwnerWaiting);
+      g.ownWaiting = g.waitingTasks.length;
       g.subOwnerWaiting = Math.max(lead.subOwnerWaiting, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
-      g.waiting = g.ownWaiting + g.subOwnerWaiting;
+      g.waitingSubagentIds = lead.waitingSubagentIds || [];
+      g.hasError = Boolean(lead.hasError);
       g.rep = lead.rep;
       if (chosenAid > 0) g.leadAgentId = chosenAid;
       if (Number(lead.rep?.id || 0) > 0) g.leadTaskId = Number(lead.rep.id);
     } else {
       g.done = Math.max(g.done, Number(p?.done_count || 0) || 0);
       g.unreadDone = Math.max(g.unreadDone, Number(p?.unread_done_count || 0) || 0);
-      g.subOwnerWaiting = Math.max(g.subWaitFromTasks, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
-      g.waiting = g.ownWaiting + g.subOwnerWaiting;
       g.tasks = sortSessionTasks(g.tasks);
-      const visAgentTasks = filterVisibleSessionTasks(g.tasks.filter(x => x.assignee !== 'owner'), ctx);
+      g.waitingTasks = g.tasks.filter(isTaskOwnerWaiting);
+      g.ownWaiting = g.waitingTasks.length;
+      g.subOwnerWaiting = Math.max(g.subWaitFromTasks, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
+      g.waitingSubagentIds = [];
+      g.hasError = g.waitingTasks.some(isNeedsError);
+      const visAgentTasks = filterVisibleSessionTasks(g.tasks, ctx);
       g.working = visAgentTasks.filter(x => isTaskInProgress(x, ctx)).length;
       g.active = g.working;
-      g.rep = g.tasks.find(x => x.assignee !== 'owner' && (isTaskOwnerWaiting(x) || isTaskInProgress(x, ctx))) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
+      g.rep = g.tasks.find(x => isTaskOwnerWaiting(x) || isTaskInProgress(x, ctx)) || g.tasks[0] || null;
     }
+    const waitTaskIds = new Set(g.waitingTasks.map(x => Number(x.id)));
+    const waitSubIdSet = new Set((g.waitingSubagentIds || []).map(x => String(x).replace(/^task-/, '')));
+    const projAps = approvalsByProjKey.get(key) || [];
+    g.extraApprovals = projAps.filter(a => {
+      const tid = Number(a.task_id || 0);
+      if (tid > 0 && (waitTaskIds.has(tid) || waitSubIdSet.has(String(tid)))) return false;
+      return true;
+    });
+    g.approvalWaiting = g.extraApprovals.length;
+    const serverWaiting = typeof p?.waiting_count === 'number' && Number.isFinite(p.waiting_count) ? Math.max(0, Number(p.waiting_count)) : null;
+    g.waiting = serverWaiting !== null ? serverWaiting : (g.ownWaiting + g.subOwnerWaiting + g.approvalWaiting);
     g.lastOutcomeAt = Math.max(g.lastOutcomeAt, Number(p?.last_outcome_at || 0));
     const pCreated = Number(p?.created_at || 0);
     if (pCreated > 0 && (!g.createdAt || pCreated < g.createdAt)) g.createdAt = pCreated;
@@ -302,7 +327,22 @@ export function deriveStandaloneSessions(state) {
     const sl = canonicalProjectSlug(t.project, reg);
     return !isNamedProject(sl) || !folderSlugs.has(sl.toLowerCase());
   });
-  return deriveProjectAgents(standaloneTasks, reg, state?.tasks || []);
+  const sessions = deriveProjectAgents(standaloneTasks, reg, state?.tasks || []);
+  const aps = state?.approvals || [];
+  if (aps.length) {
+    for (const s of sessions) {
+      const taskIds = new Set(s.tasks.map(t => Number(t.id)));
+      const waitIds = new Set((s.waitingTasks || []).map(t => Number(t.id)));
+      const waitSubs = new Set((s.waitingSubagentIds || []).map(x => String(x).replace(/^task-/, '')));
+      s.extraApprovals = aps.filter(a => {
+        const tid = Number(a?.task_id || 0);
+        return tid > 0 && taskIds.has(tid) && !waitIds.has(tid) && !waitSubs.has(String(tid));
+      });
+      s.approvalWaiting = s.extraApprovals.length;
+      s.waiting = s.ownWaiting + s.subOwnerWaiting + s.approvalWaiting;
+    }
+  }
+  return sessions;
 }
 
 export function deriveProjectAgents(tasks = [], projects = [], allTasks = null) {
@@ -323,7 +363,8 @@ export function deriveProjectAgents(tasks = [], projects = [], allTasks = null) 
     const sorted = sortSessionTasks(raw);
     const rep = sorted.find(x => isTaskOwnerWaiting(x)) || sorted.find(x => x.status === 'needs') || sorted.find(x => x.status === 'working') || sorted[0];
     const rootTask = byCreated.find(x => x.mode !== 'checklist') || byCreated[0] || rep;
-    const ownWaiting = raw.filter(isTaskOwnerWaiting).length;
+    const waitingTasks = sorted.filter(isTaskOwnerWaiting);
+    const ownWaiting = waitingTasks.length;
     const subOwnerWaiting = raw.reduce((n, t) => n + taskSubOwnerWaitingCount(t), 0);
     const waiting = ownWaiting + subOwnerWaiting;
     const waitingSubagentIds = [];
@@ -348,7 +389,7 @@ export function deriveProjectAgents(tasks = [], projects = [], allTasks = null) 
     agents.push({
       key, id: key, title: stableSessionTitle(byCreated), harness: taskHarness(rep),
       rep, rootTask, projectSlug: canonicalProjectSlug(rep?.project || rootTask?.project || '', projects),
-      tasks: sorted, waiting, ownWaiting, subOwnerWaiting, waitingSubagentIds, hasError, working, active, done, unreadDone, total: raw.length, latest, lastOutcomeAt, createdAt,
+      tasks: sorted, waitingTasks, extraApprovals: [], approvalWaiting: 0, waiting, ownWaiting, subOwnerWaiting, waitingSubagentIds, hasError, working, active, done, unreadDone, total: raw.length, latest, lastOutcomeAt, createdAt,
     });
   }
   agents.sort((a, b) => (b.lastOutcomeAt - a.lastOutcomeAt) || (b.createdAt - a.createdAt) || a.title.localeCompare(b.title));
@@ -373,9 +414,8 @@ export function deriveProjectAgents(tasks = [], projects = [], allTasks = null) 
 }
 
 export function groupProjectAgents(tasks = [], projects = []) {
-  const ownerTasks = sortSessionTasks((tasks || []).filter(t => t && t.assignee === 'owner' && t.status !== 'dropped'));
   const agents = deriveProjectAgents(tasks, projects);
-  return { agents, ownerTasks, agentCount: agents.length, taskCount: agents.reduce((n, a) => n + a.total, 0) };
+  return { agents, agentCount: agents.length, taskCount: agents.reduce((n, a) => n + a.total, 0) };
 }
 
 export function mergeProjectSubagents(live = [], secondary = []) {
@@ -399,7 +439,6 @@ export function deriveProjectLead(slug, state, liveSubagents = [], opts = {}) {
   const projMeta = reg.find(p => String(p?.slug || '').toLowerCase() === canon.toLowerCase());
   const label = projectDisplayLabel(canon, projMeta);
   const projTasks = Array.isArray(opts?.projTasks) ? opts.projTasks : (state?.tasks || []).filter(t => t && t.status !== 'dropped' && (!isBg(t) || t.status === 'needs') && canonicalProjectSlug(t.project, reg) === canon);
-  const ownerTasks = sortSessionTasks(projTasks.filter(t => t.assignee === 'owner'));
   const topAgentRows = projTasks.filter(t => t.assignee !== 'owner' && !isExplicitSub(t));
   const candidates = deriveProjectAgents(topAgentRows, []);
   const leadAid = Number(projMeta?.lead_agent_id || 0), leadTid = Number(projMeta?.lead_task_id || 0);
@@ -417,7 +456,7 @@ export function deriveProjectLead(slug, state, liveSubagents = [], opts = {}) {
   const topRanked = ranked[0] || null;
   const storedUsable = Boolean(stored && !isErrorOnly(stored) && !isBgCandidate(stored) && (isLiveCandidate(stored) || !isActiveInteractiveLead(topRanked)));
   const chosen = (preferred && (isLiveCandidate(preferred) || !storedUsable)) ? preferred : (storedUsable ? stored : (topRanked || stored));
-  if (!chosen) return { slug: canon, label, leadAgent: null, secondarySubagents: sortSessionSubagents(liveSubagents), ownerTasks };
+  if (!chosen) return { slug: canon, label, leadAgent: null, secondarySubagents: sortSessionSubagents(liveSubagents) };
   const chosenAid = Number(chosen.rep?.agent_id || leadAid || 0), chosenTid = Number(chosen.rep?.id || leadTid || 0);
   const leadIds = new Set(chosen.tasks.filter(t => t.assignee !== 'owner').map(t => +t.id));
   const mergedLeadTasks = [...chosen.tasks.filter(t => t.assignee !== 'owner')];
@@ -469,7 +508,7 @@ export function deriveProjectLead(slug, state, liveSubagents = [], opts = {}) {
   const mergedSubs = mergeProjectSubagents(liveSubagents, secondary);
   const leadCtx = { allTasks: state?.tasks || [], subagents: mergedSubs, projects: reg };
   const visLead = filterVisibleSessionTasks(sortedLead, leadCtx);
-  const leadOwnWaiting = sortedLead.filter(isTaskOwnerWaiting).length + ownerTasks.filter(isUnblockedOwnerTask).length;
+  const leadOwnWaiting = sortedLead.filter(isTaskOwnerWaiting).length;
   const leadSubWaitFromTasks = sortedLead.reduce((n, t) => n + taskSubOwnerWaitingCount(t), 0);
   const liveSubOwnerWaiting = mergedSubs.filter(isSubOwnerWaiting).length;
   const leadSubOwnerWaiting = Math.max(leadSubWaitFromTasks, liveSubOwnerWaiting);
@@ -499,7 +538,7 @@ export function deriveProjectLead(slug, state, liveSubagents = [], opts = {}) {
     hasError: sortedLead.some(t => isTaskOwnerWaiting(t) && isNeedsError(t)),
     latest: Math.max(chosen.latest, ...sortedLead.map(t => +(t.updated || t.at || 0))),
   };
-  return { slug: canon, label, leadAgent, secondarySubagents: mergedSubs, ownerTasks };
+  return { slug: canon, label, leadAgent, secondarySubagents: mergedSubs };
 }
 
 export function groupProjectTasks(rows = []) {
@@ -536,12 +575,44 @@ export const sessionTransferMeta = t => {
   return { id: +t.id, agentId: +t.agent_id || 0, isExternal: true, target: 'hive', label: 'Transfer to Hive' };
 };
 
-export function computeOwnerWaitCount(state) {
-  const tasks = state?.tasks || [], aps = state?.approvals || [], regProjs = state?.projects || [];
-  const waitT = tasks.filter(t => t && !isBg(t) && !isSub(t, regProjs) && (t.assignee !== 'owner' ? isTaskOwnerWaiting(t) : isUnblockedOwnerTask(t)));
-  const allAgents = deriveProjectAgents(tasks, regProjs);
-  const subWait = allAgents.reduce((n, a) => n + (Number(a.subOwnerWaiting) || 0), 0);
-  return waitT.length + aps.length + subWait;
+export function deriveCanonicalWaiting(state, { folderProjects = null, standaloneSessions = null } = {}) {
+  const fProjects = folderProjects ?? deriveFolderProjects(state);
+  const sSessions = standaloneSessions ?? deriveStandaloneSessions(state);
+  const items = [], seenTaskIds = new Set(), seenAprIds = new Set();
+  const pushFromGroup = (g, isProj) => {
+    const extraAps = Array.isArray(g.extraApprovals) ? g.extraApprovals : [];
+    for (const a of extraAps) {
+      const aid = String(a?.id || '');
+      if (aid && seenAprIds.has(aid)) continue;
+      if (aid) seenAprIds.add(aid);
+      items.push({ id: aid || `apr-${items.length}`, tid: Number(a?.task_id || 0), title: a?.summary || a?.task_title || a?.target_app || 'Approval needed', alert: false, meta: 'Approval' });
+    }
+    const waitTasks = Array.isArray(g.waitingTasks) ? g.waitingTasks : (g.tasks || []).filter(isTaskOwnerWaiting);
+    for (const t of waitTasks) {
+      const tid = Number(t?.id || 0);
+      if (tid > 0 && seenTaskIds.has(tid)) continue;
+      if (tid > 0) seenTaskIds.add(tid);
+      items.push({ id: tid, tid, title: t.title || t.session_title, alert: isNeedsError(t), meta: isNeedsError(t) ? 'Attention' : 'Waiting' });
+    }
+    const subCnt = Math.max(0, Number(g.subOwnerWaiting || 0));
+    if (subCnt > 0) {
+      const rep = g.rep || null, key = isProj ? (rep ? sessionGroupKey(rep) : `p:${g.slug}`) : g.key;
+      items.push({
+        id: rep?.id || key,
+        tid: 0,
+        title: (isProj ? (rep?.session_title || g.label) : (g.title || rep?.session_title || rep?.title)) || 'Session',
+        alert: false,
+        meta: `${subCnt} ${subCnt === 1 ? 'subagent waiting' : 'subagents waiting'}`,
+        subAgentKey: key,
+        subTaskId: Number(rep?.id || g.leadTaskId || 0),
+        subId: String(g.waitingSubagentIds?.[0] || ''),
+      });
+    }
+  };
+  let folderTotal = 0, sessionTotal = 0;
+  for (const p of fProjects) { folderTotal += Math.max(0, Number(p?.waiting || 0)); pushFromGroup(p, true); }
+  for (const s of sSessions) { sessionTotal += Math.max(0, Number(s?.waiting || 0)); pushFromGroup(s, false); }
+  return { total: folderTotal + sessionTotal, folderTotal, sessionTotal, items };
 }
 const parseTaskNodes = raw => {
   if (Array.isArray(raw)) return raw.map(x => String(x || '').trim().toLowerCase()).filter(Boolean);
@@ -1145,7 +1216,6 @@ export function resolveAgentNavTarget(id, state, { byId = null, sessionSubs = nu
     }
   }
   if (!t) return liveSub && liveParentKey ? { kind: 'live_sub', key: liveParentKey, subId: liveSub.id } : { kind: 'unknown', taskId: numId, tab };
-  if (t.assignee === 'owner') return { kind: 'overlay', taskId: t.id };
   if (isSub(t, projs) || Number(t.parent_task_id || 0) > 0 || Boolean(liveSub)) {
     const subId = liveSub?.id || `task-${t.id}`, parentId = Number(t.parent_task_id || t.effective_parent_task_id || 0);
     const parentT = parentId > 0 ? (byId?.get?.(parentId) || allTasks.find(x => +x.id === parentId)) : null;

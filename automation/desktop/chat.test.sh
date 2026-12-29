@@ -140,12 +140,6 @@ struct ChatTests {
         normalizedAgy.runTarget = "all"
         precondition(normalizedAgy.waiting, "Global Orchestrator chat must show loading spinner when any owner request is pending")
         let editor = ChatTextView()
-        let reading = ChatScrollPosition(offset: 240, content: 2000, viewport: 600)
-        precondition(!reading.nearBottom && !reading.nearTop, "Reading older messages must not follow new content")
-        let bottom = ChatScrollPosition(offset: 1350, content: 2000, viewport: 600)
-        precondition(bottom.nearBottom && !bottom.nearTop, "The latest messages should continue following")
-        let top = ChatScrollPosition(offset: 100, content: 2000, viewport: 600)
-        precondition(top.nearTop && !top.nearBottom, "Scrolling near the top should request older messages")
         var sent = 0
         var lastSent = ""
         var allowSend = true
@@ -184,8 +178,6 @@ struct ChatTests {
         let defaultSourceTask = TaskItem(id: 991, title: "Default", status: "working", project: "", need: "", updated: 1)
         precondition(defaultSourceTask.sourceLabel == "Hive" && defaultSourceTask.harness == "Hive", "Non-external non-direct tasks must report Hive sourceLabel, never Orchestrator")
         precondition(display.sourceLabel(999999) == "Hive", "IdeStore.sourceLabel fallback must be Hive, never Orchestrator")
-        let orchFiltered = ChatView.visibleRows(from: [ChatEntry(id: 1, who: "owner", text: "Hi"), ChatEntry(id: 2, who: "orchestrator", text: "Internal routing"), ChatEntry(id: 3, who: "hive", text: "Ready")], hasChecklist: false, showRawReplies: true, isWaiting: false)
-        precondition(orchFiltered.count == 2 && !orchFiltered.contains { if case .message(let m) = $0 { return m.who == "orchestrator" }; return false }, "ChatView.visibleRows must never expose who == orchestrator")
         // PendingMessage fixed createdAt timestamp & pollStartedAt race protection + RecentSendDedup 2.0s alignment
         precondition(RecentSendDedup.defaultWindow == 2.0, "RecentSendDedup default window must match Composer 2.0s")
         let tPoll0 = Date(timeIntervalSince1970: 1_700_000_000)
@@ -442,8 +434,8 @@ struct ChatTests {
         precondition(!VoiceEngine.isSilentAudio(samples: softSpeech), "Real soft speech must NEVER be rejected as silent")
         let shortCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 3.0)
         let longCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 90.0)
-        precondition(shortCaps.noPartialSeconds <= 6.0 && shortCaps.maxSeconds <= 12.0 && longCaps.maxSeconds > shortCaps.maxSeconds && longCaps.maxSeconds <= 18.0, "Short/long clips must cap timeouts safely well below 30s")
-        precondition(VoiceEngine.overallTranscriptionBudget(durationSeconds: 3.0) <= 10.0 && VoiceEngine.overallTranscriptionBudget(durationSeconds: 90.0) <= 18.0, "Overall shared transcription budget must never allow a 30s hang")
+        precondition(shortCaps.noPartialSeconds == 6.0 && shortCaps.maxSeconds == 28.0 && longCaps.maxSeconds == 75.0, "Timeouts must survive CPU contention without killing Parakeet mid-decode")
+        precondition(VoiceEngine.overallTranscriptionBudget(durationSeconds: 3.0) == 35.0 && VoiceEngine.perChunkTranscriptionBudget(durationSeconds: 35.0) <= 95.0 && VoiceEngine.overallTranscriptionBudget(durationSeconds: 240.0) >= 600.0, "Short clips and chunked long recordings must have generous CPU-contention-proof budgets")
         // stationary elevated room/fan noise floor (~0.024 RMS, zero syllabic modulation) must fast-reject as silent, while modulated speech over noise passes:
         var fanNoise = [Int16](repeating: 0, count: 32_000)
         var lcg: UInt64 = 0x9E3779B97F4A7C15
@@ -610,14 +602,6 @@ struct ChatTests {
         precondition(ds.input == "Home draft stays on home" && ds.draft(for: "chat:1325").contains("Failed task msg"), "Failed task send must restore into chat:1325 only, never into Home composer")
         ds.clearDraftNow("chat:1325")
         precondition(ds.draft(for: "chat:1325").isEmpty && (ds.uiDraftTimestamps["chat:1325"] ?? 0) > 0, "Clearing a sent draft must immediately drop it and record a timestamp tombstone")
-        // ChatScrollPosition content-growth pinning: async image load while following must keep pinned at bottom; scrolling up unpins.
-        let beforeImg = ChatScrollPosition(offset: 400, content: 1000, viewport: 600)
-        let afterImg = ChatScrollPosition(offset: 400, content: 1320, viewport: 600)
-        let grew = ChatScrollPosition.nextFollowing(wasFollowing: true, old: beforeImg, new: afterImg)
-        precondition(grew.following && grew.pinToBottom, "Async image growth while following must stay pinned at bottom instead of stranding user above bottom")
-        let scrolledUp = ChatScrollPosition(offset: 200, content: 1000, viewport: 600)
-        let upRes = ChatScrollPosition.nextFollowing(wasFollowing: true, old: beforeImg, new: scrolledUp)
-        precondition(!upRes.following && !upRes.pinToBottom, "Deliberate user upward scroll must unpin from bottom")
         // Persistent per-session draft attachments across Home <-> Task switches.
         let tmpImg = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hive-draft-img-\(UUID().uuidString).png")
         try? Data([0x89, 0x50, 0x4E, 0x47]).write(to: tmpImg)
@@ -1226,11 +1210,6 @@ struct ChatTests {
             if let n = val as? CGFloat { if n > 1 { sawSup = true }; if n < -1 { sawSub = true } }
         }
         precondition(sawSup && sawSub, "Superscripts and subscripts must carry non-zero baselineOffset")
-        // Mac ChatScrollPosition keeps following pinned during initial hydration from empty/short content to full log height
-        let hydrateNext = ChatScrollPosition.nextFollowing(wasFollowing: true, old: ChatScrollPosition(offset: 0, content: 0, viewport: 600), new: ChatScrollPosition(offset: 0, content: 2800, viewport: 600))
-        precondition(hydrateNext.following == true && hydrateNext.pinToBottom == true, "Initial Logs hydration must stay pinned to bottom: \(hydrateNext)")
-        let userUpNext = ChatScrollPosition.nextFollowing(wasFollowing: true, old: ChatScrollPosition(offset: 2150, content: 2800, viewport: 600), new: ChatScrollPosition(offset: 1200, content: 2800, viewport: 600))
-        precondition(userUpNext.following == false && userUpNext.pinToBottom == false, "Manual scroll-up must unpin Logs following")
         // Task-scoped composer auto-associates sent messages with that task and Logs renders clickable ↩ task chip
         let assocItem = TaskItem(id: 3220, title: "Merge split session agents", status: "done", project: "hive", need: "", updated: 9000)
         let assocRes = Composer.composeTaskAssociatedSend(composed: "Please remove Cmd+R", followUpIds: [], associatedTask: assocItem)
@@ -1247,10 +1226,19 @@ struct ChatTests {
         precondition(genProjs.first(where: { $0.slug == "" })?.activeCount == 0 && genProjs.first(where: { $0.slug == "" })?.waitingCount == 1, "General waiting/idle/owner tasks must not inflate activeCount: \(genProjs)")
         let genAgents = CalmRailModel.buildProjectAgents([genIdle, genWait, genOwnerWait, genBlocked], projects: []).agents
         precondition(genAgents.allSatisfy { $0.activeCount == 0 } && genAgents.filter { $0.waitingCount > 0 }.count == 1, "Waiting/idle agent sessions must have activeCount == 0")
-        // AlwaysOnAgent parses enabled, history, gaps, and recent_runs for unified full-page views
-        let cmAgent = AlwaysOnAgent(["id": "consolidation_manager", "name": "Consolidation Manager", "status": "watching", "pending_events": 2, "open_decisions": 1, "history": [["at": 1000, "summary_text": "All clean"]]])
-        let idxAgent = AlwaysOnAgent(["id": "continuous_indexer", "name": "Index My Life (Continuous)", "enabled": true, "status": "watching", "open_gaps": 1, "gaps": [["id": 5, "scope": "mail", "summary": "Sync mail"]], "recent_runs": [["id": 42, "title": "Index My Life — sync", "status": "done", "updated": 2000]]])
-        precondition(cmAgent.history.count == 1 && idxAgent.enabled && idxAgent.gaps.count == 1 && idxAgent.recentRuns.count == 1, "AlwaysOnAgent must parse full detail payloads")
+        // Settings non-contradictory update subtitle + Decision option anti-clutter + Unified Cursor-style inline diff
+        precondition(IdeStore.settingsUpdateSubtitle(available: false, installing: false, needsRestart: false, detail: "Up to date").isEmpty)
+        precondition(!IdeStore.settingsUpdateSubtitle(available: true, installing: false, needsRestart: false, detail: "Up to date").contains("Up to date"))
+        precondition(IdeStore.settingsUpdateSubtitle(available: true, installing: true, needsRestart: false, detail: "Up to date") == "Installing update…")
+        precondition(IdeStore.settingsUpdateSubtitle(available: false, installing: false, needsRestart: true, detail: "Up to date").contains("Restart"))
+        precondition(ComposerDecisionCard.compactOptionDetail("Use local voice", label: "Use local voice").isEmpty)
+        let essay = "First compact sentence explaining the trade-off cleanly without repeating the heading.\nSecond paragraph that should never bloat the decision card into a multi-line wall of text."
+        let compactDetail = ComposerDecisionCard.compactOptionDetail(essay, label: "Option A")
+        precondition(!compactDetail.isEmpty && !compactDetail.contains("\n") && compactDetail.count <= 112, "Decision option detail must clamp to 1 crisp line: \(compactDetail)")
+        let unifiedRows = UnifiedInlineDiff.buildRows(fullContent: "let a = 1\nlet b = 2\nlet c = 3", unifiedDiff: "@@ -1,3 +1,3 @@\n let a = 1\n-let b = 99\n+let b = 2\n let c = 3")
+        precondition(unifiedRows.rows.count == 4 && unifiedRows.added == 1 && unifiedRows.removed == 1 && unifiedRows.changeRowIds == [2], "UnifiedInlineDiff must merge full file context with inline +/- rows: \(unifiedRows)")
+        let extractedSec = UnifiedInlineDiff.extractSection(from: "diff --git a/x.swift b/x.swift\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/y.swift b/y.swift\n@@ -1 +1 @@\n-a\n+b", fileName: "y.swift", path: "y.swift")
+        precondition(extractedSec.contains("+b") && !extractedSec.contains("+new"), "extractSection must isolate target file diff")
         // Mac UI Redesign: folder projects vs standalone sessions, Cloud vs Local defaultNodes, auto-linked .md/code files, and project-scoped FileViewerTarget
         let cloudProj = ProjectItem(slug: "cloud-research", title: "Cloud Research", path: "", vmPath: "/opt/cloud-research", defaultNodes: ["vm"])
         let macProj = ProjectItem(slug: "local-app", title: "Local App", path: "/Users/you/local-app", defaultNodes: ["mac"])
@@ -1353,11 +1341,6 @@ struct ChatTests {
         let expandedSrcRows = ProjectFileTreeBuilder.flatten(nodes: fileTree, expanded: ["src"], forceExpandAll: false)
         let filteredAllRows = ProjectFileTreeBuilder.flatten(nodes: fileTree, expanded: [], forceExpandAll: true)
         precondition(collapsedRows.count == 3 && expandedSrcRows.count == 5 && filteredAllRows.count == 7, "Folder tree flatten must respect expand/collapse and auto-expand matching branches when filtering: \(collapsedRows.count) / \(expandedSrcRows.count) / \(filteredAllRows.count)")
-        // Clean Logs view filtering (raw JSON, end_turn tails, duplicate system banners, checklist agent prose walls)
-        let noisyLog: [ChatEntry] = [ChatEntry(id: 1, who: "owner", text: "Check the build"), ChatEntry(id: 2, who: "hive", text: "Transferred session to Cloud"), ChatEntry(id: 3, who: "hive", text: "Transferred session to Cloud"), ChatEntry(id: 4, who: "worker", text: "{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.swift\"}}"), ChatEntry(id: 5, who: "tool", text: "Edited App.swift", stepKind: "edit"), ChatEntry(id: 6, who: "agent", text: "Long raw agent prose wall\n{\"done\":true,\"outcome\":\"ok\",\"reply\":\"done\"}"), ChatEntry(id: 7, who: "done", text: "Build green\n{\"done\":true,\"outcome\":\"Build green\"}")]
-        let cleanChecklistRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: false, isWaiting: false), rawEnabledRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: true, isWaiting: false)
-        precondition(cleanChecklistRows.count == 4 && rawEnabledRows.count == 5, "Logs view must drop raw JSON, dedup banners, and hide checklist raw agent prose walls unless toggled: \(cleanChecklistRows.count) / \(rawEnabledRows.count)")
-        if case .message(let lastDone) = cleanChecklistRows.last { precondition(lastDone.text == "Build green", "Trailing end_turn JSON must be stripped from done messages: \(lastDone.text)") } else { preconditionFailure("Expected cleaned done message at end of logs") }
         // Hive v2 Wave-2: Antigravity single empty New Tab + in-place replace, PromptTimeline/Trace parsing, FileTypeIcon, 1:1 subagent target_task_ids parity, & honest Task Detail status
         let v2Store = IdeStore(defaults: defaults, startPolling: false); v2Store.setRightPanelScope("proj:demo-vid")
         precondition(v2Store.rightPanelTabs.count == 1 && v2Store.rightPanelTabs[0].kind == .empty && v2Store.rightPanelTabs[0].title == "New Tab", "Default right panel must open with one empty New Tab")
@@ -1455,8 +1438,8 @@ struct ChatTests {
         let stalledEmpty = IdeStore.sanitizedSubagent(SubagentItem(["id": "agent-99", "name": "Hive CI & Releases", "status": "needs", "task_id": 9999, "why": "", "need": "", "human_required": false])); precondition(!stalledEmpty.isOwnerWaiting && stalledEmpty.needsKind == "paused", "empty stalled worker must not classify as Waiting on you")
         // actionable owner tasks + 1:1 In progress == active subagent parity cap
         let ownAct = TaskItem(id: 47841, title: "Record demo", status: "open", project: "demo", need: "", updated: 900, assignee: "owner"); let ownDone = TaskItem(id: 47842, title: "Done owner", status: "done", project: "demo", need: "", updated: 800, assignee: "owner"); let demoProjs = [ProjectItem(slug: "demo", title: "demo", path: "/tmp/demo", leadAgentId: 88)]; let demoTasks = [TaskItem(id: 47840, title: "Lead", status: "idle", project: "demo", need: "", updated: 500, agentId: 88), ownAct, ownDone]
-        let demoLead = CalmRailModel.buildProjectLead(slug: "demo", allTasks: demoTasks, projects: demoProjs); let demoSum = CalmRailModel.buildProjects(tasks: demoTasks, projects: demoProjs).first
-        precondition(demoLead.ownerTasks.map(\.id) == [47841, 47842] && demoSum?.waitingCount == 1 && IdeStore.totalOwnerWaitingBadgeCount(tasks: [ownAct, ownDone], approvalsCount: 0) == 1, "actionable owner task must count in sidebar waiting, dock badge, and lead.ownerTasks")
+        let demoSum = CalmRailModel.buildProjects(tasks: demoTasks, projects: demoProjs).first
+        precondition(demoSum?.waitingCount == 0 && IdeStore.totalOwnerWaitingBadgeCount(tasks: [ownAct, ownDone], approvalsCount: 0) == 0, "Personal assignee=owner tasks must not inflate sidebar waiting or dock badge")
         let work5 = (1...5).map { TaskItem(id: 47870 + $0, title: "W\($0)", status: "working", project: "hive", need: "", updated: Int64(100 + $0), mode: "checklist", agentId: 91) }; let subs2 = [SubagentItem(["id": "s1", "name": "S1", "status": "working", "task_id": 9001]), SubagentItem(["id": "s2", "name": "S2", "status": "working", "task_id": 9002])]
         precondition(CalmRailModel.inProgressTaskIds(from: work5, allTasks: work5, subagents: subs2, projects: []).count == 2, "In progress must cap 1:1 to active subagents count when subagents > 0")
         // memoized rail cache, ProjectLookup, owner task composer, TZ headers, older done pagination, update progress label
@@ -1470,7 +1453,7 @@ struct ChatTests {
         var owcCount = 0; let owcSub = perfStore.objectWillChange.sink { _ in owcCount += 1 }; perfStore.setSessionDraftSilently("chat:new", "hello fast typing"); perfStore.draftBinding(for: "task:48101").wrappedValue = "task fast typing"
         precondition(owcCount == 0 && perfStore.input == "hello fast typing" && perfStore.draft(for: "task:48101") == "task fast typing" && perfStore.draftSaveTasks.isEmpty && perfStore.dirtyDraftKeys.isEmpty, "typing drafts must be 100% local")
         let prevRev = perfStore.draftSyncRev; perfStore.appendDictatedText("dictated", forKey: "task:48101"); precondition(perfStore.draftSyncRev != prevRev && perfStore.draft(for: "task:48101").contains("dictated") && owcCount > 0); _ = owcSub
-        let gitTmp = FileManager.default.temporaryDirectory.appendingPathComponent("hive-diff-test-\(UUID().uuidString)"); try? FileManager.default.createDirectory(at: gitTmp, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: gitTmp) }; _ = IdeStore.runSync("/usr/bin/git", ["init", "-q"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.email", "t@example.com"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.name", "T"], cwd: gitTmp.path, pathEnv: ""); let tf = gitTmp.appendingPathComponent("sample.txt"); try? "alpha\n".write(to: tf, atomically: true, encoding: .utf8); _ = IdeStore.runSync("/usr/bin/git", ["add", "sample.txt"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["commit", "-q", "-m", "init"], cwd: gitTmp.path, pathEnv: ""); try? "alpha\nbeta\n".write(to: tf, atomically: true, encoding: .utf8); let locDiff = FileViewerModel.computeLocalGitDiff(localPath: tf.path); let uf = gitTmp.appendingPathComponent("newfile.txt"); try? "brandnew\n".write(to: uf, atomically: true, encoding: .utf8); let untDiff = FileViewerModel.computeLocalGitDiff(localPath: uf.path); precondition(locDiff.contains("+beta") && untDiff.contains("+brandnew") && multiDiffSecs[0].rawSlice.contains("diff --git a/a.swift"), "local git diff & rawSlice failed")
+        let gitTmp = FileManager.default.temporaryDirectory.appendingPathComponent("hive-diff-test-\(UUID().uuidString)"); try? FileManager.default.createDirectory(at: gitTmp, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: gitTmp) }; _ = IdeStore.runSync("/usr/bin/git", ["init", "-q"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.email", "t@example.com"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.name", "T"], cwd: gitTmp.path, pathEnv: ""); let tf = gitTmp.appendingPathComponent("sample.txt"); try? "alpha\n".write(to: tf, atomically: true, encoding: .utf8); _ = IdeStore.runSync("/usr/bin/git", ["add", "sample.txt"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["commit", "-q", "-m", "init"], cwd: gitTmp.path, pathEnv: ""); try? "alpha\nbeta\n".write(to: tf, atomically: true, encoding: .utf8); let locDiff = FileViewerModel.computeLocalGitDiff(localPath: tf.path); _ = IdeStore.runSync("/usr/bin/git", ["add", "sample.txt"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["commit", "-q", "-m", "add beta"], cwd: gitTmp.path, pathEnv: ""); let prevCommitDiff = FileViewerModel.computeLocalGitDiff(localPath: tf.path); let uf = gitTmp.appendingPathComponent("newfile.txt"); try? "brandnew\n".write(to: uf, atomically: true, encoding: .utf8); let untDiff = FileViewerModel.computeLocalGitDiff(localPath: uf.path); precondition(locDiff.contains("+beta") && prevCommitDiff.contains("+beta") && untDiff.contains("+brandnew") && multiDiffSecs[0].rawSlice.contains("diff --git a/a.swift"), "local git diff, HEAD~1 fallback, & rawSlice failed")
         // Primary project lead stability: prefer active/local external session and prevent hidden siblings from inflating unreadDoneCount
         let stabLeadOld = TaskItem(id: 8010, title: "Old lead done", status: "done", project: "stab-p", need: "", updated: 9000, agentId: 801, reviewedAt: 9000, outcomeAt: 9000); let stabExtAct = TaskItem(id: 8020, title: "Active local ext", status: "working", project: "stab-p", need: "", updated: 4000, mode: "external", agentId: 802, agentRole: "external", agentName: "antigravity:live-mac", sessionIsExternal: true, executionTarget: "mac"); let stabProj = [ProjectItem(slug: "stab-p", title: "Stab", path: "/tmp/stab-p", leadAgentId: 801, doneCount: 1, unreadDoneCount: 0)]
         let stabLeadRes = CalmRailModel.buildProjectLead(slug: "stab-p", allTasks: [stabLeadOld, stabExtAct], projects: stabProj); let stabSum = CalmRailModel.buildProjects(tasks: [stabLeadOld, stabExtAct], projects: stabProj).first { $0.slug == "stab-p" }

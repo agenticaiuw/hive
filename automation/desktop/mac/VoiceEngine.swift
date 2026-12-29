@@ -51,240 +51,6 @@ extension IdeStore {
     }
 }
 
-/// Persistent in-memory NVIDIA Parakeet worker so the ~640 MB ONNX model loads once at Hive startup
-/// and stays resident in RAM (~100-200ms per dictation instead of 3-4s cold reload every time).
-private final class WarmParakeetWorker: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "hive.voice.warm", qos: .userInitiated)
-    private let sttCmd = NSHomeDirectory() + "/.config/hive/stt-cmd"
-    private let parakeetPy = NSHomeDirectory() + "/.config/hive/addons/parakeet-voice/.venv/bin/python3"
-    private let parakeetDir = NSHomeDirectory() + "/.config/hive/addons/parakeet-voice/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
-    private let stateLock = NSLock()
-    private var proc: Process?, activeProc: Process?, stdinHandle: FileHandle?, stdoutHandle: FileHandle?
-    private var buffer = Data(), ready = false, inFlightSeq: UInt64 = 0, inFlightFinish: ((String?) -> Void)?, inFlightTimeout: DispatchWorkItem?
-
-    private static let serveScript = """
-    import array, gc, json, os, sys, wave, sherpa_onnx
-    d = sys.argv[1]
-    r = sherpa_onnx.OfflineRecognizer.from_transducer(
-        encoder=f"{d}/encoder.int8.onnx", decoder=f"{d}/decoder.int8.onnx",
-        joiner=f"{d}/joiner.int8.onnx", tokens=f"{d}/tokens.txt",
-        num_threads=4, provider="cpu", decoding_method="greedy_search", model_type="nemo_transducer"
-    )
-    def join_chunks(parts):
-        out = []
-        punc = ".,!?;:'" + chr(34)
-        for p in parts:
-            words = p.split()
-            if not words:
-                continue
-            if out:
-                best = 0
-                for k in range(min(8, len(out), len(words)), 0, -1):
-                    a = [w.strip(punc).lower() for w in out[-k:]]
-                    b = [w.strip(punc).lower() for w in words[:k]]
-                    if a == b:
-                        best = k
-                        break
-                words = words[best:]
-            out.extend(words)
-        return " ".join(out)
-    def find_split(samples, sr, start, target, lo, hi):
-        win = max(1, int(sr * 0.25))
-        best_i, best_e = target, None
-        step = max(1, int(sr * 0.1))
-        for i in range(max(start + lo, start), min(start + hi, len(samples) - win), step):
-            seg = samples[i:i + win]
-            e = sum(x * x for x in seg)
-            if best_e is None or e < best_e:
-                best_e, best_i = e, i + win // 2
-        return best_i
-    def normalize_quiet(samples):
-        if not samples:
-            return samples
-        peak = max((abs(x) for x in samples), default=0.0)
-        if 0.0005 < peak < 0.18:
-            gain = min(18.0, 0.55 / peak)
-            return [max(-1.0, min(1.0, x * gain)) for x in samples]
-        return samples
-    def decode_full(sr, samples):
-        samples = normalize_quiet(samples)
-        pad_lead = [0.0] * int(sr * 0.2)
-        pad_trail = [0.0] * int(sr * 0.8)
-        # Parakeet TDT handles up to ~3 min in a single continuous pass with full utterance context.
-        if len(samples) <= int(sr * 180.0):
-            s = r.create_stream()
-            s.accept_waveform(sr, pad_lead + samples + pad_trail)
-            r.decode_stream(s)
-            out = s.result.text.strip()
-            del s
-            if len(samples) > int(sr * 45.0):
-                gc.collect()
-            return out
-        parts, i = [], 0
-        overlap = int(sr * 3.0)
-        while i < len(samples):
-            if len(samples) - i <= int(sr * 165.0):
-                seg = samples[i:]
-                nxt = len(samples)
-            else:
-                cut = find_split(samples, sr, i, i + int(sr * 140.0), int(sr * 115.0), int(sr * 155.0))
-                seg = samples[i:cut]
-                nxt = max(i + int(sr * 60.0), cut - overlap)
-            s = r.create_stream()
-            s.accept_waveform(sr, pad_lead + seg + pad_trail)
-            r.decode_stream(s)
-            t = s.result.text.strip()
-            del s
-            if t:
-                parts.append(t)
-            if nxt >= len(samples):
-                break
-            i = nxt
-        gc.collect()
-        return join_chunks(parts)
-    def load_samples(wav):
-        try:
-            with wave.open(wav, "rb") as w:
-                sr, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
-                raw = w.readframes(n) if n > 0 else b""
-            if raw:
-                pcm = array.array("h", raw)
-                return sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), max(1, ch))]
-        except Exception:
-            pass
-        # Fallback for audio interrupted before WAV header finalized (e.g. abrupt kill): 16 kHz mono s16le after 44B header.
-        data = open(wav, "rb").read()
-        if len(data) <= 44:
-            return 16000, []
-        body = data[44:len(data) - ((len(data) - 44) % 2)]
-        pcm = array.array("h", body)
-        return 16000, [x / 32768.0 for x in pcm]
-    print("READY", flush=True)
-    for line in sys.stdin:
-        wav = line.strip()
-        if not wav:
-            continue
-        try:
-            sr, samples = load_samples(wav)
-            if not samples:
-                print(json.dumps({"text": ""}), flush=True)
-                continue
-            print(json.dumps({"text": decode_full(sr, samples)}), flush=True)
-        except Exception as e:
-            print(json.dumps({"error": str(e)}), flush=True)
-    """
-
-    func warmup() { queue.async { [weak self] in self?.ensureReadyLocked() } }
-    func shutdown() { cancelInFlight(rewarm: false); queue.async { [weak self] in self?.resetLocked() } }
-    func restart() { queue.async { [weak self] in self?.resetLocked(); self?.ensureReadyLocked() } }
-    static func killProcess(_ p: Process?) {
-        guard let p else { return }
-        let pid = p.isRunning ? p.processIdentifier : 0
-        if p.isRunning { p.terminate() }
-        guard pid > 0 else { return }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
-            if p.isRunning { kill(pid, SIGKILL) }
-        }
-    }
-
-    func cancelInFlight(rewarm: Bool = false) {
-        stateLock.lock(); inFlightSeq &+= 1
-        let finish = inFlightFinish; inFlightFinish = nil
-        let timeout = inFlightTimeout; inFlightTimeout = nil
-        let p = activeProc; stateLock.unlock()
-        timeout?.cancel(); if finish != nil { Self.killProcess(p) }; finish?(nil)
-        if rewarm && finish != nil { queue.async { [weak self] in self?.resetLocked(); self?.ensureReadyLocked() } }
-    }
-
-    func transcribe(_ wavPath: String, timeoutSeconds: Double = 10.0) async -> String? {
-        if Task.isCancelled { return nil }
-        let t0 = ProcessInfo.processInfo.systemUptime
-        if let first = await transcribeOnce(wavPath, timeoutSeconds: timeoutSeconds) { return first }
-        let elapsed = ProcessInfo.processInfo.systemUptime - t0
-        guard !Task.isCancelled, elapsed < min(3.0, timeoutSeconds * 0.5) else { return nil }
-        return await transcribeOnce(wavPath, timeoutSeconds: max(2.0, timeoutSeconds - elapsed))
-    }
-
-    private func transcribeOnce(_ wavPath: String, timeoutSeconds: Double) async -> String? {
-        if Task.isCancelled { return nil }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
-                stateLock.lock(); let early = Task.isCancelled; inFlightSeq &+= 1; let seq = inFlightSeq; stateLock.unlock()
-                if early { cont.resume(returning: nil); return }
-                let resumeLock = NSLock(); var resumed = false
-                let finish: (String?) -> Void = { [weak self] val in
-                    resumeLock.lock(); let go = !resumed; resumed = true; resumeLock.unlock()
-                    if let self {
-                        self.stateLock.lock(); var t: DispatchWorkItem?
-                        if self.inFlightSeq == seq { self.inFlightFinish = nil; t = self.inFlightTimeout; self.inFlightTimeout = nil }
-                        self.stateLock.unlock(); t?.cancel()
-                    }
-                    if go { cont.resume(returning: val) }
-                }
-                let timeout = DispatchWorkItem { [weak self] in
-                    guard let self else { finish(nil); return }
-                    self.stateLock.lock(); let cur = self.inFlightSeq == seq; let p = cur ? self.activeProc : nil; self.stateLock.unlock()
-                    if cur { Self.killProcess(p) }; finish(nil)
-                }
-                stateLock.lock()
-                if Task.isCancelled || inFlightSeq != seq { stateLock.unlock(); finish(nil); return }
-                inFlightFinish = finish; inFlightTimeout = timeout; stateLock.unlock()
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(2.0, timeoutSeconds), execute: timeout)
-                queue.async { [weak self] in
-                    guard let self else { finish(nil); return }
-                    let alive: () -> Bool = { self.stateLock.lock(); defer { self.stateLock.unlock() }; return self.inFlightSeq == seq && self.inFlightFinish != nil }
-                    guard alive(), self.ensureReadyLocked(), alive(), let input = self.stdinHandle, let payload = (wavPath + "\n").data(using: .utf8) else { finish(nil); return }
-                    do { try input.write(contentsOf: payload) } catch { self.resetLocked(); finish(nil); return }
-                    guard let line = self.readLineLocked(), let data = line.data(using: .utf8),
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let text = obj["text"] as? String else { self.resetLocked(); finish(nil); return }
-                    finish(text)
-                }
-            }
-        } onCancel: { self.cancelInFlight(rewarm: true) }
-    }
-
-    private func resetLocked() {
-        try? stdinHandle?.close(); try? stdoutHandle?.close()
-        Self.killProcess(proc)
-        stateLock.lock(); activeProc = nil; stateLock.unlock()
-        proc = nil; stdinHandle = nil; stdoutHandle = nil; buffer.removeAll(); ready = false
-    }
-
-    private func readLineLocked() -> String? {
-        guard let out = stdoutHandle else { return nil }
-        while true {
-            if let nl = buffer.firstIndex(of: 0x0a) {
-                let lineData = buffer.subdata(in: buffer.startIndex..<nl)
-                buffer.removeSubrange(buffer.startIndex...nl)
-                return String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            let chunk = out.availableData; if chunk.isEmpty { return nil }; buffer.append(chunk)
-        }
-    }
-
-    @discardableResult
-    private func ensureReadyLocked() -> Bool {
-        if ready, let p = proc, p.isRunning { return true }
-        resetLocked()
-        let fm = FileManager.default, p = Process()
-        if fm.isExecutableFile(atPath: parakeetPy), fm.fileExists(atPath: parakeetDir + "/encoder.int8.onnx") {
-            p.executableURL = URL(fileURLWithPath: parakeetPy); p.arguments = ["-u", "-c", Self.serveScript, parakeetDir]
-        } else if fm.isExecutableFile(atPath: sttCmd), (try? String(contentsOfFile: sttCmd, encoding: .utf8))?.contains("--serve") == true {
-            p.executableURL = URL(fileURLWithPath: sttCmd); p.arguments = ["--serve"]
-        } else { return false }
-        let inPipe = Pipe(), outPipe = Pipe()
-        p.standardInput = inPipe; p.standardOutput = outPipe
-        // Never attach an undrained stderr pipe: sherpa-onnx/ONNX runtime logs can fill 64 KB and deadlock the worker.
-        p.standardError = FileHandle.nullDevice; p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
-        do { try p.run() } catch { return false }
-        proc = p; stateLock.lock(); activeProc = p; stateLock.unlock()
-        stdinHandle = inPipe.fileHandleForWriting; stdoutHandle = outPipe.fileHandleForReading; buffer.removeAll()
-        while let line = readLineLocked() { if line == "READY" { ready = true; return true } }
-        resetLocked(); return false
-    }
-}
-
 @MainActor
 final class VoiceEngine: ObservableObject {
     static let shared = VoiceEngine()
@@ -319,6 +85,7 @@ final class VoiceEngine: ObservableObject {
         }
     }
     @Published private(set) var lastTranscript: String = "" { didSet { if target == .dictate { pill?.updateLayout(for: phase) } } }
+    @Published private(set) var transcribingProgress: String = "" { didSet { if target == .dictate { pill?.updateLayout(for: phase) } } }
     @Published private(set) var escArmedUntil: Date? = nil
     @Published private(set) var micLevel: Float = 0
     private(set) var sessionGeneration: UInt64 = 0
@@ -340,6 +107,7 @@ final class VoiceEngine: ObservableObject {
     var isListening: Bool { if case .listening = phase { return true }; return false }
     var isRecording: Bool { isListening || phase == .starting }
     var isTranscribing: Bool { phase == .transcribing }
+    var isStopping: Bool { stopping }
     static func isCancelKey(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool { keyCode == 53 && flags.intersection([.command, .option, .control]).isEmpty }
     enum EscapeOutcome: Equatable { case dismissOverlay, ignore, armConfirm, cancel }
     static func escapeOutcome(listeningSeconds: Double?, transcribing: Bool, armed: Bool, hasFloatingOverlay: Bool = false) -> EscapeOutcome {
@@ -361,7 +129,7 @@ final class VoiceEngine: ObservableObject {
     }
     private func scheduleTransientPhaseAutoReset() {
         statusDismissTask?.cancel(); statusDismissTask = nil
-        let delay: Double? = switch phase { case .notice: noticeIsInputIssue ? 9.0 : 6.0; case .retry: 10.0; default: nil }
+        let delay: Double? = switch phase { case .notice: noticeIsInputIssue ? 9.0 : 6.0; case .retry: 300.0; default: nil }
         guard let delay else { return }
         let gen = sessionGeneration
         statusDismissTask = Task { [weak self] in
@@ -442,6 +210,8 @@ final class VoiceEngine: ObservableObject {
         lastTranscript = text
     }
 
+    func setTranscribingProgress(_ text: String) { transcribingProgress = text }
+    func restartWarmIfLocal() { if localReady { warm.restart() } }
     private func setDictatingLock(_ active: Bool) {
         if active {
             try? FileManager.default.createDirectory(at: dictatingLockURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -452,8 +222,10 @@ final class VoiceEngine: ObservableObject {
     private func pruneOldRecordings(keeping: Set<String> = []) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: recordingsDir, includingPropertiesForKeys: nil) else { return }
+        var protected = keeping
+        if case .retry(let retryWav, _) = phase { protected.insert(retryWav.path) }
         let wavs = files.filter { $0.lastPathComponent.hasPrefix("rec-") && $0.pathExtension == "wav" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
-        for old in wavs.dropFirst(25) where !keeping.contains(old.path) { try? fm.removeItem(at: old) }
+        for old in wavs.dropFirst(25) where !protected.contains(old.path) { try? fm.removeItem(at: old) }
     }
 
     /// Detect if this running Hive.app bundle was replaced/unlinked on disk (which makes macOS `tccd` fail
@@ -489,7 +261,7 @@ final class VoiceEngine: ObservableObject {
         guard !Self.isSilentAudio(stats) else { return }
         Task { [weak self] in
             guard let self else { return }
-            let words = (await self.runTranscription(wav: wav, stats: stats)).text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let words = (await self.transcribeAudio(wav: wav, stats: stats, trackProgress: false, customBackend: nil)).text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !words.isEmpty else { return }
             self.lastTranscript = words; self.saveTranscript(words, target: .dictate)
             let ok = self.copy(words), msg = ok ? "Recovered dictation (copied)" : "Recovered dictation (saved)"
@@ -550,6 +322,7 @@ final class VoiceEngine: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(15)); guard !Task.isCancelled, self.sessionGeneration == gen else { return }
             }
             if !likelySilent { try? await Task.sleep(for: .milliseconds(20)); guard !Task.isCancelled, self.sessionGeneration == gen else { return } }
+            self.stopping = false
             guard let wav else { self.resetToIdle(); return }
             let stats = await Self.loadWavAudioStats(wav)
             guard !Task.isCancelled, self.sessionGeneration == gen else { return }
@@ -572,7 +345,7 @@ final class VoiceEngine: ObservableObject {
     private func resetToIdle() {
         sessionGeneration &+= 1; statusDismissTask?.cancel(); statusDismissTask = nil; deliverTask?.cancel(); deliverTask = nil; stopping = false
         removeEscMonitors(); escClearTask?.cancel(); escClearTask = nil; escArmedUntil = nil; escArmedAt = 0; escArmedEventTimestamp = -1; autoSubmitQuickBar = false
-        meterTask?.cancel(); meterTask = nil; micLevel = 0; maxSessionPeakDB = -160; minSessionAvgDB = 0; activeWavURL = nil; composerDraftKey = nil; noticeIsInputIssue = false
+        meterTask?.cancel(); meterTask = nil; micLevel = 0; maxSessionPeakDB = -160; minSessionAvgDB = 0; activeWavURL = nil; composerDraftKey = nil; noticeIsInputIssue = false; transcribingProgress = ""
         try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false); target = nil; phase = .idle; pill?.hide()
         MacWakeWordListener.shared.resumeAfterDictation()
     }
@@ -762,7 +535,7 @@ final class VoiceEngine: ObservableObject {
     nonisolated static func analyzePCM(samples: [Int16], sampleRate: Int = 16_000) -> AudioStats { computeAudioStats(count: samples.count, sampleRate: sampleRate) { samples[$0] } }
     nonisolated static func wavAudioStats(wavURL: URL) -> AudioStats {
         let zero = AudioStats(sampleCount: 0, sampleRate: 16_000, durationSeconds: 0, peak: 0, rms: 0, activeSamples: 0, speechFrames: 0, maxSpeechRun: 0, noiseFloorRms: 0, p90FrameRms: 0, maxFrameRms: 0)
-        guard let data = try? Data(contentsOf: wavURL), data.count > 44 else { return zero }
+        guard let data = try? Data(contentsOf: wavURL, options: .mappedIfSafe), data.count > 44 else { return zero }
         let info = wavHeaderInfo(data), n = max(0, info.dataLength / 2)
         guard n > 0 else { return AudioStats(sampleCount: 0, sampleRate: info.sampleRate, durationSeconds: 0, peak: 0, rms: 0, activeSamples: 0, speechFrames: 0, maxSpeechRun: 0, noiseFloorRms: 0, p90FrameRms: 0, maxFrameRms: 0) }
         return data.withUnsafeBytes { raw in
@@ -788,7 +561,27 @@ final class VoiceEngine: ObservableObject {
     }
     nonisolated static func transcriptionTimeouts(durationSeconds: Double) -> (noPartialSeconds: Double, maxSeconds: Double) {
         let dur = max(0, durationSeconds)
-        return dur <= 15.0 ? (4.0, 8.0) : (min(6.0, max(4.0, dur * 0.15)), min(16.0, max(10.0, dur * 0.15 + 8.0)))
+        if dur <= 15.0 { return (6.0, 28.0) }
+        if dur <= VoiceChunker.chunkThresholdSeconds {
+            return (min(10.0, max(6.0, dur * 0.2)), min(75.0, max(30.0, dur * 1.4 + 14.0)))
+        }
+        return (10.0, 75.0)
+    }
+
+    nonisolated static func perChunkTranscriptionBudget(durationSeconds: Double) -> Double {
+        let dur = max(0, durationSeconds)
+        if dur <= 15.0 { return 35.0 }
+        return min(95.0, max(45.0, dur * 1.6 + 22.0))
+    }
+
+    nonisolated static func overallTranscriptionBudget(durationSeconds: Double) -> Double {
+        let dur = max(0, durationSeconds)
+        if dur <= 15.0 { return 35.0 }
+        if dur <= VoiceChunker.chunkThresholdSeconds {
+            return perChunkTranscriptionBudget(durationSeconds: dur)
+        }
+        let estimatedChunks = max(2, Int(ceil(dur / VoiceChunker.targetChunkSeconds)))
+        return Double(estimatedChunks) * 95.0 + 30.0
     }
 
     /// On-device Apple SFSpeechRecognizer file fallback with capped no-partial/overall timeouts and instant Esc cancellation.
@@ -843,34 +636,31 @@ final class VoiceEngine: ObservableObject {
         } onCancel: { killCmd() }
     }
 
-    nonisolated static func overallTranscriptionBudget(durationSeconds: Double) -> Double {
-        let caps = transcriptionTimeouts(durationSeconds: durationSeconds)
-        return durationSeconds <= 15.0 ? 10.0 : min(18.0, caps.maxSeconds + 2.0)
-    }
-
-    private func runTranscription(wav: URL, stats: AudioStats) async -> (text: String, failed: Bool) {
+    func runTranscription(wav: URL, stats: AudioStats, budgetOverride: Double? = nil) async -> (text: String, failed: Bool) {
         guard !Self.isSilentAudio(stats), !Task.isCancelled else { return ("", false) }
         let caps = Self.transcriptionTimeouts(durationSeconds: stats.durationSeconds)
-        // Strict shared wall-clock budget (<=10s short, <=18s long — NEVER 30s) across all fallback backends.
-        let budget = Self.overallTranscriptionBudget(durationSeconds: stats.durationSeconds)
+        let budget = max(2.0, budgetOverride ?? Self.perChunkTranscriptionBudget(durationSeconds: stats.durationSeconds))
         let deadline = ProcessInfo.processInfo.systemUptime + budget
         let rem: () -> Double = { max(0, deadline - ProcessInfo.processInfo.systemUptime) }
         let nonEmpty = { (s: String?) -> String? in let t = s?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""; return t.isEmpty ? nil : t }
         var hadError = false
         switch route {
         case .local:
-            let warmRes = await warm.transcribe(wav.path, timeoutSeconds: min(caps.maxSeconds, rem()))
+            let warmCap = min(caps.maxSeconds, max(16.0, budget * 0.65), rem())
+            let warmRes = await warm.transcribe(wav.path, timeoutSeconds: warmCap)
             guard !Task.isCancelled else { return ("", false) }
             if let warmText = nonEmpty(warmRes) { return (warmText, false) }
             if warmRes != nil { return ("", false) } // Clean empty decode from primary Parakeet: never cascade.
             hadError = true
-            if rem() >= 2.0, !Task.isCancelled {
-                let (ok, text) = await runColdStt(wav: wav, timeoutSeconds: min(caps.maxSeconds, rem()))
+            warm.cancelInFlight(rewarm: false)
+            if !Task.isCancelled {
+                let coldBudget = min(caps.maxSeconds, max(18.0, rem()))
+                let (ok, text) = await runColdStt(wav: wav, timeoutSeconds: coldBudget)
                 guard !Task.isCancelled else { return ("", false) }
                 warm.restart(); if ok { return (nonEmpty(text) ?? "", false) }
             }
             if IdeStore.shared.node != nil, settings.vmInstalled != false, rem() >= 2.0, !Task.isCancelled {
-                let vmRes = await IdeStore.shared.transcribeVoice(wav, timeout: min(8.0, rem()))
+                let vmRes = await IdeStore.shared.transcribeVoice(wav, timeout: min(45.0, rem()))
                 guard !Task.isCancelled else { return ("", false) }
                 if let vmText = nonEmpty(vmRes) { return (vmText, false) }; if vmRes != nil { return ("", false) }; hadError = true
             }
@@ -891,7 +681,8 @@ final class VoiceEngine: ObservableObject {
     }
 
     private func handleEmptyTranscript(wav: URL, destination: Target, stats: AudioStats, failed: Bool, silent: Bool, allowAlert: Bool = false, inputInfo: InputDeviceInfo? = nil) {
-        process = nil; try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false)
+        stopping = false; process = nil; transcribingProgress = ""; invalidateTimeouts(); try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false)
+        if failed { warm.cancelInFlight(rewarm: localReady) }
         if stats.peak == 0 && stats.sampleCount >= 16_000 {
             if allowAlert { Self.playDeadMicAlert() }
             if Self.isExecutableStaleOnDisk() { phase = .relaunchNeeded }
@@ -958,13 +749,13 @@ final class VoiceEngine: ObservableObject {
             MainActor.assumeIsolated { guard let self, self.sessionGeneration == generation else { return }; self.cancelTranscriptionWork(); self.work?.cancel() }
         }
         activeTimeouts.append(hardCap); DispatchQueue.main.asyncAfter(deadline: .now() + budget, execute: hardCap)
-        let result = customBackend != nil ? await customBackend!(wav, stats) : await runTranscription(wav: wav, stats: stats)
+        let result = await transcribeAudio(wav: wav, stats: stats, trackProgress: true, customBackend: customBackend)
         hardCap.cancel(); activeTimeouts.removeAll { $0 === hardCap }
         let timedOut = tf.didFire
         guard sessionGeneration == generation else { return }
         if timedOut { handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: true, silent: false); return }
         guard !Task.isCancelled else { return }
-        process = nil; try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false)
+        process = nil; transcribingProgress = ""; try? FileManager.default.removeItem(at: activeMarkerURL); setDictatingLock(false)
         let words = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if words.isEmpty { handleEmptyTranscript(wav: wav, destination: destination, stats: stats, failed: result.failed, silent: false); return }
         _ = applyTranscriptionResultIfCurrent(words, destination: destination, generation: generation, persistHistory: persistHistory)
@@ -1158,7 +949,7 @@ struct VoiceStatus: View {
                         .foregroundStyle(armed ? Ink.honey : Ink.text)
                 case .transcribing:
                     Spinner()
-                    Text("Transcribing…")
+                    Text(voice.transcribingProgress.isEmpty ? "Transcribing…" : voice.transcribingProgress)
                     Button { voice.cancelTranscription() } label: {
                         Text("Esc").font(mono(10.5)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Ink.hover, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
@@ -1253,7 +1044,7 @@ private final class VoicePillPanel: QuickBarPanel, VoiceOverlayExemptPanel {
     private func targetSize(for phase: VoiceEngine.Phase, bounds: NSRect) -> NSSize {
         switch phase {
         case .idle, .starting: NSSize(width: min(215, bounds.width - 32), height: 44)
-        case .transcribing: NSSize(width: min(244, bounds.width - 32), height: 44)
+        case .transcribing: NSSize(width: min(VoiceEngine.shared.transcribingProgress.isEmpty ? 244 : 292, bounds.width - 32), height: 44)
         case .listening, .retry: NSSize(width: min(286, bounds.width - 32), height: 44)
         case .done(let label): NSSize(width: min(label.count > 20 ? 280 : 215, bounds.width - 32), height: 44)
         case .notice(let note): NSSize(width: min(max(370, CGFloat(note.count) * 7.2 + 150), min(580, bounds.width - 32)), height: 46)

@@ -15,8 +15,8 @@ namespace HiveIDE;
 public sealed partial class MainWindow {
     private sealed record SavedCred(string Kind, string Site, string User, string Label, string Brand, string Last4) { public string Id => Kind == "card" ? $"card:{Label}" : $"login:{Site}:{User}"; }
     private readonly List<SavedCred> _creds = [];
-    private bool _showLearn, _showAddLogin, _showManager, _showRuleAdd, _managerBusy, _usageLoading;
-    private string _learnFocus = "", _learnProvider = "", _learnEffort = "xhigh", _confirmCred = "", _credQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
+    private bool _showAddLogin, _showManager, _showRuleAdd, _managerBusy, _usageLoading;
+    private string _confirmCred = "", _credQuery = "", _kbOpenId = "", _managerSec = "", _usageKey = "";
     private JsonObject? _kbHealth;
     private readonly Dictionary<string, JsonArray> _usageCache = [];
     private async Task ToggleUsageAsync(string kind, int id) {
@@ -65,27 +65,10 @@ public sealed partial class MainWindow {
         box.Children.Add(DockPair(acts, Dock.Right, hdr));
         var cardBox = CardBox(box); cardBox.Margin = new(0, 4, 0, 10); return cardBox;
     }
-    private readonly HashSet<string> _learnExclude = [];
-    private static readonly (string Id, string Title)[] LearnExclusions = [
-        ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
-    ];
     private async Task LoadCredentialsAsync() {
         if (await ApiAsync("GET", "/api/credentials") is JsonObject co && co["credentials"] is JsonArray arr) {
             _creds.Clear();
             foreach (var c in arr) _creds.Add(new(Str(c, "kind"), Str(c, "site"), Str(c, "username"), Str(c, "label"), Str(c, "brand"), Str(c, "last4")));
-        }
-    }
-    private string ActiveLearnProvider => _learnProvider.Length > 0 ? _learnProvider : (_providers.FirstOrDefault(p => p.IsDefault && p.SignedIn)?.Id ?? _providers.FirstOrDefault(p => p.SignedIn)?.Id ?? _provider);
-    private async Task StartPersonalAuditAsync() {
-        var excl = new JsonArray();
-        foreach (var ex in _learnExclude.OrderBy(x => x, StringComparer.Ordinal)) excl.Add(ex);
-        var syncOn = _kbHealth?["index_life"]?["enabled"]?.GetValue<bool>() ?? true;
-        var body = new JsonObject { ["title"] = "Index My Life", ["node"] = "windows", ["personal_audit"] = new JsonObject { ["exclude"] = excl, ["mode"] = "full", ["focus"] = _learnFocus.Trim(), ["continuous"] = syncOn } };
-        var prov = ActiveLearnProvider;
-        if (prov.Length > 0) body["provider"] = prov;
-        if (_learnEffort.Length > 0 && _learnEffort != "default") body["effort"] = _learnEffort;
-        if (await ApiAsync("POST", "/api/sessions", body, 30) is JsonObject res && (int)Num(res, "id") is var tid and > 0) {
-            _showLearn = false; _learnFocus = ""; SetStatus("Started Index My Life"); await RefreshStateAsync(); await OpenTaskAsync(tid);
         }
     }
     private static Border StatusChip(string status, bool isErr = false) => status switch {
@@ -567,8 +550,7 @@ public sealed partial class MainWindow {
         } else if (_page == "knowledge") {
             var bar = new DockPanel { Margin = new(0, 10, 0, 8) };
             var right = Row(0, 0, 0, 0);
-            var mb = ManagerButton(); mb.Margin = new(0, 0, 6, 0); right.Children.Add(mb);
-            right.Children.Add(Pill("Index My Life", () => { _showLearn = !_showLearn; RenderPage(); return Task.CompletedTask; }));
+            right.Children.Add(ManagerButton());
             AddDock(bar, Dock.Right, right);
             var seg = Row(0, 0, 0, 0);
             Button kbTab(string label, string id) {
@@ -580,47 +562,6 @@ public sealed partial class MainWindow {
             bar.Children.Add(CardBox(new Border { Padding = new(2), Child = seg }));
             _pageStack.Children.Add(bar);
             if (_showManager) _pageStack.Children.Add(ManagerPanel());
-            if (_showLearn) {
-                var box = new StackPanel { Margin = new(14, 12, 14, 12) };
-                var syncOn = _kbHealth?["index_life"]?["enabled"]?.GetValue<bool>() ?? true;
-                var hdrRight = Row(0, 0, 0, 0);
-                var syncBtn = Plain(Lbl(syncOn ? "Continuous sync: On" : "Continuous sync: Off", syncOn ? Good : Muted, 11.5, syncOn), async () => { await ApiAsync("POST", "/api/index-life/config", new JsonObject { ["enabled"] = !syncOn }); await RefreshStateAsync(); }, () => syncOn, new(9, 4, 9, 4), 12);
-                syncBtn.Margin = new(0, 0, 8, 0);
-                AddChildren(hdrRight, syncBtn, Remove(false, "Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
-                box.Children.Add(DockPair(hdrRight, Dock.Right, Lbl("Index My Life", Fg, 15, true)));
-                var exRow = new WrapPanel { Margin = new(0, 6, 0, 8) };
-                exRow.Children.Add(Lbl("Exclude:", Faint, 12, m: new(0, 4, 8, 0)));
-                foreach (var (exId, exTitle) in LearnExclusions) {
-                    var off = _learnExclude.Contains(exId);
-                    var tb = new TextBlock { Text = exTitle, Foreground = off ? Alert : Muted, FontSize = 12, FontWeight = off ? FontWeights.SemiBold : FontWeights.Normal, TextDecorations = off ? TextDecorations.Strikethrough : null };
-                    var eb = Plain(tb, () => { if (!_learnExclude.Add(exId)) _learnExclude.Remove(exId); RenderPage(); return Task.CompletedTask; }, () => off, new(9, 4, 9, 4), 12);
-                    eb.Margin = new(0, 0, 6, 4); exRow.Children.Add(eb);
-                }
-                box.Children.Add(exRow);
-                var focusBox = Edit(13); focusBox.Text = _learnFocus;
-                focusBox.TextChanged += (_, _) => _learnFocus = focusBox.Text;
-                var focusWrap = Field(focusBox, "Focus or extra exclusions…", 34); focusWrap.Margin = new(0, 0, 0, 6);
-                box.Children.Add(focusWrap);
-                var readyP = _providers.Where(p => p.SignedIn).ToList();
-                var pList = readyP.Count > 0 ? readyP : _providers;
-                if (pList.Count > 0) {
-                    var pRow = new WrapPanel { Margin = new(0, 0, 0, 8) };
-                    pRow.Children.Add(Lbl("AI:", Faint, 12, m: new(0, 4, 8, 0)));
-                    var curP = ActiveLearnProvider;
-                    foreach (var p in pList) {
-                        var on = p.Id == curP;
-                        var pb = Plain(Lbl(p.Label, on ? Fg : Muted, 12, on), () => { _learnProvider = p.Id; RenderPage(); return Task.CompletedTask; }, () => on, new(9, 4, 9, 4), 12);
-                        pb.Margin = new(0, 0, 6, 4); pRow.Children.Add(pb);
-                    }
-                    box.Children.Add(pRow);
-                }
-                box.Children.Add(new TextBlock { Text = "Read-only. Account numbers, card numbers, and secrets are never stored.", Foreground = Muted, FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 10) });
-                var acts = Row(0, 0, 0, 0);
-                var start = Pill("Start indexing", StartPersonalAuditAsync, primary: true); start.Margin = new(0, 0, 8, 0);
-                AddChildren(acts, start, Pill("Close", () => { _showLearn = false; RenderPage(); return Task.CompletedTask; }));
-                box.Children.Add(acts);
-                _pageStack.Children.Add(CardBox(box));
-            }
             var kbBody = new StackPanel();
             void renderKbBody() {
                 kbBody.Children.Clear();

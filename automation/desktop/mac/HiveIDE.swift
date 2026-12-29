@@ -232,7 +232,6 @@ struct WorkspaceSearch: View {
                 LazyVStack(alignment: .leading) {
                     ForEach([
                         ("Home", "Waiting on you and ready to review", "home"),
-                        ("Always-On", "Background monitors and specialists", "alwaysOn"),
                     ].filter { matches("\($0.0) \($0.1)") }, id: \.2) { label, desc, target in
                         hit(label, desc) { s.requestWorkspaceRoute(target) }
                     }
@@ -677,7 +676,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 IdeStore.shared.open(task: tid, focusLogId: lid)
                 if lid == 0 { IdeStore.shared.dashboard = !["activity", "logs"].contains(segs.dropFirst().first?.lowercased() ?? "") }
             } else if host == "tasks" || host == "agents" { IdeStore.shared.show(.agents) }
-            else if host == "orchestrator" { IdeStore.shared.openOrchestrator() }
             else if host == "workspace", let cur = IdeStore.shared.sessions.first?.focus.id { IdeStore.shared.open(task: cur); IdeStore.shared.dashboard = true }
         }
     }
@@ -775,7 +773,7 @@ struct HiveIDEApp: App {
                     Button("Knowledge Base") { IdeStore.shared.show(.knowledge) }.keyboardShortcut("2")
                     Button("Add-ons") { IdeStore.shared.show(.apps) }.keyboardShortcut("3")
                     Button("Settings") { IdeStore.shared.show(.devices) }.keyboardShortcut("4")
-                    Button("Terminal") { IdeStore.shared.showTerm.toggle() }.keyboardShortcut("j")
+                    Button("Terminal") { _ = IdeStore.shared.openBuiltInTab(kind: .terminal) }.keyboardShortcut("j")
                 }
             }
         MenuBarExtra {

@@ -1,6 +1,6 @@
 use super::{
     chat_selection_with_models, display_models, gates::gate_completion, parse_agy_models,
-    planner, runner, Engine, Hive, TurnEvidence,
+    runner, Engine, Hive, TurnEvidence,
 };
 use crate::{args, db::{now, Db}, ops};
 use hive_protocol::str_val as s;
@@ -244,7 +244,7 @@ fn orchestrator_messages_keep_their_author_in_logs_inbox_and_resumed_context() {
     hive.db.run("insert into requests(id,text) values(1,'Please inspect')", &[]);
     hive.db.run("insert into agents(id,kind,task_id) values(1,'claude',1)", &[]);
     hive.db.run("insert into tasks(id,request_id,agent_id,title) values(1,1,1,'Inspect')", &[]);
-    hive.apply_plan(1, &json!({}), &json!({"messages":[{"task":1,"text":"Pause while connectivity is repaired"}]}));
+    hive.message_task(1, 0, "Pause while connectivity is repaired", "orchestrator").unwrap();
     let row = hive.db.get("select who,text from log where task_id=1", &[]).unwrap();
     assert_eq!(row["who"], "orchestrator");
     let inbox = hive.db.get("select text from messages where to_task=1", &[]).unwrap();
@@ -374,10 +374,6 @@ fn scoped_rules_projects_and_role_boundaries_are_enforced() {
     ops::add_rule(&hive, "Global tone rule", "be concise", "").unwrap();
     ops::add_rule(&hive, "Alpha-only rule", "use bun in alpha", "project:alpha").unwrap();
     ops::add_rule(&hive, "Mac-only rule", "ask before closing tabs", "node:mac").unwrap();
-    let p_in = hive.planner_input(&json!({"id": 1, "node": "dashboard", "text": "hello", "context": "{}"}));
-    assert!(
-        p_in.contains("Global tone rule") && !p_in.contains("Alpha-only rule") && p_in.contains("+2 scoped rules")
-    );
     let instr = hive.instructions(&json!({"id": 1, "request_id": 0, "project": "alpha", "title": "Build", "quote": "build", "nodes": "[\"vm\"]"}));
     assert!(
         instr.contains("Global tone rule") && instr.contains("Alpha-only rule") && !instr.contains("Mac-only rule")
@@ -575,7 +571,8 @@ fn worker_and_planner_prompts_filter_rules_and_inject_memory_and_session_state()
     ops::set_rule_meta(&hive, r_pre, "", &json!({"event":"PreToolUse"}));
     let r_cmd = ops::add_rule(&hive, "Check cmd only", "check", "").unwrap();
     ops::set_rule_meta(&hive, r_cmd, "cargo test", &Value::Null);
-    assert!(hive.run_orchestrator_tool("rule", &json!({"action":"add","text":"Orch rule","quote":"q","scope":"","check_cmd":"true","when":{"event":"Stop"}})).0);
+    let r_stop = ops::add_rule(&hive, "Stop rule", "q", "").unwrap();
+    ops::set_rule_meta(&hive, r_stop, "true", &json!({"event":"Stop"}));
 
     hive.tool_inner("memory", &json!({"action":"save_profile","key":"codec_target","value":"Prefer AV1 lossless codec preset"}), 1, 0).unwrap();
     ops::put_object(&hive, &json!({"kind":"session_state","title":"Never drop baseline tests","data":{"branch":"feat/codec"}})).unwrap();
@@ -592,9 +589,6 @@ fn worker_and_planner_prompts_filter_rules_and_inject_memory_and_session_state()
     let ctx_log: Value = serde_json::from_str(&s(&hive.db.get("select text from log where task_id=? and who='context'", args!(tid)).unwrap()["text"])).unwrap();
     assert_eq!(ctx_log["trigger"], "task_start");
     assert!(ctx_log["rule_ids"].as_array().unwrap().contains(&json!(r_keep)));
-
-    let p_in = hive.planner_input(&json!({"id": 99, "node": "dashboard", "text": "check codec", "context": "{}"}));
-    assert!(p_in.contains("Never drop baseline tests") && p_in.contains("Prefer AV1 lossless codec preset"));
 }
 
 #[test]
@@ -724,24 +718,9 @@ fn active_orchestrator_supervision_telemetry_and_provider_strictness() {
     assert!(hive
         .tool_inner("report_progress", &json!({"phase":"working","summary":"Running tests","blocker":""}), 1, tid)
         .is_ok());
-    let p_in =
-        hive.planner_input(&json!({"id": rid + 1, "node": "dashboard", "text": "Continue Rust", "context": "{}"}));
-    assert!(
-        !p_in.contains("Active ledger")
-            && p_in.contains("Rust + SQLite")
-            && p_in.contains("Running tests")
-            && p_in.contains("Long preceding request body")
-            && p_in.contains("Orchestrator prior answer")
-    );
-    assert!(
-        hive.run_orchestrator_tool(
-            "rule",
-            &json!({"action":"add","text":"Check workers","quote":"check","scope":"project:hive"})
-        )
-        .0
-    );
-    assert!(hive.run_orchestrator_tool("lock", &json!({"files":["cloud/server/hive.rs"]})).0);
-    assert!(hive.run_orchestrator_tool("manage_worker", &json!({"action":"drop","task":tid})).0);
+    assert!(ops::add_rule(&hive, "Check workers", "check", "project:hive").is_ok());
+    assert!(hive.lock_files(&["cloud/server/hive.rs".into()], 0).is_ok());
+    hive.drop_task(tid);
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]), "dropped");
     assert!(hive.resolve_engine("bogus").is_err());
 }
@@ -811,62 +790,17 @@ fn interrupted_turn_cannot_idle_its_replacement_or_consume_its_completion() {
 }
 
 #[test]
-fn a_burst_to_one_chat_takes_one_turn_and_nothing_is_dropped() {
-    let hive = mk(None);
-    let add = |text: &str, ctx: &str| {
-        hive.db.run(
-            "insert into requests(at,node,text,context,status) values(?,'mac',?,?,'new')",
-            args!(now(), text, ctx),
-        )
-    };
-    let status = |id: i64| s(&hive.db.get("select status from requests where id=?", args!(id)).unwrap()["status"]);
-    let (one, other, two) =
-        (add("first ask", "{}"), add("folder ask", r#"{"folder":"/x"}"#), add("second ask", "{}"));
-    let help =
-        hive.db.run("insert into requests(at,node,text,status) values(?,'worker:#1','help','new')", args!(now()));
-    assert_eq!(hive.start_turn(), Some(two));
-    assert_eq!(
-        (status(one), status(two), status(other), status(help)),
-        ("planning".into(), "planning".into(), "new".into(), "new".into())
-    );
-    let input = hive.planner_input(&hive.db.get("select * from requests where id=?", args!(two)).unwrap());
-    assert!(input.contains(&format!("- #{one}: first ask")) && !input.contains(&format!("- #{other}:")));
-    // A failed turn puts the message that rode along back in line; an answered one closes it with a pointer.
-    hive.settle_burst(two, false);
-    assert_eq!(status(one), "new");
-    hive.db.run("update requests set status='failed' where id=?", args!(two));
-    assert_eq!(hive.start_turn(), Some(one));
-    hive.db.run("update requests set status='planned' where id=?", args!(one));
-    assert_eq!(hive.start_turn(), Some(other));
-    hive.db.run("update requests set status='planned' where id=?", args!(other));
-    // Legacy worker:# and monitor:# background requests are retired and never picked up by start_turn.
-    assert_eq!(hive.start_turn(), None);
-    let (three, four) = (add("third ask", "{}"), add("fourth ask", "{}"));
-    assert_eq!(hive.start_turn(), Some(four));
-    hive.settle_burst(four, true);
-    let closed = hive.db.get("select status,reply from requests where id=?", args!(three)).unwrap();
-    assert_eq!(
-        (s(&closed["status"]), s(&closed["reply"])),
-        ("planned".into(), format!("Answered together with request #{four}."))
-    );
-}
-
-#[test]
 fn orchestrator_queue_prioritizes_owner_and_agy_mcp_uses_server_url() {
     let hive = mk(None);
     assert!(!hive.is_planning());
-    let m =
+    let _m =
         hive.db.run("insert into requests(at,node,text,status) values(?,'monitor:#1','check','new')", args!(now()));
     assert!(!hive.is_planning());
-    let ext = hive.db.run(
+    let _ext = hive.db.run(
         "insert into requests(at,node,agent,text,status) values(?,'mac','claude:sess-1','bare prompt','new')",
         args!(now()),
     );
     assert!(!hive.is_planning());
-    // Legacy monitor:# and worker:# background turns are retired; only genuine Layer-1 owner requests queue.
-    assert_eq!(hive.next_request_to_plan(), None);
-    let p_in = hive.planner_input(&json!({"id": ext + 1, "node": "mac", "text": "real", "context": "{}"}));
-    assert!(!p_in.contains("bare prompt"));
     let _w =
         hive.db.run("insert into requests(at,node,text,status) values(?,'worker:#1','help','new')", args!(now()));
     assert!(!hive.is_planning());
@@ -877,11 +811,8 @@ fn orchestrator_queue_prioritizes_owner_and_agy_mcp_uses_server_url() {
     );
     assert!(hive.is_planning());
     assert_eq!(hive.planning_folders(), vec!["/repo/hive".to_string()]);
-    assert_eq!(hive.next_request_to_plan(), Some(o));
     hive.db.run("update requests set status='planned' where id=?", args!(o));
     assert!(!hive.is_planning());
-    assert_eq!(hive.next_request_to_plan(), None);
-    let _ = m;
 
     let tmp = std::env::temp_dir().join(format!("hive-agy-mcp-{}", std::process::id()));
     let fake_home = tmp.join("home");
@@ -969,9 +900,6 @@ fn one_way_door_requires_owner_nonce_and_loop_breaker_halts_repeats() {
 #[test]
 fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let hive = mk(None);
-    let schema = planner::plan_schema(&["vm".into(), "mac".into()]);
-    let props = &schema["properties"]["tasks"]["items"]["properties"];
-    assert!(props["provider"].is_object() && props["model"].is_object() && props["effort"].is_object() && props["level"].is_null());
     let old = hive.add_task(0, &json!({"title":"Train 50% budget","quote":"50%","model":"claude-sonnet-5-5","effort":"high"}));
     let row = hive.db.get("select provider, model, effort, status from tasks where id=?", args!(old)).unwrap();
     assert_eq!((s(&row["provider"]), s(&row["model"]), s(&row["effort"])), ("claude".into(), "claude-sonnet-5-5".into(), "high".into()));
@@ -1039,17 +967,12 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "working");
     assert!(hive.db.get("select thread from agents where id=?", args!(aid3)).unwrap()["thread"].is_null());
 
-    // Audit sessions with audit_plan publish an immediate interactive Workspace HTML on creation;
-    // child subagents inherit parent VM + edit_on_device + model/effort; reconcile settles dead self-queued tasks.
+    // Child subagents inherit parent VM + edit_on_device + model/effort; reconcile settles dead self-queued tasks.
     let audit = hive.start_direct_session(&json!({
         "prompt": "Audit codebase: demo", "folder": "/Users/owner/demo", "node": "mac", "edit_on_device": true,
-        "provider": "codex", "model": "gpt-6.3-astra", "effort": "max",
-        "audit_plan": {"name": "demo", "code_files": 12, "total_loc": 2400, "test_files": 3, "git_commits": 40, "findings_total": 5, "has_property_tests": false, "hotspots": [{"path": "src/big.rs", "loc": 900}], "steps": [{"id": "dead_code", "title": "Prune dead code", "detail": "src/big.rs", "enabled": true}]}
+        "provider": "codex", "model": "gpt-6.3-astra", "effort": "max"
     })).unwrap();
     let aid_t = audit["id"].as_i64().unwrap();
-    let arow = hive.db.get("select view_html, view_rev, quote from tasks where id=?", args!(aid_t)).unwrap();
-    assert!(s(&arow["view_html"]).contains("hive-kpis") && arow["view_rev"].as_i64() == Some(1));
-    assert!(s(&arow["quote"]).contains("Parallel Deep Review") && s(&arow["quote"]).contains("NEVER run `git push`"));
     let sub = hive.start_direct_session(&json!({"prompt": "Review CSS", "parent_task": aid_t})).unwrap();
     let srow = hive.db.get("select * from tasks where id=?", args!(sub["id"].clone())).unwrap();
     assert_eq!((s(&srow["model"]), s(&srow["effort"])), ("gpt-6.3-astra".into(), "max".into()));
@@ -1135,32 +1058,9 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(!ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
     assert!(ops::set_approval_policy(&hive, "browser_click", "publish_action", true).is_err());
 
-    // "Index My Life" auto-attaches paired browser/desktop/phone nodes, publishes an immediate Workspace, and configures continuous delta sync.
     for (nid, kind, name) in [("b1", "browser", "Safari"), ("m1", "mac", "Mac"), ("p1", "phone", "iPhone")] {
         hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,?,?,'','[]',?,'1')", args!(nid, kind, name, now()));
     }
-    let pa = hive.start_direct_session(&json!({"personal_audit": {"mode": "full", "focus": "focus on research & classes"}})).unwrap();
-    let parow = hive.db.get("select nodes, quote, effort, view_html, view_rev from tasks where id=?", args!(pa["id"].clone())).unwrap();
-    let panodes = s(&parow["nodes"]);
-    assert!(panodes.contains("browser") && panodes.contains("mac") && panodes.contains("phone") && panodes.contains("vm"), "nodes={panodes}");
-    assert!(s(&parow["quote"]).contains("Index My Life") && s(&parow["quote"]).contains("Full index") && !s(&parow["quote"]).contains("Layer 1") && s(&parow["quote"]).contains("NEVER limit yourself to a preset checklist") && s(&parow["quote"]).contains("action_default") && s(&parow["quote"]).contains("STRICTLY READ-ONLY") && s(&parow["quote"]).contains("focus on research & classes"));
-    assert!(s(&parow["view_html"]).contains("Full index") && s(&parow["view_html"]).contains("1-sentence delegation") && parow["view_rev"].as_i64() == Some(1));
-    assert!(hive.is_goal_task(pa["id"].as_i64().unwrap()), "Index My Life must run in /goal mode");
-    let pa_legacy = hive.start_direct_session(&json!({"personal_audit": {"depth": "thorough"}})).unwrap();
-    assert!(hive.is_goal_task(pa_legacy["id"].as_i64().unwrap()), "legacy depth param must still map cleanly");
-    // Continuous sync: blocked while an Index My Life session is active, and runs an incremental sync once idle + gap/interval due.
-    assert!(hive.maybe_run_continuous_index().is_none(), "must not double-spawn while active");
-    hive.drop_task(pa["id"].as_i64().unwrap());
-    hive.drop_task(pa_legacy["id"].as_i64().unwrap());
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "cooldown_mins": 20, "last_run_at": now() - 30 * 60_000})).unwrap();
-    assert!(hive.maybe_run_continuous_index().is_none(), "must enforce >=360m anti-spam cooldown floor");
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "cooldown_mins": 360, "last_run_at": now() - 370 * 60_000})).unwrap();
-    crate::db::manager::emit_event(&hive, "index_gap", "dining", 0, "Missing usual restaurant orders");
-    let delta_tid = hive.maybe_run_continuous_index().expect("gap past 360m cooldown must spawn incremental sync");
-    assert!(s(&hive.db.get("select title, quote from tasks where id=?", args!(delta_tid)).unwrap()["quote"]).contains("Incremental sync"));
-    hive.db.run("update tasks set status='done', updated=? where id=?", args!(now(), delta_tid));
-    // Completing an Index My Life sync itself must NEVER trigger another sync loop on the next tick.
-    assert!(hive.maybe_run_continuous_index().is_none(), "completed Index My Life sync must not self-trigger another sync");
     // Pause & Resume: pausing a working task sets it idle without dropping or losing its agent, and resume returns it to working.
     let pr = hive.start_direct_session(&json!({"prompt": "Long computation", "delay_minutes": 60})).unwrap();
     let pr_id = pr["id"].as_i64().unwrap();
@@ -1173,9 +1073,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.resume_task(pr_id).unwrap();
     assert!(matches!(s(&hive.db.get("select status from tasks where id=?", args!(pr_id)).unwrap()["status"]).as_str(), "working" | "done" | "needs"));
     hive.drop_task(pr_id);
-    crate::db::manager::save_index_life_config(&hive, &json!({"enabled": true, "last_run_at": now() - 30 * 3_600_000})).unwrap();
     hive.db.run("update nodes set seen=0", &[]);
-    assert!(hive.maybe_run_continuous_index().is_none(), "must not spawn delta sync when all devices are offline");
     // Normal direct sessions also inherit connected device kinds (browser/mac/phone) by default so agents can open & use apps out of the box.
     let ds = hive.start_direct_session(&json!({"prompt": "Check LINE and Safari"})).unwrap();
     let dsnodes = s(&hive.db.get("select nodes from tasks where id=?", args!(ds["id"].clone())).unwrap()["nodes"]);
@@ -1310,7 +1208,6 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!(hive.db.get("select depends_on from tasks where id=?", args!(dep_sub["task_id"].clone())).unwrap()["depends_on"], json!(sch_id));
     // Agent schedule_task tool (prompt-driven only, no hardcoded UI): rejects missing future time, queues standalone task when requested.
     assert!(super::tool_schema::worker(&[]).iter().any(|t| t["name"] == "schedule_task"));
-    assert!(super::tool_schema::orchestrator().iter().any(|t| t["name"] == "schedule_task"));
     assert!(hive.tool_inner("schedule_task", &json!({"title":"No time","prompt":"Do later"}), p_aid, p_tid).is_err());
     let tool_sch: Value = serde_json::from_str(&s(&hive.tool_inner("schedule_task", &json!({"title":"Remind review","prompt":"Review draft","run_at":"+2h"}), p_aid, p_tid).unwrap())).unwrap();
     let ts_id = tool_sch["task_id"].as_i64().unwrap();
@@ -1362,7 +1259,7 @@ fn grant_and_message_race_never_spawns_duplicate_worker_and_gates_outbound_html_
         let h = hive.clone();
         handles.push(std::thread::spawn(move || {
             if i % 2 == 0 {
-                let _ = h.run_orchestrator_tool("manage_worker", &json!({"action":"grant","task":tid,"nodes":["mac","hive"]}));
+                let _ = ops::grant_nodes(&h, ops::Actor::orchestrator(), tid, &["mac".into(), "hive".into()]);
             } else {
                 let _ = h.message_task(tid, 0, &format!("Follow-up {i}"), "orchestrator");
             }

@@ -715,6 +715,22 @@ fn ts_slot(ps: &[Prompt], at: i64, skew: i64) -> Option<usize> {
     ps.iter().enumerate().rev().find(|(_, p)| p.at <= at).or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.at <= at + skew)).map(|(i, _)| i)
 }
 
+fn is_joined_task_titles(raw: &str, derived: &[Value]) -> bool {
+    if derived.len() < 2 { return false; }
+    let t = raw.trim();
+    if t.is_empty() { return false; }
+    let titles: HashSet<String> = derived.iter().map(|d| norm(&s(&d["title"]))).filter(|x| !x.is_empty()).collect();
+    if titles.len() < 2 { return false; }
+    for sep in ["; ", "\n", " · ", " | ", " / "] {
+        if !t.contains(sep) { continue; }
+        let parts: Vec<String> = t.split(sep).map(|p| norm(p.trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' ')))).filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 && parts.iter().all(|p| titles.contains(p)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
     let mut ps: Vec<Prompt> = Vec::new();
     let (mut by_rid, mut by_key): (HashMap<i64, usize>, HashMap<String, Vec<usize>>) = (HashMap::new(), HashMap::new());
@@ -789,7 +805,7 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
             }
             if is_subagent_dispatch_text(&raw) { continue; }
             let cleaned = clean_owner_text(&raw);
-            if cleaned.is_empty() { continue; }
+            if cleaned.is_empty() || (rid == 0 && is_joined_task_titles(&cleaned, &sc.derived)) { continue; }
             let (fuid, fut, nf) = extract_followup(&cleaned, &sc.all_tasks, tid);
             let (cb, atts) = clean_body_atts(&nf, vec![]);
             if cb.is_empty() && atts.is_empty() { continue; }
@@ -819,12 +835,22 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         merge(mk(format!("msg:{mid}"), mid, at, cb, "owner", String::new(), String::new(), 0, fuid, fut, atts, 0, 0, anchor_tid));
     }
 
+    drop(merge);
+    if !ps.iter().any(|p| p.who == "owner") {
+        for (i, (_, at, txt)) in collect_agy_transcript(hive, sc, None).1.into_iter().enumerate() {
+            ps.push(mk(format!("ext:{}", i + 1), (i + 1) as i64, at, txt, "owner", String::new(), String::new(), 0, 0, String::new(), vec![], 0, 0, 0));
+        }
+    }
+
     ps.sort_by(|a, b| (a.at, a.num_id, &a.id).cmp(&(b.at, b.num_id, &b.id)));
     let shared_rids = compute_shared_rids(sc, ps.len());
 
-    // 4. Link derived tasks to their owning prompt (or synthesize prompt from historical task.quote).
+    // 4. Link derived tasks to their actual owning prompt. Never synthesize fake "You" (who="owner")
+    // prompts from joined add_tasks titles or checklist quotes; only preserve single-task legacy
+    // projects that have zero prompts anywhere.
+    let had_real_prompts = !ps.is_empty();
     for (ti, t) in sc.derived.iter().enumerate() {
-        let (rid, tid, tat, rqt) = (t["request_id"].as_i64().unwrap_or(0), t["id"].as_i64().unwrap_or(0), task_ts(t), s(&t["quote"]).trim().to_string());
+        let (rid, tid, tat, rqt, mode) = (t["request_id"].as_i64().unwrap_or(0), t["id"].as_i64().unwrap_or(0), task_ts(t), s(&t["quote"]).trim().to_string(), s(&t["mode"]));
         let cleaned_qt = if rqt == "Imported session" { String::new() } else { clean_owner_text(&rqt) };
         let (cqt, _) = clean_body_atts(&extract_followup(&cleaned_qt, &sc.all_tasks, 0).2, vec![]);
         let nq = norm(&cqt);
@@ -835,12 +861,15 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
                 .map(|(i, _)| i)
         }).flatten()
             .or_else(|| rid_prompt_slot(&ps, &shared_rids, rid, tat))
-            .or_else(|| ps.iter().enumerate().rev().find(|(i, p)| p.who == "owner" && p.at <= tat && tat - p.at <= 600_000 && tat < ps.get(i + 1).map_or(i64::MAX, |n| n.at)).map(|(i, _)| i))
-            .or_else(|| ps.iter().enumerate().rev().find(|(i, p)| p.who == "owner" && p.at <= tat + 5_000 && tat - p.at <= 600_000 && tat < ps.get(i + 1).map_or(i64::MAX, |n| n.at)).map(|(i, _)| i))
-            .or_else(|| (tid > 0).then(|| ps.iter().enumerate().rev().find(|(_, p)| p.anchor_task_id == tid && p.followup_task_id != tid).map(|(i, _)| i)).flatten());
+            .or_else(|| ps.iter().enumerate().rev().find(|(i, p)| p.who == "owner" && p.at <= tat && tat < ps.get(i + 1).map_or(i64::MAX, |n| n.at)).map(|(i, _)| i))
+            .or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.who == "owner" && p.at <= tat + 5_000).map(|(i, _)| i))
+            .or_else(|| (tid > 0).then(|| ps.iter().enumerate().rev().find(|(_, p)| p.anchor_task_id == tid && p.followup_task_id != tid).map(|(i, _)| i)).flatten())
+            .or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.at <= tat).map(|(i, _)| i))
+            .or_else(|| ps.iter().position(|p| p.who == "owner"))
+            .or_else(|| had_real_prompts.then_some(0));
         if let Some(pi) = hit {
             ps[pi].derived.push(ti);
-        } else {
+        } else if !had_real_prompts && mode != "checklist" && !is_joined_task_titles(&cqt, &sc.derived) && !is_joined_task_titles(&rqt, &sc.derived) {
             let txt = if !cqt.is_empty() { cqt } else { let tl = s(&t["title"]).trim().to_string(); if tl.is_empty() { "Task".into() } else { tl } };
             let (pid, nid) = if rid > 0 { (format!("req:{rid}"), rid) } else { (format!("task:{tid}"), tid) };
             let mut p = mk(pid, nid, tat, txt, "owner", String::new(), String::new(), 0, 0, String::new(), vec![], rid, 0, tid);
@@ -849,11 +878,6 @@ fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         }
     }
 
-    if ps.is_empty() {
-        for (i, (_, at, txt)) in collect_agy_transcript(hive, sc, None).1.into_iter().enumerate() {
-            ps.push(mk(format!("ext:{}", i + 1), (i + 1) as i64, at, txt, "owner", String::new(), String::new(), 0, 0, String::new(), vec![], 0, 0, 0));
-        }
-    }
     ps.sort_by(|a, b| (a.at, a.num_id, &a.id).cmp(&(b.at, b.num_id, &b.id)));
     ps
 }
@@ -1113,6 +1137,33 @@ mod timeline_perf_and_sender_tests {
         let r3 = get_tl(Some(&etag1));
         assert_eq!((r3.status, TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst)), (200, b1 + 1));
         assert!(serde_json::from_slice::<Value>(&r3.body).unwrap()["prompts"].as_array().unwrap().iter().any(|p| s(&p["text"]).contains("Second real prompt after bump")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn derived_add_tasks_never_synthesize_fake_owner_prompts_and_attach_to_preceding_prompt() {
+        let dir = std::env::temp_dir().join(format!("hive-tl-no-fake-you-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let (ts, tok) = (crate::db::now(), "t".repeat(48));
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','DemoLead','working',?,?)", args!(ts, ts));
+        let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Ship v2 onboarding flow',?,'direct','demo-onboard')", args!(ts - 1_800_000, json!({"project":"demo-onboard"}).to_string()));
+        let root_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-onboard','Onboarding session','Ship v2 onboarding flow','[\"vm\"]','normal','working',?,'direct',?,?)", args!(req1, aid, ts - 1_800_000, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(root_t, aid));
+        hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('demo-onboard','Demo Onboard','active',?,?,?)", args!(aid, root_t, ts));
+        // Derived add_tasks checklist rows created >20 minutes later with joined task titles as quote, plus a synthetic joined-titles owner log.
+        let t_a = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-onboard','Add welcome modal','Add welcome modal; Wire analytics events','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(aid, ts - 300_000, ts - 300_000));
+        let t_b = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-onboard','Wire analytics events','Add welcome modal; Wire analytics events','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(aid, ts - 200_000, ts - 200_000));
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Add welcome modal; Wire analytics events')", args!(ts - 299_000, aid, t_a));
+        let res = handle_project_timeline(&hive, "demo-onboard", &Req { method: "GET".into(), path: "/api/projects/demo-onboard/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(res.status, 200);
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        let prompts = v["prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 1, "must not synthesize fake owner prompts from joined add_tasks titles: {prompts:?}");
+        assert_eq!(s(&prompts[0]["text"]), "Ship v2 onboarding flow");
+        let attached: Vec<i64> = prompts[0]["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_i64()).collect();
+        assert!(attached.contains(&t_a) && attached.contains(&t_b), "derived tasks must attach under preceding real owner prompt: {attached:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

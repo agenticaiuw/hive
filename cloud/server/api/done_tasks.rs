@@ -48,7 +48,7 @@ pub(super) fn handle_project_done(hive: &Hive, raw_slug: &str, req: &Req) -> Res
     };
     let cols = concat!(
         "t.id,coalesce(t.request_id,0) as request_id,coalesce(t.project,'') as project,substr(coalesce(t.title,''),1,256) as title,substr(coalesce(t.quote,''),1,240) as quote,t.status,coalesce(t.assignee,'agent') as assignee,coalesce(t.agent_id,0) as agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,coalesce(a.session_title,'') as agent_session_title,substr(coalesce(t.outcome,''),1,4096) as outcome,length(coalesce(t.outcome,'')) as outcome_len,case when length(trim(coalesce(t.outcome_html,'')))>0 then 1 else 0 end as has_outcome_html,case when length(trim(coalesce(t.outcome_diff,'')))>0 then 1 else 0 end as has_outcome_diff,(select count(*) from task_outcome_revisions orv where orv.task_id=t.id) as outcome_rev_count,case when length(trim(coalesce(t.controls_json,'')))>0 then 1 else 0 end as has_controls,coalesce(t.at,0) as at,coalesce(t.updated,0) as updated,coalesce(t.outcome_at,0) as outcome_at,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.follows_up_id,0) as follows_up_id,",
-        "coalesce(t.thread_root_id,0) as thread_root_id,", // @rule-exempt:immune-67
+        "coalesce(t.thread_root_id,0) as thread_root_id,",
         "coalesce(t.estimated_mins,0) as estimated_mins,coalesce(t.started_at,0) as started_at,coalesce(t.completed_at,0) as completed_at,coalesce(t.active_ms,0) as active_ms,coalesce(t.human_wait_ms,0) as human_wait_ms,coalesce(t.phase_changed_at,0) as phase_changed_at,coalesce(t.mode,'worker') as mode"
     );
     let mut rows = hive.db.all(&format!("select {cols} from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where {base_where}{cursor} order by coalesce(t.updated,0) desc, t.id desc limit {}", limit + 1), &[]);
@@ -281,24 +281,14 @@ mod tests {
     }
 
     #[test]
-    fn add_tasks_rejects_blank_owner_tasks_and_persists_context() {
+    fn add_tasks_rejects_owner_assignee_and_guides_to_ask_owner() {
         let (hive, dir) = test_hive("owner-guard", true);
         hive.db.run("insert into agents(id,name,role,kind,at,updated) values(1,'lead','worker','codex',1,1)", &[]);
         hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,at,updated) values(1,'demo','Root','Provide OAuth secret and review staging deploy','working','agent',1,'direct',1,1)", &[]);
         hive.log(1, 1, 0, "owner", "Provide OAuth secret and review staging deploy");
 
-        let err_short_need = hive.tool_inner("add_tasks", &json!({"title":"Review staging","quote":"review staging deploy","assignee":"owner","need":"go"}), 1, 1).unwrap_err();
-        assert!(err_short_need.contains("non-empty `why` or `need`"), "unexpected error: {err_short_need}");
-
-        let err_short_quote = hive.tool_inner("add_tasks", &json!({"title":"Review","quote":"Review","assignee":"owner"}), 1, 1).unwrap_err();
-        assert!(err_short_quote.contains("non-empty `why` or `need`"), "unexpected error: {err_short_quote}");
-
-        let ok_raw = hive.tool_inner("add_tasks", &json!({"title":"Approve staging deploy","quote":"review staging deploy","assignee":"owner","need":"Confirm the 30 staging glyphs render cleanly before pushing to prod.","why":"Prod Worker deploy is gated on visual sign-off."}), 1, 1).unwrap();
-        let ok: Value = serde_json::from_str(ok_raw.as_str().unwrap()).unwrap();
-        let tid = ok["tasks"][0]["id"].as_i64().unwrap();
-        let row = hive.db.get("select coalesce(need,'') as need, coalesce(why,'') as why from tasks where id=?", args!(tid)).unwrap();
-        assert!(s(&row["need"]).contains("30 staging glyphs"));
-        assert!(s(&row["why"]).contains("visual sign-off"));
+        let err_owner = hive.tool_inner("add_tasks", &json!({"title":"Approve staging deploy","quote":"review staging deploy","assignee":"owner","need":"Confirm the 30 staging glyphs render cleanly before pushing to prod.","why":"Prod Worker deploy is gated on visual sign-off."}), 1, 1).unwrap_err();
+        assert!(err_owner.contains("assignee=\"owner\"") && err_owner.contains("ask_owner") && err_owner.contains("waiting_for_owner"), "unexpected error: {err_owner}");
         std::fs::remove_dir_all(dir).ok();
     }
 }
