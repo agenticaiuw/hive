@@ -37,7 +37,13 @@ if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
   trap 'rm -rf "$STAGE"' EXIT INT TERM
   git clone --quiet --shared --no-checkout "$ROOT" "$STAGE"
   git -C "$STAGE" checkout --quiet "$PUSH_SHA"
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+  if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+    if [ "$ROOT" = "/opt/hive" ] || [ -x "/opt/hive/target/release/hive-server" ]; then
+      export CARGO_TARGET_DIR="$STAGE/target"
+    else
+      export CARGO_TARGET_DIR="$ROOT/target"
+    fi
+  fi
   (cd "$STAGE" && bash "$STAGE/scripts/verify-ci.sh" "$BASE_SHA")
   exit 0
 fi

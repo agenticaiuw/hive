@@ -18,6 +18,21 @@ grep -q 'cargo metadata --format-version 1 --no-deps' "$VERIFY_SH" || fail "veri
 grep -q 'target_vendor="apple"' "$VERIFY_SH" || fail "verify-ci.sh missing cross-OS Apple target_vendor=apple compile guard"
 grep -q 'scripts/verify-ci\.sh' "$PRE_PUSH" || fail ".githooks/pre-push must invoke scripts/verify-ci.sh"
 grep -q 'PUSH_SHA' "$PRE_PUSH" || fail ".githooks/pre-push must verify exact pushed commit snapshot when working tree is dirty"
+grep -q 'core\.bare' "$VERIFY_SH" || fail "verify-ci.sh must guard against core.bare=true corruption"
+grep -q 'git worktree list --porcelain' "$VERIFY_SH" || fail "verify-ci.sh must guard against stray git worktrees"
+grep -q 'CARGO_TARGET_DIR' "$VERIFY_SH" || fail "verify-ci.sh must isolate CARGO_TARGET_DIR away from live /opt/hive/target"
+grep -q 'STAGE/target' "$PRE_PUSH" || fail ".githooks/pre-push must isolate CARGO_TARGET_DIR away from live /opt/hive/target"
+grep -q 'HIVE_ALLOW_LIVE_TARGET_BUILD' "$ROOT/scripts/cargo-locked.sh" || fail "scripts/cargo-locked.sh must guard against unisolated --release builds into /opt/hive/target"
+bash -n "$ROOT/scripts/cargo-locked.sh" || fail "scripts/cargo-locked.sh failed bash -n"
+
+# Live behavioral check: cargo-locked.sh must reject unisolated --release into /opt/hive/target and allow isolated target dirs.
+_test_lock="${TMPDIR:-/tmp}/hive-ci-test-$$.lock"
+if HIVE_CARGO_LOCK="$_test_lock" HIVE_CARGO_BIN=true CARGO_TARGET_DIR=/opt/hive/target bash "$ROOT/scripts/cargo-locked.sh" build --release >/dev/null 2>&1; then
+  rm -f "$_test_lock"
+  fail "scripts/cargo-locked.sh must refuse unisolated --release build targeting /opt/hive/target"
+fi
+HIVE_CARGO_LOCK="$_test_lock" HIVE_CARGO_BIN=true CARGO_TARGET_DIR="${TMPDIR:-/tmp}/hive-ci-isolated-check" bash "$ROOT/scripts/cargo-locked.sh" build --release >/dev/null || { rm -f "$_test_lock"; fail "scripts/cargo-locked.sh must allow isolated --release builds"; }
+rm -f "$_test_lock"
 
 if python3 -c "import yaml" >/dev/null 2>&1; then
   python3 - "$REL" "$CHK" "$PHN" <<'PY'

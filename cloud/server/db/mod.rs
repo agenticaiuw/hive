@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const SCHEMA: &str = "
-create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
+create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text, project text default '');
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, needs_kind text default '', at integer, updated integer, outcome_at integer default 0, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, pinned integer default 0, every integer default 0, depends_on integer default 0, follows_up_id integer default 0, thread_root_id integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', owner_view_state text default '{}', view_rev integer default 0, estimated_mins integer default 0, started_at integer default 0, completed_at integer default 0, active_ms integer default 0, human_wait_ms integer default 0, phase_changed_at integer default 0, assignee text default 'agent', due_at integer default 0);
 create table if not exists task_outcome_revisions(id integer primary key, task_id integer not null, at integer not null, status text default '', why text default '', need text default '', outcome text default '', outcome_html text default '', outcome_diff text default '');
@@ -46,7 +46,6 @@ create index if not exists tasks_agent_id on tasks(agent_id, id);
 create index if not exists tasks_status on tasks(status);
 create index if not exists tasks_status_upd on tasks(status, updated desc, id desc);
 create index if not exists tasks_agent_status on tasks(agent_id, status);
-create index if not exists tasks_agent_thread on tasks(agent_id, thread_root_id, id);
 create index if not exists tasks_every_status on tasks(every, status);
 create index if not exists tasks_project on tasks(project);
 create index if not exists task_outcome_rev_task on task_outcome_revisions(task_id, id);
@@ -141,6 +140,51 @@ fn from_sql(v: ValueRef) -> Value {
 #[macro_export]
 macro_rules! args { ($($x:expr),* $(,)?) => { &[$(serde_json::json!($x)),*][..] }; }
 
+/// Post-SCHEMA incremental migrations run in order; every `create index` referencing
+/// a post-ALTER column MUST live here strictly after its corresponding `alter table`.
+// @synthesis: extracted POST_ALTER_MIGRATIONS from Db::open and moved c8180231's `tasks_agent_thread` index out of SCHEMA (keeping it here strictly after `alter table tasks add column thread_root_id`) to eliminate startup crash loops on legacy pre-ALTER DBs (#4627)
+pub(crate) const POST_ALTER_MIGRATIONS: &[&str] = &[
+    "alter table approvals add column detail text default ''", "alter table approvals add column preview_html text default ''", "alter table approvals add column exec_json text default ''", "alter table approvals add column comment text default ''",
+    "alter table tasks add column external_ref text default ''", "alter table tasks add column progress text default ''", "alter table tasks add column provider text default ''",
+    "alter table tasks add column model text default ''", "alter table tasks add column effort text default ''", "alter table tasks add column mode text default 'worker'",
+    "alter table tasks add column view_html text default ''", "alter table tasks add column view_state text default '{}'", "alter table tasks add column owner_view_state text default '{}'",
+    "alter table tasks add column view_rev integer default 0", "alter table apps add column meta text default '{}'", "alter table projects add column path text default ''",
+    "alter table projects add column node text default ''", "alter table nodes add column display_name text", "alter table tokens add column node_id text default ''",
+    "alter table rules add column check_cmd text default ''", "alter table rules add column when_json text default ''", "alter table rules add column hits integer default 0",
+    "alter table rules add column fails integer default 0", "alter table rules add column last_hit integer default 0", "alter table rules add column overrides integer default 0",
+    "alter table rules add column exposures integer default 0", "alter table rules add column acks integer default 0", "alter table rules add column last_ack integer default 0",
+    "alter table rules add column enforcement_mode text default ''", "alter table rules add column verifier_kind text default ''", "alter table rules add column verifier_config text default ''",
+    "alter table rules add column rationale text default ''", "alter table rules add column origin_task_id integer default 0", "alter table rules add column failure_mode text default ''", "alter table rules add column tradeoff text default ''",
+    "alter table rules add column namespace text default ''", "alter table rules add column source_kind text default ''", "alter table rules add column source_url text default ''", "alter table rules add column source_quote text default ''",
+    "create table if not exists rule_exemptions (id integer primary key, rule_id text not null, scope text default '', reason text not null, approved_by text default 'owner', created_at integer not null, expires_at integer default 0)",
+    "alter table rules add column archived_at integer default 0", "alter table rules add column superseded_by integer default 0", "alter table memory add column exposures integer default 0",
+    "alter table memory add column acks integer default 0", "alter table memory add column last_exposed integer default 0", "alter table memory add column last_ack integer default 0",
+    "alter table memory add column archived_at integer default 0", "alter table memory add column superseded_by integer default 0", "alter table tasks add column depends_on_json text default ''",
+    "alter table tasks add column needs_is_error integer default 0", "alter table tasks add column needs_kind text default ''", "alter table tasks add column resume_at integer default 0", "alter table tasks add column reviewed_at integer default 0",
+    "alter table tasks add column checked_at integer default 0", "alter table tasks add column checked_log_id integer default 0", "alter table tasks add column pinned integer default 0",
+    "alter table tasks add column title_refined integer default 0", "alter table tasks add column outcome_html text default ''", "alter table tasks add column outcome_diff text default ''",
+    "alter table tasks add column controls_json text default ''", "alter table tasks add column follows_up_id integer default 0", "alter table tasks add column thread_root_id integer default 0",
+    "alter table tasks add column estimated_mins integer default 0", "alter table tasks add column started_at integer default 0", "alter table tasks add column completed_at integer default 0",
+    "alter table tasks add column active_ms integer default 0", "alter table tasks add column human_wait_ms integer default 0", "alter table tasks add column phase_changed_at integer default 0",
+    "alter table tasks add column assignee text default 'agent'", "alter table tasks add column due_at integer default 0",
+    "alter table nodes add column meta text default '{}'",
+    "alter table agents add column session_title text default ''",
+    "alter table projects add column lead_agent_id integer default 0",
+    "alter table projects add column lead_task_id integer default 0",
+    "alter table tasks add column outcome_at integer default 0",
+    "alter table requests add column project text default ''",
+    "create index if not exists requests_project_at on requests(project, at desc, id desc)",
+    "create index if not exists requests_agent_id on requests(agent, id)",
+    "create index if not exists requests_at_id on requests(at desc, id desc)",
+    "create index if not exists log_agent_who_id on log(agent_id, who, id desc)",
+    "create index if not exists messages_kind_to_task on messages(kind, to_task, id)",
+    "create index if not exists messages_kind_from_task on messages(kind, from_task, id)",
+    "create index if not exists tasks_agent_thread on tasks(agent_id, thread_root_id, id)",
+    "create index if not exists log_request_id on log(request_id, id)",
+    "create index if not exists tasks_agent_id on tasks(agent_id, id)",
+    "create index if not exists calls_at on calls(at)",
+];
+
 impl Db {
     pub fn open(path: &str) -> Db {
         if let Some(p) = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -149,40 +193,7 @@ impl Db {
         let c = Connection::open(path).expect("open database");
         c.execute_batch("pragma auto_vacuum=INCREMENTAL; pragma journal_mode=wal; pragma synchronous=NORMAL; pragma busy_timeout=10000; pragma cache_size=-65536; pragma mmap_size=268435456; pragma temp_store=memory; pragma wal_autocheckpoint=4000;").ok();
         c.execute_batch(SCHEMA).expect("schema");
-        for sql in [
-            "alter table approvals add column detail text default ''", "alter table approvals add column preview_html text default ''", "alter table approvals add column exec_json text default ''", "alter table approvals add column comment text default ''",
-            "alter table tasks add column external_ref text default ''", "alter table tasks add column progress text default ''", "alter table tasks add column provider text default ''",
-            "alter table tasks add column model text default ''", "alter table tasks add column effort text default ''", "alter table tasks add column mode text default 'worker'",
-            "alter table tasks add column view_html text default ''", "alter table tasks add column view_state text default '{}'", "alter table tasks add column owner_view_state text default '{}'",
-            "alter table tasks add column view_rev integer default 0", "alter table apps add column meta text default '{}'", "alter table projects add column path text default ''",
-            "alter table projects add column node text default ''", "alter table nodes add column display_name text", "alter table tokens add column node_id text default ''",
-            "alter table rules add column check_cmd text default ''", "alter table rules add column when_json text default ''", "alter table rules add column hits integer default 0",
-            "alter table rules add column fails integer default 0", "alter table rules add column last_hit integer default 0", "alter table rules add column overrides integer default 0",
-            "alter table rules add column exposures integer default 0", "alter table rules add column acks integer default 0", "alter table rules add column last_ack integer default 0",
-            "alter table rules add column enforcement_mode text default ''", "alter table rules add column verifier_kind text default ''", "alter table rules add column verifier_config text default ''",
-            "alter table rules add column rationale text default ''", "alter table rules add column origin_task_id integer default 0", "alter table rules add column failure_mode text default ''", "alter table rules add column tradeoff text default ''",
-            "alter table rules add column namespace text default ''", "alter table rules add column source_kind text default ''", "alter table rules add column source_url text default ''", "alter table rules add column source_quote text default ''",
-            "create table if not exists rule_exemptions (id integer primary key, rule_id text not null, scope text default '', reason text not null, approved_by text default 'owner', created_at integer not null, expires_at integer default 0)",
-            "alter table rules add column archived_at integer default 0", "alter table rules add column superseded_by integer default 0", "alter table memory add column exposures integer default 0",
-            "alter table memory add column acks integer default 0", "alter table memory add column last_exposed integer default 0", "alter table memory add column last_ack integer default 0",
-            "alter table memory add column archived_at integer default 0", "alter table memory add column superseded_by integer default 0", "alter table tasks add column depends_on_json text default ''",
-            "alter table tasks add column needs_is_error integer default 0", "alter table tasks add column needs_kind text default ''", "alter table tasks add column resume_at integer default 0", "alter table tasks add column reviewed_at integer default 0",
-            "alter table tasks add column checked_at integer default 0", "alter table tasks add column checked_log_id integer default 0", "alter table tasks add column pinned integer default 0",
-            "alter table tasks add column title_refined integer default 0", "alter table tasks add column outcome_html text default ''", "alter table tasks add column outcome_diff text default ''",
-            "alter table tasks add column controls_json text default ''", "alter table tasks add column follows_up_id integer default 0", "alter table tasks add column thread_root_id integer default 0",
-            "alter table tasks add column estimated_mins integer default 0", "alter table tasks add column started_at integer default 0", "alter table tasks add column completed_at integer default 0",
-            "alter table tasks add column active_ms integer default 0", "alter table tasks add column human_wait_ms integer default 0", "alter table tasks add column phase_changed_at integer default 0",
-            "alter table tasks add column assignee text default 'agent'", "alter table tasks add column due_at integer default 0",
-            "alter table nodes add column meta text default '{}'",
-            "alter table agents add column session_title text default ''",
-            "alter table projects add column lead_agent_id integer default 0",
-            "alter table projects add column lead_task_id integer default 0",
-            "alter table tasks add column outcome_at integer default 0",
-            "create index if not exists tasks_agent_thread on tasks(agent_id, thread_root_id, id)",
-            "create index if not exists log_request_id on log(request_id, id)",
-            "create index if not exists tasks_agent_id on tasks(agent_id, id)",
-            "create index if not exists calls_at on calls(at)",
-        ] { c.execute_batch(sql).ok(); }
+        for sql in POST_ALTER_MIGRATIONS { c.execute_batch(sql).ok(); }
         // Idempotent backfill for stable outcome_at timestamps and stale mode='external' on native agents.
         c.execute_batch(
             "update tasks set outcome_at=coalesce(nullif(completed_at,0), case when trim(coalesce(outcome,''))!='' or trim(coalesce(outcome_html,''))!='' or trim(coalesce(outcome_diff,''))!='' then coalesce(nullif(updated,0), at, 0) else 0 end) where coalesce(outcome_at,0)=0;
@@ -277,7 +288,119 @@ impl Db {
             }
         }
         let _ = crate::memory::backfill_origins(&db);
+        let _ = Self::backfill_historical_prompt_provenance(&db);
         db
+    }
+
+    /// Idempotently normalize legacy 10-digit Unix-second timestamps to milliseconds and
+    /// backfill canonical `requests.project` from context (`project`/`folder`), linked tasks,
+    /// and linked agents so historical project timelines resolve without full-table scans.
+    pub fn backfill_historical_prompt_provenance(db: &Db) -> Value {
+        let mut ts_fixed = 0usize;
+        {
+            let c = db.write.lock().unwrap();
+            for sql in [
+                "update requests set at=at*1000 where at>1000000000 and at<100000000000",
+                "update tasks set at=at*1000 where at>1000000000 and at<100000000000",
+                "update log set at=at*1000 where at>1000000000 and at<100000000000",
+                "update messages set at=at*1000 where at>1000000000 and at<100000000000",
+            ] {
+                ts_fixed += c.execute(sql, []).unwrap_or(0);
+            }
+        }
+        let candidates = db.all(
+            "select r.id, coalesce(r.agent,'') as agent, coalesce(r.context,'') as context,
+                    coalesce((select t.project from tasks t where t.request_id=r.id and trim(coalesce(t.project,''))!='' order by case when t.status!='dropped' then 0 else 1 end, t.id asc limit 1),'') as task_proj
+             from requests r
+             where trim(coalesce(r.project,''))=''
+               and (instr(coalesce(r.context,''),'project')>0
+                    or instr(coalesce(r.context,''),'folder')>0
+                    or trim(coalesce(r.agent,''))!=''
+                    or exists(select 1 from tasks t where t.request_id=r.id and trim(coalesce(t.project,''))!=''))",
+            &[],
+        );
+        if candidates.is_empty() {
+            return json!({"ts_fixed": ts_fixed, "requests_backfilled": 0});
+        }
+        let projects = db.all("select slug, coalesce(title,'') as title, coalesce(path,'') as path from projects", &[]);
+        let fold = |raw: &str| -> String { raw.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect() };
+        let mut slug_by_key: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut path_pairs: Vec<(String, String)> = Vec::new();
+        for p in &projects {
+            let slug = p["slug"].as_str().unwrap_or("").trim().to_string();
+            if slug.is_empty() { continue; }
+            for k in [slug.as_str(), p["title"].as_str().unwrap_or("")] {
+                let t = k.trim();
+                if !t.is_empty() {
+                    slug_by_key.entry(t.to_ascii_lowercase()).or_insert_with(|| slug.clone());
+                    let fk = fold(t);
+                    if fk.len() >= 3 { slug_by_key.entry(fk).or_insert_with(|| slug.clone()); }
+                }
+            }
+            let path = p["path"].as_str().unwrap_or("").trim().trim_end_matches('/').to_ascii_lowercase();
+            if !path.is_empty() {
+                path_pairs.push((path.clone(), slug.clone()));
+                if let Some(leaf) = path.rsplit('/').next().filter(|x| !x.is_empty()) {
+                    slug_by_key.entry(leaf.to_string()).or_insert_with(|| slug.clone());
+                    let fk = fold(leaf);
+                    if fk.len() >= 3 { slug_by_key.entry(fk).or_insert_with(|| slug.clone()); }
+                }
+            }
+        }
+        path_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let resolve = |raw: &str| -> String {
+            let t = raw.trim().trim_end_matches('/');
+            if t.is_empty() { return String::new(); }
+            let low = t.to_ascii_lowercase();
+            if let Some(s) = slug_by_key.get(&low) { return s.clone(); }
+            let fk = fold(t);
+            if fk.len() >= 3 { if let Some(s) = slug_by_key.get(&fk) { return s.clone(); } }
+            for (pp, slug) in &path_pairs {
+                if low == *pp || low.starts_with(&format!("{pp}/")) { return slug.clone(); }
+            }
+            if low.contains('/') {
+                if let Some(leaf) = low.rsplit('/').next().filter(|x| !x.is_empty()) {
+                    if let Some(s) = slug_by_key.get(leaf) { return s.clone(); }
+                    let lfk = fold(leaf);
+                    if lfk.len() >= 3 { if let Some(s) = slug_by_key.get(&lfk) { return s.clone(); } }
+                }
+            }
+            if !t.contains('/') && !low.eq("general") { t.to_string() } else { String::new() }
+        };
+        let mut agent_proj: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for r in db.all("select a.name, t.project from agents a join tasks t on t.agent_id=a.id where trim(coalesce(a.name,''))!='' and trim(coalesce(t.project,''))!='' order by t.id desc", &[]) {
+            let an = r["name"].as_str().unwrap_or("").trim();
+            if !an.is_empty() && !agent_proj.contains_key(an) {
+                let rp = resolve(r["project"].as_str().unwrap_or(""));
+                if !rp.is_empty() { agent_proj.insert(an.to_string(), rp); }
+            }
+        }
+        let mut updates: Vec<(i64, String)> = Vec::new();
+        for r in &candidates {
+            let rid = r["id"].as_i64().unwrap_or(0);
+            if rid <= 0 { continue; }
+            let ctx: Value = serde_json::from_str(r["context"].as_str().unwrap_or("")).unwrap_or(json!({}));
+            let mut proj = resolve(ctx["project"].as_str().unwrap_or(""));
+            if proj.is_empty() { proj = resolve(ctx["folder"].as_str().unwrap_or("")); }
+            if proj.is_empty() { proj = resolve(r["task_proj"].as_str().unwrap_or("")); }
+            if proj.is_empty() {
+                let ag = r["agent"].as_str().unwrap_or("").trim();
+                if let Some(p) = agent_proj.get(ag) { proj = p.clone(); }
+            }
+            if !proj.is_empty() { updates.push((rid, proj)); }
+        }
+        let count = updates.len();
+        if !updates.is_empty() {
+            let c = db.write.lock().unwrap();
+            let _ = c.execute_batch("begin immediate");
+            if let Ok(mut stmt) = c.prepare("update requests set project=?1 where id=?2 and trim(coalesce(project,''))=''") {
+                for (rid, proj) in &updates {
+                    let _ = stmt.execute(rusqlite::params![proj, rid]);
+                }
+            }
+            let _ = c.execute_batch("commit");
+        }
+        json!({"ts_fixed": ts_fixed, "requests_backfilled": count})
     }
 
     pub fn save_usage(&self, thread: &str, agent: i64, usage: &Value) {
@@ -597,5 +720,91 @@ mod tests {
         for _ in 0..620 { db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,1,'tool-item','old')", args!(d15)); }
         for _ in 0..310 { db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done','ok',1,?)", args!(d15)); }
         assert_eq!(db.prune_ephemeral(), (310, 620));
+    }
+
+    /// Systemic prevention guard: no `create index` inside `SCHEMA` may reference a column added
+    /// by `POST_ALTER_MIGRATIONS`, and every post-ALTER index must appear strictly after the
+    /// `alter table ... add column` statements for its columns.
+    #[test]
+    fn schema_indexes_never_reference_post_alter_columns() {
+        let parse_alter = |sql: &str| -> Option<(String, String)> {
+            let parts: Vec<String> = sql.split_whitespace().map(|w| w.to_ascii_lowercase()).collect();
+            if parts.len() >= 6 && parts[0] == "alter" && parts[1] == "table" && parts[3] == "add" && parts[4] == "column" {
+                Some((parts[2].clone(), parts[5].clone()))
+            } else { None }
+        };
+        let parse_index = |stmt: &str| -> Option<(String, Vec<String>)> {
+            let low = stmt.trim().to_ascii_lowercase();
+            if !low.starts_with("create index ") && !low.starts_with("create unique index ") { return None; }
+            let on_rest = low.split_once(" on ")?.1.trim();
+            let (tbl, rest) = on_rest.split_once('(')?;
+            let (cols_part, after_paren) = rest.split_once(')')?;
+            let mut cols: Vec<String> = cols_part.split(',').filter_map(|c| c.split_whitespace().next().map(|s| s.to_string())).collect();
+            if let Some((_, where_clause)) = after_paren.split_once("where ") {
+                for tok in where_clause.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+                    if !tok.is_empty() && !matches!(tok, "and" | "or" | "not" | "is" | "null" | "in") {
+                        cols.push(tok.to_string());
+                    }
+                }
+            }
+            Some((tbl.trim().to_string(), cols))
+        };
+        let mut alter_pos: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+        for (i, sql) in POST_ALTER_MIGRATIONS.iter().enumerate() {
+            if let Some((t, c)) = parse_alter(sql) { alter_pos.insert((t, c), i); }
+        }
+        assert!(alter_pos.contains_key(&("requests".into(), "project".into())));
+        for stmt in SCHEMA.split(';') {
+            if let Some((tbl, cols)) = parse_index(stmt) {
+                for col in cols {
+                    assert!(
+                        !alter_pos.contains_key(&(tbl.clone(), col.clone())),
+                        "SCHEMA index references post-ALTER column {tbl}.{col}; move it to POST_ALTER_MIGRATIONS after alter table: {stmt}"
+                    );
+                }
+            }
+        }
+        for (i, sql) in POST_ALTER_MIGRATIONS.iter().enumerate() {
+            if let Some((tbl, cols)) = parse_index(sql) {
+                for col in cols {
+                    if let Some(&pos) = alter_pos.get(&(tbl.clone(), col.clone())) {
+                        assert!(i > pos, "post-ALTER index `{sql}` at {i} must appear strictly after alter table {tbl}.{col} at {pos}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_db_missing_requests_project_and_thread_root_migrates_cleanly() {
+        let dir = std::env::temp_dir().join(format!("hive-db-legacy-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "create table requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
+                 create table tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0);
+                 create table projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', status text default 'active', updated integer default 0);
+                 create table rules(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
+                 insert into projects(slug,title,updated) values('buckymatch','BuckyMatch',1798000000000);
+                 insert into requests(id,at,node,agent,text,context,status,reply) values(40,1795286527,'mac','','Legacy owner prompt','{\"project\":\"BuckyMatch\"}','planned','');
+                 insert into tasks(id,request_id,project,title,quote,status,at,updated) values(10,40,'buckymatch','Legacy task','Legacy owner prompt','done',1795286527,1795286600);",
+            ).unwrap();
+        }
+        let db = Db::open(&db_path.to_string_lossy());
+        let row = db.get("select at, project from requests where id=40", &[]).unwrap();
+        assert_eq!(row["project"].as_str(), Some("buckymatch"));
+        assert_eq!(row["at"].as_i64(), Some(1795286527000));
+        for idx in ["requests_project_at", "tasks_agent_thread", "requests_agent_id", "requests_at_id", "log_agent_who_id", "messages_kind_to_task", "messages_kind_from_task"] {
+            assert!(db.get("select 1 from sqlite_master where type='index' and name=?", args!(idx)).is_some(), "missing post-ALTER index {idx}");
+        }
+        drop(db);
+        // Re-opening after migration must remain idempotent.
+        let db2 = Db::open(&db_path.to_string_lossy());
+        assert_eq!(db2.get("select project from requests where id=40", &[]).unwrap()["project"].as_str(), Some("buckymatch"));
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

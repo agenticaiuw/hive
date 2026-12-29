@@ -6,6 +6,37 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+# Systemic git hygiene guard: prevent worktree-induced core.bare=true corruption and stray linked worktrees.
+if [ "$(git config --bool core.bare 2>/dev/null || echo false)" != "false" ]; then
+  echo "FAIL: git config core.bare is not false in $ROOT (likely git worktree corruption). Run: git config core.bare false" >&2
+  exit 1
+fi
+WT_COUNT="$(git worktree list --porcelain 2>/dev/null | grep -c '^worktree ' || true)"
+if [ "${WT_COUNT:-1}" -gt 1 ]; then
+  echo "FAIL: $WT_COUNT git worktrees attached to $ROOT (linked git worktrees are forbidden; remove stale worktrees and run git worktree prune)." >&2
+  git worktree list >&2 || true
+  exit 1
+fi
+
+# Never let CI/test builds clobber the live VM /opt/hive/target/release/hive-server binary.
+_norm_target() { python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || printf '%s' "$1"; }
+LIVE_OPT_TARGET=""
+if [ -d "/opt/hive/target" ]; then
+  LIVE_OPT_TARGET="$(_norm_target /opt/hive/target)"
+fi
+AUTO_ISOLATED_TARGET=""
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  if [ -n "$LIVE_OPT_TARGET" ] && [ "$(_norm_target "$CARGO_TARGET_DIR")" = "$LIVE_OPT_TARGET" ]; then
+    echo "FAIL: refusing to run verify-ci.sh with CARGO_TARGET_DIR pointing at live /opt/hive/target; use an isolated directory (e.g. /tmp/hive-ci-target)." >&2
+    exit 1
+  fi
+elif [ "$ROOT" = "/opt/hive" ] || [ -x "/opt/hive/target/release/hive-server" ]; then
+  AUTO_ISOLATED_TARGET="$(mktemp -d "${TMPDIR:-/tmp}/hive-verify-target.XXXXXX")"
+  export CARGO_TARGET_DIR="$AUTO_ISOLATED_TARGET"
+  trap 'rm -rf "$AUTO_ISOLATED_TARGET"' EXIT INT TERM
+  echo "==> Isolated CARGO_TARGET_DIR=$CARGO_TARGET_DIR (preserving live /opt/hive/target)"
+fi
+
 BASE="${1:-origin/main}"
 if ! git rev-parse --verify "$BASE" >/dev/null 2>&1; then
   BASE="HEAD~1"

@@ -1062,7 +1062,12 @@ impl Hive {
 
     /// A new request from the owner for the orchestrator to plan.
     pub fn owner_request(&self, node: &str, text: &str, context: &Value) -> i64 {
-        let rid = self.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node, text, context.clone()));
+        let req_proj = {
+            let raw = if !s(&context["project"]).trim().is_empty() { s(&context["project"]) } else { s(&context["folder"]) };
+            let cp = super::project_lead::canonical_project_slug(self, &raw);
+            if super::project_lead::is_named_project(&cp) && !cp.contains('/') { cp } else { String::new() }
+        };
+        let rid = self.db.run("insert into requests(at,node,agent,text,context,project) values(?,?,'',?,?,?)", args!(now(), node, text, context.clone(), req_proj));
         self.log(0, 0, rid, &format!("owner via {node}"), text);
         self.bump();
         rid

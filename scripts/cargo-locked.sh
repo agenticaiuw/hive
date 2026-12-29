@@ -11,6 +11,35 @@ set -euo pipefail
 LOCK_FILE="${HIVE_CARGO_LOCK:-/tmp/hive-cargo-build.lock}"
 CARGO_BIN="${HIVE_CARGO_BIN:-cargo}"
 
+# Guard live VM production binary: block unisolated `--release` builds targeting `/opt/hive/target`
+# (which would trigger hive-server's mtime watcher to auto-restart onto an unverified binary).
+if [ "${HIVE_ALLOW_LIVE_TARGET_BUILD:-0}" != "1" ]; then
+  _is_release=0
+  _prev=""
+  for _a in "$@"; do
+    case "$_a" in
+      --release|--profile=release) _is_release=1 ;;
+    esac
+    if [ "$_prev" = "--profile" ] && [ "$_a" = "release" ]; then
+      _is_release=1
+    fi
+    _prev="$_a"
+  done
+  if [ "$_is_release" -eq 1 ]; then
+    _eff_target="${CARGO_TARGET_DIR:-}"
+    if [ -z "$_eff_target" ]; then
+      _top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+      _eff_target="$_top/target"
+    fi
+    _norm_eff="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$_eff_target" 2>/dev/null || printf '%s' "$_eff_target")"
+    _norm_live="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "/opt/hive/target" 2>/dev/null || printf '/opt/hive/target')"
+    if [ "$_norm_eff" = "$_norm_live" ]; then
+      echo "FAIL: refusing unisolated --release build into live /opt/hive/target (set CARGO_TARGET_DIR=/tmp/hive-target-<id>, or HIVE_ALLOW_LIVE_TARGET_BUILD=1 only for verified pushed origin/main deploys)." >&2
+      exit 1
+    fi
+  fi
+fi
+
 # Auto-inject sccache when present and RUSTC_WRAPPER was not explicitly set (even empty).
 if [ -z "${RUSTC_WRAPPER+set}" ]; then
   SCCACHE_BIN=""

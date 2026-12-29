@@ -235,7 +235,7 @@ export function createCalmRailV5Controller(deps) {
       timelineByScope.set(sk, next);
       if (changed || prunedOpt) render(false);
       if (shouldSnap && filterScopeKey() === sk) scrollTimelineToLatest(true);
-    }).catch(() => { if (!timelineByScope.has(sk)) timelineByScope.set(sk, { prompts: [], has_more: false, next_before_at: 0 }); }).finally(() => busy.delete(sk));
+    }).catch(() => { if (filterScopeKey() === sk) render(false); }).finally(() => busy.delete(sk));
   };
   const loadPromptTrace = promptId => {
     const pid = String(promptId || '').trim(); if (!pid) return;
@@ -1344,6 +1344,8 @@ export function createCalmRailV5Controller(deps) {
             const curS = getMergedSubs(a).find(s => matchSub(s, ui.openSubId));
             if (curS && isSubWorking(curS)) loadSubTranscript(a.key, a.rep.id, ui.openSubId, curS);
           }
+        } else if (isNamedProject(ui.projectSlug) && effectiveTaskFilter(ui.agentTaskFilter) === 'prompts') {
+          loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug, repId: 0, force: false });
         }
       } else if (ui.route === 'task' && ui.taskId) {
         markVisitReadIfNeeded(ui.taskId);
@@ -1366,6 +1368,7 @@ export function createCalmRailV5Controller(deps) {
         const a = findAgent();
         if (a) { loadSessionData(a.key, a.rep.id, true); loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug || a.projectSlug, repId: a.rep.id, force: false }); if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(s => matchSub(s, ui.openSubId))); }
         else if (ui.agentRepId) { loadSessionData(`t:${ui.agentRepId}`, ui.agentRepId, true); loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug, repId: ui.agentRepId, force: false }); }
+        else if (isNamedProject(ui.projectSlug)) { loadPromptTimeline(filterScopeKey(), { slug: ui.projectSlug, repId: 0, force: false }); }
       } else if (ui.route === 'alwayson_agent' && ui.alwaysOnId === 'orchestrator') {
         loadOrchestratorLogs();
       }

@@ -441,7 +441,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if !agent.trim().is_empty() {
                 if let Err(e) = hive.fence_external_session(&agent) { return Res::err(409, &e); }
                 let reply = "Staying in source session; use handoff with relevant context only if you need Hive's orchestrator or another device.";
-                let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,?,?,?,'external',?)", args!(now(), node.clone(), agent, text, c.clone(), reply));
+                let req_proj = {
+                    let raw = if !s(&c["project"]).trim().is_empty() { s(&c["project"]) } else { s(&c["folder"]) };
+                    let cp = crate::hive::project_lead::canonical_project_slug(hive, &raw);
+                    if crate::hive::project_lead::is_named_project(&cp) && !cp.contains('/') { cp } else { String::new() }
+                };
+                let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply,project) values(?,?,?,?,?,'external',?,?)", args!(now(), node.clone(), agent, text, c.clone(), reply, req_proj));
                 return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":req_rules(node)}));
             }
             let rid = hive.owner_request(&node, &text, c);

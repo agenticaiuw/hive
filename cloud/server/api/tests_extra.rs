@@ -1015,3 +1015,135 @@ fn edit_diffs_file_preview_diff_and_dropped_prereq_suppression() {
     assert!(get("/api/projects/diff-proj/timeline", &[])["prompts"].as_array().unwrap().iter().all(|p| s(&p["who"]) == "owner" && !s(&p["text"]).to_ascii_lowercase().contains("dropped prerequisite")));
     std::fs::remove_dir_all(state_dir).ok();
 }
+
+#[test]
+fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
+    let (hive, state_dir) = test_hive("timeline-backfill-4627", false);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get = |path: &str, q: &[(&str, &str)]| -> Value {
+        let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200, "GET {path} failed: {}", String::from_utf8_lossy(&r.body));
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let ts = now();
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('buckymatch','BuckyMatch','/Users/you/buckymatch','mac',?),('pnp','pnp','/Users/you/pnp','mac',?)", args!(ts, ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','worker','BuckyLead','working','gemini-4-neon','high',?,?)", args!(ts, ts));
+    let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'codex','subagent','Landing Sub','done','gpt-6.2-sol','high',?,?)", args!(ts, ts));
+
+    // (1) Legacy 10-digit Unix-second timestamp + subfolder path attribution + <pasted_content> unwrapping.
+    let sec_ts = (ts - 120_000) / 1000;
+    let r_pasted = hive.db.run(
+        "insert into requests(at,node,agent,text,context,status) values(?,'mac','',?,?,'planned')",
+        args!(sec_ts, "<pasted_content id=\"c9e5\">\nFix course specialization badges\n</pasted_content>", json!({"folder":"/Users/you/buckymatch/backend_rs"}).to_string()),
+    );
+    let t1 = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'/Users/you/buckymatch','Fix course specialization badges','Fix course specialization badges','done','Fixed',?,'checklist',?,?)",
+        args!(r_pasted, aid, sec_ts, ts - 100_000),
+    );
+    // (2) Claude Desktop `<!-- reply 1 -->` quoted reply unwrapping + empty-context request linked via agent name.
+    let r_reply = hive.db.run(
+        "insert into requests(at,node,agent,text,context,status) values(?,'mac','BuckyLead',?,'{}','planned')",
+        args!(ts - 80_000, "<!-- reply 1 -->\n> Previous assistant response\n> Second quoted line\n\nKeep the single-column layout"),
+    );
+    let t2 = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'buckymatch','Keep single-column layout','Keep the single-column layout','done','Kept',?,'checklist',?,?)",
+        args!(r_reply, aid, ts - 79_000, ts - 75_000),
+    );
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'agent','Single-column layout preserved.')", args!(ts - 74_000, aid, t2, r_reply));
+
+    // (3) Historical prompt ONLY in `messages` (`queued_owner`) + echoed duplicate in `log` for `r_reply`.
+    let m_only = hive.db.run(
+        "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,text) values(?,0,0,?,?,'queued_owner','Put no reviews yet into reviews (0)')",
+        args!(ts - 50_000, aid, t2),
+    );
+    // Echo of r_reply in messages + log must dedup to one prompt keeping the earliest timestamp.
+    hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,text) values(?,0,0,?,?,'owner_steer','Keep the single-column layout')", args!(ts - 79_500, aid, t2));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Keep the single-column layout')", args!(ts - 79_200, aid, t2));
+
+    // (4) Noise & boilerplate that MUST be filtered out: system tags, approvals, subagent dispatch, subagent lifecycle spam.
+    let sub_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'direct','','You own Task #999: Build landing',?,'direct')", args!(ts - 60_000, json!({"project":"buckymatch","backing_task_id":t2,"parent_task_id":t2}).to_string()));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'buckymatch','Landing Sub','You own Task #999','done','Shipped',?,'direct',?,?)", args!(sub_req, sub_aid, ts - 60_000, ts - 55_000));
+    assert!(sub_tid > 0);
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','You own Task #999: Build landing')", args!(ts - 59_900, sub_aid, sub_tid));
+    for noisy in [
+        "<cross-session-message from=\"local_1\">Internal sync</cross-session-message>",
+        "<system-reminder>Linked sessions now</system-reminder>",
+        "<task-notification><task-id>abc</task-id></task-notification>",
+        "Hook check from the Mac: nothing to do, just reply ok.",
+        "Owner APPROVED approval apr-12345 (publish): Deploy",
+    ] {
+        hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','',?,?,'planned')", args!(ts - 40_000, noisy, json!({"project":"buckymatch"}).to_string()));
+    }
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'handoff','Subagent #4684 (Redesign Landing) finished: Live on staging'),(?,?,?,0,'handoff','Subagent #4699 (Fix Layout) paused (harness) — Paused because a final verification check did not pass')", args!(ts - 30_000, aid, t2, ts - 20_000, aid, t2));
+
+    // (5) Dropped-only project (`pnp`): must still show its historical owner request instead of empty "No prompts".
+    let r_pnp = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Solve P vs NP',?,'direct')", args!(ts - 90_000, json!({"project":"pnp","folder":"/Users/you/pnp"}).to_string()));
+    hive.db.run("insert into tasks(request_id,project,title,quote,status,at,updated) values(?,'pnp','Solve P vs NP','Solve P vs NP','dropped',?,?)", args!(r_pnp, ts - 89_000, ts - 88_000));
+
+    // Run idempotent backfill twice: first fixes timestamps + backfills requests.project, second is a 0-row no-op.
+    let bf1 = crate::db::Db::backfill_historical_prompt_provenance(&hive.db);
+    assert!(bf1["ts_fixed"].as_u64().unwrap_or(0) >= 2, "expected 10-digit seconds normalized: {bf1}");
+    assert!(bf1["requests_backfilled"].as_u64().unwrap_or(0) >= 3, "expected requests.project backfilled: {bf1}");
+    let bf2 = crate::db::Db::backfill_historical_prompt_provenance(&hive.db);
+    assert_eq!((bf2["ts_fixed"].as_u64(), bf2["requests_backfilled"].as_u64()), (Some(0), Some(0)), "backfill must be idempotent: {bf2}");
+
+    // Verify BuckyMatch timeline: exactly 3 clean historical owner prompts in chronological order, zero noise/dups.
+    let tl_all = get("/api/projects/buckymatch/timeline", &[("limit", "10")]);
+    let ps = tl_all["prompts"].as_array().unwrap();
+    assert_eq!(tl_all["total_prompts"].as_u64(), Some(3), "expected 3 clean prompts, got: {ps:?}");
+    assert_eq!(ps.len(), 3);
+    assert_eq!(s(&ps[0]["text"]), "Fix course specialization badges");
+    assert!(ps[0]["at"].as_i64().unwrap_or(0) >= 100_000_000_000, "timestamp must be normalized to ms");
+    assert_eq!(ps[0]["tasks"][0]["id"].as_i64(), Some(t1));
+    assert_eq!(s(&ps[1]["text"]), "Keep the single-column layout");
+    assert_eq!(ps[1]["at"].as_i64(), Some(ts - 80_000), "dedup must preserve earliest original timestamp");
+    assert_eq!(s(&ps[1]["replies"][0]["text"]), "Single-column layout preserved.");
+    assert_eq!(s(&ps[2]["id"]), format!("msg:{m_only}"));
+    assert_eq!(s(&ps[2]["text"]), "Put no reviews yet into reviews (0)");
+
+    // Verify pagination (`limit=2` + `before_at=next_before_at`) walks cleanly to older prompts.
+    let page1 = get("/api/projects/buckymatch/timeline", &[("limit", "2")]);
+    assert_eq!((page1["has_more"].as_bool(), page1["prompts"].as_array().unwrap().len()), (Some(true), 2));
+    let before = page1["next_before_at"].as_i64().unwrap();
+    let page2 = get("/api/projects/buckymatch/timeline", &[("limit", "2"), ("before_at", &before.to_string())]);
+    assert_eq!((page2["has_more"].as_bool(), page2["prompts"].as_array().unwrap().len(), s(&page2["prompts"][0]["text"]).as_str()), (Some(false), 1, "Fix course specialization badges"));
+
+    // Verify message-backed prompt trace resolves cleanly by `msg:<id>`.
+    let mtr = get(&format!("/api/prompts/msg:{m_only}/trace"), &[]);
+    assert_eq!(s(&mtr["prompt_id"]), format!("msg:{m_only}"));
+
+    // Verify dropped-only project `pnp` is NOT falsely empty.
+    let pnp_tl = get("/api/projects/pnp/timeline", &[]);
+    assert_eq!(pnp_tl["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(s(&pnp_tl["prompts"][0]["text"]), "Solve P vs NP");
+
+    // Verify cross-project agent isolation: another project's Lead agent that created 1 task in `pnp`
+    // must NEVER leak its unrelated `buckymatch` prompts into `pnp`.
+    let r_cross = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','BuckyLead','Cross-project pnp task ask',?,'done','pnp')", args!(ts - 45_000, json!({"project":"pnp"}).to_string()));
+    hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'pnp','Cross-project pnp task','Cross-project pnp task ask','open',?,'checklist',?,?)", args!(r_cross, aid, ts - 44_000, ts - 43_000));
+    let pnp_iso = get("/api/projects/pnp/timeline", &[]);
+    let pnp_texts: Vec<String> = pnp_iso["prompts"].as_array().unwrap().iter().map(|p| s(&p["text"])).collect();
+    assert!(pnp_texts.iter().any(|t| t == "Solve P vs NP") && pnp_texts.iter().any(|t| t == "Cross-project pnp task ask"));
+    assert!(pnp_texts.iter().all(|t| !t.contains("single-column layout") && !t.contains("reviews (0)")), "other project's lead logs must not leak into pnp: {pnp_texts:?}");
+
+    // (6) Legacy pre-migration DB upgrade regression: an existing DB whose `requests` table lacks `project`
+    // MUST open cleanly via Db::open without panicking on SCHEMA index creation, add `project`, create
+    // `requests_project_at`, and backfill historical rows.
+    let legacy_path = state_dir.join("legacy-pre-project.db");
+    {
+        let raw = rusqlite::Connection::open(&legacy_path).unwrap();
+        raw.execute_batch(
+            "create table requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
+             create table projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', status text default 'active', updated integer default 0, path text default '', node text default '');
+             insert into projects(slug,title,path,updated) values('buckymatch','BuckyMatch','/Users/you/buckymatch',1798000000000);
+             insert into requests(id,at,node,agent,text,context,status,reply) values(40,1795286527,'mac','','Legacy prompt before project col','{\"folder\":\"/Users/you/buckymatch\"}','planned','');",
+        ).unwrap();
+    }
+    let upgraded = crate::db::Db::open(&legacy_path.to_string_lossy());
+    let row = upgraded.get("select at, project from requests where id=40", &[]).unwrap();
+    assert_eq!(s(&row["project"]), "buckymatch", "legacy DB upgrade must backfill requests.project");
+    assert_eq!(row["at"].as_i64(), Some(1795286527000), "legacy DB upgrade must normalize 10-digit seconds to ms");
+    let idx = upgraded.get("select name from sqlite_master where type='index' and name='requests_project_at'", &[]);
+    assert!(idx.is_some(), "post-ALTER migration must create requests_project_at index on upgraded DB");
+    std::fs::remove_dir_all(state_dir).ok();
+}

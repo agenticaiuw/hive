@@ -329,7 +329,7 @@ extension IdeStore {
         let base = !slug.isEmpty ? "/api/projects/\(Self.encodedProjectSlugPathSegment(slug))/timeline" : "/api/tasks/\(taskId ?? 0)/timeline"
         Task {
             defer { tl.loadingScopes.remove(scope) }
-            guard let res = await api("GET", beforeAt > 0 ? "\(base)?before_at=\(beforeAt)" : base, timeout: 12, idempotent: true, silent: true) as? [String: Any] else { return }
+            guard let res = await api("GET", beforeAt > 0 ? "\(base)?before_at=\(beforeAt)" : base, timeout: 20, idempotent: true, silent: true) as? [String: Any] else { return }
             let p = PromptTimelineData.parse(res)
             if beforeAt > 0, let cur = tl.byScope[scope] { var seen = Set(p.prompts.map(\.id)); tl.byScope[scope] = PromptTimelineData(project: p.project, taskId: p.taskId, hasMore: p.hasMore, nextBeforeAt: p.nextBeforeAt, prompts: p.prompts + cur.prompts.filter { seen.insert($0.id).inserted }) }
             else { tl.byScope[scope] = p }

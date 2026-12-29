@@ -757,4 +757,45 @@ test('#4687/#4688 Web fixes: step diff stats & click-to-diff, SVG language logos
   assert.ok(!mobBar.includes('⌘K') && !mobBar.includes('icon.png') && mobBar.includes('data-v5-rp-toggle="1"') && mobBar.includes('v5-mob-ctx'));
   const railSlice = hNs.slice(hNs.indexOf('id="v5-rail"'), hNs.indexOf('</aside>'));
   assert.ok(!railSlice.includes('v5-dot'), 'R690: left sidebar project/session rows omit status dots');
+
+  // 8. #4627: transient timeline error never poisons cache with empty prompts, and dropped-only/zero-active-task named projects still load historical prompts
+  await withFakeDom(async ({ getHtml }) => {
+    let bmCalls = 0, pnpCalls = 0;
+    const retryState = {
+      now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+      tasks: [{ id: 901, agent_id: 90, project: 'buckymatch', title: 'BuckyMatch Lead', status: 'done', mode: 'checklist', updated: now - 1000 }],
+      projects: [
+        { slug: 'buckymatch', name: 'BuckyMatch', path: '/Users/you/buckymatch', has_folder: true, lead_agent_id: 90, lead_task_id: 901 },
+        { slug: 'pnp', name: 'pnp', path: '/Users/you/pnp', has_folder: true, lead_agent_id: 0, lead_task_id: 0 },
+      ],
+      subagents: [],
+    };
+    const retryById = new Map(retryState.tasks.map(t => [t.id, t]));
+    const retryShell = createCalmRailV5Controller({
+      getState: () => retryState,
+      byId: () => retryById,
+      esc,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+      api: async url => {
+        if (url === '/api/projects/buckymatch/timeline') {
+          bmCalls++;
+          if (bmCalls === 1) throw new Error('timeout');
+          return { project: 'buckymatch', total_prompts: 1, has_more: false, next_before_at: 0, prompts: [{ id: 'req:40', at: now - 5000, who: 'owner', text: 'Historical BuckyMatch prompt', tasks: [{ id: 901, title: 'BuckyMatch Lead', status: 'done' }], replies: [], trace_summary: { steps: 0, subagents: 0, thinking: 0, has_trace: false } }] };
+        }
+        if (url === '/api/projects/pnp/timeline') {
+          pnpCalls++;
+          return { project: 'pnp', total_prompts: 1, has_more: false, next_before_at: 0, prompts: [{ id: 'req:1707', at: now - 9000, who: 'owner', text: 'Solve P vs NP', tasks: [], replies: [], trace_summary: { steps: 0, subagents: 0, thinking: 0, has_trace: false } }] };
+        }
+        return { ok: true, log: [], subagents: [] };
+      },
+    });
+    retryShell.openProject('buckymatch');
+    await new Promise(r => setTimeout(r, 15));
+    retryShell.sync();
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(bmCalls >= 2 && getHtml().includes('Historical BuckyMatch prompt'), 'transient timeline failure must retry and display historical prompts');
+    retryShell.openProject('pnp');
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(pnpCalls >= 1 && getHtml().includes('Solve P vs NP'), 'named project with zero active tasks must still load historical prompts');
+  });
 });
