@@ -77,6 +77,10 @@ for needle in [
 
 phn_conc = phn_doc.get("concurrency", {})
 assert "workflow_dispatch" in str(phn_conc.get("group", "")) and "workflow_dispatch" in str(phn_conc.get("cancel-in-progress", "")), "phone.yml concurrency must isolate workflow_dispatch and cancel superseded runs"
+and_doc = yaml.safe_load(open(f"{sys.argv[1].rsplit('/', 1)[0]}/android.yml", "r", encoding="utf-8"))
+for wname, wdoc in [("release.yml", rel_doc), ("check.yml", chk_doc), ("phone.yml", phn_doc), ("android.yml", and_doc)]:
+    on_cfg = wdoc.get(True) if True in wdoc else wdoc.get("on", {})
+    assert list(on_cfg.keys()) == ["workflow_dispatch"], f"{wname} must only allow workflow_dispatch (CI migrated to Cloudflare Worker + warm builders), got {list(on_cfg.keys())}"
 PY
 else
   ruby -ryaml - "$REL" "$CHK" "$PHN" <<'RB'
@@ -119,6 +123,11 @@ steps_run = mac["steps"].map { |s| s["run"].to_s }.join("\n")
 
 phn_conc = phn_doc["concurrency"] || {}
 abort "phone.yml concurrency must isolate workflow_dispatch and cancel superseded runs" unless phn_conc["group"].to_s.include?("workflow_dispatch") && phn_conc["cancel-in-progress"].to_s.include?("workflow_dispatch")
+and_doc = YAML.safe_load(File.read(File.join(File.dirname(ARGV[0]), "android.yml")), aliases: true)
+[["release.yml", rel_doc], ["check.yml", chk_doc], ["phone.yml", phn_doc], ["android.yml", and_doc]].each do |wname, wdoc|
+  on_cfg = wdoc[true] || wdoc["on"] || {}
+  abort "#{wname} must only allow workflow_dispatch (CI migrated to Cloudflare Worker + warm builders), got #{on_cfg.keys}" unless on_cfg.keys == ["workflow_dispatch"]
+end
 RB
 fi
 

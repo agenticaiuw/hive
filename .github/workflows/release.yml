@@ -1,18 +1,10 @@
 # Automatic (on green check on main), agent-triggered, tagged, or daily (09:00 UTC fallback) releases under `latest`: server, desktop app, and browser extension.
 name: release
 on:
-  workflow_run:
-    workflows: ["check"]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       publish: { description: "Publish to release", type: boolean, default: true }
       canary: { description: "Publish as canary prerelease instead of latest", type: boolean, default: false }
-  push:
-    tags: ['v*']
-  schedule:
-    - cron: '0 9 * * *'
 permissions:
   contents: write
   actions: read

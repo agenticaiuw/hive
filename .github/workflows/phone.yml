@@ -1,12 +1,6 @@
 # Builds Hive.ipa for iOS, uploads to `latest` release, and publishes signed OTA bundle to GitHub Pages.
 name: phone
 on:
-  workflow_run:
-    workflows: ["check"]
-    types: [completed]
-    branches: [main]
-  pull_request:
-    paths: [automation/browser/*.js, automation/browser/*.html, automation/browser/manifest.json, automation/browser/*.png, cloud/p2p.rs, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   workflow_dispatch:
     inputs:
       udid: { description: "iPhone or iPad UDID (empty only rebuilds)", required: false }

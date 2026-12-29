@@ -2,11 +2,6 @@
 # Secrets: HIVE_ANDROID_KEYSTORE + HIVE_ANDROID_KEY_PASSWORD (optional HIVE_ANDROID_PLAY_KEYSTORE / _PASSWORD).
 name: android
 on:
-  push:
-    branches: [main]
-    paths: [automation/phone/android/**, .github/workflows/android.yml]
-  pull_request:
-    paths: [automation/phone/android/**, .github/workflows/android.yml]
   workflow_dispatch: {}
 permissions:
   contents: write
