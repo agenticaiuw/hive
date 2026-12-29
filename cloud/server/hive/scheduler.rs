@@ -321,8 +321,10 @@ impl Hive {
             if kept.len() != deps.len() {
                 let (dep, dep_json) = (kept.first().copied().unwrap_or(0), if kept.is_empty() { String::new() } else { json!(kept).to_string() });
                 if kept.is_empty() && !matches!(mode.as_str(), "checklist" | "external") {
-                    let next_st = if self.is_subagent_task(aid, tid) { if crate::db::catchup_view::backing_target_has_unmet_deps(self, tid) { "waiting_on" } else { "queued" } } else { "open" };
-                    self.db.run("update tasks set depends_on=0, depends_on_json='', agent_id=case when coalesce(agent_id,0)<=0 then null else agent_id end, status=case when status='waiting_on' then ? else status end, progress=case when status='waiting_on' and ?!='waiting_on' and lower(coalesce(progress,'')) like 'waiting%' then '' else progress end where id=?", args!(next_st, next_st, tid));
+                    let is_sub = self.is_subagent_task(aid, tid);
+                    let next_st = if is_sub { if crate::db::catchup_view::backing_target_has_unmet_deps(self, tid) { "waiting_on" } else { "queued" } } else { "open" };
+                    let dead_working_sub = is_sub && next_st == "queued" && (aid <= 0 || !self.running.lock().unwrap().contains_key(&aid));
+                    self.db.run("update tasks set depends_on=0, depends_on_json='', agent_id=case when coalesce(agent_id,0)<=0 or ? then null else agent_id end, status=case when status='waiting_on' or (status='working' and ?) then ? else status end, progress=case when (status='waiting_on' or (status='working' and ?)) and ?!='waiting_on' and lower(coalesce(progress,'')) like 'waiting%' then '' else progress end where id=?", args!(dead_working_sub as i64, dead_working_sub as i64, next_st, dead_working_sub as i64, next_st, tid));
                 } else {
                     self.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(dep, dep_json, tid));
                 }
@@ -1022,9 +1024,10 @@ impl Hive {
         if task_id <= 0 {
             return false;
         }
+        let targets = self.raw_assigned_target_tasks(task_id);
         let (mut seen, mut stack) = (std::collections::HashSet::new(), candidate_deps.to_vec());
         while let Some(cur) = stack.pop() {
-            if cur == task_id {
+            if cur == task_id || targets.contains(&cur) {
                 return true;
             }
             if cur <= 0 || !seen.insert(cur) {
