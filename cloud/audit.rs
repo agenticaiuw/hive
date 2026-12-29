@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(canonical_scope_with_projects("project:hive", &projs, &aliases).unwrap(), "project:hive");
         assert_eq!(canonical_scope_with_projects("project:democodec", &projs, &aliases).unwrap(), "project:demo_codec");
         assert_eq!(canonical_scope_with_projects("folder:/opt/hive", &projs, &aliases).unwrap(), "project:hive");
-        assert_eq!(canonical_scope_with_projects("folder:/var/lib/hive/work/sinosphere-sans", &projs, &aliases).unwrap(), "project:sinosphere-sans");
+        assert_eq!(canonical_scope_with_projects("folder:/var/lib/hive/work/demo-font", &projs, &aliases).unwrap(), "project:demo-font");
         assert_eq!(canonical_scope_with_projects("folder:/Users/you/hive/", &projs, &aliases).unwrap(), "project:hive");
         assert_eq!(canonical_scope_with_projects("folder:/Users/you/image_compression/sub/", &projs, &aliases).unwrap(), "folder:/Users/you/demo_codec/sub");
         let _ = std::fs::remove_dir_all(&dir);

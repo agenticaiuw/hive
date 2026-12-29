@@ -8,33 +8,41 @@ pub fn is_protected_path(path: &str) -> bool {
     base.eq_ignore_ascii_case("SPECS.md") || base.eq_ignore_ascii_case("AGENTS.md")
 }
 
+fn git_subcommand(rest: &[String]) -> Option<(usize, &str)> {
+    let mut j = 0usize;
+    while j < rest.len() {
+        let t = rest[j].to_ascii_lowercase();
+        if matches!(t.as_str(), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") { j += 2; continue; }
+        if t.starts_with('-') { j += 1; continue; }
+        return Some((j, rest[j].as_str()));
+    }
+    None
+}
+
+fn is_readonly_inspect_seg(base_head: &str, rest: &[String]) -> bool {
+    if matches!(base_head, "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "echo" | "printf" | "cat" | "head" | "tail" | "ls" | "stat" | "file" | "wc" | "which" | "type") {
+        return true;
+    }
+    base_head == "git" && git_subcommand(rest).is_some_and(|(_, sub)| {
+        matches!(sub.to_ascii_lowercase().as_str(), "grep" | "log" | "show" | "diff" | "status" | "blame" | "branch" | "rev-parse" | "ls-files" | "describe" | "shortlog")
+    })
+}
+
 pub fn git_push_target(cmd: &str) -> Option<(bool, String)> {
-    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
-    for seg in joined.split(&[';', '\n', '&', '|'][..]) {
-        let raw_toks: Vec<&str> = seg.split_whitespace().map(|t| t.trim_matches(&['"', '\''][..])).filter(|t| !t.is_empty()).collect();
-        let mut i = 0;
-        while i < raw_toks.len() {
-            let t = raw_toks[i].to_ascii_lowercase();
-            if t == "sudo" || t == "env" || t.contains('=') { i += 1; continue; }
-            break;
-        }
-        let Some(first) = raw_toks.get(i).map(|t| t.to_ascii_lowercase()) else { continue };
+    let mut temp_vars = HashSet::new();
+    for seg in shell_segments(cmd) {
+        let Some((head_low, rest)) = seg_head(&seg, &mut temp_vars) else { continue };
+        let first = head_low.trim_start_matches('(');
         if first != "git" && !first.ends_with("/git") { continue; }
-        let mut j = i + 1;
-        while j < raw_toks.len() {
-            let t = raw_toks[j].to_ascii_lowercase();
-            if matches!(t.as_str(), "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") { j += 2; continue; }
-            if t.starts_with('-') { j += 1; continue; }
-            break;
-        }
-        if !raw_toks.get(j).is_some_and(|t| t.eq_ignore_ascii_case("push")) { continue; }
-        let rest = &raw_toks[j + 1..];
-        if rest.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "-n" | "--dry-run")) { continue; }
-        let force = rest.iter().any(|t| {
+        let Some((j, sub)) = git_subcommand(rest) else { continue };
+        if !sub.eq_ignore_ascii_case("push") { continue; }
+        let push_args = &rest[j + 1..];
+        if push_args.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "-n" | "--dry-run")) { continue; }
+        let force = push_args.iter().any(|t| {
             let l = t.to_ascii_lowercase();
             l == "--force" || l.starts_with("--force-") || (l.starts_with('-') && !l.starts_with("--") && l.contains('f'))
         });
-        let target = rest.iter().filter(|t| !t.starts_with('-')).take(2).copied().collect::<Vec<_>>().join(" ");
+        let target = push_args.iter().filter(|t| !t.starts_with('-')).take(2).map(String::as_str).collect::<Vec<_>>().join(" ");
         return Some((force, target));
     }
     None
@@ -182,7 +190,7 @@ fn parse_var_prefix(tok: &str) -> Option<(String, &str)> {
     Some((rest[..end].to_string(), &rest[end..]))
 }
 
-// @hive-rule:R297
+// Allow deleting temporary, scratch, and regenerable build/cache paths without approval.
 fn is_safe_temp_target(raw: &str, temp_vars: &HashSet<String>) -> bool {
     let t = raw.trim().trim_matches(&['"', '\''][..]);
     if t.is_empty() || has_parent_traversal(t) || t.contains("$(") || t.contains('`') { return false; }
@@ -582,13 +590,11 @@ pub fn classify_browser_js_publish(code: &str, context: &str) -> Option<String> 
 }
 
 pub fn has_sql_drop(cmd: &str) -> (bool, bool) {
-    let mut table = false;
-    let mut db = false;
+    let (mut table, mut db, mut temp_vars) = (false, false, HashSet::new());
     for seg in shell_segments(cmd) {
-        let Some(head) = seg.first().map(|s| s.to_ascii_lowercase()) else { continue };
-        if matches!(head.as_str(), "rg" | "grep" | "egrep" | "fgrep" | "echo" | "printf") {
-            continue;
-        }
+        let Some((head_low, rest)) = seg_head(&seg, &mut temp_vars) else { continue };
+        let base = head_low.trim_start_matches('(').rsplit('/').next().unwrap_or(head_low.as_str());
+        if is_readonly_inspect_seg(base, rest) { continue; }
         let line = seg.join(" ").to_ascii_lowercase();
         if line.contains("drop table") { table = true; }
         if line.contains("drop database") { db = true; }
@@ -620,62 +626,56 @@ fn has_word(hay: &str, word: &str) -> bool {
     false
 }
 
-// @hive-rule:R4
+// One-way-door shell gate (paid cloud VM provisioning, app restarts, outbound sends).
 pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
-    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
-    let norm = joined.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-    for key in ["anthropic_api_key=", "openai_api_key=", "gemini_api_key=", "xai_api_key="] {
-        if let Some(i) = norm.find(key) {
-            let rest = norm[i + key.len()..].trim_start_matches(['"', '\'']);
-            if !rest.is_empty() && !rest.starts_with([' ', ';', '"', '\'']) {
-                return Some("paid LLM API key invocation (use CLI subscription login instead, or ask owner explicitly)");
-            }
-        }
-    }
-    let is_http_call = ["curl ", "wget ", "http ", "fetch(", "fetch (", "urllib", "requests."].iter().any(|k| norm.contains(k));
-    if is_http_call && ["api.anthropic.com/v1", "api.openai.com/v1", "generativelanguage.googleapis.com", "api.x.ai/v1"].iter().any(|h| norm.contains(h)) {
-        return Some("direct paid LLM HTTP API call (use CLI subscription login instead, or ask owner explicitly)");
-    }
-    if ["oci compute instance launch", "aws ec2 run-instances", "gcloud compute instances create"].iter().any(|k| norm.contains(k)) {
-        return Some("paid cloud VM creation (requires explicit owner approval)");
-    }
     if let Some(why) = is_hive_restart_shell(cmd) {
         return Some(why);
     }
-    if norm.contains("/applications/hive.app")
-        && ["cp ", "mv ", "ditto ", "rsync "].iter().any(|k| norm.contains(k))
-        && !norm.contains("package.sh mac-install")
-    {
-        return Some("raw overwrite of /Applications/Hive.app (use `sh automation/desktop/package.sh mac-install` so notarization & Safari extension stay intact)");
-    }
-    let osa_send = norm.contains("osascript")
-        && (norm.contains("messages") || norm.contains("mail"))
-        && (has_word(&norm, "send") || norm.contains("make new outgoing message"));
-    let api_send = is_http_call
-        && [
-            "smtp://",
-            "smtps://",
-            "api.resend.com/emails",
-            "api.sendgrid.com/v3/mail/send",
-            "api.mailgun.net/",
-            "api.postmarkapp.com/email",
-            "gmail.googleapis.com/gmail/v1/users/me/messages/send",
-            "slack.com/api/chat.postmessage",
-            "discord.com/api/webhooks/",
-            "?/announce",
-            "/send-announcement",
-            "/api/announce",
-            "/api/broadcast",
-            "/api/announcements",
-            "/send-announcement",
-            "?/announce",
-            "/announce",
-            "/newsletter/send",
-        ]
-        .iter()
-        .any(|h| norm.contains(h));
-    if osa_send || api_send || has_word(&norm, "sendmail") || has_word(&norm, "msmtp") || has_word(&norm, "mailx") {
-        return Some("outbound email/message send (requires explicit owner approval; never send any email or message as the owner without approval)");
+    const OUTBOUND_ENDPOINTS: &[&str] = &[
+        "smtp://", "smtps://", "api.resend.com/emails", "api.sendgrid.com/v3/mail/send",
+        "api.mailgun.net/", "api.postmarkapp.com/email", "gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        "slack.com/api/chat.postmessage", "discord.com/api/webhooks/", "?/announce",
+        "/send-announcement", "/api/announce", "/api/broadcast", "/api/announcements",
+        "/announce", "/newsletter/send",
+    ];
+    let mut temp_vars = HashSet::new();
+    for seg in shell_segments(cmd) {
+        let Some((head_low, rest)) = seg_head(&seg, &mut temp_vars) else { continue };
+        let base = head_low.trim_start_matches('(').rsplit('/').next().unwrap_or(head_low.as_str());
+        if is_readonly_inspect_seg(base, rest) { continue; }
+        let seg_norm = std::iter::once(head_low.as_str())
+            .chain(rest.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let is_runner = matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "python" | "python3" | "node" | "bun" | "deno" | "perl" | "ruby" | "xargs")
+            || base.starts_with("python3.");
+        if (matches!(base, "oci" | "aws" | "gcloud") || is_runner)
+            && ["oci compute instance launch", "aws ec2 run-instances", "gcloud compute instances create"].iter().any(|k| seg_norm.contains(k))
+        {
+            return Some("paid cloud VM creation (requires explicit owner approval)");
+        }
+        if (matches!(base, "cp" | "mv" | "ditto" | "rsync") || is_runner)
+            && seg_norm.contains("/applications/hive.app")
+            && ["cp ", "mv ", "ditto ", "rsync "].iter().any(|k| seg_norm.contains(k))
+            && !seg_norm.contains("package.sh mac-install")
+        {
+            return Some("raw overwrite of /Applications/Hive.app (use `sh automation/desktop/package.sh mac-install` so notarization & Safari extension stay intact)");
+        }
+        let osa_send = (base == "osascript" || (is_runner && seg_norm.contains("osascript")))
+            && (seg_norm.contains("messages") || seg_norm.contains("mail"))
+            && (has_word(&seg_norm, "send") || seg_norm.contains("make new outgoing message"));
+        let is_http_call = matches!(base, "curl" | "wget" | "http")
+            || (is_runner && ["curl ", "wget ", "http ", "fetch(", "fetch (", "urllib", "requests."].iter().any(|k| seg_norm.contains(k)));
+        let api_send = is_http_call && OUTBOUND_ENDPOINTS.iter().any(|h| seg_norm.contains(h));
+        let mailer_send = matches!(base, "sendmail" | "msmtp" | "mailx")
+            || (is_runner && (has_word(&seg_norm, "sendmail") || has_word(&seg_norm, "msmtp") || has_word(&seg_norm, "mailx")));
+        if osa_send || api_send || mailer_send {
+            return Some("outbound email/message send (requires explicit owner approval; never send any email or message as the owner without approval)");
+        }
     }
     None
 }
@@ -729,8 +729,7 @@ fn inspect_shell_safety(cmd: &str) -> ShellSafety {
     if all_safe { ShellSafety::SafeOnly } else { ShellSafety::Unknown }
 }
 /// Returns a concise, consumer-friendly verification reminder for bulk deletions, account cleanups,
-/// or irreversible external actions while preserving temp/scratch cleanup (`[R297]`) and read-only actions.
-// @hive-rule:R297
+/// or irreversible external actions while preserving temp/scratch cleanup and read-only actions.
 pub fn second_opinion_note(cmd_or_action: &str) -> Option<&'static str> {
     let trimmed = cmd_or_action.trim();
     if trimmed.is_empty() { return None; }
@@ -766,7 +765,7 @@ pub fn run_check_cmd(cmd: &str, cwd: &Path, timeout_secs: u64) -> Result<(), Str
 mod tests {
     use super::*;
     #[test]
-    fn r297_allows_strict_temp_and_scratch_deletions_and_blocks_real_targets() {
+    fn allows_strict_temp_and_scratch_deletions_and_blocks_real_targets() {
         for safe in [
             "rm -rf /tmp/hive-scratch-123", "rm -rf /private/tmp/build-stage /var/tmp/out-1", "rm -rf /var/folders/ab/cd1234/T/work-dir",
             "rm -rf /private/var/folders/ab/cd1234/T/work-dir", "rm -rf /Users/you/.gemini/antigravity/brain/conv-1/scratch/tmp.json",

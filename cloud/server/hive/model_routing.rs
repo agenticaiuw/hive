@@ -534,7 +534,7 @@ fn pick_healthy_fast_model(hive: &Hive, provider: &str) -> Option<String> {
     let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
     fams.into_iter().find(|fam| !quarantined.contains(&(prov.clone(), fam.to_ascii_lowercase())) && matches!(super::router::model_quota_status(hive, &prov, fam, &quotas, &db_drops), super::router::ModelQuotaState::Healthy { .. }))
 }
-/// Principled adaptive router (R357): healthy fast catalog tier + `medium` ONLY for bounded read-only/research/triage subagents; full rigor otherwise.
+/// Principled adaptive router: healthy fast catalog tier + `medium` ONLY for bounded read-only/research/triage subagents; full rigor otherwise.
 pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Value>, is_subagent: bool) -> AdaptiveRoute {
     let (tier, reason) = classify_routing_tier_with_reason(spec, is_subagent);
     if tier == RoutingTier::FullRigor {
@@ -676,7 +676,7 @@ fn resolve_direct_runtime_base(hive: &Hive, b: &Value, parent_row: Option<&Value
 
 /// Resolves (provider, model, effort) for a new direct session or child subagent.
 /// Preserves parent inheritance when omitted, routes strictly bounded read-only/research/triage
-/// subagent scans to a healthy fast tier (R357-compliant) when no explicit override is set,
+/// subagent scans to a healthy fast tier when no explicit override is set,
 /// avoids inheriting incompatible models on provider switch, normalizes display names to
 /// canonical slugs, and defaults effort to inline suffix or "medium" when a different model is chosen.
 pub(crate) fn resolve_direct_runtime(hive: &Hive, b: &Value, parent_row: Option<&Value>) -> (String, String, String) {
@@ -914,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_routing_honors_r357_and_routes_bounded_readonly_scans_to_healthy_fast_tier() {
+    fn adaptive_routing_routes_bounded_readonly_scans_to_healthy_fast_tier() {
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
         hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-helium-low", "gemini-helium-medium", "claude-haiku-4-5-medium"]);
         let parent = json!({"provider": "antigravity", "model": "gemini-4-neon", "effort": "xhigh"});
@@ -969,9 +969,9 @@ mod tests {
         assert_eq!((default_context_window_tokens("antigravity", "gemini-4-neon"), default_context_window_tokens("antigravity", "claude-opus-5-5"), default_context_window_tokens("claude", "claude-opus-5-5-1m"), default_context_window_tokens("codex", "gpt-6.1-sol")), (1_000_000, 200_000, 1_000_000, 400_000));
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
         let ts = crate::db::now();
-        let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Ship #4486','{}','direct')", crate::args!(ts));
+        let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Ship adaptive routing','{}','direct')", crate::args!(ts));
         let aid = hive.db.run("insert into agents(kind,role,name,status,at,updated) values('antigravity','worker','lead','working',?,?)", crate::args!(ts, ts));
-        let root_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Ship adaptive routing','Ship #4486','working',?,'direct',?,?)", crate::args!(req_id, aid, ts, ts));
+        let root_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Ship adaptive routing','Ship adaptive routing','working',?,'direct',?,?)", crate::args!(req_id, aid, ts, ts));
         hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Add fast router','q','done',?,'checklist',?,?)", crate::args!(req_id, aid, ts, ts));
         hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Add rollover helper','q','working',?,'checklist',?,?)", crate::args!(req_id, aid, ts, ts));
         hive.db.run("insert into messages(at,from_task,to_agent,to_task,kind,text,seen) values(?,?,?,?,'fact','Verified 220k ceiling stops 1958k bloat',0)", crate::args!(ts, root_tid, aid, root_tid));
@@ -991,7 +991,7 @@ mod tests {
         assert!(validate_subagent_runtime(&hive, 0, &json!({"provider": "antigravity", "model": "", "effort": "auto"})).is_err());
         // 2. Interactive phone/GUI subagents route to FastDeviceControl even with device:* / account:* writes, mode='write', or inherited neon/high.
         for (spec, exp_eff) in [
-            (json!({"title": "Record iPhone flow", "prompt": "Use phone_open_app, phone_screenshot, phone_input to tap onboarding and record video", "mode": "write", "writes": ["device:iphone", "account:buckymatch"], "model": "gemini-4-neon", "effort": "high"}), "medium"),
+            (json!({"title": "Record iPhone flow", "prompt": "Use phone_open_app, phone_screenshot, phone_input to tap onboarding and record video", "mode": "write", "writes": ["device:iphone", "account:alpha-app"], "model": "gemini-4-neon", "effort": "high"}), "medium"),
             (json!({"title": "iPhone screen tap loop", "prompt": "Tap through feed with phone_screenshot and screen recording", "model": "auto", "effort": "auto"}), "low"),
             (json!({"title": "Desktop GUI clicker", "prompt": "Use mac_input and browser_click + browser_type to submit portal form", "mode": "write", "model": "gemini-4-neon", "effort": "xhigh"}), "medium"),
         ] {

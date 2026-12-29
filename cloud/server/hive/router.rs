@@ -748,8 +748,8 @@ mod tests {
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
         hive.seed_agy_models(&["claude-opus-5-5-high", "gemini-4-neon-high", "gemini-4-carbon-medium", "gemini-helium-low", "gemini-helium-medium"]);
         let ts = now();
-        let req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Record iPhone BuckyMatch onboarding',?, 'direct')", args!(ts, json!({"parent_task_id": 1}).to_string()));
-        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,provider,model,effort,mode,at,updated) values(?,'buckymatch','Record iPhone video','Use phone_open_app and phone_screenshot to tap onboarding','[\"phone\"]','normal','working','antigravity','claude-opus-5-5','high','direct',?,?)", args!(req, ts, ts));
+        let req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Record iPhone AlphaApp onboarding',?, 'direct')", args!(ts, json!({"parent_task_id": 1}).to_string()));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,provider,model,effort,mode,at,updated) values(?,'alpha-app','Record iPhone video','Use phone_open_app and phone_screenshot to tap onboarding','[\"phone\"]','normal','working','antigravity','claude-opus-5-5','high','direct',?,?)", args!(req, ts, ts));
         record_model_failure(&hive, "antigravity", "claude-opus-5-5", "Third-party quota reached. Resets in 10h.");
         assert_eq!(
             pick_best_failover_target_for_task(&hive, tid, "antigravity", "claude-opus-5-5", "high"),

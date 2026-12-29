@@ -18,7 +18,7 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     let (f2_id, s1_id, s2_id) = (add_t("Open store portals in Safari", "Open store portals"), add_t("UI task A", "UI A"), add_t("UI task B", "UI B"));
     let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap(); // @rule-exempt:immune-67
     assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0)); // @rule-exempt:immune-67
-    // #4845: 2nd-hop explicit follow-up stays 1-hop under f2 (not f1), depends_on a done task never hijacks follows_up_id, and a fresh non-followup prompt clears stale pending_follows_up.
+    // 2nd-hop explicit follow-up stays 1-hop under f2 (not f1), depends_on a done task never hijacks follows_up_id, and a fresh non-followup prompt clears stale pending_follows_up.
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Open store portals in Safari\"\n\nVerify App Store login screen", "owner", f2_id).unwrap();
     let f3_id = add_t("Verify App Store login screen", "Verify App Store login screen");
     let f3_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f3_id)).unwrap(); // @rule-exempt:immune-67
@@ -205,10 +205,10 @@ fn direct_exec_approval_runs_bound_script_without_waking_agent() {
     // 5. Permission-gated rename_session shows old -> new and executes silently on Approve once; derive_session_title strips dictation fillers.
     assert_eq!(hive_protocol::derive_session_title("Just for these things like repair agent to Demo Music", ""), "Repair agent to Demo Music");
     assert_eq!(hive_protocol::derive_session_title("Also, can you fix the photo drag bug in chat?", ""), "Fix the photo drag bug in chat");
-    let rt = hive.add_task(0, &json!({"title":"Life Coach Lookup: club_campus","mode":"external","agent":"antigravity:rename-sess"}));
+    let rt = hive.add_task(0, &json!({"title":"Life Coach Lookup: team_ops","mode":"external","agent":"antigravity:rename-sess"}));
     let raid = hive.db.get("select agent_id from tasks where id=?", args!(rt)).unwrap()["agent_id"].as_i64().unwrap();
     let rerr = hive.tool_inner("rename_session", &json!({"title":"Wellness Grant Editor","reason":"Session pivoted from lookup to full grant application"}), raid, rt).unwrap_err();
-    assert!(rerr.contains("Life Coach Lookup: club_campus") && rerr.contains("Wellness Grant Editor"), "got: {rerr}");
+    assert!(rerr.contains("Life Coach Lookup: team_ops") && rerr.contains("Wellness Grant Editor"), "got: {rerr}");
     let rapr = rerr.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
     let rdec = ops::decide_approval(&hive, &rapr, &json!({"action":"approve"})).unwrap();
     assert_eq!((rdec["status"].clone(), rdec["direct_exec"].clone(), rdec["direct_exec_silent"].clone()), (json!("used"), json!(true), json!(true)));
@@ -405,7 +405,7 @@ fn autonomous_marketplace_discovery_install_and_use_interface() {
     let ui_schema = super::tool_schema::worker(&[]).into_iter().find(|t| t["name"] == "ui").unwrap();
     let ui_desc = s(&ui_schema["description"]);
     assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && !ui_desc.contains("task_view") && !ui_desc.contains("use_interface"));
-    assert!(planner::WORKER.contains("search_addons") && planner::WORKER.contains("Conversational default") && planner::WORKER.contains("still require `add_tasks`+`end_tasks`") && planner::WORKER.contains("Full-stack feature removal") && !planner::WORKER.contains("task_view") && !planner::WORKER.contains("use_interface") && planner::WORKER.len() < 4500);
+    assert!(planner::WORKER.contains("search_addons") && planner::WORKER.contains("Action-oriented & conversational") && planner::WORKER.contains("still use `add_tasks`+`end_tasks`") && planner::WORKER.contains("Full-stack removal") && !planner::WORKER.contains("task_view") && !planner::WORKER.contains("use_interface") && planner::WORKER.len() < 4500);
 
     let editor_html = r#"<!doctype html><meta charset="utf-8"><title>Rich Email & Newsletter Editor</title><div id="toolbar"><button data-cmd="ul">Bullets</button><button data-cmd="ol">Numbered</button></div><div id="editor" contenteditable="true"></div><script>window.hive.setState({ready:true});window.hive.action;</script>"#;
     let bundle_json = json!({
@@ -1346,15 +1346,15 @@ fn session_title_never_renames_task_and_checklist_end_turn_never_duplicates_root
     let old_ts = 1_795_283_322_250i64;
     let req = hive.db.run("insert into requests(text, node, context, status, at) values('Add newsletter subscribe form','mac','{}','direct',?)", args!(old_ts));
     let root = hive.db.run(
-        "insert into tasks(request_id,project,title,quote,nodes,level,status,mode,outcome,at,updated,completed_at,reviewed_at) values(?,'agenticaiuw','Add newsletter subscribe form','Add newsletter subscribe form','[\"vm\"]','normal','done','direct','Newsletter form is live on the Hub.',?,?,?,?)",
+        "insert into tasks(request_id,project,title,quote,nodes,level,status,mode,outcome,at,updated,completed_at,reviewed_at) values(?,'acme-web','Add newsletter subscribe form','Add newsletter subscribe form','[\"vm\"]','normal','done','direct','Newsletter form is live on the Hub.',?,?,?,?)",
         args!(req, old_ts, old_ts, old_ts, old_ts),
     );
     let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'agy','worker','claude:hub','done',?,?)", args!(root, old_ts, old_ts));
     hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
 
-    // 1. Setting/renaming session_title updates agents.session_title ONLY — NEVER overwrites tasks.title ("Agentic AI Hub" must never replace a task's title).
-    assert!(crate::ops::refine_initial_session_title(&hive, root, "Agentic AI Hub"));
-    assert_eq!(s(&hive.db.get("select session_title from agents where id=?", args!(aid)).unwrap()["session_title"]), "Agentic AI Hub");
+    // 1. Setting/renaming session_title updates agents.session_title ONLY — NEVER overwrites tasks.title ("Acme Web Hub" must never replace a task's title).
+    assert!(crate::ops::refine_initial_session_title(&hive, root, "Acme Web Hub"));
+    assert_eq!(s(&hive.db.get("select session_title from agents where id=?", args!(aid)).unwrap()["session_title"]), "Acme Web Hub");
     assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(root)).unwrap()["title"]), "Add newsletter subscribe form");
     crate::ops::rename_task_session(&hive, root, "Hub Platform", "").unwrap();
     assert_eq!(s(&hive.db.get("select session_title from agents where id=?", args!(aid)).unwrap()["session_title"]), "Hub Platform");
@@ -1364,7 +1364,7 @@ fn session_title_never_renames_task_and_checklist_end_turn_never_duplicates_root
     //    root task must NEVER be overwritten, bumped to now, marked unread, or given a duplicate revision.
     hive.log(aid, root, 0, "owner", "how many people did my two previous emails reach and also check second ask");
     let ck1 = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":"Check recipient count of two previous emails","quote":"how many people did my two previous emails reach","estimated_mins":5}), aid, root).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
-    let ans = "**303 of 403** recipients were reached on each of the two Winter AI Chit Chat emails because two suppressed addresses failed batches 5 and 6.";
+    let ans = "**303 of 403** recipients were reached on each of the two Quarterly Newsletter emails because two suppressed addresses failed batches 5 and 6.";
     hive.tool_inner("end_tasks", &json!({"task": ck1, "done": true, "outcome": ans}), aid, root).unwrap();
     // Simulate legacy root temporarily set to working during a follow-up turn; finish() must still preserve root untouched.
     hive.db.run("update tasks set status='working' where id=?", args!(root));
@@ -1391,7 +1391,7 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
     let mk_a = |st: &str, t: i64| hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','W',?,?,?)", args!(st, t, t));
     let mk_t = |aid: i64, title: &str, st: &str, mode: &str, t: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo',?,'q','[\"vm\"]','normal',?,?,?,?,?)", args!(title, st, aid, mode, t, t));
-    // 1. #4017: Equivalent re-pause, turn-scoped checklist finish, and equivalent done re-close stay Read; new blockers/links mark Unread.
+    // 1. Equivalent re-pause, turn-scoped checklist finish, and equivalent done re-close stay Read; new blockers/links mark Unread.
     let aid = mk_a("working", old);
     let root = { let id = mk_t(aid, "Push release", "needs", "direct", old); hive.db.run("update tasks set why='Need GitHub OAuth token to push release', need='Provide GitHub OAuth token', outcome='Release branch prepared and verified.', updated=?, reviewed_at=? where id=?", args!(old, old, id)); hive.db.run("update agents set task_id=? where id=?", args!(id, aid)); id };
     let revs = || hive.db.get("select count(*) as c from task_outcome_revisions where task_id=?", args!(root)).unwrap()["c"].as_i64().unwrap();
@@ -1412,7 +1412,7 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(old));
     assert!(hive.finish(aid, done_t, &json!({"done":true,"outcome":"Verified latency benchmark under 120ms with ![chart](/api/files/bench.png)."})));
     assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(0));
-    // 2. #4025/#4581: Direct-worker stale/over-capacity working checklists demote to open; start_tasks enforces strict 1:1 subagent parity.
+    // 2. Direct-worker stale/over-capacity working checklists demote to open; start_tasks enforces strict 1:1 subagent parity.
     let aid2 = mk_a("working", ts);
     let root2 = mk_t(aid2, "Root2", "working", "direct", ts);
     hive.db.run("update agents set task_id=? where id=?", args!(root2, aid2));
@@ -1435,7 +1435,7 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub2','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req2, ts, ts));
     assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s3})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
     assert_eq!((st_of(s2).as_str(), st_of(s1).as_str(), st_of(s3).as_str()), ("open", "working", "working"));
-    // 3. #4191 & #4196: New owner prompt NEVER demotes active working checklists while still injecting the session task reminder; ALL dropped prereqs auto-clear to open with zero owner needs escalation.
+    // 3. New owner prompt NEVER demotes active working checklists while still injecting the session task reminder; ALL dropped prereqs auto-clear to open with zero owner needs escalation.
     let aid3 = mk_a("idle", ts);
     let root3 = mk_t(aid3, "Root3", "done", "direct", ts);
     hive.db.run("update tasks set outcome='Done', completed_at=? where id=?", args!(ts, root3));

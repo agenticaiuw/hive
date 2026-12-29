@@ -1,15 +1,23 @@
 //! Prompt-centric Timeline, Historical Backfill Query, Per-Prompt Trace/Thinking, and Project Terminal API.
-// @synthesis: replaced global-limit timeline scans and eager per-prompt git diff enrichment from a67cbae5 with indexed zero-truncation project queries, messages owner_steer/queued_owner recovery, clean wrapper unwrapping, paginated lazy trace summaries (#4627), and pure task-centric zero Lead prose replies (#4822)
+// @synthesis: replaced global-limit timeline scans and eager per-prompt git diff enrichment with indexed bounded project queries, response caching per state_ver, messages owner_steer/queued_owner recovery, clean wrapper unwrapping, paginated lazy trace summaries, and pure task-centric zero Lead prose replies
 use super::s;
 use crate::{args, hive::{project_lead, Hive}, http::{Req, Res}};
 use hive_protocol::short;
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::PathBuf, process::{Command, Stdio}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 const MAX_TERM: usize = 32 * 1024;
-const TASK_COLS: &str = "t.id, coalesce(t.request_id,0) as request_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.assignee,'agent') as assignee, coalesce(t.mode,'worker') as mode, case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')='checklist' then 'open' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' then 'idle' else t.status end as status, coalesce(t.agent_id,0) as agent_id, coalesce(a.role,'') as agent_role, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread, coalesce(a.model,'') as agent_model, coalesce(a.effort,'') as agent_effort, coalesce(t.outcome,'') as outcome, coalesce(t.progress,'') as progress, coalesce(t.at,0) as at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, case when length(r.context)<=32768 and (instr(r.context,'parent_task_id')>0 or instr(r.context,'monitor_task')>0) then coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) else 0 end as parent_task_id, case when length(r.context)<=32768 and instr(r.context,'handoff_from')>0 then coalesce(json_extract(r.context,'$.handoff_from'), '') else '' end as handoff_from, case when length(r.context)<=32768 and instr(r.context,'target_tasks')>0 then coalesce(json_extract(r.context,'$.target_tasks'), '') else '' end as target_tasks, case when length(r.context)<=32768 and instr(r.context,'backing_task_id')>0 then coalesce(cast(json_extract(r.context,'$.backing_task_id') as integer), 0) else 0 end as backing_task_id";
-const REQ_COLS: &str = "id, at, coalesce(node,'') as node, coalesce(agent,'') as agent, coalesce(text,'') as text, coalesce(status,'') as status, coalesce(project,'') as project, case when length(context)<=32768 and instr(context,'parent_task_id')>0 then coalesce(cast(json_extract(context,'$.parent_task_id') as integer),0) else 0 end as parent_task_id, case when length(context)<=32768 and instr(context,'monitor_task')>0 then coalesce(cast(json_extract(context,'$.monitor_task') as integer),0) else 0 end as monitor_task, case when length(context)<=32768 and instr(context,'backing_task_id')>0 then coalesce(cast(json_extract(context,'$.backing_task_id') as integer),0) else 0 end as backing_task_id, case when length(context)<=32768 and instr(context,'handoff_from')>0 then coalesce(json_extract(context,'$.handoff_from'),'') else '' end as handoff_from, case when length(context)<=32768 and instr(context,'\"internal\"')>0 then coalesce(cast(json_extract(context,'$.internal') as integer),0) else 0 end as is_internal, case when length(context)<=32768 and instr(context,'\"kind\"')>0 then coalesce(json_extract(context,'$.kind'),'') else '' end as ctx_kind, case when length(context)<=32768 and instr(context,'follows_up_task_id')>0 then coalesce(cast(json_extract(context,'$.follows_up_task_id') as integer),0) else 0 end as follows_up_task_id, case when length(context)<=32768 and instr(context,'\"attachments\"')>0 then coalesce(json_extract(context,'$.attachments'),'[]') when length(context)<=32768 and instr(context,'\"files\"')>0 then coalesce(json_extract(context,'$.files'),'[]') else '[]' end as ctx_attachments";
+const TASK_COLS: &str = "t.id, coalesce(t.request_id,0) as request_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.assignee,'agent') as assignee, coalesce(t.mode,'worker') as mode, case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')='checklist' then 'open' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' then 'idle' else t.status end as status, coalesce(t.agent_id,0) as agent_id, coalesce(a.role,'') as agent_role, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread, coalesce(a.model,'') as agent_model, coalesce(a.effort,'') as agent_effort, substr(coalesce(t.outcome,''),1,1024) as outcome, coalesce(t.progress,'') as progress, coalesce(t.at,0) as at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, case when length(r.context)<=32768 and (instr(r.context,'parent_task_id')>0 or instr(r.context,'monitor_task')>0) then coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) else 0 end as parent_task_id, case when length(r.context)<=32768 and instr(r.context,'handoff_from')>0 then coalesce(json_extract(r.context,'$.handoff_from'), '') else '' end as handoff_from, case when length(r.context)<=32768 and instr(r.context,'target_tasks')>0 then coalesce(json_extract(r.context,'$.target_tasks'), '') else '' end as target_tasks, case when length(r.context)<=32768 and instr(r.context,'backing_task_id')>0 then coalesce(cast(json_extract(r.context,'$.backing_task_id') as integer), 0) else 0 end as backing_task_id";
+const REQ_COLS: &str = "id, at, coalesce(node,'') as node, coalesce(agent,'') as agent, substr(coalesce(text,''),1,4000) as text, coalesce(status,'') as status, coalesce(project,'') as project, case when length(context)<=32768 and instr(context,'parent_task_id')>0 then coalesce(cast(json_extract(context,'$.parent_task_id') as integer),0) else 0 end as parent_task_id, case when length(context)<=32768 and instr(context,'monitor_task')>0 then coalesce(cast(json_extract(context,'$.monitor_task') as integer),0) else 0 end as monitor_task, case when length(context)<=32768 and instr(context,'backing_task_id')>0 then coalesce(cast(json_extract(context,'$.backing_task_id') as integer),0) else 0 end as backing_task_id, case when length(context)<=32768 and instr(context,'handoff_from')>0 then coalesce(json_extract(context,'$.handoff_from'),'') else '' end as handoff_from, case when length(context)<=32768 and instr(context,'\"internal\"')>0 then coalesce(cast(json_extract(context,'$.internal') as integer),0) else 0 end as is_internal, case when length(context)<=32768 and instr(context,'\"kind\"')>0 then coalesce(json_extract(context,'$.kind'),'') else '' end as ctx_kind, case when length(context)<=32768 and instr(context,'follows_up_task_id')>0 then coalesce(cast(json_extract(context,'$.follows_up_task_id') as integer),0) else 0 end as follows_up_task_id, case when length(context)<=32768 and instr(context,'\"attachments\"')>0 then coalesce(json_extract(context,'$.attachments'),'[]') when length(context)<=32768 and instr(context,'\"files\"')>0 then coalesce(json_extract(context,'$.files'),'[]') else '[]' end as ctx_attachments";
 const TRACE_WHO_SQL: &str = "who in ('thinking','subagent','tool','tool-item','command','files','edit','read','file','search','error')";
+const TRACE_TEXT_COMPACT_SQL: &str = "case when length(text)>4000 and substr(ltrim(text),1,1)='{' then json_object('id',coalesce(json_extract(text,'$.id'),json_extract(text,'$.item_id'),json_extract(text,'$.call_id'),''),'tool',coalesce(json_extract(text,'$.tool'),''),'kind',coalesce(json_extract(text,'$.kind'),''),'label',substr(coalesce(json_extract(text,'$.label'),''),1,240),'command',substr(coalesce(json_extract(text,'$.command'),''),1,240),'status',coalesce(json_extract(text,'$.status'),''),'name',substr(coalesce(json_extract(text,'$.name'),json_extract(text,'$.role'),json_extract(text,'$.title'),''),1,160),'task_id',coalesce(json_extract(text,'$.task_id'),0),'backing_task_id',coalesce(json_extract(text,'$.backing_task_id'),0),'parent_task_id',coalesce(json_extract(text,'$.parent_task_id'),0),'summary',substr(coalesce(json_extract(text,'$.summary'),''),1,240),'path',coalesce(json_extract(text,'$.path'),json_extract(text,'$.file'),json_extract(text,'$.file_path'),'')) else substr(text,1,4000) end as text";
+const TRACE_TEXT_FULL_SQL: &str = "case when length(text)>16000 and substr(ltrim(text),1,1)='{' then json_object('id',coalesce(json_extract(text,'$.id'),json_extract(text,'$.item_id'),json_extract(text,'$.call_id'),''),'tool',coalesce(json_extract(text,'$.tool'),''),'kind',coalesce(json_extract(text,'$.kind'),''),'label',substr(coalesce(json_extract(text,'$.label'),''),1,240),'command',substr(coalesce(json_extract(text,'$.command'),''),1,400),'status',coalesce(json_extract(text,'$.status'),''),'name',substr(coalesce(json_extract(text,'$.name'),json_extract(text,'$.role'),json_extract(text,'$.title'),''),1,160),'task_id',coalesce(json_extract(text,'$.task_id'),0),'backing_task_id',coalesce(json_extract(text,'$.backing_task_id'),0),'parent_task_id',coalesce(json_extract(text,'$.parent_task_id'),0),'summary',substr(coalesce(json_extract(text,'$.summary'),''),1,240),'path',coalesce(json_extract(text,'$.path'),json_extract(text,'$.file'),json_extract(text,'$.file_path'),''),'output',substr(coalesce(json_extract(text,'$.output'),''),1,2000),'diff',substr(coalesce(json_extract(text,'$.diff'),''),1,2000)) else substr(text,1,16000) end as text";
+
+type TimelineCacheKey = (usize, PathBuf, String, usize, i64);
+struct TimelineCacheEntry { ver: u64, etag: String, body: Arc<[u8]> }
+static TIMELINE_CACHE: OnceLock<Mutex<HashMap<TimelineCacheKey, TimelineCacheEntry>>> = OnceLock::new();
+#[cfg(test)]
+static TIMELINE_BUILD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct Scope {
     project: String,
@@ -67,8 +75,26 @@ fn parse_prompt_id(raw: &str) -> (Option<&str>, i64) {
 }
 
 pub(super) fn handle_project_timeline(hive: &Hive, raw_slug: &str, req: &Req) -> Res {
-    if raw_slug.trim().is_empty() { return Res::err(400, "Project slug is required."); }
-    Res::json(&render_timeline(hive, &load_project_scope(hive, raw_slug.trim()), req.q("limit").parse().unwrap_or(40).clamp(1, 100), req.q("before_at").parse().unwrap_or(0)))
+    let slug = raw_slug.trim();
+    if slug.is_empty() { return Res::err(400, "Project slug is required."); }
+    let (limit, before_at, ver, slug_key) = (req.q("limit").parse().unwrap_or(40).clamp(1, 100), req.q("before_at").parse().unwrap_or(0), hive.state_ver(), slug.to_ascii_lowercase());
+    let etag = format!("\"tl-{ver}-{slug_key}-{limit}-{before_at}\"");
+    if super::state::etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag).header("Cache-Control", "no-cache"); }
+    let key: TimelineCacheKey = (hive as *const Hive as usize, hive.state.clone(), slug_key, limit, before_at);
+    let cache = TIMELINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key).filter(|h| h.ver == ver) {
+            return Res::new(200, "application/json", hit.body.as_ref()).header("ETag", &hit.etag).header("Cache-Control", "no-cache");
+        }
+    }
+    #[cfg(test)]
+    TIMELINE_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let body: Arc<[u8]> = Arc::from(serde_json::to_vec(&render_timeline(hive, &load_project_scope(hive, slug), limit, before_at)).unwrap_or_default());
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 { guard.retain(|_, v| v.ver == ver); if guard.len() >= 64 { guard.clear(); } }
+        guard.insert(key, TimelineCacheEntry { ver, etag: etag.clone(), body: Arc::clone(&body) });
+    }
+    Res::new(200, "application/json", body.as_ref()).header("ETag", &etag).header("Cache-Control", "no-cache")
 }
 pub(super) fn handle_task_timeline(hive: &Hive, tid: i64, req: &Req) -> Res {
     let Some(sc) = (tid > 0).then(|| load_task_scope(hive, tid)).flatten() else { return Res::err(404, "There is no such task."); };
@@ -89,7 +115,7 @@ pub(super) fn handle_prompt_trace(hive: &Hive, raw_id: &str, req: &Req) -> Res {
     if let Some(idx) = idx { return Res::json(&trace_json(&prompts[idx].id, build_slice_traces(hive, &sc, &prompts, &[idx], true).swap_remove(0))); }
     if q_at > 0 {
         let (end, rids, mut tr) = (if q_next > q_at { q_next } else { i64::MAX }, (!matches!(kind, Some("log" | "task" | "msg"))).then_some(num_id).into_iter().collect::<HashSet<i64>>(), Trace::default());
-        for r in &query_trace_logs(hive, &sc, q_at.saturating_sub(5_000), end, &rids) { let (at, rid) = (norm_ts(r["at"].as_i64().unwrap_or(0)), r["request_id"].as_i64().unwrap_or(0)); if (at >= q_at && at < end) || (rids.contains(&rid) && at < end) { push_trace_row(hive, &sc, &mut tr, r, true); } }
+        for r in &query_trace_logs(hive, &sc, q_at.saturating_sub(5_000), end, &rids, true) { let (at, rid) = (norm_ts(r["at"].as_i64().unwrap_or(0)), r["request_id"].as_i64().unwrap_or(0)); if (at >= q_at && at < end) || (rids.contains(&rid) && at < end) { push_trace_row(hive, &sc, &mut tr, r, true); } }
         for (_, at, txt, dur) in collect_agy_transcript(hive, &sc, Some((q_at.saturating_sub(600_000), end))).0 { if (q_at..end).contains(&at) { add_thinking(&mut tr, at, txt, dur); } }
         for ch in &sc.child_subs { if (q_at..end).contains(&task_ts(ch)) { push_child_sub(&mut tr, ch); } }
         return Res::json(&trace_json(raw, tr));
@@ -212,7 +238,10 @@ fn clean_owner_text(raw: &str) -> String {
     }
     if t.is_empty() { return String::new(); }
     let low = t.to_ascii_lowercase();
-    if is_chatter(&low)
+    let trimmed_rec = low.trim_start_matches(|c: char| matches!(c, '*' | '[' | '_' | ' ' | '\t'));
+    if trimmed_rec.starts_with("urgent recovery")
+        || trimmed_rec.starts_with("recovery (")
+        || is_chatter(&low)
         || [
             "hook check from the mac:",
             "watchdog:",
@@ -516,19 +545,19 @@ fn finish_scope(hive: &Hive, project: String, task_id: i64, lead_agent_id: i64, 
     let mut lmap: HashMap<i64, Value> = HashMap::new();
     let mut put = |rows: Vec<Value>| for r in rows { if let Some(id) = r["id"].as_i64().filter(|&n| n > 0) { lmap.insert(id, r); } };
     if !aid_in.is_empty() {
-        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where agent_id in ({aid_in}) and who in ({who_in})"), &[]));
+        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, substr(text,1,4000) as text from log where agent_id in ({aid_in}) and who in ({who_in}) order by id desc limit 1200"), &[]));
     }
     if !tid_in.is_empty() {
-        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where task_id in ({tid_in}) and who in ({who_in})"), &[]));
+        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, substr(text,1,4000) as text from log where task_id in ({tid_in}) and who in ({who_in}) order by id desc limit 1200"), &[]));
     }
     if !all_rids.is_empty() {
-        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where request_id in ({}) and task_id=0 and who in ({who_in})", join_i64(&all_rids)), &[]));
+        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, substr(text,1,4000) as text from log where request_id in ({}) and task_id=0 and who in ({who_in}) order by id desc limit 600", join_i64(&all_rids)), &[]));
     }
     if !aid_in.is_empty() || !tid_in.is_empty() {
         let mut wc = Vec::new();
         if !aid_in.is_empty() { wc.push(format!("agent_id in ({aid_in})")); }
         if !tid_in.is_empty() { wc.push(format!("task_id in ({tid_in})")); }
-        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where who>='worker #' and who<'worker $' and ({})", wc.join(" or ")), &[]));
+        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, substr(text,1,4000) as text from log where who>='worker #' and who<'worker $' and ({}) order by id desc limit 400", wc.join(" or ")), &[]));
     }
     let mut prompt_logs: Vec<Value> = lmap.into_values().collect();
     prompt_logs.sort_by_key(|r| (norm_ts(r["at"].as_i64().unwrap_or(0)), r["id"].as_i64().unwrap_or(0)));
@@ -554,20 +583,17 @@ fn finish_scope(hive: &Hive, project: String, task_id: i64, lead_agent_id: i64, 
     Scope { project, project_dir, task_id, lead_agent_id, all_tasks, derived, child_subs, requests, prompt_logs, owner_messages, non_sub_aids, non_sub_tids, sub_tids, proj_titles }
 }
 
-fn query_trace_logs(hive: &Hive, sc: &Scope, min_at: i64, end_at: i64, page_rids: &HashSet<i64>) -> Vec<Value> {
-    let mut lmap: HashMap<i64, Value> = HashMap::new();
+fn query_trace_logs(hive: &Hive, sc: &Scope, min_at: i64, end_at: i64, page_rids: &HashSet<i64>, full_payload: bool) -> Vec<Value> {
+    let (mut lmap, aid_in, tid_in) = (HashMap::<i64, Value>::new(), join_i64(&sc.non_sub_aids), join_i64(&sc.non_sub_tids));
     let mut put = |rows: Vec<Value>| for r in rows { if let Some(id) = r["id"].as_i64().filter(|&n| n > 0) { lmap.insert(id, r); } };
-    let (aid_in, tid_in) = (join_i64(&sc.non_sub_aids), join_i64(&sc.non_sub_tids));
-    if min_at > 0 {
-        let tc = if end_at < i64::MAX { format!("at>={min_at} and at<{end_at}") } else { format!("at>={min_at}") };
-        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where {tc} and {TRACE_WHO_SQL} order by at desc, id desc limit 8000"), &[]).into_iter().filter(|r| (r["agent_id"].as_i64().unwrap_or(0) > 0 && sc.non_sub_aids.contains(&r["agent_id"].as_i64().unwrap_or(0))) || (r["task_id"].as_i64().unwrap_or(0) > 0 && sc.non_sub_tids.contains(&r["task_id"].as_i64().unwrap_or(0))) || page_rids.contains(&r["request_id"].as_i64().unwrap_or(0))).collect());
+    let text_sql = if full_payload { TRACE_TEXT_FULL_SQL } else { TRACE_TEXT_COMPACT_SQL };
+    let tc = if min_at > 0 && end_at < i64::MAX { format!(" and at>={min_at} and at<{end_at}") } else if min_at > 0 { format!(" and at>={min_at}") } else { String::new() };
+    for (col, ids) in [("agent_id", aid_in.as_str()), ("task_id", tid_in.as_str())] {
+        if ids.is_empty() { continue; }
+        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, {text_sql} from log where {col} in ({ids}) and {TRACE_WHO_SQL}{tc} order by id desc limit 1200"), &[]));
+        if min_at > 0 { put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, {text_sql} from log where {col} in ({ids}) and who='subagent' order by id desc limit 200"), &[])); }
     }
-    let sub_only = if min_at > 0 { "who='subagent' order by id desc limit 400" } else { "who in ('thinking','subagent','tool','tool-item','command','files','edit','read','file','search','error') order by id desc limit 4000" };
-    if !aid_in.is_empty() { put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where agent_id in ({aid_in}) and {sub_only}"), &[])); }
-    if !tid_in.is_empty() { put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where task_id in ({tid_in}) and {sub_only}"), &[])); }
-    if !page_rids.is_empty() {
-        put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, text from log where request_id in ({}) and {TRACE_WHO_SQL} order by id desc limit 2000", join_i64(page_rids)), &[]));
-    }
+    if !page_rids.is_empty() { put(hive.db.all(&format!("select id, at, agent_id, task_id, request_id, who, {text_sql} from log where request_id in ({}) and {TRACE_WHO_SQL}{tc} order by id desc limit 1200", join_i64(page_rids)), &[])); }
     let mut rows: Vec<Value> = lmap.into_values().collect();
     rows.sort_by_key(|r| (norm_ts(r["at"].as_i64().unwrap_or(0)), r["id"].as_i64().unwrap_or(0)));
     rows
@@ -993,7 +1019,7 @@ fn build_slice_traces(hive: &Hive, sc: &Scope, ps: &[Prompt], slice: &[usize], e
     for (pi, p) in ps.iter().enumerate() { if p.anchor_task_id > 0 && p.followup_task_id != p.anchor_task_id { tid_map.entry(p.anchor_task_id).or_insert(pi); } }
     let child_by_id: HashMap<i64, &Value> = sc.child_subs.iter().filter_map(|c| c["id"].as_i64().filter(|&n| n > 0).map(|id| (id, c))).collect();
     let slot = |at: i64, rid: i64| rid_prompt_slot(ps, &shared_rids, rid, at).or_else(|| ts_slot(ps, at, 2_000)).and_then(|pi| idx_to_pos.get(&pi).copied());
-    for r in &query_trace_logs(hive, sc, min_at.saturating_sub(5_000), end_at, &page_rids) {
+    for r in &query_trace_logs(hive, sc, min_at.saturating_sub(5_000), end_at, &page_rids, enrich_git) {
         if s(&r["who"]) == "subagent" {
             let Ok(o) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
             let (stid, ch) = (o["task_id"].as_i64().unwrap_or(0), o["task_id"].as_i64().filter(|&n| n > 0).and_then(|id| child_by_id.get(&id).copied()));
@@ -1049,4 +1075,44 @@ fn render_timeline(hive: &Hive, sc: &Scope, limit: usize, before_at: i64) -> Val
         json!({"id": p.id, "at": p.at, "text": p.text, "who": p.who, "sender_name": p.sender_name, "sender_project": p.sender_project, "sender_task_id": p.sender_task_id, "followup_task_id": p.followup_task_id, "followup_task_title": p.followup_task_title, "attachments": p.attachments, "tasks": tasks, "replies": [], "trace_summary": {"steps": scnt, "subagents": ucnt, "thinking": tcnt, "thinking_duration_ms": tdur, "has_trace": scnt + ucnt + tcnt > 0}})
     }).collect();
     json!({"project": sc.project, "task_id": sc.task_id, "lead_agent_id": sc.lead_agent_id, "total_prompts": total_prompts, "has_more": has_more, "next_before_at": next_before_at, "prompts": prompts})
+}
+
+#[cfg(test)]
+mod timeline_perf_and_sender_tests {
+    use super::*;
+    use crate::{db::Db, hive::Engine};
+    #[test]
+    fn system_recovery_messages_never_render_as_owner_and_timeline_cache_invalidates_on_bump() {
+        let dir = std::env::temp_dir().join(format!("hive-tl-cache-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let (ts, tok) = (crate::db::now(), "t".repeat(48));
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:tl-test','idle',?,?)", args!(ts, ts));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'cache-proj','Main Session','Initial owner prompt','[\"mac\"]','normal','working',?,'external',?,?)", args!(aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('cache-proj','Cache Proj','active',?,?,?)", args!(aid, tid, ts));
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','URGENT RECOVERY: session stalled, resume immediately')", args!(ts + 100, aid, tid));
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','RECOVERY (timeout): restart worker loop')", args!(ts + 200, aid, tid));
+        let post_msg = |body: Value| crate::api::handle(&hive, Req { method: "POST".into(), path: format!("/api/tasks/{tid}/message"), query: HashMap::new(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: serde_json::to_vec(&body).unwrap(), peer: "127.0.0.1".into() });
+        assert_eq!(post_msg(json!({"text": "Automated recovery nudge", "sender": "system", "delivery": "desktop_ui"})).status, 200);
+        assert_eq!(post_msg(json!({"text": "Hive watchdog heartbeat", "sender": "hive", "delivery": "desktop_ui"})).status, 200);
+        assert_eq!(post_msg(json!({"text": "Real human prompt here", "delivery": "desktop_ui"})).status, 200);
+        let get_tl = |inm: Option<&str>| { let mut h: HashMap<String, String> = [("authorization".into(), format!("Bearer {tok}"))].into(); if let Some(et) = inm { h.insert("if-none-match".into(), et.into()); } handle_project_timeline(&hive, "cache-proj", &Req { method: "GET".into(), path: "/api/projects/cache-proj/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: h, body: vec![], peer: "127.0.0.1".into() }) };
+        let b0 = TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let r1 = get_tl(None);
+        let b1 = TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((r1.status, b1), (200, b0 + 1));
+        let etag1 = r1.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).unwrap().1.clone();
+        let owner_texts: Vec<String> = serde_json::from_slice::<Value>(&r1.body).unwrap()["prompts"].as_array().unwrap().iter().filter(|p| s(&p["who"]) == "owner").map(|p| s(&p["text"])).collect();
+        assert!(owner_texts.iter().any(|t| t.contains("Real human prompt here")) && !owner_texts.iter().any(|t| t.contains("URGENT RECOVERY") || t.contains("RECOVERY (") || t.contains("Automated recovery") || t.contains("Hive watchdog")), "owner_texts={owner_texts:?}");
+        let r2 = get_tl(None);
+        assert_eq!((r2.status, TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst), r2.body == r1.body, get_tl(Some(&etag1)).status), (200, b1, true, 304));
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Second real prompt after bump')", args!(ts + 5000, aid, tid));
+        hive.bump();
+        let r3 = get_tl(Some(&etag1));
+        assert_eq!((r3.status, TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst)), (200, b1 + 1));
+        assert!(serde_json::from_slice::<Value>(&r3.body).unwrap()["prompts"].as_array().unwrap().iter().any(|p| s(&p["text"]).contains("Second real prompt after bump")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

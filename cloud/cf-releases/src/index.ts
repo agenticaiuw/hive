@@ -543,11 +543,11 @@ export async function handleReleasesRequest(req: Request, env: ReleasesEnv): Pro
     if (promoted.length) await purgeEdgeCaches(url.origin, promoted);
 
     let mdmNotified = false;
-    if (b.ios_updated && env.FOCUS_FORTRESS_WEBHOOK_URL) {
+    if (b.ios_updated && env.IOS_OTA_WEBHOOK_URL) {
       try {
         const hdrs: Record<string, string> = { 'content-type': 'application/json' };
-        if (env.FOCUS_FORTRESS_TOKEN) hdrs.authorization = `Bearer ${env.FOCUS_FORTRESS_TOKEN}`;
-        const mRes = await fetch(env.FOCUS_FORTRESS_WEBHOOK_URL, {
+        if (env.IOS_OTA_WEBHOOK_TOKEN) hdrs.authorization = `Bearer ${env.IOS_OTA_WEBHOOK_TOKEN}`;
+        const mRes = await fetch(env.IOS_OTA_WEBHOOK_URL, {
           method: 'POST',
           headers: hdrs,
           body: JSON.stringify({

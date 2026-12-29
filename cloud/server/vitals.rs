@@ -33,14 +33,17 @@ fn cmd_out(prog: &str, args: &[&str], dir: Option<&Path>, secs: u64) -> Option<S
     let mut c = Command::new(prog); c.args(args).stdin(Stdio::null()); if let Some(d) = dir { c.current_dir(d); }
     hive_protocol::run_timed_cmd(c, secs).ok().filter(|(ok, _, _)| *ok).map(|(_, out, _)| out)
 }
-pub fn parse_sleep_window_policy(raw: &str, now_epoch_secs: i64) -> Value {
+pub fn parse_sleep_window_policy_with_tz(raw: &str, now_epoch_secs: i64, default_tz_offset_mins: i64) -> Value {
     let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
     let en = v["better_sleep_enabled"].as_bool().or_else(|| v["enabled"].as_bool()).unwrap_or(false);
     let hr = |a: &str, b: &str, d: i64| v[a].as_i64().or_else(|| v[b].as_i64()).or_else(|| v[a].as_str().or_else(|| v[b].as_str()).and_then(|t| t.split(':').next()?.trim().parse().ok())).unwrap_or(d).rem_euclid(24);
-    let (st, end, tz) = (hr("sleep_start_hour", "start_hour", 23), hr("sleep_end_hour", "end_hour", 7), v["tz_offset_mins"].as_i64().unwrap_or(-360));
+    let (st, end, tz) = (hr("sleep_start_hour", "start_hour", 23), hr("sleep_end_hour", "end_hour", 7), v["tz_offset_mins"].as_i64().unwrap_or(default_tz_offset_mins));
     let lh = now_epoch_secs.saturating_add(tz.saturating_mul(60)).div_euclid(3600).rem_euclid(24);
     let active = en && st != end && if st > end { lh >= st || lh < end } else { lh >= st && lh < end };
     json!({"enabled": en, "in_sleep_window": active, "start_hour": st, "end_hour": end, "window": format!("{st:02}:00-{end:02}:00")})
+}
+pub fn parse_sleep_window_policy(raw: &str, now_epoch_secs: i64) -> Value {
+    parse_sleep_window_policy_with_tz(raw, now_epoch_secs, 0)
 }
 pub fn record_spin_attempt(hist: &mut VecDeque<i64>, now_ms: i64, window_ms: i64, limit: usize) -> bool {
     let cut = now_ms.saturating_sub(window_ms); hist.retain(|&t| t >= cut); hist.push_back(now_ms); hist.len() > limit
@@ -85,7 +88,7 @@ pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel)
         (snap["db"]["freelist_mb"].as_f64(), 80.0, 200.0, "db_freelist", "db", "DB freelist", "MB", "Run prune_ephemeral to reclaim pages."),
         (snap["db"]["slow_sql"]["max_ms_15m"].as_f64(), 1500.0, 5000.0, "db_slow_sql", "db_latency", "DB slow SQL 15m max", "ms", "Inspect slow queries and lock contention."),
         (snap["http"]["slow_http"]["max_ms_15m"].as_f64(), 2500.0, 8000.0, "http_slow", "http_latency", "HTTP slow 15m max", "ms", "Inspect slow HTTP handler and load."),
-        (snap["egress"]["used_pct"].as_f64(), 80.0, 92.0, "oci_egress", "oci_egress", "OCI egress", "%", "Avoid large outbound transfers."),
+        (snap["egress"]["used_pct"].as_f64(), 80.0, 92.0, "vm_egress", "vm_egress", "VM egress", "%", "Avoid large outbound transfers."),
     ] { chk_hi(&mut a, &mut p, v, w, c, (id, sc, lbl, u, act)); }
     for n in snap["nodes"].as_array().into_iter().flatten().filter(|n| n["seen_age_s"].as_i64().is_none_or(|x| x <= 600) && n["stale"] != true) {
         let (kind, key) = (n["kind"].as_str().filter(|x| !x.is_empty()).unwrap_or("node"), n["id"].as_str().filter(|x| !x.is_empty()).or_else(|| n["kind"].as_str()).unwrap_or("node"));
@@ -104,7 +107,7 @@ pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel)
     let behind = snap["repo"]["behind_main"].as_i64().unwrap_or(0);
     if behind > 0 || snap["repo"]["bin_stale"] == true { push_a(&mut a, &mut p, "repo_skew", "warn", "repo", format!("Repo/deploy skew (behind_main={behind}, bin_stale={})", snap["repo"]["bin_stale"] == true), "Sync main and rebuild/restart when idle."); }
     if snap["ci"]["status"].as_str() == Some("failure") { push_a(&mut a, &mut p, "ci_failure", "warn", "ci", "Latest CI run failed", "Inspect failing CI workflow."); }
-    if snap["colab"]["low_cu"] == true { push_a(&mut a, &mut p, "colab_cu", "warn", "colab", "Colab compute units low", "Conserve GPU runtime and disconnect idle sessions."); }
+    if snap["compute_quota"]["low_quota"] == true { push_a(&mut a, &mut p, "compute_quota", "warn", "compute_quota", "Compute quota low", "Conserve remote compute runtime and disconnect idle sessions."); }
     if snap["sleep_window"]["in_sleep_window"] == true { push_a(&mut a, &mut p, "sleep_window", "warn", "sleep_window", format!("Sleep window active ({})", snap["sleep_window"]["window"].as_str().unwrap_or("active")), "Defer non-urgent owner pings until sleep window ends."); }
     let drift = snap["subagent_parity"]["drift_agents"].as_i64().unwrap_or(0);
     if drift > 0 { push_a(&mut a, &mut p, "subagent_parity_drift", "warn", "parity", format!("Subagent parity drift: {drift} session(s) have {} excess In-progress checklist task(s)", snap["subagent_parity"]["excess_working"].as_i64().unwrap_or(drift)), "Reconcile statuses and demote unbacked working checklists."); }
@@ -257,20 +260,21 @@ fn node_vitals_entry(r: &Value, ts: i64) -> Option<Value> {
 fn collect_nodes_vitals(db: &Db, ts: i64) -> Vec<Value> {
     db.all("select id, kind, coalesce(display_name, name) as name, seen, meta from nodes order by seen desc limit 16", &[]).into_iter().filter_map(|r| node_vitals_entry(&r, ts)).collect()
 }
-fn read_egress_and_sleep(db: &Db, is_stub: bool, now_sec: i64) -> (Value, Value) {
+fn read_egress_and_sleep(hive: &Hive, is_stub: bool, now_sec: i64) -> (Value, Value) {
+    let default_tz = hive.owner_timezone_info().map(|(_, off, _)| i64::from(off)).unwrap_or(0);
     let mut egress = json!({});
     if !is_stub {
-        let mut ep: Vec<PathBuf> = std::env::var("HIVE_EGRESS_STATE_PATH").ok().filter(|v| !v.is_empty()).map(PathBuf::from).into_iter().collect();
-        ep.extend([PathBuf::from("/run/devbox-cost-guard/state.json"), PathBuf::from("/var/lib/devbox-cost-guard/state.json")]);
+        let mut ep: Vec<PathBuf> = std::env::var("HIVE_EGRESS_STATE_PATH").ok().into_iter().flat_map(|v| v.split(':').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect::<Vec<_>>()).collect();
+        ep.push(hive.state.join("egress-state.json"));
         if let Some(mut v) = ep.into_iter().find_map(|p| std::fs::read_to_string(p).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).filter(Value::is_object)) {
             if v["used_pct"].as_f64().is_none() { if let (Some(u), Some(c)) = (v["used_gb"].as_f64().or_else(|| v["egress_gb"].as_f64()).or_else(|| v["egress_bytes"].as_f64().map(|b| b / 1_073_741_824.0)), v["cap_gb"].as_f64().or_else(|| v["limit_gb"].as_f64()).or_else(|| v["cap_bytes"].as_f64().map(|b| b / 1_073_741_824.0))) { if c > 0.0 { v["used_pct"] = json!(r1((u / c * 100.0).clamp(0.0, 100.0))); } } }
             egress = v;
         }
         let mut sp: Vec<PathBuf> = std::env::var("HIVE_SLEEP_POLICY_PATH").ok().filter(|v| !v.is_empty()).map(PathBuf::from).into_iter().collect();
         if let Ok(h) = std::env::var("HOME") { if !h.is_empty() { sp.push(PathBuf::from(h).join(".config/hive/sleep-policy.json")); } }
-        if let Some(raw) = sp.into_iter().find_map(|p| std::fs::read_to_string(p).ok()) { return (egress, parse_sleep_window_policy(&raw, now_sec)); }
+        if let Some(raw) = sp.into_iter().find_map(|p| std::fs::read_to_string(p).ok()) { return (egress, parse_sleep_window_policy_with_tz(&raw, now_sec, default_tz)); }
     }
-    let sleep = db.get("select data_json from objects where status not in ('deleted','archived') and (kind='sleep_policy' or scope='sleep_policy' or lower(scope) like '%sleep%') order by updated desc, id desc limit 1", &[]).map(|r| parse_sleep_window_policy(&s(&r["data_json"]), now_sec)).unwrap_or_else(|| json!({"enabled": false, "in_sleep_window": false}));
+    let sleep = hive.db.get("select data_json from objects where status not in ('deleted','archived') and (kind='sleep_policy' or scope='sleep_policy' or lower(scope) like '%sleep%') order by updated desc, id desc limit 1", &[]).map(|r| parse_sleep_window_policy_with_tz(&s(&r["data_json"]), now_sec, default_tz)).unwrap_or_else(|| json!({"enabled": false, "in_sleep_window": false}));
     (egress, sleep)
 }
 fn collect_repo_and_ci(hive: &Hive, ts: i64) -> (Value, Value) {
@@ -293,16 +297,16 @@ impl Hive {
         if let Ok(g) = self.vitals.lock() { for (at, ms, lbl) in g.slow_http.iter().rev().filter(|(at, _, _)| *at >= cut) { hc += 1; hmax = hmax.max(*ms); if hrec.len() < 12 { hrec.push(json!({"at": at, "ms": ms, "label": lbl})); } } }
         let apr = self.db.get("select count(*) as n, min(at) as oldest from approvals where status='pending'", &[]).unwrap_or_else(|| json!({}));
         let (pend, oldest_m) = (apr["n"].as_u64().unwrap_or(0), if apr["n"].as_u64().unwrap_or(0) > 0 { apr["oldest"].as_i64().filter(|&a| a > 0).map(|a| r1((ts - a).max(0) as f64 / 60_000.0)).unwrap_or(0.0) } else { 0.0 });
-        let crows = self.db.all("select id, title, status, data_json from objects where status not in ('deleted','archived') and (lower(kind) like '%colab%' or lower(scope) like '%colab%' or lower(title) like '%colab%') order by updated desc limit 4", &[]);
-        let colab = if crows.is_empty() { json!({}) } else { let (mut low, mut items) = (false, Vec::new()); for r in crows { let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null); let rem = d["remaining_cu"].as_f64().or_else(|| d["compute_units"].as_f64()).or_else(|| d["cu"].as_f64()); if d["low_cu"] == true || rem.is_some_and(|c| c < 15.0) { low = true; } items.push(json!({"id": r["id"], "title": r["title"], "status": r["status"], "remaining_cu": rem, "gpu": d["gpu"]})); } json!({"low_cu": low, "items": items}) };
-        let ((egress, sleep_window), (repo, ci)) = (read_egress_and_sleep(&self.db, self.is_stub(), ts / 1000), collect_repo_and_ci(self, ts));
+        let qrows = self.db.all("select id, title, status, data_json from objects where status not in ('deleted','archived') and (lower(kind) in ('compute_quota','gpu_quota') or lower(scope) like 'compute_quota%' or lower(scope) like 'gpu_quota%') order by updated desc limit 8", &[]);
+        let compute_quota = if qrows.is_empty() { json!({}) } else { let (mut low, mut items) = (false, Vec::new()); for r in qrows { let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null); let rem = d["remaining_units"].as_f64().or_else(|| d["remaining_pct"].as_f64()).or_else(|| d["compute_units"].as_f64()); if d["low_quota"] == true || rem.is_some_and(|c| c < 15.0) { low = true; } items.push(json!({"id": r["id"], "title": r["title"], "status": r["status"], "remaining": rem, "provider": d["provider"], "resource": d["resource"].as_str().or_else(|| d["gpu"].as_str())})); } json!({"low_quota": low, "items": items}) };
+        let ((egress, sleep_window), (repo, ci)) = (read_egress_and_sleep(self, self.is_stub(), ts / 1000), collect_repo_and_ci(self, ts));
         let (mut drift_agents, mut excess_working) = (0i64, 0i64);
         for r in self.db.all("select agent_id, count(*) as n from tasks where status='working' and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and agent_id>0 and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') group by agent_id", &[]) {
             let (aid, w) = (r["agent_id"].as_i64().unwrap_or(0), r["n"].as_i64().unwrap_or(0));
             let cap = self.checklist_working_cap(aid) as i64;
             if w > self.active_subagents_for_agent(aid).max(0) && w > cap { drift_agents += 1; excess_working += w - cap; }
         }
-        let mut snap = json!({"collected_at": ts, "vm": probe_vm(self), "db": {"db_mb": fmb("hive.db"), "wal_mb": fmb("hive.db-wal"), "shm_mb": fmb("hive.db-shm"), "page_count": pc, "freelist_pages": fc, "freelist_mb": r2((fc.max(0) as f64 * ps.max(0) as f64) / 1_048_576.0), "slow_sql": self.db.slow_sql_stats()}, "http": {"slow_http": {"count_15m": hc, "max_ms_15m": hmax, "recent": hrec}}, "nodes": collect_nodes_vitals(&self.db, ts), "quotas": crate::api::provider_quotas(self, false), "approvals": {"pending": pend, "oldest_age_mins": oldest_m}, "egress": egress, "sleep_window": sleep_window, "colab": colab, "repo": repo, "ci": ci, "subagent_parity": {"drift_agents": drift_agents, "excess_working": excess_working}});
+        let mut snap = json!({"collected_at": ts, "vm": probe_vm(self), "db": {"db_mb": fmb("hive.db"), "wal_mb": fmb("hive.db-wal"), "shm_mb": fmb("hive.db-shm"), "page_count": pc, "freelist_pages": fc, "freelist_mb": r2((fc.max(0) as f64 * ps.max(0) as f64) / 1_048_576.0), "slow_sql": self.db.slow_sql_stats()}, "http": {"slow_http": {"count_15m": hc, "max_ms_15m": hmax, "recent": hrec}}, "nodes": collect_nodes_vitals(&self.db, ts), "quotas": crate::api::provider_quotas(self, false), "approvals": {"pending": pend, "oldest_age_mins": oldest_m}, "egress": egress, "sleep_window": sleep_window, "compute_quota": compute_quota, "repo": repo, "ci": ci, "subagent_parity": {"drift_agents": drift_agents, "excess_working": excess_working}});
         let (alerts, pressure) = evaluate_alerts_and_pressure(&snap);
         snap["brief"] = json!(format_vitals_brief(&snap, pressure, &alerts)); snap["pressure"] = json!(pressure.as_str()); snap["alerts"] = json!(alerts); snap
     }
@@ -383,7 +387,7 @@ impl Hive {
             let (title, pfx) = (format!("Auto-remediate: {}", short(&summary, 64)), format!("Auto-remediate: {}%", summary.split([':', '(']).next().unwrap_or(&summary).trim()));
             if self.db.get("select 1 from tasks where status not in ('done','dropped') and (title=? or title like ?) limit 1", args!(title.clone(), pfx)).is_some() || !self.bg_budget_ok("vitals-remediation", 3) { continue; }
             self.vitals.lock().unwrap().last_remediation_at.insert(id.clone(), ts);
-            let prompt = format!("Autonomous System Vitals remediation [R623] for persistent critical alert `{id}` (scope `{scope}`).\nAlert: {summary}\nAction: {action}\nCall `inspect(kind=\"vitals\")`, diagnose root cause, apply safe reversible remediation, verify recovery, and report evidence.");
+            let prompt = format!("Autonomous System Vitals remediation for persistent critical alert `{id}` (scope `{scope}`).\nAlert: {summary}\nAction: {action}\nCall `inspect(kind=\"vitals\")`, diagnose root cause, apply safe reversible remediation, verify recovery, and report evidence.");
             if let Ok(st) = self.start_direct_session(&json!({"title": title, "project": "hive", "node": "vitals", "prompt": prompt})) { self.log(0, st["id"].as_i64().unwrap_or(0), 0, "vitals-remediation", &format!("Dispatched remediation for {id}: {summary}")); break; }
         }
     }

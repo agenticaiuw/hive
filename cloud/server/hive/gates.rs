@@ -703,7 +703,7 @@ impl Hive {
         let remote_external_folder = is_external && ((!ctx_folder.trim().is_empty() && !Path::new(ctx_folder.trim()).is_dir()) || (ctx_folder.trim().is_empty() && remote_os));
         let cwd = if remote_external_folder || (!ctx_folder.trim().is_empty() && Path::new(ctx_folder.trim()).is_dir()) { Path::new(ctx_folder.trim()).to_path_buf() } else { self.cwd(&task_row) };
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let is_git = !remote_external_folder && Command::new("git").args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"]).output()
+        let is_git = !remote_external_folder && cwd.is_dir() && Command::new("git").args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"]).output()
             .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
         let diff_files = if is_git { hive_protocol::rules::diff_files_from(&cwd_str, base_ref) } else { vec![] };
         if !is_external {
@@ -750,22 +750,20 @@ impl Hive {
             let bloat_scope: Vec<String> = edited_files.iter().map(|p| {
                 Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())
             }).collect();
-            if !is_external {
-                let repo_viols = if !bloat_scope.is_empty() {
-                    hive_protocol::rules::verifiers::check_repo_rules_json_scoped(&cwd, base_ref, &bloat_scope)
-                } else if is_subagent {
-                    Vec::new()
-                } else {
-                    hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref)
-                };
-                if !repo_viols.is_empty() {
-                    let msg = repo_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
-                    return Err(("rules.json verifier failed", format!("Repo `rules.json` checks failed:\n{msg}\nFix these issues, verify, and end again.")));
-                }
-                let comp_viols = if !bloat_scope.is_empty() || !is_subagent { hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope) } else { vec![] };
-                if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
-                if !bloat_scope.is_empty() || !is_subagent { crate::db::immune::check_completion_immune_guards(self, task, &s(&task_row["project"]), &ctx_folder, &cwd, base_ref, &bloat_scope)?; }
+            let repo_viols = if !bloat_scope.is_empty() {
+                hive_protocol::rules::verifiers::check_repo_rules_json_scoped(&cwd, base_ref, &bloat_scope)
+            } else if is_subagent {
+                Vec::new()
+            } else {
+                hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref)
+            };
+            if !repo_viols.is_empty() {
+                let msg = repo_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
+                return Err(("rules.json verifier failed", format!("Repo `rules.json` checks failed:\n{msg}\nFix these issues, verify, and end again.")));
             }
+            let comp_viols = if !bloat_scope.is_empty() || !is_subagent { hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope) } else { vec![] };
+            if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
+            if !bloat_scope.is_empty() || !is_subagent { crate::db::immune::check_completion_immune_guards(self, task, &s(&task_row["project"]), &ctx_folder, &cwd, base_ref, &bloat_scope)?; }
             let bloat_err = if !is_external && !bloat_scope.is_empty() {
                 hive_protocol::rules::bloat_report_scoped(&cwd_str, base_ref, &[], &bloat_scope)
             } else if !is_external && is_subagent {
@@ -828,7 +826,7 @@ impl Hive {
         }
         if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
         if !is_ck_wrapup {
-            if let Some(mut err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"])) {
+            if let Some(mut err) = hive_protocol::rules::verifiers::check_task_outcome_alignment_with_policy(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), self.has_before_after_screenshot_rule(&task_row)) {
                 if err.contains("visual proof") { err.push_str(" Capture a fresh screenshot specifically for this task — NEVER recycle a screenshot from another task, and only attach screenshots when the task genuinely requests visual/UI proof."); }
                 return Err(("task outcome alignment", err));
             }
@@ -932,7 +930,7 @@ impl Hive {
         Ok(())
     }
 
-    /// Reject `/api/files/<id>` image URLs recycled across distinct `done` tasks in the same project (#4746).
+    /// Reject `/api/files/<id>` image URLs recycled across distinct `done` tasks in the same project.
     pub(crate) fn check_recycled_outcome_images(&self, tid: i64, title: &str, outcome: &str) -> Result<(), String> {
         if !(outcome.contains("/api/files/") || outcome.contains("api/files/")) { return Ok(()); }
         let is_img_ext = |name: &str| name.rsplit('.').next().is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"));
@@ -1060,7 +1058,7 @@ impl Hive {
     }
 
     /// Validates a `done=false` pause/clarification outcome against dangling prior-turn pointers.
-    /// Prior non-empty outcomes are archived atomically in `task_outcome_revisions` before update (append-only, R450).
+    /// Prior non-empty outcomes are archived atomically in `task_outcome_revisions` before update (append-only).
     pub(crate) fn prepare_pause_outcome(&self, tid: i64, new_out: &str, why: &str, need: &str, has_rich_attachment: bool) -> Result<String, String> {
         let (existing, ex_rich) = self.db
             .get("select coalesce(outcome,'') as o, (length(trim(coalesce(outcome_html,'')))>0 or length(trim(coalesce(outcome_diff,'')))>0) as r from tasks where id=?", args!(tid))

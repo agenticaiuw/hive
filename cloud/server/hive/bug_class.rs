@@ -494,12 +494,12 @@ mod tests {
         let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo','Lead',?,'[\"vm\"]','working',?,'direct',?,?)", args!(req, prompt, aid, ts, ts));
         hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
         // 1. Raw internal IDs blocked on add_tasks.title, ask_owner.question, end_tasks.outcome, and end_turn.
-        assert!(hive.tool_inner("add_tasks", &json!({"title":"Fix #4469 race","quote":"Fix polling race in src/poll.rs","estimated_mins":5}), aid, root).unwrap_err().contains("Unexplained raw internal ID"));
+        assert!(hive.tool_inner("add_tasks", &json!({"title":"Fix #1234 race","quote":"Fix polling race in src/poll.rs","estimated_mins":5}), aid, root).unwrap_err().contains("Unexplained raw internal ID"));
         let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Fix polling race in src/poll.rs","quote":"Fix polling race in src/poll.rs","estimated_mins":8,"writes":["src/poll.rs"]},{"title":"Audit layout options","quote":"audit layout options","estimated_mins":5},{"title":"Check deploy progress","quote":"check deploy progress","estimated_mins":4,"after":0}]}), aid, root).unwrap())).unwrap();
         let (t_fix, t_lay, t_dep) = (added["tasks"][0]["id"].as_i64().unwrap(), added["tasks"][1]["id"].as_i64().unwrap(), added["tasks"][2]["id"].as_i64().unwrap());
         let dep_prog = s(&hive.db.get("select progress from tasks where id=?", args!(t_dep)).unwrap()["progress"]);
         assert!(dep_prog.contains("Fix polling race") && !dep_prog.contains(&format!("#{t_fix}")), "progress leaked raw id: {dep_prog}");
-        assert!(hive.tool_inner("ask_owner", &json!({"task":t_lay,"question":"Should we apply R554 globally?","grounded_in":"checked rules","options":[{"label":"Yes","recommended":true}]}), aid, root).unwrap_err().contains("Unexplained raw internal ID"));
+        assert!(hive.tool_inner("ask_owner", &json!({"task":t_lay,"question":"Should we apply R42 globally?","grounded_in":"checked rules","options":[{"label":"Yes","recommended":true}]}), aid, root).unwrap_err().contains("Unexplained raw internal ID"));
         // 2. Mechanical bug-class gate rejects trivial/incomplete bug_class, accepts complete one, and surfaces on spawn_subagent + start_tasks.
         hive.with_evidence_mut(aid, |ev| { ev.edited = true; ev.ever_edited = true; });
         assert!(hive.tool_inner("end_tasks", &json!({"task":t_fix,"done":true,"outcome":"Root cause: stale polling response race overwrote state; guarded with monotonic seq.","bug_class":{"title":"Stale poll","invariant":"short"}}), aid, root).unwrap_err().contains("invariant"));
@@ -515,7 +515,7 @@ mod tests {
         assert!(sub_req_txt.contains("Inherited bug-class invariants") && sub_req_txt.contains("Monotonic poll sequence invariant"));
         // 3. Structured non-blocking follow_up on end_tasks(done=true), buried decision prose gate, and widened ask_owner schema.
         assert!(hive.tool_inner("end_tasks", &json!({"task":t_lay,"done":true,"outcome":"Audited both layouts. Which layout do you prefer?\n- Option A: Compact\n- Option B: Detailed"}), aid, root).unwrap_err().contains("Buried prose decision fork"));
-        assert!(hive.tool_inner("end_tasks", &json!({"task":t_lay,"done":true,"outcome":"Audited both layouts; see #4308 and M35."}), aid, root).unwrap_err().contains("Unexplained raw internal ID"));
+        assert!(hive.tool_inner("end_tasks", &json!({"task":t_lay,"done":true,"outcome":"Audited both layouts; see #1234 and M35."}), aid, root).unwrap_err().contains("Unexplained raw internal ID"));
         let fu_res: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_lay,"done":true,"outcome":"Audited compact vs detailed task headers across desktop and web; compact reduces vertical overflow by 40%, no further action needed until you pick a preference.","follow_up":{"question":"Which layout density should be default?","options":[{"label":"Compact (Recommended)","recommended":true},{"label":"Detailed"}]}}), aid, root).unwrap())).unwrap();
         assert_eq!((s(&fu_res["updated"][0]["status"]).as_str(), fu_res["updated"][0]["follow_up"]["non_blocking"].as_bool()), ("done", Some(true)));
         let cl = ops::open_clarify_for(&hive, t_lay);
@@ -530,7 +530,7 @@ mod tests {
         hive.db.run("update agents set task_id=? where id=?", args!(sub2_t, sub2_a));
         hive.with_evidence_mut(aid, |ev| { ev.edited = false; ev.ever_edited = false; });
         assert!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Delegated deploy check cleanly.","reply":""})).is_ok());
-        assert_eq!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Delegated deploy check cleanly.","reply":"Waiting on #4469"})).unwrap_err().0, "raw internal id");
+        assert_eq!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Delegated deploy check cleanly.","reply":"Waiting on #1234"})).unwrap_err().0, "raw internal id");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

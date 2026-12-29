@@ -61,8 +61,8 @@ export interface ReleasesEnv {
   GITHUB_WEBHOOK_SECRET?: string;
   GITHUB_TOKEN?: string;
   GITHUB_REPO?: string;
-  FOCUS_FORTRESS_WEBHOOK_URL?: string;
-  FOCUS_FORTRESS_TOKEN?: string;
+  IOS_OTA_WEBHOOK_URL?: string;
+  IOS_OTA_WEBHOOK_TOKEN?: string;
   JOB_LEASE_MS?: string | number;
 }
 

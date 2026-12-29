@@ -1,4 +1,4 @@
-//! Deterministic server-side registry & auto-close for agent-opened browser tabs (#4189, #4717).
+//! Deterministic server-side registry & auto-close for agent-opened browser tabs.
 
 use super::{node_online, Hive};
 use crate::{args, db::now};
@@ -15,7 +15,7 @@ pub(crate) struct TrackedAgentTab {
     pub opened_at: i64,
 }
 
-/// Normalizes a browser URL for deterministic deduplication across `browser_open` calls (#4238):
+/// Normalizes a browser URL for deterministic deduplication across `browser_open` calls:
 /// lowercases scheme+host, strips default `:80`/`:443` ports, strips trailing path slash (except `/`),
 /// preserves query strings, and keeps hash fragments only for SPA routes (`#/` or `#!`).
 pub(crate) fn normalize_browser_url(raw: &str) -> String {
@@ -39,7 +39,7 @@ pub(crate) fn normalize_browser_url(raw: &str) -> String {
 }
 
 impl Hive {
-    /// Hydrates tracked browser tabs from SQLite on server startup (#4717).
+    /// Hydrates tracked browser tabs from SQLite on server startup.
     pub(crate) fn hydrate_agent_tabs(&self) {
         let rows = self.db.all("select task_id, node_id, tab_id, url, keep_open, opened_at from agent_tabs order by opened_at asc", &[]);
         let mut map = self.agent_tabs.lock().unwrap();
@@ -115,7 +115,7 @@ impl Hive {
         self.persist_agent_tab(task_id, &stored);
     }
 
-    /// Finds an already-tracked live `[Hive agent]` tab on `node_id` matching the normalized `url` (#4238).
+    /// Finds an already-tracked live `[Hive agent]` tab on `node_id` matching the normalized `url`.
     pub(crate) fn find_reusable_agent_tab_for_url(&self, node_id: &str, url: &str) -> Option<i64> {
         let want = normalize_browser_url(url);
         if want.is_empty() { return None; }
@@ -159,7 +159,7 @@ impl Hive {
     }
 
     /// Closes tracked tabs for `task` with `res["error"]` inspection, `{task_id, url}` fallback for
-    /// Safari renumbered IDs, and offline deferral keeping SQLite rows pending-reap (#4717).
+    /// Safari renumbered IDs, and offline deferral keeping SQLite rows pending-reap.
     pub(crate) fn close_agent_tabs_for_task(self: &Arc<Self>, task: i64, reason: &str) -> usize {
         if task <= 0 { return 0; }
         let drop_keep_open = matches!(reason, "finish_done" | "end_tasks" | "drop_task" | "drop_sibling" | "scheduler_sweep" | "turn_release");

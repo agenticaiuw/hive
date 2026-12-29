@@ -290,7 +290,7 @@ fn commit_exists_in(dir: &Path, sha: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Creates a clean isolated checkout in `/tmp` WITHOUT using `git worktree` (R289).
+/// Creates a clean isolated checkout in `/tmp` via a shared clone (without git worktrees).
 fn clone_isolated_commit(
     repo_dir: &Path,
     stage_dir: &Path,
@@ -529,7 +529,7 @@ fn execute_mac_job(
     phase: &Arc<Mutex<String>>,
     log_buf: &Arc<Mutex<String>>,
 ) -> Result<(String, Vec<String>), String> {
-    // Share warm Cargo target dir and Xcode DerivedData on disk (never touching /Applications/Hive.app per R299).
+    // Share warm Cargo target dir and Xcode DerivedData on disk without modifying /Applications/Hive.app.
     let target_dir = std::env::var("HIVE_CI_CARGO_TARGET_DIR")
         .unwrap_or_else(|_| cfg.repo_dir.join("target").to_string_lossy().to_string());
     let _ = fs::create_dir_all(&target_dir);

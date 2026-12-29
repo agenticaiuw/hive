@@ -175,6 +175,7 @@ pub struct RuleRationale<'a> {
     pub source_url: &'a str,
     pub source_quote: &'a str,
     pub enforce_provenance: bool,
+    pub allow_downgrade: bool,
 }
 
 fn collect_owner_prompt_corpus(hive: &Hive, task_id: i64, replaces: i64, include_global: bool) -> Vec<String> {
@@ -342,7 +343,7 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
     }
     let active_conflict = check_rule_reversal_conflict(hive, &scope, text, replaces, meta.synthesis_note)?;
     let mode = hive_protocol::rules::infer_enforcement_mode(text, "");
-    let (v_kind, v_cfg) = hive_protocol::rules::verifiers::compile_verifier_for_rule(text)
+    let (mut v_kind, mut v_cfg) = hive_protocol::rules::verifiers::compile_verifier_for_rule(text)
         .map(|(k, c)| (k.to_string(), c.to_string()))
         .unwrap_or_default();
     let eff_rat = {
@@ -359,9 +360,10 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
         for row in hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
             if is_duplicate_rule(&s(&row["text"]), text) {
                 let id = row["id"].as_i64().unwrap_or(0);
+                let allow_dg = i64::from(meta.allow_downgrade);
                 hive.db.run(
-                    "update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, origin_task_id=case when coalesce(origin_task_id,0)=0 and ?>0 then ? else origin_task_id end, namespace=case when ?!='' then ? else namespace end, source_kind=case when ?!='' then ? else source_kind end, source_url=case when ?!='' then ? else source_url end, source_quote=?, at=? where id=?",
-                    args!(text, quote, mode, v_kind, v_cfg, eff_rat, eff_rat, fm, fm, tr, tr, meta.origin_task_id, meta.origin_task_id, namespace, namespace, prov.source_kind, prov.source_kind, prov.source_url, prov.source_url, prov.source_quote, now(), id),
+                    "update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=case when ?!='' or ?=1 then ? else verifier_kind end, verifier_config=case when ?!='' or ?=1 then ? else verifier_config end, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, origin_task_id=case when coalesce(origin_task_id,0)=0 and ?>0 then ? else origin_task_id end, namespace=case when ?!='' then ? else namespace end, source_kind=case when ?!='' then ? else source_kind end, source_url=case when ?!='' then ? else source_url end, source_quote=?, at=? where id=?",
+                    args!(text, quote, mode, v_kind, allow_dg, v_kind, v_kind, allow_dg, v_cfg, eff_rat, eff_rat, fm, fm, tr, tr, meta.origin_task_id, meta.origin_task_id, namespace, namespace, prov.source_kind, prov.source_kind, prov.source_url, prov.source_url, prov.source_quote, now(), id),
                 );
                 if let Some(rr) = hive.db.get("select * from rules where id=?", args!(id)) {
                     crate::db::embeddings::index_rule_row(&hive.db, &rr);
@@ -370,12 +372,6 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
             }
         }
     }
-    let ts = now();
-    let rid = hive.db.run(
-        "insert into rules(text, quote, scope, enforcement_mode, verifier_kind, verifier_config, rationale, origin_task_id, failure_mode, tradeoff, namespace, source_kind, source_url, source_quote, at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        args!(text, quote, scope, mode, v_kind, v_cfg, eff_rat, meta.origin_task_id, fm, tr, namespace, prov.source_kind, prov.source_url, prov.source_quote, ts),
-    );
-    if rid <= 0 { return Err("Hive could not save this rule.".into()); }
     let supersede_target = if replaces > 0 && hive.db.get("select 1 from rules where id=?", args!(replaces)).is_some() {
         Some(replaces)
     } else if !meta.synthesis_note.trim().is_empty() {
@@ -383,6 +379,36 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
     } else {
         None
     };
+    let (mut inherited_check_cmd, mut inherited_when_json) = (String::new(), String::new());
+    if !meta.allow_downgrade {
+        if let Some(old_id) = supersede_target {
+            if let Some(old_row) = hive.db.get(
+                "select coalesce(check_cmd,'') as check_cmd, coalesce(verifier_kind,'') as verifier_kind, coalesce(verifier_config,'') as verifier_config, coalesce(when_json,'') as when_json from rules where id=? and active=1",
+                args!(old_id),
+            ) {
+                let (old_cmd, old_vk, old_vc, old_wj) = (
+                    s(&old_row["check_cmd"]),
+                    s(&old_row["verifier_kind"]),
+                    s(&old_row["verifier_config"]),
+                    s(&old_row["when_json"]),
+                );
+                if !old_cmd.trim().is_empty() || !old_vk.trim().is_empty() {
+                    if !old_cmd.trim().is_empty() { inherited_check_cmd = old_cmd; }
+                    if v_kind.trim().is_empty() && !old_vk.trim().is_empty() {
+                        v_kind = old_vk;
+                        v_cfg = old_vc;
+                    }
+                    if !old_wj.trim().is_empty() { inherited_when_json = old_wj; }
+                }
+            }
+        }
+    }
+    let ts = now();
+    let rid = hive.db.run(
+        "insert into rules(text, quote, scope, check_cmd, when_json, enforcement_mode, verifier_kind, verifier_config, rationale, origin_task_id, failure_mode, tradeoff, namespace, source_kind, source_url, source_quote, at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        args!(text, quote, scope, inherited_check_cmd, inherited_when_json, mode, v_kind, v_cfg, eff_rat, meta.origin_task_id, fm, tr, namespace, prov.source_kind, prov.source_url, prov.source_quote, ts),
+    );
+    if rid <= 0 { return Err("Hive could not save this rule.".into()); }
     if let Some(old_id) = supersede_target.filter(|&n| n > 0 && n != rid) {
         hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(ts, rid, old_id));
         if let Some(old_row) = hive.db.get("select * from rules where id=?", args!(old_id)) {

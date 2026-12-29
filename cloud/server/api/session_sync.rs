@@ -712,8 +712,8 @@ mod tests {
         let (hive, tok, dir) = mk("fence");
         let sid = "6cc30e38-fd29-4164-bb87-1ae6f2d4161c";
         let ext_agent = format!("antigravity:{sid}");
-        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,?,?,?,'external','')", args!(now(), "mac", &ext_agent, "use vector deformer cuz you said it's much better", json!({"folder": dir.to_string_lossy(), "project": "sinosphere-sans"}).to_string()));
-        let t1 = hive.add_task(rid, &json!({"title":"Vector deformer","quote":"use vector deformer cuz you said it's much better","mode":"external","agent":&ext_agent,"project":"sinosphere-sans"}));
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,?,?,?,'external','')", args!(now(), "mac", &ext_agent, "use vector deformer cuz you said it's much better", json!({"folder": dir.to_string_lossy(), "project": "demo-app"}).to_string()));
+        let t1 = hive.add_task(rid, &json!({"title":"Vector deformer","quote":"use vector deformer cuz you said it's much better","mode":"external","agent":&ext_agent,"project":"demo-app"}));
         let aid = hive.db.get("select agent_id from tasks where id=?", args!(t1)).unwrap()["agent_id"].as_i64().unwrap();
         let _ = call(&hive, &tok, "GET", "/api/inbox", &[("session", sid), ("runtime", sid), ("primary", "1"), ("kind", "desktop")], None);
         assert!(hive.active_coordinator(aid).is_some());
@@ -730,8 +730,8 @@ mod tests {
         let before_count = hive.db.get("select count(*) as n from tasks where agent_id=?", args!(aid)).unwrap()["n"].as_i64().unwrap();
 
         // Stale external runner calls targeting this session/task must ALL be fenced (409) BEFORE mutating DB or evidence!
-        let (s_req, r_req) = call(&hive, &tok, "POST", "/api/requests", &[], Some(json!({"text":"how can i test this out?","node":"mac","agent":&ext_agent,"context":{"project":"sinosphere-sans"}})));
-        let (s_add, r_add) = call(&hive, &tok, "POST", "/api/tasks", &[], Some(json!({"title":"Explain testing","quote":"how can i test this out?","mode":"external","agent":&ext_agent,"project":"sinosphere-sans"})));
+        let (s_req, r_req) = call(&hive, &tok, "POST", "/api/requests", &[], Some(json!({"text":"how can i test this out?","node":"mac","agent":&ext_agent,"context":{"project":"demo-app"}})));
+        let (s_add, r_add) = call(&hive, &tok, "POST", "/api/tasks", &[], Some(json!({"title":"Explain testing","quote":"how can i test this out?","mode":"external","agent":&ext_agent,"project":"demo-app"})));
         let (s_end, r_end) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/end"), &[], Some(json!({"done":true,"outcome":"Stale external finish"})));
         let (s_prg, r_prg) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/progress"), &[], Some(json!({"who":"agent","text":"Stale progress"})));
         let (s_st, r_st) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/start"), &[], Some(json!({})));

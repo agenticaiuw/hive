@@ -277,10 +277,10 @@ pub fn rule_category(r: &Value, low: &str) -> &'static str {
     let ns = provenance::rule_namespace(r);
     if ns == "design" || ns.starts_with("design/") { return "ui"; }
     if !r["scope"].as_str().unwrap_or("").trim().is_empty() { return ""; }
-    if ["dark-mode", "hig", "ellips", "overflow", "three-dot", "dropdown", "popover", "scrim", "backdrop", "middle-dot", "keyboard shortcut", "viewport", "subtractive", "filler subtitles", "master-detail", "pointing-hand", "cursor: pointer", "pill/badge"].iter().any(|k| low.contains(k)) { return "ui"; }
-    if ["mac computer control", "virtual display", "codex computer use"].iter().any(|k| low.contains(k)) { return "mac_control"; }
-    if ["beat-synced", "demo video", "swoosh", "beat 1", "downbeat"].iter().any(|k| low.contains(k)) { return "video"; }
-    if ["apple calendar", "apple reminder", "outbound email", "newsletter", "6-digit otp", "compose or rewrite", "never compose", "leave all wording", "ghostwrit", "on my behalf", "behalf"].iter().any(|k| low.contains(k)) { return "comms"; }
+    if ["dark-mode", "hig", "ellips", "overflow", "dropdown", "popover", "scrim", "backdrop", "keyboard shortcut", "viewport", "master-detail", "pointing-hand", "cursor: pointer", "pill/badge"].iter().any(|k| low.contains(k)) { return "ui"; }
+    if ["mac computer control", "virtual display", "desktop control"].iter().any(|k| low.contains(k)) { return "mac_control"; }
+    if ["video edit", "video export", "video render", "video clip", "ffmpeg", "framerate", "keyframe", "motion graphics", "audio sync", "timeline cut"].iter().any(|k| low.contains(k)) { return "video"; }
+    if ["outbound email", "newsletter", "calendar", "reminder", "compose or rewrite", "never compose", "on my behalf", "behalf", "email or message", "announcement"].iter().any(|k| low.contains(k)) { return "comms"; }
     ""
 }
 pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low: &str, tool_name: &str) -> bool {
@@ -290,9 +290,9 @@ pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low
     let tl = tool_name.to_ascii_lowercase();
     match cat {
         "ui" => (prompt_low.is_empty() && tool_name.is_empty() && !target_path.trim().is_empty() && !has_ext) || is_ui_file(target_path) || tl == "ui" || ["ui", "ux", "html", "css", "dashboard", "workspace", "layout", "page", "modal", "popover", "button", "sidebar", "design", "screen", "frontend", "view", "swift", "widget", "theme", "visual", "render", "website", ".org", ".com"].iter().any(|k| prompt_low.contains(k)),
-        "mac_control" => tl.starts_with("mac_") || tl == "device" || ["mac", "computer control", "screen", "virtual display", "codex", "desktop", "window", "click", "keyboard"].iter().any(|k| prompt_low.contains(k)),
-        "video" => [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wav", ".mp3", ".aac", ".flac"].iter().any(|e| target_path.to_ascii_lowercase().ends_with(e)) || ["video", "demo", "beat", "swoosh", "downbeat", "audio", "music", "ffmpeg", "ffprobe", "codec", "player", "framerate", "keyframe", "timeline", "clip"].iter().any(|k| prompt_low.contains(k)),
-        "comms" => tl.contains("email") || tl == "mac_apple" || ["email", "mail", "message", "announcement", "newsletter", "calendar", "reminder", "discord", "send", "reply", "otp", "post", "threads", "tweet", "social", "publish", "draft", "copy", "write", "outreach", "share", "viral", "launch", "caption", "bio", "reddit", "linkedin", "instagram", "slack", "line", "wechat", "x.com", "ghostwrit"].iter().any(|k| prompt_low.contains(k)),
+        "mac_control" => tl.starts_with("mac_") || tl == "device" || ["mac", "computer control", "screen", "virtual display", "desktop", "window", "click", "keyboard"].iter().any(|k| prompt_low.contains(k)),
+        "video" => [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wav", ".mp3", ".aac", ".flac"].iter().any(|e| target_path.to_ascii_lowercase().ends_with(e)) || ["video", "audio", "music", "ffmpeg", "ffprobe", "codec", "player", "framerate", "keyframe", "timeline", "clip", "render"].iter().any(|k| prompt_low.contains(k)),
+        "comms" => tl.contains("email") || tl == "mac_apple" || ["email", "mail", "message", "announcement", "newsletter", "calendar", "reminder", "discord", "send", "reply", "otp", "post", "threads", "tweet", "social", "publish", "draft", "copy", "write", "outreach", "share", "viral", "launch", "caption", "bio", "reddit", "linkedin", "instagram", "slack", "line", "wechat", "x.com"].iter().any(|k| prompt_low.contains(k)),
         _ => true,
     }
 }
@@ -333,13 +333,17 @@ fn standing_prose(r: &Value) -> bool {
         && r["noisy"] != true && !is_jit_rule(r)
 }
 
+fn is_neg_guardrail_low(low: &str) -> bool {
+    !low.is_empty() && (low.split(|c: char| !c.is_ascii_alphabetic() && c != '\'').any(|w| matches!(w.trim_matches('\''), "never" | "don't" | "cannot" | "can't" | "strictly") || w.starts_with("forbid") || w.starts_with("prohibit"))
+        || low.contains("do not ") || low.contains("must not ") || low.contains("only send ") || low.contains("without explicit") || low.contains("always confirm") || low.contains("always clearly attribute") || low.contains("must dismiss") || low.contains("must close") || low.contains("protect other users"))
+}
+
 pub fn infer_enforcement_mode(text: &str, raw_mode: &str) -> &'static str {
-    if matches!(raw_mode.trim(), "negative_guardrail" | "active_guidance") {
-        return if raw_mode.trim() == "negative_guardrail" { "negative_guardrail" } else { "active_guidance" };
+    match raw_mode.trim() {
+        "negative_guardrail" => "negative_guardrail",
+        "active_guidance" => "active_guidance",
+        _ => if is_neg_guardrail_low(&text.trim().to_ascii_lowercase()) { "negative_guardrail" } else { "active_guidance" },
     }
-    let low = text.trim().to_ascii_lowercase();
-    const PHRASES: &[&str] = &["never ", "do not ", "don't ", "must not ", "must never ", "cannot ", "can't ", "without explicit", "always confirm", "only send ", "leave all wording", "not a single sentence", "strictly ", "forbid", "prohibit", "always clearly attribute", "must dismiss", "must close", "protect other users"];
-    if !low.is_empty() && PHRASES.iter().any(|p| low.contains(p)) { "negative_guardrail" } else { "active_guidance" }
 }
 pub fn is_negative_guardrail(r: &Value) -> bool {
     infer_enforcement_mode(r["text"].as_str().unwrap_or(""), r["enforcement_mode"].as_str().unwrap_or("")) == "negative_guardrail"
@@ -374,11 +378,7 @@ pub fn workspace_pins<'a>(rows: &'a [Value], target_path: &str, event: &str, pro
 }
 
 pub(super) fn consequence_weight_low(low: &str, raw_mode: &str) -> f64 {
-    let is_neg = match raw_mode.trim() {
-        "negative_guardrail" => true,
-        "active_guidance" => false,
-        _ => !low.is_empty() && ["never ", "do not ", "don't ", "must not ", "must never ", "cannot ", "can't ", "without explicit", "always confirm", "only send ", "leave all wording", "not a single sentence", "strictly ", "forbid", "prohibit", "always clearly attribute", "must dismiss", "must close", "protect other users"].iter().any(|p| low.contains(p)),
-    };
+    let is_neg = match raw_mode.trim() { "negative_guardrail" => true, "active_guidance" => false, _ => is_neg_guardrail_low(low) };
     let extra = if ["approval", "confirm", "never send", "never publish", "never write", "never compose", "delete", "privacy", "restart"].iter().any(|k| low.contains(k)) { 0.55 } else { 0.0 };
     (if is_neg { 1.45 } else { 0.45 }) + extra
 }
@@ -456,7 +456,7 @@ mod jit_regression_tests {
     fn browser_tool_glob_and_video_category_fire_in_jit_matching() {
         let rows = vec![
             json!({"id": 310, "scope": "", "text": "Use real Safari/Chrome session first", "when_json": r#"{"tool_glob":"*browser*"}"#}),
-            json!({"id": 311, "scope": "", "text": "Keep beat-synced demo video cuts aligned to beat 1"}),
+            json!({"id": 311, "scope": "", "text": "Keep video edits aligned to audio sync markers and verify keyframe cuts"}),
             json!({"id": 312, "scope": "", "text": "Inspect rendered frames before shipping video exports", "when_json": r#"{"category":"video"}"#}),
         ];
         let ids = |p: &str, t: &str, c: &str| match_jit_rules(&rows, p, t, c, "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>();

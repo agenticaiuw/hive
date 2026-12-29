@@ -780,7 +780,7 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
         let t = hive.add_task(0, &json!({"title":format!("R{i}"),"mode":"external","agent":format!("antigravity:cl-r{i}")}));
         call_j("POST", &format!("/api/tasks/{t}/end"), &[], json!({"done":false,"why":"Q","need":"Pick","options":[{"label":"X"},{"label":"Y"}]}));
         match m { "msg" => { call_j("POST", &format!("/api/tasks/{t}/message"), &[], json!({"text":"X"})); } "prog_res" => { call_j("POST", &format!("/api/tasks/{t}/progress"), &[], json!({"resume":true,"text":"Go"})); } "prog_own" => { call_j("POST", &format!("/api/tasks/{t}/progress"), &[], json!({"who":"owner","text":"Ok"})); } _ => { call_j("POST", &format!("/api/tasks/{t}/drop"), &[], Value::Null); } }
-        assert_eq!(hive.db.get("select status from objects where kind='clarification_trajectory' and scope=?", args!(format!("task:{t}"))).unwrap()["status"], "resolved", "unresolved on {m}");
+        assert_eq!(hive.db.get("select status from objects where kind='clarification_trajectory' and scope=?", args!(format!("task:{t}"))).unwrap()["status"], if m == "msg" { "open" } else { "resolved" }, "unexpected status on {m}");
     }
     let child_rule = ops::add_rule(&hive, "Tightened rule inheriting usage lineage", "owner", "").unwrap();
     hive.db.run("update rules set active=0, superseded_by=? where id=?", args!(child_rule, trule));
@@ -821,7 +821,7 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
     git(&["init", "-q"]);
     let tag_prefix = concat!("@hive-rule", ":");
-    std::fs::write(repo.join("src/main.rs"), format!("// {tag_prefix}R1 keep\n// {tag_prefix}R999 missing\nfn main() {{}}\n")).unwrap();
+    std::fs::write(repo.join("src/main.rs"), format!("// {tag_prefix}R1 keep\n// {tag_prefix}R99 missing\nfn main() {{}}\n")).unwrap();
     std::fs::write(repo.join("README.md"), "# Demo\nTODO: clean me\n").unwrap();
     git(&["add", "."]);
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
@@ -829,7 +829,7 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     let rid = ops::add_rule(&hive, "Keep main lean", "lean", "").unwrap();
     let dead_rid = ops::add_rule(&hive, "Retired rule", "retired", "").unwrap();
     ops::delete_rule(&hive, Actor::owner(), dead_rid).unwrap();
-    std::fs::write(repo.join("src/main.rs"), format!("// {tag_prefix}R{rid} keep\n// {tag_prefix}R{dead_rid} inactive\n// {tag_prefix}R999 missing\nfn main() {{}}\n")).unwrap();
+    std::fs::write(repo.join("src/main.rs"), format!("// {tag_prefix}R{rid} keep\n// {tag_prefix}R{dead_rid} inactive\n// {tag_prefix}R99 missing\nfn main() {{}}\n")).unwrap();
     git(&["add", "src/main.rs"]);
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "tags"]);
     ops::set_rule_meta(&hive, rid, "", &json!({"path_glob":"src/*.rs"}));
@@ -874,7 +874,7 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert_eq!((au_st, au_v["ok"].clone()), (200, json!(true)));
     let findings = au_v["findings"].as_array().unwrap();
     assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == dead_rid && f["reason"] == "inactive rule" && f["line"] == 2), "got: {findings:?}");
-    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == 999 && f["reason"] == "missing rule" && f["line"] == 3), "got: {findings:?}");
+    assert!(findings.iter().any(|f| f["kind"] == "orphan_rule_tag" && f["rule_id"] == 99 && f["reason"] == "missing rule" && f["line"] == 3), "got: {findings:?}");
     assert!(findings.iter().any(|f| f["kind"] == "stale_todo"));
     let saved = ops::list_objects(&hive, "intent_audit", "", "", "", 10);
     assert_eq!(saved.len(), 1);
@@ -1170,7 +1170,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
         assert!(crate::db::builtin_apps::download_addon_bundle(&json!({"url": format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit"), "sha256": bsha}), "").is_err());
         srv.join().unwrap();
     }
-    // 9-11. Built-in Kokoro TTS settings, native Index My Life config, mark-all-read, external-checklist device propagation (#3741), and slim /api/state.
+    // 9-11. Built-in Kokoro TTS settings, native Index My Life config, mark-all-read, external-checklist device propagation, and slim /api/state.
     assert!(call("GET", "/api/tts/status", &[], b"").status == 200 && call_j("POST", "/api/tts/settings", &[], br#"{"speed":1.15,"voice_id":2}"#)["settings"]["speed"] == 1.15 && call_j("GET", "/api/tts/unread", &[], b"")["items"].is_array() && call_j("GET", "/api/apps", &[], b"").as_array().unwrap().iter().all(|a| a["slug"] != "kokoro-tts") && call_j("GET", "/api/accounts", &[], b"")["health"].is_object());
     let k_inst = call_j("POST", "/api/addons/install", &[], br#"{"slug":"kokoro-tts"}"#);
     assert_eq!((k_inst["app"]["slug"].as_str(), k_inst["app"]["kind"].as_str(), call_j("GET", "/api/tts/status", &[], b"")["settings"]["speed"].as_f64()), (Some("kokoro-tts"), Some("system"), Some(1.15)));

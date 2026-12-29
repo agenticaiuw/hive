@@ -704,21 +704,21 @@ mod tests {
 
         // 2. Contrastive influences unify rules, memories, Chat (`items`), Usage Inspector (`influences`), and KB cards
         let rid = ops::add_rule(&hive, "Use dark mode only", "dark mode only", "").unwrap();
-        let _ = crate::memory::save_profile(&hive.db, "food.dinner", "Prefers Panera").unwrap();
+        let _ = crate::memory::save_profile(&hive.db, "food.dinner", "Prefers local noodle bar").unwrap();
         let mid = hive.db.get("select id from memory where key='food.dinner'", &[]).unwrap()["id"].as_i64().unwrap();
         let aid = hive.db.run("insert into agents(name,role,kind,status,updated) values('antigravity:s1','external','antigravity','working',?)", args!(now()));
         let tid = hive.db.run("insert into tasks(title,quote,status,agent_id,view_html,view_rev,why,need,at,updated) values('Podcast','Podcast','needs',?,?,1,'Need email','Pick email',?,?)", args!(aid, "<canvas></canvas><button onclick=\"hive.action({kind:'clarify',choice:'team'})\">Team</button>", now(), now()));
         let rec = record_influences(&hive, aid, tid, "end_task", &[
             json!({"kind":"rule","id":rid,"default_action":"Used light card","changed_to":"Kept pure dark #14110F"}),
-            json!({"kind":"memory","id":mid,"default_action":"Random dinner","changed_to":"Panera Rapid Pick-Up"}),
+            json!({"kind":"memory","id":mid,"default_action":"Random dinner","changed_to":"Noodle Bar Takeout"}),
         ]);
         assert_eq!(rec["recorded"].as_i64(), Some(2));
         let row = hive.db.get("select text from log where task_id=? and who='influence' order by id desc limit 1", args!(tid)).unwrap();
         let parsed: Value = serde_json::from_str(&s(&row["text"])).unwrap();
         assert_eq!((parsed["items"].as_array().unwrap().len(), parsed["influences"].as_array().unwrap().len()), (2, 2));
         assert_eq!(s(&ops::telemetry_usage(&hive, "rule", rid)["events"][0]["changed_to"]), "Kept pure dark #14110F");
-        assert_eq!(s(&ops::telemetry_usage(&hive, "memory", mid)["events"][0]["changed_to"]), "Panera Rapid Pick-Up");
-        assert_eq!(s(&memory_influences_map(&hive)[&mid][0]["changed_to"]), "Panera Rapid Pick-Up");
+        assert_eq!(s(&ops::telemetry_usage(&hive, "memory", mid)["events"][0]["changed_to"]), "Noodle Bar Takeout");
+        assert_eq!(s(&memory_influences_map(&hive)[&mid][0]["changed_to"]), "Noodle Bar Takeout");
 
         // 3. Per-task clarification isolation (never leak or unlock sibling needs tasks) + custom clarify skip + no duplicate owner note
         let sib = hive.db.run("insert into tasks(title,quote,status,agent_id,why,need,at,updated) values('Sibling','Sibling','needs',?,'Need choice','Pick option',?,?)", args!(aid, now(), now()));
@@ -827,7 +827,7 @@ mod tests {
         let r2_after_fu = hive.db.get("select status, why, need from tasks where id=?", args!(t2)).unwrap();
         let r4_after_fu = hive.db.get("select status, why, need from tasks where id=?", args!(t4)).unwrap();
         assert_eq!((s(&r2_after_fu["status"]).as_str(), s(&r2_after_fu["why"]).as_str(), s(&r2_after_fu["need"]).as_str(), ops::open_clarify_for(&hive, t2)["options"].as_array().map(Vec::len)), ("needs", "Need path 2", "Pick route 2?", Some(2)));
-        assert_eq!((s(&r4_after_fu["status"]).as_str(), r4_after_fu["why"].is_null(), r4_after_fu["need"].is_null(), ops::open_clarify_for(&hive, t4).is_null()), ("working", true, true, true));
+        assert_eq!((s(&r4_after_fu["status"]).as_str(), r4_after_fu["why"].is_null(), r4_after_fu["need"].is_null(), ops::open_clarify_for(&hive, t4).is_null()), ("working", true, true, false));
         assert!(hive.db.get("select to_task, text from messages where to_agent=? and kind='inbox' order by id desc limit 1", args!(ext_aid)).is_some_and(|m| m["to_task"].as_i64() == Some(t4) && s(&m["text"]).contains(&format!("task #{t4}"))));
 
         // 3. Internal worker: answering checklist C1 leaves BOTH sibling checklist C2 AND waiting root_tid intact in needs.

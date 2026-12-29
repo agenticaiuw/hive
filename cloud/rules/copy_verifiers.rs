@@ -6,7 +6,7 @@
 use super::verifiers::strip_markdown_code;
 
 /// Strips markdown link destinations `[label](url)` -> `label` and bare URLs so visible-text verifiers
-/// inspect only human-visible prose (allowing `[Wave 3B](hive://task/4308)` while still catching `[#4308](hive://task/4308)`).
+/// inspect only human-visible prose (allowing `[Release checklist](hive://task/1234)` while still catching `[#1234](hive://task/1234)`).
 pub fn strip_markdown_link_urls(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -61,7 +61,7 @@ pub fn check_unexplained_internal_ids(text: &str) -> Option<String> {
     let b = vis.as_bytes();
     let prev_word = |pos: usize| -> String {
         let mut e = pos;
-        while e > 0 && matches!(b[e - 1], b' ' | b'\t' | b'-' | b'(' | b'[' | b'"' | b'\'') { e -= 1; }
+        while e > 0 && matches!(b[e - 1], b' ' | b'\t' | b'-' | b'(' | b'[' | b'"' | b'\'' | b':') { e -= 1; }
         let mut s = e;
         while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') { s -= 1; }
         vis[s..e].to_ascii_lowercase()
@@ -209,25 +209,25 @@ mod tests {
     #[test]
     fn unexplained_internal_ids_catches_raw_ids_and_allows_human_links_and_domain_numbers() {
         for bad in [
-            "Shipped fix for #4308 cleanly.",
+            "Shipped fix for #1234 cleanly.",
             "Enforced R123 across all workers.",
             "Updated based on M35 context.",
             "Applied [R4] and [M2] safely.",
             "Waiting on task #42 to complete.",
-            "See [#4469](hive://task/4469) for details.",
+            "See [#1234](hive://task/1234) for details.",
             "Closed (#88) after verifying tests.",
             "Follow rule R42 when replying.",
         ] {
             assert!(check_unexplained_internal_ids(bad).is_some(), "expected rejection for {bad:?}");
         }
         for ok in [
-            "Shipped [Wave 3B verifier upgrades](hive://task/4308) cleanly.",
+            "Shipped [Verifier upgrades](hive://task/1234) cleanly.",
             "Patched pronunciation audio synthesis for entry #42 and PR #19.",
             "Fixed issue #128 in the parser and verified on Apple M3 Pro.",
             "Stored artifacts in Cloudflare R2 bucket and tested DeepSeek R1.",
-            "Verified accent color: #5b9bf8 and background: #0e0f12.",
-            "Example code: `#4308` and `R123` and ```\nM35 #4469\n```.",
-            "Links: https://github.com/org/repo/issues/1234 and hive://task/4469.",
+            "Verified accent color: #3b82f6 and background: #111827.",
+            "Example code: `#1234` and `R123` and ```\nM35 #567\n```.",
+            "Links: https://github.com/org/repo/issues/1234 and hive://task/1234.",
         ] {
             assert!(check_unexplained_internal_ids(ok).is_none(), "false positive on {ok:?}: {:?}", check_unexplained_internal_ids(ok));
         }

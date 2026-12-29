@@ -364,8 +364,10 @@ impl Hive {
             }
             if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = self.check_deferred_work_tracked(agent, tid, &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, if !out_diff.trim().is_empty() { &out_diff } else { &controls_json }) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment_with_policy(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, if !out_diff.trim().is_empty() { &out_diff } else { &controls_json }, self.has_before_after_screenshot_rule(row)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = self.check_tangible_deliverable_gate(agent, tid, &s(&row["title"]), &s(&row["quote"]), &out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Err(err) = Self::check_population_coverage_gate(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, &out_diff) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Err(err) = Self::check_audit_recommendation_waiting_gate(&s(&row["title"]), &s(&row["quote"]), &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
         }
         self.precheck_bug_class_for_task_done(agent, caller_aid, tid, row, item, &out, preserve_existing)?;
         if preserve_existing {
@@ -787,6 +789,7 @@ impl Hive {
                     source_url: &su,
                     source_quote: &s(&r["source_quote"]),
                     enforce_provenance: true,
+                    allow_downgrade: r["allow_downgrade"] == true,
                 };
                 match ops::add_rule_in_folder_with_rationale(self, &txt, &qt, &sc, folder, r["owner_confirmed_global"] == true, r["replaces"].as_i64().unwrap_or(0), meta) {
                     Ok((rid, _, note)) => {
@@ -1222,5 +1225,117 @@ impl Hive {
         let ts = crate::db::now();
         self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'deliverable saved%' or lower(coalesce(progress,'')) like 'waiting%' then '[done]' else progress end, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=? where id=?", args!(ts, ts, ttid));
         true
+    }
+
+    pub(crate) fn has_before_after_screenshot_rule(&self, row: &Value) -> bool {
+        let ctx: Value = self.db.get("select context from requests where id=?", args!(row["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({}));
+        ops::rules_for(self, &self.task_kinds(row), &s(&ctx["site"]), &s(&ctx["app"]), &s(&ctx["folder"]), &s(&row["project"])).iter().any(|r| {
+            let (vk, low) = (s(&r["verifier_kind"]).to_ascii_lowercase(), s(&r["text"]).to_ascii_lowercase());
+            vk == "require_before_after_screenshots" || (low.contains("before") && low.contains("after") && (low.contains("screenshot") || low.contains("visual")))
+        })
+    }
+
+    pub(crate) fn check_population_coverage_gate(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Result<(), String> {
+        let task_low = format!("{title} {quote}").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        const POP_CUES: &[&str] = &["convert all", "backfill", "migrate all", "make rules deterministic", "make all rules", "across all pages", "across all projects", "across all files", "across all rules", "across all tasks", "across all sessions", "across all views", "across all repos", "sweep all", "purge all", "scrub all", "fix all ", "replace all ", "rename all ", "update all ", "audit all ", "every page", "every project", "every rule", "class-wide"];
+        if !POP_CUES.iter().any(|cue| task_low.contains(cue)) { return Ok(()); }
+        let low = format!("{outcome}\n{outcome_html}\n{outcome_diff}").to_ascii_lowercase();
+        let (bytes, mut ratios) = (low.as_bytes(), Vec::<(u64, u64)>::new());
+        for (i, &b) in bytes.iter().enumerate() {
+            if b != b'/' || i == 0 || i + 1 >= bytes.len() || !bytes[i - 1].is_ascii_digit() || !bytes[i + 1].is_ascii_digit() { continue; }
+            let (mut s0, mut e1) = (i, i + 1);
+            while s0 > 0 && bytes[s0 - 1].is_ascii_digit() { s0 -= 1; }
+            while e1 < bytes.len() && bytes[e1].is_ascii_digit() { e1 += 1; }
+            let ok = (s0 == 0 || matches!(bytes[s0 - 1], b' ' | b'\n' | b'\t' | b'(' | b'[' | b'*' | b'`' | b':' | b'=' | b'~')) && (e1 == bytes.len() || matches!(bytes[e1], b' ' | b'\n' | b'\t' | b')' | b']' | b',' | b'.' | b';' | b'%' | b'*' | b'`' | b'-' | b':'));
+            if ok { if let (Ok(n), Ok(m)) = (low[s0..i].parse::<u64>(), low[i + 1..e1].parse::<u64>()) { if m >= 1 && n <= m && m < 1900 { ratios.push((n, m)); } } }
+        }
+        let words: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        for w in words.windows(3) { if w[1] == "of" { if let (Ok(n), Ok(m)) = (w[0].parse::<u64>(), w[2].parse::<u64>()) { if m >= 1 && n <= m && m < 1_000_000 { ratios.push((n, m)); } } } }
+        for w in words.windows(4) { if w[1] == "out" && w[2] == "of" { if let (Ok(n), Ok(m)) = (w[0].parse::<u64>(), w[3].parse::<u64>()) { if m >= 1 && n <= m && m < 1_000_000 { ratios.push((n, m)); } } } }
+        let accounted = ["0 remaining", "zero remaining", "none remaining", "no remaining", "remaining: 0", "remaining 0", "hive://task/", "exempt", "not applicable", "already deterministic", "already covered", "already migrated", "already clean", "100%"].iter().any(|p| low.contains(p));
+        let large: Vec<(u64, u64)> = ratios.iter().copied().filter(|&(_, m)| m >= 5).collect();
+        if !large.is_empty() && !accounted && large.iter().all(|&(n, m)| n < m && n.saturating_mul(100) < m.saturating_mul(50)) {
+            let (n, m) = large[0];
+            return Err(format!("Population-coverage gate blocked sample closure ({n}/{m}): this task targets an entire class/population, so closing after {n} of {m} items is insufficient. Complete the full sweep or account for remaining items with concrete counts and tracked `hive://task/<id>` follow-ups before closing Done."));
+        }
+        let has_metric = !ratios.is_empty() || ["0 remaining", "zero remaining", "none remaining", "no remaining", "remaining: 0", "remaining = 0", "100%", "fixed in ", "fixed across ", "0 leaks", "0 violations", "0 failures", "0 untouched"].iter().any(|p| low.contains(p)) || words.windows(4).any(|win| !win[0].is_empty() && win[0].chars().all(|c| c.is_ascii_digit()) && win[1..].iter().any(|u| matches!(*u, "covered" | "converted" | "migrated" | "backfilled" | "fixed" | "updated" | "audited" | "checked" | "verified" | "scrubbed" | "purged" | "processed" | "remediated" | "total" | "rules" | "pages" | "projects" | "files" | "tasks" | "records" | "rows" | "entries" | "endpoints")));
+        if !has_metric { return Err("Population-coverage gate: this task targets a class/population, but the outcome lacks concrete quantitative coverage (e.g. `N/M` covered, `covered / total` numbers, `fixed in <commit/file>`, or `0 remaining`). Report exact population counts before closing Done.".into()); }
+        Ok(())
+    }
+
+    pub(crate) fn check_audit_recommendation_waiting_gate(title: &str, quote: &str, outcome: &str) -> Result<(), String> {
+        let task_low = format!("{title} {quote}").to_ascii_lowercase();
+        const AUDIT_CUES: &[&str] = &["audit", "research", "investigat", "review", "evaluat", "diagnos", "analyz", "analys", "assess", "recommend", "propos", "survey", "inspect", "discover", "report", "check why", "find why", "root cause", "triage", "compare", "benchmark"];
+        if !AUDIT_CUES.iter().any(|cue| task_low.contains(cue)) { return Ok(()); }
+        let out_low = outcome.to_ascii_lowercase();
+        if outcome.contains("hive://task/") || ["fixed in", "implemented in", "shipped in", "patched in", "resolved in", "no action required", "no follow-up needed", "no followup needed", "no follow up needed", "no further action", "no changes needed", "no action needed", "already fixed", "all fixed"].iter().any(|p| out_low.contains(p)) { return Ok(()); }
+        const SEC_HDRS: &[&str] = &["recommendations", "recommendation", "recommended fixes", "recommended changes", "recommended actions", "recommended next steps", "proposed fixes", "proposed changes", "proposed plan", "proposed next steps", "proposals", "next steps", "suggested fixes", "suggested changes", "suggested next steps", "action items", "follow-up actions", "followup actions", "follow up actions"];
+        let (mut in_fence, mut in_rec) = (false, false);
+        for line in outcome.lines() {
+            let t = line.trim();
+            if t.starts_with("```") { in_fence = !in_fence; continue; }
+            if in_fence { continue; }
+            let clean = t.trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '>' | ' ' | '\t')).trim_end_matches(|c: char| matches!(c, '*' | '_' | ':' | ' ' | '\t')).to_ascii_lowercase();
+            let hdr_like = t.starts_with('#') || t.starts_with("**") || t.ends_with(':') || (t.starts_with("__") && t.ends_with("__"));
+            if hdr_like && SEC_HDRS.iter().any(|h| clean == *h || clean.starts_with(&format!("{h} "))) { in_rec = true; continue; }
+            if in_rec {
+                if t.starts_with('#') { in_rec = false; continue; }
+                let low_l = t.trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' ' | '\t' | '0'..='9' | '.' | ')')).to_ascii_lowercase();
+                if !low_l.is_empty() && !matches!(low_l.as_str(), "none" | "none." | "n/a" | "n/a." | "nothing" | "nothing.") {
+                    return Err("Audit/recommendation gate: outcome contains a Recommendations / Proposed fixes / Next steps section proposing unimplemented work without tracked execution tasks. Either pause in Waiting on you (`end_tasks(..., done=false, why=..., need=..., options=[...])` or `ask_owner`) so the owner can choose what to execute, link tracked execution tasks (`hive://task/<id>`) created via `add_tasks`, or explicitly state `fixed in ...` / `no action required` if no work remains.".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod completion_gate_tests {
+    use super::*;
+    #[test]
+    fn population_audit_and_before_after_gates_enforce_policy() {
+        assert!(Hive::check_population_coverage_gate("Convert all prose rules to deterministic verifiers", "make rules deterministic", "Converted 3/259 rules as a sample.", "", "").unwrap_err().contains("sample closure (3/259)"));
+        assert!(Hive::check_population_coverage_gate("Backfill metadata across all projects", "backfill all projects", "Updated the migration helper.", "", "").unwrap_err().contains("concrete quantitative coverage"));
+        assert!(Hive::check_population_coverage_gate("Convert all prose rules to deterministic verifiers", "make rules deterministic", "Converted 259/259 rules (0 remaining).", "", "").is_ok());
+        assert!(Hive::check_population_coverage_gate("Backfill slugs across all projects", "backfill", "Fixed in commit abc1234 — 42 projects migrated, 0 remaining.", "", "").is_ok());
+        assert!(Hive::check_population_coverage_gate("Fix button alignment", "align login button", "Adjusted padding.", "", "").is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Recommendations\n- Add index cap").unwrap_err().contains("Waiting on you"));
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Proposed fixes\n- Tracked in [Cap scan](hive://task/1234)").is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Fixed in `timeline.rs`.\n\n## Next steps\n- Watch p95").is_ok());
+        assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "All indexed; no action required.\n\n## Recommendations\n- Keep current indexes.").is_ok());
+
+        // Active Before & After screenshot rule rejects text-only or After-only UI task closures and accepts 2 distinct Before + After images.
+        let dir = std::env::temp_dir().join(format!("hive-ba-gate-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(dir.join("files")).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = crate::db::now();
+        let f1 = hive.save_file("before.png", b"\x89PNG\r\n\x1a\n1", "outcome");
+        let f2 = hive.save_file("after.png", b"\x89PNG\r\n\x1a\n2", "outcome");
+        let id_of = |p: &std::path::Path| p.file_name().unwrap().to_str().unwrap().split_once('-').unwrap().0.to_string();
+        let (u_before, u_after) = (format!("/api/files/{}", id_of(&f1)), format!("/api/files/{}", id_of(&f2)));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','w','working',?,?)", args!(ts, ts));
+        let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Root','q','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+        let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Adjust button padding in modal','adjust button padding','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
+        ops::add_rule(&hive, "Always show Before and After screenshots for UI changes", "always show before and after screenshots", "project:demo").unwrap();
+        let ui_diff = "--- a/web/modal.css\n+++ b/web/modal.css\n@@ -1 +1 @@\n-.btn{padding:2px}\n+.btn{padding:8px}\n";
+        assert!(hive.tool_inner("end_tasks", &json!({"task": ck, "done": true, "outcome": "Before -> After: increased modal button padding from 2px to 8px.", "outcome_diff": ui_diff}), aid, root).unwrap_err().contains("Before & After"));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": ck, "done": true, "outcome": format!("Updated modal padding.\n\n![After]({u_after})"), "outcome_diff": ui_diff}), aid, root).unwrap_err().contains("Before"));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": ck, "done": true, "outcome": format!("Updated modal padding.\n\n![Before]({u_before})\n![After]({u_after})"), "outcome_diff": ui_diff}), aid, root).is_ok());
+
+        // External sessions enforce repo rules.json identically to native sessions (1:1 parity).
+        let repo = dir.join("ext-repo"); std::fs::create_dir_all(&repo).unwrap();
+        let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+        git(&["init", "-q"]); git(&["config", "user.email", "t@e.com"]); git(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("rules.json"), r#"{"version":1,"rules":[{"id":"no-ban","severity":"block","summary":"Ban FORBIDDEN_TOK","when":{"events":["stop"],"diff_glob":"*.rs"},"check":{"kind":"diff_ban","added_literals":["FORBIDDEN_TOK"]}}]}"#).unwrap();
+        std::fs::write(repo.join("a.rs"), "fn ok() {}\n").unwrap();
+        git(&["add", "."]); git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("a.rs"), "fn ok() { let _ = \"FORBIDDEN_TOK\"; }\n").unwrap();
+        let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:ext-parity','working',?,?)", args!(ts, ts));
+        let ext_req = hive.db.run("insert into requests(text,node,context,status,at) values('Edit a.rs','vm',?,'direct',?)", args!(json!({"folder": repo.to_string_lossy()}).to_string(), ts));
+        let ext_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'ext-repo','Edit a.rs','edit a.rs','[]','normal','working',?,'external',?,?)", args!(ext_req, ext_aid, ts, ts));
+        let ext_err = hive.check_completion_gates(ext_aid, ext_tid, &json!({"done": true, "outcome": "Updated a.rs cleanly."})).unwrap_err();
+        assert_eq!(ext_err.0, "rules.json verifier failed", "external agent must run rules.json parity check: {ext_err:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

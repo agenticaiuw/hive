@@ -241,7 +241,7 @@ test('marketplace publish strips PII, secrets, local home paths, and personal st
   assert.equal(unauthDel.status, 401);
   const dirtyHtml = [
     '<h1>Video Trimmer</h1>',
-    '<p>Email alice.smith@example.com or call (608) 555-0199 / +1-415-555-2671</p>',
+    '<p>Email alice.smith@example.com or call (206) 555-0199 / +1-415-555-2671</p>',
     '<pre>/Users/you/projects/secret.mp4 /home/example/.env C:\\Users\\example\\Documents\\notes.txt</pre>',
     '<script>const h="Bearer eyJhbGciOiJIUzI1NiJ9.payload123456.sig123456",a="sk-proj-secret1234567890",g="gh' + 'p_1234567890abcdef1234567890abcdef1234",s="xox' + 'b-123456789012-123456789012-abcdefghijklmnop",k="AKIA' + 'IOSFODNN7EXAMPLE";</script>',
   ].join('\n');

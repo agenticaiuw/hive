@@ -791,17 +791,23 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 if let Some(cached) = hive.dedup_sent_get(&format!("msg:{tid}:{cmid}")) { return Res::json(&cached); }
             }
             let txt = if s(&b["mode"]) == "plan" { format!("[PLAN MODE: outline a plan and wait before editing]\n{}", s(&b["text"])) } else { s(&b["text"]) };
+            let sender = match s(&b["sender"]).trim().to_ascii_lowercase().as_str() {
+                "hive" => "hive",
+                "system" => "system",
+                "handoff" => "handoff",
+                _ => "owner",
+            };
             let fu_id = b["follows_up_task_id"].as_i64().unwrap_or(0);
             let want_queue = b["queue"] == true || s(&b["delivery"]) == "queue";
             let desktop_delivered = !want_queue && s(&b["delivery"]) == "desktop_ui";
             let send_now = !want_queue && !desktop_delivered && (b["interrupt"] == true || s(&b["delivery"]) == "now");
-            let res = if want_queue {
+            let res = if want_queue && sender == "owner" {
                 hive.queue_owner_message(tid, &txt, fu_id)
             } else {
-                hive.send_owner_message(tid, &txt, fu_id, desktop_delivered, send_now)
+                hive.send_task_message(tid, &txt, sender, fu_id, desktop_delivered, send_now)
             };
             ok_or(res.map(|out| {
-                crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}"));
+                if sender == "owner" { crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}")); }
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("msg:{tid}:{cmid}"), out.clone()); }
                 out
             }), 409)
@@ -1111,7 +1117,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let ns = { let v = s(&b["namespace"]); if !v.trim().is_empty() { v } else { s(&b["when"]["namespace"]) } };
             let sk = { let v = s(&b["source_kind"]); if !v.trim().is_empty() { v } else { s(&b["when"]["source_kind"]) } };
             let su = { let v = s(&b["source_url"]); if !v.trim().is_empty() { v } else { s(&b["when"]["source_url"]) } };
-            ops::add_rule_replacing_with_rationale(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&b["rationale"]), failure_mode: &s(&b["failure_mode"]), tradeoff: &s(&b["tradeoff"]), synthesis_note: &s(&b["synthesis_note"]), origin_task_id: b["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&b["source_quote"]), enforce_provenance: sk.trim() != "system" }).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) })
+            ops::add_rule_replacing_with_rationale(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&b["rationale"]), failure_mode: &s(&b["failure_mode"]), tradeoff: &s(&b["tradeoff"]), synthesis_note: &s(&b["synthesis_note"]), origin_task_id: b["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&b["source_quote"]), enforce_provenance: sk.trim() != "system", allow_downgrade: b["allow_downgrade"] == true }).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) })
         }, 400),
         ("POST", ["api", "rules", "consolidate"]) => Res::json(&crate::db::consolidate_rules(hive, &b)),
         ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::db::manager::health_report(hive)),

@@ -7,15 +7,15 @@ fn outbound_browser_approvals_render_decoded_email_and_hide_raw_js() {
     std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "test".into(), "http://127.0.0.1:1".into());
     hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('b1','browser','Safari','','[]',?,'1')", args!(now()));
-    let gmail_url = "https://mail.google.com/mail/u/0/?fs=1&to=contact@example.com&su=820k%2B+handwriting+%26+CJK+dataset&body=Hi+team,%0A%0AI%27m+reaching+out+from+Lab%E2%80%93Alpha.";
+    let gmail_url = "https://mail.google.com/mail/u/0/?fs=1&to=contact@example.com&su=50k%2B+benchmark+dataset&body=Hi+team,%0A%0AI%27m+reaching+out+from+Lab%E2%80%93Alpha.";
     hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":91}), &format!("Gmail\n{gmail_url}\nInbox\nStarred\nElements:\n[7] button \"Send\"\n"));
     let err = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":91,"i":7}), 11, 21).unwrap_err();
-    assert!(err.contains("Send email to contact@example.com — 820k+ handwriting & CJK dataset"), "got: {err}");
+    assert!(err.contains("Send email to contact@example.com — 50k+ benchmark dataset"), "got: {err}");
     let pending = ops::list_approvals(&hive, "pending");
     let ap = pending.iter().find(|a| a["task_id"] == 21).unwrap();
-    assert_eq!(s(&ap["summary"]), "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    assert_eq!(s(&ap["summary"]), "Send email to contact@example.com — 50k+ benchmark dataset");
     let pv: Value = serde_json::from_str(&s(&ap["detail"])).unwrap();
-    assert_eq!((pv["to"].as_str(), pv["subject"].as_str()), (Some("contact@example.com"), Some("820k+ handwriting & CJK dataset")));
+    assert_eq!((pv["to"].as_str(), pv["subject"].as_str()), (Some("contact@example.com"), Some("50k+ benchmark dataset")));
     assert_eq!(pv["body"].as_str(), Some("Hi team,\n\nI'm reaching out from Lab–Alpha."));
     // Typed fields on an ordinary Gmail compose tab populate the approval preview even without compose query params.
     hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":92}), "Compose\nhttps://mail.google.com/mail/u/0/#inbox?compose=new\nElements:\n[1] textbox \"To\"\n[2] textbox \"Subject\"\n[3] textbox \"Message Body\"\n[4] button \"Send\"\n");
@@ -35,7 +35,7 @@ fn outbound_browser_approvals_render_decoded_email_and_hide_raw_js() {
     // Legacy pending DB rows with robotic summary + raw Page: URL normalize cleanly when listed.
     hive.db.run("insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,preview_html,exec_json,payload_hash,target_app,target_url,status) values('apr-legacy',?,24,11,'browser_click','publish_action','Send or post on mail.google.com: click \"Send\"',?,'','','h','Safari',?,'pending')", args!(now(), format!("Page: {gmail_url}"), gmail_url));
     let leg = ops::list_approvals(&hive, "pending").into_iter().find(|a| a["id"] == "apr-legacy").unwrap();
-    assert_eq!(s(&leg["summary"]), "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    assert_eq!(s(&leg["summary"]), "Send email to contact@example.com — 50k+ benchmark dataset");
     assert_eq!(serde_json::from_str::<Value>(&s(&leg["detail"])).unwrap()["to"].as_str(), Some("contact@example.com"));
     std::fs::remove_dir_all(state).ok();
 }
@@ -46,8 +46,8 @@ fn worker_delivery_receipts_clear_stale_advisories_and_reconcile_live_turns() {
     std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
     let ts = now();
-    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','CampusHub','working',?,?)", args!(ts, ts));
-    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'campus-hub','Fix App Store Rejections','q','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','DemoHub','working',?,?)", args!(ts, ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-hub','Fix App Store Rejections','q','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
     // Legacy orphaned inbox row on a non-external worker must be cleared by reconcile_statuses.
     hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'Ambient Manager advisory: old',0)", args!(ts - 86_400_000, aid, tid));
@@ -130,7 +130,7 @@ fn spawn_subagent_supports_model_effort_overrides_runtime_awareness_and_live_rec
     std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
     hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "claude-sonnet-5-5-medium"]);
-    let parent = hive.start_direct_session(&json!({"prompt": "Enrich campus data", "provider": "antigravity", "model": "gemini-4-neon", "effort": "xhigh", "project": "campus-hub"})).unwrap();
+    let parent = hive.start_direct_session(&json!({"prompt": "Enrich directory data", "provider": "antigravity", "model": "gemini-4-neon", "effort": "xhigh", "project": "demo-hub"})).unwrap();
     let p_tid = parent["id"].as_i64().unwrap();
     let p_row = hive.db.get("select * from tasks where id=?", args!(p_tid)).unwrap();
     let p_aid = p_row["agent_id"].as_i64().unwrap();
@@ -147,14 +147,14 @@ fn spawn_subagent_supports_model_effort_overrides_runtime_awareness_and_live_rec
     let err_eff = hive.tool_inner("spawn_subagent", &json!({"title": "No Eff", "prompt": "Work", "provider": "antigravity", "model": "gemini-helium"}), p_aid, p_tid).unwrap_err();
     assert!(err_eff.contains("missing: effort") && err_eff.contains("low|medium|high"), "unexpected missing-effort err: {err_eff}");
     // 1. Subagent with fuzzy model shorthand + explicit provider & low effort resolves cleanly to gemini-helium / low.
-    let sp_raw = hive.tool_inner("spawn_subagent", &json!({"title": "Club IG Fetch", "prompt": "Fetch club events", "provider": "antigravity", "model": "gemini-4-helium", "effort": "low"}), p_aid, p_tid).unwrap();
+    let sp_raw = hive.tool_inner("spawn_subagent", &json!({"title": "Social Fetch", "prompt": "Fetch public events", "provider": "antigravity", "model": "gemini-4-helium", "effort": "low"}), p_aid, p_tid).unwrap();
     let sp: Value = serde_json::from_str(&s(&sp_raw)).unwrap();
     let c1 = sp["task_id"].as_i64().unwrap();
     assert_eq!((sp["provider"].as_str(), sp["model"].as_str(), sp["effort"].as_str()), (Some("antigravity"), Some("gemini-helium"), Some("low")));
     let c1_row = hive.db.get("select provider, model, effort, agent_id from tasks where id=?", args!(c1)).unwrap();
     assert_eq!((s(&c1_row["provider"]).as_str(), s(&c1_row["model"]).as_str(), s(&c1_row["effort"]).as_str()), ("antigravity", "gemini-helium", "low"));
     // 2. Subagent with Antigravity display names normalizes to canonical family slugs with zero parentheses leakage.
-    let sp2: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Campus Jobs", "prompt": "Fetch jobs", "provider": "antigravity", "model": "Gemini Helium (Medium)", "effort": "medium"}), p_aid, p_tid).unwrap())).unwrap();
+    let sp2: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Job Feed", "prompt": "Fetch jobs", "provider": "antigravity", "model": "Gemini Helium (Medium)", "effort": "medium"}), p_aid, p_tid).unwrap())).unwrap();
     let c2 = sp2["task_id"].as_i64().unwrap();
     assert_eq!((sp2["model"].as_str(), sp2["effort"].as_str()), (Some("gemini-helium"), Some("medium")));
     let c2_row = hive.db.get("select model, effort from tasks where id=?", args!(c2)).unwrap();
@@ -182,7 +182,7 @@ fn spawn_subagent_supports_model_effort_overrides_runtime_awareness_and_live_rec
     // 5. Subagent internal checklist items must not duplicate as extra subagents in GET /api/tasks/:id.
     let c1_req = hive.db.get("select request_id from tasks where id=?", args!(c1)).unwrap()["request_id"].as_i64().unwrap();
     let c1_aid = c1_row["agent_id"].as_i64().unwrap();
-    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'campus-hub','Internal subagent checklist item','q','[]','normal','working',?,'checklist',?,?)", args!(c1_req, c1_aid, now(), now()));
+    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-hub','Internal subagent checklist item','q','[]','normal','working',?,'checklist',?,?)", args!(c1_req, c1_aid, now(), now()));
     let tok = "s".repeat(48);
     hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), now()));
     let mut hdrs = std::collections::HashMap::new();
@@ -201,11 +201,11 @@ fn evidence_isolation_policy_gate_non_poisoning_stale_prompt_and_add_tasks_dedup
     let ts = now();
     let rid = hive.db.run(
         "insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','use vector deformer cuz you said it''s much better',?,'direct','')",
-        args!(ts, json!({"folder": state.to_string_lossy(), "project": "sinosphere-sans"}).to_string()),
+        args!(ts, json!({"folder": state.to_string_lossy(), "project": "demo-font"}).to_string()),
     );
-    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:sino-1','working',?,?)", args!(ts, ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:demo-1','working',?,?)", args!(ts, ts));
     let root_tid = hive.db.run(
-        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Vector deformer','use vector deformer cuz you said it''s much better','[\"vm\",\"mac\"]','normal','working',?,'direct',?,?)",
+        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-font','Vector deformer','use vector deformer cuz you said it''s much better','[\"vm\",\"mac\"]','normal','working',?,'direct',?,?)",
         args!(rid, aid, ts, ts),
     );
     hive.db.run("update agents set task_id=? where id=?", args!(root_tid, aid));
@@ -219,7 +219,7 @@ fn evidence_isolation_policy_gate_non_poisoning_stale_prompt_and_add_tasks_dedup
     // Even if a task-tracker message somehow landed in last_failed, add_tasks cleans it while preserving real errors.
     hive.log(aid, root_tid, rid, "owner", "how can i test this out? Also build parser and preview UI together.");
     hive.with_evidence_mut(aid, |ev| ev.last_failed = Some("mac_shell: Hive task tracker: call `add_tasks` FIRST".into()));
-    let add1_raw = hive.tool_inner("add_tasks", &json!({"title": "Explain how to test sinosphere-sans", "quote": "how can i test this out?", "estimated_mins": 5}), aid, root_tid).unwrap();
+    let add1_raw = hive.tool_inner("add_tasks", &json!({"title": "Explain how to test demo-font", "quote": "how can i test this out?", "estimated_mins": 5}), aid, root_tid).unwrap();
     let add1: Value = serde_json::from_str(&s(&add1_raw)).unwrap();
     let ck1 = add1["tasks"][0]["id"].as_i64().unwrap();
     assert!(hive.current_evidence(aid).needs_add_task.is_none() && hive.current_evidence(aid).last_failed.is_none());
@@ -241,7 +241,7 @@ fn evidence_isolation_policy_gate_non_poisoning_stale_prompt_and_add_tasks_dedup
     // 3. runner.rs resolve_needs_add_task_prompt: NEVER resurrects ancient task["quote"] after transfer_to_hive or thread rollover!
     let fresh_rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Build glyph preview tool','{}','direct','')", args!(ts));
     let fresh_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Fresh','working',?,?)", args!(ts, ts));
-    let fresh_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Glyph preview','Build glyph preview tool','[\"vm\"]','normal','working',?,'direct',?,?)", args!(fresh_rid, fresh_aid, ts, ts));
+    let fresh_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-font','Glyph preview','Build glyph preview tool','[\"vm\"]','normal','working',?,'direct',?,?)", args!(fresh_rid, fresh_aid, ts, ts));
     let fresh_task = hive.db.get("select * from tasks where id=?", args!(fresh_tid)).unwrap();
     let fresh_req = hive.db.get("select context, text from requests where id=?", args!(fresh_rid)).unwrap();
     // Genuine brand-new initial run still picks up task["quote"].
@@ -272,7 +272,7 @@ fn evidence_isolation_policy_gate_non_poisoning_stale_prompt_and_add_tasks_dedup
 
     // 4. Duplicate add_tasks dedup (native checklist + external POST /api/tasks), while preserving multi-task batches!
     // Exact/punctuated title duplicate returns existing ck1 idempotently.
-    let dup_title: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "explain how to test sinosphere-sans!", "quote": "different note", "estimated_mins": 5}), aid, root_tid).unwrap())).unwrap();
+    let dup_title: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "explain how to test demo-font!", "quote": "different note", "estimated_mins": 5}), aid, root_tid).unwrap())).unwrap();
     assert_eq!((dup_title["tasks"][0]["id"].as_i64(), dup_title["tasks"][0]["deduplicated"].as_bool()), (Some(ck1), Some(true)));
     // Paraphrased title with identical recent substantive quote returns existing ck1 idempotently.
     let dup_quote: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Answer testing instructions", "quote": "how can i test this out?", "estimated_mins": 5}), aid, root_tid).unwrap())).unwrap();
@@ -457,18 +457,18 @@ fn server_end_tasks_auto_uploads_local_outcome_images_and_preserves_remote_paths
 #[test]
 fn task_followup_clarification_short_question_and_done_false_gates() {
     use super::gates::{extract_owner_prompt_body, extract_substantive_owner_prompt as ex, gate_completion, is_owner_followup_turn};
-    for msg in ["Message from owner about task #3863: update on training???", "From owner about task #3863: status?", "[Relevant owner rules for this follow-up:\n- R1 Keep concise\n]\n\nMessage from owner about task #3538: status?"] {
+    for msg in ["Message from owner about task #1234: update on training???", "From owner about task #1234: status?", "[Relevant owner rules for this follow-up:\n- R1 Keep concise\n]\n\nMessage from owner about task #42: status?"] {
         assert!(is_owner_followup_turn(msg) && ex(msg, true).is_some(), "must detect: {msg}");
     }
     assert!(!is_owner_followup_turn("Message from orchestrator: Check-in"));
     for (inp, req, exp) in [
-        ("Message from owner about task #3863: update on training???", true, Some("update on training???")),
-        ("From owner about task #3863: status?", true, Some("status?")),
+        ("Message from owner about task #1234: update on training???", true, Some("update on training???")),
+        ("From owner about task #1234: status?", true, Some("status?")),
         ("Clarification selected: Approve & build", false, None), ("Clarification selected: continue", false, None),
         ("Clarification selected: Option 1 — Detail", false, None), ("Clarification selected: Option 2\nAdditional owner note: ok", false, None),
         ("Clarification selected: Option 2\nAdditional owner note:   ", false, None),
         ("Message from owner about task #12: Clarification selected: Approve & build", true, None),
-        ("Message from owner about task #3863: Clarification selected: continue, wtf? what's the progress of training???", true, Some("continue, wtf? what's the progress of training???")),
+        ("Message from owner about task #1234: Clarification selected: continue, wtf? what's the progress of training???", true, Some("continue, wtf? what's the progress of training???")),
         ("Clarification selected: Option 2\nAdditional owner note: why did step 40 fail?", false, Some("why did step 40 fail?")),
         ("Clarification selected: Option 2\nAdditional owner note: also verify dark mode layout", false, Some("also verify dark mode layout")),
         ("Clarification selected: Option 2\nAdditional owner note: update?", false, Some("update?")),
@@ -476,32 +476,32 @@ fn task_followup_clarification_short_question_and_done_false_gates() {
         ("Message from owner: progress?", true, Some("progress?")), ("Message from owner: hello???", true, Some("hello???")),
         ("Message from owner: ok", true, None), ("Message from owner: yes", true, None), ("Message from owner: thanks", true, None),
         ("Message from owner: continue", true, None), ("Message from owner: ?", true, None), ("Message from owner: ???", true, None), ("Message from owner: a?", true, None),
-        ("Message from owner about task #3863: > Follow up on “Training run”\n\nupdate?", true, Some("update?")),
+        ("Message from owner about task #1234: > Follow up on “Training run”\n\nupdate?", true, Some("update?")),
         ("> Follow up on \"Propose names...\" let's name it GammaScript", false, Some("let's name it GammaScript")), ("> Follow up on “X”\n\nok", false, None),
     ] { assert_eq!(ex(inp, req).as_deref(), exp, "{inp}"); }
-    assert_eq!(extract_owner_prompt_body("Message from owner about task #3863: > Follow up on “X”\n\nupdate?").as_deref(), Some("update?"));
+    assert_eq!(extract_owner_prompt_body("Message from owner about task #1234: > Follow up on “X”\n\nupdate?").as_deref(), Some("update?"));
 
     let (hive, ts) = (make_test_hive(), now());
-    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Train model on Colab','{}','direct','')", args!(ts));
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Train model on remote GPU','{}','direct','')", args!(ts));
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Trainer','working',?,?)", args!(ts, ts));
-    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Train model','Train model on Colab','[\"vm\"]','normal','working',?,'direct',?,?)", args!(rid, aid, ts, ts));
-    let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Colab run','Run training','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(rid, aid, ts, ts));
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Train model','Train model on remote GPU','[\"vm\"]','normal','working',?,'direct',?,?)", args!(rid, aid, ts, ts));
+    let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','GPU run','Run training','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(rid, aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
-    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(0,?,0,?,'owner',?)", args!(ck, ts, "Clarification selected: Option 1\nAdditional owner note: > Follow up on “Colab”\n\nupdate?"));
+    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(0,?,0,?,'owner',?)", args!(ck, ts, "Clarification selected: Option 1\nAdditional owner note: > Follow up on “GPU run”\n\nupdate?"));
     hive.with_evidence_mut(aid, |ev| ev.needs_add_task = Some("update?".into()));
     assert!(serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Report training update", "quote": "update?"}), aid, root).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap() > 0);
     assert!(hive.current_evidence(aid).needs_add_task.is_none());
 
     let ev_new = super::TurnEvidence { needs_add_task: Some("what is the status?".into()), ..Default::default() };
     assert!(gate_completion(&json!({"done": false, "options": [{"label": "A"}]}), &ev_new).is_none() && gate_completion(&json!({"done": false, "handled_by_ask_owner": true, "why": "w", "need": "n"}), &ev_new).is_none());
-    assert_eq!((gate_completion(&json!({"done": false, "why": "Colab 503", "need": "Retry later"}), &ev_new).unwrap().0, gate_completion(&json!({"done": false, "already_paused_checklist": ck, "options": [{"label": "Retry"}]}), &ev_new).unwrap().0), ("done:false untracked prompt", "done:false untracked prompt"));
+    assert_eq!((gate_completion(&json!({"done": false, "why": "GPU Worker 503", "need": "Retry later"}), &ev_new).unwrap().0, gate_completion(&json!({"done": false, "already_paused_checklist": ck, "options": [{"label": "Retry"}]}), &ev_new).unwrap().0), ("done:false untracked prompt", "done:false untracked prompt"));
     hive.with_evidence_mut(aid, |ev| ev.needs_add_task = Some("update on training???".into()));
     hive.db.run("update tasks set status='needs', updated=? where id=?", args!(ts + 10, ck));
-    hive.last.lock().unwrap().insert(aid, json!({"done": false, "already_paused_checklist": ck, "why": "Colab 503", "need": "Retry", "options": [{"label": "Retry"}]}).to_string());
+    hive.last.lock().unwrap().insert(aid, json!({"done": false, "already_paused_checklist": ck, "why": "GPU Worker 503", "need": "Retry", "options": [{"label": "Retry"}]}).to_string());
     hive.after_turn(aid, root, "completed", None);
     assert!(hive.db.get("select 1 from log where agent_id=? and who='gate' and text='done:false untracked prompt'", args!(aid)).is_some());
     let (root_row, req_row) = (hive.db.get("select * from tasks where id=?", args!(root)).unwrap(), hive.db.get("select context, text from requests where id=?", args!(rid)).unwrap());
-    assert_eq!((hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #3863: update on training???"), hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #3863: Clarification selected: Approve & build")), (Some("update on training???".into()), None));
+    assert_eq!((hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #1234: update on training???"), hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #1234: Clarification selected: Approve & build")), (Some("update on training???".into()), None));
 }
 
 #[test]

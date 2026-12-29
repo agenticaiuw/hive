@@ -291,25 +291,25 @@ mod tests {
     #[test]
     fn memory_compiler_partitions_workspace_vs_personal_preserves_cache_stability_and_honors_overrides() {
         let hive = test_hive();
-        memory::exec(&hive.db, &json!({"action":"save_profile","key":"home_city","value":"Lives in Madison, Wisconsin","category":"biography"})).unwrap();
+        memory::exec(&hive.db, &json!({"action":"save_profile","key":"home_city","value":"Lives in Portland, Oregon","category":"biography"})).unwrap();
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"hive_deploy_vm","value":"Deploys hive-server on Oracle ARM VM","category":"environment"})).unwrap();
-        memory::exec(&hive.db, &json!({"action":"save_profile","key":"space_camp_essay","value":"2022 high school essay about space camp","category":"biography"})).unwrap();
+        memory::exec(&hive.db, &json!({"action":"save_profile","key":"hiking_trip","value":"2022 weekend journal about a hiking trip","category":"biography"})).unwrap();
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"podcast_login_note","value":"Unrelated podcast show note","category":"media"})).unwrap();
         hive.db.run("update memory set acks=5 where key='podcast_login_note'", &[]);
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"pinned_personal_note","value":"Personal pinned morning routine","category":"health","meta":{"pinned":true}})).unwrap();
-        memory::exec(&hive.db, &json!({"action":"save_contact","name":"Aryan Peer","relation":"Friend","notes":"Shared iCloud Photos archive last November"})).unwrap();
-        memory::exec(&hive.db, &json!({"action":"save_contact","name":"Sarah Chen","relation":"Grant Lead","email":"sarah@grants.org","org":"Campus Grants"})).unwrap();
-        ops::put_object(&hive, &json!({"kind":"action_default","scope":"dining","title":"Chipotle Usual","data":{"entity":"Chipotle","items_or_params":"Chicken bowl, guac","evidence_count":8}})).unwrap();
-        ops::put_object(&hive, &json!({"kind":"action_default","scope":"commerce","title":"Amazon Prime","data":{"entity":"Amazon","items_or_params":{"snow_pants":"Small","pad":"x".repeat(4000)}}})).unwrap();
+        memory::exec(&hive.db, &json!({"action":"save_contact","name":"Alex Rivera","relation":"Friend","notes":"Shared photo album last November"})).unwrap();
+        memory::exec(&hive.db, &json!({"action":"save_contact","name":"Jordan Taylor","relation":"Operations Lead","email":"jordan@example.org","org":"Acme Org"})).unwrap();
+        ops::put_object(&hive, &json!({"kind":"action_default","scope":"dining","title":"Cafe Usual","data":{"entity":"Corner Cafe","items_or_params":"Oat latte, croissant","evidence_count":8}})).unwrap();
+        ops::put_object(&hive, &json!({"kind":"action_default","scope":"commerce","title":"Online Store","data":{"entity":"Online Store","items_or_params":{"winter_gloves":"Medium","pad":"x".repeat(4000)}}})).unwrap();
         ops::put_object(&hive, &json!({"kind":"life_goal","scope":"hive","title":"Ship Memory Compiler","data":{"horizon":"short_term","summary":"Compiled working memory"}})).unwrap();
         let (p1, p2) = (compile_context_brief(&hive, "", "", None), compile_context_brief(&hive, "", "", None));
         assert_eq!((&p1["mode"], &p1["brief_text"]), (&json!("personal"), &p2["brief_text"]));
         let pt = s(&p1["brief_text"]);
-        assert!(pt.contains("ignore anything unrelated") && pt.contains("Chipotle Usual") && pt.contains("Sarah Chen") && pt.contains("Hive Knowledge Atlas") && !pt.contains(&"x".repeat(400)));
+        assert!(pt.contains("ignore anything unrelated") && pt.contains("Cafe Usual") && pt.contains("Jordan Taylor") && pt.contains("Hive Knowledge Atlas") && !pt.contains(&"x".repeat(400)));
         let w = compile_context_brief(&hive, "/Users/you/hive", "hive", None);
         let wt = s(&w["brief_text"]);
         assert_eq!(w["mode"], "workspace");
-        assert!((wt.contains("hive deploy vm") || wt.contains("hive_deploy_vm")) && wt.contains("Ship Memory Compiler") && !wt.contains("space camp") && !wt.contains("Chipotle Usual") && !wt.contains("Unrelated podcast show note") && !wt.contains("Aryan Peer") && !wt.contains("morning routine"));
+        assert!((wt.contains("hive deploy vm") || wt.contains("hive_deploy_vm")) && wt.contains("Ship Memory Compiler") && !wt.contains("hiking trip") && !wt.contains("Cafe Usual") && !wt.contains("Unrelated podcast show note") && !wt.contains("Alex Rivera") && !wt.contains("morning routine"));
         save_compiled_brief(&hive, "personal", "Synthesized crisp brief.", &s(&p1["rev"]), &[1], false).unwrap();
         assert_eq!(compile_context_brief(&hive, "", "", None)["source"], "synthesized");
         memory::exec(&hive.db, &json!({"action":"save_profile","key":"new_fact","value":"Fresh fact"})).unwrap();

@@ -102,12 +102,12 @@ fn http_api_vitals_snapshot_and_brief_endpoints() {
 fn mac_compute_eligibility_and_failover_hysteresis_gates() {
     let mac = |id: &str, name: &str| json!({"id": id, "kind": "mac", "name": name, "online": true, "seen_age_s": 5, "power": "awake", "clamshell_closed": false, "disk": {"free_gb": 85.0, "total_gb": 512.0}, "ram": {"avail_gb": 12.0, "total_gb": 32.0, "used_pct": 62.5}, "cpu": {"cores": 10, "load1": 3.5, "load_per_cpu": 0.35}, "heavy_jobs_total": 1, "power_source": "AC Power", "battery_pct": 100});
     assert!(evaluate_mac_compute_eligibility(&[]).unwrap_err().contains("No online Mac") && mac_compute_failover_reason(&[]).is_some());
-    let ok = mac("mac-pro", "Evan MacBook Pro");
-    assert_eq!((evaluate_mac_compute_eligibility(std::slice::from_ref(&ok)), mac_compute_failover_reason(std::slice::from_ref(&ok))), (Ok(MacNodeInfo { id: "mac-pro".into(), name: "Evan MacBook Pro".into() }), None));
+    let ok = mac("mac-pro", "Owner MacBook Pro");
+    assert_eq!((evaluate_mac_compute_eligibility(std::slice::from_ref(&ok)), mac_compute_failover_reason(std::slice::from_ref(&ok))), (Ok(MacNodeInfo { id: "mac-pro".into(), name: "Owner MacBook Pro".into() }), None));
     let (mut air, mut studio, mut ac_low) = (mac("mac-air", "Air"), mac("mac-studio", "Studio"), ok.clone());
     air["disk"]["free_gb"] = json!(40.0); air["cpu"]["load_per_cpu"] = json!(0.1);
     studio["disk"]["free_gb"] = json!(85.0); studio["cpu"]["load_per_cpu"] = json!(0.9); ac_low["battery_pct"] = json!(12);
-    assert_eq!(evaluate_mac_compute_eligibility(&[json!({"id": "p1", "kind": "iphone", "online": true}), air, studio, ok.clone()]), Ok(MacNodeInfo { id: "mac-pro".into(), name: "Evan MacBook Pro".into() }));
+    assert_eq!(evaluate_mac_compute_eligibility(&[json!({"id": "p1", "kind": "iphone", "online": true}), air, studio, ok.clone()]), Ok(MacNodeInfo { id: "mac-pro".into(), name: "Owner MacBook Pro".into() }));
     assert!(evaluate_mac_compute_eligibility(std::slice::from_ref(&ac_low)).is_ok() && mac_compute_failover_reason(std::slice::from_ref(&ac_low)).is_none());
 
     let with = |f: fn(&mut Value)| { let mut v = ok.clone(); f(&mut v); v };

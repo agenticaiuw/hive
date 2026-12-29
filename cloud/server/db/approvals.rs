@@ -356,30 +356,58 @@ pub fn resolve_matching_approvals(hive: &Arc<Hive>, event_kind: &str, detail: &s
     Ok(json!({"ok": true, "event": ev, "resolved_count": resolved_ids.len(), "resolved_ids": resolved_ids}))
 }
 
+fn folder_basename(folder: &str) -> String {
+    let clean = folder.trim().trim_end_matches(&['/', '\\'][..]);
+    if clean.is_empty() { String::new() } else { clean.rsplit(&['/', '\\'][..]).next().unwrap_or("").trim().to_string() }
+}
+
+fn resolve_approval_context(hive: &Hive, task_id: i64, agent_id: i64, raw_project: &str, raw_folder: &str, raw_purpose: &str) -> (String, String, String) {
+    let (mut project, mut folder, mut purpose) = (raw_project.trim().to_string(), raw_folder.trim().to_string(), raw_purpose.trim().to_string());
+    let eff_tid = if task_id > 0 { task_id } else if agent_id > 0 {
+        hive.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(agent_id)).and_then(|r| r["tid"].as_i64()).filter(|&n| n > 0)
+            .or_else(|| hive.db.get("select id from tasks where agent_id=? and status!='dropped' order by id desc limit 1", args!(agent_id)).and_then(|r| r["id"].as_i64())).unwrap_or(0)
+    } else { 0 };
+    if eff_tid > 0 {
+        if let Some(tr) = hive.db.get("select coalesce(project,'') as project, coalesce(title,'') as title from tasks where id=?", args!(eff_tid)) {
+            if project.is_empty() { project = s(&tr["project"]).trim().to_string(); }
+            if purpose.is_empty() && !s(&tr["title"]).trim().is_empty() { purpose = short(s(&tr["title"]).trim(), 200); }
+        }
+        if folder.is_empty() { let tf = hive.task_folder(eff_tid); if !tf.trim().is_empty() { folder = tf.trim().to_string(); } }
+    }
+    if folder.is_empty() && !project.is_empty() {
+        if let Some(pr) = hive.db.get("select coalesce(path,'') as path from projects where lower(slug)=lower(?) limit 1", args!(&project)) {
+            if !s(&pr["path"]).trim().is_empty() { folder = s(&pr["path"]).trim().to_string(); }
+        }
+    }
+    if project.is_empty() && !folder.is_empty() { project = folder_basename(&folder); }
+    (short(&project, 120), short(&folder, 512), short(&purpose, 240))
+}
+
+fn hydrate_approval_row(mut r: Value, include_direct_exec: bool) -> Value {
+    let folder = s(&r["folder"]).trim().to_string();
+    let project = { let p = s(&r["project"]).trim().to_string(); if p.is_empty() && !folder.is_empty() { folder_basename(&folder) } else { p } };
+    for (k, v) in [("project", project), ("folder", folder), ("purpose", s(&r["purpose"]).trim().to_string()), ("task_title", s(&r["task_title"]).trim().to_string()), ("agent_name", s(&r["agent_name"]).trim().to_string())] { r[k] = json!(v); }
+    r["can_always_allow"] = json!(!ASK_FIRST.contains(&s(&r["action"]).as_str()));
+    if include_direct_exec {
+        let exec = serde_json::from_str::<Value>(&s(&r["exec_json"])).ok();
+        let direct = exec.as_ref().is_some_and(|e| e["args"].is_object() && Hive::is_direct_exec_tool(&s(&e["tool"])));
+        r["direct_exec"] = json!(direct);
+        r["direct_exec_silent"] = json!(direct && exec.as_ref().is_some_and(|e| e["silent"] == true));
+    }
+    if s(&r["status"]) == "pending" {
+        let (ns, nd) = hive_protocol::rules::normalize_outbound_approval(&s(&r["tool"]), &s(&r["action"]), &s(&r["summary"]), &s(&r["detail"]), &s(&r["target_url"]));
+        r["summary"] = json!(ns); r["detail"] = json!(nd);
+    }
+    if let Some(m) = r.as_object_mut() { m.remove("exec_json"); }
+    r
+}
+
+const APPROVAL_SELECT_SQL: &str = "select a.*, coalesce(t.title,'') as task_title, coalesce(ag.name,'') as agent_name, coalesce(nullif(a.project,''), nullif(t.project,''), '') as project, coalesce(nullif(a.folder,''), nullif(case when length(coalesce(r.context,''))<=32768 then coalesce(json_extract(r.context,'$.folder'),'') else '' end,''), nullif(pr.path,''), '') as folder, coalesce(a.purpose,'') as purpose from approvals a left join tasks t on t.id=a.task_id left join agents ag on ag.id=a.agent_id left join requests r on r.id=t.request_id left join projects pr on lower(pr.slug)=lower(coalesce(nullif(a.project,''), nullif(t.project,'')))";
+
 pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
     expire_takeover_approvals(hive, 0);
     auto_resolve_satisfied_approvals(hive);
-    hive.db.all(
-        "select a.*, coalesce(t.title,'') as task_title from approvals a left join tasks t on t.id=a.task_id
-         where ?1 in ('','all') or a.status=?1 order by a.status='pending' desc, a.at desc limit 50",
-        args!(status.trim()),
-    ).into_iter().map(|mut r| {
-        r["can_always_allow"] = json!(!ASK_FIRST.contains(&s(&r["action"]).as_str()));
-        let exec_raw = s(&r["exec_json"]);
-        let exec = serde_json::from_str::<Value>(&exec_raw).ok();
-        let direct = exec.as_ref().is_some_and(|e| {
-            let t = s(&e["tool"]);
-            e["args"].is_object() && Hive::is_direct_exec_tool(&t)
-        });
-        r["direct_exec"] = json!(direct);
-        r["direct_exec_silent"] = json!(direct && exec.as_ref().is_some_and(|e| e["silent"] == true));
-        if s(&r["status"]) == "pending" {
-            let (ns, nd) = hive_protocol::rules::normalize_outbound_approval(&s(&r["tool"]), &s(&r["action"]), &s(&r["summary"]), &s(&r["detail"]), &s(&r["target_url"]));
-            r["summary"] = json!(ns); r["detail"] = json!(nd);
-        }
-        if let Some(m) = r.as_object_mut() { m.remove("exec_json"); }
-        r
-    }).collect()
+    hive.db.all(&format!("{APPROVAL_SELECT_SQL} where ?1 in ('','all') or a.status=?1 order by a.status='pending' desc, a.at desc limit 50"), args!(status.trim())).into_iter().map(|r| hydrate_approval_row(r, true)).collect()
 }
 
 pub fn get_approval(hive: &Hive, id: &str) -> Option<Value> {
@@ -387,17 +415,7 @@ pub fn get_approval(hive: &Hive, id: &str) -> Option<Value> {
     if id.is_empty() { return None; }
     expire_takeover_approvals(hive, 0);
     auto_resolve_satisfied_approvals(hive);
-    let mut r = hive.db.get(
-        "select a.*, coalesce(t.title,'') as task_title from approvals a left join tasks t on t.id=a.task_id where a.id=?",
-        args!(id),
-    )?;
-    r["can_always_allow"] = json!(!ASK_FIRST.contains(&s(&r["action"]).as_str()));
-    if s(&r["status"]) == "pending" {
-        let (ns, nd) = hive_protocol::rules::normalize_outbound_approval(&s(&r["tool"]), &s(&r["action"]), &s(&r["summary"]), &s(&r["detail"]), &s(&r["target_url"]));
-        r["summary"] = json!(ns); r["detail"] = json!(nd);
-    }
-    if let Some(m) = r.as_object_mut() { m.remove("exec_json"); }
-    Some(r)
+    Some(hydrate_approval_row(hive.db.get(&format!("{APPROVAL_SELECT_SQL} where a.id=?"), args!(id))?, false))
 }
 
 pub fn request_external_approval(hive: &Hive, body: &Value) -> Result<Value, String> {
@@ -427,8 +445,10 @@ pub fn request_external_approval(hive: &Hive, body: &Value) -> Result<Value, Str
             Hive::one_way_hash(&tool, &json!({"command": detail, "action": action}))
         }
     };
-    let target_app = s(&body["target_app"]);
-    let target_url = s(&body["target_url"]);
+    let (target_app, target_url) = (s(&body["target_app"]), s(&body["target_url"]));
+    let folder = { let f = s(&body["folder"]); if !f.trim().is_empty() { f } else { s(&body["cwd"]) } };
+    let project = { let p = s(&body["project"]); if !p.trim().is_empty() { p } else { folder_basename(&folder) } };
+    let purpose = { let pu = s(&body["purpose"]); if !pu.trim().is_empty() { pu } else { s(&body["reason"]) } };
 
     if is_always_allowed(hive, &tool, &action) {
         return Ok(json!({
@@ -483,58 +503,33 @@ pub fn request_external_approval(hive: &Hive, body: &Value) -> Result<Value, Str
         return Ok(ap);
     }
 
-    let mut row = create_approval_full(
-        hive,
-        (task_id, agent_id),
-        (&tool, &action),
-        (&summary, &detail, &payload_hash),
-        (&target_app, &target_url),
-        "",
-        "",
-    );
-    row["can_always_allow"] = json!(!ASK_FIRST.contains(&action.as_str()));
-    if let Some(m) = row.as_object_mut() { m.remove("exec_json"); }
-    Ok(row)
+    let row = create_approval_with_context(hive, (task_id, agent_id), (&tool, &action), (&summary, &detail, &payload_hash), (&target_app, &target_url), "", "", (&project, &folder, &purpose));
+    let id = s(&row["id"]);
+    Ok(get_approval(hive, &id).unwrap_or_else(|| hydrate_approval_row(row, false)))
 }
 
-pub fn create_approval(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str)) -> Value {
-    create_approval_full(hive, ids, what, info, target, "", "")
-}
+pub fn create_approval(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str)) -> Value { create_approval_full(hive, ids, what, info, target, "", "") }
+pub fn create_approval_with_html(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str) -> Value { create_approval_full(hive, ids, what, info, target, preview_html, "") }
+pub fn create_approval_full(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str, exec_json: &str) -> Value { create_approval_with_context(hive, ids, what, info, target, preview_html, exec_json, ("", "", "")) }
 
-pub fn create_approval_with_html(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str) -> Value {
-    create_approval_full(hive, ids, what, info, target, preview_html, "")
-}
-
-pub fn create_approval_full(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str, exec_json: &str) -> Value {
+#[allow(clippy::too_many_arguments)]
+pub fn create_approval_with_context(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str, exec_json: &str, ctx: (&str, &str, &str)) -> Value {
     let ((task_id, agent_id), (tool, action), (raw_summary, raw_detail, payload_hash), (target_app, target_url)) = (ids, what, info, target);
     let (norm_summary, norm_detail) = hive_protocol::rules::normalize_outbound_approval(tool, action, raw_summary, raw_detail, target_url);
-    let (summary, detail) = (norm_summary.as_str(), norm_detail.as_str());
-    let html = short(preview_html.trim(), 48_000);
-    let exec_s = exec_json.trim();
-    if let Some(mut ex) = hive.db.get(
-        "select * from approvals where status='pending' and task_id=? and tool=? and payload_hash=? order by at desc limit 1",
-        args!(task_id, tool, payload_hash),
-    ) {
-        let need_detail = s(&ex["detail"]).is_empty() && !detail.is_empty();
-        let need_html = s(&ex["preview_html"]).is_empty() && !html.is_empty();
-        let need_exec = s(&ex["exec_json"]).is_empty() && !exec_s.is_empty();
-        if need_detail || need_html || need_exec {
-            if need_detail { ex["detail"] = json!(detail); ex["summary"] = json!(summary); }
-            if need_html { ex["preview_html"] = json!(html.clone()); }
-            if need_exec { ex["exec_json"] = json!(exec_s); }
-            hive.db.run(
-                "update approvals set detail=?, summary=?, preview_html=?, exec_json=? where id=?",
-                args!(s(&ex["detail"]), s(&ex["summary"]), s(&ex["preview_html"]), s(&ex["exec_json"]), ex["id"]),
-            );
+    let ((summary, detail), (project, folder, purpose), html, exec_s) = ((norm_summary.as_str(), norm_detail.as_str()), resolve_approval_context(hive, task_id, agent_id, ctx.0, ctx.1, ctx.2), short(preview_html.trim(), 48_000), exec_json.trim());
+    if let Some(mut ex) = hive.db.get("select * from approvals where status='pending' and task_id=? and tool=? and payload_hash=? order by at desc limit 1", args!(task_id, tool, payload_hash)) {
+        let mut dirty = false;
+        for (k, v) in [("detail", detail), ("preview_html", html.as_str()), ("exec_json", exec_s), ("project", project.as_str()), ("folder", folder.as_str()), ("purpose", purpose.as_str())] {
+            if s(&ex[k]).is_empty() && !v.is_empty() { ex[k] = json!(v); if k == "detail" { ex["summary"] = json!(summary); } dirty = true; }
+        }
+        if dirty {
+            hive.db.run("update approvals set detail=?, summary=?, preview_html=?, exec_json=?, project=?, folder=?, purpose=? where id=?", args!(s(&ex["detail"]), s(&ex["summary"]), s(&ex["preview_html"]), s(&ex["exec_json"]), s(&ex["project"]), s(&ex["folder"]), s(&ex["purpose"]), ex["id"]));
             hive.bump();
         }
         return ex;
     }
     let id = format!("apr-{}", crate::api::random(8));
-    hive.db.run(
-        "insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,preview_html,exec_json,payload_hash,target_app,target_url,status) values(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
-        args!(id.clone(), now(), task_id, agent_id, tool, action, summary, detail, html, exec_s, payload_hash, target_app.trim(), target_url.trim()),
-    );
+    hive.db.run("insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,preview_html,exec_json,payload_hash,target_app,target_url,project,folder,purpose,status) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')", args!(id.clone(), now(), task_id, agent_id, tool, action, summary, detail, html, exec_s, payload_hash, target_app.trim(), target_url.trim(), project, folder, purpose));
     hive.log(agent_id, task_id, 0, "needs you", &format!("Approval {id}: {}", short(summary, 220)));
     hive.bump();
     hive.db.get("select * from approvals where id=?", args!(id)).unwrap_or(json!({}))
@@ -768,16 +763,19 @@ fn open_clarify_row(hive: &Hive, task_id: i64) -> Option<Value> {
 pub fn resolve_open_clarifications(hive: &Hive, task_id: i64, agent_id: i64, reason: &str) {
     let ts = now();
     let why = short(reason.trim(), 120);
+    let preserve_structured = if why == "owner_reply" {
+        " and coalesce(json_extract(data_json,'$.non_blocking'),0)!=1 and coalesce(json_array_length(json_extract(data_json,'$.options')),0)=0 and coalesce(json_array_length(json_extract(data_json,'$.fields')),0)=0"
+    } else { "" };
     if task_id > 0 {
         let scope = format!("task:{task_id}");
         hive.db.run(
-            "update objects set status='resolved', data_json=case when json_valid(data_json) then json_set(data_json, '$.resolved_reason', ?, '$.resolved_at', ?) else data_json end, updated=? where kind='clarification_trajectory' and scope=? and status='open'",
+            &format!("update objects set status='resolved', data_json=case when json_valid(data_json) then json_set(data_json, '$.resolved_reason', ?, '$.resolved_at', ?) else data_json end, updated=? where kind='clarification_trajectory' and scope=? and status='open'{preserve_structured}"),
             args!(why.clone(), ts, ts, scope),
         );
     }
     if agent_id > 0 {
         hive.db.run(
-            "update objects set status='resolved', data_json=case when json_valid(data_json) then json_set(data_json, '$.resolved_reason', ?, '$.resolved_at', ?) else data_json end, updated=? where kind='clarification_trajectory' and status='open' and coalesce(json_extract(data_json,'$.non_blocking'),0)!=1 and scope in (select 'task:' || id from tasks where agent_id=? and status!='needs')",
+            &format!("update objects set status='resolved', data_json=case when json_valid(data_json) then json_set(data_json, '$.resolved_reason', ?, '$.resolved_at', ?) else data_json end, updated=? where kind='clarification_trajectory' and status='open' and coalesce(json_extract(data_json,'$.non_blocking'),0)!=1 and scope in (select 'task:' || id from tasks where agent_id=? and status!='needs'){preserve_structured}"),
             args!(why, ts, ts, agent_id),
         );
     }
@@ -953,5 +951,47 @@ mod takeover_approval_tests {
         let apr2 = create_approval(&hive, (tid, aid), ("mac_take_over", "take_over"), ("Need mouse again", "5m", "tk-2"), ("", ""));
         expire_takeover_approvals(&hive, aid);
         assert_eq!(s(&hive.db.get("select status from approvals where id=?", args!(s(&apr2["id"]))).unwrap()["status"]), "expired");
+    }
+
+    #[test]
+    fn approvals_persist_and_surface_project_folder_task_agent_and_purpose() {
+        let dir = std::env::temp_dir().join(format!("hive-apr-ctx-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let (ts, tok) = (now(), "t".repeat(48));
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+        let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status,reply,project) values(?,'mac','Alpha Lead','Deploy release',?,'direct','','alpha-app')", args!(ts, json!({"project": "alpha-app", "folder": "/Users/owner/alpha-app"}).to_string()));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Alpha Lead','working',?,?)", args!(ts, ts));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha-app','Rotate staging API key','Rotate key','[\"mac\"]','normal','working',?,'direct',?,?)", args!(req_id, aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        let call = |m: &str, p: &str, body: Vec<u8>| crate::api::handle(&hive, crate::http::Req { method: m.into(), path: p.into(), query: Default::default(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body, peer: "127.0.0.1".into() });
+        let post_res = call("POST", "/api/approvals", serde_json::to_vec(&json!({"tool": "mac_shell", "action": "destructive_shell", "summary": "Run cleanup", "detail": "rm -rf /Users/owner/beta-tool/old", "folder": "/Users/owner/beta-tool", "purpose": "Clear stale release cache"})).unwrap());
+        assert_eq!(post_res.status, 200);
+        let ext: Value = serde_json::from_slice(&post_res.body).unwrap();
+        assert_eq!((s(&ext["project"]).as_str(), s(&ext["folder"]).as_str(), s(&ext["purpose"]).as_str()), ("beta-tool", "/Users/owner/beta-tool", "Clear stale release cache"));
+        let int_id = s(&create_approval(&hive, (tid, aid), ("mac_shell", "one_way_door"), ("Launch staging VM", "oci compute instance launch --shape VM", "h-ctx-1"), ("", ""))["id"]);
+        let list: Vec<Value> = serde_json::from_slice(&call("GET", "/api/approvals", vec![]).body).unwrap();
+        let fi = list.iter().find(|a| s(&a["id"]) == int_id).unwrap();
+        assert_eq!((s(&fi["project"]).as_str(), s(&fi["folder"]).as_str(), s(&fi["task_title"]).as_str(), s(&fi["agent_name"]).as_str(), s(&fi["purpose"]).as_str()), ("alpha-app", "/Users/owner/alpha-app", "Rotate staging API key", "Alpha Lead", "Rotate staging API key"));
+        let st_aprs = serde_json::from_slice::<Value>(&call("GET", "/api/state", vec![]).body).unwrap()["approvals"].as_array().unwrap().clone();
+        assert!(st_aprs.iter().any(|a| s(&a["id"]) == s(&ext["id"]) && s(&a["project"]) == "beta-tool" && s(&a["purpose"]) == "Clear stale release cache"));
+        assert!(st_aprs.iter().any(|a| s(&a["id"]) == int_id && s(&a["project"]) == "alpha-app" && s(&a["folder"]) == "/Users/owner/alpha-app" && s(&a["task_title"]) == "Rotate staging API key" && s(&a["agent_name"]) == "Alpha Lead"));
+
+        // 4. Free-text POST /api/tasks/:id/message keeps open structured clarification cards (options / fields / non_blocking) visible until explicitly answered.
+        hive.db.run("update approvals set status='denied', decided_at=? where status='pending'", args!(ts));
+        let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:clar-keep','idle',?,?)", args!(ts, ts));
+        let clar_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha-app','Pick deploy target','pick target','[]','normal','needs',?,'external',?,?)", args!(ext_aid, ts, ts));
+        save_clarification_with_fields(&hive, clar_tid, "Need target choice", "Which target?", &json!([{"label":"Staging","recommended":true},{"label":"Prod"}]), &json!([{"key":"region","label":"Region","type":"text"}]));
+        assert!(!open_clarify_for(&hive, clar_tid).is_null());
+        let msg_res = call("POST", &format!("/api/tasks/{clar_tid}/message"), serde_json::to_vec(&json!({"text": "Wait, also check memory limits first", "delivery": "desktop_ui"})).unwrap());
+        assert_eq!(msg_res.status, 200);
+        assert!(!open_clarify_for(&hive, clar_tid).is_null(), "free-text follow-up must keep structured clarification open");
+        let fu_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha-app','Audit report','audit','[]','normal','done',?,'checklist',?,?)", args!(ext_aid, ts, ts));
+        save_followup_clarification(&hive, fu_tid, "Optional follow-up", "Want me to optimize cache?", &json!([{"label":"Yes, optimize","recommended":true}]), &Value::Null);
+        assert_eq!(call("POST", &format!("/api/tasks/{fu_tid}/message"), serde_json::to_vec(&json!({"text": "Thanks, noted", "delivery": "desktop_ui"})).unwrap()).status, 200);
+        assert!(!open_clarify_for(&hive, fu_tid).is_null(), "free-text follow-up must keep non-blocking follow-up card open");
+        resolve_open_clarifications(&hive, clar_tid, 0, "answered");
+        assert!(open_clarify_for(&hive, clar_tid).is_null());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

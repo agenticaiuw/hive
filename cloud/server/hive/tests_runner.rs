@@ -131,7 +131,7 @@ fn subagent_direct_target_tasks_and_r394_outcome_and_handoff_rollover_preservati
     assert!(hive.check_completion_gates(sub_aid, sub_tid, &json!({"done": true, "outcome": "Saved deliverable directly to target checklist task."})).is_ok());
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(ck1)).unwrap()["status"]), "done");
 
-    // 2. R394 Bug 1: Built-in `finish.outcome` stub (even 18+ words!) NEVER overwrites a substantive Hive MCP `end_turn.outcome`.
+    // 2. Built-in `finish.outcome` stub (even 18+ words!) NEVER overwrites a substantive Hive MCP `end_turn.outcome`.
     let mcp_rich = json!({
         "done": true,
         "_from_mcp_end_turn": true,
@@ -147,7 +147,7 @@ fn subagent_direct_target_tasks_and_r394_outcome_and_handoff_rollover_preservati
     assert!(s(&merged["outcome"]).contains("Root cause: resume_task rejected"), "MCP end_turn.outcome was overwritten: {}", s(&merged["outcome"]));
     assert_eq!(s(&merged["reply"]), "All 5 tasks verified and pushed.");
 
-    // 3. R394 Bug 2: Pending `handoff(kind="fact")` payloads sent to parent root task #p_tid survive when parent rolls over or starts fresh thread even while agents.task_id moved to checklist task #ck2!
+    // 3. Pending `handoff(kind="fact")` payloads sent to parent root task #p_tid survive when parent rolls over or starts fresh thread even while agents.task_id moved to checklist task #ck2!
     let long_fact = format!("VERIFIED_DELIVERABLE_PAYLOAD: {}", "detail ".repeat(140));
     let hf_res = crate::ops::handoff(&hive, crate::ops::Actor::worker(sub_aid, sub_tid), p_tid, "fact", &long_fact).unwrap();
     assert!(hf_res.contains("Delivered fact handoff"));

@@ -123,13 +123,13 @@ impl Hive {
     }
 
     pub(crate) fn resolve_thread_root_id(&self, follows_up_id: i64) -> i64 {
-        // Direct 1-hop parent grouping only — never walk transitive multi-hop ancestors into a mega-thread (#4845).
+        // Direct 1-hop parent grouping only — never walk transitive multi-hop ancestors into a mega-thread.
         follows_up_id.max(0)
     }
 
     pub(crate) fn resolve_followup_task_id(&self, request_id: i64, agent_id: i64, text: &str) -> i64 {
         // Match ONLY explicit quoted `> Follow up on “<Title>”` / `> Follow up on "<Title>"` lines;
-        // never fuzzily match prose mentions, generic blockquotes, or version tags (#4845).
+        // never fuzzily match prose mentions, generic blockquotes, or version tags.
         let mut quoted_titles: Vec<String> = Vec::new();
         for line in text.lines() {
             let Some(after_gt) = line.trim().strip_prefix('>') else { continue; };
@@ -460,11 +460,15 @@ impl Hive {
     }
 
     pub fn send_owner_message(self: &Arc<Self>, task_id: i64, text: &str, follows_up_task_id: i64, desktop_delivered: bool, send_now: bool) -> Result<Value, String> {
+        self.send_task_message(task_id, text, "owner", follows_up_task_id, desktop_delivered, send_now)
+    }
+
+    pub fn send_task_message(self: &Arc<Self>, task_id: i64, text: &str, from: &str, follows_up_task_id: i64, desktop_delivered: bool, send_now: bool) -> Result<Value, String> {
         let outcome = self.message_task_internal(
             task_id,
             0,
             text,
-            "owner",
+            from,
             follows_up_task_id,
             DispatchOpts {
                 desktop_delivered,
@@ -888,7 +892,7 @@ impl Hive {
         for r in rows {
             let (sid, sst) = (r["id"].as_i64().unwrap_or(0), s(&r["status"]));
             if sid <= 0 { continue; }
-            // Never demote or stop active `working` tasks when a new owner prompt arrives (#4191).
+            // Never demote or stop active `working` tasks when a new owner prompt arrives.
             items.push(format!("#{sid} \"{}\" ({sst})", short(s(&r["title"]).trim(), 60)));
         }
         if items.is_empty() { String::new() } else { format!("\n\n[Active/interrupted session tasks — do NOT stop or silently abandon: {}; keep active tasks running, delegate via spawn_subagent, or explicitly complete/pause them]", items.join(", ")) }
@@ -1054,7 +1058,7 @@ mod followup_thread_tests {
         let other_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','other','idle',1,1)", &[]);
         let root_id = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated) values(1,'hive','Calm Rail mockup v3','q','done',?,'checklist','Rendered dark sidebar layout cleanly',1,1)", args!(aid));
         let _other_root = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(2,'other','Other app v3','q','done',?,'checklist',1,1)", args!(other_aid));
-        // Only explicit `> Follow up on “<Title>”` / `> Follow up on "<Title>"` matches; prose, blockquotes, and version tags return 0 (#4845).
+        // Only explicit `> Follow up on “<Title>”` / `> Follow up on "<Title>"` matches; prose, blockquotes, and version tags return 0.
         assert_eq!(hive.resolve_followup_task_id(1, aid, "> Follow up on “Calm Rail mockup v3”\n\nPolish spacing"), root_id);
         assert_eq!(hive.resolve_followup_task_id(1, aid, "> Follow up on \"Calm Rail mockup v3\"\n\nPolish spacing"), root_id);
         assert_eq!(hive.resolve_followup_task_id(1, aid, "> Follow up on “Calm Rail mockup...”\n\nPolish"), root_id);

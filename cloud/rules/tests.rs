@@ -111,8 +111,8 @@ fn workspace_pins_survive_ranking_but_respect_conditions() {
         assert_eq!(ids, [2, 1]);
     }
     assert!(workspace_pins(&rules, "", "task_start", "").is_empty() && workspace_pins(&rules, "/repo", "before_edit", "") == [&rules[1]]);
-    let dr = vec![json!({"id":268,"scope":"","text":"Follow the Bitter Lesson","when_json":r#"{"pin_workspace":true}"#}), json!({"id":278,"scope":"","text":"Before shipping any new or redesigned UI, inspect a screenshot and run subtractive pass","when_json":r#"{"pin_workspace":true,"category":"ui"}"#}), json!({"id":292,"scope":"","text":"For Mac computer control, keep virtual displays closed","when_json":r#"{"pin_workspace":true,"category":"mac_control"}"#})];
-    assert_eq!((workspace_pins(&dr, "/repo/demo_app", "task_start", "GPU Strategy A scale-up").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), workspace_pins(&dr, "/repo/demo_app", "task_start", "Design demoapp.example dashboard").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), match_jit_rules(&dr, "/repo/demo_app/index.html", "edit_file", "", "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), match_jit_rules(&dr, "/repo/demo_app/train.py", "edit_file", "", "").len()), (vec![268], vec![268, 278], vec![278], 0)); }
+    let dr = vec![json!({"id":10,"scope":"","text":"Follow the Bitter Lesson","when_json":r#"{"pin_workspace":true}"#}), json!({"id":11,"scope":"","text":"Before shipping any new or redesigned UI, inspect a screenshot and run a review pass","when_json":r#"{"pin_workspace":true,"category":"ui"}"#}), json!({"id":12,"scope":"","text":"For Mac computer control, keep virtual displays closed","when_json":r#"{"pin_workspace":true,"category":"mac_control"}"#})];
+    assert_eq!((workspace_pins(&dr, "/repo/demo_app", "task_start", "GPU Strategy A scale-up").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), workspace_pins(&dr, "/repo/demo_app", "task_start", "Design demoapp.example dashboard").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), match_jit_rules(&dr, "/repo/demo_app/index.html", "edit_file", "", "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), match_jit_rules(&dr, "/repo/demo_app/train.py", "edit_file", "", "").len()), (vec![10], vec![10, 11], vec![11], 0)); }
 
 #[test]
 fn negative_guardrails_never_starve_and_rank_by_prompt_relevance() {
@@ -126,11 +126,11 @@ fn negative_guardrails_never_starve_and_rank_by_prompt_relevance() {
         "text": format!("High-utility UI guidance rule #{i} with lots of formatting detail to consume character budget easily across layouts"),
     })).collect();
     rules.push(json!({
-        "id": 284, "scope": "", "utility": 0.05, "unused_noise": true,
+        "id": 28, "scope": "", "utility": 0.05, "unused_noise": true,
         "text": "For any communication on the owner's behalf, give feedback and suggestions only. Never compose or rewrite even one sentence, including in emails, announcements, or newsletters.",
     }));
     rules.push(json!({
-        "id": 275, "scope": "", "utility": 0.04,
+        "id": 27, "scope": "", "utility": 0.04,
         "text": "Never send any email or message as the owner without explicit owner approval.",
     }));
     let (out, ids) = select_context_rules(
@@ -138,8 +138,8 @@ fn negative_guardrails_never_starve_and_rank_by_prompt_relevance() {
         "send the same announcement I sent to Discord through our email Google group",
         true, 1400,
     );
-    assert!(ids.contains(&284) && ids.contains(&275), "negative guardrails must never starve behind 14 high-utility rules: {ids:?}");
-    assert_eq!(ids[0], 284, "prompt-matching communication guardrail must rank first on email announcement prompt: {ids:?}");
+    assert!(ids.contains(&28) && ids.contains(&27), "negative guardrails must never starve behind 14 high-utility rules: {ids:?}");
+    assert_eq!(ids[0], 28, "prompt-matching communication guardrail must rank first on email announcement prompt: {ids:?}");
     assert!(out.contains("Never compose or rewrite even one sentence"));
 
     // Multibyte UTF-8 / CJK prompts must never panic on byte-index slicing and must score matching rules first.
@@ -225,8 +225,19 @@ fn precision_globs_jit_triggers_stopword_filtering_and_one_way_guards() {
     assert!(is_one_way_shell("osascript -e 'tell application \"Messages\" to send \"hi\" to buddy \"Bob\"'").is_some());
     assert_eq!(git_push_target("git -C /repo -c credential.helper= push origin audit/foo"), Some((false, "origin audit/foo".into())));
     assert_eq!(git_push_target("git push --force origin main"), Some((true, "origin main".into())));
+    assert_eq!(git_push_target("sudo git -C repo push -f"), Some((true, String::new())));
+    assert_eq!(git_push_target("env FOO=1 git -C repo push --force origin main"), Some((true, "origin main".into())));
     assert_eq!(git_push_target("git push --dry-run origin main"), None);
     assert_eq!(git_push_target("echo 'git push origin main'"), None);
+    assert_eq!(git_push_target(r#"git grep -n "foo\|git push --force origin main\|bar""#), None);
+    assert_eq!(git_push_target(r#"grep -rn "foo|git push --force origin main" src/"#), None);
+    assert!(is_destructive_shell(r#"git grep -n "foo\|git push --force origin main\|DROP TABLE users""#).is_none());
+    assert!(is_one_way_shell(r#"grep -rn "sendmail\|api.resend.com/emails" src/"#).is_none());
+    assert!(is_one_way_shell(r#"git grep -n "sendmail\|api.resend.com/emails""#).is_none());
+    assert!(is_one_way_shell(r#"rg "oci compute instance launch" cloud/"#).is_none());
+    assert!(is_one_way_shell("curl -X POST https://api.resend.com/emails -d '{}'").is_some());
+    assert!(is_one_way_shell("echo hi | sendmail team@example.com").is_some());
+    assert!(is_one_way_shell("sh -c 'curl -X POST https://api.resend.com/emails'").is_some());
 }
 
 #[test]
@@ -329,13 +340,18 @@ proptest! {
         }
 
         for bad_owd in [
-            format!("{prefix}ANTHROPIC_API_KEY={key_val}{ws}claude"),
-            format!("{prefix}curl{ws}https://api.anthropic.com/v1/messages"),
             format!("{prefix}oci{ws}compute{ws}instance{ws}launch"),
             format!("{prefix}killall{ws}HiveIDE"),
             format!("{prefix}sendmail{ws}user@example.com"),
         ] {
             prop_assert!(is_one_way_shell(&bad_owd).is_some(), "missed one-way: {bad_owd:?}");
+        }
+        // Standard LLM API key env usage must NOT be blocked by default in open-source core.
+        for ok_api in [
+            format!("{prefix}ANTHROPIC_API_KEY={key_val}{ws}claude -p hi"),
+            format!("{prefix}OPENAI_API_KEY={key_val}{ws}python run.py"),
+        ] {
+            prop_assert!(is_one_way_shell(&ok_api).is_none(), "unexpected API key block: {ok_api:?}");
         }
 
         let swap = format!("{prefix}killall{ws}HiveIDE{ws}&&{ws}open -g -a /Applications/Hive.app --args --background");
@@ -377,27 +393,27 @@ fn glob_matches_top_level_comma_separated_patterns() {
     // High-consequence global negative guardrails must never be pruned just because acks == 0,
     // and comms guardrails must fire on social posting prompts even with zero literal token overlap.
     let rules = vec![
-        json!({"id": 275, "scope": "", "text": "Never send any email or message without explicit approval."}),
-        json!({"id": 284, "scope": "", "text": "For any communication on my behalf, give feedback only. Never compose or rewrite even one sentence, including emails, messages, announcements, newsletters, forms, outreach, templates, or drafts. Leave all wording to the user."}),
-        json!({"id": 297, "scope": "", "exposures": 80, "acks": 0, "text": "Never require human approval for deleting temporary/scratch files, and always route external publish or post actions through Hive's floating approval gate."}),
-        json!({"id": 303, "scope": "", "text": "Always confirm via Hive's floating approval popup before sending any outbound email, announcement, newsletter, or post."}),
+        json!({"id": 21, "scope": "", "text": "Never send any email or message without explicit approval."}),
+        json!({"id": 22, "scope": "", "text": "For any communication on my behalf, give feedback only. Never compose or rewrite even one sentence, including emails, messages, announcements, newsletters, forms, outreach, templates, or drafts."}),
+        json!({"id": 23, "scope": "", "exposures": 80, "acks": 0, "text": "Never require human approval for deleting temporary/scratch files, and always route external publish or post actions through Hive's floating approval gate."}),
+        json!({"id": 24, "scope": "", "text": "Always confirm via Hive's floating approval popup before sending any outbound email, announcement, newsletter, or post."}),
     ];
     let (_, s_ids) = select_context_rules(&rules, "session_start", "/repo", "", true, 1400);
-    assert!(s_ids.contains(&297));
+    assert!(s_ids.contains(&23));
     let (_, p_ids) = select_context_rules(&rules, "on_prompt", "/repo", "How can we make this go viral again? Should I post on Threads?", false, 1400);
-    assert!(p_ids.contains(&284), "comms negative guardrail must fire on social post prompt without literal word overlap: {p_ids:?}");
+    assert!(p_ids.contains(&22), "comms negative guardrail must fire on social post prompt without literal word overlap: {p_ids:?}");
     let (_, full_p_ids) = select_context_rules(&rules, "session_start", "/repo", "How can we make this go viral again? Should I post on Threads?", true, 1800);
-    assert!(full_p_ids.contains(&284), "comms category must match social post prompts in full selection: {full_p_ids:?}");
+    assert!(full_p_ids.contains(&22), "comms category must match social post prompts in full selection: {full_p_ids:?}");
 }
 
 #[test]
 fn outbound_approval_decodes_compose_urls_and_hides_raw_js() {
-    let gmail = "https://mail.google.com/mail/u/0/?fs=1&to=contact@example.com&cc=team%2Bops@example.com&su=820k%2B+handwriting+%26+CJK+dataset&body=Hi+team,%0A%0AI%27m+reaching+out+from+Lab%E2%80%93Alpha.+We%27ve+collected+116k%2B+samples.";
+    let gmail = "https://mail.google.com/mail/u/0/?fs=1&to=contact@example.com&cc=team%2Bops@example.com&su=50k%2B+benchmark+dataset&body=Hi+team,%0A%0AI%27m+reaching+out+from+Lab%E2%80%93Alpha.+We%27ve+collected+10k%2B+samples.";
     let (title, det) = format_browser_approval(None, "Send", "button", gmail, "Inbox\nStarred", &[], "").unwrap();
-    assert_eq!(title, "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    assert_eq!(title, "Send email to contact@example.com — 50k+ benchmark dataset");
     let v: Value = serde_json::from_str(&det).unwrap();
-    assert_eq!((v["format"].as_str(), v["to"].as_str(), v["cc"].as_str(), v["subject"].as_str()), (Some("outbound_preview"), Some("contact@example.com"), Some("team+ops@example.com"), Some("820k+ handwriting & CJK dataset")));
-    assert_eq!(v["body"].as_str(), Some("Hi team,\n\nI'm reaching out from Lab–Alpha. We've collected 116k+ samples."));
+    assert_eq!((v["format"].as_str(), v["to"].as_str(), v["cc"].as_str(), v["subject"].as_str()), (Some("outbound_preview"), Some("contact@example.com"), Some("team+ops@example.com"), Some("50k+ benchmark dataset")));
+    assert_eq!(v["body"].as_str(), Some("Hi team,\n\nI'm reaching out from Lab–Alpha. We've collected 10k+ samples."));
     assert!(!v["body"].as_str().unwrap().contains("%2B") && !v["body"].as_str().unwrap().contains("Page: https://"));
     // Outlook & mailto URLs plus plus-addressed recipients decode cleanly.
     let outlook = extract_compose_url("https://outlook.office.com/mail/deeplink/compose?to=alice+news@example.com,+bob@example.com&subject=Q4%20Budget&body=Line%201%0ALine%202").unwrap();
@@ -408,7 +424,7 @@ fn outbound_approval_decodes_compose_urls_and_hides_raw_js() {
     let js = "(() => { const el = document.querySelector('[aria-label=\"Send\"]'); el.click(); })()";
     let (js_title, js_det) = format_browser_approval(Some(js), "", "", gmail, "", &[], "").unwrap();
     let jv: Value = serde_json::from_str(&js_det).unwrap();
-    assert_eq!(js_title, "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    assert_eq!(js_title, "Send email to contact@example.com — 50k+ benchmark dataset");
     assert!(!jv["body"].as_str().unwrap().contains("document.querySelector") && jv["raw_detail"].as_str().unwrap().contains("document.querySelector"));
     let (js_pub_t, js_pub_d) = format_browser_approval(Some("fetch('/api/publish', {method: 'POST'})"), "", "", "https://creators.spotify.com/pod/1", "", &[], "").unwrap();
     let jpv: Value = serde_json::from_str(&js_pub_d).unwrap();
@@ -416,7 +432,7 @@ fn outbound_approval_decodes_compose_urls_and_hides_raw_js() {
     assert!(!jpv["body"].as_str().unwrap().contains("fetch(") && jpv["raw_detail"].as_str().unwrap().contains("fetch('/api/publish'"));
     // Legacy robotic server rows with Page: compose URLs normalize cleanly on read/create.
     let (nt, nd) = normalize_outbound_approval("browser_click", "publish_action", "Send or post on mail.google.com: click \"Send\"", &format!("Page: {gmail}"), gmail);
-    assert_eq!(nt, "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    assert_eq!(nt, "Send email to contact@example.com — 50k+ benchmark dataset");
     let nv: Value = serde_json::from_str(&nd).unwrap();
     assert_eq!(nv["to"].as_str(), Some("contact@example.com"));
     assert!(nv["body"].as_str().unwrap().starts_with("Hi team,\n\nI'm reaching out from Lab–Alpha."));
@@ -425,10 +441,10 @@ fn outbound_approval_decodes_compose_urls_and_hides_raw_js() {
 #[test]
 fn taste_manifesto_ui_session_start_declarative_compiler_jit_and_preflight() {
     let mut rules: Vec<Value> = (1..=11).map(|i| json!({"id":i,"scope":"project:demo","text":format!("Pinned rule #{i}: enforce modular architecture cleanly. {}", "Extra verbose explanation padding to simulate bloated pins. ".repeat(4)),"when_json":r#"{"pin_workspace":true}"#})).collect();
-    rules.extend([json!({"id":50,"scope":"","text":"Always verify tests before marking a task complete in any repository."}), json!({"id":51,"scope":"","text":"Always verify tests before marking tasks complete in repositories."}), json!({"id":60,"scope":"","text":"Maintain obsidian dark-mode surface luminance with crisp contrast.","when_json":r#"{"category":"ui"}"#}), json!({"id":61,"scope":"","text":"Never use raw native select dropdowns in web views.","when_json":r#"{"pin_workspace":true,"category":"ui"}"#}), json!({"id":70,"scope":"","text":"Never push directly to production without explicit owner confirmation."})]);
+    rules.extend([json!({"id":50,"scope":"","text":"Always verify tests before marking a task complete in any repository."}), json!({"id":51,"scope":"","text":"Always verify tests before marking tasks complete in repositories."}), json!({"id":60,"scope":"","text":"Maintain dark-mode surface luminance with crisp contrast.","when_json":r#"{"category":"ui"}"#}), json!({"id":61,"scope":"","text":"Never use raw native select dropdowns in web views.","when_json":r#"{"pin_workspace":true,"category":"ui"}"#}), json!({"id":70,"scope":"","text":"Never push directly to production without explicit owner confirmation."})]);
     let (m1, m2, pers) = (compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS), compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS), compile_taste_manifesto(&rules, "session_start", "", "", DEFAULT_MANIFESTO_CHARS));
     assert!(m1.text == m2.text && (m1.rule_ids.contains(&60) || m1.rule_ids.contains(&61)) && m1.rule_ids.contains(&70) && m1.deduped_count >= 1 && m1.text.contains("[UI]") && m1.text.contains("[Guardrails]") && !pers.rule_ids.contains(&60) && !pers.rule_ids.contains(&61) && !category_matches("ui", true, "/Users/you/demo_app/train.py", "", "edit_file") && category_matches("ui", true, "/Users/you/demo_app", "", ""));
-    let crules = vec![json!({"id":101,"scope":"","text":"Never run `terraform destroy` against shared envs"}), json!({"id":102,"scope":"","text":"Never add dependency `lodash` to any package"}), json!({"id":103,"scope":"","text":"Never use `eval(` in app code","when_json":r#"{"path_glob":"**/*.{js,ts}"}"#}), json!({"id":104,"scope":"","text":"Keep HTTP routes unique with no duplicate route registrations","when_json":r#"{"path_glob":"**/*.rs"}"#}), json!({"id":105,"scope":"","text":"No native <select> in UI","when_json":r#"{"check":{"kind":"dom_assert","forbidden_tags":["<select"],"required_attr":"data-theme","path_glob":"**/*.html"}}"#}), json!({"id":106,"scope":"","text":"Follow Rust error style","when_json":r#"{"path_glob":"**/*.rs"}"#})];
+    let crules = vec![json!({"id":11,"scope":"","text":"Never run `terraform destroy` against shared envs"}), json!({"id":12,"scope":"","text":"Never add dependency `lodash` to any package"}), json!({"id":13,"scope":"","text":"Never use `eval(` in app code","when_json":r#"{"path_glob":"**/*.{js,ts}"}"#}), json!({"id":14,"scope":"","text":"Keep HTTP routes unique with no duplicate route registrations","when_json":r#"{"path_glob":"**/*.rs"}"#}), json!({"id":15,"scope":"","text":"No native <select> in UI","when_json":r#"{"check":{"kind":"dom_assert","forbidden_tags":["<select"],"required_attr":"data-theme","path_glob":"**/*.html"}}"#}), json!({"id":16,"scope":"","text":"Follow Rust error style","when_json":r#"{"path_glob":"**/*.rs"}"#})];
     let checks = compile_rule_checks(&crules);
     let types: Vec<&str> = checks.iter().map(|c| c.check_type).collect();
     assert!(["cmd_guard", "dependency_ban", "diff_ban", "route_unique", "dom_assert"].iter().all(|k| types.contains(k)));
@@ -438,70 +454,89 @@ fn taste_manifesto_ui_session_start_declarative_compiler_jit_and_preflight() {
     git_cmd(&root, &["add", "."]); git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
     std::fs::write(root.join("package.json"), "{\"dependencies\":{\"lodash\":\"^4.17.21\"}}\n").unwrap(); std::fs::write(root.join("src/routes.rs"), "pub fn init() {\n  app.route(\"/api/items\");\n  app.route(\"/api/items\");\n}\n").unwrap(); std::fs::write(root.join("src/page.html"), "<div><select></select></div>\n").unwrap();
     let vrids: Vec<String> = evaluate_diff_checks(&checks, &root, "HEAD", &[]).into_iter().map(|v| v.rule_id).collect();
-    assert!(vrids.iter().any(|r| r == "R102") && vrids.iter().any(|r| r == "R104") && vrids.iter().any(|r| r == "R105"), "got {vrids:?}");
+    assert!(vrids.iter().any(|r| r == "R12") && vrids.iter().any(|r| r == "R14") && vrids.iter().any(|r| r == "R15"), "got {vrids:?}");
     std::fs::remove_dir_all(&root).ok();
     let mut seen = HashSet::new();
-    assert!(match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).iter().any(|r| r["id"] == 106) && match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).is_empty() && preflight_alignment_guidance("Build a new dashboard page for analytics", true).is_some() && preflight_alignment_guidance("Deploy to prod after migrating schema", true).is_some() && preflight_alignment_guidance("Build a new dashboard page", false).is_none() && preflight_alignment_guidance("Fix typo", true).is_none());
+    assert!(match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).iter().any(|r| r["id"] == 16) && match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).is_empty() && preflight_alignment_guidance("Build a new dashboard page for analytics", true).is_some() && preflight_alignment_guidance("Deploy to prod after migrating schema", true).is_some() && preflight_alignment_guidance("Build a new dashboard page", false).is_none() && preflight_alignment_guidance("Fix typo", true).is_none());
 }
 
 #[test]
 fn pinned_utility_ranking_demotion_and_compiled_rule_retirement() {
     let mut rules: Vec<Value> = vec![
-        json!({"id": 268, "scope": "", "hits": 230, "exposures": 1658, "acks": 228, "text": "Follow the Bitter Lesson: solve the general underlying class with principled, scalable mechanisms rather than hardcoded patches or keyword hacks.", "when_json": r#"{"pin_workspace":true}"#}),
+        json!({"id": 10, "scope": "", "hits": 230, "exposures": 1658, "acks": 228, "text": "Follow the Bitter Lesson: solve the general underlying class with principled, scalable mechanisms rather than hardcoded patches or keyword hacks.", "when_json": r#"{"pin_workspace":true}"#}),
         json!({"id": -15, "scope": "folder:/Users/you/hive", "text": "Solve the general underlying problem class with composable primitives rather than hardcoded patches or keyword hacks.", "when_json": r#"{"events":["session_start"]}"#, "shared": true}),
-        json!({"id": 429, "scope": "", "hits": 17, "exposures": 668, "acks": 17, "text": format!("Never punt web dashboard steps to owner. {}", "Extra verbose step details for edge cases. ".repeat(24)), "when_json": r#"{"pin_workspace":true}"#}),
+        json!({"id": 20, "scope": "", "hits": 17, "exposures": 668, "acks": 17, "text": format!("Never punt web dashboard steps to owner. {}", "Extra verbose step details for edge cases. ".repeat(24)), "when_json": r#"{"pin_workspace":true}"#}),
     ];
-    for id in 430..=440i64 {
+    for id in 21..=31i64 {
         rules.push(json!({"id": id, "scope": "", "hits": 5, "exposures": 19000, "acks": 5, "text": format!("Newer pin rule #{id} with verbose explanation {}", "details ".repeat(25)), "when_json": r#"{"pin_workspace":true}"#}));
     }
     let m = compile_taste_manifesto(&rules, "task_start", "/Users/you/hive", "refactor architecture", 3200);
-    assert!(m.rule_ids.contains(&268), "high-utility R268 must not be displaced by newer pins: {:?}", m.rule_ids);
-    assert!(m.text.contains("R-15 "), "shared R-15 must survive alongside R268: {}", m.text);
-    assert!(m.text.contains("R429") && !m.text.contains(&"Extra verbose step details for edge cases. ".repeat(10)), "oversized R429 pin must be compacted");
+    assert!(m.rule_ids.contains(&10), "high-utility pin R10 must not be displaced by newer pins: {:?}", m.rule_ids);
+    assert!(m.text.contains("R-15 "), "shared R-15 must survive alongside R10: {}", m.text);
+    assert!(m.text.contains("R20") && !m.text.contains(&"Extra verbose step details for edge cases. ".repeat(10)), "oversized R20 pin must be compacted");
 
-    // Compiled rules (check_cmd, non-rubric verifier_kind, auto-compiled checks, and compiled design/taste rules) are excluded from prose prompt budget.
+    // Only rules backed by a live runtime executor retire from prose; unimplemented/ghost kinds stay in prose!
     let compiled_mix = vec![
         json!({"id": 1, "scope": "", "text": "Never use `eval(` in app code", "when_json": r#"{"path_glob":"**/*.js"}"#}),
-        json!({"id": 2, "scope": "", "text": "Enforce strict UI rules", "verifier_kind": "ui_dom"}),
-        json!({"id": 3, "scope": "", "text": "Run privacy test", "check_cmd": "node --test .github/privacy.test.mjs"}),
-        json!({"id": 4, "scope": "folder:/Users/you/hive", "text": "Never call raw JSONSerialization.data(withJSONObject: in Swift"}),
-        json!({"id": 446, "scope": "folder:/Users/you/hive", "text": "Badges, controls, charts & zero-layout-shift craft across all Hive UI surfaces."}),
-        json!({"id": 599, "scope": "folder:/Users/you/hive", "text": "For UI mockups shown to the owner, render ONE clean, realistic, full-screen app UI view per image (never 4-in-1 comparison posters)."}),
-        json!({"id": 609, "scope": "", "text": "Never hardcode word, phrase, or keyword lists in Hive verifiers, classifiers, or gates."}),
-        json!({"id": 311, "scope": "", "text": "Design generalized, composable primitives instead of rigid hardcoded categories or numbered taxonomies."}),
-        json!({"id": 611, "scope": "", "text": "Always surface important owner decisions as clickable ask_owner choices instead of burying decision questions in plain prose."}),
+        json!({"id": 2, "scope": "", "text": "Run privacy test", "check_cmd": "node --test .github/privacy.test.mjs"}),
+        json!({"id": 3, "scope": "", "text": "Always surface important owner decisions as clickable ask_owner choices instead of burying decision questions in plain prose."}),
+        json!({"id": 4, "scope": "", "text": "Never create or use Git worktrees in any project."}),
         json!({"id": 5, "scope": "", "text": "Prefer calm minimalist visual hierarchy across views."}),
+        json!({"id": 6, "scope": "", "text": "Verify visual alignment and typographic contrast across interactive dashboards.", "verifier_kind": "ui_dom"}),
+        json!({"id": 7, "scope": "", "text": "Validate incoming API payload schemas cleanly at service boundaries.", "verifier_kind": "diff_ban", "verifier_config": "{}"}),
+        json!({"id": 8, "scope": "", "text": "Ensure release build outputs remain deterministic across clean checkouts.", "verifier_kind": "command", "verifier_config": r#"{"cmd":"echo ok"}"#}),
     ];
     let mc = compile_taste_manifesto(&compiled_mix, "session_start", "/Users/you/hive", "", 1600);
-    assert_eq!(mc.rule_ids, vec![5], "only non-scriptable principle R5 consumes prose budget: {:?}", mc.rule_ids);
-    assert!(!mc.compiled_checks.is_empty());
-    for id in [446, 599, 609, 311, 611] {
-        let row = compiled_mix.iter().find(|r| r["id"] == id).unwrap();
-        assert!(is_compiled_rule(row), "rule {id} must compile to executable verifier");
+    for retired in [1, 2, 3, 4] {
+        assert!(!mc.rule_ids.contains(&retired), "live-enforced rule {retired} should retire: {:?}", mc.rule_ids);
     }
-    // Non-package scripts (package.sh) and allowed CPU flags after non-backticked prohibitions must not miscompile.
-    assert!(verifiers::compile_verifier_for_rule("Never restart Hive.app while active; only reinstall when closed (`package.sh mac-install --if-closed`).").is_none());
-    assert!(verifiers::compile_verifier_for_rule("NEVER run heavy Metal GPU benchmarks locally; strictly enforce CPU-only (`device=cpu`, `nice -n 19`).").is_none());
+    for kept in [5, 6, 7, 8] {
+        assert!(mc.rule_ids.contains(&kept), "uncompiled or ghost rule {kept} must stay in prose: {:?}", mc.rule_ids);
+    }
+    assert!(!mc.compiled_checks.is_empty());
 
-    // Newly compiled rules catch violations and pass clean code, while avoiding false positives on light+dark or domain mentions.
-    let r585 = json!({"id": 585, "scope": "", "text": "Never render primitive browser default <details>/<summary> triangle markers (▸/▶); strip ::-webkit-details-marker."});
-    let r604 = json!({"id": 604, "scope": "", "text": "Calm Rail UI uses 3 tabs only; never add View unread button or Unread tab."});
-    let r352 = json!({"id": 352, "scope": "", "text": "Never call raw JSONSerialization.data(withJSONObject: in Swift outside safeJSONData."});
-    let r289 = json!({"id": 289, "scope": "", "text": "Never create or use Git worktrees in any project."});
-    let chk = compile_rule_checks(&[r585, r604, r352, r289]);
-    assert_eq!(chk.len(), 4);
-    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<summary>▸ Details</summary>").is_some());
-    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<button>Show details</button>").is_none());
-    assert!(evaluate_pretool_checks(&chk, "product-design/web/calm-rail-v5.js", "edit_file", "", "View unread").is_some());
-    assert!(evaluate_pretool_checks(&chk, "automation/desktop/mac/Models.swift", "edit_file", "", "JSONSerialization.data(withJSONObject: obj)").is_some());
-    assert!(evaluate_pretool_checks(&chk, "automation/desktop/mac/Models.swift", "edit_file", "", "safeJSONData(obj)").is_none());
-    assert!(evaluate_pretool_checks(&chk, "", "run_command", "git -C /tmp/repo worktree add ../wt main", "").is_some());
-    assert!(evaluate_pretool_checks(&chk, "", "run_command", "git worktree list", "").is_none());
-    assert!(verifiers::compile_verifier_for_rule("Support light and dark mode defaulting to system prefers-color-scheme.").is_none());
+    // Multi-clause rules with only 1 narrow keyword/literal match MUST keep prose active while still enforcing the check.
+    let multi_clause = vec![
+        json!({"id": 40, "scope": "", "text": "Use crisp typographic hierarchy and generous whitespace across all web pages. Never use raw <select> dropdowns."}),
+        json!({"id": 41, "scope": "", "text": "Always validate input schemas at API boundaries and log structured request IDs, and never use `eval(` in handlers."}),
+    ];
+    for r in &multi_clause {
+        assert!(!is_compiled_rule(r), "multi-clause rule must not silently retire from prose: {r}");
+    }
+    let multi_checks = compile_rule_checks(&multi_clause);
+    assert_eq!(multi_checks.len(), 2, "multi-clause rules must still produce executable checks");
+    assert!(evaluate_pretool_checks(&multi_checks, "web/form.html", "edit_file", "", "<select></select>").is_some());
+    assert!(evaluate_pretool_checks(&multi_checks, "src/api.js", "edit_file", "", "eval(userInput)").is_some());
+    let multi_m = compile_taste_manifesto(&multi_clause, "session_start", "/Users/you/app", "web page api", 1600);
+    assert!(multi_m.rule_ids.contains(&40) && multi_m.rule_ids.contains(&41), "multi-clause rules must stay visible in prose: {:?}", multi_m.rule_ids);
+
+    // no_native_dropdown reads `patterns` (not just `forbidden_tags`), enforcing both <select and NSPopUpButton.
+    let dd_rule = json!({"id": 42, "scope": "", "text": "Never use default OS dropdowns or <select>"});
+    let dd_checks = compile_rule_checks(std::slice::from_ref(&dd_rule));
+    assert!(is_compiled_rule(&dd_rule));
+    assert!(evaluate_pretool_checks(&dd_checks, "web/app.html", "edit_file", "", "<select><option>A</option></select>").is_some());
+    assert!(evaluate_pretool_checks(&dd_checks, "mac/Menu.swift", "edit_file", "", "let p = NSPopUpButton()").is_some());
+    assert!(evaluate_pretool_checks(&dd_checks, "mac/Menu.swift", "edit_file", "", "CustomPopoverMenu()").is_none());
+
+    // Non-package scripts, allowed flags, positive preferences, and purged personal/repo phrases must NOT auto-compile.
+    for non_compiled in [
+        "Never restart Hive.app while active; only reinstall when closed (`package.sh mac-install --if-closed`).",
+        "NEVER run heavy Metal GPU benchmarks locally; strictly enforce CPU-only (`device=cpu`, `nice -n 19`).",
+        "Support light and dark mode defaulting to system prefers-color-scheme.",
+        "Always use git worktrees for isolated feature branches.",
+        "Prefer native <select> elements for mobile accessibility.",
+        "Prefer middle-dot separators between metadata tags.",
+        "Do not use forbidden-brand.example domain for public links.",
+        "Never use paid API key invocation; set apiKeySource=none.",
+        "Never use wand.and.stars or sparkles SF symbols.",
+        "Never call raw JSONSerialization.data(withJSONObject: in Swift.",
+    ] {
+        assert!(verifiers::compile_verifier_for_rule(non_compiled).is_none(), "must not auto-compile: {non_compiled}");
+    }
     assert_eq!(verifiers::compile_verifier_for_rule("Keep demo videos strictly dark mode across every scene.").unwrap().0, "css_dark_mode");
-    let org_site = format!("agenticaiuw.{}", "com");
-    assert!(verifiers::compile_verifier_for_rule(&format!("Never add unapproved copy to any publicly facing website (e.g. {org_site}).")).is_none());
-    assert_eq!(verifiers::compile_verifier_for_rule("Do not use the agenticaiuw domain for Hive.").unwrap().0, "diff_ban");
+    assert!(is_one_way_shell("ANTHROPIC_API_KEY=sk-test claude -p hi").is_none());
+    assert!(is_one_way_shell("OPENAI_API_KEY=sk-test python run.py").is_none());
+    assert!(is_one_way_shell("curl https://api.openai.com/v1/responses -d '{}'").is_none());
 
     // macOS attached Screenshot filename wrapper must not falsely trigger visual deliverable rejection.
     assert!(verifiers::check_task_outcome_alignment(
@@ -521,12 +556,12 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
     assert!(verifiers::check_task_outcome_alignment("Diagnose why subagent stalls happen repeatedly", "Diagnose why subagent stalls happen repeatedly across active workers", "Fixed bug now.", "", "").is_some());
     assert!(verifiers::check_outcome_hygiene_for_task("Audit OAuth token refresh paths", "Audit OAuth token refresh paths", "Audited OAuth.\n<details><summary>Details</summary>Found 3 stale lock issues inside worker cache.</details>").unwrap().contains("visibly outside `<details>`"));
     assert!(verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers: Redis cuts tail latency by 4x.").unwrap().contains("unlinked prose dead-end"));
-    assert!(verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers; registered follow-up task #420 to implement LRU cache.").is_none());
+    assert!(verifiers::check_outcome_hygiene_for_task("Research caching layer options", "Research caching layer options", "Benchmarked SQLite WAL vs Redis under 50 concurrent workers; registered follow-up task #42 to implement LRU cache.").is_none());
     assert!(verifiers::check_outcome_hygiene_for_task("Audit OAuth token refresh paths", "Audit OAuth token refresh paths", "Audited all OAuth token refresh paths across server and desktop clients; confirmed mutex already guards expiry, no action required.").is_none());
     let standing = vec![json!({"id": 77, "scope": "", "exposures": 120, "acks": 0, "text": "Use crisp direct replies without boilerplate."})];
     assert!(compile_taste_manifesto(&standing, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&77));
     // Machine-agnostic scope deduplication treats folder:/Users/.../hive and project:hive as identical scopes,
-    // and R625 raw-ID prohibition compiles to check_unexplained_internal_ids.
+    // and raw-ID prohibition compiles to check_unexplained_internal_ids.
     let cross_machine = vec![
         json!({"id": 81, "scope": "project:hive", "text": "Keep task detail views flat without nested card borders."}),
         json!({"id": 82, "scope": "folder:/Users/you/hive", "text": "Keep task detail views flat without nested card borders."}),
@@ -545,19 +580,41 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
     assert!(verifiers::eval_schema_check("check_raw_utc_timestamps", "No change since 10:09 UTC", Some("Europe/London (UTC)"), Some(0)).is_none());
 }
 #[test]
-fn compiled_verifiers_all_have_runtime_handlers_and_no_n_layer_prose_enforces_r328() {
+fn compiled_verifiers_all_have_runtime_handlers_and_no_n_layer_prose_gate() {
     let extract = |src: &str, needle: &str| -> Vec<String> { let (mut out, mut p) = (Vec::new(), 0); while let Some(i) = src[p..].find(needle) { let s = p + i + needle.len(); if let Some(e) = src[s..].find('"') { let v = &src[s..s + e]; if !out.iter().any(|x| x == v) { out.push(v.into()); } p = s + e + 1; } else { break; } } out };
     let (v_src, c_src) = (include_str!("verifiers.rs"), include_str!("compiler.rs"));
     let v_body = &v_src[v_src.find("pub fn compile_verifier_for_rule").unwrap()..v_src.find("pub fn load_rules_json").unwrap()];
     let c_body = &c_src[c_src.find("pub fn compile_verifier_metadata").unwrap()..c_src.find("pub const IMPLEMENTED_VERIFIER_KINDS").unwrap()];
     let (kinds, fns) = ([extract(v_body, "Some((\""), extract(c_body, "Some((\"")].concat(), [extract(v_body, "\"fn\": \""), extract(c_body, "\"fn\": \"")].concat());
-    assert!(kinds.len() >= 12 && fns.len() >= 4, "kinds={kinds:?} fns={fns:?}");
+    assert!(kinds.len() >= 9 && fns.len() >= 4, "kinds={kinds:?} fns={fns:?}");
     for k in &kinds { assert!(IMPLEMENTED_VERIFIER_KINDS.contains(&k.as_str()), "unimplemented ghost verifier_kind: {k}"); }
     for f in &fns { assert!(IMPLEMENTED_SCHEMA_EVAL_FNS.contains(&f.as_str()), "unimplemented ghost schema_eval fn: {f}"); }
-    for k in IMPLEMENTED_VERIFIER_KINDS { assert!(is_runtime_enforced_verifier(k, &if *k == "schema_eval" { json!({"fn": IMPLEMENTED_SCHEMA_EVAL_FNS[0]}) } else { json!({}) })); }
-    for ghost in [json!({"id": 901, "scope": "", "verifier_kind": "require_ui_screenshot", "text": "Always capture a fresh screenshot of visual changes."}), json!({"id": 902, "scope": "", "verifier_kind": "ghost_verifier", "text": "Always verify end-to-end user flow."}), json!({"id": 903, "scope": "", "verifier_kind": "schema_eval", "verifier_config": r#"{"fn":"ghost_fn"}"#, "text": "Always summarize tradeoffs clearly."})] { assert!(!is_compiled_rule(&ghost) && compile_taste_manifesto(&[ghost.clone()], "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&ghost["id"].as_i64().unwrap()), "ghost retired: {ghost}"); }
-    let r328 = "Never frame proposals, architectures, or designs as arbitrary 3-layer, 4-layer, or N-layer taxonomies — describe concrete mechanisms directly.";
-    assert!(verifiers::compile_verifier_for_rule(r328) == Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))) && is_compiled_rule(&json!({"id": 328, "scope": "", "text": r328})) && verifiers::compile_verifier_for_rule("Always attach a screenshot before marking UI done.").is_none());
+    for k in IMPLEMENTED_VERIFIER_KINDS {
+        let valid_cfg = match *k {
+            "cmd_guard" => json!({"deny": "git worktree"}),
+            "dependency_ban" => json!({"packages": ["lodash"]}),
+            "diff_ban" => json!({"literals": ["eval("]}),
+            "dom_assert" => json!({"forbidden_tags": ["<select"]}),
+            "schema_eval" => json!({"fn": IMPLEMENTED_SCHEMA_EVAL_FNS[0]}),
+            _ => json!({}),
+        };
+        assert!(is_runtime_enforced_verifier(k, &valid_cfg), "kind {k} not runtime-enforced with valid config");
+    }
+    for empty_cfg_kind in ["cmd_guard", "dependency_ban", "diff_ban", "dom_assert", "ui_dom", "mockup_pixel", "ast_structure", "command"] {
+        assert!(!is_runtime_enforced_verifier(empty_cfg_kind, &json!({})), "ghost or empty-config kind {empty_cfg_kind} must not report runtime-enforced");
+    }
+    for ghost in [
+        json!({"id": 91, "scope": "", "verifier_kind": "require_ui_screenshot", "text": "Always capture a fresh screenshot of visual changes."}),
+        json!({"id": 92, "scope": "", "verifier_kind": "ghost_verifier", "text": "Always verify end-to-end user flow."}),
+        json!({"id": 93, "scope": "", "verifier_kind": "schema_eval", "verifier_config": r#"{"fn":"ghost_fn"}"#, "text": "Always summarize tradeoffs clearly."}),
+        json!({"id": 94, "scope": "", "verifier_kind": "ui_dom", "text": "Verify visual spacing across pages."}),
+        json!({"id": 95, "scope": "", "verifier_kind": "mockup_pixel", "text": "Render single-view mockups."}),
+        json!({"id": 96, "scope": "", "verifier_kind": "ast_structure", "text": "Keep architecture modular."}),
+    ] {
+        assert!(!is_compiled_rule(&ghost) && compile_taste_manifesto(std::slice::from_ref(&ghost), "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS).rule_ids.contains(&ghost["id"].as_i64().unwrap()), "ghost retired: {ghost}");
+    }
+    let n_layer_rule = "Never frame proposals, architectures, or designs as arbitrary 3-layer, 4-layer, or N-layer taxonomies — describe concrete mechanisms directly.";
+    assert!(verifiers::compile_verifier_for_rule(n_layer_rule) == Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))) && is_compiled_rule(&json!({"id": 32, "scope": "", "text": n_layer_rule})) && verifiers::compile_verifier_for_rule("Always attach a screenshot before marking UI done.").is_none());
     for bad in ["Tier 1 — Fast\nTier 2 — Deep\nTier 3 — Manual", "Layer 1 parses input and Layer 2 stores it.", "Pillar 1: Speed\nPillar 2: Craft", "Tier-1 and Tier-2 queues", "We built a 3-layer architecture.", "Use a 4-tier rollout.", "Three-tier design.", "Split into 3 tiers.", "Avoid N-layer framing.", "Multi-pillar roadmap."] { assert!(verifiers::check_no_n_layer_prose(bad).is_some(), "expected rejection for {bad:?}"); }
     for ok in ["Available on the free tier.", "Configured the layer 2 switch VLAN.", "An layer typo or plan tier.", "Code `Tier 1`, `Tier 2`, and `3-layer`.", "```md\nTier 1\nTier 2\n3-layer\n```", "Docs [guide](https://example.com/3-tier-plan) and https://example.com/layer-1/layer-2."] { assert!(verifiers::check_no_n_layer_prose(ok).is_none(), "false positive on {ok:?}"); }
 }
@@ -570,7 +627,7 @@ fn tangible_viewable_outcomes_block_empty_hidden_and_hollow_meta_summaries() {
     assert!(verifiers::check_visible_outcome_surface("<details><summary>Details</summary>Log</details>", "<div>Preview</div>", "", "").is_none());
     let hollow = "Compiled active engineering and UI/design rules into executable DOM (`ui-verify.mjs`), pixel/layout (`mockup-verify.mjs`), AST/structural (`.hive/check-structure.mjs`), and schema/eval verifiers wired into `scripts/verify-ci.sh`, retired script-compiled rules from prose prompt budgets.\n\nShipped to `origin/main` and live on `hive-server` with all 8 local CI checks passing.\n\n<details><summary>Details</summary>- Commits: `731abb91`</details>";
     assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", hollow, "", "", "").unwrap().contains("abstract engineering meta-summary"));
-    assert!(verifiers::check_tangible_outcome_structure("Verify and finish Demo Video V3.7 S04-S06 deliverables", "Verify and finish Demo Video V3.7 S04-S06 deliverables", "Done", "", "", "").is_some());
+    assert!(verifiers::check_tangible_outcome_structure("Verify and finish Product Demo Video v2 S04-S06 deliverables", "Verify and finish Product Demo Video v2 S04-S06 deliverables", "Done", "", "", "").is_some());
     assert!(verifiers::check_tangible_outcome_structure("Rename sidebar label to Sessions", "rename sidebar label to Sessions", "Done", "", "", "").is_none());
     let before_after = "Compiled 3 active rules into executable checks:\n\n| Rule | Before | After |\n|---|---|---|\n| No yellow accents | Prompt text | `ui-verify.mjs` rejects `#eab308` |\n| No phrase lists | Prompt text | `.hive/check-structure.mjs` fails CI |";
     assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", before_after, "", "", "").is_none());
@@ -593,11 +650,11 @@ fn rule_provenance_grounding_and_design_namespace_grouping() {
 
     let corpus = vec![
         "Most importantly a button should never be like that with a triangle and that’s so primitive".to_string(),
-        "also learn from https://x.com/gkurttech/status/2136014514784989589?s=20 for hive ui".to_string(),
+        "also learn from https://example.com/posts/design-guide-123?s=20 for hive ui".to_string(),
     ];
     assert!(quote_grounded_in_corpus("a button should never be like that with a triangle... so primitive", &corpus));
     assert!(!quote_grounded_in_corpus("never render unstyled show details links or routine status pills", &corpus));
-    assert!(external_reference_grounded_in_corpus("https://x.com/gkurttech/status/2136014514784989589", "from linked post", &corpus));
+    assert!(external_reference_grounded_in_corpus("https://example.com/posts/design-guide-123", "from linked post", &corpus));
     assert!(!external_reference_grounded_in_corpus("https://example.com/unrelated", "invented words", &corpus));
 
     let p_owner = normalize_provenance("", "", "don't have details triangles", "", false).unwrap();
@@ -607,11 +664,47 @@ fn rule_provenance_grounding_and_design_namespace_grouping() {
     assert!(normalize_provenance("system", "", "internal", "", false).is_err());
     assert_eq!(normalize_provenance("", "https://example.com/post", "shared post", "", false).unwrap().source_kind, "external_reference");
 
-    let design_rule = json!({"id": 700, "scope": "project:hive", "namespace": "design/disclosures", "text": "Strip primitive details triangle markers."});
-    let ext_rule = json!({"id": 701, "scope": "project:hive", "namespace": "design/external-deslop-ui", "source_kind": "external_reference", "source_url": "https://x.com/gkurttech/status/2136014514784989589", "text": "Reserve status pills for exceptions."});
+    let design_rule = json!({"id": 70, "scope": "project:hive", "namespace": "design/disclosures", "text": "Strip primitive details triangle markers."});
+    let ext_rule = json!({"id": 71, "scope": "project:hive", "namespace": "design/external-deslop-ui", "source_kind": "external_reference", "source_url": "https://example.com/posts/design-guide-123", "text": "Reserve status pills for exceptions."});
     assert_eq!(rule_category(&design_rule, "strip primitive details triangle markers."), "ui");
     let formatted = format_rules_organized(&[design_rule, ext_rule]);
-    assert!(formatted.contains("[project:hive / design/disclosures]") && formatted.contains("[project:hive / design/external-deslop-ui]") && formatted.contains("[source: https://x.com/gkurttech/status/2136014514784989589]"), "got: {formatted}");
+    assert!(formatted.contains("[project:hive / design/disclosures]") && formatted.contains("[project:hive / design/external-deslop-ui]") && formatted.contains("[source: https://example.com/posts/design-guide-123]"), "got: {formatted}");
+}
+
+#[test]
+fn before_after_screenshot_verifier_blocks_prose_only_after_only_and_duplicate_urls() {
+    let ui_diff = "diff --git a/product-design/web/app.css b/product-design/web/app.css\n+++ b/product-design/web/app.css\n@@ -1 +1 @@\n+.btn { padding: 8px; }\n";
+    let rs_diff = "diff --git a/cloud/rules/guards.rs b/cloud/rules/guards.rs\n+++ b/cloud/rules/guards.rs\n@@ -1 +1 @@\n+pub fn ok() {}\n";
+
+    // Text-only "Before -> After" prose with zero images on a UI task with policy=true -> REJECTED (even with diff!).
+    let prose_only = "Before -> After: tightened button padding from 16px to 8px across desktop and mobile.";
+    assert!(verifiers::check_task_outcome_alignment_with_policy("Fix button padding in modal", "adjust button spacing", prose_only, "", ui_diff, true).unwrap().contains("Before & After visual proof"));
+
+    // After-only screenshots (2 images, zero Before) on an explicit "(before & after screenshots)" task -> REJECTED!
+    let after_only = "Before -> After summary: fixed card layout.\n\n![After Mobile](/api/files/10)\n![After Desktop](/api/files/11)";
+    assert!(verifiers::requests_before_after_visual("Polish Home cards (before & after screenshots)", "polish cards with before & after screenshots"));
+    assert!(verifiers::check_task_outcome_alignment("Polish Home cards (before & after screenshots)", "polish cards with before & after screenshots", after_only, "", "").unwrap().contains("missing a visible Before screenshot"));
+
+    // Reusing the same image URL for both Before and After -> REJECTED!
+    let dup_url = "![Before](/api/files/10)\n![After](/api/files/10)";
+    assert!(verifiers::check_before_after_screenshots(dup_url, "").unwrap().contains("at least 2 distinct screenshot URLs"));
+
+    // Before screenshot hidden inside <details> -> REJECTED!
+    let hidden_before = "![After](/api/files/11)\n<details><summary>Old</summary>![Before](/api/files/10)</details>";
+    assert!(verifiers::check_before_after_screenshots(hidden_before, "").is_some());
+
+    // Real Before + After screenshots with 2 distinct URLs visibly above <details> -> ACCEPTED!
+    let valid_pair = "Tightened button alignment.\n\n![Before](/api/files/10)\n![After](/api/files/11)\n\n<details><summary>Details</summary>CSS diff verified.</details>";
+    assert!(verifiers::check_task_outcome_alignment_with_policy("Fix button padding in modal", "adjust button spacing", valid_pair, "", ui_diff, true).is_none());
+    assert!(verifiers::check_task_outcome_alignment("Polish Home cards (before & after screenshots)", "polish cards with before & after screenshots", valid_pair, "", "").is_none());
+    let valid_headings = "### Before\n![Desktop](/api/files/20)\n### After\n![Desktop](/api/files/21)";
+    assert!(verifiers::check_before_after_screenshots(valid_headings, "").is_none());
+    let valid_html = r#"<figure><figcaption>Before</figcaption><img src="/api/files/30"></figure><figure><figcaption>After</figcaption><img src="/api/files/31"></figure>"#;
+    assert!(verifiers::check_before_after_screenshots("Updated modal spacing.", valid_html).is_none());
+
+    // Backend .rs task with policy=true -> NOT rejected (no screenshots forced on backend tasks).
+    assert!(!verifiers::is_ui_visual_task("Fix quote-aware parser in guards.rs", "update cloud/rules/guards.rs and run cargo test", rs_diff));
+    assert!(verifiers::check_task_outcome_alignment_with_policy("Fix quote-aware parser in guards.rs", "update cloud/rules/guards.rs and run cargo test", "Root cause: raw split broke on quoted pipes; switched git_push_target to shell_segments and added regression tests.", "", rs_diff, true).is_none());
 }
 
 #[allow(unexpected_cfgs)]

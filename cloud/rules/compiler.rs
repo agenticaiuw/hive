@@ -72,7 +72,7 @@ pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, p
             if c.rule_id == 0 || compiled_ids.insert(c.rule_id) { compiled_checks.push(c); }
         }
         if !(r["code"].is_null() || r["code"].as_str().is_some_and(str::is_empty)) { continue; }
-        // @synthesis: unify retirement on compile_rule_status() so script-backed design/taste rules also leave prose budget (#4227/#4354).
+        // Retire rules from prose budget only when compile_rule_status() confirms full runtime enforcement.
         if is_comp { jit_hidden += 1; continue; }
         let low = r["text"].as_str().unwrap_or("").to_ascii_lowercase();
         if w.as_ref().is_some_and(is_jit_when) || !category_matches(rule_category(r, &low), w.as_ref().and_then(|o| o.get("category")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()), target_path, &prompt_low, "") { jit_hidden += 1; continue; }
@@ -178,16 +178,27 @@ fn check_from_kind(rid: i64, summary: &str, pg: &str, kind: &str, cfg: &Value) -
         "cmd_guard" => { let d = [str_arr(cfg, "deny_patterns"), str_arr(cfg, "deny")].concat(); (!d.is_empty()).then(|| mk("cmd_guard", CompiledCheckKind::CmdGuard { deny_patterns: d })).flatten() }
         "dependency_ban" => { let p = [str_arr(cfg, "packages"), str_arr(cfg, "ban_dependency")].concat(); (!p.is_empty()).then(|| mk("dependency_ban", CompiledCheckKind::DependencyBan { packages: p })).flatten() }
         "diff_ban" | "no_yellow_accent" | "no_middle_dot" => {
-            let mut l = [str_arr(cfg, "added_literals"), str_arr(cfg, "literals")].concat(); if kind == "no_middle_dot" && l.is_empty() { l.push(" · ".into()); }
+            let mut l = [str_arr(cfg, "added_literals"), str_arr(cfg, "literals")].concat();
+            if kind == "no_middle_dot" && l.is_empty() {
+                let sep = cfg["separator"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("·");
+                l.push(format!(" {sep} "));
+            }
             let by = kind == "no_yellow_accent" || cfg["ban_yellow_hex"].as_bool().unwrap_or(false);
             let g = cfg["path_glob"].as_str().or_else(|| cfg["diff_glob"].as_str()).unwrap_or(if kind == "diff_ban" { pg } else { UI_GLOB }).into();
             (!l.is_empty() || by).then(|| mk("diff_ban", CompiledCheckKind::DiffBan { literals: l, path_glob: g, ban_yellow_hex: by })).flatten()
         }
         "route_unique" => mk("route_unique", CompiledCheckKind::RouteUnique { path_glob: cfg["path_glob"].as_str().unwrap_or(pg).into() }),
         "dom_assert" | "css_dark_mode" | "no_native_dropdown" => {
-            let (mut ft, mut fc, req) = (str_arr(cfg, "forbidden_tags"), str_arr(cfg, "forbidden_css"), cfg["required_attr"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from));
-            if kind == "no_native_dropdown" && ft.is_empty() { ft.push("<select".into()); }
+            let mut ft = str_arr(cfg, "forbidden_tags");
+            if kind == "no_native_dropdown" {
+                for p in str_arr(cfg, "patterns") {
+                    if !ft.iter().any(|x| x.eq_ignore_ascii_case(&p)) { ft.push(p); }
+                }
+                if ft.is_empty() { ft.push("<select".into()); }
+            }
+            let mut fc = str_arr(cfg, "forbidden_css");
             if kind == "css_dark_mode" && fc.is_empty() { fc.extend(["prefers-color-scheme: light".into(), "prefers-color-scheme:light".into()]); }
+            let req = cfg["required_attr"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
             (!ft.is_empty() || !fc.is_empty() || req.is_some()).then(|| mk("dom_assert", CompiledCheckKind::DomAssert { forbidden_tags: ft, forbidden_css: fc, required_attr: req, path_glob: cfg["path_glob"].as_str().unwrap_or(UI_GLOB).into() })).flatten()
         }
         _ => None,
@@ -195,52 +206,6 @@ fn check_from_kind(rid: i64, summary: &str, pg: &str, kind: &str, cfg: &Value) -
 }
 pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     let low = text.to_ascii_lowercase();
-    if low.contains("jsonserialization.data(withjsonobject:") {
-        return Some(("diff_ban", json!({"literals": ["JSONSerialization.data(withJSONObject:"], "path_glob": "**/*.swift"})));
-    }
-    if (low.contains("do not use") || low.contains("never use") || low.contains("ban ")) && low.contains("agenticaiuw") && (low.contains("domain") || low.contains("endpoint") || low.contains("web")) {
-        let domains: Vec<String> = ["org", "com", "edu", "io"].into_iter().map(|t| format!("agenticaiuw.{t}")).collect();
-        return Some(("diff_ban", json!({"literals": domains, "path_glob": "{cloud,product-design,automation}/**"})));
-    }
-    if low.contains("details-marker") || low.contains("disclosure triangle") || (low.contains("triangle") && low.contains("<details")) {
-        return Some(("diff_ban", json!({"literals": ["▸", "▶"], "path_glob": "product-design/web/*.{html,css,js}|product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"})));
-    }
-    if low.contains("view unread") || (low.contains("unread tab") && low.contains("calm rail")) {
-        return Some(("diff_ban", json!({"literals": ["View unread", "Unread ("], "path_glob": "product-design/web/calm-rail*.{html,js}|automation/desktop/mac/CalmRail*.swift"})));
-    }
-    if low.contains("classic layout") || low.contains("focus interface modes") || low.contains("layout-mode toggle") {
-        return Some(("diff_ban", json!({"literals": ["Classic layout", "Switch to Classic", "FocusLayoutToggle"], "path_glob": "product-design/web/*.{html,js}|automation/desktop/mac/*.swift"})));
-    }
-    if low.contains("\"your tasks\"") || (low.contains("your tasks") && low.contains("owner tasks") && low.contains("supersedes")) {
-        return Some(("diff_ban", json!({"literals": ["Your tasks", "Owner tasks"], "path_glob": "product-design/web/calm-rail*.{html,js}|automation/desktop/mac/CalmRail*.swift"})));
-    }
-    if low.contains("always allow") && low.contains("approval card") {
-        return Some(("diff_ban", json!({"literals": ["Button(\"Always allow\")", "Technical details"], "path_glob": "automation/desktop/mac/Approvals*.swift"})));
-    }
-    if low.contains("file pill") && low.contains("task outcomes") {
-        return Some(("diff_ban", json!({"literals": ["InteractiveDeliverablesBar"], "path_glob": "automation/desktop/mac/TaskOutcomes*.swift|product-design/web/calm-rail*.js"})));
-    }
-    if low.contains(".sheet(") && (low.contains("outside click") || low.contains("modal")) {
-        return Some(("diff_ban", json!({"literals": [".sheet("], "path_glob": "automation/desktop/mac/*.swift"})));
-    }
-    if low.contains("wand.and.stars") || (low.contains("sparkles") && low.contains("sf symbol")) {
-        return Some(("diff_ban", json!({"literals": ["\"sparkles\"", "\"wand.and.stars\""], "path_glob": "automation/**/*.swift"})));
-    }
-    if low.contains("paid api key") || low.contains("apikeysource=none") {
-        return Some(("diff_ban", json!({"literals": ["ANTHROPIC_API_KEY\",", "OPENAI_API_KEY\","], "path_glob": "cloud/server/hive/**|automation/desktop/**"})));
-    }
-    if low.contains("download and clicks") && low.contains("command list") {
-        return Some(("diff_ban", json!({"literals": ["curl -", "chmod +x", "npm install", "cargo install", "brew install"], "path_glob": "product-design/web/setup.html"})));
-    }
-    if (low.contains("badges") && low.contains("zero-layout-shift")) || (low.contains("anti-ai-slop") && low.contains("colored left-accent borders")) {
-        return Some(("ui_dom", json!({"script": "product-design/verify/ui-verify.mjs"})));
-    }
-    if low.contains("4-in-1 comparison") || (low.contains("literal in-app ui pixels") && low.contains("mockup")) || (low.contains("architecture posters") && low.contains("flat calm dark")) {
-        return Some(("mockup_pixel", json!({"script": "product-design/verify/mockup-verify.mjs"})));
-    }
-    if low.contains("hardcode word, phrase, or keyword lists") || (low.contains("composable primitives") && low.contains("numbered taxonomies")) {
-        return Some(("ast_structure", json!({"script": ".hive/check-structure.mjs"})));
-    }
     if low.contains("ask_owner") && low.contains("plain prose") && low.contains("decision") {
         return Some(("schema_eval", json!({"fn": "check_buried_decision_prose"})));
     }
@@ -252,15 +217,6 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     }
     if has_ascii_word(&low, "utc") && (["local timezone", "local time zone", "device timezone", "device time zone", "instead of utc", "rather than raw utc", "rather than utc", "not in utc"].iter().any(|p| low.contains(p)) || (is_prohib(&low) && ["timestamp", "timeline", "eta", "time"].iter().any(|t| low.contains(t)))) {
         return Some(("schema_eval", json!({"fn": "check_raw_utc_timestamps"})));
-    }
-    if low.contains("personal project names") && low.contains("privacy.test.mjs") {
-        return Some(("command", json!({"cmd": "node --test .github/privacy.test.mjs"})));
-    }
-    if low.contains("pre-push verification") && low.contains("break ci runs") {
-        return Some(("command", json!({"cmd": "bash scripts/verify-ci.sh"})));
-    }
-    if (low.contains("internal orchestrator") && low.contains("user-facing logs")) || (low.contains("who == \"agent\"") && low.contains("chat/logs")) {
-        return Some(("command", json!({"cmd": "bash automation/desktop/chat_static.test.sh"})));
     }
     let pkgs = dep_ban_pkgs(text, &low);
     if !pkgs.is_empty() { return Some(("dependency_ban", json!({"packages": pkgs}))); }
@@ -275,9 +231,133 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     }
     None
 }
-pub const IMPLEMENTED_VERIFIER_KINDS: &[&str] = &["cmd_guard", "dependency_ban", "diff_ban", "no_yellow_accent", "no_middle_dot", "route_unique", "dom_assert", "css_dark_mode", "no_native_dropdown", "no_n_layer_prose", "schema_eval", "ui_dom", "mockup_pixel", "ast_structure", "command"];
+pub const IMPLEMENTED_VERIFIER_KINDS: &[&str] = &[
+    "cmd_guard", "dependency_ban", "diff_ban", "no_yellow_accent", "no_middle_dot",
+    "route_unique", "dom_assert", "css_dark_mode", "no_native_dropdown",
+    "no_n_layer_prose", "schema_eval",
+];
 pub const IMPLEMENTED_SCHEMA_EVAL_FNS: &[&str] = &["check_buried_decision_prose", "check_unexplained_internal_ids", "check_tangible_outcome_structure", "check_raw_utc_timestamps"];
-pub fn is_runtime_enforced_verifier(kind: &str, cfg: &Value) -> bool { let k = kind.trim(); IMPLEMENTED_VERIFIER_KINDS.contains(&k) && (k != "schema_eval" || cfg["fn"].as_str().is_some_and(|f| IMPLEMENTED_SCHEMA_EVAL_FNS.contains(&f.trim()))) }
+
+fn is_live_gate_verifier(kind: &str, cfg: &Value) -> bool {
+    match kind.trim() {
+        "no_n_layer_prose" => true,
+        "schema_eval" => cfg["fn"].as_str().is_some_and(|f| IMPLEMENTED_SCHEMA_EVAL_FNS.contains(&f.trim())),
+        _ => false,
+    }
+}
+
+pub fn is_runtime_enforced_verifier(kind: &str, cfg: &Value) -> bool {
+    let k = kind.trim();
+    is_live_gate_verifier(k, cfg) || check_from_kind(0, "", "*", k, cfg).is_some()
+}
+
+fn split_rule_clauses(text: &str) -> Vec<String> {
+    let mut primary = Vec::new();
+    let (mut cur, mut in_tick, b) = (String::new(), false, text.as_bytes());
+    let mut i = 0usize;
+    while i < b.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        if ch == '`' {
+            in_tick = !in_tick;
+            cur.push(ch);
+            i += clen;
+            continue;
+        }
+        if !in_tick && matches!(ch, '\n' | ';' | '!' | '?') {
+            if !cur.trim().is_empty() { primary.push(std::mem::take(&mut cur)); }
+            i += clen;
+            continue;
+        }
+        if !in_tick && ch == '.' {
+            let next_ws = text[i + 1..].chars().next().is_some_and(char::is_whitespace);
+            let tail = cur.trim_end().to_ascii_lowercase();
+            let abbrev = ["e.g", "i.e", "etc", "vs"].iter().any(|a| tail.ends_with(a)) || tail.bytes().last().is_some_and(|c| c.is_ascii_digit());
+            if next_ws && !abbrev {
+                if !cur.trim().is_empty() { primary.push(std::mem::take(&mut cur)); }
+                i += clen;
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += clen;
+    }
+    if !cur.trim().is_empty() { primary.push(cur); }
+    let mut out = Vec::new();
+    for seg in primary {
+        let mut rest = seg;
+        loop {
+            let low = rest.to_ascii_lowercase();
+            let mut split_at = None;
+            let mut in_bt = false;
+            for (pos, ch) in low.char_indices() {
+                if ch == '`' { in_bt = !in_bt; continue; }
+                if in_bt { continue; }
+                let skip = if low[pos..].starts_with(", and ") {
+                    Some(6usize)
+                } else if let Some(after) = low[pos..].strip_prefix(" and ") {
+                    let next_word = after.split_whitespace().next().unwrap_or("");
+                    matches!(next_word, "always" | "never" | "avoid" | "do" | "don't" | "must" | "keep" | "ensure").then_some(5usize)
+                } else { None };
+                if let Some(sk) = skip {
+                    let (lhs, rhs) = (&rest[..pos], &rest[pos + sk..]);
+                    if content_words(&lhs.to_ascii_lowercase()).len() >= 3 && content_words(&rhs.to_ascii_lowercase()).len() >= 3 {
+                        split_at = Some((pos, sk));
+                        break;
+                    }
+                }
+            }
+            if let Some((pos, skip)) = split_at {
+                out.push(rest[..pos].trim().to_string());
+                rest = rest[pos + skip..].trim().to_string();
+            } else {
+                if !rest.trim().is_empty() { out.push(rest.trim().to_string()); }
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn check_fully_covers_prose(text: &str, kind: &str, cfg: &Value) -> bool {
+    let clauses = split_rule_clauses(text);
+    let substantive: Vec<&String> = clauses.iter().filter(|c| content_words(&c.to_ascii_lowercase()).len() >= 3).collect();
+    if substantive.len() <= 1 { return true; }
+    let mut raw_lits = Vec::new();
+    for k in ["deny_patterns", "deny", "packages", "ban_dependency", "added_literals", "literals", "forbidden_tags", "forbidden_css", "patterns", "nouns"] {
+        raw_lits.extend(str_arr(cfg, k));
+    }
+    if let Some(r) = cfg["required_attr"].as_str().map(str::trim).filter(|s| !s.is_empty()) { raw_lits.push(r.into()); }
+    if let Some(s) = cfg["separator"].as_str().map(str::trim).filter(|s| !s.is_empty()) { raw_lits.push(s.into()); }
+    let mut cov: Vec<String> = raw_lits.iter().flat_map(|s| s.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 2).map(String::from).collect::<Vec<_>>()).collect();
+    let extra: &[&str] = match kind.trim() {
+        "cmd_guard" => &["command", "shell", "checkout", "branch"],
+        "dependency_ban" => &["dependenc", "package", "crate", "librar", "install", "import"],
+        "diff_ban" if cfg["ban_yellow_hex"].as_bool().unwrap_or(false) => &["yellow", "amber", "gold", "accent", "color", "palette", "hex"],
+        "no_yellow_accent" => &["yellow", "amber", "gold", "accent", "color", "palette", "hex"],
+        "no_middle_dot" => &["middle", "middot", "separator", "concatenat", "label", "spacing", "group", "divider"],
+        "route_unique" => &["route", "endpoint", "duplicate", "unique", "register", "path", "handler"],
+        "dom_assert" => &["html", "dom", "css", "tag", "element", "attribute"],
+        "css_dark_mode" => &["dark", "light", "mode", "theme", "luminance", "background", "surface", "color", "scheme", "contrast"],
+        "no_native_dropdown" => &["select", "dropdown", "popover", "native", "default", "nspopupbutton", "menu", "picker", "custom", "sheet"],
+        "no_n_layer_prose" => &["layer", "tier", "pillar", "taxonom", "mechanism", "fram", "concrete", "direct", "number"],
+        "schema_eval" => match cfg["fn"].as_str().unwrap_or("").trim() {
+            "check_raw_utc_timestamps" => &["utc", "gmt", "zulu", "timezone", "time", "timestamp", "timeline", "eta", "local", "device", "clock", "date"],
+            "check_unexplained_internal_ids" => &["internal", "raw", "task", "rule", "memory", "number", "link", "title", "label", "owner", "human", "cite", "citation"],
+            "check_buried_decision_prose" => &["decision", "ask_owner", "option", "choice", "prose", "bur", "clickable", "surface", "question", "structured", "fork"],
+            "check_tangible_outcome_structure" => &["outcome", "hollow", "empty", "tangible", "inspectable", "deliverable", "view", "concrete", "visible", "render", "close"],
+            _ => &[],
+        },
+        _ => &[],
+    };
+    cov.extend(extra.iter().map(|s| (*s).to_string()));
+    substantive.iter().all(|clause| {
+        let clow = clause.to_ascii_lowercase();
+        raw_lits.iter().any(|l| { let ll = l.to_ascii_lowercase(); !ll.is_empty() && clow.contains(&ll) })
+            || content_words(&clow).iter().any(|w| cov.iter().any(|t| w == t || word_stem_eq(w, t) || (t.len() >= 4 && w.starts_with(t.as_str()))))
+    })
+}
+
 fn compile_rule_status(r: &Value, w: Option<&serde_json::Map<String, Value>>) -> (Option<CompiledCheck>, bool) {
     if r["noisy"] == true { return (None, false); }
     let has_cmd = !r["check_cmd"].as_str().unwrap_or("").trim().is_empty();
@@ -289,25 +369,33 @@ fn compile_rule_status(r: &Value, w: Option<&serde_json::Map<String, Value>>) ->
     if has_exp_kind {
         let cfg = if let Some(c) = exp_obj { Value::Object(c.clone()) } else if let Some(raw) = r["verifier_config"].as_str().filter(|s| !s.trim().is_empty()) { serde_json::from_str(raw).unwrap_or_else(|_| json!({})) } else { w.cloned().map(Value::Object).unwrap_or_else(|| json!({})) };
         let chk = check_from_kind(rid, &compact_rule_text(text, 140), pg(), exp_kind, &cfg);
-        return (chk.clone(), chk.is_some() || is_runtime_enforced_verifier(exp_kind, &cfg) || has_cmd);
+        let enforced = chk.is_some() || is_live_gate_verifier(exp_kind, &cfg);
+        let covers = has_cmd || (enforced && (exp_obj.is_some() || check_fully_covers_prose(text, exp_kind, &cfg)));
+        return (chk, covers);
     }
     if let Some(o) = w {
         for (k, ck) in [("cmd_guard", "cmd_guard"), ("ban_dependency", "dependency_ban"), ("diff_ban", "diff_ban")] {
             if let Some(v) = o.get(k) {
                 let arr: Vec<String> = v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).or_else(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| vec![s.into()])).unwrap_or_default();
                 if !arr.is_empty() {
-                    return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), ck, &json!({"deny_patterns": arr, "packages": arr, "literals": arr})), true);
+                    let chk = check_from_kind(rid, &compact_rule_text(text, 140), pg(), ck, &json!({"deny_patterns": arr, "packages": arr, "literals": arr}));
+                    let ok = chk.is_some() || has_cmd;
+                    return (chk, ok);
                 }
             }
         }
         if o.get("route_unique") == Some(&Value::Bool(true)) {
-            return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), "route_unique", &json!({})), true);
+            let chk = check_from_kind(rid, &compact_rule_text(text, 140), pg(), "route_unique", &json!({}));
+            let ok = chk.is_some() || has_cmd;
+            return (chk, ok);
         }
     }
     if !text.is_empty() {
         if let Some((k, c)) = compile_verifier_for_rule(text) {
             let chk = check_from_kind(rid, &compact_rule_text(text, 140), pg(), k, &c);
-            return (chk.clone(), chk.is_some() || is_runtime_enforced_verifier(k, &c) || has_cmd);
+            let enforced = chk.is_some() || is_live_gate_verifier(k, &c);
+            let covers = has_cmd || (enforced && check_fully_covers_prose(text, k, &c));
+            return (chk, covers);
         }
     }
     (None, has_cmd)
@@ -418,11 +506,11 @@ mod compiler_regression_tests {
     use super::*;
     #[test]
     fn raises_pin_cap_and_protects_guardrails_and_when_rules_from_exposure_starvation() {
-        let mut pin_rules: Vec<Value> = vec![json!({"id": 268, "scope": "", "text": "Follow the Bitter Lesson: prefer scalable general solutions.", "when_json": r#"{"pin_workspace":true}"#})];
-        pin_rules.extend((1..=9i64).map(|i| json!({"id": 300 + i, "scope": "", "text": format!("Distinct pinned principle #{i} covering alpha_{i} beta_{i}."), "when_json": r#"{"pin_workspace":true}"#})));
-        pin_rules.push(json!({"id": 500, "scope": "", "text": "Standing baseline workflow guidance for general tasks."}));
+        let mut pin_rules: Vec<Value> = vec![json!({"id": 10, "scope": "", "text": "Follow the Bitter Lesson: prefer scalable general solutions.", "when_json": r#"{"pin_workspace":true}"#})];
+        pin_rules.extend((1..=9i64).map(|i| json!({"id": 20 + i, "scope": "", "text": format!("Distinct pinned principle #{i} covering alpha_{i} beta_{i}."), "when_json": r#"{"pin_workspace":true}"#})));
+        pin_rules.push(json!({"id": 90, "scope": "", "text": "Standing baseline workflow guidance for general tasks."}));
         let m = compile_taste_manifesto(&pin_rules, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS);
-        assert!(m.rule_ids.contains(&268) && m.rule_ids.iter().filter(|id| **id != 500).count() >= 10, "pins={:?}", m.rule_ids);
+        assert!(m.rule_ids.contains(&10) && m.rule_ids.iter().filter(|id| **id != 90).count() >= 10, "pins={:?}", m.rule_ids);
         let starve_rules = vec![
             json!({"id": 1, "scope": "", "exposures": 40, "acks": 0, "text": "Prefer concise commit descriptions for chores."}),
             json!({"id": 2, "scope": "", "exposures": 40, "acks": 0, "enforcement_mode": "negative_guardrail", "text": "Verify rollback plans before altering storage layout."}),

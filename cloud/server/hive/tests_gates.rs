@@ -7,7 +7,7 @@ fn completion_gates_and_end_tasks_enforce_outcome_hygiene_and_broad_deps() {
     std::fs::create_dir_all(state.join("files")).unwrap();
     std::fs::write(state.join("files").join("preview.png"), b"\x89PNG\r\n\x1a\n").unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
-    let req = hive.db.run("insert into requests(text, node, context, status, at) values('Outcome Hygiene: install font, update schema, verify schema, read docs A and B, rewrite docs, deploy prod, global deploy audit, second prod deploy, toggle Kakao Pay in Stripe Dashboard','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+    let req = hive.db.run("insert into requests(text, node, context, status, at) values('Outcome Hygiene: install font, update schema, verify schema, read docs A and B, rewrite docs, deploy prod, global deploy audit, second prod deploy, toggle SEPA Debit in Stripe Dashboard','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
     let tid = hive.add_task(req, &json!({"title": "Outcome Hygiene", "quote": "Outcome Hygiene: install font, update schema, verify schema, read docs A and B, rewrite docs, deploy prod, global deploy audit, second prod deploy", "nodes": ["vm"], "mode": "direct"}));
     let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Outcome Hygiene','working',?,?)", args!(tid, now(), now()));
     hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
@@ -44,10 +44,10 @@ fn completion_gates_and_end_tasks_enforce_outcome_hygiene_and_broad_deps() {
     assert_eq!((&after_needs["tasks"][0]["status"], &after_needs["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t_dep, t_dep2])));
     // Online Hive Safari extension blocks punting Stripe Dashboard steps to the owner until browser_* is attempted or a human-only gate is hit.
     hive.db.run("insert into nodes(id,kind,name,tools,seen) values('browser-safari','browser','Safari','[]',?)", args!(now()));
-    let stripe_punt = "Toggle Kakao Pay ON inside https://dashboard.stripe.com/settings/payment_methods — we do not have your Stripe login.";
+    let stripe_punt = "Toggle SEPA Debit ON inside https://dashboard.stripe.com/settings/payment_methods — we do not have your Stripe login.";
     let punt_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Enable Stripe wallets','Enable wallets','working',?,'checklist',1,1)", args!(req, aid));
     assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Need dashboard toggle", "need": stripe_punt, "options": [{"label": "I'll do it", "recommended": true}]}), aid, tid).unwrap_err().contains("hive_hive:device"));
-    assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle Kakao Pay in Stripe Dashboard", "quote": "toggle Kakao Pay in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("Safari"));
+    assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle SEPA Debit in Stripe Dashboard", "quote": "toggle SEPA Debit in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("Safari"));
     assert!(hive.end_task(punt_tid, &json!({"done": false, "why": "Need dashboard", "need": stripe_punt, "options": [{"label": "OK"}]})).unwrap_err().contains("hive_hive:device"));
     assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Stripe 2FA Passkey required", "need": "Approve Stripe Passkey 2FA on dashboard.stripe.com", "options": [{"label": "Approved 2FA", "recommended": true}]}), aid, tid).is_ok());
     hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_click','{\"tab\":1,\"i\":4}','{\"text\":\"Clicked on https://dashboard.stripe.com/settings/payment_methods\"}','done',?,?)", args!(aid, now()));
@@ -310,7 +310,7 @@ fn subagent_needs_kind_inference_and_parent_notification_on_gate_pause() {
     std::fs::remove_dir_all(&state).ok();
     std::fs::create_dir_all(state.join("files")).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
-    // 1. Principled needs_kind classification (R268): subagents route all non-error/non-harness pauses to their parent lead agent (no keyword hacks).
+    // 1. Principled needs_kind classification: subagents route all non-error/non-harness pauses to their parent lead agent (no keyword hacks).
     assert_eq!(ops::infer_needs_kind("", false, "Paused because the diff exceeded Hive's file-size or diff-growth guard: Anti-bloat guard: +793 / -0", "Auto-retry paused to save session tokens.", true), "harness");
     assert_eq!(ops::infer_needs_kind("", false, "Independent Codex verifier hit its usage limit", "Switch verifier provider.", true), "harness");
     assert_eq!(ops::infer_needs_kind("", true, "5-hour usage limit reached", "Retry later", true), "error");
@@ -357,9 +357,9 @@ fn completed_checklist_and_external_tasks_never_reopen_or_stay_stuck_working() {
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
     let ts = now();
     let req = hive.db.run("insert into requests(text, node, context, status, at) values('Visitor counts','mac','{}','done',?)", args!(ts));
-    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(0,'agy','worker','Sinosphere','working',?,?)", args!(ts, ts));
-    let t_done_ck = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'sinosphere-sans','Compare visitor counts','visitor counts','done',?,'checklist','Peak 50k vs current 13k.',?,?,?)", args!(req, aid, ts, ts, ts));
-    let t_active_ck = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Fix audio','audio','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(0,'agy','worker','DemoFont','working',?,?)", args!(ts, ts));
+    let t_done_ck = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'demo-font','Compare visitor counts','visitor counts','done',?,'checklist','Peak 50k vs current 13k.',?,?,?)", args!(req, aid, ts, ts, ts));
+    let t_active_ck = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'demo-font','Fix audio','audio','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(t_done_ck, aid));
 
     // 1. Follow-up message targeting a completed checklist task must NOT reopen it to working (nor wake done anchor).
@@ -396,10 +396,10 @@ fn ask_owner_and_end_turn_require_or_preserve_exact_task_without_clobbering_sibl
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
     let ts = now();
     let req = hive.db.run("insert into requests(text, node, context, status, at) values('Fix Small Seal, fix audio, evaluate V5 scale','mac','{}','done',?)", args!(ts));
-    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(0,'agy','worker','Sinosphere','working',?,?)", args!(ts, ts));
-    let t_seal = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Fix Small Seal legibility','Fix Small Seal','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
-    let t_audio = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Fix modal audio','fix audio','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
-    let t_v5 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'sinosphere-sans','Evaluate V5 scale','evaluate V5 scale','done',?,'checklist','Measured 45M-50M knee.',?,?,?)", args!(req, aid, ts, ts, ts));
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(0,'agy','worker','DemoFont','working',?,?)", args!(ts, ts));
+    let t_seal = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'demo-font','Fix Small Seal legibility','Fix Small Seal','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
+    let t_audio = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'demo-font','Fix modal audio','fix audio','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
+    let t_v5 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'demo-font','Evaluate V5 scale','evaluate V5 scale','done',?,'checklist','Measured 45M-50M knee.',?,?,?)", args!(req, aid, ts, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(t_seal, aid));
 
     // 1. Schema exposes explicit `task` parameter on ask_owner.
@@ -560,7 +560,7 @@ fn verifier_prompt_forbids_shell_and_handoff_resume_drop_manage_only_child_subag
 #[test]
 fn cross_project_global_resource_queue_discovery_and_native_cloud_worker_autowake() {
     // 1. Global resource footprint classification.
-    for tag in ["gpu:colab", "quota:gemini", "compute:a100", "resource:tpu-v5", "provider:openai", "device:mac", "account:main", "deploy:prod", "env:staging", "service:api", "lock:db"] {
+    for tag in ["gpu:remote", "quota:gemini", "compute:a100", "resource:tpu-v5", "provider:openai", "device:mac", "account:main", "deploy:prod", "env:staging", "service:api", "lock:db"] {
         assert!(Hive::is_global_resource_footprint(tag), "expected global: {tag}");
     }
     for local in ["src/main.rs", "c:\\code\\app.rs", "c:/code/app.rs", "schema:users", "build:web", "gpu:", "gpu:/tmp", ""] {
@@ -575,12 +575,12 @@ fn cross_project_global_resource_queue_discovery_and_native_cloud_worker_autowak
         hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
         (aid, root)
     };
-    let (aid_a, root_a) = mk_session("proj-a", "/tmp/proj-a", "Worker A", "Train model on colab and edit src/app.rs");
-    let (aid_b, root_b) = mk_session("proj-b", "/tmp/proj-b", "Worker B", "Edit src/app.rs and run colab eval");
-    let (aid_c, root_c) = mk_session("proj-c", "/tmp/proj-c", "Worker C", "Run colab benchmark");
+    let (aid_a, root_a) = mk_session("proj-a", "/tmp/proj-a", "Worker A", "Train model on remote GPU and edit src/app.rs");
+    let (aid_b, root_b) = mk_session("proj-b", "/tmp/proj-b", "Worker B", "Edit src/app.rs and run remote GPU eval");
+    let (aid_c, root_c) = mk_session("proj-c", "/tmp/proj-c", "Worker C", "Run remote GPU benchmark");
 
-    // Project A holds `gpu:colab` and local file `src/app.rs`.
-    let add_a: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Train model","quote":"Train model on colab","estimated_mins":15,"writes":["gpu:colab","src/app.rs"]}), aid_a, root_a).unwrap())).unwrap();
+    // Project A holds `gpu:remote` and local file `src/app.rs`.
+    let add_a: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Train model","quote":"Train model on remote GPU","estimated_mins":15,"writes":["gpu:remote","src/app.rs"]}), aid_a, root_a).unwrap())).unwrap();
     let tid_a = add_a["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!(s(&add_a["tasks"][0]["status"]), "open");
 
@@ -589,23 +589,23 @@ fn cross_project_global_resource_queue_discovery_and_native_cloud_worker_autowak
     assert_eq!(s(&add_b_file["tasks"][0]["status"]), "open");
     assert!(add_b_file["tasks"][0].get("auto_depends_on").is_none());
 
-    // Project B requesting shared `gpu:colab` auto-serializes after Project A with `[proj-a]` + `gpu:colab` label!
-    let add_b_gpu: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Eval model","quote":"run colab eval","estimated_mins":10,"writes":["gpu:colab"]}), aid_b, root_b).unwrap())).unwrap();
+    // Project B requesting shared `gpu:remote` auto-serializes after Project A with `[proj-a]` + `gpu:remote` label!
+    let add_b_gpu: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Eval model","quote":"run remote GPU eval","estimated_mins":10,"writes":["gpu:remote"]}), aid_b, root_b).unwrap())).unwrap();
     let tid_b = add_b_gpu["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!((s(&add_b_gpu["tasks"][0]["status"]).as_str(), &add_b_gpu["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([tid_a])));
     let prog_b = s(&hive.db.get("select progress from tasks where id=?", args!(tid_b)).unwrap()["progress"]);
-    assert!(prog_b.contains("[proj-a]") && prog_b.contains("Train model") && prog_b.contains("gpu:colab"), "got: {prog_b}");
+    assert!(prog_b.contains("[proj-a]") && prog_b.contains("Train model") && prog_b.contains("gpu:remote"), "got: {prog_b}");
 
-    // Project C requesting `gpu:colab` chains FIFO after Project B even while Agent B is idle waiting_on!
+    // Project C requesting `gpu:remote` chains FIFO after Project B even while Agent B is idle waiting_on!
     hive.db.run("update agents set status='idle' where id=?", args!(aid_b));
-    let add_c_gpu: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Benchmark model","quote":"Run colab benchmark","estimated_mins":10,"writes":["gpu:colab"]}), aid_c, root_c).unwrap())).unwrap();
+    let add_c_gpu: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Benchmark model","quote":"Run remote GPU benchmark","estimated_mins":10,"writes":["gpu:remote"]}), aid_c, root_c).unwrap())).unwrap();
     let deps_c = add_c_gpu["tasks"][0]["auto_depends_on"].as_array().unwrap();
     assert!(deps_c.contains(&json!(tid_a)) && deps_c.contains(&json!(tid_b)), "expected FIFO chain [A, B], got {deps_c:?}");
 
-    // handoff(action="list") from Project B discovers Project A's active_tasks and shared resource `gpu:colab`.
+    // handoff(action="list") from Project B discovers Project A's active_tasks and shared resource `gpu:remote`.
     let hlist: Vec<Value> = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action":"list"}), aid_b, root_b).unwrap())).unwrap();
     let pa_row = hlist.iter().find(|r| s(&r["project"]) == "proj-a").expect("proj-a session in handoff list");
-    assert!(pa_row["resources"].as_array().unwrap().contains(&json!("gpu:colab")));
+    assert!(pa_row["resources"].as_array().unwrap().contains(&json!("gpu:remote")));
     assert!(pa_row["active_tasks"].as_array().unwrap().iter().any(|t| t["id"].as_i64() == Some(tid_a)));
 
     // dep_wait_label includes `[proj-a]` for cross-project dep and omits it for same-project dep.
@@ -613,7 +613,7 @@ fn cross_project_global_resource_queue_discovery_and_native_cloud_worker_autowak
     assert!(!hive.dep_wait_label(&[tid_a], "proj-a").unwrap().contains("[proj-a]"));
 
     // When Project A's task finishes, native Hive Cloud worker B (idle on `waiting_on` checklist task) is immediately woken via `hive-dependency`!
-    hive.tool_inner("end_tasks", &json!({"task":tid_a,"done":true,"outcome":"Trained checkpoint v1 on colab."}), aid_a, root_a).unwrap();
+    hive.tool_inner("end_tasks", &json!({"task":tid_a,"done":true,"outcome":"Trained checkpoint v1 on remote GPU."}), aid_a, root_a).unwrap();
     let row_b = hive.db.get("select status from tasks where id=?", args!(tid_b)).unwrap();
     assert_eq!(s(&row_b["status"]), "working");
     assert!(hive.db.get("select 1 from log where agent_id=? and task_id=? and who='hive-dependency' and instr(text,'UNBLOCKED')>0", args!(aid_b, tid_b)).is_some());
@@ -802,7 +802,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
     let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,provider,model,effort,at,updated) values(?,'demo-app','Guards root','check clean slice, check dirty slice, and check rule save','[\"vm\",\"mac\"]','working',?,'direct','antigravity','gemini-4-neon','xhigh',?,?)", args!(req, aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
 
-    // #4037: end_tasks(done=true) omits commit_reminder below 6 dirty files and attaches it at >=6 dirty files.
+    // end_tasks(done=true) omits commit_reminder below 6 dirty files and attaches it at >=6 dirty files.
     let add_clean: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Check clean slice","quote":"check clean slice","estimated_mins":5}), aid, root).unwrap())).unwrap();
     let t_clean = add_clean["tasks"][0]["id"].as_i64().unwrap();
     let end_clean: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_clean,"done":true,"outcome":"Verified clean slice."}), aid, root).unwrap())).unwrap();
@@ -813,7 +813,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
     let end_dirty: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_dirty,"done":true,"outcome":"Verified dirty slice."}), aid, root).unwrap())).unwrap();
     assert!(s(&end_dirty["updated"][0]["commit_reminder"]).contains("7 uncommitted files in workspace"));
 
-    // #4037: check_completion_gates warns ONCE on edited+dirty>=6 for lead workers, passes 2nd time, warns ONCE on dirty>=15 even without edited flag, and NEVER blocks subagents.
+    // check_completion_gates warns ONCE on edited+dirty>=6 for lead workers, passes 2nd time, warns ONCE on dirty>=15 even without edited flag, and NEVER blocks subagents.
     hive.with_evidence_mut(aid, |ev| { ev.ever_edited = true; ev.edited = false; });
     let g1 = hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."}));
     assert_eq!(g1.unwrap_err().0, "dirty workspace commit");
@@ -830,7 +830,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
     hive.with_evidence_mut(sub_aid, |ev| { ev.ever_edited = true; ev.edited = false; });
     assert!(hive.check_completion_gates(sub_aid, sub_tid, &json!({"done":true,"outcome":"Subagent slice verified cleanly."})).is_ok());
 
-    // #4044: rollover (fresh_initial=false) + image-prefixed owner prompts STILL arm resolve_needs_add_task_prompt; image-only returns None.
+    // rollover (fresh_initial=false) + image-prefixed owner prompts STILL arm resolve_needs_add_task_prompt; image-only returns None.
     let task_row = hive.db.get("select * from tasks where id=?", args!(root)).unwrap();
     let req_row = hive.db.get("select context, text from requests where id=?", args!(req)).unwrap();
     let ctx_val: Value = serde_json::from_str(&s(&req_row["context"])).unwrap();
@@ -847,7 +847,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
         None
     );
 
-    // #4045: durable rule cue injected in instructions & with_followup_rules without breaking owner prompt parsing; add_tasks.rules persists R<id>s.
+    // durable rule cue injected in instructions & with_followup_rules without breaking owner prompt parsing; add_tasks.rules persists R<id>s.
     assert!(hive.instructions(&task_row).contains("Durable rule cue detected (from now on)"));
     let fup = { hive.log(aid, root, 0, "owner", "From now on always run clippy before finishing"); hive.with_followup_rules(&task_row, "", "Message from owner: From now on always run clippy before finishing") };
     assert!(fup.contains("[Durable rule cue detected (from now on):") && is_owner_followup_turn(&fup));
@@ -858,7 +858,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
     }), aid, root).unwrap())).unwrap();
     assert!(add_r["rules"].as_array().is_some_and(|a| !a.is_empty() && s(&a[0]).starts_with('R')), "expected saved R<id>: {add_r}");
 
-    // #4139: mac_take_over has no hardcoded fast-model override or injected `goal` fast-subturn; deliberate model/effort stays intact & handoff(action='reconfigure') works generally.
+    // mac_take_over has no hardcoded fast-model override or injected `goal` fast-subturn; deliberate model/effort stays intact & handoff(action='reconfigure') works generally.
     let mac_tools = json!([
         {"name": "mac_take_over", "description": "Ask for native mouse/keyboard.", "inputSchema": {"type": "object", "properties": {"why": {"type": "string"}, "minutes": {"type": "integer"}}, "required": ["why", "minutes"]}},
         {"name": "mac_input", "description": "Drive mac UI.", "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}}
@@ -984,9 +984,9 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), "http://127.0.0.1:8790".into());
     let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
 
-    // 1. #4196 & #3001: ALL dropped prerequisites (subagent, auto write-lock, AND explicit/owner-assigned) auto-clear + notify lead agent with ZERO owner `needs` escalation.
+    // 1. ALL dropped prerequisites (subagent, auto write-lock, AND explicit/owner-assigned) auto-clear + notify lead agent with ZERO owner `needs` escalation.
     let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
-    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead work','vm','{\"project\":\"demo\",\"folder\":\"/tmp/demo-4153\"}','direct',?)", args!(ts));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead work','vm','{\"project\":\"demo\",\"folder\":\"/tmp/demo-wl\"}','direct',?)", args!(ts));
     let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Lead Root','Lead work','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
     let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub work','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "project": "demo"}).to_string(), ts));
@@ -995,7 +995,7 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     // Auto write-lock dep from another agent that got dropped:
     let other_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Other','working',?,?)", args!(ts, ts));
     let wl_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Concurrent writer','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(other_aid, ts, ts));
-    hive.save_task_footprint((wl_dep, other_aid, ts), ("demo", "/tmp/demo-4153"), (&["src/shared.rs".into()], &[]));
+    hive.save_task_footprint((wl_dep, other_aid, ts), ("demo", "/tmp/demo-wl"), (&["src/shared.rs".into()], &[]));
     let added_wl: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Update shared module","quote":"Lead work","estimated_mins":4,"writes":["src/shared.rs"]}]}), lead_aid, lead_root).unwrap())).unwrap();
     let wl_child = added_wl["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!((st_of(wl_child).as_str(), &added_wl["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([wl_dep])));
@@ -1014,7 +1014,7 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     assert_eq!(lead_sched.len(), 1, "lead must receive one batched internal scheduler wakeup: {lead_sched:?}");
     assert!(s(&lead_sched[0]["text"]).contains("Provision prod bucket") && s(&lead_sched[0]["text"]).contains("Upload release assets"));
 
-    // 2. #4155: Strict live-agent In-progress invariant (start_tasks queued_overflow, zero grace lag on excess working, open subagents excluded, /api/state cap).
+    // 2. Strict live-agent In-progress invariant (start_tasks queued_overflow, zero grace lag on excess working, open subagents excluded, /api/state cap).
     let cap_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','CapAgent','working',?,?)", args!(ts, ts));
     let cap_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','CapRoot','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(cap_aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(cap_root, cap_aid));
@@ -1049,7 +1049,7 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub2','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req2, ts, ts));
     assert_eq!(count_vis_working(), 2, "/api/state must allow 2 working tasks when 2 subagents are working");
 
-    // 3. #4133, #4137, #4138 wired into end_tasks: straightforward Done passes; hollow diagnosis & hidden root cause in <details> fail; concrete root cause passes.
+    // 3. Outcome hygiene & root-cause gates wired into end_tasks: straightforward Done passes; hollow diagnosis & hidden root cause in <details> fail; concrete root cause passes.
     let ck_simple = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Rename sidebar tab to Sessions','Rename sidebar tab to Sessions','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(cap_aid, ts, ts));
     assert!(hive.tool_inner("end_tasks", &json!({"task": ck_simple, "done": true, "outcome": "Done"}), cap_aid, cap_root).is_ok());
     let ck_diag = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Diagnose why uncommitted trees accumulated','why did uncommitted trees keep accumulating?','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(cap_aid, ts, ts));
@@ -1061,7 +1061,7 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
 
 #[test]
 fn dropped_prerequisites_all_auto_reconcile_to_lead_without_owner_needs() {
-    let state = std::env::temp_dir().join(format!("hive-4196-{}", std::process::id()));
+    let state = std::env::temp_dir().join(format!("hive-dropped-prereqs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
     let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
@@ -1243,7 +1243,7 @@ fn non_blocking_project_lead_never_stops_subagents_or_active_tasks_on_new_prompt
     // 5. Prompt framing establishes pure non-blocking Project Lead Manager & stays within byte budget (< 4500 bytes, including Windows CRLF).
     let worker_crlf_len = crate::hive::planner::WORKER.len() + crate::hive::planner::WORKER.lines().count();
     assert!(worker_crlf_len < 4500, "worker.md CRLF byte cap exceeded: {worker_crlf_len}");
-    assert!(crate::hive::planner::WORKER.contains("Pure non-blocking lead manager"));
+    assert!(crate::hive::planner::WORKER.contains("Non-blocking lead:"));
     let lead_task_row = hive.db.get("select * from tasks where id=?", args!(lead_root)).unwrap();
     let sub_task_row = hive.db.get("select * from tasks where id=?", args!(sub_tid)).unwrap();
     let lead_instr = hive.instructions(&lead_task_row);
@@ -1336,7 +1336,7 @@ fn browser_open_url_dedup_and_scoped_verifier_isolate_shared_checkouts() {
     let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
 
-    // #4238: URL normalization & server-side reusable tab lookup.
+    // URL normalization & server-side reusable tab lookup.
     assert_eq!(
         crate::hive::browser_tabs::normalize_browser_url("HTTPS://Example.COM:443/docs/api/#section-2"),
         "https://example.com/docs/api"
@@ -1350,7 +1350,7 @@ fn browser_open_url_dedup_and_scoped_verifier_isolate_shared_checkouts() {
     assert_eq!(hive.find_reusable_agent_tab_for_url("browser-safari", "https://example.com/other"), None);
     assert_eq!(hive.find_reusable_agent_tab_for_url("browser-chrome", "https://example.com/docs/api"), None);
 
-    // #4230: scoped diff_needs_review_scoped ignores unrelated sibling dirty files in shared checkouts.
+    // scoped diff_needs_review_scoped ignores unrelated sibling dirty files in shared checkouts.
     let repo = state.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let run_git = |args: &[&str]| {
@@ -1375,7 +1375,7 @@ fn browser_open_url_dedup_and_scoped_verifier_isolate_shared_checkouts() {
 
 #[test]
 fn say_it_once_guards_subagent_death_drop_preservation_and_research_gates() {
-    let state = std::env::temp_dir().join(format!("hive-4697-{}", std::process::id()));
+    let state = std::env::temp_dir().join(format!("hive-say-once-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
     let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
@@ -1420,25 +1420,25 @@ fn say_it_once_guards_subagent_death_drop_preservation_and_research_gates() {
 
 #[test]
 fn write_footprint_auto_deps_never_invert_urgent_tasks_behind_deferred_waiting_on_chains() {
-    let state = std::env::temp_dir().join(format!("hive-4612-inv-{}", std::process::id()));
+    let state = std::env::temp_dir().join(format!("hive-fp-inv-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(state.join("files")).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
     hive.seed_agy_models(&["gemini-helium-low", "gemini-4-neon-high"]);
     let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
     let deps_of = |id: i64| hive.task_deps(&hive.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(id)).unwrap());
     // 3-deep unrelated frontend chain (F1->F2->F3) + broad codebase consolidation (`refactor_tid`) parked in `waiting_on`.
-    let lead_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Ship backend fix and post editor',?,'direct','')", args!(ts, json!({"project": "buckymatch", "folder": "/tmp/buckymatch"}).to_string()));
-    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','BM Lead','working',?,?)", args!(ts, ts));
-    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'buckymatch','BM Lead','Ship backend fix and post editor','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+    let lead_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Ship backend fix and post editor',?,'direct','')", args!(ts, json!({"project": "alpha-app", "folder": "/tmp/alpha-app"}).to_string()));
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Alpha Lead','working',?,?)", args!(ts, ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha-app','Alpha Lead','Ship backend fix and post editor','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
-    let f1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'buckymatch','Frontend Step 1','f1','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_req, lead_aid, ts, ts));
-    hive.save_task_footprint((f1, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["svelte_frontend/src/Nav.svelte".into()], &[]));
-    let f2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'buckymatch','Frontend Step 2','f2','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f1, json!([f1]).to_string(), ts, ts));
-    hive.save_task_footprint((f2, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["svelte_frontend/src/Header.svelte".into()], &[]));
-    let f3 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'buckymatch','Frontend Step 3','f3','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f2, json!([f2]).to_string(), ts, ts));
-    hive.save_task_footprint((f3, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["svelte_frontend/src/Footer.svelte".into()], &[]));
-    let refactor_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'buckymatch','Codebase folder consolidation','consolidate','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f3, json!([f3]).to_string(), ts, ts));
-    hive.save_task_footprint((refactor_tid, lead_aid, ts), ("buckymatch", "/tmp/buckymatch"), (&["backend_rs".into(), "svelte_frontend".into()], &[]));
+    let f1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha-app','Frontend Step 1','f1','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.save_task_footprint((f1, lead_aid, ts), ("alpha-app", "/tmp/alpha-app"), (&["svelte_frontend/src/Nav.svelte".into()], &[]));
+    let f2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'alpha-app','Frontend Step 2','f2','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f1, json!([f1]).to_string(), ts, ts));
+    hive.save_task_footprint((f2, lead_aid, ts), ("alpha-app", "/tmp/alpha-app"), (&["svelte_frontend/src/Header.svelte".into()], &[]));
+    let f3 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'alpha-app','Frontend Step 3','f3','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f2, json!([f2]).to_string(), ts, ts));
+    hive.save_task_footprint((f3, lead_aid, ts), ("alpha-app", "/tmp/alpha-app"), (&["svelte_frontend/src/Footer.svelte".into()], &[]));
+    let refactor_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'alpha-app','Codebase folder consolidation','consolidate','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, f3, json!([f3]).to_string(), ts, ts));
+    hive.save_task_footprint((refactor_tid, lead_aid, ts), ("alpha-app", "/tmp/alpha-app"), (&["backend_rs".into(), "svelte_frontend".into()], &[]));
     // 1. Spawning an urgent backend subagent never inverts behind `refactor_tid`; `refactor_tid` serializes after it.
     let sub: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Urgent backend validation fix","prompt":"Fix backend_rs/src/posts.rs","provider":"antigravity","model":"gemini-4-neon","effort":"high","writes":["backend_rs/src/posts.rs"]}), lead_aid, lead_root).unwrap())).unwrap();
     let sub_id = sub["task_id"].as_i64().unwrap();
@@ -1446,9 +1446,9 @@ fn write_footprint_auto_deps_never_invert_urgent_tasks_behind_deferred_waiting_o
     assert!(!deps_of(sub_id).contains(&refactor_tid) && deps_of(refactor_tid).contains(&sub_id));
     assert!(!hive.has_dep_cycle(sub_id, &deps_of(sub_id)) && !hive.has_dep_cycle(refactor_tid, &deps_of(refactor_tid)));
     // 2. Peer session `add_tasks` overlapping `refactor_tid` starts immediately (`open`) and serializes `refactor_tid` after it.
-    let peer_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Fix explore telemetry, post editor, and update posts handler',?,'direct','')", args!(ts, json!({"project": "buckymatch", "folder": "/tmp/buckymatch"}).to_string()));
+    let peer_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Fix explore telemetry, post editor, and update posts handler',?,'direct','')", args!(ts, json!({"project": "alpha-app", "folder": "/tmp/alpha-app"}).to_string()));
     let peer_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Peer','working',?,?)", args!(ts, ts));
-    let peer_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,at,updated) values(?,'buckymatch','Peer','Fix explore telemetry, post editor, and update posts handler','[\"vm\"]','normal','working',?,'direct',1,'prior',?,?)", args!(peer_req, peer_aid, ts, ts));
+    let peer_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,at,updated) values(?,'alpha-app','Peer','Fix explore telemetry, post editor, and update posts handler','[\"vm\"]','normal','working',?,'direct',1,'prior',?,?)", args!(peer_req, peer_aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(peer_root, peer_aid));
     let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Fix explore telemetry","quote":"Fix explore telemetry","writes":["backend_rs/src/telemetry.rs"]}), peer_aid, peer_root).unwrap())).unwrap();
     let urgent_tid = added["tasks"][0]["id"].as_i64().unwrap();

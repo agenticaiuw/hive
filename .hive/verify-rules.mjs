@@ -68,23 +68,6 @@ function globMatches(pattern, str) {
   return false;
 }
 
-function hexIsBannedYellow(hex) {
-  const h = hex.replace(/^#/, '');
-  if (!/^[0-9a-f]+$/i.test(h)) return false;
-  let r, g, b;
-  if (h.length === 3) { r = parseInt(h[0] + h[0], 16); g = parseInt(h[1] + h[1], 16); b = parseInt(h[2] + h[2], 16); }
-  else if (h.length === 6 || h.length === 8) { r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16); }
-  else return false;
-  const rn = r / 255, gn = g / 255, bn = b / 255;
-  const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn), d = max - min, l = (max + min) / 2;
-  if (d < 1e-6) return false;
-  const s = d / (1 - Math.abs(2 * l - 1));
-  let hue = max === rn ? ((gn - bn) / d) % 6 : max === gn ? (bn - rn) / d + 2 : (rn - gn) / d + 4;
-  hue *= 60;
-  if (hue < 0) hue += 360;
-  return hue >= 36 && hue <= 68 && s >= 0.35 && l >= 0.25;
-}
-
 function loadRules() {
   if (!fs.existsSync(RULES_PATH)) throw new Error(`Missing ${RULES_PATH}`);
   const doc = JSON.parse(fs.readFileSync(RULES_PATH, 'utf8'));
@@ -235,13 +218,8 @@ async function runDiffChecks(doc, eventName, diffData, opts = {}) {
         const low = row.text.toLowerCase();
         const litHit = lits.find(l => low.includes(l));
         const reHit = litHit ? null : regexes.find(re => re.test(row.text));
-        let yellowHit = null;
-        if (!litHit && !reHit && check.ban_yellow_hex) {
-          const matches = row.text.match(/#[0-9a-fA-F]{3,8}\b/g) || [];
-          yellowHit = matches.find(hexIsBannedYellow) || null;
-        }
-        if (litHit || reHit || yellowHit) {
-          const why = litHit ? `matched "${litHit}"` : yellowHit ? `banned yellow ${yellowHit}` : `matched /${reHit.source}/`;
+        if (litHit || reHit) {
+          const why = litHit ? `matched "${litHit}"` : `matched /${reHit.source}/`;
           bucket.push(`[${rule.id}] ${row.file}:${row.line} — ${rule.summary} (${why})`);
         }
       }
@@ -453,9 +431,9 @@ export function checkVisualClutterInvariants() {
     [['product-design/web/calm-rail-v5-right-panel.js', 'product-design/web/calm-rail-v5.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
     [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-actions/, 'forbidden legacy Reply to subagent composer'],
     [['product-design/web/calm-rail-v5-timeline.js', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
-    [['product-design/web/app.css', 'product-design/web/calm-rail-v5.css'], /\.(?:step-box|step-detail|v5-tl-step(?:-out)?|v5-tl-think-body|v5-thought-body)\b[^{]*\{[^}]*border(?:-left)?\s*:\s*(?!0(?:\b|;|px\b)|none\b)/i, 'forbidden border-left/border on expanded step or thought output CSS rule (#4821)'],
-    [['automation/desktop/mac/Chat.swift', 'automation/desktop/mac/CalmRailRightPanel.swift', 'automation/desktop/mac/PromptTimelineView.swift', 'automation/desktop/mac/TaskOutcomes.swift'], /overlay\s*\(\s*alignment\s*:\s*\.leading\s*\)\s*\{\s*Rectangle\s*\(\s*\)/, 'forbidden vertical leading Rectangle border bar on Mac step/timeline output (#4821)'],
-    [['product-design/web/calm-rail-v5-timeline.js'], /v5-tl-replies|v5-tl-reply\b/, 'forbidden Lead prose reply rendering in Prompt Timeline (#4822)'],
+    [['product-design/web/app.css', 'product-design/web/calm-rail-v5.css'], /\.(?:step-box|step-detail|v5-tl-step(?:-out)?|v5-tl-think-body|v5-thought-body)\b[^{]*\{[^}]*border(?:-left)?\s*:\s*(?!0(?:\b|;|px\b)|none\b)/i, 'forbidden border-left/border on expanded step or thought output CSS rule'],
+    [['automation/desktop/mac/Chat.swift', 'automation/desktop/mac/CalmRailRightPanel.swift', 'automation/desktop/mac/PromptTimelineView.swift', 'automation/desktop/mac/TaskOutcomes.swift'], /overlay\s*\(\s*alignment\s*:\s*\.leading\s*\)\s*\{\s*Rectangle\s*\(\s*\)/, 'forbidden vertical leading Rectangle border bar on Mac step/timeline output'],
+    [['product-design/web/calm-rail-v5-timeline.js'], /v5-tl-replies|v5-tl-reply\b/, 'forbidden Lead prose reply rendering in Prompt Timeline'],
   ].flatMap(([rels, rx, msg]) => rels.filter(r => rx.test(readRel(r))).map(r => `[hive.visual-clutter] ${r}: ${msg}`));
 }
 
@@ -467,10 +445,33 @@ const PERSONAL_RULE_IDS = new Set([
   'hive.no-sparkle-slop-icons',
   'hive.mockup-pixel-hygiene',
   'hive.no-native-dropdowns-or-sheets',
+  'hive.no-agenticaiuw-web-domain',
 ]);
 
-const PERSONAL_RULE_ID_EXT_RE = /\.(?:rs|swift|js|mjs|cjs|ts|css|html|sh|md)$/i;
-const PERSONAL_RULE_ID_RE = /\bR(?:[2-9]\d{2}|1\d{3})\b/g;
+const PERSONAL_RULE_ID_EXT_RE = /\.(?:rs|swift|js|mjs|cjs|ts|css|html|sh|py|cs|md)$/i;
+const SYNTHETIC_RULE_IDS = new Set(['R123', 'R999']);
+const PERSONAL_RULE_ID_RE = /\bR[1-9]\d{2,3}\b/g;
+const HIVE_RULE_TAG_RE = /@hive-rule:R\d+\b/gi;
+const IMMUNE_EXEMPT_TAG_RE = /@rule-exempt:immune-\d+\b/gi;
+const PERSONAL_TASK_ID_RE = /(?<![A-Za-z0-9_])#[1-9]\d{3}\b/g;
+const CSS_COLOR_PROP_RE = /(?:color|background(?:-color)?|fill|stroke|border(?:-[a-z]+)?-color|border(?:-[a-z]+)?)\s*:\s*#[0-9a-f]{4}\b/i;
+
+export function findRawPersonalIds(text) {
+  const s = String(text || '');
+  const hits = new Set();
+  for (const m of s.matchAll(PERSONAL_RULE_ID_RE)) {
+    if (!SYNTHETIC_RULE_IDS.has(m[0])) hits.add(m[0]);
+  }
+  for (const m of s.matchAll(HIVE_RULE_TAG_RE)) hits.add(m[0]);
+  for (const m of s.matchAll(IMMUNE_EXEMPT_TAG_RE)) hits.add(m[0]);
+  for (const m of s.matchAll(PERSONAL_TASK_ID_RE)) {
+    if (m[0] === '#1234') continue;
+    const ctx = s.slice(Math.max(0, m.index - 24), m.index + m[0].length);
+    if (CSS_COLOR_PROP_RE.test(ctx)) continue;
+    hits.add(m[0]);
+  }
+  return [...hits];
+}
 
 export function checkNoHardcodedPersonalRuleIds(diffData) {
   const errs = [];
@@ -479,13 +480,15 @@ export function checkNoHardcodedPersonalRuleIds(diffData) {
     if (!file || file === '.hive/decisions.jsonl' || !PERSONAL_RULE_ID_EXT_RE.test(file)) continue;
     const text = String(row?.text || '');
     if (text.includes('@rule-exempt:hive.no-personal-rule-ids')) continue;
-    const hits = [...new Set(text.match(PERSONAL_RULE_ID_RE) || [])];
+    const hits = findRawPersonalIds(text);
     if (hits.length) {
-      errs.push(`[hive.no-personal-rule-ids] ${file}:${row.line || 0} — hardcoded personal rule ID (${hits.join(', ')}) must not appear in open-source code/tests; describe the invariant generically or use synthetic tokens (R1..R99 / R123) in parser fixtures.`);
+      errs.push(`[hive.no-personal-rule-ids] ${file}:${row.line || 0} — hardcoded personal ID (${hits.join(', ')}) must not appear in open-source code/tests; describe the invariant generically or use synthetic tokens (R1..R99, R123, #1234) in parser fixtures.`);
     }
   }
   return errs;
 }
+
+const DESLOP_TASTE_FLAGS_RE = /\bdeslop-verify\.mjs\b[\s\S]*?(?:--style-pack|--profile|--max-bg-luminance|--ban-yellow|--ban-middle-dot|--ban-native-select|--ban-uppercase-eyebrows|--ban-gradients|--ban-glows|--ban-emoji-sparkles|--ban-curved-charts)\b/i;
 
 export function checkCorePurity(doc = loadRules()) {
   const errs = [];
@@ -499,10 +502,13 @@ export function checkCorePurity(doc = loadRules()) {
     if (PERSONAL_RULE_IDS.has(id)) errs.push(`[hive.core-tier-purity] personal owner rule "${id}" must live in personal scripts/rules, not core rules.json`);
     const kind = String(r?.check?.kind || '').trim();
     if (!CORE_RULE_ALLOWED_KINDS.has(kind)) errs.push(`[hive.core-tier-purity] ${id}: invalid check.kind "${kind}"`);
+    if (r?.check?.ban_yellow_hex) errs.push(`[hive.core-tier-purity] ${id}: deprecated personal ban_yellow_hex primitive does not belong in core rules.json; use standard added_regexes if scoped to Hive UI`);
     const summary = String(r?.summary || '');
-    if (/\bR\d{2,}\b/.test(summary)) errs.push(`[hive.core-tier-purity] ${id}: summary leaks raw personal rule ID (${summary.match(/\bR\d{2,}\b/)[0]})`);
-    if (/\b(?:worktree|paid\s+anthropic|paid\s+openai|mockup-verify|deslop-verify)\b/i.test(`${id} ${summary} ${r?.check?.cmd || ''} ${r?.check?.script || ''}`)) {
-      errs.push(`[hive.core-tier-purity] ${id}: personal workflow/design verifier reference does not belong in core rules.json`);
+    const combined = `${id} ${summary} ${r?.check?.cmd || ''} ${r?.check?.script || ''}`;
+    const rawIds = findRawPersonalIds(combined);
+    if (rawIds.length) errs.push(`[hive.core-tier-purity] ${id}: leaks raw personal ID (${rawIds.join(', ')})`);
+    if (/\b(?:worktree|paid\s+anthropic|paid\s+openai|mockup-verify)\b|\bagenticaiuw\.(?:org|com|edu|io)\b/i.test(combined) || DESLOP_TASTE_FLAGS_RE.test(combined)) {
+      errs.push(`[hive.core-tier-purity] ${id}: personal workflow/taste verifier reference does not belong in core rules.json`);
     }
     if (id === 'hive.no-primitive-disclosure-triangles') {
       const lits = (r?.check?.added_literals || []).map(x => String(x).toLowerCase());
@@ -514,11 +520,12 @@ export function checkCorePurity(doc = loadRules()) {
   return errs;
 }
 
-export function checkCoreGates() {
+export function checkCoreGates(readFn = readRel) {
   const errs = [];
-  const helpers = readRel('cloud/server/hive/tool_helpers.rs');
-  const tools = readRel('cloud/server/hive/tools.rs');
-  const harness = readRel('automation/desktop/harness/mod.rs');
+  const prodOnly = rel => String(readFn(rel) || '').split('#[cfg(test)]')[0];
+  const helpers = readFn('cloud/server/hive/tool_helpers.rs');
+  const tools = readFn('cloud/server/hive/tools.rs');
+  const harness = readFn('automation/desktop/harness/mod.rs');
   for (const fn of ['check_buried_decision_prose', 'check_unexplained_internal_ids', 'check_task_outcome_alignment']) {
     if (!helpers.includes(fn)) errs.push(`[hive.core-gates] cloud/server/hive/tool_helpers.rs: missing universal core gate ${fn}`);
   }
@@ -530,6 +537,26 @@ export function checkCoreGates() {
   }
   if (/\bis_worktree_cmd\s*\(/.test(harness)) {
     errs.push('[hive.core-gates] automation/desktop/harness/mod.rs: personal is_worktree_cmd must not be hardcoded unconditionally; rely on compiled user cmd_guard rules');
+  }
+  const viewGuardProd = prodOnly('cloud/server/db/view_guard.rs');
+  const verifiersProd = prodOnly('cloud/rules/verifiers.rs');
+  const htmlSurfaceBody = verifiersProd.match(/pub fn check_html_surface\b[\s\S]{0,4500}/)?.[0] || '';
+  const unconditionalHtmlTaste = /\bcheck_html_surface\s*\(\s*[^,)]+\s*\)/.test(viewGuardProd)
+    && /obsidian dark-mode only|prefers-color-scheme:\s*light|ban_yellow|hex_is_banned_yellow|hive\.no-native-dropdowns|hive\.no-middle-dot-ui/i.test(htmlSurfaceBody);
+  if (unconditionalHtmlTaste || /obsidian dark-mode only|prefers-color-scheme:\s*light|#5B9BF8/i.test(viewGuardProd)) {
+    errs.push('[hive.core-gates] cloud/server/db/view_guard.rs: must not unconditionally enforce personal dark-mode/yellow/select/middle-dot taste on all users');
+  }
+  const postEditProd = prodOnly('automation/desktop/harness/post_edit.rs');
+  if (/#eab354|#facc15|middle_dot_in_literal|avoid middle-dot|safeJSONData|JSONSerialization\.data\(withJSONObject:/i.test(postEditProd)) {
+    errs.push('[hive.core-gates] automation/desktop/harness/post_edit.rs: personal taste or repo-specific checks (yellow hex, middle-dot, safeJSONData) must not be hardcoded in universal post-edit hooks');
+  }
+  const guardsProd = prodOnly('cloud/rules/guards.rs');
+  if (/anthropic_api_key=|openai_api_key=|paid LLM API key|direct paid LLM HTTP API call/i.test(guardsProd)) {
+    errs.push('[hive.core-gates] cloud/rules/guards.rs: paid LLM API key ban must not be hardcoded in core guards; enforce via user cmd_guard rules instead');
+  }
+  const vitalsProd = prodOnly('cloud/server/vitals.rs');
+  if (/tz_offset_mins[\s\S]{0,80}-360\b|unwrap_or\(\s*-360\s*\)/.test(vitalsProd)) {
+    errs.push('[hive.core-gates] cloud/server/vitals.rs: hardcoded UTC-6 (-360) timezone default must be replaced with dynamic owner timezone or UTC (0)');
   }
   return errs;
 }

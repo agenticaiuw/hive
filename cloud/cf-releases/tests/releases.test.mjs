@@ -314,7 +314,7 @@ test('GitHub webhook verifies HMAC, enqueues linux+mac jobs, builder claims & po
       new Request('https://hive-releases.pages.dev/api/builders/claim', {
         method: 'POST',
         headers: { authorization: 'Bearer builder-secret-123', 'content-type': 'application/json' },
-        body: JSON.stringify({ builder_id: 'badger-vm', platform: 'linux', arch: 'aarch64' }),
+        body: JSON.stringify({ builder_id: 'linux-arm64-vm', platform: 'linux', arch: 'aarch64' }),
       }),
       env
     )).json();
@@ -326,7 +326,7 @@ test('GitHub webhook verifies HMAC, enqueues linux+mac jobs, builder claims & po
         method: 'POST',
         headers: { authorization: 'Bearer builder-secret-123', 'content-type': 'application/json' },
         body: JSON.stringify({
-          builder_id: 'badger-vm',
+          builder_id: 'linux-arm64-vm',
           job_id: claimLinux.job.id,
           conclusion: 'success',
           summary: 'verify-ci + Linux release binaries passed',
@@ -344,7 +344,7 @@ test('GitHub webhook verifies HMAC, enqueues linux+mac jobs, builder claims & po
     // Health reflects online builder
     const health = await (await handleReleasesRequest(new Request('https://hive-releases.pages.dev/health'), env)).json();
     assert.equal(health.ok, true);
-    assert.equal(health.builders[0].builder_id, 'badger-vm');
+    assert.equal(health.builders[0].builder_id, 'linux-arm64-vm');
     assert.equal(health.builders[0].online, true);
   } finally {
     globalThis.fetch = origFetch;

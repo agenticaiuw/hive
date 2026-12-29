@@ -682,7 +682,7 @@ fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
             std::fs::remove_dir_all(&dir).ok();
             return Err("refusing unnotarized or unstapled Hive.app update".into());
         }
-        // Respect R299/R336: never overwrite /Applications/Hive.app while HiveIDE is running.
+        // Never overwrite /Applications/Hive.app while HiveIDE is actively running; stage pending instead.
         if choose_app_update_action(is_hive_ide_running()) == AppUpdateAction::StagePending {
             let res = stage_pending_app_bundle(&new, &pending_update_dir());
             std::fs::remove_dir_all(&dir).ok();

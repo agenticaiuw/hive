@@ -1327,7 +1327,7 @@ mod dedup_tests {
         assert!(hive.reconcile_subagent_task_parity());
         assert_eq!(hive.db.get("select count(*) as n from tasks where agent_id=? and mode='checklist' and status='working'", args!(aid)).unwrap()["n"].as_i64(), Some(4));
 
-        // #4791: drop_task on a completed subagent with a dependent task must NOT deadlock on self.assignments and MUST unblock the dependent task.
+        // drop_task on a completed subagent with a dependent task must NOT deadlock on self.assignments and MUST unblock the dependent task.
         let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'vm','','Parent','{}','direct')", args!(ts));
         let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
         let p_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive','Lead','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(p_req, p_aid, ts, ts));

@@ -184,7 +184,7 @@ pub fn prune_stale_decisions(hive: &Hive) -> usize {
         let (age_at, nt, pscope, ptext) = (if updated > 0 { updated } else { created }, norm_decision_title(&title), s(&d["proposed_scope"]), s(&d["proposed_text"]));
         let is_dup = (!dkey.is_empty() && !seen_keys.insert(dkey.clone())) || (!nt.is_empty() && !seen_titles.insert(nt)) || (dk == "proposed_rule" && !ptext.trim().is_empty() && seen_prop.iter().any(|(sc, tx)| sc.eq_ignore_ascii_case(&pscope) && ops::is_duplicate_rule(tx, &ptext)));
         let choice = if (a > 0 && a == b) || !item_active(hive, &itype, a) || !item_active(hive, &itype, b) || scoped { Some("auto_pruned") }
-            else if title.trim().starts_with("Overrun check:") && !dkey.starts_with("overrun_pattern:") { Some("auto_pruned_overrun") }
+            else if title.trim().starts_with("Overrun check:") || title.trim().starts_with("Recurring overruns") || dkey.starts_with("overrun_pattern:") { Some("auto_pruned_overrun") }
             else if age_at > 0 && ts.saturating_sub(age_at) > 14 * 86_400_000 { Some("auto_expired_14d") }
             else if is_dup { Some("auto_pruned_dup") } else { None };
         if let Some(ch) = choice { d["choice"] = json!(ch); hive.db.run("update objects set status='dismissed', data_json=?, updated=? where id=?", args!(d.to_string(), ts, id)); pruned += 1; }
@@ -901,14 +901,14 @@ mod tests {
         let st = |id: i64| s(&hive.db.get("select status from objects where id=?", args!(id)).unwrap()["status"]);
         assert_eq!((prune_stale_decisions(&hive), st(id_old).as_str(), st(id_ov1).as_str(), st(id_ov2).as_str(), st(id_dup_old).as_str(), st(id_dup_new).as_str()), (4, "dismissed", "dismissed", "dismissed", "dismissed", "open"));
         assert!(!upsert_decision(&hive, &json!({"decision_kind":"proposed_rule","dedup_key":"habit:concise","title":"Different title","proposed_text":"Other wording"})));
-        for (k, v) in [("coffee_morning", "Drinks iced oat latte in the morning"), ("coffee_shop", "Prefers local Madison roasters for iced oat lattes")] { crate::memory::exec(&hive.db, &json!({"action":"save_profile","key":k,"value":v,"category":"preferences"})).unwrap(); }
+        for (k, v) in [("coffee_morning", "Drinks iced oat latte in the morning"), ("coffee_shop", "Prefers local neighborhood roasters for iced oat lattes")] { crate::memory::exec(&hive.db, &json!({"action":"save_profile","key":k,"value":v,"category":"preferences"})).unwrap(); }
         hive.db.run("update memory set updated=? where key in ('coffee_morning','coffee_shop')", args!(ts - 5 * d));
         let m_ids: Vec<i64> = hive.db.all("select id from memory where key in ('coffee_morning','coffee_shop') order by id", &[]).into_iter().filter_map(|r| r["id"].as_i64()).collect();
         let inp = build_manager_input(&hive, ts - 60_000);
         assert!(inp["memories"].as_array().unwrap().len() >= 2 && inp["personal_brief_status"]["needs_refresh"] == json!(true) && !s(&inp["personal_brief_status"]["deterministic_brief_draft"]).is_empty());
-        let res = apply_manager_plan(&hive, &json!({"synthesize_memories":[{"key":"coffee_preference","category":"preferences","value":"Prefers iced oat lattes from local Madison roasters.","source_ids":m_ids,"reason":"merge","confidence":0.95}],"playbooks":[{"scope":"","title":"Verify UI before closing","trigger":"before done","friction_pattern":"missed check","prevention_steps":["Run tests"],"source_task_ids":[],"confidence":0.92}],"compiled_personal_brief":"Background owner dossier (synthesized): Prefers iced oat lattes from local Madison roasters [M1]. Focuses on shipping clean personal agent tools with concise updates."}));
+        let res = apply_manager_plan(&hive, &json!({"synthesize_memories":[{"key":"coffee_preference","category":"preferences","value":"Prefers iced oat lattes from local neighborhood roasters.","source_ids":m_ids,"reason":"merge","confidence":0.95}],"playbooks":[{"scope":"","title":"Verify UI before closing","trigger":"before done","friction_pattern":"missed check","prevention_steps":["Run tests"],"source_task_ids":[],"confidence":0.92}],"compiled_personal_brief":"Background owner dossier (synthesized): Prefers iced oat lattes from local neighborhood roasters [M1]. Focuses on shipping clean personal agent tools with concise updates."}));
         assert_eq!((res["synthesized_memories"].as_u64(), res["playbooks_updated"].as_u64(), res["brief_compiled"].as_bool()), (Some(1), Some(1), Some(true)));
         let served = crate::db::brief::compile_context_brief(&hive, "", "", None);
-        assert!(served["source"] == json!("synthesized") && s(&served["brief_text"]).contains("local Madison roasters"));
+        assert!(served["source"] == json!("synthesized") && s(&served["brief_text"]).contains("local neighborhood roasters"));
     }
 }

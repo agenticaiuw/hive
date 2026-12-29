@@ -1,4 +1,4 @@
-//! Regression tests for Hive restart recovery (#4429) and 24/7 agent signal hygiene (#4430).
+//! Regression tests for Hive restart recovery and 24/7 agent signal hygiene.
 use crate::{args, db::{now, Db}, hive::{Engine, Hive, STALL_MS}};
 use hive_protocol::str_val as s;
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ fn restart_recovery_resumes_cutoff_leads_preserves_paused_avoids_double_spawn_an
         let tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,progress,agent_id,mode,outcome,completed_at,at,updated) values(0,?,?,'q',?,?,?,'direct',?,?,?,?)", args!(proj, tst, tst, prog, aid, out, comp, old_ts, old_ts));
         hive.db.run("update agents set task_id=? where id=?", args!(tid, aid)); (aid, tid)
     };
-    let ((a_done, _), (a_wait, _), (a_paused, t_paused), (a_sp, _), (a_wrk, _)) = (mk("worker", "buckymatch", "done", "", "Shipped", old_ts), mk("worker", "hive", "waiting_on", "", "", 0), mk("worker", "hive", "working", "", "", 0), mk("worker", "hive", "idle", "Paused by owner.", "", 0), mk("subagent", "hive", "working", "", "", 0));
+    let ((a_done, _), (a_wait, _), (a_paused, t_paused), (a_sp, _), (a_wrk, _)) = (mk("worker", "alpha-app", "done", "", "Shipped", old_ts), mk("worker", "hive", "waiting_on", "", "", 0), mk("worker", "hive", "working", "", "", 0), mk("worker", "hive", "idle", "Paused by owner.", "", 0), mk("subagent", "hive", "working", "", "", 0));
     hive.pause_task(t_paused).unwrap(); hive.resume_working();
     for aid in [a_done, a_wait, a_wrk] { hive.running.lock().unwrap().insert(aid, std::sync::Arc::new(std::sync::Mutex::new(None))); }
     hive.reconcile_statuses(); hive.tick();
@@ -63,17 +63,17 @@ fn index_my_life_persists_durable_memory_dedups_health_gap_and_retires_legacy_pl
     let (hive, ts) = (Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), "http://127.0.0.1:8790".into()), now());
     // 1. Index My Life life_signal auto-persists durable contacts, commitments & preferences into `memory` (deduped, zero secrets, strict no-auto-goals).
     let sig_payload = json!({
-        "kind": "life_signal", "scope": "obligations", "title": "Campus & Outreach Sync",
-        "source": "Campus Outlook (student@example.edu)", "context": "Incremental Index My Life sync",
+        "kind": "life_signal", "scope": "obligations", "title": "Team & Outreach Sync",
+        "source": "Work Mail (member@example.org)", "context": "Incremental Index My Life sync",
         "data": {
             "signal": "Partner replied and grant hearing pending.",
             "contacts": [
-                {"name": "Jordan Lee", "relation": "Program Coordinator", "email": "jlee@example.edu", "org": "Example University", "notes": "Handles campus grant hearings"},
-                {"name": "Jordan Lee", "email": "jlee@example.edu", "notes": "Duplicate entry"}
+                {"name": "Jordan Lee", "relation": "Program Coordinator", "email": "jlee@example.org", "org": "Example Org", "notes": "Handles program grant hearings"},
+                {"name": "Jordan Lee", "email": "jlee@example.org", "notes": "Duplicate entry"}
             ],
             "commitments": [
-                {"key": "campus_grant_hearing", "value": "Attend Operations Grant hearing for Campus Org once scheduled"},
-                {"key": "campus_grant_hearing_dup", "value": "Attend Operations Grant hearing for Campus Org once scheduled"},
+                {"key": "program_grant_hearing", "value": "Attend Operations Grant hearing for Community Org once scheduled"},
+                {"key": "program_grant_hearing_dup", "value": "Attend Operations Grant hearing for Community Org once scheduled"},
                 {"key": "life_goal_auto", "value": "Unauthorized auto long-term goal", "kind": "life_goal"}
             ],
             "preferences": [
@@ -94,17 +94,17 @@ fn index_my_life_persists_durable_memory_dedups_health_gap_and_retires_legacy_pl
     let brief = crate::db::brief::compile_context_brief(&hive, "", "", None);
     assert!(s(&brief["brief_text"]).contains("caffeine") || s(&brief["brief_text"]).contains("Operations Grant"));
 
-    // 2. One-time deduplicated Apple Health export gap notice never spams across runs and propagates to known_gaps.
-    let g1 = crate::ops::upsert_connector_gap_notice(&hive, "Apple Health", "export_missing", "Apple Health export not yet available", "No native Apple Health export.zip found in local/cloud folders.", "Export All Health Data in iPhone Health app when convenient.").unwrap();
-    let g2 = crate::ops::upsert_connector_gap_notice(&hive, "Apple Health", "export_missing", "Apple Health export not yet available", "Repeated check.", "Export when convenient.").unwrap();
-    let g3 = crate::ops::put_object(&hive, &json!({"kind": "life_signal", "scope": "obligations", "title": "Dup gap", "data": {"connector": "apple_health", "gap_kind": "export_missing", "one_time_notice": true, "signal": "Still absent"}})).unwrap();
+    // 2. One-time deduplicated Health Export gap notice never spams across runs and propagates to known_gaps.
+    let g1 = crate::ops::upsert_connector_gap_notice(&hive, "Health Export", "export_missing", "Health Export archive not yet available", "No local health export archive found in local/cloud folders.", "Export health data from your mobile app when convenient.").unwrap();
+    let g2 = crate::ops::upsert_connector_gap_notice(&hive, "Health Export", "export_missing", "Health Export archive not yet available", "Repeated check.", "Export when convenient.").unwrap();
+    let g3 = crate::ops::put_object(&hive, &json!({"kind": "life_signal", "scope": "obligations", "title": "Dup gap", "data": {"connector": "health_export", "gap_kind": "export_missing", "one_time_notice": true, "signal": "Still absent"}})).unwrap();
     assert_eq!((g1["created"].as_bool(), g2["created"].as_bool(), g2["deduplicated"].as_bool(), g1["object"]["id"].as_i64(), g3["id"].as_i64()), (Some(true), Some(false), Some(true), g2["object"]["id"].as_i64(), g1["object"]["id"].as_i64()));
-    assert_eq!(hive.db.get("select count(*) as n from objects where kind='life_signal' and lower(coalesce(json_extract(data_json,'$.dedup_key'),''))='connector_gap:apple_health:export_missing'", &[]).unwrap()["n"].as_i64(), Some(1));
+    assert_eq!(hive.db.get("select count(*) as n from objects where kind='life_signal' and lower(coalesce(json_extract(data_json,'$.dedup_key'),''))='connector_gap:health_export:export_missing'", &[]).unwrap()["n"].as_i64(), Some(1));
     hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('m1','mac','Mac','','[]',?,'1')", args!(ts));
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled":true,"last_run_at":ts - 30 * 3_600_000})).unwrap();
     let sync_tid = hive.maybe_run_continuous_index().expect("continuous sync starts");
     let sync_quote = s(&hive.db.get("select quote from tasks where id=?", args!(sync_tid)).unwrap()["quote"]);
-    assert!(sync_quote.contains("connector_gap:apple_health:export_missing") && sync_quote.contains("login_hint") && sync_quote.contains("NEVER create, infer, edit, or delete `objects(kind=\"life_goal\")`"));
+    assert!(sync_quote.contains("connector_gap:health_export:export_missing") && sync_quote.contains("login_hint") && sync_quote.contains("NEVER create, infer, edit, or delete `objects(kind=\"life_goal\")`"));
 
     // 3. Legacy Orchestrator background planner paths retired while Layer-1 Front-Door Router routes to Project Lead.
     let schema = crate::hive::planner::plan_schema(&["vm".into(), "mac".into()]);

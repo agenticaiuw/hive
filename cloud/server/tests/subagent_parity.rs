@@ -1,4 +1,4 @@
-//! End-to-end invariant tests for #4581/R652 (1:1 subagent == In progress), Vitals auto-repair, and live subagent outcome logs.
+//! End-to-end invariant tests for 1:1 subagent == In progress parity, Vitals auto-repair, and live subagent outcome logs.
 use hive_server::{api, db::{self, catchup_view, Db}, hive::{Engine, Hive}, http::Req};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, Arc}};
@@ -115,7 +115,7 @@ fn multi_target_and_duplicate_subagent_bindings_collapse_to_strict_1_to_1_parity
     h.db.run("update agents set task_id=? where id=?", &[json!(root), json!(aid)]);
     h.db.run("insert into projects(slug,title,lead_agent_id,updated) values('parity-6','Parity 6',?,?)", &[json!(aid), json!(ts)]);
     let cks: Vec<i64> = (1..=6).map(|i| h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'parity-6',?,?,'[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(rid), json!(format!("Task {i}")), json!(format!("Task {i}")), json!(aid), json!(ts), json!(ts)])).collect();
-    let sub1_id = h.start_direct_session(&json!({"title":"Flatten Campus Grouping & Audit Siblings","prompt":"Work","provider":"codex","model":"gpt-6.1-sol","effort":"low","parent_task":root,"target_tasks":[cks[0],cks[1],cks[2],cks[3],cks[4]]})).unwrap()["id"].as_i64().unwrap();
+    let sub1_id = h.start_direct_session(&json!({"title":"Flatten Group Nesting & Audit Siblings","prompt":"Work","provider":"codex","model":"gpt-6.1-sol","effort":"low","parent_task":root,"target_tasks":[cks[0],cks[1],cks[2],cks[3],cks[4]]})).unwrap()["id"].as_i64().unwrap();
     assert_eq!(h.assigned_target_tasks(sub1_id), vec![cks[0]]);
     let sub1_rid = h.db.get("select request_id from tasks where id=?", &[json!(sub1_id)]).unwrap()["request_id"].as_i64().unwrap();
     let s1_aid = h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','subagent','Sub1','working',?,?)", &[json!(sub1_id), json!(ts), json!(ts)]);

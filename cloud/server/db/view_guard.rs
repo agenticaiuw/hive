@@ -73,13 +73,24 @@ pub fn is_clarify_only_view(html: &str) -> bool {
     !(m.editable_textareas > 0 || low.contains("<iframe") || low.contains("<audio") || low.contains("<video") || low.contains("<canvas"))
 }
 
+use hive_protocol::rules::verifiers::{check_html_surface_with_policy, HtmlSurfacePolicy};
+use serde_json::Value;
+
 pub fn validate_outcome_html(html: &str) -> Result<(), String> {
+    validate_outcome_html_with_policy(html, HtmlSurfacePolicy::default())
+}
+
+pub fn validate_outcome_html_with_rules(html: &str, rules: &[Value]) -> Result<(), String> {
+    validate_outcome_html_with_policy(html, HtmlSurfacePolicy::from_rules(rules))
+}
+
+pub fn validate_outcome_html_with_policy(html: &str, policy: HtmlSurfacePolicy) -> Result<(), String> {
     if html.trim().is_empty() { return Ok(()); }
     let low = html.to_ascii_lowercase();
     if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http")) || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http"))) {
         return Err("Outcome HTML rejected: external CDN scripts/stylesheets are blocked by Hive's offline sandbox (`default-src 'none'`). Use inline JS/CSS.".into());
     }
-    let errs = hive_protocol::rules::verifiers::check_html_surface(html);
+    let errs = check_html_surface_with_policy(html, policy);
     if !errs.is_empty() {
         return Err(format!("Outcome HTML rejected: {}", errs.join(" ")));
     }
@@ -87,12 +98,20 @@ pub fn validate_outcome_html(html: &str) -> Result<(), String> {
 }
 
 pub fn validate_task_view(html: &str) -> Result<(), String> {
+    validate_task_view_with_policy(html, HtmlSurfacePolicy::default())
+}
+
+pub fn validate_task_view_with_rules(html: &str, rules: &[Value]) -> Result<(), String> {
+    validate_task_view_with_policy(html, HtmlSurfacePolicy::from_rules(rules))
+}
+
+pub fn validate_task_view_with_policy(html: &str, policy: HtmlSurfacePolicy) -> Result<(), String> {
     if html.trim().is_empty() { return Ok(()); }
     let low = html.to_ascii_lowercase();
     if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http")) || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http"))) {
         return Err("Workspace rejected: external CDN scripts/stylesheets are blocked by Hive's offline sandbox (`default-src 'none'`). Use inline JS/CSS, inline <svg>/<canvas>, or `hive.viz.{graph,timeline,chart}`.".into());
     }
-    let errs = hive_protocol::rules::verifiers::check_html_surface(html);
+    let errs = check_html_surface_with_policy(html, policy);
     if !errs.is_empty() {
         return Err(format!("Workspace rejected: {}", errs.join(" ")));
     }
@@ -138,5 +157,22 @@ mod tests {
         assert!(is_clarify_only_view(r#"<svg><rect width="20" height="20"/></svg><button onclick="hive.action({ kind: 'clarify', choice: 'A' })">Choose A</button>"#));
         assert!(!is_clarify_only_view(r#"<svg><rect width="20" height="20"/></svg><textarea id="d"></textarea><button onclick="hive.action({ kind: 'clarify', choice: 'A' })">Choose A</button>"#));
         assert!(!is_clarify_only_view(r#"<svg><rect width="20" height="20"/></svg><button onclick="hive.action({ kind: 'save' })">Save</button>"#));
+    }
+
+    #[test]
+    fn html_validation_defaults_to_universal_safety_and_enforces_active_user_aesthetic_rules() {
+        let light_select = r#"<style>@media (prefers-color-scheme: light){} body{background:#ffffff;color:#f5c542}</style><img src="/api/files/1"><select><option>A</option></select><p>Alpha · Beta</p>"#;
+        assert!(validate_outcome_html(light_select).is_ok(), "default outcome HTML must allow light mode & <select>");
+        assert!(validate_task_view(light_select).is_ok(), "default task view must allow light mode & <select>");
+        assert!(validate_outcome_html(r#"<a href="javascript:alert(1)">bad</a>"#).is_err());
+        assert!(validate_outcome_html(r#"<script src="https://cdn.example.com/app.js"></script>"#).is_err());
+
+        let dark_rule = vec![serde_json::json!({"id": 1, "active": 1, "text": "Maintain dark-mode only UI, no light mode"})];
+        assert!(validate_outcome_html_with_rules(light_select, &dark_rule).unwrap_err().contains("dark-mode"));
+        assert!(validate_task_view_with_rules(light_select, &dark_rule).unwrap_err().contains("dark-mode"));
+
+        let dropdown_rule = vec![serde_json::json!({"id": 2, "active": 1, "text": "Never use default OS dropdowns or <select>"})];
+        assert!(validate_outcome_html_with_rules(light_select, &dropdown_rule).unwrap_err().contains("<select>"));
+        assert!(validate_task_view_with_rules(light_select, &dropdown_rule).unwrap_err().contains("<select>"));
     }
 }

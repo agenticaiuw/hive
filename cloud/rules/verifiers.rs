@@ -1,6 +1,6 @@
 //! Pure-Rust deterministic rule verifiers (zero external regex crates).
-//! Enforces dark-mode WCAG luminance, yellow-accent ban, raw `<select>` / middle-dot UI checks,
-//! git worktree guard, N-layer prose check, plain-English rule auto-compilation, and root `rules.json`.
+//! Enforces universal HTML safety hygiene, opt-in compiled visual/prose/command checks,
+//! plain-English rule auto-compilation, and root `rules.json`.
 
 use serde_json::{json, Value};
 use std::path::Path;
@@ -80,92 +80,110 @@ pub(super) fn scan_hex_tokens(s: &str) -> Vec<&str> {
     out
 }
 
-/// Deterministic dark-mode, yellow-accent, native-`<select>`, and middle-dot UI verifier for HTML surfaces.
-pub fn check_html_surface(html: &str) -> Vec<String> {
-    if html.trim().is_empty() {
-        return vec![];
-    }
-    let mut errs = Vec::new();
-    let low = html.to_ascii_lowercase();
-    if low.contains("prefers-color-scheme: light") || low.contains("prefers-color-scheme:light") {
-        errs.push("Light-mode media query (`prefers-color-scheme: light`) is banned; Hive is obsidian dark-mode only.".into());
-    }
-    if low.contains("<select") && !low.contains("@rule-exempt:hive.no-native-dropdowns") {
-        errs.push("Raw `<select>` dropdown detected; use a custom dark-mode popover dropdown instead.".into());
-    }
-    let allow_yellow = html.contains("@rule-exempt:hive.no-yellow-accents");
-    // Inspect style blocks & inline style attributes for bright light backgrounds or banned yellow hex accents.
-    let (mut i, bytes, len) = (0usize, html.as_bytes(), html.len());
-    let (mut in_style, mut in_script, mut in_code, mut yellow_hit, mut light_bg_hit, mut middot_hit) =
-        (false, false, false, Option::<String>::None, Option::<String>::None, false);
-    let check_css_chunk = |chunk: &str, yellow_hit: &mut Option<String>, light_bg_hit: &mut Option<String>| {
-        if !allow_yellow && yellow_hit.is_none() {
-            for hx in scan_hex_tokens(chunk) {
-                if hex_is_banned_yellow(hx) {
-                    *yellow_hit = Some(hx.to_string());
-                    break;
+/// Opt-in visual/aesthetic surface checks derived from active user rules.
+/// Default enforces universal structural/CSP/XSS hygiene only (zero forced visual taste).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HtmlSurfacePolicy { pub dark_mode_only: bool, pub no_yellow_accent: bool, pub no_native_dropdown: bool, pub no_middle_dot: bool }
+
+impl HtmlSurfacePolicy {
+    /// Derives opt-in HTML visual checks from active user rules.
+    pub fn from_rules(rules: &[Value]) -> Self {
+        let mut p = Self::default();
+        for r in rules {
+            if r["noisy"] == true || r["active"].as_i64() == Some(0) { continue; }
+            let ek = super::rule_when_obj(r).and_then(|o| o.get("check").and_then(|c| c.get("kind")).and_then(Value::as_str).map(str::to_string)).or_else(|| r["verifier_kind"].as_str().map(str::to_string)).unwrap_or_default();
+            let kind = if !matches!(ek.trim(), "" | "rubric" | "guide" | "none") { ek.trim().to_ascii_lowercase() } else { r["text"].as_str().and_then(compile_verifier_for_rule).map(|(k, _)| k.to_string()).unwrap_or_default() };
+            match kind.as_str() { "css_dark_mode" => p.dark_mode_only = true, "no_yellow_accent" => p.no_yellow_accent = true, "no_native_dropdown" => p.no_native_dropdown = true, "no_middle_dot" => p.no_middle_dot = true, _ => {} }
+            if let Some(chk) = super::compiler::compile_single_rule_check(r) {
+                match chk.kind {
+                    super::compiler::CompiledCheckKind::DiffBan { ref literals, ban_yellow_hex, .. } => {
+                        if ban_yellow_hex { p.no_yellow_accent = true; }
+                        if literals.iter().any(|l| l.contains('·')) { p.no_middle_dot = true; }
+                    }
+                    super::compiler::CompiledCheckKind::DomAssert { ref forbidden_tags, ref forbidden_css, .. } => {
+                        if forbidden_tags.iter().any(|t| t.to_ascii_lowercase().contains("<select")) { p.no_native_dropdown = true; }
+                        if forbidden_css.iter().any(|c| { let cl = c.to_ascii_lowercase(); cl.contains("prefers-color-scheme") && cl.contains("light") }) { p.dark_mode_only = true; }
+                    }
+                    _ => {}
                 }
             }
         }
-        if light_bg_hit.is_none() {
+        p
+    }
+}
+
+fn attr_has_unsafe_uri(tlow: &str) -> bool {
+    for attr in ["href=", "src=", "action=", "formaction="] {
+        let mut pos = 0;
+        while let Some(rel) = tlow[pos..].find(attr) {
+            let a = tlow[pos + rel + attr.len()..].trim_start().trim_start_matches(['"', '\'']).trim_start();
+            if a.starts_with("javascript:") || a.starts_with("vbscript:") || a.starts_with("data:text/html") { return true; }
+            pos += rel + attr.len();
+        }
+    }
+    false
+}
+
+/// Universal HTML safety & hygiene verifier (default policy: CSP/XSS & structural safety only).
+pub fn check_html_surface(html: &str) -> Vec<String> { check_html_surface_with_policy(html, HtmlSurfacePolicy::default()) }
+
+/// Evaluates universal HTML safety hygiene plus any opt-in aesthetic checks enabled in `policy`.
+pub fn check_html_surface_with_policy(html: &str, policy: HtmlSurfacePolicy) -> Vec<String> {
+    if html.trim().is_empty() { return vec![]; }
+    let (mut errs, low) = (Vec::new(), html.to_ascii_lowercase());
+    if policy.dark_mode_only && (low.contains("prefers-color-scheme: light") || low.contains("prefers-color-scheme:light")) { errs.push("Light-mode media query (`prefers-color-scheme: light`) violates active dark-mode rule.".into()); }
+    if policy.no_native_dropdown && low.contains("<select") && !low.contains("@rule-exempt:hive.no-native-dropdowns") { errs.push("Raw `<select>` dropdown detected; use a custom popover dropdown per active UI rule.".into()); }
+    let allow_yellow = !policy.no_yellow_accent || html.contains("@rule-exempt:hive.no-yellow-accents");
+    let (mut i, bytes, len) = (0usize, html.as_bytes(), html.len());
+    let (mut in_style, mut in_script, mut in_code, mut yellow_hit, mut light_bg_hit, mut middot_hit, mut unsafe_uri, mut base_tag, mut ext_cdn) = (false, false, false, Option::<String>::None, Option::<String>::None, false, false, false, false);
+    let check_css_chunk = |chunk: &str, yellow_hit: &mut Option<String>, light_bg_hit: &mut Option<String>| {
+        if !allow_yellow && yellow_hit.is_none() { if let Some(hx) = scan_hex_tokens(chunk).into_iter().find(|h| hex_is_banned_yellow(h)) { *yellow_hit = Some(hx.to_string()); } }
+        if policy.dark_mode_only && light_bg_hit.is_none() {
             let clow = chunk.to_ascii_lowercase();
             for prop in ["background:", "background-color:"] {
                 let mut pos = 0;
                 while let Some(idx) = clow[pos..].find(prop) {
-                    let after = &chunk[pos + idx + prop.len()..];
-                    let val = after.split([';', '}']).next().unwrap_or("");
-                    for hx in scan_hex_tokens(val) {
-                        if hex_relative_luminance(hx).is_some_and(|lum| lum > 0.35) {
-                            *light_bg_hit = Some(hx.to_string());
-                            break;
-                        }
-                    }
-                    if light_bg_hit.is_some() { break; }
+                    let val = chunk[pos + idx + prop.len()..].split([';', '}']).next().unwrap_or("");
+                    if let Some(hx) = scan_hex_tokens(val).into_iter().find(|h| hex_relative_luminance(h).is_some_and(|lum| lum > 0.35)) { *light_bg_hit = Some(hx.to_string()); break; }
                     pos += idx + prop.len();
                 }
+                if light_bg_hit.is_some() { break; }
             }
         }
     };
     while i < len {
         if bytes[i] == b'<' {
+            if html[i..].starts_with("<!--") { if let Some(e) = html[i + 4..].find("-->") { i += e + 7; continue; } break; }
             if let Some(end) = html[i + 1..].find('>') {
                 let raw_tag = &html[i + 1..i + 1 + end];
                 let tlow = raw_tag.trim().to_ascii_lowercase();
                 let (closing, rest) = tlow.strip_prefix('/').map_or((false, tlow.as_str()), |r| (true, r.trim_start()));
                 let name = &rest[..rest.find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').unwrap_or(rest.len())];
+                let sc = tlow.ends_with('/');
                 if !closing && !in_script && !in_style {
-                    if let Some(sp) = tlow.find("style=") {
-                        check_css_chunk(&raw_tag[sp..], &mut yellow_hit, &mut light_bg_hit);
-                    }
+                    if !unsafe_uri && attr_has_unsafe_uri(&tlow) { unsafe_uri = true; }
+                    if name == "base" { base_tag = true; }
+                    if !ext_cdn && ((name == "script" && (tlow.contains("src=\"http") || tlow.contains("src='http") || tlow.contains("src=\"//") || tlow.contains("src='//"))) || (name == "link" && (tlow.contains("href=\"http") || tlow.contains("href='http") || tlow.contains("href=\"//") || tlow.contains("href='//")))) { ext_cdn = true; }
+                    if policy.dark_mode_only || !allow_yellow { if let Some(sp) = tlow.find("style=") { check_css_chunk(&raw_tag[sp..], &mut yellow_hit, &mut light_bg_hit); } }
                 }
-                match name {
-                    "style" => in_style = !closing,
-                    "script" => in_script = !closing,
-                    "code" | "pre" => in_code = !closing,
-                    _ => {}
-                }
-                i += end + 2;
-                continue;
+                match name { "style" if !sc => in_style = !closing, "script" if !sc => in_script = !closing, "code" | "pre" if !sc => in_code = !closing, _ => {} }
+                i += end + 2; continue;
             }
         }
         let next = html[i..].find('<').map(|p| i + p).unwrap_or(len);
         let chunk = &html[i..next];
-        if in_style {
-            check_css_chunk(chunk, &mut yellow_hit, &mut light_bg_hit);
-        } else if !in_script && !in_code && !middot_hit && chunk.contains(" · ") {
-            middot_hit = true;
-        }
+        if in_style && (policy.dark_mode_only || !allow_yellow) { check_css_chunk(chunk, &mut yellow_hit, &mut light_bg_hit); }
+        else if policy.no_middle_dot && !in_script && !in_code && !middot_hit && chunk.contains(" · ") { middot_hit = true; }
         i = next;
     }
-    if let Some(hx) = light_bg_hit {
-        errs.push(format!("Light background color `{hx}` violates obsidian dark-mode surface luminance."));
-    }
-    if let Some(hx) = yellow_hit {
-        errs.push(format!("Banned yellow accent `{hx}` detected; use obsidian dark + crisp blue `#5B9BF8`."));
-    }
-    if middot_hit && !html.contains("@rule-exempt:hive.no-middle-dot-ui") {
-        errs.push("Middle-dot (` · `) UI separator detected in visible text; separate distinct labels with spacing or grouping.".into());
-    }
+    if ext_cdn { errs.push("External CDN scripts/stylesheets are blocked by the offline sandbox (`default-src 'none'`). Use inline JS/CSS.".into()); }
+    if unsafe_uri { errs.push("Unsafe inline URI protocol (`javascript:` / `vbscript:` / `data:text/html`) is blocked for XSS safety.".into()); }
+    if base_tag { errs.push("`<base>` tags are blocked in sandboxed HTML surfaces.".into()); }
+    if in_script { errs.push("Unclosed `<script>` tag detected; fix malformed HTML markup.".into()); }
+    if in_style { errs.push("Unclosed `<style>` tag detected; fix malformed HTML markup.".into()); }
+    if let Some(hx) = light_bg_hit { errs.push(format!("Light background color `{hx}` violates active dark-mode surface luminance rule.")); }
+    if let Some(hx) = yellow_hit { errs.push(format!("Yellow accent `{hx}` violates active no-yellow-accent rule.")); }
+    if middot_hit && !html.contains("@rule-exempt:hive.no-middle-dot-ui") { errs.push("Middle-dot (` · `) UI separator detected in visible text; separate distinct labels with spacing or grouping.".into()); }
     errs
 }
 
@@ -709,15 +727,24 @@ pub fn check_manual_browser_punt_with_sso(text: &str, untried_sso_available: boo
 /// or a prior failed browser/vault attempt).
 pub fn check_manual_browser_punt(text: &str) -> bool { check_manual_browser_punt_with_sso(text, false) }
 
+fn is_prohib_rule(low: &str) -> bool {
+    ["never ", "do not ", "don't ", "must not ", "must never ", "forbid", "prohibit", "ban ", "no ", "avoid ", "replace "].iter().any(|p| low.contains(p))
+}
+
 /// Auto-compiles plain-English owner rules into deterministic built-in verifier metadata when saved.
 pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     let low = text.to_ascii_lowercase();
-    if low.contains("git worktree") || (low.contains("worktree") && low.contains("never")) { return Some(("cmd_guard", json!({"deny": "git worktree"}))); }
+    let prohib = is_prohib_rule(&low);
+    if prohib && (low.contains("git worktree") || low.contains("worktree")) { return Some(("cmd_guard", json!({"deny": "git worktree"}))); }
     if low.contains("dark-mode only") || low.contains("strictly dark mode") || (low.contains("dark mode") && (low.contains("no light") || low.contains("ban light") || low.contains("never shift between dark mode and light"))) { return Some(("css_dark_mode", json!({"max_bg_luminance": 0.055}))); }
-    if low.contains("yellow") && (low.contains("no ") || low.contains("never") || low.contains("ban") || low.contains("replace")) { return Some(("no_yellow_accent", json!({"h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25}))); }
-    if low.contains("middle-dot") || low.contains("middle dot") { return Some(("no_middle_dot", json!({"separator": "·"}))); }
-    if low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os")) { return Some(("no_native_dropdown", json!({"patterns": ["<select", "NSPopUpButton", ".sheet("]}))); }
-    if low.contains("n-layer") || low.contains("n-tier") || (low.contains("3-layer") && low.contains("4-layer")) || (low.contains("3-tier") && low.contains("4-tier")) { return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))); }
+    if prohib && low.contains("yellow") { return Some(("no_yellow_accent", json!({"h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25}))); }
+    if prohib && (low.contains("middle-dot") || low.contains("middle dot")) { return Some(("no_middle_dot", json!({"separator": "·"}))); }
+    if prohib && (low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os"))) {
+        let mut pats = vec!["<select", "NSPopUpButton"];
+        if low.contains(".sheet(") { pats.push(".sheet("); }
+        return Some(("no_native_dropdown", json!({"patterns": pats})));
+    }
+    if prohib && (low.contains("n-layer") || low.contains("n-tier") || (low.contains("3-layer") && low.contains("4-layer")) || (low.contains("3-tier") && low.contains("4-tier"))) { return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))); }
     super::compiler::compile_verifier_metadata(text)
 }
 
@@ -849,7 +876,7 @@ pub fn check_repo_rules_json_scoped(repo_dir: &Path, base_ref: &str, scoped: &[S
     violations
 }
 
-fn strip_quoted_examples(text: &str) -> String {
+pub(super) fn strip_quoted_examples(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -889,7 +916,7 @@ fn has_direct_visual_phrase(low: &str) -> bool {
         })
 }
 
-fn strip_attachment_wrappers(text: &str) -> String {
+pub(super) fn strip_attachment_wrappers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         let t = line.trim_start();
@@ -930,7 +957,7 @@ fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
         "frontend", "webview", "swiftui", "web ui", "mac ui", "ios ui", "mockup", "wireframe",
     ];
     const UI_VERIFY: &[&str] = &[
-        "screenshot", "screenshots", "before/after", "before and after", "rendered ui", "rendered view",
+        "screenshot", "screenshots", "before/after", "before and after", "before & after", "rendered ui", "rendered view",
         "rendered page", "rendered layout", "live preview", "visual review", "visual audit",
         "visual diff", "visually", "390px", "mobile and desktop", "desktop and mobile",
     ];
@@ -999,9 +1026,12 @@ fn token_stem_matches(a: &str, b: &str) -> bool {
     let min_l = la.min(lb);
     min_l >= 4 && (a.starts_with(b) || b.starts_with(a) || (la >= 6 && a.contains(b)) || (lb >= 6 && b.contains(a)) || { let sh = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count(); sh >= 5 || (sh >= 4 && min_l <= 6) })
 }
-/// Enforces generalized task-to-outcome alignment: visual proof when requested, concise `"Done"` allowed on
-/// straightforward action tasks, substantive results on diagnosis/bug/question/design tasks, and subject match.
-pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Option<String> {
+/// Enforces generalized task-to-outcome alignment, plus opt-in Before & After UI screenshot enforcement when
+/// `require_before_after_ui` is true (or always when the task explicitly requests before & after visual proof).
+pub fn check_task_outcome_alignment_with_policy(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str, require_before_after_ui: bool) -> Option<String> {
+    if requests_before_after_visual(title, quote) || (require_before_after_ui && is_ui_visual_task(title, quote, outcome_diff)) {
+        if let Some(err) = check_before_after_screenshots(outcome, outcome_html) { return Some(err); }
+    }
     let (spec, has_html, has_diff, has_visual) = (strip_attachment_wrappers(&format!("{title} {quote}")), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
     if requests_visual_deliverable(title, quote) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
     if is_hollow_meta_stub(outcome) { return Some("Hollow meta-stub outcome rejected: write the verified findings, root cause, or concrete changes directly instead of a pointer like 'submitted via end_turn'.".into()); }
@@ -1019,6 +1049,10 @@ pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, out
     }
     if spec_toks.len() >= 3 && out_words.len() >= 6 && !short_qa && !spec_toks.iter().any(|st| out_words.iter().any(|ow| token_stem_matches(st, ow))) { return Some("Task outcome does not appear to address what was specified in this task (missing expected deliverable or subject match). Verify you are closing the right task with the requested deliverable.".into()); }
     None
+}
+/// Enforces generalized task-to-outcome alignment (default: `require_before_after_ui = false`).
+pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Option<String> {
+    check_task_outcome_alignment_with_policy(title, quote, outcome, outcome_html, outcome_diff, false)
 }
 /// Detects single-instance defects and classifies them into a generalization category (`upstream_generator`, `algorithmic_rule`, `data_or_model_eval`, `shared_ui_surface`).
 pub fn detect_single_instance_defect(title: &str, quote: &str) -> Option<&'static str> {
@@ -1259,18 +1293,21 @@ mod tests {
         assert!(hex_is_banned_yellow("#e6b450"));
         assert!(hex_is_banned_yellow("#f5c542"));
         assert!(hex_is_banned_yellow("#eab308"));
-        assert!(!hex_is_banned_yellow("#5b9bf8"));
+        assert!(!hex_is_banned_yellow("#3b82f6"));
         assert!(!hex_is_banned_yellow("#0e0f12"));
         assert!(!hex_is_banned_yellow("#e6e8ec"));
     }
 
     #[test]
-    fn html_surface_verifier_catches_light_yellow_select_and_middot() {
-        let ok = r#"<style>body{background:#0e0f12;color:#e6e8ec}a{color:#5b9bf8}</style><div><span>Done</span> <span>2 tasks</span></div>"#;
-        assert!(check_html_surface(ok).is_empty());
-        let bad = r#"<style>@media (prefers-color-scheme: light){} body{background:#ffffff;color:#f5c542}</style><select><option>A</option></select><p>Tasks · Active</p>"#;
-        let errs = check_html_surface(bad);
+    fn html_surface_defaults_to_universal_safety_and_gates_aesthetics_by_policy() {
+        let dark_clean = r#"<style>body{background:#0e0f12;color:#e6e8ec}a{color:#3b82f6}</style><div><span>Done</span> <span>2 tasks</span></div>"#;
+        let light_and_select = r#"<style>@media (prefers-color-scheme: light){} body{background:#ffffff;color:#f5c542}</style><select><option>A</option></select><p>Tasks · Active</p>"#;
+        assert!(check_html_surface(dark_clean).is_empty() && check_html_surface(light_and_select).is_empty());
+        assert!(!check_html_surface(r#"<a href="javascript:alert(1)">x</a>"#).is_empty() && !check_html_surface(r#"<script>x()"#).is_empty() && !check_html_surface(r#"<base href="https://evil.example/">"#).is_empty() && !check_html_surface(r#"<script src="https://cdn.example.com/x.js"></script>"#).is_empty());
+        let rules = vec![json!({"id":1,"active":1,"text":"Maintain dark-mode only UI, no light mode"}), json!({"id":2,"active":1,"text":"No yellow accents anywhere"}), json!({"id":3,"active":1,"text":"Never use default OS dropdowns or <select>"}), json!({"id":4,"active":1,"text":"Never concatenate labels with middle-dot separators"})];
+        let errs = check_html_surface_with_policy(light_and_select, HtmlSurfacePolicy::from_rules(&rules));
         assert_eq!(errs.len(), 5, "got {errs:?}");
+        assert!(errs.iter().all(|e| !e.contains("obsidian") && !e.contains("#5B9BF8")));
     }
 
     #[test]
@@ -1304,7 +1341,7 @@ mod tests {
         assert!(!footprints_overlap("src/**/*.rs", "src/sub/*.md") && footprints_overlap("deploy", "deploy:prod") && footprints_overlap("deploy:*", "deploy:staging") && !footprints_overlap("deploy:staging", "deploy:prod") && footprints_overlap("schema", "schema:users") && !footprints_overlap("schema:tasks", "schema:users"));
         assert!(check_unmet_owner_prereq("Route supports STRIPE_SECRET_KEY (gracefully falling back to the $3 link until the secret is added).").is_some() && check_unmet_owner_prereq("STRIPE_SECRET_KEY is not yet set in Worker secrets — run `npx wrangler secret put STRIPE_SECRET_KEY`.").is_some() && check_unmet_owner_prereq("Built webhook handler; you will need to add WEBHOOK_SECRET in dashboard env vars.").is_some());
         assert!(check_unmet_owner_prereq("Verified live multi-currency checkout after owner added STRIPE_SECRET_KEY to the Worker.").is_none() && check_unmet_owner_prereq("Added completion gate verifier that blocks done=true when a secret is not yet set.").is_none() && check_unmet_owner_prereq("All unit tests pass and UI layout is verified.").is_none());
-        assert!(check_manual_browser_punt("Toggle Kakao Pay and WeChat Pay ON inside your Stripe Dashboard (`https://dashboard.stripe.com/settings/payment_methods`) — we do not have your Stripe login.") && check_manual_browser_punt("Clarify Stripe Payment Methods toggle requires owner Stripe Dashboard action") && check_manual_browser_punt("Please open Cloudflare Dashboard and configure the DNS record"));
+        assert!(check_manual_browser_punt("Toggle SEPA Debit and Apple Pay ON inside your Stripe Dashboard (`https://dashboard.stripe.com/settings/payment_methods`) — we do not have your Stripe login.") && check_manual_browser_punt("Clarify Stripe Payment Methods toggle requires owner Stripe Dashboard action") && check_manual_browser_punt("Please open Cloudflare Dashboard and configure the DNS record"));
         assert!(!check_manual_browser_punt("Attempted browser_open on dashboard.stripe.com — blocked by Stripe 2FA Passkey verification.") && !check_manual_browser_punt("Stripe Activate Payments needs your SSN last-4 and bank account routing number for KYC.") && !check_manual_browser_punt("Review Calm Rail v3 in Workspace and choose whether to implement it.") && !check_manual_browser_punt("Approve deploying staging build to production."));
     }
 
@@ -1313,14 +1350,14 @@ mod tests {
         let got = extract_untracked_deferred_items("Shipped ingestion and verified 48 tests.\n\n### Saved Future Roadmap (Deferred)\n1. Build Parquet export pipeline for nightly snapshots\n2. Train distilled reranker once 30 days of logs accumulate\n3. Add multi-region backup sync\n- **Later:** Publish benchmark report and dataset paper\n");
         assert_eq!(got.len(), 4, "got {got:?}");
         assert!(got[0].contains("Parquet export") && got[1].contains("distilled reranker") && got[2].contains("multi-region") && got[3].contains("benchmark report"));
-        assert!(extract_untracked_deferred_items("Shipped.\n\n### Saved Future Roadmap (Deferred)\n1. Build Parquet export (#410)\n2. Train distilled reranker (#411)\n3. Add multi-region sync (#412)\n- **Later:** Publish paper (`#413`)\n").is_empty());
+        assert!(extract_untracked_deferred_items("Shipped.\n\n### Saved Future Roadmap (Deferred)\n1. Build Parquet export (#10)\n2. Train distilled reranker (#11)\n3. Add multi-region sync (#12)\n- **Later:** Publish paper (`#13`)\n").is_empty());
         assert_eq!(extract_untracked_deferred_items("Done.\n- **Later:** Export Parquet dataset + paper\n"), vec!["Export Parquet dataset + paper"]);
-        assert!(extract_untracked_deferred_items("Done.\n- **Later:** Export Parquet dataset + paper (#414)\n").is_empty());
+        assert!(extract_untracked_deferred_items("Done.\n- **Later:** Export Parquet dataset + paper (#14)\n").is_empty());
         assert_eq!(extract_untracked_deferred_items("Shipped.\n- Once nightly telemetry accumulates, train the ranking model.\n- After the backfill finishes, drop the legacy table.\n").len(), 2);
-        assert!(extract_untracked_deferred_items("Shipped.\n- Once nightly telemetry accumulates, train the ranking model (#415).\n").is_empty());
+        assert!(extract_untracked_deferred_items("Shipped.\n- Once nightly telemetry accumulates, train the ranking model (#15).\n").is_empty());
         assert_eq!(extract_untracked_deferred_items("Noted for later: add dark-mode histogram overlay."), vec!["add dark-mode histogram overlay."]);
         assert_eq!(extract_untracked_deferred_items("Saved for a later pass — add dark-mode histogram overlay.").len(), 1);
-        assert!(extract_untracked_deferred_items("Saved for a later pass (#416).").is_empty());
+        assert!(extract_untracked_deferred_items("Saved for a later pass (#16).").is_empty());
         assert_eq!(extract_untracked_deferred_items("<details><summary>Saved Future Roadmap (Deferred)</summary>\n1. Add streaming compression\n</details>\n- Verified all 48 tests\n"), vec!["Add streaming compression"]);
         assert_eq!(extract_untracked_deferred_items("### Deferred Items\n- Add webhook retries\n\n### Verification\n- Verified 12 tests\n"), vec!["Add webhook retries"]);
         for ok in ["Fixed bug, verified 48 tests.", "Added deferred-work completion gate that blocks untracked items.", "No deferred items remain.", "Nothing deferred.", "Fixed deferred bug in hydration.", "Implemented deferred loading for off-screen cards.", "Verified the banner auto-closes once the download finishes.", "Fixed race condition after worker finishes.", "Updated scheduler so waiting tasks unblock once upstream completes.", "### Deferred Items\nNone.\n", "Example:\n```md\n### Saved Future Roadmap (Deferred)\n1. Export Parquet dataset\n- **Later:** Publish paper\n```\n", "Docs mention `Later: Export Parquet dataset` and `Saved Future Roadmap (Deferred)` syntax.", "<details><summary>Details</summary>\n- Verified 48 tests\n</details>"] {
@@ -1385,7 +1422,7 @@ mod tests {
         assert!(check_task_outcome_alignment("Render preview for billing card", "render preview", "Rendered preview widget.", "<div>card</div>", "").is_none());
         assert!(check_task_outcome_alignment("Capture screenshot", "take a screenshot", "Example: `![fake](/api/files/1)`", "", "").is_some());
         for bad in ["", "Done.", "Completed.", "Fixed.", "All set.", "Bug fixed cleanly."] { assert!(check_task_outcome_alignment("Fix query planner latency bug", "fix query planner latency bug", bad, "", "").is_some(), "expected rejection for {bad:?}"); }
-        // #4133: Straightforward non-diagnostic/non-question/non-design tasks may close with crisp "Done" without repeating the title.
+        // Straightforward non-diagnostic/non-question/non-design tasks may close with crisp "Done" without repeating the title.
         for ok in ["Done", "Done.", "Updated.", "Renamed."] { assert!(check_task_outcome_alignment("Rename sidebar label to Sessions", "rename sidebar label to Sessions", ok, "", "").is_none(), "expected concise Done allowed for {ok:?}"); }
         assert!(check_task_outcome_alignment("Rename sidebar label to Sessions", "rename sidebar label to Sessions", "", "", "").is_some());
         assert!(check_task_outcome_alignment("Why did sync fail?", "why did sync fail?", "Done", "", "").unwrap().contains("generic filler"));
@@ -1396,14 +1433,14 @@ mod tests {
         assert_eq!((detect_single_instance_defect("Fix wrong pronunciation audio for entry #42", "pronunciation sounds wrong"), detect_single_instance_defect("Generated description for product record is garbled", "bad generated description"), detect_single_instance_defect("Validation rule rejects valid phone number", "filter rule mismatch"), detect_single_instance_defect("Dataset record #19 has wrong entity label", "wrong entity label in eval"), detect_single_instance_defect("Glyph rendering clipped on card modal", "glyph clipped on modal"), detect_single_instance_defect("Summarize Q3 roadmap", "summarize milestones"), detect_single_instance_defect("Add dark mode toggle", "add toggle")), (Some("upstream_generator"), Some("upstream_generator"), Some("algorithmic_rule"), Some("data_or_model_eval"), Some("shared_ui_surface"), None, None));
         assert!(check_single_item_hardcode_diff("diff --git a/src/render.ts b/src/render.ts\n+++ b/src/render.ts\n@@ -10,0 +11,3 @@\n+if (entry.slug === \"record-42\") {\n+  return \"custom override\";\n+}\n").unwrap().contains("single-item special-case hardcode"));
         assert!(check_single_item_hardcode_diff("diff --git a/src/render.test.ts b/src/render.test.ts\n+++ b/src/render.test.ts\n@@ -1,0 +2,2 @@\n+if (entry.slug === \"record-42\") { assert(true); }\n").is_none() && check_single_item_hardcode_diff("diff --git a/src/render.ts b/src/render.ts\n+++ b/src/render.ts\n@@ -1,0 +2,2 @@\n+if (status === \"done\") { return true; }\n").is_none());
-        // #4035: UI redesign/cleanup tasks explicitly asking for visual verification or UI screenshots require visual proof, while backend/API tasks do not.
+        // UI redesign/cleanup tasks explicitly asking for visual verification or UI screenshots require visual proof, while backend/API tasks do not.
         assert!(check_task_outcome_alignment("Redesign settings modal", "Redesign settings modal and visually verify on desktop and mobile", "Updated settings modal CSS and layout spacing.", "", "").unwrap().contains("visual proof"));
         assert!(check_task_outcome_alignment("UI cleanup for Home cards", "Clean up Home card spacing and include UI screenshots", "Cleaned up Home card padding and borders.", "", "").unwrap().contains("visual proof"));
         assert!(check_task_outcome_alignment("Visual cleanup of navbar", "Visual cleanup of navbar with before/after check", "Refined navbar spacing and divider styling.", "", "").unwrap().contains("visual proof"));
         assert!(check_task_outcome_alignment("Redesign settings modal", "Redesign settings modal and visually verify", "Redesigned settings modal.\n\n![Modal](/api/files/9)", "", "").is_none());
         assert!(check_task_outcome_alignment("Add /api/screenshots upload endpoint", "Build screenshot upload REST API endpoint and verify HTTP 200", "Added POST /api/screenshots handler and unit tests pass.", "", "").is_none());
         assert!(check_task_outcome_alignment("Refactor SQL migration schema", "Clean up database schema migration layout", "Refactored schema migration cleanly.", "", "").is_none());
-        // #4153 (#4125 root cause): backend Rust/server tasks mentioning screenshot/visual phrases inside examples, rules, or briefs must NOT falsely require embedded screenshots.
+        // Backend Rust/server tasks mentioning screenshot/visual phrases inside examples, rules, or briefs must NOT falsely require embedded screenshots.
         assert!(check_task_outcome_alignment(
             "Add Real-Time Implicit Preference Detection in Workers & Orchestrator",
             "Implement implicit workflow preference detection in cloud/rules/verifiers.rs and cloud/server/hive/planner.rs. Match prompts like \"show screenshots before building\", \"render a preview frame\", or \"run visual verification before shipping\". Run cargo test.",
@@ -1416,12 +1453,12 @@ mod tests {
             "Updated requests_visual_deliverable to ignore backend tasks and quoted examples.",
             "", ""
         ).is_none());
-        // #4137 & #4138: Reject hollow diagnosis/fix claims and hidden primary answers/root causes/videos inside <details>.
+        // Reject hollow diagnosis/fix claims and hidden primary answers/root causes/videos inside <details>.
         assert!(check_outcome_hygiene("Done.\n<details><summary>Details</summary><video src=\"/api/files/demo.mp4\"></video></details>").unwrap().contains("Do not hide screenshots or images"));
         assert!(check_outcome_hygiene("Done. See details below.\n<details><summary>Details</summary>The scheduler skipped active checks because the grace period hid excess working tasks for three minutes.</details>").unwrap().contains("Do not hide primary answers"));
         assert!(check_outcome_hygiene("Updated scheduler.\n<details><summary>Root cause</summary>Root cause: grace period skipped excess working tasks.</details>").unwrap().contains("Do not hide primary answers"));
         assert!(check_outcome_hygiene_for_task("Diagnose why huge uncommitted trees accumulated and enforce atomic commits", "why did huge uncommitted trees keep accumulating?", "Diagnosed uncommitted trees and enforced atomic commits.").unwrap().contains("hollow diagnosis/fix"));
-        assert!(check_outcome_hygiene_for_task("Why did subagent #4125 drop?", "explain why #4125 was dropped", "Updated the visual verifier and added a unit test.").unwrap().contains("missing a concrete root cause"));
+        assert!(check_outcome_hygiene_for_task("Why did subagent #42 drop?", "explain why #42 was dropped", "Updated the visual verifier and added a unit test.").unwrap().contains("missing a concrete root cause"));
         assert!(check_outcome_hygiene_for_task("Diagnose why huge uncommitted trees accumulated and enforce atomic commits", "why did huge uncommitted trees keep accumulating?", "Root cause: neither the harness nor server checked dirty file counts on stop/end_turn, so edits accumulated without checkpoints. Fix: added dirty-file commit guards (6/10/15 thresholds) in verifiers.rs, gates.rs, and hook_state.rs.").is_none());
     }
 
@@ -1431,7 +1468,7 @@ mod tests {
         assert_eq!(detect_durable_rule_cue("Message from owner: [Image 1: /tmp/a.png]\nMake it a rule: never ship unverified edits"), Some("make it a rule"));
         assert_eq!(detect_durable_rule_cue("Never push directly to main without asking"), Some("never"));
         assert_eq!(detect_durable_rule_cue("Make sure you always run clippy before closing"), Some("make sure ... always"));
-        assert_eq!(detect_durable_rule_cue("Use obsidian dark mode by default"), Some("by default"));
+        assert_eq!(detect_durable_rule_cue("Use dark mode by default"), Some("by default"));
         assert_eq!(detect_durable_rule_cue("Why does it always fail on cold start?"), None);
         assert_eq!(detect_durable_rule_cue("Bug where the hook never fires on retry"), None);
         assert_eq!(detect_durable_rule_cue("Never mind, keep the existing layout"), None);

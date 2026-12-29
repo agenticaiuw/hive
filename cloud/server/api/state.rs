@@ -298,12 +298,12 @@ fn batch_project_done_counts(hive: &Hive, projects: &[Value], lead_map: &HashMap
         let canon = crate::hive::project_lead::canonical_project_slug_from_list(&s(&r["project"]), projects);
         if canon.is_empty() { continue; }
         let key = canon.to_ascii_lowercase();
-        if crate::hive::project_lead::is_named_project(&canon) && s(&r["mode"]) != "external" {
+        if crate::hive::project_lead::is_named_project(&canon) {
             if let Some(&(lead_aid, lead_tid)) = lead_map.get(&key) {
                 let aid = r["agent_id"].as_i64().unwrap_or(0);
                 let tid = r["id"].as_i64().unwrap_or(0);
                 let is_lead = (aid > 0 && aid == lead_aid) || (aid == 0 && tid == lead_tid);
-                if lead_aid > 0 && lead_tid > 0 && !is_lead && tid != lead_tid { continue; }
+                if lead_aid > 0 && !is_lead { continue; }
             }
         }
         *counts.entry(key).or_insert(0) += 1;
@@ -668,6 +668,14 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
             visible_created.entry(key.clone()).and_modify(|e| *e = (*e).min(at_v)).or_insert(at_v);
         }
         if s(&task["status"]) != "done" || task["is_session_root"] == true { continue; }
+        if crate::hive::project_lead::is_named_project(&canon) {
+            if let Some(&(lead_aid, lead_tid)) = lead_map.get(&key) {
+                let aid = task["agent_id"].as_i64().unwrap_or(0);
+                let tid = task["id"].as_i64().unwrap_or(0);
+                let is_primary = (aid > 0 && aid == lead_aid) || (aid == 0 && tid == lead_tid);
+                if lead_aid > 0 && !is_primary { continue; }
+            }
+        }
         *visible_done_counts.entry(key.clone()).or_insert(0) += 1;
         let (reviewed, updated) = (task["reviewed_at"].as_i64().unwrap_or(0), task["updated"].as_i64().unwrap_or(0));
         if !(reviewed > 0 && reviewed >= updated) { *visible_unread_counts.entry(key).or_insert(0) += 1; }
@@ -675,6 +683,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     for p in &mut projects_list {
         let key = s(&p["slug"]).trim().to_ascii_lowercase();
         let vis_done = visible_done_counts.get(&key).copied().unwrap_or(0);
+        p["primary_agent_id"] = json!(lead_map.get(&key).map(|&(aid, _)| aid).unwrap_or(0));
         p["done_count"] = json!(proj_done_counts.get(&key).copied().unwrap_or(0).max(vis_done));
         p["unread_done_count"] = json!(visible_unread_counts.get(&key).copied().unwrap_or(0));
         let last_out = visible_last_outcome.get(&key).copied().unwrap_or(0).max(db_proj_last_outcome.get(&key).copied().unwrap_or(0));
@@ -740,6 +749,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": projects_list, "locks": hive.locks(), "now": ts, "owner_tz": owner_tz,
         "always_on_agents": always_on, "specialists": crate::db::specialists::list_specialists(hive),
         "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
+        "anti_slop_ui_verification": crate::db::settings_catalog::anti_slop_ui_verification_enabled(hive),
         "tasks": tasks, "approvals": pending_approvals, "auto_allows": objs("approval_allow", "open", 40, false), "approval_policies": ops::approval_policies(hive), "autonomy_mode": ops::autonomy_mode(hive),
         "rules": rules_payload(hive, all_active_rules(hive), "", "", refs).into_iter().map(|r| compact_state_rule(r, dash, refs)).collect::<Vec<_>>(),
         "objects": objs("", "", 60, full_objs), "nudges": objs("nudge", "open", 6, false), "object_kinds": ops::object_kinds_summary(hive), "apps": ops::list_apps(hive),

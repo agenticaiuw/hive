@@ -872,7 +872,7 @@ impl Hive {
             }
             // Always advance `tasks.updated` (preserving `reviewed_at` if already read) BEFORE firing
             // so a repeating task triggers at most once per interval even when `message_task` returns
-            // `Ok(())` without changing `status` away from `'done'` (#4392).
+            // `Ok(())` without changing `status` away from `'done'`.
             let bt = now();
             self.db.run("update tasks set reviewed_at=case when coalesce(reviewed_at,0)>0 and reviewed_at>=coalesce(updated,0) then ? else reviewed_at end, updated=? where id=?", args!(bt, bt, id));
             let cad = if rm > 0 { format!("{rm}m") } else { format!("{every}h") };

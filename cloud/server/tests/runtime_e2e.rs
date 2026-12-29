@@ -259,7 +259,7 @@ proptest! {
         // 3. Peer sync convergence & LWW timestamp idempotency across all tiers + objects.
         let h2 = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), String::new());
         let mut h1_mem = json!([
-            {"tier":"profile","key":"city","title":"","value":"Madison","meta":"{}","updated":ts_a},
+            {"tier":"profile","key":"city","title":"","value":"Seattle","meta":"{}","updated":ts_a},
             {"tier":"contact","key":"Sam","title":"lead","value":"notes","meta":"{\"email\":\"sam@example.com\"}","updated":ts_a},
             {"tier":"playbook","key":"example.com","title":"Login","value":"click #go","meta":"{\"selectors\":\"#go\"}","uses":1,"fails":0,"verified_at":ts_a,"updated":ts_a}
         ]);
@@ -273,7 +273,7 @@ proptest! {
         h1_mem[0]["updated"] = json!(ts_b);
         let obj_b = json!([{"kind":"note","scope":"project:p","status":"open","title":"Note1","when_json":"","check_cmd":"","data_json":"{\"text\":\"v2\"}","updated":ts_b}]);
         let imp2 = ops::sync_peer_import(&h2, &json!({"rules":[],"memory":[h1_mem[0].clone()],"objects":obj_b}));
-        let expected_city = if ts_b > ts_a { "Chicago" } else { "Madison" };
+        let expected_city = if ts_b > ts_a { "Chicago" } else { "Seattle" };
         let expected_note = if ts_b > ts_a { "v2" } else { "v1" };
         prop_assert_eq!(imp2["added_memory"].as_u64(), Some(u64::from(ts_b > ts_a)));
         prop_assert_eq!(imp2["added_objects"].as_u64(), Some(u64::from(ts_b > ts_a)));
@@ -338,7 +338,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
     std::fs::create_dir_all(repo.join("src")).unwrap();
     let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
     git(&["init", "-q"]);
-    std::fs::write(repo.join("src/main.rs"), "// @hive-rule:R1 keep\nfn main() {}\n").unwrap();
+    std::fs::write(repo.join("src/main.rs"), concat!("// @hive-", "rule:R1 keep\nfn main() {}\n")).unwrap();
     git(&["add", "."]);
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
 

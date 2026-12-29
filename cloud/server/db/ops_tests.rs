@@ -57,7 +57,7 @@ fn dedups_replaces_rescopes_and_organizes_rules() {
 
 #[test]
 fn pii_scrubber_and_workspace_publish_strip_personal_data() {
-    let (clean, count) = scrub_pii_counted("Contact alice.smith@example.com or (608) 555-0199 / +1-415-555-2671 at 742 Evergreen Terrace, Springfield, IL 62704 and 123 Main St, Apt 4B. Path: /Users/you/notes/secret.txt and /home/dev/cfg. Auth: Bearer eyJhbGciOiJIUzI1NiJ9.payload123456.sig123456 key=sk-live9876543210abcd hex=0123456789abcdef0123456789abcdef");
+    let (clean, count) = scrub_pii_counted("Contact alice.smith@example.com or (206) 555-0199 / +1-415-555-2671 at 742 Evergreen Terrace, Springfield, IL 62704 and 123 Main St, Apt 4B. Path: /Users/you/notes/secret.txt and /home/dev/cfg. Auth: Bearer eyJhbGciOiJIUzI1NiJ9.payload123456.sig123456 key=sk-live9876543210abcd hex=0123456789abcdef0123456789abcdef");
     for leaked in ["alice.smith@example.com", "555-0199", "555-2671", "742 Evergreen", "123 Main St", "/Users/you", "/home/dev", "payload123456", "sk-live9876543210abcd", "0123456789abcdef0123456789abcdef"] { assert!(!clean.contains(leaked)); }
     assert!(count >= 9 && clean.contains("[redacted-email]") && clean.contains("[redacted-phone]") && clean.contains("[redacted-address]") && clean.contains("[redacted-token]") && clean.contains("~/notes/secret.txt"));
     let state = std::env::temp_dir().join(format!("hive-pub-{}", now()));
@@ -76,7 +76,7 @@ fn pii_scrubber_and_workspace_publish_strip_personal_data() {
     sync_external_folder(&h2, t2, r2);
     h2.db.run("insert into apps(slug,title,description,html,meta,updated) values('bad-meta','Bad','d','<p>x</p>','{malformed',9999999999999)", &[]);
     assert_eq!((h2.db.get("select project from tasks where id=?", args!(t1)).unwrap()["project"].as_str(), h2.db.get("select path from projects where slug='sensor-app'", &[]).unwrap()["path"].as_str(), list_apps(&h2).iter().any(|a| a["slug"] == "bad-meta"), list_apps(&h2).iter().any(|a| a["slug"] == "life-coach")), (Some("sensor-app"), Some("/Users/you/sensor-app"), true, false));
-    // Project folder discovery from request context + raw-path deduplication + exact folder basename title (#3711/#3761)
+    // Project folder discovery from request context + raw-path deduplication + exact folder basename title
     h2.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','Hive','','[]','active','/Users/you/hive',10),('/Users/you/hive','/Users/you/hive','','[]','active','/Users/you/hive',5),('type-foundry','Type Foundry','','[]','active','/Users/you/type-foundry',9),('machine-browser','','','[]','active','',8),('side-app','side-app','','[]','active','',7)", &[]);
     let rm = h2.db.run("insert into requests(at,node,agent,text,context) values(8,'mac','','build browser','{\"folder\":\"/Users/you/machine-browser\",\"project\":\"machine-browser\"}')", &[]);
     let _tm = h2.add_task(rm, &json!({"title":"Browser","project":"machine-browser","mode":"direct"}));
@@ -163,34 +163,34 @@ fn machine_agnostic_project_scoping_symmetric_rules_for_and_startup_backfill() {
     let db_str = db_path.to_string_lossy().to_string();
     {
         let db = Db::open(&db_str);
-        db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('sinosphere-sans','sinosphere-sans','','[]','active','/Users/you/sinosphere-sans',10)", &[]);
-        db.run("insert into rules(text,quote,scope,at,active) values('Use cubic bezier curves for glyph contours','cubic curves','folder:/Users/you/sinosphere-sans',1,1)", &[]);
-        db.run("insert into rules(text,quote,scope,at,active) values('Keep VM build scripts quiet','quiet build','folder:/var/lib/hive/work/sinosphere-sans',2,1)", &[]);
+        db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('demo-font','demo-font','','[]','active','/Users/you/demo-font',10)", &[]);
+        db.run("insert into rules(text,quote,scope,at,active) values('Use cubic bezier curves for glyph contours','cubic curves','folder:/Users/you/demo-font',1,1)", &[]);
+        db.run("insert into rules(text,quote,scope,at,active) values('Keep VM build scripts quiet','quiet build','folder:/var/lib/hive/work/demo-font',2,1)", &[]);
         db.run("insert into rules(text,quote,scope,at,active) values('Never push unverified Rust edits','verify first','folder:/opt/hive',3,1)", &[]);
-        db.run("insert into rules(text,quote,scope,at,active) values('Keep sub-folder config strict','strict sub','folder:/Users/you/sinosphere-sans/sub',4,1)", &[]);
+        db.run("insert into rules(text,quote,scope,at,active) values('Keep sub-folder config strict','strict sub','folder:/Users/you/demo-font/sub',4,1)", &[]);
     }
     // Re-opening DB triggers idempotent startup backfill of machine-specific project roots to project:<slug>.
     let hive = Hive::new(Db::open(&db_str), dir.join("state"), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
     let scopes: Vec<(String, String)> = hive.db.all("select text, scope from rules where active=1 order by id", &[]).into_iter().map(|r| (s(&r["text"]), s(&r["scope"]))).collect();
-    assert_eq!(scopes[0].1, "project:sinosphere-sans");
-    assert_eq!(scopes[1].1, "project:sinosphere-sans");
+    assert_eq!(scopes[0].1, "project:demo-font");
+    assert_eq!(scopes[1].1, "project:demo-font");
     assert_eq!(scopes[2].1, "project:hive");
-    assert_eq!(scopes[3].1, "folder:/Users/you/sinosphere-sans/sub");
+    assert_eq!(scopes[3].1, "folder:/Users/you/demo-font/sub");
 
     // add_rule and add_rule_in_folder canonicalize /opt/<slug>, /var/lib/hive/work/<slug>, and /Users/*/<slug> to project:<slug>.
-    let r_vm = add_rule(&hive, "Run glyph QA before exporting fonts", "run glyph QA", "folder:/var/lib/hive/work/sinosphere-sans").unwrap();
-    assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_vm)).unwrap()["scope"]), "project:sinosphere-sans");
-    let (r_mac, sc_mac, _) = add_rule_in_folder(&hive, "Keep kerning tables deterministic", "deterministic kerning", "", "/Users/you/sinosphere-sans", false, 0).unwrap();
-    assert_eq!(sc_mac, "project:sinosphere-sans");
-    assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_mac)).unwrap()["scope"]), "project:sinosphere-sans");
+    let r_vm = add_rule(&hive, "Run glyph QA before exporting fonts", "run glyph QA", "folder:/var/lib/hive/work/demo-font").unwrap();
+    assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_vm)).unwrap()["scope"]), "project:demo-font");
+    let (r_mac, sc_mac, _) = add_rule_in_folder(&hive, "Keep kerning tables deterministic", "deterministic kerning", "", "/Users/you/demo-font", false, 0).unwrap();
+    assert_eq!(sc_mac, "project:demo-font");
+    assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_mac)).unwrap()["scope"]), "project:demo-font");
     let r_opt = add_rule(&hive, "Always run verify-ci before push", "verify ci", "folder:/opt/hive").unwrap();
     assert_eq!(s(&hive.db.get("select scope from rules where id=?", args!(r_opt)).unwrap()["scope"]), "project:hive");
 
     // Symmetric rules_for matching: Mac path, VM work path, /opt path, and bare project slug all return identical rules.
-    let from_mac = rules_for(&hive, &[], "", "", "/Users/you/sinosphere-sans", "");
-    let from_vm = rules_for(&hive, &[], "", "", "/var/lib/hive/work/sinosphere-sans", "");
-    let from_opt = rules_for(&hive, &[], "", "", "/opt/sinosphere-sans", "");
-    let from_slug = rules_for(&hive, &[], "", "", "", "sinosphere-sans");
+    let from_mac = rules_for(&hive, &[], "", "", "/Users/you/demo-font", "");
+    let from_vm = rules_for(&hive, &[], "", "", "/var/lib/hive/work/demo-font", "");
+    let from_opt = rules_for(&hive, &[], "", "", "/opt/demo-font", "");
+    let from_slug = rules_for(&hive, &[], "", "", "", "demo-font");
     for (label, list) in [("mac", &from_mac), ("vm", &from_vm), ("opt", &from_opt), ("slug", &from_slug)] {
         assert!(list.iter().any(|r| r["id"] == r_vm), "{label} missing r_vm");
         assert!(list.iter().any(|r| r["id"] == r_mac), "{label} missing r_mac");
@@ -286,4 +286,38 @@ fn add_rule_enforces_verbatim_provenance_external_links_and_design_namespaces() 
     assert!(all_design.contains("[project:hive / design/disclosures]") && all_design.contains("[project:hive / design/external-deslop-ui]") && all_design.contains("[source: https://x.com/gkurttech/status/2136014514784989589]"), "got: {all_design}");
     let only_disc = s(&hive.tool_inner("get_rules", &json!({"project": "hive", "namespace": "design/disclosures"}), aid, tid).unwrap());
     assert!(only_disc.contains("triangle markers") && !only_disc.contains("routine status pills"), "got: {only_disc}");
+}
+
+#[test]
+fn rule_replacement_and_synthesis_note_preserve_deterministic_checks_unless_allow_downgrade() {
+    let dir = std::env::temp_dir().join(format!("hive-rule-no-downgrade-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+
+    // 1. Seed active rule with explicit check_cmd, when_json, and verifier_kind/config.
+    let r1 = add_rule_replacing_with_rationale(&hive, "Never answer questions directly; strictly delegate all work", "delegate all", "project:demo", 0, RuleRationale { failure_mode: "Lead blocked", ..Default::default() }).unwrap();
+    set_rule_meta(&hive, r1, "scripts/check_guard.sh", &json!({"event": "Stop", "files": ["src/**"]}));
+    hive.db.run("update rules set verifier_kind='custom_regex', verifier_config='{\"pat\":\"foo\"}' where id=?", args!(r1));
+
+    // 2. Replacing via synthesis_note without check_cmd inherits check_cmd, verifier_kind, verifier_config, and when_json.
+    let r2 = add_rule_replacing_with_rationale(&hive, "Always answer short read-only questions directly while delegating edits", "answer short questions directly", "project:demo", r1, RuleRationale { synthesis_note: "Preserves delegation for edits while allowing quick Q&A", ..Default::default() }).unwrap();
+    let row2 = hive.db.get("select check_cmd, verifier_kind, verifier_config, when_json from rules where id=?", args!(r2)).unwrap();
+    assert_eq!(s(&row2["check_cmd"]), "scripts/check_guard.sh");
+    assert_eq!(s(&row2["verifier_kind"]), "custom_regex");
+    assert_eq!(s(&row2["verifier_config"]), "{\"pat\":\"foo\"}");
+    assert!(s(&row2["when_json"]).contains("scripts") || s(&row2["when_json"]).contains("src/**"), "got: {}", s(&row2["when_json"]));
+
+    // 3. Conflict-supersede via synthesis_note (replaces=0) ALSO inherits check_cmd instead of wiping to prose-only.
+    let r3 = add_rule_replacing_with_rationale(&hive, "Never answer read-only questions directly when over 30 seconds", "never block over 30s", "project:demo", 0, RuleRationale { synthesis_note: "Caps direct Q&A at 30s", ..Default::default() }).unwrap();
+    let row3 = hive.db.get("select check_cmd, verifier_kind, when_json from rules where id=?", args!(r3)).unwrap();
+    assert_eq!(s(&row3["check_cmd"]), "scripts/check_guard.sh");
+    assert_eq!(s(&row3["verifier_kind"]), "custom_regex");
+    assert!(s(&row3["when_json"]).contains("src/**"));
+
+    // 4. Explicit allow_downgrade=true permits intentional downgrade back to prose-only.
+    let r4 = add_rule_replacing_with_rationale(&hive, "Always answer quick questions directly when idle", "answer when idle", "project:demo", r3, RuleRationale { synthesis_note: "Retiring shell check", allow_downgrade: true, ..Default::default() }).unwrap();
+    let row4 = hive.db.get("select check_cmd, verifier_kind, when_json from rules where id=?", args!(r4)).unwrap();
+    assert_eq!((s(&row4["check_cmd"]).as_str(), s(&row4["verifier_kind"]).as_str(), s(&row4["when_json"]).as_str()), ("", "", ""));
+    std::fs::remove_dir_all(&dir).ok();
 }

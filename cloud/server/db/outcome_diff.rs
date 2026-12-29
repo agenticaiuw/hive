@@ -1,4 +1,4 @@
-//! Outcome revision deduplication (#4736) and exact unified code diff synthesis (#4738).
+//! Outcome revision deduplication and exact unified code diff synthesis.
 use crate::{args, db::Db};
 use hive_protocol::str_val as s;
 use serde_json::{json, Value};

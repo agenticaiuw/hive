@@ -370,7 +370,7 @@ fn transferred_external_session_preserves_founding_checklist_title_over_restart_
     assert_eq!(st3, 200);
     assert!(s(&detail["task"]["session_title"]).to_ascii_lowercase().contains("chinese checkers"), "GET /api/tasks/:id must pick founding checklist task, got: {}", detail["task"]["session_title"]);
 
-    // Verify mark_all_done_read bumps state_ver for instant unread sync (#3931).
+    // Verify mark_all_done_read bumps state_ver for instant unread sync.
     let ver_before = hive.state_ver();
     let (st_mr, mr) = call("POST", "/api/tasks/mark-all-read", Some(json!({"agent_id": aid})));
     assert_eq!((st_mr, mr["ok"].as_bool()), (200, Some(true)));
@@ -452,7 +452,7 @@ fn video_head_range_outcome_csp_and_removed_legacy_routes() {
 
 #[test]
 fn subagent_resume_succeeds_across_paused_errored_quota_stale_working_and_missing_agent_states() {
-    let state = std::env::temp_dir().join(format!("hive-sub-resume-4269-{}", now()));
+    let state = std::env::temp_dir().join(format!("hive-sub-resume-{}", now()));
     std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(
         crate::db::Db::open(":memory:"),
@@ -508,7 +508,7 @@ fn subagent_resume_succeeds_across_paused_errored_quota_stale_working_and_missin
 
 #[test]
 fn subagent_auto_recovers_on_usage_limit_failover_and_transient_backoff_without_owner_clicks() {
-    let state = std::env::temp_dir().join(format!("hive-sub-autorecov-4267-{}", now()));
+    let state = std::env::temp_dir().join(format!("hive-sub-autorecov-{}", now()));
     std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(
         crate::db::Db::open(":memory:"),
@@ -666,19 +666,19 @@ fn node_hello_preserves_power_and_merges_vitals_via_json_patch() {
 fn project_slug_canonicalization_cross_machine_rules_noisy_hydration_and_needs_error_guard() {
     let (hive, state) = test_hive("track3-proj-rules", true);
 
-    assert!(!ops::is_named_project("/Users/you/agenticaiuw") && !ops::is_named_project("C:\\Users\\you\\agenticaiuw") && ops::is_named_project("agenticaiuw"));
-    assert_eq!(ops::resolve_project(&hive, "", "/Users/you/agenticaiuw"), "agenticaiuw");
-    assert_eq!(ops::resolve_project(&hive, "/Users/you/agenticaiuw", "/Users/you/agenticaiuw"), "agenticaiuw");
-    ops::touch_project(&hive, "/Users/you/agenticaiuw", &json!([]));
-    assert!(hive.db.get("select 1 from projects where slug='/Users/you/agenticaiuw'", &[]).is_none());
+    assert!(!ops::is_named_project("/Users/you/acme") && !ops::is_named_project("C:\\Users\\you\\acme") && ops::is_named_project("acme"));
+    assert_eq!(ops::resolve_project(&hive, "", "/Users/you/acme"), "acme");
+    assert_eq!(ops::resolve_project(&hive, "/Users/you/acme", "/Users/you/acme"), "acme");
+    ops::touch_project(&hive, "/Users/you/acme", &json!([]));
+    assert!(hive.db.get("select 1 from projects where slug='/Users/you/acme'", &[]).is_none());
 
-    ops::upsert_project_full(&hive, Actor::owner(), "agenticaiuw-hub", "AgenticAIUW", "", None, (Some("/Users/you/agenticaiuw"), None)).unwrap();
-    assert_eq!(ops::resolve_project(&hive, "", "/Users/you/agenticaiuw"), "agenticaiuw-hub");
+    ops::upsert_project_full(&hive, Actor::owner(), "acme-hub", "AcmeHub", "", None, (Some("/Users/you/acme"), None)).unwrap();
+    assert_eq!(ops::resolve_project(&hive, "", "/Users/you/acme"), "acme-hub");
 
     // Cross-machine folder:<mac-path> rule matches VM clone path by inferred project slug.
-    let r_match = ops::add_rule(&hive, "Preserve Han glyph metrics", "Preserve metrics", "folder:/Users/you/sinosphere-sans").unwrap();
+    let r_match = ops::add_rule(&hive, "Preserve Han glyph metrics", "Preserve metrics", "folder:/Users/you/demo-font").unwrap();
     let r_other = ops::add_rule(&hive, "Other repo rule", "Other repo", "folder:/Users/you/other-font").unwrap();
-    let vm_rules = ops::rules_for(&hive, &[], "", "", "/var/lib/hive/work/sinosphere-sans", "");
+    let vm_rules = ops::rules_for(&hive, &[], "", "", "/var/lib/hive/work/demo-font", "");
     assert!(vm_rules.iter().any(|r| r["id"].as_i64() == Some(r_match)));
     assert!(!vm_rules.iter().any(|r| r["id"].as_i64() == Some(r_other)));
 
@@ -807,7 +807,7 @@ fn state_dashboard_slims_payload_while_preserving_compat_fields_and_exact_done_c
 #[test]
 fn state_cache_serves_hits_past_3s_precompressed_gzip_etag_304_and_invalidates_on_bump() {
     use std::io::Read;
-    let (hive, state_dir) = test_hive("state-cache-4534", false);
+    let (hive, state_dir) = test_hive("state-cache-test", false);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let tid = hive.add_task(0, &json!({"title":"Cache initial","project":"cache-proj","status":"open"}));
     for i in 0..12 { hive.add_task(0, &json!({"title":format!("Padding task {i} to ensure response exceeds gzip threshold"),"project":"cache-proj","status":"open"})); }
@@ -1018,7 +1018,7 @@ fn edit_diffs_file_preview_diff_and_dropped_prereq_suppression() {
 
 #[test]
 fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
-    let (hive, state_dir) = test_hive("timeline-backfill-4627", false);
+    let (hive, state_dir) = test_hive("timeline-backfill-test", false);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let get = |path: &str, q: &[(&str, &str)]| -> Value {
         let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], &[], "127.0.0.1"));
@@ -1026,27 +1026,27 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
         serde_json::from_slice(&r.body).unwrap()
     };
     let ts = now();
-    hive.db.run("insert into projects(slug,title,path,node,updated) values('buckymatch','BuckyMatch','/Users/you/buckymatch','mac',?),('pnp','pnp','/Users/you/pnp','mac',?)", args!(ts, ts));
-    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','worker','BuckyLead','working','gemini-4-neon','high',?,?)", args!(ts, ts));
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('alpha-app','AlphaApp','/Users/you/alpha-app','mac',?),('pnp','pnp','/Users/you/pnp','mac',?)", args!(ts, ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','worker','AlphaLead','working','gemini-4-neon','high',?,?)", args!(ts, ts));
     let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'codex','subagent','Landing Sub','done','gpt-6.2-sol','high',?,?)", args!(ts, ts));
 
     // (1) Legacy 10-digit Unix-second timestamp + subfolder path attribution + <pasted_content> unwrapping.
     let sec_ts = (ts - 120_000) / 1000;
     let r_pasted = hive.db.run(
         "insert into requests(at,node,agent,text,context,status) values(?,'mac','',?,?,'planned')",
-        args!(sec_ts, "<pasted_content id=\"c9e5\">\nFix course specialization badges\n</pasted_content>", json!({"folder":"/Users/you/buckymatch/backend_rs"}).to_string()),
+        args!(sec_ts, "<pasted_content id=\"c9e5\">\nFix course specialization badges\n</pasted_content>", json!({"folder":"/Users/you/alpha-app/backend_rs"}).to_string()),
     );
     let t1 = hive.db.run(
-        "insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'/Users/you/buckymatch','Fix course specialization badges','Fix course specialization badges','done','Fixed',?,'checklist',?,?)",
+        "insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'/Users/you/alpha-app','Fix course specialization badges','Fix course specialization badges','done','Fixed',?,'checklist',?,?)",
         args!(r_pasted, aid, sec_ts, ts - 100_000),
     );
     // (2) Claude Desktop `<!-- reply 1 -->` quoted reply unwrapping + empty-context request linked via agent name.
     let r_reply = hive.db.run(
-        "insert into requests(at,node,agent,text,context,status) values(?,'mac','BuckyLead',?,'{}','planned')",
+        "insert into requests(at,node,agent,text,context,status) values(?,'mac','AlphaLead',?,'{}','planned')",
         args!(ts - 80_000, "<!-- reply 1 -->\n> Previous assistant response\n> Second quoted line\n\nKeep the single-column layout"),
     );
     let t2 = hive.db.run(
-        "insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'buckymatch','Keep single-column layout','Keep the single-column layout','done','Kept',?,'checklist',?,?)",
+        "insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'alpha-app','Keep single-column layout','Keep the single-column layout','done','Kept',?,'checklist',?,?)",
         args!(r_reply, aid, ts - 79_000, ts - 75_000),
     );
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'agent','Single-column layout preserved.')", args!(ts - 74_000, aid, t2, r_reply));
@@ -1061,8 +1061,8 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Keep the single-column layout')", args!(ts - 79_200, aid, t2));
 
     // (4) Noise & boilerplate that MUST be filtered out: system tags, approvals, subagent dispatch, subagent lifecycle spam.
-    let sub_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'direct','','You own Task #999: Build landing',?,'direct')", args!(ts - 60_000, json!({"project":"buckymatch","backing_task_id":t2,"parent_task_id":t2}).to_string()));
-    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'buckymatch','Landing Sub','You own Task #999','done','Shipped',?,'direct',?,?)", args!(sub_req, sub_aid, ts - 60_000, ts - 55_000));
+    let sub_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'direct','','You own Task #999: Build landing',?,'direct')", args!(ts - 60_000, json!({"project":"alpha-app","backing_task_id":t2,"parent_task_id":t2}).to_string()));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'alpha-app','Landing Sub','You own Task #999','done','Shipped',?,'direct',?,?)", args!(sub_req, sub_aid, ts - 60_000, ts - 55_000));
     assert!(sub_tid > 0);
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','You own Task #999: Build landing')", args!(ts - 59_900, sub_aid, sub_tid));
     for noisy in [
@@ -1072,9 +1072,9 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
         "Hook check from the Mac: nothing to do, just reply ok.",
         "Owner APPROVED approval apr-12345 (publish): Deploy",
     ] {
-        hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','',?,?,'planned')", args!(ts - 40_000, noisy, json!({"project":"buckymatch"}).to_string()));
+        hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','',?,?,'planned')", args!(ts - 40_000, noisy, json!({"project":"alpha-app"}).to_string()));
     }
-    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'handoff','Subagent #4684 (Redesign Landing) finished: Live on staging'),(?,?,?,0,'handoff','Subagent #4699 (Fix Layout) paused (harness) — Paused because a final verification check did not pass')", args!(ts - 30_000, aid, t2, ts - 20_000, aid, t2));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'handoff','Subagent #81 (Redesign Landing) finished: Live on staging'),(?,?,?,0,'handoff','Subagent #82 (Fix Layout) paused (harness) — Paused because a final verification check did not pass')", args!(ts - 30_000, aid, t2, ts - 20_000, aid, t2));
 
     // (5) Dropped-only project (`pnp`): must still show its historical owner request instead of empty "No prompts".
     let r_pnp = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Solve P vs NP',?,'direct')", args!(ts - 90_000, json!({"project":"pnp","folder":"/Users/you/pnp"}).to_string()));
@@ -1087,8 +1087,8 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
     let bf2 = crate::db::Db::backfill_historical_prompt_provenance(&hive.db);
     assert_eq!((bf2["ts_fixed"].as_u64(), bf2["requests_backfilled"].as_u64()), (Some(0), Some(0)), "backfill must be idempotent: {bf2}");
 
-    // Verify BuckyMatch timeline: exactly 3 clean historical owner prompts in chronological order, zero noise/dups.
-    let tl_all = get("/api/projects/buckymatch/timeline", &[("limit", "10")]);
+    // Verify AlphaApp timeline: exactly 3 clean historical owner prompts in chronological order, zero noise/dups.
+    let tl_all = get("/api/projects/alpha-app/timeline", &[("limit", "10")]);
     let ps = tl_all["prompts"].as_array().unwrap();
     assert_eq!(tl_all["total_prompts"].as_u64(), Some(3), "expected 3 clean prompts, got: {ps:?}");
     assert_eq!(ps.len(), 3);
@@ -1102,10 +1102,10 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
     assert_eq!(s(&ps[2]["text"]), "Put no reviews yet into reviews (0)");
 
     // Verify pagination (`limit=2` + `before_at=next_before_at`) walks cleanly to older prompts.
-    let page1 = get("/api/projects/buckymatch/timeline", &[("limit", "2")]);
+    let page1 = get("/api/projects/alpha-app/timeline", &[("limit", "2")]);
     assert_eq!((page1["has_more"].as_bool(), page1["prompts"].as_array().unwrap().len()), (Some(true), 2));
     let before = page1["next_before_at"].as_i64().unwrap();
-    let page2 = get("/api/projects/buckymatch/timeline", &[("limit", "2"), ("before_at", &before.to_string())]);
+    let page2 = get("/api/projects/alpha-app/timeline", &[("limit", "2"), ("before_at", &before.to_string())]);
     assert_eq!((page2["has_more"].as_bool(), page2["prompts"].as_array().unwrap().len(), s(&page2["prompts"][0]["text"]).as_str()), (Some(false), 1, "Fix course specialization badges"));
 
     // Verify message-backed prompt trace resolves cleanly by `msg:<id>`.
@@ -1118,9 +1118,10 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
     assert_eq!(s(&pnp_tl["prompts"][0]["text"]), "Solve P vs NP");
 
     // Verify cross-project agent isolation: another project's Lead agent that created 1 task in `pnp`
-    // must NEVER leak its unrelated `buckymatch` prompts into `pnp`.
-    let r_cross = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','BuckyLead','Cross-project pnp task ask',?,'done','pnp')", args!(ts - 45_000, json!({"project":"pnp"}).to_string()));
+    // must NEVER leak its unrelated `alpha-app` prompts into `pnp`.
+    let r_cross = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','AlphaLead','Cross-project pnp task ask',?,'done','pnp')", args!(ts - 45_000, json!({"project":"pnp"}).to_string()));
     hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'pnp','Cross-project pnp task','Cross-project pnp task ask','open',?,'checklist',?,?)", args!(r_cross, aid, ts - 44_000, ts - 43_000));
+    hive.bump();
     let pnp_iso = get("/api/projects/pnp/timeline", &[]);
     let pnp_texts: Vec<String> = pnp_iso["prompts"].as_array().unwrap().iter().map(|p| s(&p["text"])).collect();
     assert!(pnp_texts.iter().any(|t| t == "Solve P vs NP") && pnp_texts.iter().any(|t| t == "Cross-project pnp task ask"));
@@ -1135,13 +1136,13 @@ fn historical_prompt_backfill_messages_unwrapping_dedup_noise_and_pagination() {
         raw.execute_batch(
             "create table requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
              create table projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', status text default 'active', updated integer default 0, path text default '', node text default '');
-             insert into projects(slug,title,path,updated) values('buckymatch','BuckyMatch','/Users/you/buckymatch',1798000000000);
-             insert into requests(id,at,node,agent,text,context,status,reply) values(40,1795286527,'mac','','Legacy prompt before project col','{\"folder\":\"/Users/you/buckymatch\"}','planned','');",
+             insert into projects(slug,title,path,updated) values('alpha-app','AlphaApp','/Users/you/alpha-app',1798000000000);
+             insert into requests(id,at,node,agent,text,context,status,reply) values(40,1795286527,'mac','','Legacy prompt before project col','{\"folder\":\"/Users/you/alpha-app\"}','planned','');",
         ).unwrap();
     }
     let upgraded = crate::db::Db::open(&legacy_path.to_string_lossy());
     let row = upgraded.get("select at, project from requests where id=40", &[]).unwrap();
-    assert_eq!(s(&row["project"]), "buckymatch", "legacy DB upgrade must backfill requests.project");
+    assert_eq!(s(&row["project"]), "alpha-app", "legacy DB upgrade must backfill requests.project");
     assert_eq!(row["at"].as_i64(), Some(1795286527000), "legacy DB upgrade must normalize 10-digit seconds to ms");
     let idx = upgraded.get("select name from sqlite_master where type='index' and name='requests_project_at'", &[]);
     assert!(idx.is_some(), "post-ALTER migration must create requests_project_at index on upgraded DB");

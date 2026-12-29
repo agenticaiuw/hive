@@ -107,43 +107,14 @@ pub fn mine_prompt_friction(hive: &Hive, now_ms: i64) -> Vec<Value> {
     out.into_iter().map(|x| x.3).collect()
 }
 
-fn overrun_cause_bucket(rule: &str) -> (&'static str, &'static str) {
-    let l = rule.to_ascii_lowercase();
-    if l.contains("build and test") { ("build_test_failures", "Repeated build or test failures") }
-    else if l.contains("two consecutive tool errors") { ("repeated_tool_errors", "Repeated tool errors") }
-    else if l.contains("external requests") { ("external_timeouts", "Slow or timing-out external requests") }
-    else if l.contains("repeated tool loops") { ("repeated_tool_loops", "High step-count tool loops") }
-    else { ("estimation_drift", "Tasks running >2x over estimate") }
-}
-
 pub fn queue_autopsy_decisions(hive: &Hive) -> (usize, usize) {
-    let (ts, projects, mut ov_q, mut fr_q, mut agg) = (now(), crate::db::project_paths(&hive.db), 0usize, 0usize, BTreeMap::<(String, String), (String, String, String, BTreeSet<i64>, Vec<f64>, Vec<String>)>::new());
-    let mut record = |tid: i64, proj: &str, title: &str, ratio: f64, cause: &str, rule: &str| {
-        if tid <= 0 || rule.is_empty() { return; }
-        let (scope, (ckey, clabel)) = (manager::resolve_project_scope(proj, &projects), overrun_cause_bucket(rule));
-        let e = agg.entry((scope.to_ascii_lowercase(), ckey.to_string())).or_insert_with(|| (scope, clabel.to_string(), rule.to_string(), BTreeSet::new(), Vec::new(), Vec::new()));
-        if e.3.insert(tid) { e.4.push(ratio); if e.5.len() < 3 { e.5.push(format!("{} — {}", short(title, 64), short(cause, 64))); } }
-    };
-    for o in live_overrun_autopsies(hive, ts) { record(o["task_id"].as_i64().unwrap_or(0), &s(&o["project"]), &s(&o["title"]), o["ratio"].as_f64().unwrap_or(0.0), &s(&o["likely_cause"]), &s(&o["suggested_rule"])); }
-    let recent_done = hive.db.all("select id, coalesce(project,'') as project, coalesce(title,'') as title, coalesce(status,'done') as status, coalesce(progress,'') as progress, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at, coalesce(updated,0) as updated, coalesce(active_ms,0) as active_ms, coalesce(human_wait_ms,0) as human_wait_ms, coalesce(phase_changed_at,0) as phase_changed_at from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(mode,'worker') not in ('background','system','service') and coalesce(estimated_mins,0)>0 and coalesce(started_at,0)>0 and max(coalesce(completed_at,0), coalesce(updated,0))>=? order by id desc limit 120", args!(ts.saturating_sub(7 * 86_400_000)));
-    let done_durs = timing_analytics::task_durations_batch(hive, &recent_done, ts);
-    for r in &recent_done {
-        let (tid, est) = (r["id"].as_i64().unwrap_or(0), r["estimated_mins"].as_i64().unwrap_or(0));
-        let active_mins = rnd(resolve_timing(r, done_durs.get(&tid).copied().unwrap_or_default(), ts).0 as f64 / 60_000.0, 100.0);
-        if timing_analytics::is_overrun(est, active_mins, 5.0) { let (cause, rule) = infer_overrun_cause(hive, tid, &s(&r["progress"]), ts); record(tid, &s(&r["project"]), &s(&r["title"]), rnd(active_mins / est as f64, 100.0), &cause, rule); }
-    }
-    for ((_, ckey), (scope, clabel, rule, tids, ratios, samples)) in agg {
-        if tids.len() < 2 || manager::has_active_rule(hive, &scope, &rule) { continue; }
-        let (lbl, med, dedup_key) = (if scope.is_empty() { String::new() } else { manager::scope_label(&scope) }, rnd(median(&ratios), 10.0), format!("overrun_pattern:{}:{ckey}", scope.to_ascii_lowercase()));
-        let title = if lbl.is_empty() { format!("Recurring overruns: {clabel}") } else { format!("Recurring overruns ({lbl}): {clabel}") };
-        if manager::upsert_decision(hive, &json!({"decision_kind":"proposed_rule","dedup_key":dedup_key,"scope":scope,"allow_global":scope.is_empty(),"title":short(&title, 110),"summary":format!("{} tasks ran a median {:.1}x over estimate ({}). Add reversible guardrail: \"{}\"", tids.len(), med, clabel.to_ascii_lowercase(), rule),"item_type":"rule","item_a_id":0,"item_b_id":0,"proposed_scope":scope,"proposed_text":rule,"rationale":format!("Aggregated overrun pattern ({} tasks, median {:.1}x est): {clabel}", tids.len(), med),"source_task_ids":tids.into_iter().take(12).collect::<Vec<_>>(),"sample_titles":samples,"recommendation":"approve","options":[{"choice":"approve","label":"Add guardrail (Recommended)","recommended":true},{"choice":"dismiss","label":"Not now","recommended":false}],"urgent":false})) { ov_q += 1; }
-    }
+    let (ts, projects, mut fr_q) = (now(), crate::db::project_paths(&hive.db), 0usize);
     for f in mine_prompt_friction(hive, ts) {
         let (theme, label, rule, projs) = (s(&f["theme"]), s(&f["label"]), s(&f["suggested_rule"]), f["projects"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>());
         let scope = if projs.len() == 1 { manager::resolve_project_scope(&projs[0], &projects) } else { String::new() };
         if !rule.is_empty() && !manager::has_active_rule(hive, &scope, &rule) && manager::upsert_decision(hive, &json!({"decision_kind":"proposed_rule","dedup_key":format!("friction_theme:{}:{theme}", scope.to_ascii_lowercase()),"scope":scope,"allow_global":scope.is_empty(),"friction_theme":theme,"title":format!("Recurring friction: {label}"),"summary":format!("{} prompts across {} sessions flagged {}. Add reversible rule: \"{}\"", f["prompt_count"].as_u64().unwrap_or(0), f["session_count"].as_u64().unwrap_or(0), label.to_ascii_lowercase(), rule),"item_type":"rule","item_a_id":0,"item_b_id":0,"proposed_scope":scope,"proposed_text":rule,"rationale":format!("Cross-session prompt friction ({label}, 14d)"),"source_task_ids":f["task_ids"],"sample_titles":f["samples"],"recommendation":"approve","options":[{"choice":"approve","label":"Add rule (Recommended)","recommended":true},{"choice":"dismiss","label":"Not now","recommended":false}],"urgent":false})) { fr_q += 1; }
     }
-    (ov_q, fr_q)
+    (0, fr_q)
 }
 
 pub fn adaptation_scorecard(hive: &Hive, now_ms: i64, live_overruns: &[Value], friction_themes: &[Value]) -> Value {
@@ -226,11 +197,13 @@ mod tests {
             for i in 0..2 { hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'tool-item',?)", args!(ts - (3 - i) * m, aid, tid, json!({"tool":"mac_shell","status":"failed","output":"cargo test failed"}).to_string())); }
         };
         mk("Single slow task");
-        assert_eq!(queue_autopsy_decisions(&hive).0, 0);
         mk("Second slow task");
-        assert_eq!((queue_autopsy_decisions(&hive).0, queue_autopsy_decisions(&hive).0), (1, 0));
-        let decs = manager::open_decisions(&hive, "");
-        assert!(decs.len() == 1 && s(&decs[0]["title"]).starts_with("Recurring overruns") && s(&decs[0]["data"]["dedup_key"]).starts_with("overrun_pattern:"));
+        assert_eq!((live_overrun_autopsies(&hive, ts).len(), queue_autopsy_decisions(&hive).0), (2, 0));
+        assert!(manager::open_decisions(&hive, "").is_empty());
+        hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('manager_decision','project:demo-app','open','Overrun check: Old task',?,?,?)", args!(json!({"decision_kind":"proposed_rule"}).to_string(), ts, ts));
+        hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('manager_decision','project:demo-app','open','Recurring overruns (demo-app): Repeated build failures',?,?,?)", args!(json!({"decision_kind":"proposed_rule","dedup_key":"overrun_pattern:project:demo-app:build_test_failures"}).to_string(), ts, ts));
+        assert_eq!(manager::prune_stale_decisions(&hive), 2);
+        assert!(manager::open_decisions(&hive, "").is_empty());
     }
 
     #[test]

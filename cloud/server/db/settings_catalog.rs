@@ -12,6 +12,20 @@ fn dev_mode_enabled(hive: &Hive) -> bool {
         .is_some_and(|r| r["e"] == 1 || r["e"] == true)
 }
 
+pub fn anti_slop_ui_verification_enabled(hive: &Hive) -> bool {
+    hive.db
+        .get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='anti_slop_ui_verification' order by id desc limit 1", &[])
+        .map_or(true, |r| !(r["e"] == 0 || r["e"] == false))
+}
+
+pub fn set_anti_slop_ui_verification(hive: &Hive, on: bool) -> Result<(), String> {
+    let ex = hive.db.get("select id from objects where kind='hive_config' and scope='anti_slop_ui_verification' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64());
+    let pay = json!({"kind":"hive_config","scope":"anti_slop_ui_verification","status":"open","title":"Built-in UI design craft checks","data":{"enabled":on}});
+    if let Some(id) = ex { ops::update_object(hive, id, &pay)?; } else { ops::put_object(hive, &pay)?; }
+    hive.bump();
+    Ok(())
+}
+
 fn set_dev_mode(hive: &Hive, on: bool) -> Result<(), String> {
     let ex = hive.db.get("select id from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).and_then(|r| r["id"].as_i64());
     let pay = json!({"kind":"hive_config","scope":"developer_mode","status":"open","title":"Developer / Full-Autonomy Mode","data":{"enabled":on}});
@@ -55,6 +69,7 @@ pub fn catalog(hive: &Hive) -> Value {
     let edge = crate::edge::load_config(&hive.db);
     let iml = crate::db::manager::index_life_config(hive);
     let dev = dev_mode_enabled(hive);
+    let anti_slop = anti_slop_ui_verification_enabled(hive);
     let pol = |a: &str, tool: &str| ops::is_always_allowed(hive, tool, a);
     json!({
         "settings": [
@@ -161,6 +176,18 @@ pub fn catalog(hive: &Hive) -> Value {
                 "consequence": "Turns periodic background knowledge indexing on or off."
             },
             {
+                "key": "anti_slop_ui_verification",
+                "title": "Built-in UI design craft checks",
+                "label": "Built-in UI design craft checks",
+                "summary": "Catch layout clutter, overflow, nested borders, and clipped text automatically (opt out anytime)",
+                "hint": "Catch layout clutter, overflow, nested borders, and clipped text automatically (opt out anytime)",
+                "section": "general",
+                "kind": "toggle",
+                "default": true,
+                "current": anti_slop,
+                "consequence": "Runs built-in UI design craft verification checks on generated web and app interfaces; turn off to opt out."
+            },
+            {
                 "key": "developer_mode",
                 "title": "Developer Mode",
                 "summary": "Shows technical diagnostics, raw Logs inspectors, and Site Playbooks in Hive.",
@@ -239,6 +266,11 @@ pub fn apply_setting(hive: &Hive, body: &Value) -> Result<Value, String> {
             let on = as_bool(val).ok_or("Provide boolean value.")?;
             crate::db::manager::save_index_life_config(hive, &json!({"enabled": on}))?;
             format!("Index My Life sync {}", if on { "enabled" } else { "paused" })
+        }
+        "anti_slop_ui_verification" => {
+            let on = as_bool(val).ok_or("Provide boolean value.")?;
+            set_anti_slop_ui_verification(hive, on)?;
+            format!("Built-in UI design craft checks {}", if on { "enabled" } else { "disabled" })
         }
         "developer_mode" => {
             let on = as_bool(val).ok_or("Provide boolean value.")?;
@@ -331,8 +363,15 @@ mod tests {
         assert_eq!(res["value"], json!("high"));
         let after = hydrate_controls(&hive, r#"[{"key":"autonomy_mode","value":"high","label":"Switch to High Autonomy"}]"#);
         assert_eq!(after[0]["active"], json!(true));
-        let ap = apply_setting(&hive, &json!({"key":"autopilot_enabled","value":true,"extra":{"team_id":"9684Z8GZ26"}})).unwrap();
+        let ap = apply_setting(&hive, &json!({"key":"autopilot_enabled","value":true,"extra":{"team_id":"TEAM123456"}})).unwrap();
         assert_eq!(ap["value"], json!(true));
-        assert_eq!(crate::mdm::load_config(&hive.db).team_id, "9684Z8GZ26");
+        assert_eq!(crate::mdm::load_config(&hive.db).team_id, "TEAM123456");
+        let ui_craft = cat["settings"].as_array().unwrap().iter().find(|x| x["key"] == "anti_slop_ui_verification").expect("anti_slop_ui_verification setting");
+        assert_eq!((&ui_craft["current"], &ui_craft["default"]), (&json!(true), &json!(true)));
+        assert!(anti_slop_ui_verification_enabled(&hive));
+        assert_eq!(apply_setting(&hive, &json!({"key":"anti_slop_ui_verification","value":false})).unwrap()["value"], json!(false));
+        assert!(!anti_slop_ui_verification_enabled(&hive));
+        assert_eq!(apply_setting(&hive, &json!({"key":"anti_slop_ui_verification","value":true})).unwrap()["value"], json!(true));
+        assert!(anti_slop_ui_verification_enabled(&hive));
     }
 }

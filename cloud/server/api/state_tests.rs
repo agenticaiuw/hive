@@ -476,3 +476,54 @@ fn state_cache_coalesces_waiters_across_mid_build_bumps_and_caches_done_timing()
     assert_eq!((invalidated[0]["active_ms"].as_i64(), invalidated[0]["human_wait_ms"].as_i64()), (Some(300_000), Some(0)));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn project_unread_done_count_stays_consistent_with_primary_session_and_exposes_anti_slop_setting() {
+    let dir = std::env::temp_dir().join(format!("hive-split-unread-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), "http://127.0.0.1:8790".into());
+    let (tok, ts) = ("t".repeat(48), now());
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+
+    // Primary lead session for project `alpha-app` has 0 unread Done tasks (1 reviewed).
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Alpha Lead','idle',?,?)", args!(ts, ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha-app','Alpha Lead','Lead session','[\"vm\"]','normal','idle',?,'direct',?,?)", args!(lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('alpha-app','Alpha App','active',?,?,?)", args!(lead_aid, lead_root, ts));
+    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated,completed_at,reviewed_at) values(0,'alpha-app','Reviewed lead task','q','[\"vm\"]','normal','done',?,'checklist','Done',?,?,?,?)", args!(lead_aid, ts, ts, ts, ts));
+
+    // Background sibling external session in the same project finishes 15 unread Done tasks.
+    let sib_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:sib-ext','idle',?,?)", args!(ts + 10, ts + 10));
+    let sib_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha-app','Sibling Ext','Sibling','[\"mac\"]','normal','idle',?,'external',?,?)", args!(sib_aid, ts + 10, ts + 10));
+    hive.db.run("update agents set task_id=? where id=?", args!(sib_root, sib_aid));
+    for i in 0..15 {
+        hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated,completed_at,reviewed_at) values(0,'alpha-app',?,'q','[\"mac\"]','normal','done',?,'checklist','Done',?,?,?,0)", args!(format!("Sibling done {i}"), sib_aid, ts + 20 + i, ts + 20 + i, ts + 20 + i));
+    }
+
+    let get_state = || -> Value {
+        let res = handle_state(&hive, &Req {
+            method: "GET".into(), path: "/api/state".into(), query: HashMap::new(),
+            headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into(),
+        });
+        assert_eq!(res.status, 200);
+        serde_json::from_slice(&res.body).unwrap()
+    };
+
+    let st1 = get_state();
+    // Anti-slop UI verification is ON by default on /api/state.
+    assert_eq!(st1["anti_slop_ui_verification"], json!(true));
+    let proj1 = st1["projects"].as_array().unwrap().iter().find(|p| s(&p["slug"]) == "alpha-app").unwrap();
+    assert_eq!(proj1["primary_agent_id"].as_i64(), Some(lead_aid));
+    assert_eq!(proj1["unread_done_count"].as_i64(), Some(0), "sibling session must NOT spike project unread_done_count: {proj1}");
+    assert_eq!(proj1["done_count"].as_i64(), Some(1), "done_count must stay aligned with primary session: {proj1}");
+
+    // When primary session completes a new unread task, unread_done_count increments cleanly to 1.
+    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated,completed_at,reviewed_at) values(0,'alpha-app','New primary done','q','[\"vm\"]','normal','done',?,'checklist','Shipped',?,?,?,0)", args!(lead_aid, ts + 100, ts + 100, ts + 100));
+    crate::db::settings_catalog::set_anti_slop_ui_verification(&hive, false).unwrap();
+    let st2 = get_state();
+    assert_eq!(st2["anti_slop_ui_verification"], json!(false));
+    let proj2 = st2["projects"].as_array().unwrap().iter().find(|p| s(&p["slug"]) == "alpha-app").unwrap();
+    assert_eq!((proj2["unread_done_count"].as_i64(), proj2["done_count"].as_i64()), (Some(1), Some(2)));
+    std::fs::remove_dir_all(&dir).ok();
+}

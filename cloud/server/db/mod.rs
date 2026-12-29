@@ -12,7 +12,7 @@ create table if not exists projects(slug text primary key, title text default ''
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, needs_kind text default '', at integer, updated integer, outcome_at integer default 0, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, pinned integer default 0, every integer default 0, depends_on integer default 0, follows_up_id integer default 0, thread_root_id integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', owner_view_state text default '{}', view_rev integer default 0, estimated_mins integer default 0, started_at integer default 0, completed_at integer default 0, active_ms integer default 0, human_wait_ms integer default 0, phase_changed_at integer default 0, assignee text default 'agent', due_at integer default 0);
 create table if not exists task_outcome_revisions(id integer primary key, task_id integer not null, at integer not null, status text default '', why text default '', need text default '', outcome text default '', outcome_html text default '', outcome_diff text default '');
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1, rationale text default '', origin_task_id integer default 0, failure_mode text default '', tradeoff text default '', namespace text default '', source_kind text default '', source_url text default '', source_quote text default '');
-create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', preview_html text default '', exec_json text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
+create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', preview_html text default '', exec_json text default '', payload_hash text not null, target_app text default '', target_url text default '', project text default '', folder text default '', purpose text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
 create table if not exists messages(id integer primary key, at integer, from_agent integer default 0, from_task integer default 0, to_agent integer default 0, to_task integer default 0, kind text default 'fact', hops integer default 1, text text, seen integer default 0);
@@ -143,9 +143,10 @@ macro_rules! args { ($($x:expr),* $(,)?) => { &[$(serde_json::json!($x)),*][..] 
 
 /// Post-SCHEMA incremental migrations run in order; every `create index` referencing
 /// a post-ALTER column MUST live here strictly after its corresponding `alter table`.
-// @synthesis: extracted POST_ALTER_MIGRATIONS from Db::open and moved c8180231's `tasks_agent_thread` index out of SCHEMA (keeping it here strictly after `alter table tasks add column thread_root_id`) to eliminate startup crash loops on legacy pre-ALTER DBs (#4627)
+// @synthesis: extracted POST_ALTER_MIGRATIONS from Db::open and moved post-ALTER task indexes out of SCHEMA so legacy pre-ALTER DBs migrate cleanly without startup crashes
 pub(crate) const POST_ALTER_MIGRATIONS: &[&str] = &[
     "alter table approvals add column detail text default ''", "alter table approvals add column preview_html text default ''", "alter table approvals add column exec_json text default ''", "alter table approvals add column comment text default ''",
+    "alter table approvals add column project text default ''", "alter table approvals add column folder text default ''", "alter table approvals add column purpose text default ''",
     "alter table tasks add column external_ref text default ''", "alter table tasks add column progress text default ''", "alter table tasks add column provider text default ''",
     "alter table tasks add column model text default ''", "alter table tasks add column effort text default ''", "alter table tasks add column mode text default 'worker'",
     "alter table tasks add column view_html text default ''", "alter table tasks add column view_state text default '{}'", "alter table tasks add column owner_view_state text default '{}'",
@@ -933,14 +934,14 @@ mod tests {
                  create table tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, at integer, updated integer, every integer default 0, depends_on integer default 0, continue_agent integer default 0);
                  create table projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', status text default 'active', updated integer default 0);
                  create table rules(id integer primary key, text text, quote text, scope text default '', code text, at integer, active integer default 1);
-                 insert into projects(slug,title,updated) values('buckymatch','BuckyMatch',1798000000000);
-                 insert into requests(id,at,node,agent,text,context,status,reply) values(40,1795286527,'mac','','Legacy owner prompt','{\"project\":\"BuckyMatch\"}','planned','');
-                 insert into tasks(id,request_id,project,title,quote,status,at,updated) values(10,40,'buckymatch','Legacy task','Legacy owner prompt','done',1795286527,1795286600);",
+                 insert into projects(slug,title,updated) values('alpha-app','AlphaApp',1798000000000);
+                 insert into requests(id,at,node,agent,text,context,status,reply) values(40,1795286527,'mac','','Legacy owner prompt','{\"project\":\"AlphaApp\"}','planned','');
+                 insert into tasks(id,request_id,project,title,quote,status,at,updated) values(10,40,'alpha-app','Legacy task','Legacy owner prompt','done',1795286527,1795286600);",
             ).unwrap();
         }
         let db = Db::open(&db_path.to_string_lossy());
         let row = db.get("select at, project from requests where id=40", &[]).unwrap();
-        assert_eq!(row["project"].as_str(), Some("buckymatch"));
+        assert_eq!(row["project"].as_str(), Some("alpha-app"));
         assert_eq!(row["at"].as_i64(), Some(1795286527000));
         for idx in ["requests_project_at", "tasks_agent_thread", "requests_agent_id", "requests_at_id", "log_agent_who_id", "messages_kind_to_task", "messages_kind_from_task", "immune_guards_active_scope", "bug_class_links_meta_stage", "immune_events_meta_at", "immune_events_guard_at", "semantic_embeddings_kind_proj", "semantic_embeddings_model_kind"] {
             assert!(db.get("select 1 from sqlite_master where type='index' and name=?", args!(idx)).is_some(), "missing post-ALTER index {idx}");
@@ -951,7 +952,7 @@ mod tests {
         drop(db);
         // Re-opening after migration must remain idempotent.
         let db2 = Db::open(&db_path.to_string_lossy());
-        assert_eq!(db2.get("select project from requests where id=40", &[]).unwrap()["project"].as_str(), Some("buckymatch"));
+        assert_eq!(db2.get("select project from requests where id=40", &[]).unwrap()["project"].as_str(), Some("alpha-app"));
         drop(db2);
         let _ = std::fs::remove_dir_all(&dir);
     }

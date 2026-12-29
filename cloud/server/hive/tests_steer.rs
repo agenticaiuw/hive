@@ -256,7 +256,7 @@ fn pause_task_stops_live_running_agent_on_done_representative_task_and_blocks_si
 
 #[test]
 fn deploy_approval_staging_preview_urls_not_flagged_as_browser_punt_and_unfinished_siblings_stay_non_error() {
-    // #4329: staging/preview deploy approval pauses must NOT be flagged as manual browser punts,
+    // Staging/preview deploy approval pauses must NOT be flagged as manual browser punts,
     // while genuine manual dashboard/sign-in punts remain blocked.
     assert!(!hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(
         "Staging preview https://demo-app.pages.dev is verified. Open https://demo-app.pages.dev to inspect and click Approve to deploy to production.",
@@ -267,7 +267,7 @@ fn deploy_approval_staging_preview_urls_not_flagged_as_browser_punt_and_unfinish
         false
     ));
 
-    // #4343: when an already-answered done task closes with an older open checklist sibling after
+    // When an already-answered done task closes with an older open checklist sibling after
     // nudge cap, after_turn must pause the OPEN sibling as a non-error harness gate (NOT turn the done task into a red Error card).
     let hive = make_test_hive();
     let ts = now();
@@ -287,7 +287,7 @@ fn repeating_done_task_fires_at_most_once_per_interval_and_skips_checklist_and_w
     let old = now() - 120 * 60_000;
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Watchdog','done',?,?)", args!(old, old));
     let req_id = hive.db.run("insert into requests(text,node,context,status,at) values('Watchdog','direct',?,'direct',?)", args!(json!({"repeat_every_mins": 60}).to_string(), old));
-    // Primary done task + secondary checklist task sharing `request_id` (exact #3960/#4167 repro:
+    // Primary done task + secondary checklist task sharing `request_id` (regression repro:
     // `is_done_item` keeps `status='done'` on `message_task`, which previously spun forever on every `tick()`).
     let primary = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,reviewed_at,at,updated) values(?,'demo','Watchdog','q','[\"vm\"]','normal','done',?,'direct','Checked',?,?,?,?)", args!(req_id, aid, old, old, old, old));
     let secondary = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,reviewed_at,at,updated) values(?,'demo','Watchdog step','q','[\"vm\"]','normal','done',?,'checklist','Done step',?,?,?,?)", args!(req_id, aid, old, old, old, old));
@@ -348,7 +348,7 @@ fn scheduler_steer_dedup_followup_premature_done_redirect_reconcile_resume_and_s
     assert_eq!((hive.validate_follows_up_task_id(a1, 10, "alpha", t1), hive.validate_follows_up_task_id(a1, 10, "alpha", t2), hive.validate_follows_up_task_id(a1, 10, "alpha", t1_drop)), (t1, 0, 0));
     let q = hive.queue_owner_message(t1_live, "Follow up", t2).unwrap();
     assert_eq!(hive.db.get("select from_task from messages where id=?", args!(q["id"].as_i64().unwrap())).unwrap()["from_task"], 0);
-    // 4. Premature Done prevention (#4395): root with active subagent or open checklist stays non-done.
+    // 4. Premature Done prevention: root with active subagent or open checklist stays non-done.
     let (laid, rreq) = (mk_a("antigravity", "working"), hive.db.run("insert into requests(text,node,context,status,at) values('Ship','direct','{\"project\":\"hive\"}','direct',?)", args!(ts)));
     let rtid = mk_t(rreq, "hive", "working", laid, "direct", "", 0);
     hive.db.run("update agents set task_id=? where id=?", args!(rtid, laid));

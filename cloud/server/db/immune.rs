@@ -70,18 +70,33 @@ fn infer_guard_path_glob(data: &Value) -> String {
     if layers.iter().any(|l| l.contains("swift") || l.contains("macos") || l.contains("ios")) {
         return "**/*.swift".into();
     }
-    if layers.iter().any(|l| l.contains("svelte")) {
-        return "**/*.{svelte,ts,js}".into();
+    if layers.iter().any(|l| l.contains("rust") || l.contains("cargo")) {
+        return "**/*.rs".into();
+    }
+    if layers.iter().any(|l| l.contains("python") || l.contains("pytest")) {
+        return "**/*.py".into();
+    }
+    if layers.iter().any(|l| l.contains("golang") || l == "go") {
+        return "**/*.go".into();
+    }
+    if layers.iter().any(|l| l.contains("kotlin") || l.contains("android")) {
+        return "**/*.{kt,kts}".into();
+    }
+    if layers.iter().any(|l| l.contains("svelte") || l.contains("react") || l.contains("typescript") || l.contains("javascript") || l.contains("frontend") || l.contains("web")) {
+        return "**/*.{ts,tsx,js,jsx,svelte,vue,html,css}".into();
     }
     String::new()
 }
 
 fn is_shell_cmd_pattern(pat: &str, scope: &str) -> bool {
     let low = pat.to_ascii_lowercase();
-    scope.starts_with("site:colab")
-        || ["colab", "git push", "git\\s+push", "git\\s+worktree", "rm\\s+-rf", "curl\\s+-"]
-            .iter()
-            .any(|k| low.contains(k))
+    scope.starts_with("cmd:")
+        || [
+            "git push", "git\\s+push", "git\\s+reset", "git\\s+checkout",
+            "rm\\s+-rf", "curl\\s+-", "wget\\s+", "sudo\\s+", "chmod\\s+", "docker\\s+",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
 }
 
 fn bug_class_tokens(title: &str, data: &Value) -> HashSet<String> {

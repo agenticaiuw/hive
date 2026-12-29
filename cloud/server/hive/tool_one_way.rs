@@ -304,6 +304,20 @@ impl Hive {
         }
         None
     }
+    pub(super) fn approval_purpose(&self, task: i64, name: &str, a: &Value) -> String {
+        for k in ["purpose", "reason", "why"] {
+            let v = s(&a[k]);
+            if !v.trim().is_empty() { return short(v.trim(), 200); }
+        }
+        if task > 0 {
+            if let Some(row) = self.db.get("select coalesce(title,'') as title from tasks where id=?", args!(task)) {
+                let ttl = s(&row["title"]);
+                if !ttl.trim().is_empty() { return short(ttl.trim(), 200); }
+            }
+        }
+        let act = s(&a["action"]);
+        if !act.trim().is_empty() { format!("{name} ({})", act.trim()) } else { name.to_string() }
+    }
     pub(crate) fn is_direct_exec_tool(tool: &str) -> bool {
         matches!(
             tool,

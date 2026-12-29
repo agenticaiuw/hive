@@ -1,5 +1,5 @@
 //! Paginated completed-task history (`/api/projects/:slug/done`), owner-task outcome enrichment
-//! (`blocked_tasks` + `latest_context`), and Activity & logs step coalescing (#4810, #4813, #4820).
+//! (`blocked_tasks` + `latest_context`), and Activity & logs step coalescing.
 use super::s;
 use crate::{args, db::now, hive::{project_lead, Hive}, http::{Req, Res}, ops};
 use hive_protocol::short;
@@ -207,39 +207,39 @@ mod tests {
     fn project_done_endpoint_paginates_filters_and_resolves_aliases() {
         let (hive, dir) = test_hive("done-page", true);
         let auth = format!("Bearer {}", new_token(&hive, "test"));
-        hive.db.run("insert into projects(slug,title,path,updated) values('sinosphere-sans','Sinosphere Sans','/Users/you/sinosphere-sans',1)", &[]);
+        hive.db.run("insert into projects(slug,title,path,updated) values('demo-font','Demo Font','/Users/you/demo-font',1)", &[]);
         hive.db.run("insert into agents(id,name,role,kind,at,updated) values(1,'lead','worker','codex',1,1),(2,'sub','subagent','codex',1,1)", &[]);
         hive.db.run("insert into requests(id,text,context,at) values(10,'sub req','{\"parent_task_id\":99}',1)", &[]);
         let ins = |id: i64, req_id: i64, proj: &str, title: &str, quote: &str, st: &str, aid: i64, mode: &str, upd: i64| {
             hive.db.run("insert into tasks(id,request_id,project,title,quote,status,assignee,agent_id,mode,outcome,at,updated) values(?,?,?,?,?,?,'agent',?,?,?,1,?)", args!(id, req_id, proj, title, quote, st, aid, mode, format!("Outcome {id}"), upd));
         };
-        ins(101, 0, "sinosphere-sans", "Done oldest", "q1", "done", 1, "checklist", 1000);
-        ins(102, 0, "/Users/you/sinosphere-sans", "Done tie A", "q2", "done", 1, "checklist", 2000);
-        ins(103, 0, "Sinosphere Sans", "Done tie B", "q3", "done", 1, "checklist", 2000);
-        ins(104, 0, "sinosphere-sans", "Done fourth", "q4", "done", 1, "checklist", 3000);
-        ins(105, 0, "sinosphere-sans", "Done newest", "q5", "done", 1, "checklist", 4000);
-        ins(201, 0, "sinosphere-sans", "Imported", "Imported session", "done", 1, "external", 5000);
-        ins(202, 0, "sinosphere-sans", "Subagent mode", "q", "done", 1, "subagent", 5000);
-        ins(203, 0, "sinosphere-sans", "Subagent role", "q", "done", 2, "checklist", 5000);
-        ins(204, 10, "sinosphere-sans", "Child req", "q", "done", 1, "checklist", 5000);
-        ins(205, 0, "sinosphere-sans", "Index My Life (Incremental)", "q", "done", 1, "checklist", 5000);
-        ins(206, 0, "sinosphere-sans", "Still open", "q", "open", 1, "checklist", 5000);
+        ins(101, 0, "demo-font", "Done oldest", "q1", "done", 1, "checklist", 1000);
+        ins(102, 0, "/Users/you/demo-font", "Done tie A", "q2", "done", 1, "checklist", 2000);
+        ins(103, 0, "Demo Font", "Done tie B", "q3", "done", 1, "checklist", 2000);
+        ins(104, 0, "demo-font", "Done fourth", "q4", "done", 1, "checklist", 3000);
+        ins(105, 0, "demo-font", "Done newest", "q5", "done", 1, "checklist", 4000);
+        ins(201, 0, "demo-font", "Imported", "Imported session", "done", 1, "external", 5000);
+        ins(202, 0, "demo-font", "Subagent mode", "q", "done", 1, "subagent", 5000);
+        ins(203, 0, "demo-font", "Subagent role", "q", "done", 2, "checklist", 5000);
+        ins(204, 10, "demo-font", "Child req", "q", "done", 1, "checklist", 5000);
+        ins(205, 0, "demo-font", "Index My Life (Incremental)", "q", "done", 1, "checklist", 5000);
+        ins(206, 0, "demo-font", "Still open", "q", "open", 1, "checklist", 5000);
         ins(207, 0, "other-proj", "Other project", "q", "done", 1, "checklist", 5000);
 
-        let p1 = get_json(&hive, &auth, "/api/projects/sinosphere-sans/done", &[("limit", "2")]);
-        assert_eq!((p1["project"].as_str(), p1["total_done"].as_i64(), p1["has_more"].as_bool()), (Some("sinosphere-sans"), Some(5), Some(true)));
+        let p1 = get_json(&hive, &auth, "/api/projects/demo-font/done", &[("limit", "2")]);
+        assert_eq!((p1["project"].as_str(), p1["total_done"].as_i64(), p1["has_more"].as_bool()), (Some("demo-font"), Some(5), Some(true)));
         let ids1: Vec<i64> = p1["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
         assert_eq!(ids1, vec![105, 104]);
         assert_eq!(p1["tasks"][0]["outcome_complete"], true);
 
         let (bu1, bi1) = (p1["next_before_updated"].to_string(), p1["next_before_id"].to_string());
-        let p2 = get_json(&hive, &auth, "/api/projects/sinosphere-sans/done", &[("before_updated", &bu1), ("before_id", &bi1), ("limit", "2")]);
+        let p2 = get_json(&hive, &auth, "/api/projects/demo-font/done", &[("before_updated", &bu1), ("before_id", &bi1), ("limit", "2")]);
         assert_eq!(p2["has_more"], true);
         let ids2: Vec<i64> = p2["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
         assert_eq!(ids2, vec![103, 102]);
 
         let (bu2, bi2) = (p2["next_before_updated"].to_string(), p2["next_before_id"].to_string());
-        let p3 = get_json(&hive, &auth, "/api/projects/sinosphere-sans/done", &[("before_updated", &bu2), ("before_id", &bi2), ("limit", "2")]);
+        let p3 = get_json(&hive, &auth, "/api/projects/demo-font/done", &[("before_updated", &bu2), ("before_id", &bi2), ("limit", "2")]);
         assert_eq!(p3["has_more"], false);
         let ids3: Vec<i64> = p3["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
         assert_eq!(ids3, vec![101]);
@@ -251,12 +251,12 @@ mod tests {
         let (hive, dir) = test_hive("owner-out", true);
         let auth = format!("Bearer {}", new_token(&hive, "test"));
         hive.db.run("insert into agents(id,name,role,kind,at,updated) values(1,'lead','worker','codex',1,1)", &[]);
-        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,at,updated) values(10,'sinosphere-sans','Review staging fixes','', 'open','owner',1,'checklist',100,100)", &[]);
-        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on,at,updated) values(20,'sinosphere-sans','Fix font-pack OOM','q','waiting_on','agent',1,'checklist',10,101,101)", &[]);
-        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on_json,at,updated) values(21,'sinosphere-sans','Investigate Worker exception','q','waiting_on','agent',1,'checklist','[10]',102,102)", &[]);
-        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on,at,updated) values(22,'sinosphere-sans','Already done','q','done','agent',1,'checklist',10,103,103)", &[]);
-        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on_json,at,updated) values(23,'sinosphere-sans','Substring non-match','q','waiting_on','agent',1,'checklist','[100]',104,104)", &[]);
-        hive.log(1, 10, 0, "agent", "Staging build is live at staging.sinosphere.app — please confirm glyph metrics look right before prod deploy.");
+        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,at,updated) values(10,'demo-font','Review staging fixes','', 'open','owner',1,'checklist',100,100)", &[]);
+        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on,at,updated) values(20,'demo-font','Fix font-pack OOM','q','waiting_on','agent',1,'checklist',10,101,101)", &[]);
+        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on_json,at,updated) values(21,'demo-font','Investigate Worker exception','q','waiting_on','agent',1,'checklist','[10]',102,102)", &[]);
+        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on,at,updated) values(22,'demo-font','Already done','q','done','agent',1,'checklist',10,103,103)", &[]);
+        hive.db.run("insert into tasks(id,project,title,quote,status,assignee,agent_id,mode,depends_on_json,at,updated) values(23,'demo-font','Substring non-match','q','waiting_on','agent',1,'checklist','[100]',104,104)", &[]);
+        hive.log(1, 10, 0, "agent", "Staging build is live at staging.demo-font.example — please confirm glyph metrics look right before prod deploy.");
         hive.log(1, 10, 0, "progress", "[ready] Prerequisite #9 completed.");
         for txt in [
             json!({"id":"c1","type":"mcpToolCall","tool":"inspect","arguments":{"topic":"vitals"},"status":"inProgress","output":""}).to_string(),
@@ -272,7 +272,7 @@ mod tests {
         let out = get_json(&hive, &auth, "/api/tasks/10/outcome", &[]);
         let blocked: Vec<i64> = out["blocked_tasks"].as_array().unwrap().iter().map(|b| b["id"].as_i64().unwrap()).collect();
         assert_eq!(blocked, vec![20, 21]);
-        assert!(s(&out["latest_context"]).contains("staging.sinosphere.app"));
+        assert!(s(&out["latest_context"]).contains("staging.demo-font.example"));
         let steps = out["steps"].as_array().unwrap();
         let tool_steps: Vec<&Value> = steps.iter().filter(|st| s(&st["who"]) == "tool-item").collect();
         assert_eq!(tool_steps.len(), 5, "3 running+done pairs coalesce + 2 distinct reads = 5 tool steps, got {}", tool_steps.len());
