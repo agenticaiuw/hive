@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")/../../.."
 out=target/HivePhone
-id=app.hive.xctrunner; site=https://agenticaiuw.github.io/hive
+id=app.hive.xctrunner; site=${HIVE_OTA_SITE:-https://hive-releases.pages.dev}
 archive=${CARGO_TARGET_DIR:-target/phone-launcher}/aarch64-apple-ios/release/libhive_phone_launcher.a
 
 write_scheme() {
@@ -321,7 +321,7 @@ sign_and_pack() {
     [ -f target/Hive-Unsigned.ipa ] && cp target/Hive-Unsigned.ipa target/pages/ || true
     usize=$(stat -f%z target/Hive-Unsigned.ipa 2>/dev/null || stat -c%s target/Hive-Unsigned.ipa 2>/dev/null || echo 0)
     udate=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over HTTPS via Cloudflare Edge or your local network. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#5B9BF8","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$usize" > target/pages/source.json
+    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over HTTPS via Cloudflare Edge or your local network. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#5B9BF8","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"%s/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$site" "$usize" > target/pages/source.json
   fi
 }
 
@@ -412,9 +412,10 @@ PYPROBE
   exit ${failed:-0}
 fi
 
-xcodebuild build-for-testing $project -quiet -destination generic/platform=iOS -derivedDataPath $out/derived CODE_SIGNING_ALLOWED=NO ARCHS=arm64 DEBUG_INFORMATION_FORMAT=dwarf
+derived=${HIVE_IOS_DERIVED_DATA:-$out/derived}
+xcodebuild build-for-testing $project -quiet -destination generic/platform=iOS -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO ARCHS=arm64 DEBUG_INFORMATION_FORMAT=dwarf
 rm -rf $out/Payload; mkdir -p $out/Payload; app=$out/Payload/Hive.app
-ditto $out/derived/Build/Products/Debug-iphoneos/HivePhone-Runner.app $app
+ditto "$derived/Build/Products/Debug-iphoneos/HivePhone-Runner.app" $app
 [ -f "$archive" ] || CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/phone-launcher} cargo build --locked --release --target aarch64-apple-ios --manifest-path automation/phone/ios/Cargo.toml
 build_launcher; build_loopback; build_safari
 exe=$(plutil -extract CFBundleExecutable raw $app/Info.plist)
@@ -429,7 +430,7 @@ plutil -replace NSPhotoLibraryUsageDescription -string "Hive accesses your photo
 plutil -replace NSMicrophoneUsageDescription -string "Hive listens for the exact wake word 'hive' when hands-free voice control is enabled." $app/Info.plist
 plutil -replace NSSpeechRecognitionUsageDescription -string "Hive recognizes the exact wake word 'hive' and your spoken command on-device." $app/Info.plist
 plutil -replace UIBackgroundModes -json '["audio"]' $app/Info.plist
-rm -rf $app/Frameworks; ditto $out/derived/Build/Products/Debug-iphoneos/HiveApp.framework $app/Frameworks/HiveApp.framework
+rm -rf $app/Frameworks; ditto "$derived/Build/Products/Debug-iphoneos/HiveApp.framework" $app/Frameworks/HiveApp.framework
 if [ -d "$app/Frameworks/HiveApp.framework/Metadata.appintents" ]; then
   rm -rf "$app/Metadata.appintents"
   ditto "$app/Frameworks/HiveApp.framework/Metadata.appintents" "$app/Metadata.appintents"

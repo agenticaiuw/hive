@@ -122,7 +122,7 @@ public sealed partial class MainWindow : Window {
     private static readonly HashSet<string> HiddenWho = ["orchestrator", "orchestrator input", "session configuration", "model input", "tool result", "monitor", "context"];
     private static readonly Dictionary<double, ControlTemplate> Templates = [];
     private static readonly Regex Md = new(@"\*\*(.+?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>)\]]+)", RegexOptions.Compiled);
-    private const string ExtensionUrl = "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip";
+    private const string ExtensionUrl = "https://hive-releases.pages.dev/latest/Hive-Browser.zip";
     // Icons are drawn, not typed, so they look the same on every PC.
     private const string IcoSearch = "M2.5,7 A4.5,4.5 0 1 1 11.5,7 A4.5,4.5 0 1 1 2.5,7 Z M10.4,10.4 L13.5,13.5",
         IcoBook = "M8,3.6 C6.6,2.7 4.7,2.4 2.5,2.6 V12.2 C4.7,12 6.6,12.3 8,13.2 C9.4,12.3 11.3,12 13.5,12.2 V2.6 C11.3,2.4 9.4,2.7 8,3.6 Z M8,3.6 V13.2",

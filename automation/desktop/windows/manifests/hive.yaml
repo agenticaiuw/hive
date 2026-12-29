@@ -21,7 +21,7 @@ InstallerType: zip
 NestedInstallerType: portable
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Windows.zip
+    InstallerUrl: https://hive-releases.pages.dev/latest/Hive-Windows.zip
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     NestedInstallerFiles:
       - RelativeFilePath: HiveIDE.exe

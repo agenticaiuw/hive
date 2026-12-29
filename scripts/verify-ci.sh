@@ -62,7 +62,8 @@ node --test \
   automation/browser/chat.test.cjs \
   product-design/verify/*.test.mjs \
   .hive/*.test.mjs \
-  product-design/web/*.test.mjs
+  product-design/web/*.test.mjs \
+  cloud/cf-releases/tests/*.test.mjs
 
 echo "==> [3/8] rules.json verifier (base=$BASE)"
 node .hive/verify-rules.mjs --ci --base "$BASE"

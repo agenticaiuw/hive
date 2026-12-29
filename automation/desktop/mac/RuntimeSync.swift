@@ -44,8 +44,10 @@ extension IdeStore {
     enum InstallSourceChoice: Equatable { case buildLocal, stageLocalApp, staged, downloadRemote(String), none }
     enum BuildFailureFallback: Equatable { case staged, downloadRemote(String), none }
     nonisolated static var pendingUpdateBundlePath: String { NSHomeDirectory() + "/.config/hive/pending-update/Hive.app" }
-    nonisolated static let latestReleaseVersionURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/version")!
-    nonisolated static let latestReleaseZipURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.zip")!
+    nonisolated static let latestReleaseVersionURL = URL(string: "https://hive-releases.pages.dev/latest/version")!
+    nonisolated static let latestReleaseZipURL = URL(string: "https://hive-releases.pages.dev/latest/Hive-Mac.zip")!
+    nonisolated static let fallbackReleaseVersionURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/version")!
+    nonisolated static let fallbackReleaseZipURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.zip")!
     nonisolated static let remoteCheckInterval: TimeInterval = 120, localCheckoutCheckInterval: TimeInterval = 30
     static var remoteReleaseSha: String? = nil, localCheckoutSha: String? = nil, localCheckoutDirtyMacSwift = false, localCheckoutDirtyMacSwiftDate: Date? = nil, localCheckoutRepoDirty = false, localCheckoutIsAncestor = false, lastInstallError: String? = nil
     private static var remoteReleaseIsAncestor = false, remoteAncestorTargetSha: String? = nil, localCheckoutAncestorTargetSha: String? = nil, lastRemoteReleaseCheck: Date = .distantPast, remoteCheckInFlight = false, lastLocalCheckoutCheck: Date = .distantPast, localCheckoutCheckInFlight = false, acceptedStagedWhileDirty = false, acceptedStagedFallbackSha: String? = nil
@@ -231,9 +233,14 @@ extension IdeStore {
     }
 
     nonisolated private static func fetchLatestRemoteReleaseSha(timeout: TimeInterval = 8) async -> String? {
-        let req = URLRequest(url: cacheBustedURL(latestReleaseVersionURL, key: "ts", value: "\(Int(Date().timeIntervalSince1970))"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return validGitSha(String(data: data, encoding: .utf8))
+        for base in [latestReleaseVersionURL, fallbackReleaseVersionURL] {
+            let req = URLRequest(url: cacheBustedURL(base, key: "ts", value: "\(Int(Date().timeIntervalSince1970))"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+            if let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200,
+               let sha = validGitSha(String(data: data, encoding: .utf8)) {
+                return sha
+            }
+        }
+        return nil
     }
 
     nonisolated private static func gitIsAncestor(repoDir: String, ancestor: String, descendant: String) -> Bool {
@@ -455,8 +462,15 @@ extension IdeStore {
         defer { try? fm.removeItem(atPath: dlDir) }
         do {
             try fm.createDirectory(atPath: unpackDir, withIntermediateDirectories: true)
-            let (tempURL, resp) = try await URLSession.shared.download(for: URLRequest(url: cacheBustedURL(latestReleaseZipURL, key: "v", value: sha), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180))
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "HiveUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn’t download Hive release from GitHub"]) }
+            var downloadedTempURL: URL? = nil
+            for base in [latestReleaseZipURL, fallbackReleaseZipURL] {
+                if let (tempURL, resp) = try? await URLSession.shared.download(for: URLRequest(url: cacheBustedURL(base, key: "v", value: sha), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)),
+                   (resp as? HTTPURLResponse)?.statusCode == 200 {
+                    downloadedTempURL = tempURL
+                    break
+                }
+            }
+            guard let tempURL = downloadedTempURL else { throw NSError(domain: "HiveUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn’t download Hive release"]) }
             try fm.moveItem(at: tempURL, to: URL(fileURLWithPath: zipPath))
             guard try spawnTool("/usr/bin/ditto", ["-x", "-k", zipPath, unpackDir], wait: true) == 0 else { throw NSError(domain: "HiveUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn’t unpack downloaded Hive update"]) }
             let unpackedApp = unpackDir + "/Hive.app"

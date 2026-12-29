@@ -12,16 +12,23 @@ use std::time::{Duration, Instant};
 pub const VERSION: &str = env!("HIVE_GIT");
 pub const DEVICES: &str = env!("HIVE_DEVICES");
 pub const BUILD_TS: &str = env!("HIVE_BUILD_TS");
-pub const RELEASES: &str = "https://github.com/agenticaiuw/hive/releases/download/latest";
+pub const RELEASES: &str = "https://hive-releases.pages.dev/latest";
+pub const RELEASES_FALLBACK: &str = "https://github.com/agenticaiuw/hive/releases/download/latest";
 
 pub fn release(name: &str) -> Result<ureq::Response, String> {
-    ureq::AgentBuilder::new()
+    let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(Duration::from_secs(60))
-        .build()
-        .get(&format!("{RELEASES}/{name}"))
-        .call()
-        .map_err(|e| e.to_string())
+        .build();
+    let base = std::env::var("HIVE_RELEASES_URL").ok().map(|v| v.trim_end_matches('/').to_string()).filter(|v| !v.is_empty());
+    let primary = base.as_deref().unwrap_or(RELEASES);
+    match agent.get(&format!("{primary}/{name}")).call() {
+        Ok(r) => Ok(r),
+        Err(first_err) => agent
+            .get(&format!("{RELEASES_FALLBACK}/{name}"))
+            .call()
+            .map_err(|_| first_err.to_string()),
+    }
 }
 
 pub struct Conf {

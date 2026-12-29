@@ -1163,7 +1163,7 @@ extension IdeStore {
             flash("Extension folder revealed — click Load unpacked in Chrome (auto-connects).")
             return
         }
-        if let url = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip") { NSWorkspace.shared.open(url) }
+        if let url = URL(string: "https://hive-releases.pages.dev/latest/Hive-Browser.zip") { NSWorkspace.shared.open(url) }
     }
 
     func openPrivacyPane(_ pane: String) {

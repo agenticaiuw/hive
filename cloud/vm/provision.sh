@@ -49,7 +49,7 @@ cat >"$UD_FILE" <<EOF
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq && apt-get install -y -qq curl git ca-certificates
-curl -fsSL "https://github.com/agenticaiuw/hive/releases/download/latest/hive-server-linux-\$(uname -m)" -o /usr/local/bin/hive-server
+curl -fsSL "https://hive-releases.pages.dev/latest/hive-server-linux-\$(uname -m)" -o /usr/local/bin/hive-server
 chmod 755 /usr/local/bin/hive-server
 if [ -n $PAIR_Q ]; then /usr/local/bin/hive-server join $PAIR_Q oracle-vm; else
   mkdir -p /var/lib/hive

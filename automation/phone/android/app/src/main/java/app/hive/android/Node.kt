@@ -9,7 +9,7 @@ import java.security.SecureRandom
 import java.util.concurrent.Executors
 
 /** Where every device gets each new build: GitHub builds one for every push to main (cloud/lib.rs RELEASES). */
-const val RELEASES = "https://github.com/agenticaiuw/hive/releases/download/latest"
+const val RELEASES = "https://hive-releases.pages.dev/latest"
 
 /** Where this phone's Hive is (direct HTTPS/HTTP URL) and its bearer token from `POST /api/pair`. */
 data class Conf(val server: String, val token: String, val id: String)

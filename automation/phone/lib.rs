@@ -8,8 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SITE: &str = "https://agenticaiuw.github.io/hive";
-pub const REGISTER: &str = "https://github.com/agenticaiuw/hive/actions/workflows/phone.yml";
+pub const SITE: &str = "https://hive-releases.pages.dev";
+pub const SITE_FALLBACK: &str = "https://agenticaiuw.github.io/hive";
+pub const REGISTER: &str = "https://hive-releases.pages.dev/";
 
 fn tools() -> Vec<Value> {
     let mut t = vec![
@@ -54,12 +55,17 @@ fn release() -> Value {
     if let Some((_, v)) = last.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(600)) {
         return v.clone();
     }
-    let v = ureq::get(&format!("{SITE}/phone.json"))
-        .timeout(Duration::from_secs(20))
-        .call()
-        .ok()
-        .and_then(|r| r.into_string().ok())
-        .and_then(|t| serde_json::from_str(&t).ok())
+    let v = [SITE, SITE_FALLBACK]
+        .iter()
+        .find_map(|base| {
+            ureq::get(&format!("{base}/phone.json"))
+                .timeout(Duration::from_secs(20))
+                .call()
+                .ok()
+                .and_then(|r| r.into_string().ok())
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .filter(|v| v["install"].as_str().is_some())
+        })
         .unwrap_or(Value::Null);
     *last = Some((Instant::now(), v.clone()));
     v

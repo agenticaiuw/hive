@@ -21,7 +21,7 @@ const bin = candidates.find((p) => existsSync(p)) || (process.platform === 'win3
 const child = spawn(bin, ['mcp'], { stdio: 'inherit' });
 child.on('error', (err) => {
   process.stderr.write(
-    `Hive binary not found (${err.message}). Install Hive from https://github.com/agenticaiuw/hive/releases/latest and reopen Hive once.\n`,
+    `Hive binary not found (${err.message}). Install Hive from https://hive-releases.pages.dev/ and reopen Hive once.\n`,
   );
   process.exit(1);
 });

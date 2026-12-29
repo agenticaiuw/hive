@@ -717,7 +717,7 @@ public sealed partial class MainWindow {
             } else {
                 var ociBtn = Pill("Deploy to Oracle", () => {
                     if (_pairTicket.Length > 0) Clipboard.SetText(_pairTicket);
-                    OpenUrl("https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip");
+                    OpenUrl("https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://hive-releases.pages.dev/latest/hive-oracle-stack.zip");
                     SetStatus("Pairing link copied — paste it in Oracle Resource Manager and click Create."); return Task.CompletedTask;
                 }); ociBtn.IsEnabled = _pairTicket.Length > 0;
                 var retryBtn = Pill("Retry script", () => {

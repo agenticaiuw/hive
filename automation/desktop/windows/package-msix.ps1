@@ -3,7 +3,7 @@ param(
   [Parameter(Mandatory = $true)][string]$OutDir,
   [string]$Version = "1.0.0.0",
   [string]$WinGetVersion = "",
-  [string]$InstallerUrl = "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Windows.zip",
+  [string]$InstallerUrl = "https://hive-releases.pages.dev/latest/Hive-Windows.zip",
   [string]$IdentityName = $env:HIVE_MSIX_IDENTITY,
   [string]$Publisher = $env:HIVE_MSIX_PUBLISHER,
   [string]$CertPath = "",

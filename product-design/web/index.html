@@ -601,7 +601,7 @@ function copyPairTicket() {
 function deployOracleVm() {
   if (!pairTicket) return;
   navigator.clipboard?.writeText(pairTicket);
-  window.open('https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip', '_blank');
+  window.open('https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://hive-releases.pages.dev/latest/hive-oracle-stack.zip', '_blank');
   note('Pairing link copied — paste it in Oracle Resource Manager and click Create.');
 }
 function copyOracleRetry() {

@@ -639,7 +639,7 @@ struct DevicesPage: View {
                             devRow("cloud", "24/7 Cloud VM (Free on Oracle)", "Optional always-on server via Cloudflare Edge.") {
                                 Button("Deploy to Oracle") {
                                     s.copyPairTicket()
-                                    if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://github.com/agenticaiuw/hive/releases/download/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
+                                    if let u = URL(string: "https://cloud.oracle.com/resourcemanager/stacks/create?zipUrl=https://hive-releases.pages.dev/latest/hive-oracle-stack.zip") { NSWorkspace.shared.open(u) }
                                     s.flash("Pairing link copied — paste it in Oracle Resource Manager and click Create.")
                                 }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
                                 OverflowMenuButton(help: "Cloud VM options") { close in

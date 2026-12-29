@@ -668,7 +668,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 #if !HIVE_APPSTORE
     func checkPublishedUpdate(_ completion: ((URL?) -> Void)? = nil) {
         lastUpdateCheckAt = Date()
-        guard let url = URL(string: "https://agenticaiuw.github.io/hive/phone.json?t=\(Int(Date().timeIntervalSince1970))") else { completion?(nil); return }
+        guard let url = URL(string: "https://hive-releases.pages.dev/phone.json?t=\(Int(Date().timeIntervalSince1970))") else { completion?(nil); return }
         let cur = Int((Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "") ?? 0
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")

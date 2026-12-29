@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hive-releases",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "r2_buckets": [
+    {
+      "binding": "RELEASES",
+      "bucket_name": "hive-releases"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CI_HUB",
+        "class_name": "CiCoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CiCoordinatorDO"]
+    }
+  ],
+  "vars": {
+    "GITHUB_REPO": "agenticaiuw/hive"
+  }
+}

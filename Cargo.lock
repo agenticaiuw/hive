@@ -715,6 +715,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-builder"
+version = "0.1.0"
+dependencies = [
+ "hive-protocol",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
 name = "hive-phone"
 version = "0.1.0"
 dependencies = [

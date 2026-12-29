@@ -41,7 +41,7 @@ const api = (p, b) => fetch(p, { method: b ? 'POST' : 'GET', headers: { 'x-hive-
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // Hive runs on this computer by default; one left on at home keeps agents going around the clock.
 const TIP = '<div class="tip"><span><b>Want 24/7 background agents?</b> Leave Hive running on an old laptop plugged into home Wi-Fi — always on, zero datacenter anti-bot blocks.</span></div>';
-const EXT = 'https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip', mac = /Mac/.test(navigator.platform);
+const EXT = 'https://hive-releases.pages.dev/latest/Hive-Browser.zip', mac = /Mac/.test(navigator.platform);
 let shown = '', typing = false, joining = false, lastTicket = '';
 
 function render(s) {
