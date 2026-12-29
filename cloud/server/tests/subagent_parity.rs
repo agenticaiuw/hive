@@ -218,8 +218,9 @@ fn cycle_guard_and_running_subagent_dep_guard_prevent_deadlocks() {
     // Indirect cycle through a subagent's target checklist task: sub -> downstream -> target <-[backing]- sub.
     let target = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-dag','Target Feature','t','[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
     let downstream = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'demo-dag','Downstream Cleanup','d','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", &[json!(rid), json!(aid), json!(target), json!(format!("[{target}]")), json!(ts), json!(ts)]);
-    let dead_sub = mk_wait_sub(&h, ("demo-dag", "Deadlocked Subagent"), json!({"parent_task_id":root,"target_tasks":[target],"backing_task_id":target}), json!(0), downstream, (&format!("[{downstream}]"), "Waiting on Downstream Cleanup"));
-    h.db.run("update tasks set status='working' where id=?", &[json!(dead_sub)]);
+    // @synthesis: seed empty outcome so deadlocked subagent promotes cleanly instead of closing as done.
+    let dead_sub = mk_wait_sub(&h, ("demo-dag", "Deadlocked Subagent"), json!({"parent_task_id":root,"target_tasks":[target],"backing_task_id":target}), json!(0), downstream, ("", "Waiting on Downstream Cleanup"));
+    h.db.run("update tasks set status='working', depends_on_json=? where id=?", &[json!(format!("[{downstream}]")), json!(dead_sub)]);
     h.tick();
     let dr = h.db.get("select status, coalesce(depends_on,0) as d, coalesce(progress,'') as p, coalesce(agent_id,0) as aid from tasks where id=?", &[json!(dead_sub)]).unwrap();
     assert_eq!((dr["status"].as_str(), dr["d"].as_i64(), dr["aid"].as_i64().unwrap_or(0) > 0), (Some("working"), Some(0), true), "{dr}");
