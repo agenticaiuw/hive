@@ -316,17 +316,21 @@ impl Hive {
             && self.local.is_empty()
     }
 
+    pub(crate) fn test_engine_isolated() -> bool {
+        ["HIVE_TEST_SELF_VERIFIER", "HIVE_TEST_ISOLATE_ENGINE"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")))
+    }
+
     fn probe_cli_help_efforts_in(state: &Path, is_stub: bool, provider: &str) -> Vec<String> {
         if is_stub { return vec![]; }
         let Some(bin) = crate::setup::find_bin(state, provider) else { return vec![] };
-        if cfg!(test) && !bin.starts_with(state) { return vec![]; }
+        if (cfg!(test) || Self::test_engine_isolated()) && !bin.starts_with(state) { return vec![]; }
         let Ok(out) = Command::new(bin).arg("--help").env("BROWSER", "/usr/bin/false").envs(crate::setup::engine_env(state, provider)).output() else { return vec![] };
         parse_help_efforts(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
     // Read the same profile the subprocess uses, including on Windows.
     fn provider_dir_in(state: &Path, is_stub: bool, provider: &str, variable: &str) -> PathBuf {
-        if is_stub || cfg!(test) {
+        if is_stub || cfg!(test) || Self::test_engine_isolated() {
             return state.join(provider);
         }
         crate::setup::engine_env(state, provider).into_iter()
@@ -366,9 +370,12 @@ impl Hive {
             "antigravity" => {
                 if !is_stub {
                     if let Some(bin) = crate::setup::find_bin(state, "antigravity") {
-                        let env = crate::setup::engine_env(state, "antigravity");
-                        let signed_in = cfg!(test) || Command::new(&bin).args(["login", "--status"]).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-                        if signed_in && (!cfg!(test) || bin.starts_with(state)) { out = discover_agy_models(Command::new(&bin).envs(env)); }
+                        let isolated = cfg!(test) || Self::test_engine_isolated();
+                        if !isolated || bin.starts_with(state) {
+                            let env = crate::setup::engine_env(state, "antigravity");
+                            let signed_in = isolated || Command::new(&bin).args(["login", "--status"]).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                            if signed_in { out = discover_agy_models(Command::new(&bin).envs(env)); }
+                        }
                     }
                 }
                 let cli_eff = Self::probe_cli_help_efforts_in(state, is_stub, "antigravity");
@@ -545,8 +552,9 @@ impl Hive {
         }
         Ok((model, effort))
     }
-    pub(crate) fn fallback_provider(&self, exclude: &str) -> Option<&'static str> {
-        if self.is_stub() { return None; }
+    pub(crate) fn fallback_provider(&self, exclude: &str) -> Option<&'static str> { self.fallback_provider_with(exclude, Self::test_engine_isolated()) }
+    fn fallback_provider_with(&self, exclude: &str, isolated: bool) -> Option<&'static str> {
+        if self.is_stub() || isolated { return None; }
         let skip = crate::setup::normalize_engine(exclude).unwrap_or(exclude);
         let def = crate::setup::engine(&self.state);
         let mut order = Vec::with_capacity(4);
@@ -554,14 +562,17 @@ impl Hive {
         for p in ["antigravity", "claude", "codex"] { if !order.contains(&p) { order.push(p); } }
         order.into_iter().find(|&p| p != skip && crate::setup::find_bin(&self.state, p).is_some() && crate::setup::probe_account(&self.state, p).1)
     }
-    pub fn resolve_engine(&self, requested: &str) -> Result<Engine, String> {
+    pub fn resolve_engine(&self, requested: &str) -> Result<Engine, String> { self.resolve_engine_with(requested, Self::test_engine_isolated()) }
+    fn resolve_engine_with(&self, requested: &str, isolated: bool) -> Result<Engine, String> {
         let req = requested.trim();
         let target = if req.is_empty() || req.eq_ignore_ascii_case("auto") {
-            let def = crate::setup::engine(&self.state);
-            if def != self.engine_name() {
-                if let Some(bin) = crate::setup::find_bin(&self.state, &def) {
-                    if crate::setup::probe_account_swr(&self.state, &def).1 {
-                        return Ok(Self::mk_engine(&self.state, &def, &bin));
+            if !isolated && self.state.join("engine").is_file() {
+                let def = crate::setup::engine(&self.state);
+                if def != self.engine_name() {
+                    if let Some(bin) = crate::setup::find_bin(&self.state, &def) {
+                        if crate::setup::probe_account_swr(&self.state, &def).1 {
+                            return Ok(Self::mk_engine(&self.state, &def, &bin));
+                        }
                     }
                 }
             }
@@ -570,14 +581,15 @@ impl Hive {
             crate::setup::normalize_engine(req)
                 .ok_or_else(|| format!("Unknown AI provider '{req}' (use codex|claude|antigravity)."))?
         };
-        let use_self = match &self.engine {
-            Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } => {
-                cmd.is_empty() || std::env::var("HIVE_TEST_SELF_VERIFIER").is_ok()
-            }
-        };
-        if target == self.engine_name() && use_self {
-            return Ok(self.engine.clone());
+        if isolated {
+            if target == self.engine_name() { return Ok(self.engine.clone()); }
+            let strict = std::env::var_os("HIVE_TEST_ISOLATE_ENGINE").is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+            let local_bin = crate::setup::exe(&self.state.join("bin"), if target == "antigravity" { "agy" } else { target });
+            if !strict && local_bin.is_file() { return Ok(Self::mk_engine(&self.state, target, &local_bin)); }
+            return Err("real system CLI disabled in test mode".into());
         }
+        let use_self = matches!(&self.engine, Engine::Codex { cmd, .. } | Engine::Claude { cmd, .. } | Engine::Antigravity { cmd, .. } if cmd.is_empty());
+        if target == self.engine_name() && use_self { return Ok(self.engine.clone()); }
         let bin = crate::setup::find_bin(&self.state, target)
             .ok_or_else(|| format!("{} is not installed on this Hive Server.", crate::setup::label(target)))?;
         if !crate::setup::probe_account_swr(&self.state, target).1 {
@@ -793,6 +805,15 @@ impl Hive {
     pub(crate) fn kill_running(&self, agent: i64) {
         if let Some(slot) = self.running.lock().unwrap().remove(&agent) {
             if let Some(mut child) = slot.lock().unwrap().take() {
+                hive_protocol::process::kill_process_tree(&mut child, Duration::from_millis(300));
+            }
+        }
+    }
+
+    pub fn shutdown_children(&self) {
+        let slots: Vec<Arc<Mutex<Option<Child>>>> = self.running.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, s)| s).collect();
+        for slot in slots {
+            if let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 hive_protocol::process::kill_process_tree(&mut child, Duration::from_millis(300));
             }
         }
@@ -1103,7 +1124,7 @@ impl Hive {
         let (direct_msg, agy_model) = (combined_msgs.join("\n\n"), if cli == "agy" { self.external_agy_model(&agent_row) } else { String::new() });
         let seed_prompt = if cli == "agy" { self.build_agy_continuity_prompt(aid, sid, &folder, &combined_msgs) } else { String::new() };
         let local_cwd = (!folder.is_empty() && Path::new(&folder).is_dir()).then(|| folder.clone());
-        let local_bin = local_cwd.as_ref().and_then(|_| crate::setup::find_bin(&self.state, if cli == "agy" { "antigravity" } else { cli }));
+        let local_bin = (!Self::test_engine_isolated()).then(|| local_cwd.as_ref().and_then(|_| crate::setup::find_bin(&self.state, if cli == "agy" { "antigravity" } else { cli }))).flatten();
         let mut new_thread: Option<String> = None;
         let res = if let (Some(bin), Some(cwd)) = (local_bin, local_cwd) {
             if cli == "agy" {
@@ -1192,7 +1213,7 @@ impl Hive {
     }
 
     pub(crate) fn queue_mac_inbox_dirty_for_agent(&self, aid: i64) {
-        if aid <= 0 || cfg!(test) { return; }
+        if aid <= 0 || cfg!(test) || Self::test_engine_isolated() { return; }
         let Some(a) = self.db.get("select coalesce(name,'') as name, coalesce(thread,'') as thread from agents where id=?", args!(aid)) else { return };
         let (name, thr) = (s(&a["name"]), s(&a["thread"]));
         let sid = name.split_once(':').map(|(_, r)| r).unwrap_or(&name);
@@ -1203,7 +1224,7 @@ impl Hive {
     }
 
     pub(crate) fn mark_mac_inbox_dirty(self: &Arc<Self>, sids: &[&str]) {
-        if cfg!(test) { return; }
+        if cfg!(test) || Self::test_engine_isolated() { return; }
         let Some(cmd) = Self::mac_inbox_dirty_cmd(sids) else { return };
         let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(node_online) else { return };
         let _ = self.call_node(&node, "mac_shell", &json!({"command": cmd, "timeout": 8}), 0, 10);
@@ -1211,7 +1232,7 @@ impl Hive {
 
     #[cfg(not(test))]
     pub(crate) fn schedule_external_resume(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str, was_idle: bool) {
-        if Self::cli_resume_args(agent_name, msg).is_none() { return; }
+        if Self::test_engine_isolated() || Self::cli_resume_args(agent_name, msg).is_none() { return; }
         let (me, name, text) = (self.clone(), agent_name.to_string(), msg.to_string());
         std::thread::spawn(move || {
             let mut primary_active = false;
@@ -1342,6 +1363,8 @@ impl Hive {
     }
 }
 
+impl Drop for Hive { fn drop(&mut self) { self.shutdown_children(); } }
+
 #[cfg(test)]
 mod task_routing_tests {
     use super::*;
@@ -1360,6 +1383,34 @@ mod task_routing_tests {
         let tabs = hive.agent_tabs.lock().unwrap();
         assert!(tabs.get(&t_svelte).is_some_and(|v| v.iter().any(|e| e.tab_id == 55)) && tabs.get(&t_dl).is_some_and(|v| v.iter().any(|e| e.node_id == "browser-safari" && e.tab_id == 77)) && !tabs.get(&t_pages).is_some_and(|v| v.iter().any(|e| e.tab_id == 77)));
         drop(tabs);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolve_engine_stays_on_self_without_engine_file_and_blocks_system_clis_when_isolated() {
+        let dir = std::env::temp_dir().join(format!("hive-eng-iso-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let fake_cli = dir.join("fake-claude.sh").to_string_lossy().into_owned();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Claude { cmd: fake_cli.clone(), env: vec![] }, "t".into(), "http://127.0.0.1:1".into());
+        let cmd_of = |r: Result<Engine, String>| r.map(|e| match e { Engine::Claude { cmd, .. } => ("claude", cmd), Engine::Codex { cmd, .. } => ("codex", cmd), Engine::Antigravity { cmd, .. } => ("antigravity", cmd) });
+        assert_eq!(cmd_of(hive.resolve_engine_with("", false)).unwrap(), ("claude", fake_cli.clone()));
+        assert_eq!(cmd_of(hive.resolve_engine_with("auto", false)).unwrap(), ("claude", fake_cli.clone()));
+        std::fs::write(dir.join("engine"), "codex").unwrap();
+        assert_eq!(cmd_of(hive.resolve_engine_with("", true)).unwrap(), ("claude", fake_cli.clone()));
+        assert_eq!(cmd_of(hive.resolve_engine_with("auto", true)).unwrap(), ("claude", fake_cli.clone()));
+        assert_eq!(cmd_of(hive.resolve_engine_with("claude", true)).unwrap(), ("claude", fake_cli));
+        assert!(cmd_of(hive.resolve_engine_with("codex", true)).unwrap_err().contains("real system CLI disabled in test mode"));
+        assert!(cmd_of(hive.resolve_engine_with("antigravity", true)).unwrap_err().contains("real system CLI disabled in test mode"));
+        assert_eq!(hive.fallback_provider_with("claude", true), None);
+        #[cfg(unix)] {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "sleep 30"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            hive_protocol::process::configure_process_group(&mut c);
+            let child = c.spawn().unwrap(); let pid = child.id();
+            hive.running.lock().unwrap().insert(999, Arc::new(Mutex::new(Some(child))));
+            hive.shutdown_children();
+            assert!(hive.running.lock().unwrap().is_empty() && !Command::new("kill").args(["-0", &pid.to_string()]).status().is_ok_and(|s| s.success()));
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

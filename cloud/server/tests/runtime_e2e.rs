@@ -18,6 +18,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 static VERIFIER_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(unix)]
+struct EnvGuard { _lock: std::sync::MutexGuard<'static, ()>, keys: Vec<&'static str> }
+#[cfg(unix)]
+impl EnvGuard {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let _lock = VERIFIER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for &(k, v) in vars { std::env::set_var(k, v); }
+        Self { _lock, keys: vars.iter().map(|&(k, _)| k).collect() }
+    }
+}
+#[cfg(unix)]
+impl Drop for EnvGuard { fn drop(&mut self) { for k in &self.keys { std::env::remove_var(k); } } }
+
+struct ServerCleanup(Arc<Hive>, PathBuf);
+impl Drop for ServerCleanup { fn drop(&mut self) { self.0.shutdown_children(); std::fs::remove_dir_all(&self.1).ok(); } }
+
 fn tmp_dir(tag: &str) -> PathBuf {
     let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let d = std::env::temp_dir().join(format!("hive-e2e-{tag}-{}-{n}", std::process::id()));
@@ -30,6 +46,7 @@ fn parse_json(resp: ureq::Response) -> Value {
 }
 
 fn spawn_real_server(state: PathBuf, repo: Option<PathBuf>, engine: Engine) -> (Arc<Hive>, String, String) {
+    std::fs::create_dir_all(&state).unwrap();
     let db = Db::open(&state.join("hive.db").to_string_lossy());
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().unwrap();
@@ -50,6 +67,7 @@ fn spawn_real_server(state: PathBuf, repo: Option<PathBuf>, engine: Engine) -> (
 fn real_tcp_http_wal_db_approvals_sync_and_websocket_upgrade() {
     let dir = tmp_dir("tcp");
     let (hive, base, auth) = spawn_real_server(dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] });
+    let _cleanup = ServerCleanup(hive.clone(), dir);
 
     // 1. Real TCP /health + authenticated /api/state + malformed HTTP rejection.
     let health = parse_json(ureq::get(&format!("{base}/health")).call().unwrap());
@@ -86,15 +104,13 @@ fn real_tcp_http_wal_db_approvals_sync_and_websocket_upgrade() {
     let n = ws.read(&mut ws_buf).unwrap_or(0);
     let ws_hdr = String::from_utf8_lossy(&ws_buf[..n]);
     assert!(ws_hdr.contains("401"), "unexpected WS handshake without phone token: {ws_hdr}");
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(unix)]
 #[test]
 fn real_subprocess_fail_closed_read_only_verifier_rejects_then_approves() {
     use std::os::unix::fs::PermissionsExt;
-    let _env_guard = VERIFIER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env_guard = EnvGuard::set(&[("HIVE_TEST_SELF_VERIFIER", "1"), ("HIVE_TEST_ISOLATE_ENGINE", "1")]);
     let dir = tmp_dir("verifier");
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -111,6 +127,7 @@ fn real_subprocess_fail_closed_read_only_verifier_rejects_then_approves() {
     let fake_cli = dir.join("fake-claude.sh");
     let script = format!(
         "#!/bin/sh\n\
+         [ \"$HIVE_DISABLE_HOOKS\" = \"1\" ] || {{ echo 'MISSING_HIVE_DISABLE_HOOKS' >&2; exit 4; }}\n\
          echo \"$*\" | grep -q -- '--tools ' || {{ echo 'MISSING_READ_ONLY_TOOLS_FLAG' >&2; exit 2; }}\n\
          if echo \"$*\" | grep -q -- '--dangerously-skip-permissions'; then echo 'UNSAFE_SKIP_PERMS' >&2; exit 3; fi\n\
          n=0; [ -f \"{0}\" ] && n=$(cat \"{0}\"); n=$((n+1)); echo \"$n\" > \"{0}\"\n\
@@ -124,12 +141,12 @@ fn real_subprocess_fail_closed_read_only_verifier_rejects_then_approves() {
     std::fs::write(&fake_cli, script).unwrap();
     std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    std::env::set_var("HIVE_TEST_SELF_VERIFIER", "1");
     let (hive, _, _) = spawn_real_server(
         dir.join("state"),
         Some(repo.clone()),
         Engine::Claude { cmd: fake_cli.to_string_lossy().into_owned(), env: vec![] },
     );
+    let _cleanup = ServerCleanup(hive.clone(), dir);
     let tid = hive.add_task(0, &json!({"title":"Update db.rs","quote":"update db","nodes":["hive"],"mode":"external","agent":"claude:e2e"}));
 
     // Attempt 1: MUST fail-closed on real subprocess verifier rejection (verifier_done must stay false!).
@@ -139,15 +156,13 @@ fn real_subprocess_fail_closed_read_only_verifier_rejects_then_approves() {
     // Attempt 2: real subprocess runs AGAIN (not skipped!) and approves cleanly.
     hive.end_task(tid, &json!({"done": true, "outcome": "Updated db.rs with edge check"})).unwrap();
     assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
-    std::env::remove_var("HIVE_TEST_SELF_VERIFIER");
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(unix)]
 #[test]
 fn real_subprocess_acceptance_contract_bounce_wave_wakeup_and_three_strike_escalation() {
     use std::os::unix::fs::PermissionsExt;
-    let _env_guard = VERIFIER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env_guard = EnvGuard::set(&[("HIVE_TEST_SELF_VERIFIER", "1"), ("HIVE_TEST_ISOLATE_ENGINE", "1")]);
     let dir = tmp_dir("acceptance-e2e");
     let repo = dir.join("repo"); std::fs::create_dir_all(&repo).unwrap();
     let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
@@ -155,10 +170,10 @@ fn real_subprocess_acceptance_contract_bounce_wave_wakeup_and_three_strike_escal
     git(&["add", "auth.rs"]); git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
     let (counter, mode_file, stop_flag, fake_cli) = (dir.join("count"), dir.join("mode"), dir.join("stop.flag"), dir.join("fake-claude.sh"));
     std::fs::write(&mode_file, "bounce").unwrap();
-    std::fs::write(&fake_cli, format!("#!/bin/sh\nif echo \"$*\" | grep -q -- '--json-schema'; then\n  echo \"$*\" | grep -q -- '--tools Read' || exit 2\n  echo \"$*\" | grep -q -- '--dangerously-skip-permissions' && exit 3\n  n=0; [ -f \"{0}\" ] && n=$(cat \"{0}\"); n=$((n+1)); echo \"$n\" > \"{0}\"\n  m=$(cat \"{1}\")\n  if [ \"$m\" = \"bounce\" ] && [ \"$n\" = \"1\" ]; then echo '{{\"structured_output\":{{\"approve\":false,\"summary\":\"C2 fail\",\"results\":[{{\"index\":1,\"criterion\":\"Guard rejects empty tokens\",\"status\":\"pass\",\"evidence\":\"auth.rs:1\",\"issue\":\"\"}},{{\"index\":2,\"criterion\":\"Unit test verifies empty token\",\"status\":\"fail\",\"evidence\":\"none\",\"issue\":\"Missing unit test\"}}]}}}}'\n  elif [ \"$m\" = \"bounce\" ]; then echo '{{\"structured_output\":{{\"approve\":true,\"summary\":\"OK\",\"results\":[{{\"index\":1,\"criterion\":\"Guard rejects empty tokens\",\"status\":\"pass\",\"evidence\":\"auth.rs:1\",\"issue\":\"\"}},{{\"index\":2,\"criterion\":\"Unit test verifies empty token\",\"status\":\"pass\",\"evidence\":\"ok\",\"issue\":\"\"}}]}}}}'\n  else echo '{{\"structured_output\":{{\"approve\":false,\"summary\":\"Unmet\",\"results\":[{{\"index\":1,\"criterion\":\"Add acceptance_json\",\"status\":\"fail\",\"evidence\":\"none\",\"issue\":\"Missing column\"}}]}}}}'; fi\n  exit 0\nfi\ni=0; while [ ! -f \"{2}\" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"\"}}'\n", counter.display(), mode_file.display(), stop_flag.display())).unwrap();
+    std::fs::write(&fake_cli, format!("#!/bin/sh\n[ \"$HIVE_DISABLE_HOOKS\" = \"1\" ] || exit 4\nif echo \"$*\" | grep -q -- '--json-schema'; then\n  echo \"$*\" | grep -q -- '--tools Read' || exit 2\n  echo \"$*\" | grep -q -- '--dangerously-skip-permissions' && exit 3\n  n=0; [ -f \"{0}\" ] && n=$(cat \"{0}\"); n=$((n+1)); echo \"$n\" > \"{0}\"\n  m=$(cat \"{1}\")\n  if [ \"$m\" = \"bounce\" ] && [ \"$n\" = \"1\" ]; then echo '{{\"structured_output\":{{\"approve\":false,\"summary\":\"C2 fail\",\"results\":[{{\"index\":1,\"criterion\":\"Guard rejects empty tokens\",\"status\":\"pass\",\"evidence\":\"auth.rs:1\",\"issue\":\"\"}},{{\"index\":2,\"criterion\":\"Unit test verifies empty token\",\"status\":\"fail\",\"evidence\":\"none\",\"issue\":\"Missing unit test\"}}]}}}}'\n  elif [ \"$m\" = \"bounce\" ]; then echo '{{\"structured_output\":{{\"approve\":true,\"summary\":\"OK\",\"results\":[{{\"index\":1,\"criterion\":\"Guard rejects empty tokens\",\"status\":\"pass\",\"evidence\":\"auth.rs:1\",\"issue\":\"\"}},{{\"index\":2,\"criterion\":\"Unit test verifies empty token\",\"status\":\"pass\",\"evidence\":\"ok\",\"issue\":\"\"}}]}}}}'\n  else echo '{{\"structured_output\":{{\"approve\":false,\"summary\":\"Unmet\",\"results\":[{{\"index\":1,\"criterion\":\"Add acceptance_json\",\"status\":\"fail\",\"evidence\":\"none\",\"issue\":\"Missing column\"}}]}}}}'; fi\n  exit 0\nfi\ni=0; while [ ! -f \"{2}\" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"\"}}'\n", counter.display(), mode_file.display(), stop_flag.display())).unwrap();
     std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var("HIVE_TEST_SELF_VERIFIER", "1");
     let (hive, _, _) = spawn_real_server(dir.join("state"), Some(repo.clone()), Engine::Claude { cmd: fake_cli.to_string_lossy().into_owned(), env: vec![] });
+    let _cleanup = ServerCleanup(hive.clone(), dir);
     let ts = db::now();
     let st_of = |id: i64| hive.db.get("select status from tasks where id=?", &[json!(id)]).unwrap()["status"].as_str().unwrap().to_string();
     let ag_st = |id: i64| hive.db.get("select status from agents where id=?", &[json!(id)]).unwrap()["status"].as_str().unwrap().to_string();
@@ -210,7 +225,25 @@ fn real_subprocess_acceptance_contract_bounce_wave_wakeup_and_three_strike_escal
     let (ok_3, m_3, _) = hive.run_tool("end_tasks", &json!({"task":ck3,"done":true,"outcome":"Tried 3."}), s3_aid, sub3);
     assert!(!ok_3 && m_3.contains("3 times and escalated to Lead") && st_of(sub3) == "needs" && st_of(ck3) != "done" && ag_st(lead_aid) == "working", "ok_3={ok_3} m_3={m_3} sub3={} ck3={} lead_ag={} lead_t={}", st_of(sub3), st_of(ck3), ag_st(lead_aid), st_of(lead_root));
     assert!(hive.db.get("select 1 from log where task_id=? and who='handoff' and instr(text,'paused (harness)')>0", &[json!(lead_root)]).is_some());
-    std::fs::write(&stop_flag, "1").unwrap(); std::env::remove_var("HIVE_TEST_SELF_VERIFIER"); std::fs::remove_dir_all(&dir).ok();
+    std::fs::write(&stop_flag, "1").unwrap();
+    hive.shutdown_children();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_engine_isolation_env_blocks_system_clis_and_injects_disable_hooks() {
+    let _env_guard = EnvGuard::set(&[("HIVE_TEST_ISOLATE_ENGINE", "1")]);
+    let dir = tmp_dir("iso-env");
+    let fake_cli = dir.join("fake-claude.sh").to_string_lossy().into_owned();
+    let (hive, _, _) = spawn_real_server(dir.join("state"), None, Engine::Claude { cmd: fake_cli.clone(), env: vec![] });
+    let _cleanup = ServerCleanup(hive.clone(), dir.clone());
+    let eng_cmd = |r: Result<Engine, String>| r.map(|e| match e { Engine::Claude { cmd, .. } => cmd, Engine::Codex { cmd, .. } => cmd, Engine::Antigravity { cmd, .. } => cmd });
+    assert_eq!((eng_cmd(hive.resolve_engine("")).as_deref(), eng_cmd(hive.resolve_engine("auto")).as_deref(), eng_cmd(hive.resolve_engine("claude")).as_deref()), (Ok(fake_cli.as_str()), Ok(fake_cli.as_str()), Ok(fake_cli.as_str())));
+    assert!(eng_cmd(hive.resolve_engine("codex")).unwrap_err().contains("real system CLI disabled in test mode"));
+    assert!(eng_cmd(hive.resolve_engine("antigravity")).unwrap_err().contains("real system CLI disabled in test mode"));
+    assert!(hive_server::hive::runner::worker_hook_settings().contains("disableAllHooks"));
+    let out = hive_server::hive::runner::base_cmd("/bin/sh", &[], &dir).args(["-c", "printf '%s' \"$HIVE_DISABLE_HOOKS\""]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1");
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +440,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
 
     let (hive, base, auth) = spawn_real_server(dir.join("state"), Some(repo.clone()), Engine::Codex { cmd: String::new(), env: vec![] });
+    let _cleanup = ServerCleanup(hive.clone(), dir);
     let tok = auth.trim_start_matches("Bearer ");
     let rid = ops::add_rule(&hive, "Keep fast", "fast", "").unwrap();
     ops::set_rule_meta(&hive, rid, "", &json!({"path_glob":"src/*.rs"}));
@@ -504,8 +538,6 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
     let avg_refs_cached = t2_start.elapsed() / 50;
     assert!(avg_refs_cached < Duration::from_millis(5), "cached include_refs=1 took {avg_refs_cached:?}/req");
     eprintln!("BENCH: avg_state_304={avg_304:?} avg_rules_no_refs={avg_rules:?} avg_refs_cached={avg_refs_cached:?}");
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

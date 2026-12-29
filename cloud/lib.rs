@@ -174,6 +174,8 @@ pub fn is_ephemeral_workspace_dir(folder: &str) -> bool {
     let segs: Vec<&str> = low.split('/').filter(|s| !s.is_empty()).collect();
     let last = *segs.last().unwrap_or(&"");
     low.is_empty() || low == "/" || matches!(low.as_str(), "/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp")
+        || segs.iter().any(|s| s.starts_with("hive-e2e-")) || low.contains("/state/work/")
+        || ((low.starts_with("/var/folders/") || low.starts_with("/private/var/folders/")) && (low.ends_with("/t") || last.chars().all(|c| c.is_ascii_digit()) || segs.iter().any(|s| matches!(*s, "work" | "state" | "scratch" | "temp" | "tmp"))))
         || (segs.len() == 2 && matches!(segs[0], "users" | "home"))
         || (segs.len() == 3 && matches!(segs[0], "users" | "home") && matches!(last, "desktop" | "downloads"))
         || low.contains("/.gemini/antigravity/brain/") || low.contains("/.gemini/antigravity-cli/brain/")
@@ -1421,7 +1423,7 @@ mod ephemeral_project_tests {
     use super::{infer_project, is_ephemeral_workspace_dir};
     #[test]
     fn ephemeral_scratch_dirs_never_infer_project() {
-        for p in ["scratch", "SCRATCH", "general", "General", "_general", "/Users/you/.gemini/antigravity/brain/abc-123/scratch", "/Users/you/.gemini/antigravity-cli/brain/def-456/scratch", "/Users/you/.gemini/antigravity/brain/abc-123", "/Users/you/.t3/scratch/2026-11-24-fetch-abc", "/Users/you/Library/Application Support/Claude/scratch-workspaces/a/b/scratch-2026-11-11", "/private/tmp/claude-501/x/scratchpad/cxprobe", "/Users/you/Documents/Codex/2026-11-24/task-1", "/tmp", "/private/tmp", "/var/tmp/scratch", "/Users/you", "/Users/you/Downloads", "/Users/you/Desktop"] {
+        for p in ["scratch", "SCRATCH", "general", "General", "_general", "/Users/you/.gemini/antigravity/brain/abc-123/scratch", "/Users/you/.gemini/antigravity-cli/brain/def-456/scratch", "/Users/you/.gemini/antigravity/brain/abc-123", "/Users/you/.t3/scratch/2026-11-24-fetch-abc", "/Users/you/Library/Application Support/Claude/scratch-workspaces/a/b/scratch-2026-11-11", "/private/tmp/claude-501/x/scratchpad/cxprobe", "/Users/you/Documents/Codex/2026-11-24/task-1", "/tmp", "/private/tmp", "/var/tmp/scratch", "/Users/you", "/Users/you/Downloads", "/Users/you/Desktop", "/private/var/folders/6j/abc123/T/hive-e2e-acceptance-e2e-123/state/work/1", "/var/folders/6j/abc123/T/other-temp/work/1", "/tmp/hive-e2e-run-99/state/work/1", "C:\\Users\\you\\AppData\\Local\\Temp\\hive-e2e-win\\state\\work\\1"] {
             assert!(is_ephemeral_workspace_dir(p) && infer_project(p).is_empty(), "expected ephemeral: {p}");
         }
         assert_eq!((infer_project("/Users/you/my-app"), infer_project("/tmp/demo-app")), ("my-app".into(), "demo-app".into()));

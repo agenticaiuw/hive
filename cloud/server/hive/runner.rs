@@ -29,6 +29,7 @@ pub enum Ev {
 }
 
 pub fn worker_hook_settings() -> String {
+    if super::Hive::test_engine_isolated() || std::env::var_os("HIVE_DISABLE_HOOKS").is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")) { return NO_HOOKS.into(); }
     let bin = if cfg!(target_os = "macos") && Path::new("/Applications/Hive.app/Contents/MacOS/hive").exists() {
         Some("/Applications/Hive.app/Contents/MacOS/hive".to_string())
     } else {
@@ -128,6 +129,7 @@ pub fn build_env_for_host(state: &Path, caller_env: &[(String, String)]) -> Vec<
 pub fn base_cmd(cmd: &str, env: &[(String, String)], cwd: &Path) -> Command {
     let mut c = Command::new(cmd);
     c.envs(env.iter().cloned()).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if super::Hive::test_engine_isolated() { c.env("HIVE_DISABLE_HOOKS", "1"); }
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }
     c
@@ -1082,10 +1084,14 @@ impl Hive {
                 }
             }
         }
+        if !still_active() || self.runner_epoch(agent) != epoch { return Ok(()); }
         self.log(agent, tid, 0, "model input", text);
         let family = super::model_family(&eng, &model);
-        self.db
-            .run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, family, effort, now(), agent));
+        {
+            let running = self.running.lock().unwrap();
+            if !running.get(&agent).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) || self.runner_epoch(agent) != epoch { return Ok(()); }
+            self.db.run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, family, effort, now(), agent));
+        }
         self.bump();
         {
             let mut mcp = self.mcp.lock().unwrap();

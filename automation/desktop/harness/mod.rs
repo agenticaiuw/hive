@@ -231,13 +231,26 @@ pub mod hook {
     #[cfg(not(test))] pub(super) const PRETOOL_CACHE_TTL: u64 = 20;
     #[cfg(test)] pub(super) const PRETOOL_CACHE_TTL: u64 = 0;
 
+    fn hooks_disabled_env() -> bool {
+        ["HIVE_DISABLE_HOOKS", "HIVE_TEST_NO_HOOKS"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")))
+    }
+    fn is_test_temp_workspace(folder: &str) -> bool {
+        let low = folder.replace('\\', "/").to_ascii_lowercase();
+        low.split('/').any(|s| s.starts_with("hive-e2e-")) || ((low.starts_with("/var/folders/") || low.starts_with("/private/var/folders/")) && low.contains("/state/work/"))
+    }
+    fn dispatch_hook(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
+        if hooks_disabled_env() || is_test_temp_workspace(&resolve_folder(e)) { return None; }
+        handle_with_seen(e, cli_harness, cli_event, hive, seen_file)
+    }
+
     pub fn run(args: &[String]) {
+        if hooks_disabled_env() { return; }
         let mut input = String::new(); std::io::stdin().read_to_string(&mut input).ok();
         let e: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
         let ev = args.get(1).map(String::as_str).unwrap_or("");
         let to = if norm_event(ev) == "PreToolUse" { 2 } else { 15 };
         let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, to);
-        if let Some(reply) = handle_with_seen(&e, args.first().map(String::as_str).unwrap_or(""), ev, &hive, Some(&hive_protocol::conf_path("hook-seen"))) { println!("{reply}"); }
+        if let Some(reply) = dispatch_hook(&e, args.first().map(String::as_str).unwrap_or(""), ev, &hive, Some(&hive_protocol::conf_path("hook-seen"))) { println!("{reply}"); }
     }
 
     use hook_state::fnv1a;
@@ -522,10 +535,11 @@ pub mod hook {
         handle_with_override(e, cli_harness, cli_event, hive, seen_file, ov.as_deref())
     }
     fn handle_with_override(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>, ov: Option<&str>) -> Option<Value> {
+        let (agy, raw_sid, raw_folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
+        if is_test_temp_workspace(&raw_folder) { return None; }
         let mut seen = SeenCache::load(seen_file);
         let state_path = seen_file.map(|p| p.with_file_name("hook-state.json")).unwrap_or_else(hook_state::default_path);
         let rs_path = super::read_set::path_for(seen_file);
-        let (agy, raw_sid, raw_folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
         let delegated = root_session_id(e) != raw_sid || e["is_subagent"] == true
             || e["agent_id"].as_str().is_some_and(|id| !id.is_empty() && id != raw_sid)
             || e["agent_type"].as_str().is_some_and(|t| !t.is_empty());
@@ -1409,6 +1423,19 @@ pub mod hook {
             let sub = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"sub-empty","rootConversationId":"t2-s","workspacePaths":[]}), "antigravity", "SessionStart", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
             assert!(sub.contains("R5 [folder:") && sub.contains("Scoped workspace rule") && rule_urls.borrow().last().is_some_and(|u| u.contains(&urlencode(&canonical_folder(&dir_s)))));
             std::fs::remove_dir_all(&dir).ok();
+        }
+        #[test] fn disable_hooks_env_and_test_temp_workspace_short_circuit_without_server_calls() {
+            struct ClearEnv(&'static str); impl Drop for ClearEnv { fn drop(&mut self) { std::env::remove_var(self.0); } }
+            let calls = AtomicUsize::new(0);
+            let hive = |_: &str, _: &str, _: Option<&Value>| -> Result<Value, String> { calls.fetch_add(1, Ordering::SeqCst); Ok(json!([])) };
+            let ev_real = json!({"hookEventName":"SessionStart","conversationId":"iso-1","workspacePaths":["/Users/you/my-app"]});
+            let ev_e2e = json!({"hookEventName":"SessionStart","conversationId":"iso-2","workspacePaths":["/private/var/folders/6j/abc/T/hive-e2e-acceptance-e2e-123/state/work/1"]});
+            assert!(dispatch_hook(&ev_e2e, "antigravity", "SessionStart", &hive, None).is_none() && handle_with_seen(&ev_e2e, "antigravity", "SessionStart", &hive, None).is_none() && calls.load(Ordering::SeqCst) == 0);
+            for var in ["HIVE_DISABLE_HOOKS", "HIVE_TEST_NO_HOOKS"] {
+                std::env::set_var(var, "1"); let _g = ClearEnv(var);
+                assert!(hooks_disabled_env() && dispatch_hook(&ev_real, "antigravity", "SessionStart", &hive, None).is_none() && calls.load(Ordering::SeqCst) == 0);
+            }
+            assert!(!hooks_disabled_env() && dispatch_hook(&ev_real, "antigravity", "SessionStart", &hive, None).is_some() && calls.load(Ordering::SeqCst) > 0);
         }
     }
 }
