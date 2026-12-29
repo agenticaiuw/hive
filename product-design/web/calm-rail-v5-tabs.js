@@ -161,3 +161,280 @@ export function renderDynamicRpTabBarHtml({ tabs = null, activeTabId = '', fallb
   const addBtn = `<span class="v5-rp-add-wrap"><button type="button" class="v5-rp-add-btn" data-v5-rp-add="1" aria-label="New tab" title="New tab">${PLUS_IC}</button></span>`;
   return { html: `<div class="v5-rp-tabs-bar"><div class="v5-rp-tabs" role="tablist" aria-label="Inspector tabs">${tabHtml}</div>${addBtn}</div>`, activeTab: list.find(t => t.id === curId) || list[0] };
 }
+
+const prefetchStateByFetcher = new WeakMap();
+/** Prefetch task outcomes with in-flight deduplication and bounded concurrency (<= 3). */
+export function prefetchTaskOutcomes(ids = [], fetcher, { isCached = null, maxConcurrency = 3 } = {}) {
+  if (typeof fetcher !== 'function') return Promise.resolve([]);
+  let st = prefetchStateByFetcher.get(fetcher);
+  if (!st) { st = { active: 0, inFlight: new Map(), queue: [] }; prefetchStateByFetcher.set(fetcher, st); }
+  const cap = Math.max(1, Math.min(3, Number(maxConcurrency) || 3)), out = [];
+  for (const raw of ids || []) {
+    const obj = raw && typeof raw === 'object' ? raw : null, id = Number(obj ? obj.id : raw) || 0;
+    if (!(id > 0) || (obj && obj.outcome_complete === true) || isCached?.(id)) continue;
+    if (st.inFlight.has(id)) { out.push(st.inFlight.get(id)); continue; }
+    let done; const p = new Promise(r => { done = r; });
+    st.inFlight.set(id, p); st.queue.push({ id, done }); out.push(p);
+  }
+  const pump = () => {
+    while (st.active < cap && st.queue.length) {
+      const job = st.queue.shift();
+      if (isCached?.(job.id)) { st.inFlight.delete(job.id); job.done(null); continue; }
+      st.active++;
+      Promise.resolve().then(() => fetcher(job.id)).catch(() => null).then(res => {
+        st.inFlight.delete(job.id); st.active = Math.max(0, st.active - 1); job.done(res); pump();
+      });
+    }
+  };
+  pump();
+  return Promise.all(out);
+}
+export function collectPrefetchTaskIds(tasks = [], limit = 8) {
+  const list = (tasks || []).filter(t => t && t.status !== 'dropped' && t.assignee !== 'owner' && t.outcome_complete !== true);
+  const unread = x => Boolean(x.status === 'done' && !(Number(x.reviewed_at) > 0 && Number(x.reviewed_at) >= Number(x.updated)));
+  return [...list].sort((a, b) => (unread(a) === unread(b) ? ((+(b.updated || b.at || 0) - +(a.updated || a.at || 0)) || (+b.id - +a.id)) : (unread(a) ? -1 : 1))).slice(0, Math.max(1, Number(limit) || 8));
+}
+export function adjacentPrefetchIds(taskId, queueIds = [], fallbackTasks = []) {
+  const num = Number(taskId) || 0, seen = new Set([num]), out = [];
+  const push = item => { const id = Number(item && typeof item === 'object' ? item.id : item) || 0; if (id > 0 && !seen.has(id) && !(item?.outcome_complete === true)) { seen.add(id); out.push(item); } };
+  const q = (queueIds || []).map(Number).filter(n => n > 0), qi = q.indexOf(num);
+  if (qi >= 0) for (const d of [-1, 1, 2]) if (q[qi + d]) push(q[qi + d]);
+  const vis = (fallbackTasks || []).filter(t => t && t.status !== 'dropped' && t.assignee !== 'owner'), fi = vis.findIndex(t => Number(t.id) === num);
+  if (fi >= 0) for (const d of [-1, 1, 2]) if (vis[fi + d]) push(vis[fi + d]);
+  return out;
+}
+
+/** Patch `.v5-tl-list` prompt groups in place by `data-v5-prompt-id` to prevent iOS scroll/flicker on polls. */
+export function patchTimelineListInPlace(curCanvas, nxtCanvas, { keepDetails = true } = {}) {
+  const curList = curCanvas?.querySelector?.('.v5-tl-list'), nxtList = nxtCanvas?.querySelector?.('.v5-tl-list');
+  if (!curList || !nxtList || curCanvas.children?.length !== nxtCanvas.children?.length) return false;
+  const curGrp = curList.closest?.('.v5-grp'), nxtGrp = nxtList.closest?.('.v5-grp');
+  if (!curGrp || !nxtGrp || curGrp.children?.length !== nxtGrp.children?.length) return false;
+  for (let i = 0; i < curCanvas.children.length; i++) {
+    const a = curCanvas.children[i], b = nxtCanvas.children[i];
+    if (a !== curGrp && a.outerHTML !== b?.outerHTML) return false;
+  }
+  for (let i = 0; i < curGrp.children.length; i++) {
+    const a = curGrp.children[i], b = nxtGrp.children[i];
+    if (a !== curList && a.outerHTML !== b?.outerHTML) return false;
+  }
+  const curOlder = curList.querySelector?.('.v5-load-older-wrap'), nxtOlder = nxtList.querySelector?.('.v5-load-older-wrap');
+  if (curOlder && nxtOlder) { if (curOlder.innerHTML !== nxtOlder.innerHTML) curOlder.innerHTML = nxtOlder.innerHTML; }
+  else if (!curOlder && nxtOlder) curList.insertBefore(nxtOlder.cloneNode(true), curList.firstChild || null);
+  else if (curOlder && !nxtOlder) curOlder.remove();
+  const curNodes = [...(curList.querySelectorAll?.('.v5-tl-group[data-v5-prompt-id]') || [])];
+  const nxtNodes = [...(nxtList.querySelectorAll?.('.v5-tl-group[data-v5-prompt-id]') || [])];
+  if (!curNodes.length && !nxtNodes.length) return false;
+  const curById = new Map(curNodes.map(n => [n.getAttribute?.('data-v5-prompt-id') || n.dataset?.v5PromptId, n]));
+  const nxtIds = new Set(nxtNodes.map(n => n.getAttribute?.('data-v5-prompt-id') || n.dataset?.v5PromptId));
+  for (const [pid, node] of curById) if (!nxtIds.has(pid)) node.remove();
+  let anchor = curList.querySelector?.('.v5-load-older-wrap')?.nextSibling || curList.firstChild || null;
+  for (const nxtNode of nxtNodes) {
+    const pid = nxtNode.getAttribute?.('data-v5-prompt-id') || nxtNode.dataset?.v5PromptId;
+    const hit = pid ? curById.get(pid) : null;
+    if (hit) {
+      if (hit.className !== nxtNode.className) hit.className = nxtNode.className;
+      if (hit.innerHTML !== nxtNode.innerHTML) {
+        const openIdx = keepDetails && hit.querySelectorAll ? [...hit.querySelectorAll('details')].map((el, i) => (el.open ? i : -1)).filter(i => i >= 0) : [];
+        hit.innerHTML = nxtNode.innerHTML;
+        if (openIdx.length) { const nd = hit.querySelectorAll('details'); for (const i of openIdx) if (nd[i]) nd[i].open = true; }
+      }
+      if (hit !== anchor) curList.insertBefore(hit, anchor);
+      anchor = hit.nextSibling;
+    } else {
+      const cloned = nxtNode.cloneNode(true);
+      curList.insertBefore(cloned, anchor);
+      anchor = cloned.nextSibling;
+    }
+  }
+  return true;
+}
+
+const OUTBOX_MAX_ENTRIES = 50;
+const OUTBOX_4XX_RE = /\b4(?:0[0-79]|1\d|2\d|3\d|4\d|5\d)\b/;
+const OUTBOX_TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|fetch|timeout|timed out|abort|econn|enotfound|etimedout|socket|unreachable|connection|refused|reset|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
+
+export function isTransientOutboxError(err) {
+  if (!err) return false;
+  const st = Number(err.status || err.statusCode || 0);
+  if (st >= 400 && st < 500 && st !== 408 && st !== 429) return false;
+  if (st >= 500 || st === 408 || st === 429) return true;
+  const msg = String(err?.message || err || '');
+  if (/too large|cancelled|canceled|validation|invalid|required/i.test(msg)) return false;
+  if (OUTBOX_4XX_RE.test(msg) && !/\b5\d\d\b/.test(msg)) return false;
+  if (globalThis.navigator?.onLine === false) return true;
+  return OUTBOX_TRANSIENT_RE.test(msg);
+}
+
+const normalizeOutboxEntry = raw => {
+  if (!raw || typeof raw !== 'object') return null;
+  const endpoint = String(raw.endpoint || '').trim();
+  if (!endpoint) return null;
+  const client_msg_id = String(raw.client_msg_id || raw.id || `ob-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`).trim();
+  const id = String(raw.id || client_msg_id).trim();
+  return {
+    id,
+    client_msg_id,
+    scopeKey: String(raw.scopeKey || '').trim(),
+    target: String(raw.target || 'session').trim(),
+    endpoint,
+    payload: raw.payload && typeof raw.payload === 'object' ? { ...raw.payload, client_msg_id } : { client_msg_id },
+    text: String(raw.text || '').trim(),
+    fu: raw.fu && Number(raw.fu.id) > 0 ? { id: Number(raw.fu.id), title: String(raw.fu.title || '').trim() } : null,
+    at: Number(raw.at || 0) || Date.now(),
+    attempts: Math.max(0, Number(raw.attempts || 0)),
+    lastError: String(raw.lastError || '').trim(),
+    ...(raw.projectSlug ? { projectSlug: String(raw.projectSlug) } : {}),
+    ...(raw.repId ? { repId: Number(raw.repId) || 0 } : {}),
+  };
+};
+
+/** Persistent FIFO local offline outbox backed by localStorage with serialized flush. */
+export function createLocalOutbox({ storageKey = 'hive.outbox.v1', storage } = {}) {
+  const store = () => (storage !== undefined ? storage : globalThis.localStorage);
+  const readStored = () => {
+    try {
+      const raw = store()?.getItem?.(storageKey);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(normalizeOutboxEntry).filter(Boolean).slice(-OUTBOX_MAX_ENTRIES) : [];
+    } catch { return []; }
+  };
+  let entries = readStored();
+  let inFlight = null;
+  const persist = () => { try { store()?.setItem?.(storageKey, JSON.stringify(entries)); } catch {} };
+  const clone = e => ({ ...e, payload: { ...e.payload }, ...(e.fu ? { fu: { ...e.fu } } : {}) });
+  const list = (scopeKey = '') => {
+    const sk = String(scopeKey || '').trim();
+    return (sk ? entries.filter(e => e.scopeKey === sk) : entries).map(clone);
+  };
+  const enqueue = raw => {
+    const norm = normalizeOutboxEntry(raw);
+    if (!norm) return null;
+    const idx = entries.findIndex(e => e.id === norm.id || e.client_msg_id === norm.client_msg_id);
+    if (idx >= 0) entries[idx] = { ...entries[idx], ...norm };
+    else entries = [...entries, norm].slice(-OUTBOX_MAX_ENTRIES);
+    persist();
+    return clone(norm);
+  };
+  const remove = id => {
+    const key = String(id || '').trim();
+    if (!key) return false;
+    const before = entries.length;
+    entries = entries.filter(e => e.id !== key && e.client_msg_id !== key);
+    if (entries.length !== before) { persist(); return true; }
+    return false;
+  };
+  const markError = (id, msg) => {
+    const key = String(id || '').trim();
+    const hit = entries.find(e => e.id === key || e.client_msg_id === key);
+    if (!hit) return null;
+    hit.attempts = (Number(hit.attempts) || 0) + 1;
+    hit.lastError = String(msg || 'Send failed').trim();
+    persist();
+    return clone(hit);
+  };
+  const flush = sendFn => {
+    if (typeof sendFn !== 'function') return Promise.resolve({ sent: 0, attempted: 0, remaining: entries.length, error: '' });
+    if (inFlight) return inFlight;
+    inFlight = (async () => {
+      let sent = 0, attempted = 0, error = '';
+      const ids = entries.map(e => e.id);
+      for (const id of ids) {
+        const cur = entries.find(e => e.id === id);
+        if (!cur) continue;
+        attempted++;
+        try {
+          await sendFn(clone(cur));
+          remove(cur.id);
+          sent++;
+        } catch (err) {
+          error = String(err?.message || err || 'Send failed');
+          if (err && err.drop === true) { remove(cur.id); continue; }
+          markError(cur.id, error);
+          break;
+        }
+      }
+      return { sent, attempted, remaining: entries.length, error };
+    })().finally(() => { inFlight = null; });
+    return inFlight;
+  };
+  return { list, enqueue, remove, markError, flush };
+}
+
+export function hydrateOutboxPrompts(outbox, optimisticPromptsByScope) {
+  if (!outbox || !optimisticPromptsByScope) return;
+  for (const e of outbox.list()) {
+    if (!e.scopeKey) continue;
+    const list = optimisticPromptsByScope.get(e.scopeKey) || [];
+    if (list.some(p => p.client_msg_id === e.client_msg_id)) continue;
+    list.push({ id: `opt:${e.client_msg_id}`, client_msg_id: e.client_msg_id, at: e.at, text: e.text || e.payload?.text || e.payload?.prompt || '', who: 'owner', followup_task_id: e.fu?.id || 0, followup_task_title: e.fu?.title || '', attachments: [], tasks: [], replies: [], trace_summary: { has_trace: false }, _optimistic: true, _offlineQueued: true });
+    optimisticPromptsByScope.set(e.scopeKey, list);
+  }
+}
+
+export function decorateOutboxPromptsHtml(html, entries = [], esc = s => String(s ?? '')) {
+  if (!html || !Array.isArray(entries) || !entries.length) return html;
+  let out = html;
+  for (const entry of entries) {
+    const pid = `opt:${entry?.client_msg_id || ''}`;
+    if (!entry?.client_msg_id || !out.includes(pid)) continue;
+    const escId = esc(entry.id), escPid = pid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const badge = `<span class="v5-tl-offline" role="status"><span>Queued offline — will retry</span><button type="button" class="v5-ghost-link" data-v5-outbox-retry="${escId}">Retry</button><button type="button" class="v5-ghost-link v5-tl-offline-drop" data-v5-outbox-drop="${escId}">Discard</button></span>`;
+    out = out.replace(new RegExp(`(<article class="v5-tl-group[^"]*)"([^>]*data-v5-prompt-id="${escPid}"[^>]*>[\\s\\S]*?)<span class="v5-tl-sending">Sending…<\\/span>`), `$1 is-offline"$2${badge}`);
+  }
+  return out;
+}
+
+export function bindOutboxAutoFlush({ win = globalThis, doc = globalThis.document, onFlush } = {}) {
+  if (typeof onFlush !== 'function') return;
+  win?.addEventListener?.('online', onFlush);
+  win?.addEventListener?.('pageshow', onFlush);
+  win?.addEventListener?.('focus', onFlush);
+  doc?.addEventListener?.('visibilitychange', () => { if (!doc.hidden) onFlush(); });
+}
+
+export async function flushOutboxEntries({ outbox, api, tick, optimisticPromptsByScope, timelineByScope, getScopeKey, onDelivered, onRender } = {}) {
+  if (!outbox || typeof api !== 'function') return { sent: 0, attempted: 0, remaining: 0, error: '' };
+  const res = await outbox.flush(async entry => {
+    const r = await api(entry.endpoint, entry.payload, 'POST', { idempotent: true });
+    const list = optimisticPromptsByScope?.get(entry.scopeKey);
+    if (Array.isArray(list)) {
+      if (getScopeKey?.() === entry.scopeKey) {
+        const op = list.find(p => p.client_msg_id === entry.client_msg_id);
+        if (op) op._offlineQueued = false;
+      } else {
+        const next = list.filter(p => p.client_msg_id !== entry.client_msg_id);
+        if (next.length) optimisticPromptsByScope.set(entry.scopeKey, next);
+        else optimisticPromptsByScope.delete(entry.scopeKey);
+        timelineByScope?.delete?.(entry.scopeKey);
+      }
+    }
+    return r;
+  });
+  if (res.sent > 0) { await tick?.(); await onDelivered?.(res); onRender?.(true); }
+  else if (res.attempted > 0) onRender?.(true);
+  return res;
+}
+
+export function createOutboxController({ storage, api, tick, optimisticPromptsByScope, timelineByScope, getScopeKey, onDelivered, onToast, onRender, win = globalThis, doc = globalThis.document } = {}) {
+  const outbox = createLocalOutbox({ storage });
+  hydrateOutboxPrompts(outbox, optimisticPromptsByScope);
+  const flush = () => flushOutboxEntries({ outbox, api, tick, optimisticPromptsByScope, timelineByScope, getScopeKey, onDelivered, onRender });
+  bindOutboxAutoFlush({ win, doc, onFlush: flush });
+  const enqueuePrompt = (entry, optId = '') => {
+    outbox.enqueue(entry);
+    const op = optId ? (optimisticPromptsByScope.get(entry.scopeKey) || []).find(p => p.id === optId) : null;
+    if (op) op._offlineQueued = true;
+    else if (entry.scopeKey) hydrateOutboxPrompts(outbox, optimisticPromptsByScope);
+    onToast?.({ title: 'Queued offline — will retry', detail: 'Saved locally and will send automatically when reconnected.' });
+  };
+  const discard = (id, dropOpt) => {
+    const rm = outbox.list().find(x => x.id === id);
+    outbox.remove(id);
+    if (rm?.scopeKey) dropOpt?.(rm.scopeKey, `opt:${rm.client_msg_id}`, true);
+  };
+  const onMatched = op => { if (op?._offlineQueued) outbox.remove(op.client_msg_id); };
+  const decorate = (html, scopeKey, esc) => decorateOutboxPromptsHtml(html, outbox.list(scopeKey), esc);
+  return { outbox, list: sk => outbox.list(sk), flush, enqueuePrompt, discard, onMatched, decorate };
+}

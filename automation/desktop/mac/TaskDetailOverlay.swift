@@ -233,10 +233,28 @@ struct CalmRailTaskRowView: View {
     var onToggleRead: (() -> Void)? = nil
     let onOpen: () -> Void
     @State private var hovering = false
+    @State private var actionsOpen = false
+
+    static func restingDisplayLabel(right: String, glyph: TaskStatusGlyph) -> String {
+        let trimmed = right.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return glyph == .running ? "Running" : ""
+    }
+
+    private func copyTitle() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(title, forType: .string)
+    }
 
     var body: some View {
-        let rowH: CGFloat = isChild ? 36 : 42, hPad: CGFloat = isChild ? 10 : 14
-        HStack(spacing: 0) {
+        let rowH: CGFloat = isChild ? 36 : 42
+        let hPad: CGFloat = isChild ? 10 : 14
+        let showHover: Bool = hovering || actionsOpen
+        let restingRight: String = Self.restingDisplayLabel(right: right, glyph: glyph)
+        let isRunningText: Bool = !exception && glyph == .running
+        let hoverBg: Color = Ink.card
+
+        HStack(spacing: 10) {
             Button(action: onOpen) {
                 HStack(spacing: 10) {
                     TaskStatusIcon(glyph)
@@ -246,11 +264,10 @@ struct CalmRailTaskRowView: View {
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.leading, hPad)
-                .padding(.trailing, 8)
                 .frame(maxWidth: .infinity, minHeight: rowH, alignment: .leading)
                 .contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
+
             if followUpCount > 0, let onToggleThread {
                 Button(action: onToggleThread) {
                     HStack(spacing: 4) {
@@ -262,50 +279,97 @@ struct CalmRailTaskRowView: View {
                     .foregroundStyle(Ink.faint)
                     .padding(.horizontal, 6).frame(height: 22)
                     .contentShape(Rectangle())
-                }.buttonStyle(HandPlain()).handCursor().help(threadExpanded ? "Collapse follow-ups" : "Expand follow-ups").padding(.trailing, 6)
+                }.buttonStyle(HandPlain()).handCursor().help(threadExpanded ? "Collapse follow-ups" : "Expand follow-ups")
             }
-            if isDone, let onToggleRead, hovering {
-                Button(action: onToggleRead) {
-                    Text(isUnread ? "Mark read" : "Mark unread")
-                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                        .padding(.horizontal, 8).frame(height: 22)
-                        .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-                        .contentShape(Capsule())
-                }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark as read" : "Mark as unread").padding(.trailing, 6)
-            } else if isDone && isUnread {
-                Circle().fill(Ink.honey).frame(width: 6, height: 6).padding(.trailing, 8).accessibilityHidden(true)
-            }
-            Button(action: onOpen) {
-                HStack(spacing: 8) {
-                    if !duration.isEmpty {
-                        Text(duration).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
-                    }
-                    if !right.isEmpty {
+
+            if !restingRight.isEmpty {
+                Button(action: onOpen) {
+                    Group {
                         if exception {
-                            Text(right).font(Ink.metaFont(.medium)).foregroundStyle(alert ? Ink.alert : Ink.honey)
+                            Text(restingRight)
+                                .font(Ink.metaFont(.medium))
+                                .foregroundStyle(alert ? Ink.alert : Ink.honey)
                                 .padding(.horizontal, 8).frame(height: 22)
-                                .background(alert ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6)).fixedSize()
+                                .background(alert ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6))
                         } else {
-                            Text(right).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
+                            Text(restingRight)
+                                .font(isRunningText ? Ink.metaFont(.medium) : Ink.metaFont.monospacedDigit())
+                                .foregroundStyle(isRunningText ? Ink.honey : Ink.faint)
                         }
                     }
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .frame(minHeight: rowH)
+                    .contentShape(Rectangle())
                 }
-                .padding(.trailing, hPad)
-                .frame(minHeight: rowH)
-                .contentShape(Rectangle())
-            }.buttonStyle(HandPlain()).handCursor()
+                .buttonStyle(HandPlain()).handCursor()
+                .opacity(showHover ? 0 : 1)
+                .allowsHitTesting(!showHover)
+            }
         }
+        .padding(.leading, hPad)
+        .padding(.trailing, hPad)
         .frame(minHeight: rowH)
-        .background(hovering ? Ink.hover.opacity(0.45) : Color.clear, in: RoundedRectangle(cornerRadius: isChild ? 6 : 0))
+        .overlay(alignment: .trailing) {
+            if showHover {
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [hoverBg.opacity(0), hoverBg], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 24, height: rowH)
+                        .allowsHitTesting(false)
+                    HStack(spacing: 4) {
+                        if isDone, let onToggleRead {
+                            Button(action: onToggleRead) {
+                                Text(isUnread ? "Mark read" : "Mark unread")
+                                    .font(Ink.metaFont(.medium))
+                                    .foregroundStyle(Ink.muted)
+                                    .padding(.horizontal, 6).frame(height: 24)
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark as read" : "Mark as unread")
+                        }
+                        Button { actionsOpen.toggle() } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(actionsOpen ? Ink.text : Ink.muted)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(HandPlain()).handCursor().help("More actions")
+                        .popover(isPresented: $actionsOpen, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                DarkPopoverRow(title: "Open task", icon: "arrow.up.right.square") {
+                                    actionsOpen = false
+                                    onOpen()
+                                }
+                                if isDone, let onToggleRead {
+                                    DarkPopoverRow(title: isUnread ? "Mark as read" : "Mark as unread", icon: isUnread ? "checkmark.circle" : "circle.fill") {
+                                        actionsOpen = false
+                                        onToggleRead()
+                                    }
+                                }
+                                DarkPopoverRow(title: "Copy title", icon: "doc.on.doc") {
+                                    actionsOpen = false
+                                    copyTitle()
+                                }
+                            }.padding(6).frame(minWidth: 168).background(Ink.card).preferredColorScheme(.dark)
+                        }
+                    }
+                    .padding(.trailing, hPad)
+                    .frame(height: rowH)
+                    .background(hoverBg)
+                }
+            }
+        }
+        .background(showHover ? hoverBg : Color.clear, in: RoundedRectangle(cornerRadius: isChild ? 6 : 0))
         .onHover { hovering = $0 }
         .help(title)
         .contextMenu {
+            Button { onOpen() } label: { Label("Open task", systemImage: "arrow.up.right.square") }
             if isDone, let onToggleRead {
                 Button { onToggleRead() } label: {
                     Label(isUnread ? "Mark as read" : "Mark as unread", systemImage: isUnread ? "checkmark.circle" : "circle.fill")
                 }
             }
+            Button { copyTitle() } label: { Label("Copy title", systemImage: "doc.on.doc") }
         }
     }
 }

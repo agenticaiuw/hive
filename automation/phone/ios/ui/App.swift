@@ -230,7 +230,18 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
             pairOverlay.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 4), pairOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor), pairOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor), pairOverlay.bottomAnchor.constraint(equalTo: g.bottomAnchor),
         ])
         NotificationCenter.default.addObserver(forName: Link.changed, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
+        for n in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification, UIResponder.keyboardWillShowNotification, UIResponder.keyboardDidShowNotification, UIResponder.keyboardWillHideNotification] {
+            NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.syncWebViewport() }
+        }
         refresh()
+    }
+
+    private func syncWebViewport() {
+        guard isViewLoaded else { return }
+        if web.scrollView.contentOffset != .zero, !web.scrollView.isDragging, !web.scrollView.isDecelerating {
+            web.scrollView.setContentOffset(.zero, animated: false)
+        }
+        web.evaluateJavaScript("window.__hiveSyncViewport?.()", completionHandler: nil)
     }
 
     @objc private func onTapStatus() { promptConnect() }
@@ -483,6 +494,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 #endif
         page = "loaded \(webView.url?.host ?? "the probe's page")"
         pushIOSAppInfo()
+        syncWebViewport()
         Task { @MainActor in
             await LocalSpeechModel.shared.refresh()
             self.pushNativeVoiceState()

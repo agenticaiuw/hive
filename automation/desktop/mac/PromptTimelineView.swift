@@ -117,6 +117,92 @@ struct PromptTimelineItem: Identifiable, Equatable {
 
     private static let inlineImageRe = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)]+)\)"#)
     private static let imgTagRe = try? NSRegularExpression(pattern: #"^\[Image\s+\d+:[^\]]*\]$"#, options: [.caseInsensitive])
+    private static let fileTagRe = try? NSRegularExpression(pattern: #"^\[File:\s*[^\]]+\]$"#, options: [.caseInsensitive])
+
+    static func ownerInlineRaw(text: String, attachments: [PromptTimelineAttachment] = [], followupTaskId: Int = 0, followupTitle: String = "") -> String {
+        var blocks: [String] = []
+        var quoteBuf: [String] = []
+        var proseBuf: [String] = []
+        var seenAtts: Set<String> = []
+        var sawFollowupQuote = false
+        let flushProse = {
+            let s = proseBuf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { blocks.append(s) }
+            proseBuf.removeAll()
+        }
+        let flushQuote = {
+            let s = quoteBuf.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { blocks.append(s) }
+            quoteBuf.removeAll()
+        }
+        let recordAttKey: (String) -> String = { rawPath in
+            let np = PromptTimelineAttachment.normalizePath(rawPath)
+            let leaf = String(np.split(separator: "?", maxSplits: 1).first ?? np[...])
+            let base = (leaf as NSString).lastPathComponent.lowercased()
+            return base.isEmpty ? np.lowercased() : base
+        }
+        var extraMarkdownAtts: [PromptTimelineAttachment] = []
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces), low = t.lowercased()
+            if t.hasPrefix("> ") || t == ">" {
+                flushProse()
+                if low.hasPrefix("> follow up on ") { sawFollowupQuote = true }
+                quoteBuf.append(t)
+                continue
+            }
+            flushQuote()
+            if low.hasPrefix("attachment:") {
+                flushProse()
+                let np = PromptTimelineAttachment.normalizePath(String(t.dropFirst(11)))
+                if !np.isEmpty {
+                    seenAtts.insert(recordAttKey(np))
+                    blocks.append("Attachment: \(np)")
+                }
+                continue
+            }
+            let nsLen = (t as NSString).length
+            let isImgTag = imgTagRe?.firstMatch(in: t, range: NSRange(location: 0, length: nsLen)) != nil
+            let isFileTag = fileTagRe?.firstMatch(in: t, range: NSRange(location: 0, length: nsLen)) != nil
+            if isImgTag || isFileTag {
+                flushProse()
+                blocks.append(t)
+                continue
+            }
+            var cur = line
+            if let re = inlineImageRe {
+                let ns = cur as NSString
+                for m in re.matches(in: cur, range: NSRange(location: 0, length: ns.length)).reversed() {
+                    let alt = ns.substring(with: m.range(at: 1)), url = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                    if url.hasPrefix("/api/files/") || url.contains("/var/lib/hive/files/") || url.contains("/.config/hive/attachments/") || PromptTimelineAttachment.isImagePath(url) {
+                        let np = PromptTimelineAttachment.normalizePath(url)
+                        if !np.isEmpty {
+                            let idx = extraMarkdownAtts.count + 1
+                            let lbl = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let fallbackName = (np as NSString).lastPathComponent
+                            extraMarkdownAtts.append(.init(id: "md:\(idx):\(np)", name: lbl.isEmpty ? fallbackName : lbl, path: np))
+                            cur = (cur as NSString).replacingCharacters(in: m.range, with: "")
+                        }
+                    }
+                }
+            }
+            let trimmedLine = cur.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
+            if trimmedLine.isEmpty { flushProse() } else { proseBuf.append(trimmedLine) }
+        }
+        flushQuote(); flushProse()
+        if followupTaskId > 0 && !followupTitle.isEmpty && !sawFollowupQuote {
+            blocks.insert("> Follow up on “\(followupTitle)”", at: 0)
+        }
+        for att in attachments + extraMarkdownAtts {
+            let np = PromptTimelineAttachment.normalizePath(att.path)
+            guard !np.isEmpty else { continue }
+            if seenAtts.insert(recordAttKey(np)).inserted {
+                blocks.append("Attachment: \(np)")
+            }
+        }
+        return blocks.joined(separator: "\n\n")
+    }
+
     static func cleanContent(_ raw: String, existingAttachments: [PromptTimelineAttachment] = [], extractFollowup: Bool = true) -> (text: String, attachments: [PromptTimelineAttachment], followupTitle: String) {
         var atts: [PromptTimelineAttachment] = [], seen: Set<String> = []
         func addAtt(_ rawPath: String, nameHint: String = "") {
@@ -391,11 +477,20 @@ struct PromptTimelineView: View {
             if let data, data.hasMore, data.nextBeforeAt > 0 {
                 Button { s.fetchPromptTimeline(projectSlug: projectSlug, taskId: taskId, beforeAt: data.nextBeforeAt) } label: {
                     HStack(spacing: 6) { if loading { Spinner() }; Text("Load earlier prompts").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted) }.frame(maxWidth: .infinity).frame(height: 32).contentShape(Rectangle())
-                }.buttonStyle(HandPlain()).handCursor().padding(.bottom, 6)
+                }.buttonStyle(HandPlain()).handCursor().padding(.bottom, 12)
             }
-            if loading && prompts.isEmpty { HStack(spacing: 8) { Spinner(); Text("Loading prompts…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(.vertical, 16) }
-            else if prompts.isEmpty { FlatHairlineList { Text("No prompts in \(projectLabel.isEmpty ? "this session" : projectLabel) yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16) } }
-            else { ForEach(prompts) { promptBlock($0) } }
+            if loading && prompts.isEmpty {
+                HStack(spacing: 8) { Spinner(); Text("Loading prompts…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(.vertical, 16)
+            } else if prompts.isEmpty {
+                FlatHairlineList { Text("No prompts in \(projectLabel.isEmpty ? "this session" : projectLabel) yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16) }
+            } else {
+                ForEach(Array(prompts.enumerated()), id: \.element.id) { idx, p in
+                    if idx > 0 { Hair().opacity(0.75) }
+                    promptBlock(p)
+                        .padding(.top, idx > 0 ? 18 : 4)
+                        .padding(.bottom, 16)
+                }
+            }
             Color.clear.frame(height: 1).id("v5-prompt-timeline-bottom")
         }.onAppear { s.fetchPromptTimeline(projectSlug: projectSlug, taskId: taskId) }.onChange(of: sig) { _, _ in s.fetchPromptTimeline(projectSlug: projectSlug, taskId: taskId, silent: data != nil) }
     }
@@ -404,75 +499,149 @@ struct PromptTimelineView: View {
         if !atts.isEmpty { ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 8) { ForEach(atts) { AttachmentPreview(path: $0.path, compact: true) } } } }
     }
 
-    @ViewBuilder private func promptBlock(_ p: PromptTimelineItem) -> some View {
-        let isLive = !p.isOptimistic && p.tasks.contains { liveTaskMeta($0).glyph == .running }, traceOpen = expandedTraces.contains(p.id)
-        let cleaned = PromptTimelineItem.cleanContent(p.text, existingAttachments: p.attachments), fu = resolveFollowup(for: p, parsedTitle: cleaned.followupTitle)
-        let imgAtts = cleaned.attachments.filter(\.isImage), fileAtts = cleaned.attachments.filter { !$0.isImage }
-        VStack(alignment: .leading, spacing: 0) {
-            Hair()
-            VStack(alignment: .leading, spacing: 10) {
-                if p.isHandoff {
-                    let lbl = !p.senderName.isEmpty ? p.senderName : (!p.senderProject.isEmpty ? p.senderProject : "Lead Agent"), canOpen = !p.senderProject.isEmpty || p.senderTaskId > 0
-                    let openSender: () -> Void = { if !p.senderProject.isEmpty { onOpenProject(p.senderProject) } else if p.senderTaskId > 0 { onOpenAgentTask(p.senderTaskId) } }
-                    HStack(spacing: 6) {
-                        Image(systemName: "envelope").font(.system(size: 11)).foregroundStyle(Ink.link); Text("Message from").font(Ink.metaFont).foregroundStyle(Ink.muted)
-                        Button(lbl, action: openSender).buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(canOpen ? Ink.link : Ink.muted).lineLimit(1).disabled(!canOpen); Spacer(minLength: 6)
-                        if p.at > 0 { Text(relTime(p.at)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
-                    }
+    @ViewBuilder private func promptHeader(_ p: PromptTimelineItem) -> some View {
+        if p.isHandoff {
+            let lbl = !p.senderName.isEmpty ? p.senderName : (!p.senderProject.isEmpty ? p.senderProject : "Lead Agent")
+            let canOpen = !p.senderProject.isEmpty || p.senderTaskId > 0
+            let openSender: () -> Void = { if !p.senderProject.isEmpty { onOpenProject(p.senderProject) } else if p.senderTaskId > 0 { onOpenAgentTask(p.senderTaskId) } }
+            HStack(spacing: 6) {
+                Image(systemName: "envelope").font(.system(size: 11)).foregroundStyle(Ink.link)
+                Text("Message from").font(Ink.metaFont).foregroundStyle(Ink.muted)
+                Button(lbl, action: openSender).buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(canOpen ? Ink.link : Ink.muted).lineLimit(1).disabled(!canOpen)
+                Spacer(minLength: 6)
+                if p.at > 0 { Text(relTime(p.at)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+            }
+        } else {
+            HStack(spacing: 6) {
+                Text("You").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                Spacer()
+                if p.isOptimistic {
+                    HStack(spacing: 5) { Spinner(); Text("Sending…").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                 } else {
-                    HStack(spacing: 6) {
-                        Text("You").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer()
-                        if p.isOptimistic { HStack(spacing: 5) { Spinner(); Text("Sending…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
-                        else { let ts = relTime(p.at); if !ts.isEmpty { Text(ts).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) } }
+                    let ts = relTime(p.at)
+                    if !ts.isEmpty { Text(ts).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func promptDerivedTasks(_ tasks: [PromptTimelineTask]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(tasks) { pt in
+                let m = liveTaskMeta(pt)
+                let live = s.allTasks.first { $0.id == pt.id }
+                let isDone = live.map(CalmRailModel.isTaskDone) ?? (pt.status == "done")
+                let isUnread = live.map(CalmRailModel.isTaskUnreadDone) ?? (isDone && pt.unread)
+                let ttl = CalmRailModel.cleanTitle(pt.title)
+                let isExc = m.glyph == .waiting || m.glyph == .error
+                let rightLbl = !m.badge.isEmpty ? m.badge : m.time
+                CalmRailTaskRowView(
+                    glyph: m.glyph,
+                    title: ttl.isEmpty ? "Untitled task" : ttl,
+                    right: rightLbl,
+                    exception: isExc,
+                    alert: m.isAlert,
+                    dimmed: m.isReadDone,
+                    isDone: isDone,
+                    isUnread: isUnread,
+                    isChild: true,
+                    onToggleRead: (live != nil && isDone) ? {
+                        if isUnread { s.markPanelTaskReadImmediately(live!.id) }
+                        else { s.recordOptimisticUnread(live!.id); s.setTaskReviewed(live!, reviewed: false) }
+                    } : nil,
+                    onOpen: { onOpenTask(pt.id) }
+                )
+            }
+        }
+    }
+
+    @ViewBuilder private func promptReplies(_ p: PromptTimelineItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(p.replies) { rep in
+                let repClean = PromptTimelineItem.cleanContent(rep.text, extractFollowup: false)
+                let rKey = "\(p.id):\(rep.id)"
+                let rOpen = expandedReplies.contains(rKey)
+                let needsClamp = repClean.text.count > 220 || repClean.text.components(separatedBy: "\n").count > 3
+                let ts = relTime(rep.at)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Lead").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint)
+                        Spacer()
+                        if !ts.isEmpty { Text(ts).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
                     }
-                }
-                if fu.id > 0 {
-                    Button { onOpenTask(fu.id) } label: { HStack(spacing: 5) { Image(systemName: "arrow.turn.down.right").font(.system(size: 10.5, weight: .medium)); Text("Follow up on \(fu.title)").font(Ink.metaFont(.medium)).lineLimit(1); Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)) }.foregroundStyle(Ink.link).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor()
-                }
-                if !cleaned.text.isEmpty { Text(cleaned.text).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
-                imageStrip(imgAtts)
-                if !fileAtts.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 8) { ForEach(fileAtts) { att in Button { _ = s.openFileTab(path: att.path, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir) } label: { HStack(spacing: 5) { FileTypeIcon(path: att.path, size: 12); Text(att.name).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1) }.padding(.horizontal, 7).frame(height: 24).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().help(att.path) } } }
-                }
-                if !p.tasks.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(p.tasks.enumerated()), id: \.element.id) { idx, pt in
-                            if idx > 0 { Hair().opacity(0.55) }
-                            let m = liveTaskMeta(pt), ttl = CalmRailModel.cleanTitle(pt.title), isExc = m.glyph == .waiting || m.glyph == .error
-                            Button { onOpenTask(pt.id) } label: {
-                                HStack(spacing: 10) {
-                                    TaskStatusIcon(m.glyph); Text(ttl.isEmpty ? "Untitled task" : ttl).font(Ink.bodyFont(.medium)).foregroundStyle(m.isReadDone ? Ink.muted : Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                    if !m.badge.isEmpty { Text(m.badge).font(Ink.metaFont(.medium)).foregroundStyle(m.isAlert ? Ink.alert : ((isExc || m.glyph == .running) ? Ink.honey : Ink.faint)).padding(.horizontal, isExc ? 8 : 0).frame(height: 20).background(isExc ? (m.isAlert ? Ink.alertBg : Ink.honeyBg) : Color.clear, in: RoundedRectangle(cornerRadius: 5)).fixedSize() }
-                                    if !m.time.isEmpty && m.badge != "Queued" { Text(m.time).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                }.frame(minHeight: 36).contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
+                    if !repClean.text.isEmpty {
+                        Text(Prose.inline(repClean.text)).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(rOpen ? nil : 3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir); return .handled })
+                        if needsClamp {
+                            Button(rOpen ? "Show less" : "Show more") { if rOpen { expandedReplies.remove(rKey) } else { expandedReplies.insert(rKey) } }
+                                .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                         }
                     }
+                    imageStrip(repClean.attachments.filter(\.isImage))
                 }
-                ForEach(p.replies) { rep in
-                    let repClean = PromptTimelineItem.cleanContent(rep.text, extractFollowup: false), rKey = "\(p.id):\(rep.id)", rOpen = expandedReplies.contains(rKey)
-                    let needsClamp = repClean.text.count > 220 || repClean.text.components(separatedBy: "\n").count > 3
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack { Text("Lead").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint); Spacer(); let ts = relTime(rep.at); if !ts.isEmpty { Text(ts).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) } }
-                        if !repClean.text.isEmpty {
-                            Text(Prose.inline(repClean.text)).font(inter(13)).foregroundStyle(Ink.muted).lineLimit(rOpen ? nil : 3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir); return .handled })
-                            if needsClamp {
-                                Button(rOpen ? "Show less" : "Show more") { if rOpen { expandedReplies.remove(rKey) } else { expandedReplies.insert(rKey) } }
-                                    .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
+            }
+        }
+    }
+
+    @ViewBuilder private func promptBlock(_ p: PromptTimelineItem) -> some View {
+        let isLive = !p.isOptimistic && p.tasks.contains { liveTaskMeta($0).glyph == .running }
+        let traceOpen = expandedTraces.contains(p.id)
+        let cleaned = PromptTimelineItem.cleanContent(p.text, existingAttachments: p.attachments)
+        let fu = resolveFollowup(for: p, parsedTitle: cleaned.followupTitle)
+        let imgAtts = cleaned.attachments.filter(\.isImage)
+        let fileAtts = cleaned.attachments.filter { !$0.isImage }
+        let ownerRaw = p.isHandoff ? "" : PromptTimelineItem.ownerInlineRaw(text: p.text, attachments: p.attachments, followupTaskId: fu.id, followupTitle: fu.title)
+
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 6) {
+                promptHeader(p)
+                if p.isHandoff {
+                    if fu.id > 0 {
+                        Button { onOpenTask(fu.id) } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.turn.down.right").font(.system(size: 10.5, weight: .medium))
+                                Text("Follow up on \(fu.title)").font(Ink.metaFont(.medium)).lineLimit(1)
+                                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                            }.foregroundStyle(Ink.link).contentShape(Rectangle())
+                        }.buttonStyle(HandPlain()).handCursor()
+                    }
+                    if !cleaned.text.isEmpty {
+                        Text(cleaned.text).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
+                    imageStrip(imgAtts)
+                    if !fileAtts.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(fileAtts) { att in
+                                    Button { _ = s.openFileTab(path: att.path, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir) } label: {
+                                        HStack(spacing: 5) { FileTypeIcon(path: att.path, size: 12); Text(att.name).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1) }
+                                            .padding(.horizontal, 7).frame(height: 24).background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                                    }.buttonStyle(HandPlain()).handCursor().help(att.path)
+                                }
                             }
                         }
-                        imageStrip(repClean.attachments.filter(\.isImage))
-                    }.padding(.top, 2)
+                    }
+                } else if !ownerRaw.isEmpty {
+                    OwnerInlineMessageView(raw: ownerRaw, taskId: fu.id, onOpenTask: onOpenTask)
                 }
-                if p.traceSummary.hasTrace || isLive {
-                    Button { if traceOpen { expandedTraces.remove(p.id) } else { expandedTraces.insert(p.id); s.fetchPromptTrace(promptId: p.id, projectSlug: projectSlug, taskId: taskId, force: isLive) } } label: {
-                        HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(traceOpen ? 90 : 0)); Text(p.traceSummary.label(isLive: isLive)).font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint); Spacer() }.frame(minHeight: 24).contentShape(Rectangle())
+            }
+            if !p.tasks.isEmpty { promptDerivedTasks(p.tasks) }
+            if !p.replies.isEmpty { promptReplies(p) }
+            if p.traceSummary.hasTrace || isLive {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        if traceOpen { expandedTraces.remove(p.id) }
+                        else { expandedTraces.insert(p.id); s.fetchPromptTrace(promptId: p.id, projectSlug: projectSlug, taskId: taskId, force: isLive) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(traceOpen ? 90 : 0))
+                            Text(p.traceSummary.label(isLive: isLive)).font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint)
+                            Spacer()
+                        }.frame(minHeight: 24).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     if traceOpen { traceBody(p, isLive: isLive) }
                 }
-            }.padding(.vertical, 14)
+            }
         }
     }
 
@@ -487,7 +656,7 @@ struct PromptTimelineView: View {
                 if st.added > 0 { Text("+\(st.added)").font(mono(11)).foregroundStyle(Ink.good).fixedSize() }
                 if st.removed > 0 { Text("-\(st.removed)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
                 if !st.durationText.isEmpty { Text(st.durationText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(st.isRunning ? Ink.honey : Ink.faint).fixedSize() }
-            }.padding(.leading, indented ? 18 : 6).padding(.trailing, 6).frame(minHeight: 30).contentShape(Rectangle())
+            }.padding(.leading, indented ? 18 : 6).padding(.trailing, 6).frame(minHeight: 28).contentShape(Rectangle())
                 .onTapGesture { if openable { _ = s.openFileTab(path: st.filePath, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, inlineDiff: st.diff.isEmpty ? nil : st.diff, preferDiff: st.kind == "edit") } else if st.hasOutput { if outOpen { expandedStepOutputs.remove(outKey) } else { expandedStepOutputs.insert(outKey) } } }.handCursor()
             if outOpen && st.hasOutput {
                 Text(TraceCraftHelpers.renderAnsiTerminalOutput(st.output, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir)).font(mono(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -497,56 +666,70 @@ struct PromptTimelineView: View {
     }
 
     @ViewBuilder private func traceBody(_ p: PromptTimelineItem, isLive: Bool) -> some View {
-        let traceKey = PromptTimelineStore.traceCacheKey(promptId: p.id, projectSlug: projectSlug, taskId: taskId), trace = tl.tracesByPrompt[traceKey], loading = tl.loadingTraces.contains(traceKey)
-        VStack(alignment: .leading, spacing: 10) {
-            if loading && trace == nil { HStack(spacing: 8) { Spinner(); Text("Loading trace…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(.vertical, 4) }
-            else if let trace {
+        let traceKey = PromptTimelineStore.traceCacheKey(promptId: p.id, projectSlug: projectSlug, taskId: taskId)
+        let trace = tl.tracesByPrompt[traceKey]
+        let loading = tl.loadingTraces.contains(traceKey)
+        VStack(alignment: .leading, spacing: 12) {
+            if loading && trace == nil {
+                HStack(spacing: 8) { Spinner(); Text("Loading trace…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(.vertical, 4)
+            } else if let trace {
                 if !trace.thinking.isEmpty {
-                    let open = expandedThinking.contains(p.id), dur = trace.thinkingDurationMs > 0 ? trace.thinkingDurationMs : p.traceSummary.thinkingDurationMs, thinkLabel = TraceCraftHelpers.formatThoughtSummary(durationMs: dur, live: isLive, defaultLabel: "Thinking")
+                    let open = expandedThinking.contains(p.id)
+                    let dur = trace.thinkingDurationMs > 0 ? trace.thinkingDurationMs : p.traceSummary.thinkingDurationMs
+                    let thinkLabel = TraceCraftHelpers.formatThoughtSummary(durationMs: dur, live: isLive, defaultLabel: "Thinking")
                     VStack(alignment: .leading, spacing: 6) {
                         Button { if open { expandedThinking.remove(p.id) } else { expandedThinking.insert(p.id) } } label: {
                             HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0)); Text(thinkLabel).font(Ink.metaFont(.medium).monospacedDigit()); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
                         }.buttonStyle(HandPlain()).handCursor()
                         if open {
-                            Text(trace.thinking.joined(separator: "\n\n")).font(Ink.metaFont).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                .padding(.leading, 12)
+                            Text(trace.thinking.joined(separator: "\n\n")).font(Ink.metaFont).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(.leading, 12)
                         }
                     }
                 }
                 if !trace.steps.isEmpty {
                     let groups = TraceCraftHelpers.groupPromptSteps(trace.steps)
-                    FlatHairlineList {
-                        ForEach(Array(groups.enumerated()), id: \.element.id) { idx, grp in
-                            if idx > 0 { Hair() }
-                            if grp.isSingle, let only = grp.steps.first { traceStepRow(only, promptId: p.id) }
-                            else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(groups) { grp in
+                            if grp.isSingle, let only = grp.steps.first {
+                                traceStepRow(only, promptId: p.id)
+                            } else {
                                 let gKey = "\(p.id):\(grp.id)", gOpen = expandedGroups.contains(gKey)
-                                VStack(alignment: .leading, spacing: 0) {
-                                    Button { if gOpen { expandedGroups.remove(gKey) } else { expandedGroups.insert(gKey) } } label: { HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(gOpen ? 90 : 0)).frame(width: 12); Text(grp.summary).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1); Spacer() }.padding(.horizontal, 6).frame(minHeight: 30).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor()
-                                    if gOpen { ForEach(grp.steps) { st in Hair().opacity(0.45); traceStepRow(st, promptId: p.id, indented: true) } }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Button { if gOpen { expandedGroups.remove(gKey) } else { expandedGroups.insert(gKey) } } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(gOpen ? 90 : 0)).frame(width: 12)
+                                            Text(grp.summary).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                                            Spacer()
+                                        }.padding(.horizontal, 6).frame(minHeight: 28).contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain()).handCursor()
+                                    if gOpen {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            ForEach(grp.steps) { st in traceStepRow(st, promptId: p.id, indented: true) }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 if !trace.subagents.isEmpty {
-                    FlatHairlineList {
-                        ForEach(Array(trace.subagents.enumerated()), id: \.element.id) { idx, sub in
-                            if idx > 0 { Hair() }
-                            Button { _ = s.openSubagentTab(subId: sub.id, title: sub.name.isEmpty ? "Subagent" : sub.name, taskId: taskId ?? sub.taskId, projectSlug: projectSlug) } label: {
-                                HStack(spacing: 10) {
-                                    TaskStatusIcon(sub.isError ? .error : (sub.isOwnerWaiting ? .waiting : (sub.isWorking ? .running : .readDone)))
-                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                    if sub.isWorking || sub.isOwnerWaiting || sub.isError {
-                                        Text(sub.isError ? "Failed" : (sub.isOwnerWaiting ? "Waiting" : "Running")).font(Ink.metaFont(.medium)).foregroundStyle(sub.isError ? Ink.alert : Ink.honey).fixedSize()
-                                    }
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                }.padding(.horizontal, 6).frame(minHeight: 34).contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(trace.subagents) { sub in
+                            let subTitle = sub.name.isEmpty ? "Subagent" : sub.name
+                            let subGlyph: TaskStatusGlyph = sub.isError ? .error : (sub.isOwnerWaiting ? .waiting : (sub.isWorking ? .running : .readDone))
+                            let subRight = sub.isError ? "Failed" : (sub.isOwnerWaiting ? "Waiting" : (sub.isWorking ? "Running" : ""))
+                            CalmRailTaskRowView(
+                                glyph: subGlyph, title: subTitle, right: subRight,
+                                exception: sub.isOwnerWaiting || sub.isError, alert: sub.isError,
+                                dimmed: false, isDone: false, isUnread: false, isChild: true,
+                                onOpen: { _ = s.openSubagentTab(subId: sub.id, title: subTitle, taskId: taskId ?? sub.taskId, projectSlug: projectSlug) }
+                            )
                         }
                     }
                 }
-            } else { Text("No trace details recorded.").font(Ink.metaFont).foregroundStyle(Ink.faint).padding(.vertical, 4) }
-        }.padding(.leading, 8).padding(.top, 4)
+            } else {
+                Text("No trace details recorded.").font(Ink.metaFont).foregroundStyle(Ink.faint).padding(.vertical, 4)
+            }
+        }.padding(.leading, 8).padding(.top, 2)
     }
 }

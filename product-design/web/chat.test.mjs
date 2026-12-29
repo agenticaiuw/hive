@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
-import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController, approvalsHtml } from './panels.js';
+import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, deduplicateOutcomeHistory, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController, approvalsHtml } from './panels.js';
 import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 import './calm-rail-v5-waiting.test.mjs';
 import './calm-rail-v5-shell.test.mjs';
@@ -171,8 +171,8 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('title="Running in Cloud"') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('v5-rt-badge') && !aNat.includes('·') && aExt.includes('title="Running locally"'));
   assert.ok(taskStatusIconHtml({ status: 'working' }).includes('v5-st-spin') && taskStatusIconHtml(state.tasks[4]).includes('v5-st-unread') && taskStatusIconHtml(state.tasks[5]).includes('v5-st-read') && taskStatusIconHtml(state.tasks[0]).includes('v5-st-wait') && taskStatusIconHtml({ status: 'needs', needs_is_error: true }).includes('v5-st-err') && taskStatusIconHtml({ status: 'waiting_on' }).includes('v5-st-dep'));
   assert.ok(aNat.includes('data-v5-task-row="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-st v5-st-unread"') && aNat.includes('class="v5-srow is-read" data-v5-task-row="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-st v5-st-read"'));
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['prompts', 'Prompts'], ['not_started', 'Not started 2'], ['in_progress', 'In progress 3'], ['done', 'Done 5']]);
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['prompts', 'Prompts'], ['not_started', 'Not started 0'], ['in_progress', 'In progress 0'], ['done', 'Done 4']]);
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['prompts', 'Prompts'], ['not_started', 'Not started 2'], ['in_progress', 'In progress 3'], ['done', 'Done 1']]);
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['prompts', 'Prompts'], ['not_started', 'Not started 0'], ['in_progress', 'In progress 0'], ['done', 'Done']]);
   assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 0 }), []);
   assert.equal(effectiveTaskFilter('all', buildTaskFilterTabs({ done: 4 })), 'prompts');
   assert.equal(effectiveTaskFilter('waiting', buildTaskFilterTabs({ done: 4 })), 'prompts');
@@ -1046,8 +1046,15 @@ test('#4614 universal Task Outcome selection and commenting across HTML widgets,
 
   // 2. Diff cards expose data-outcome-el="diff" and hover-only Comment affordance
   const diffHtml = renderDiffOutcomeHtml('diff --git a/app.js b/app.js\n@@ -1 +1 @@\n-old\n+new', esc);
-  assert.ok(diffHtml.includes('class="diff-card" open data-outcome-el="diff" data-outcome-label="app.js"'));
-  assert.ok(diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)'));
+  assert.ok(diffHtml.includes('class="diff-card" open data-outcome-el="diff" data-outcome-label="app.js"') && diffHtml.includes('diff-file-card') && diffHtml.includes('diff-file-head') && diffHtml.includes('data-v5-open-file="app.js"') && diffHtml.includes('Changes') && diffHtml.includes('1 file') && diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)'));
+  const fileIdDup = deduplicateOutcomeHistory([{ id: 601, rev: 1, at: 100, status: 'done', outcome: 'Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R468].', is_current: false }, { id: 0, rev: 2, at: 200, status: 'done', outcome: 'Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R469].', is_current: true }]);
+  assert.ok(fileIdDup.length === 1 && fileIdDup[0].rev === 1 && fileIdDup[0].outcome.includes('18877'));
+  const nearDupHist = [{ id: 701, rev: 1, at: 100, status: 'done', outcome: 'Initial draft summary of completely separate billing migration', outcome_html: '<div>billing</div>', is_current: false }, { id: 702, rev: 2, at: 200, status: 'done', outcome: 'Fixed header alignment and spacing across sidebar prompt rows', is_current: false }, { id: 0, rev: 3, at: 300, status: 'done', outcome: 'Fixed the header alignment and spacing cleanly across all sidebar prompt rows', is_current: true }];
+  const nearDedup = deduplicateOutcomeHistory(nearDupHist), resolvedNear = resolveOutcomeRevisionView({ outcome_history: nearDupHist });
+  assert.deepEqual([nearDedup.map(r => r.rev), nearDedup.map(r => r.id), resolvedNear.history.length], [[1, 2], [701, 0], 2]);
+  assert.equal(deduplicateOutcomeHistory([{ id: 801, rev: 1, status: 'done', outcome: 'Same summary', outcome_diff: 'diff --git a/x.js b/x.js\n@@ -1 +1 @@\n-a\n+b' }, { id: 0, rev: 2, status: 'done', outcome: 'Same summary', outcome_diff: 'diff --git a/x.js b/x.js\n@@ -1 +1 @@\n-b\n+c', is_current: true }]).length, 2);
+  const multiHtml = renderDiffOutcomeHtml('diff --git a/a.swift b/a.swift\n@@ -1 +1,2 @@\n-oldA\n+newA1\n+newA2\ndiff --git a/b.py b/b.py\n@@ -1,2 +1 @@\n-oldB1\n-oldB2\n+newB\ndiff --git a/c.ts b/c.ts\n@@ -1 +1 @@\n-oldC\n+newC\ndiff --git a/d.rs b/d.rs\n@@ -1 +1 @@\n-oldD\n+newD', esc);
+  assert.ok(multiHtml.includes('diff-sum-bar') && multiHtml.includes('4 files') && multiHtml.includes('+5') && multiHtml.includes('-5') && multiHtml.includes('data-v5-open-file="a.swift"') && multiHtml.includes('data-v5-open-file="d.rs"') && multiHtml.includes('class="diff-card" open data-outcome-el="diff" data-outcome-label="b.py"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="c.ts"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="d.rs"'));
 
   // 3. Task Outcome wraps outcome_html iframe with widget comment affordance and renders quiet Select toggle
   const wsHtml = taskOutcomeWorkspaceHtml({
@@ -1059,31 +1066,15 @@ test('#4614 universal Task Outcome selection and commenting across HTML widgets,
   assert.ok(wsHtml.includes('class="outcome-frame-wrap" data-outcome-el="widget"') && wsHtml.includes('class="outcome-frame"'));
 
   // 4. Lightbox Comment button invokes onComment with active image item and closes dialog
-  const mkEl = () => {
-    const ls = {};
-    return {
-      open: false, hidden: false, src: '', alt: '', textContent: '', style: {}, naturalWidth: 0, naturalHeight: 0, offsetWidth: 0, offsetHeight: 0, complete: false,
-      classList: { toggle() {}, remove() {} },
-      addEventListener(t, fn) { (ls[t] ||= []).push(fn); },
-      dispatch(t, e = {}) { for (const fn of ls[t] || []) fn({ preventDefault() {}, stopPropagation() {}, target: { closest: () => null }, ...e }); },
-      showModal() { this.open = true; },
-      close() { this.open = false; this.dispatch('close'); },
-    };
-  };
-  const oldDoc = globalThis.document;
-  globalThis.document = { addEventListener() {} };
+  const mkEl = () => { const ls = {}; return { open: false, hidden: false, src: '', alt: '', textContent: '', style: {}, naturalWidth: 0, naturalHeight: 0, offsetWidth: 0, offsetHeight: 0, complete: false, classList: { toggle() {}, remove() {} }, addEventListener(t, fn) { (ls[t] ||= []).push(fn); }, dispatch(t, e = {}) { for (const fn of ls[t] || []) fn({ preventDefault() {}, stopPropagation() {}, target: { closest: () => null }, ...e }); }, showModal() { this.open = true; }, close() { this.open = false; this.dispatch('close'); } }; };
+  const oldDoc = globalThis.document; globalThis.document = { addEventListener() {} };
   try {
-    const dlg = mkEl(), stage = mkEl(), img = mkEl(), commentBtn = mkEl();
-    let commented = null;
+    const dlg = mkEl(), stage = mkEl(), img = mkEl(), commentBtn = mkEl(); let commented = null;
     const lb = createImageLightboxController({ dlg, stage, img, commentBtn, onComment: item => { commented = item; } });
     lb.open('/api/files/123-diagram.png', 'System diagram', [{ src: '/api/files/123-diagram.png', title: 'System diagram' }], 0);
-    assert.equal(dlg.open, true);
-    commentBtn.dispatch('click');
-    assert.equal(dlg.open, false);
+    assert.equal(dlg.open, true); commentBtn.dispatch('click'); assert.equal(dlg.open, false);
     assert.deepEqual(commented, { src: '/api/files/123-diagram.png', title: 'System diagram' });
-  } finally {
-    globalThis.document = oldDoc;
-  }
+  } finally { globalThis.document = oldDoc; }
 
   // 5. Image and structured element formatting into composer chips & prompts
   assert.equal(formatPickedElementChip({ kind: 'image', label: 'Hero screenshot' }), 'Image: Hero screenshot');
@@ -1095,5 +1086,12 @@ test('#4614 universal Task Outcome selection and commenting across HTML widgets,
   assert.ok(kitSrc.includes("send('selection',") && kitSrc.includes("send('quote',") && kitSrc.includes('hive:clearSelection') && kitSrc.includes('user-select:text'));
   const idxSrc = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
   assert.ok(idxSrc.includes("document.querySelectorAll('iframe.outcome-frame, #dash')") && idxSrc.includes("type === 'selection'") && idxSrc.includes('id="lb-comment"') && idxSrc.includes('toggleOutcomeSelect') && idxSrc.includes('#v5-root .task-ws'));
+});
+
+test('renderRichOutcomeHtml renders single-asterisk *italic* safely alongside **bold**', () => {
+  const html = renderRichOutcomeHtml('Use **bold** and *italic* or *two words*, skip foo*bar*baz and 2 * 3 * 4 and lone *star.', esc);
+  assert.ok(html.includes('<strong>bold</strong>'), 'double-asterisk bold must render as <strong>');
+  assert.ok(html.includes('<em>italic</em>') && html.includes('<em>two words</em>'), 'single-asterisk italic must render as <em>');
+  assert.ok(html.includes('foo*bar*baz') && html.includes('2 * 3 * 4') && html.includes('lone *star.'), 'mid-word, spaced, and unmatched asterisks must not become <em>');
 });
 

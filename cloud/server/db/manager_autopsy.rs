@@ -23,7 +23,16 @@ pub fn resolve_timing(row: &Value, dur: TaskDuration, now_ms: i64) -> (i64, i64,
     let raw_t = if ph > 0 && now_ms > ph && !(ph < 1_000_000_000_000 && now_ms >= 1_000_000_000_000) { now_ms - ph } else { 0 };
     let tail = if dur.started_at > 0 { raw_t.min((dur.wall_ms - ca - cw).max(0)) } else { raw_t };
     let (da, dw) = (ca + if st == "working" { tail } else { 0 }, cw + if matches!(st.as_str(), "needs" | "waiting_on") { tail } else { 0 });
-    let (a, w) = if (ca > 0 || cw > 0) && dw >= dur.human_wait_ms { (da, dw) } else if dur.started_at > 0 { (dur.active_ms, dur.human_wait_ms) } else { (da, dw) };
+    let prefer_dur = st == "done" && dur.started_at > 0 && dur.active_ms > ca && (ca == 0 || (ca < 30_000 && dur.active_ms >= ca * 2));
+    let (a, w) = if prefer_dur {
+        if cw > dur.human_wait_ms { ((dur.wall_ms - cw).max(ca), cw) } else { (dur.active_ms, dur.human_wait_ms) }
+    } else if (ca > 0 || cw > 0) && dw >= dur.human_wait_ms {
+        (da, dw)
+    } else if dur.started_at > 0 {
+        (dur.active_ms, dur.human_wait_ms)
+    } else {
+        (da, dw)
+    };
     (a.max(0), w.max(0), paused)
 }
 fn apply_timing(t: &mut Value, a: i64, w: i64, p: bool) { t["active_ms"] = json!(a); t["human_wait_ms"] = json!(w); t["active_mins"] = json!(rnd(a as f64 / 60_000.0, 100.0)); t["human_wait_mins"] = json!(rnd(w as f64 / 60_000.0, 100.0)); t["timing_paused"] = json!(p); }
@@ -222,5 +231,23 @@ mod tests {
         assert_eq!((queue_autopsy_decisions(&hive).0, queue_autopsy_decisions(&hive).0), (1, 0));
         let decs = manager::open_decisions(&hive, "");
         assert!(decs.len() == 1 && s(&decs[0]["title"]).starts_with("Recurring overruns") && s(&decs[0]["data"]["dedup_key"]).starts_with("overrun_pattern:"));
+    }
+
+    #[test]
+    fn resolve_timing_prefers_elapsed_duration_over_frozen_subsecond_ca_on_done_tasks() {
+        let ts = now();
+        let dur = TaskDuration { started_at: ts - 180_000, ended_at: ts, wall_ms: 180_000, human_wait_ms: 0, active_ms: 180_000, in_human_wait: false };
+        // Frozen 990ms active_ms from prior demotion -> done recovers 180_000ms.
+        let r_subsec = json!({"status": "done", "active_ms": 990, "human_wait_ms": 0, "phase_changed_at": ts});
+        assert_eq!(resolve_timing(&r_subsec, dur, ts), (180_000, 0, false));
+        // Frozen 0ms active_ms -> done recovers 180_000ms.
+        let r_zero = json!({"status": "done", "active_ms": 0, "human_wait_ms": 0, "phase_changed_at": ts});
+        assert_eq!(resolve_timing(&r_zero, dur, ts), (180_000, 0, false));
+        // Non-done demoted open task keeps frozen active_ms unchanged.
+        let r_open = json!({"status": "open", "active_ms": 990, "human_wait_ms": 0, "phase_changed_at": ts});
+        assert_eq!(resolve_timing(&r_open, dur, ts), (990, 0, false));
+        // Done task with genuine >=30s active_ms and explicit human wait keeps stored active_ms.
+        let r_real = json!({"status": "done", "active_ms": 60_000, "human_wait_ms": 120_000, "phase_changed_at": ts});
+        assert_eq!(resolve_timing(&r_real, dur, ts), (60_000, 120_000, false));
     }
 }

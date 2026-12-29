@@ -614,32 +614,31 @@ export function approvalPrimaryAction(a) {
 }
 export const shouldAutoMarkReadOnLeave = (task, keptUnreadSet) => !!(task && isPanelTaskUnread(task)) && !(keptUnreadSet && keptUnreadSet.has(Number(task.id)));
 
-export function renderDiffOutcomeHtml(raw, esc) {
-  const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
+const diffLangSvg = p => { const c = ({ py: '#3776ab', rs: '#de6b35', swift: '#f05138', ts: '#3178c6', tsx: '#3178c6', js: '#d97706', jsx: '#d97706', mjs: '#d97706', css: '#264de4', html: '#e34f26', go: '#00add8', rb: '#cc342d', svelte: '#ff3e00', sh: '#4ade80', md: '#60a5fa', json: '#7dd3fc' })[(String(p || '').split('/').pop().split('.').pop() || '').toLowerCase()] || 'currentColor'; return `<svg class="diff-f-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="${c}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5z"/><path d="M9.5 1.5V5H13"/></svg>`; };
+const DIFF_CHEV_SVG = `<svg class="diff-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
+export function renderDiffOutcomeHtml(raw, esc, { iconFn } = {}) {
+  const txt = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').replace(/\n$/, '');
+  if (!txt.trim()) return '';
   const files = [];
-  let cur = { path: 'Changes', lines: [] };
-  const push = () => { if (cur.lines.length) files.push(cur); };
-  for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
-      push();
-      const parts = line.split(' b/');
-      cur = { path: parts.length > 1 ? parts[1] : line.slice(11), lines: [line] };
-      continue;
-    }
-    if (!cur.lines.length && line.startsWith('+++ b/')) cur.path = line.slice(6);
-    else if (!cur.lines.length && line.startsWith('+++ ')) cur.path = line.slice(4);
+  let cur = { path: 'Changes', fb: '', lines: [] };
+  const push = () => { if (cur.lines.length) files.push({ path: (cur.path === 'Changes' && cur.fb) ? cur.fb : cur.path, lines: cur.lines }); };
+  for (const line of txt.split('\n')) {
+    if (line.startsWith('diff --git ')) { push(); const p = line.split(' b/'); cur = { path: p.length > 1 ? p[1] : line.slice(11), fb: '', lines: [line] }; continue; }
+    if (cur.path === 'Changes') { if (line.startsWith('+++ b/')) cur.path = line.slice(6).trim() || cur.path; else if (line.startsWith('+++ ') && line.slice(4).trim() !== '/dev/null') cur.path = line.slice(4).trim() || cur.path; else if (line.startsWith('--- a/')) cur.fb = line.slice(6).trim(); }
     cur.lines.push(line);
   }
   push();
-  return files.map(f => {
-    const add = f.lines.filter(l => l.startsWith('+') && !l.startsWith('+++')).length;
-    const del = f.lines.filter(l => l.startsWith('-') && !l.startsWith('---')).length;
-    const rows = f.lines.map(l => {
-      const cls = l.startsWith('+') && !l.startsWith('+++') ? 'diff-add' : (l.startsWith('-') && !l.startsWith('---') ? 'diff-del' : (l.startsWith('@@') ? 'diff-hunk' : 'diff-ctx'));
-      return `<div class="${cls}">${esc(l || ' ')}</div>`;
-    }).join('');
-    return `<details class="diff-card" open data-outcome-el="diff" data-outcome-label="${esc(f.path)}"><summary><span class="diff-path">${esc(f.path)}</span><span class="diff-stat">${add ? `<b class="add">+${add}</b>` : ''}${del ? `<b class="del">-${del}</b>` : ''}</span><button type="button" class="el-comment-btn diff-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Comment on diff" aria-label="Comment on diff">Comment</button></summary><div class="diff-body">${rows}</div></details>`;
+  let tAdd = 0, tDel = 0, tLines = 0;
+  const stats = files.map(f => { const add = f.lines.filter(l => l.startsWith('+') && !l.startsWith('+++')).length, del = f.lines.filter(l => l.startsWith('-') && !l.startsWith('---')).length; tAdd += add; tDel += del; tLines += f.lines.length; return { add, del }; });
+  const expAll = files.length <= 3 && tLines <= 120;
+  const sumBar = `<div class="diff-sum-bar"><span class="diff-sum-l"><span class="diff-sum-title">Changes</span><span class="diff-sum-files">${files.length} ${files.length === 1 ? 'file' : 'files'}</span></span><span class="diff-stat">${tAdd ? `<b class="add">+${tAdd}</b>` : ''}${tDel ? `<b class="del">-${tDel}</b>` : ''}</span></div>`;
+  const cards = files.map((f, i) => {
+    const { add, del } = stats[i], openAttr = (expAll || i < 2) ? ' open' : '', ico = iconFn ? iconFn(f.path) : diffLangSvg(f.path);
+    const pathEl = f.path !== 'Changes' ? `<button type="button" class="diff-path diff-path-btn" data-v5-open-file="${esc(f.path)}" data-v5-keep-overlay="1" onclick="event.preventDefault()" title="${esc(`Open ${f.path}`)}">${esc(f.path)}</button>` : `<span class="diff-path">Changes</span>`;
+    const rows = f.lines.map(l => `<div class="${l.startsWith('+') && !l.startsWith('+++') ? 'diff-add' : (l.startsWith('-') && !l.startsWith('---') ? 'diff-del' : (l.startsWith('@@') ? 'diff-hunk' : 'diff-ctx'))}">${esc(l || ' ')}</div>`).join('');
+    return `<div class="diff-file-card"><details class="diff-card"${openAttr} data-outcome-el="diff" data-outcome-label="${esc(f.path)}"><summary class="diff-file-head">${DIFF_CHEV_SVG}<span class="diff-f-ico-wrap">${ico}</span>${pathEl}<span class="diff-stat">${add ? `<b class="add">+${add}</b>` : ''}${del ? `<b class="del">-${del}</b>` : ''}</span><button type="button" class="el-comment-btn diff-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Comment on diff" aria-label="Comment on diff">Comment</button></summary><div class="diff-body">${rows}</div></details></div>`;
   }).join('');
+  return `<div class="diff-wrap">${sumBar}${cards}</div>`;
 }
 
 const OUTCOME_IMG_EXT = /\.(?:png|jpe?g|webp|gif|svg)$/i;
@@ -999,7 +998,7 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
       masked = maskInlineMath(masked, mathSpans, esc);
     }
     let out = esc(masked);
-    out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>').replace(/(?<![\w*])\*(?!\s|\*)([^*]+?)(?<!\s|\*)\*(?![\w*])/g, '<em>$1</em>');
     out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/|\/(?:var|Users|opt|home|tmp)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, bang, rawLbl, href) => {
       const lbl = expandCodePlain(rawLbl), f = decodeHiveFileHref(href);
       const plain = lbl.replace(/<[^>]+>/g, '').trim();

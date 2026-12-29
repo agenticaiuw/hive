@@ -450,7 +450,7 @@ function checkEvalSuiteInvariants() {
 export function checkVisualClutterInvariants() {
   return [
     [['product-design/web/calm-rail-v5-right-panel.js', 'product-design/web/calm-rail-v5.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
-    [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-reply-form/, 'forbidden Reply to subagent composer'],
+    [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-actions/, 'forbidden legacy Reply to subagent composer'],
     [['product-design/web/calm-rail-v5-timeline.js', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
   ].flatMap(([rels, rx, msg]) => rels.filter(r => rx.test(readRel(r))).map(r => `[hive.visual-clutter] ${r}: ${msg}`));
 }

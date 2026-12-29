@@ -894,6 +894,17 @@ impl Hive {
                             continue;
                         }
                     }
+                    if replaces_id == 0 && assignee == "agent" {
+                        if let Some(dup_id) = self.coalesce_near_duplicate_active_task(&parent_proj, agent, assignee, &title, &quote) {
+                            if dup_id > 0 && dup_id != task && !batch_ids.contains(&dup_id) {
+                                if let Some(dup) = self.db.get("select * from tasks where id=?", args!(dup_id)) {
+                                    batch_ids.push(dup_id);
+                                    created.push(json!({"id": dup_id, "title": s(&dup["title"]), "status": s(&dup["status"]), "assignee": s(&dup["assignee"]), "deduplicated": true}));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let raw_est = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
                     let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { crate::db::timing_analytics::default_estimate_mins(self, &parent_proj) };
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);

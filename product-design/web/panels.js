@@ -14,18 +14,23 @@ export function formatHonestTiming(task, det, now = Date.now(), { delegatedWorki
   const paused = !delegatedWorking && Boolean(src.timing_paused || st === 'needs' || st === 'waiting_on');
   const sAt = Number(det?.started_at || task?.started_at || 0), cAt = Number(det?.completed_at || task?.completed_at || 0);
   const actMs = rawActMs != null && rawActMs > 0 ? rawActMs : (st === 'done' && sAt > 0 && cAt >= sAt ? cAt - sAt : (st === 'working' && sAt > 0 && !paused ? Math.max(0, now - sAt) : 0));
+  const meaningfulActMs = actMs >= 5000 ? actMs : 0;
   let activeText = '';
-  if (!paused && wait < 1 && (est > 0 || actMs > 0)) {
+  if (st === 'done') {
+    if (meaningfulActMs > 0 && !paused && wait < 1) return { activeText: `Took ${fmtDurMs(meaningfulActMs)}`, waitText: '', paused: false };
+    return { activeText: meaningfulActMs > 0 ? `${fmtMins(meaningfulActMs / 60000)} active` : '', waitText: wait >= 1 ? `${fmtMins(wait)} wait excluded` : '', paused };
+  }
+  if (!paused && wait < 1 && (est > 0 || meaningfulActMs > 0)) {
     const parts = [];
     if (est > 0) parts.push(`Est ${fmtMins(est)}`);
-    if (actMs > 0) parts.push(`${st === 'done' ? 'Took' : 'Elapsed'} ${fmtDurMs(actMs)}`);
+    if (meaningfulActMs > 0) parts.push(`Elapsed ${fmtDurMs(meaningfulActMs)}`);
     return { activeText: parts.join(' / '), waitText: '', paused: false };
   }
-  if (actMs > 0) activeText = `${fmtMins(actMs / 60000)} active`;
+  if (meaningfulActMs > 0) activeText = `${fmtMins(meaningfulActMs / 60000)} active`;
   else if (est > 0) activeText = `Est ${fmtMins(est)}`;
   const waitText = paused && st === 'needs' ? (wait >= 1 ? `waiting on you (${fmtMins(wait)})` : 'waiting on you')
     : paused && st === 'waiting_on' ? 'waiting'
-    : (st === 'working' ? 'running now' : (wait >= 1 && st === 'done' ? `${fmtMins(wait)} wait excluded` : ''));
+    : (st === 'working' ? 'running now' : '');
   return { activeText, waitText, paused };
 }
 
@@ -280,11 +285,38 @@ export function appsPageHtml({ state, appsTab, market, marketQuery, ruleTab, sco
 
 export const parseDependsOn = parseTaskDependsOnIds;
 
+const normOutcomeDup = s => String(s || '').toLowerCase().replace(/\[(?:r|m)\d+\]/gi, ' ').replace(/\/api\/files\/\d+[^\s)\]"']*/g, ' /api/files/file ').replace(/\b[0-9a-f]{7,40}\b/g, ' sha ').replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+const tokOutcomeDup = n => new Set(n.split(' ').filter(w => w.length >= 3));
+const isRedundantOutcomeRev = (oldR, newR) => {
+  const oh = String(oldR?.outcome_html || '').trim(), nh = String(newR?.outcome_html || '').trim();
+  if (oh && oh !== nh) return false;
+  const od = String(oldR?.outcome_diff || '').trim(), nd = String(newR?.outcome_diff || '').trim();
+  if (od && od !== nd) return false;
+  if (String(oldR?.status || '').toLowerCase() === 'needs') {
+    const on = normOutcomeDup(oldR?.need), nn = normOutcomeDup(newR?.need), nOut = normOutcomeDup(newR?.outcome);
+    if (on && !nn.includes(on) && !nOut.includes(on)) return false;
+  }
+  const oNorm = normOutcomeDup(oldR?.outcome), nNorm = normOutcomeDup(newR?.outcome);
+  if (!oNorm || oNorm === nNorm) return true;
+  const oTok = tokOutcomeDup(oNorm), nTok = tokOutcomeDup(nNorm);
+  if (!oTok.size || !nTok.size) return false;
+  let inter = 0; for (const w of oTok) if (nTok.has(w)) inter++;
+  const union = oTok.size + nTok.size - inter, jac = union ? inter / union : 0, ov = inter / oTok.size;
+  return (jac >= 0.48 && ov >= 0.60) || ov >= 0.85;
+};
+export function deduplicateOutcomeHistory(history) {
+  const src = Array.isArray(history) ? history : [];
+  if (src.length <= 1) return src.map((r, i) => ({ ...r, rev: i + 1 }));
+  const kept = [];
+  for (let i = src.length - 1; i >= 0; i--) { if (i < src.length - 1 && kept.some(k => isRedundantOutcomeRev(src[i], k))) continue; kept.push(src[i]); }
+  return kept.reverse().map((r, i) => ({ ...r, rev: i + 1 }));
+}
+
 export function resolveOutcomeRevisionView(detail, viewState = null) {
-  const history = (Array.isArray(detail?.outcome_history) ? detail.outcome_history : []).map((r, i) => {
+  const history = deduplicateOutcomeHistory((Array.isArray(detail?.outcome_history) ? detail.outcome_history : []).map((r, i) => {
     const id = Number(r?.id || 0);
     return { id, rev: Number(r?.rev || 0) || (i + 1), at: Number(r?.at || 0), status: String(r?.status || ''), why: String(r?.why || ''), need: String(r?.need || ''), outcome: String(r?.outcome || ''), outcome_html: String(r?.outcome_html || ''), outcome_diff: String(r?.outcome_diff || ''), is_current: r?.is_current != null ? Boolean(r.is_current) : id === 0 };
-  });
+  }));
   if (!history.length) return { history: [], displayed: null, latest: null, selectedRev: null, showAll: false, hasNewer: false };
   const latest = history[history.length - 1];
   if (viewState?.showAll) return { history, displayed: latest, latest, selectedRev: null, showAll: true, hasNewer: false };
@@ -296,7 +328,7 @@ export function syncViewedOutcomeRev(viewedMap, taskId, detail, itemUpdated = 0)
   const num = Number(taskId) || 0;
   if (!num || !viewedMap) return null;
   if (viewedMap.has(num)) return viewedMap.get(num);
-  const hist = Array.isArray(detail?.outcome_history) ? detail.outcome_history : [], du = Number(detail?.updated || 0), iu = Number(itemUpdated || 0);
+  const hist = deduplicateOutcomeHistory(Array.isArray(detail?.outcome_history) ? detail.outcome_history : []), du = Number(detail?.updated || 0), iu = Number(itemUpdated || 0);
   if (!hist.length || (iu > 0 && du > 0 && du < iu)) return null;
   const latest = hist[hist.length - 1];
   if (hist.length <= 1 && ![latest?.outcome, latest?.outcome_html, latest?.outcome_diff, latest?.why, latest?.need].some(v => String(v || '').trim())) return null;
@@ -373,7 +405,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   // Quiet collapsed footer for genuine behavioral deltas only — zero inline row buttons (R332), zero unexpandable ellipses (R323).
   const recalled = (Array.isArray(det?.recalled) ? det.recalled : []).filter(r => r.source === 'influence');
   const recalledHtml = recalled.length
-    ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span><small style="margin-left:auto;color:var(--faint)">Review</small></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:var(--t-meta);color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
+    ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:var(--t-meta);color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
     : '';
   const rawSteps = Array.isArray(det?.steps) ? det.steps : [], isSubWork = s => /^(working|running|active|in_progress|inprogress)$/i.test(String(s || '')), isGenSub = s => /^(|completed|inprogress|in_progress|running|working|done|pending|closed|stopped)$/i.test(String(s || '').trim()), normSP = s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 64), isTmpId = id => /^(toolu_|call_|sub-)/.test(String(id || ''));
   const steps = [], subIdx = new Map(), foldedSubs = [];
@@ -409,7 +441,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     const subRef = e.subId || e.id || e.name;
     const subMeta = [e.model, e.effort].filter(Boolean).join(', ');
     const whenTxt = e.at ? String(ago(now, e.at) || '').trim() : '';
-    return `<div class="sub-live-card" data-v5-sub-card="${esc(subRef)}" style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin" aria-hidden="true"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:var(--t-body);font-weight:500">${esc(e.name)}</strong><span class="v5-meta" style="color:var(--honey)">In progress</span>${subMeta ? `<span class="v5-meta">${esc(subMeta)}</span>` : ''}${whenTxt ? `<span class="v5-meta">${esc(whenTxt)}</span>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div>${subRef ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-open-sub="${esc(subRef)}" style="flex:none">Inspect</button>` : ''}</div>`;
+    return `<div class="sub-live-card" data-v5-sub-card="${esc(subRef)}"${subRef ? ` data-v5-open-sub="${esc(subRef)}"` : ''} style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin" aria-hidden="true"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:var(--t-body);font-weight:500">${esc(e.name)}</strong>${subMeta ? `<span class="v5-meta">${esc(subMeta)}</span>` : ''}${whenTxt ? `<span class="v5-meta">${esc(whenTxt)}</span>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div></div>`;
   }).join('');
   const stepFilePath = (st, info) => {
     if (!st) return '';
@@ -444,7 +476,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
   const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc, mdOpts)}</div>` : '';
   const frameSec = (h, r, ttl) => h ? `<div class="outcome-frame-wrap" data-outcome-el="widget" data-outcome-label="${esc(ttl || 'HTML widget')}"><iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="autoplay; fullscreen" allowfullscreen src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe><button type="button" class="el-comment-btn" data-comment-el="1" onclick="event.stopPropagation();commentOutcomeElement(this)" title="Comment on this widget" aria-label="Comment on this widget">Comment</button></div>` : '';
-  const diffSec = d => d ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(d, esc)}</div>` : '';
+  const diffSec = d => d ? `<div class="diff-sec">${renderDiffOutcomeHtml(d, esc, { iconFn: fileTypeIconSvg })}</div>` : '';
   const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
   const earlierRevs = revState.history.filter(r => r.rev < (revState.displayed?.rev || 0));
   const earlierRevsHtml = earlierRevs.length
@@ -460,7 +492,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
         : ''));
   const hasChoiceSel = Boolean(ownInlineDec && Number.isInteger(selectedOptionIndex) && ownInlineDec.clarify?.options?.[selectedOptionIndex]);
   const jumpDecisionHtml = srClarify ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('structured-review')?.scrollIntoView({behavior:'smooth',block:'center'})">↓ Review fields</button>` : (ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '');
-  const loadNote = (loading && stale) ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
+  const skelHtml = '<div class="task-ws-skel" aria-busy="true" aria-label="Loading outcome"><div class="task-ws-skel-line w85"></div><div class="task-ws-skel-line w100"></div><div class="task-ws-skel-line w70"></div><div class="task-ws-skel-line w92"></div></div>';
+  const showSkel = Boolean(loading && stale);
+  const loadNote = showSkel ? skelHtml
     : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
       : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : (inspected.status === 'waiting_on' && blockingDeps.length ? '' : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Up next — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`))) : '');
   const timing = formatHonestTiming(inspected, det, now || Date.now(), { delegatedWorking: isDelegatedWorking });
@@ -473,18 +507,24 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     timingTxt ? `<span>${esc(timingTxt)}</span>` : '',
     agoTxt ? `<span>${esc(agoTxt)}</span>` : '',
   ].filter(Boolean).join('');
-  const metaRight = `<span class="task-ws-meta-r">${jumpDecisionHtml}`
-    + `<button type="button" class="task-ws-ghost" data-outcome-select-toggle="1" onclick="toggleOutcomeSelect()" title="Select any image, chart, widget, or element to comment on (or ⌥Click any element)">Select</button>`
-    + `<button type="button" class="task-ws-ghost${ttsSpeaking ? ' is-stop' : ''}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${ttsSpeaking ? '■ Stop' : 'Listen'}</button>`
-    + ((isDone || isNeeds)
-      ? `<button type="button" class="task-ws-ghost${kept && unread ? ' is-on' : ''}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
-      : `<button type="button" class="task-ws-ghost" onclick="markDone(this,${inspected.id})">Mark done</button>`)
-    + `</span>`;
-  const bodyHtml = `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${bodyText ? renderRichOutcomeHtml(bodyText, esc, mdOpts) : ''}${loadNote}${diffSec(fullDiff)}`;
+  const listenIco = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+  const listenLbl = ttsSpeaking ? 'Stop' : 'Listen', statusActLbl = (isDone || isNeeds) ? keepLbl : 'Mark done';
+  const statusActAttr = (isDone || isNeeds) ? `onclick="toggleKeepUnreadTask(${inspected.id})"` : `onclick="markDone(this,${inspected.id})"`;
+  const inlineActs = `<button type="button" class="task-ws-ghost" data-outcome-select-toggle="1" onclick="toggleOutcomeSelect()" title="Select any image, chart, widget, or element to comment on (or ⌥Click any element)">Select</button>`
+    + `<button type="button" class="task-ws-ghost${ttsSpeaking ? ' is-stop' : ''}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${listenIco}<span>${listenLbl}</span></button>`
+    + `<button type="button" class="task-ws-ghost${(isDone || isNeeds) && kept && unread ? ' is-on' : ''}" ${statusActAttr}>${statusActLbl}</button>`;
+  const menuActs = `<button type="button" data-outcome-select-toggle="1" onclick="toggleOutcomeSelect();this.closest('details').open=false">Select element</button>`
+    + `<button type="button" onclick="speakTaskOutcome(${inspected.id});this.closest('details').open=false">${listenLbl}</button>`
+    + `<button type="button" onclick="${(isDone || isNeeds) ? `toggleKeepUnreadTask(${inspected.id})` : `markDone(this,${inspected.id})`};this.closest('details').open=false">${statusActLbl}</button>`;
+  const headActs = `<div class="task-ws-acts"><span class="task-ws-acts-inline">${inlineActs}</span><details class="ov-menu task-ws-acts-menu"><summary aria-label="Task actions">•••</summary><div class="ov-pop">${menuActs}</div></details></div>`;
+  const metaRight = jumpDecisionHtml ? `<span class="task-ws-meta-r">${jumpDecisionHtml}</span>` : '';
+  const bodyHtml = `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${(!showSkel && bodyText) ? renderRichOutcomeHtml(bodyText, esc, mdOpts) : ''}${loadNote}${diffSec(fullDiff)}`;
   return `<div class="task-ws">
-    <h1 class="task-ws-title">${esc(inspected.title)}</h1>
-    <div class="task-ws-meta"><span class="task-ws-meta-l">${metaLeft}</span>${metaRight}</div>
-    ${depHtml}
+    <div class="task-ws-header">
+      <div class="task-ws-head"><h1 class="task-ws-title">${esc(inspected.title)}</h1>${headActs}</div>
+      <div class="task-ws-meta"><span class="task-ws-meta-l">${metaLeft}</span>${metaRight}</div>
+      ${depHtml}
+    </div>
     ${controlsHtml}
     ${newUpdateBarHtml}
     ${bodyHtml}
@@ -955,10 +995,7 @@ function parseFileTargetMeta(raw) {
   const t = String(raw || '').trim();
   if (!t) return { path: '', project: '' };
   if (/^hive:\/\/file\?/i.test(t)) {
-    const hashIdx = t.indexOf('#');
-    const outerHash = hashIdx >= 0 ? t.slice(hashIdx) : '';
-    const qs = (hashIdx >= 0 ? t.slice(0, hashIdx) : t).slice(t.indexOf('?') + 1);
-    const params = qs.split('&');
+    const hi = t.indexOf('#'), outerHash = hi >= 0 ? t.slice(hi) : '', params = (hi >= 0 ? t.slice(0, hi) : t).slice(t.indexOf('?') + 1).split('&');
     const pm = params.find(kv => kv.startsWith('path='));
     if (!pm) return { path: '', project: '' };
     let p = pm.slice(5); try { p = decodeURIComponent(p); } catch {}
@@ -968,15 +1005,11 @@ function parseFileTargetMeta(raw) {
     return { path: p.includes('#') || !outerHash ? p : `${p}${outerHash}`, project };
   }
   if (/^(?:hive:\/\/\/|file:\/\/)/i.test(t)) {
-    let rawPath = t.slice(7).replace(/^localhost(?=\/)/i, '');
-    const hashIdx = rawPath.indexOf('#');
-    const hash = hashIdx >= 0 ? rawPath.slice(hashIdx) : '';
-    const body = hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath;
+    const rawPath = t.slice(7).replace(/^localhost(?=\/)/i, ''), hi = rawPath.indexOf('#'), hash = hi >= 0 ? rawPath.slice(hi) : '', body = hi >= 0 ? rawPath.slice(0, hi) : rawPath;
     let decoded = body; try { decoded = decodeURIComponent(body); } catch {}
     return { path: `${decoded}${hash}`, project: '' };
   }
-  if (/^\/(?:var|Users|opt|home|tmp)\//.test(t) || /^\/api\/files\/[^\s]+$/i.test(t)) return { path: t, project: '' };
-  return { path: '', project: '' };
+  return (/^\/(?:var|Users|opt|home|tmp)\//.test(t) || /^\/api\/files\/[^\s]+$/i.test(t)) ? { path: t, project: '' } : { path: '', project: '' };
 }
 
 export function resolveHiveTarget(target, { go, openOrchestrator, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab, openFileViewer, openBrowserUrl } = {}) {
@@ -1023,130 +1056,59 @@ export function createFileViewerController({ dlg, titleEl, metaEl, bodyEl, modeE
   const setCopyFeedback = btn => {
     if (!btn) return;
     const prev = btn.dataset.origLabel || btn.textContent || 'Copy path';
-    btn.dataset.origLabel = prev;
-    btn.textContent = 'Copied';
-    clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => { if (btn.isConnected) btn.textContent = prev; }, 1400);
+    btn.dataset.origLabel = prev; btn.textContent = 'Copied';
+    clearTimeout(copyTimer); copyTimer = setTimeout(() => { if (btn.isConnected) btn.textContent = prev; }, 1400);
   };
-
   const copyCurrentPath = btn => {
-    const val = currentData?.path || currentPath;
-    if (!val) return;
+    const val = currentData?.path || currentPath; if (!val) return;
     const p = globalThis.navigator?.clipboard?.writeText?.(val);
-    if (p && typeof p.then === 'function') p.then(() => setCopyFeedback(btn)).catch(() => {});
-    else setCopyFeedback(btn);
+    if (p && typeof p.then === 'function') p.then(() => setCopyFeedback(btn)).catch(() => {}); else setCopyFeedback(btn);
   };
-
   const renderModeToggle = () => {
     if (!modeEl) return;
     const hasToggle = currentData && (currentData.kind === 'markdown' || (currentData.kind === 'html' && typeof currentData.content === 'string'));
     modeEl.hidden = !hasToggle;
-    if (!hasToggle) { modeEl.innerHTML = ''; return; }
-    modeEl.innerHTML = `<button type="button" data-fv-mode="rendered" class="${viewMode === 'rendered' ? 'on' : ''}" aria-pressed="${viewMode === 'rendered'}">Rendered</button><button type="button" data-fv-mode="raw" class="${viewMode === 'raw' ? 'on' : ''}" aria-pressed="${viewMode === 'raw'}">Raw</button>`;
+    modeEl.innerHTML = hasToggle ? `<button type="button" data-fv-mode="rendered" class="${viewMode === 'rendered' ? 'on' : ''}" aria-pressed="${viewMode === 'rendered'}">Rendered</button><button type="button" data-fv-mode="raw" class="${viewMode === 'raw' ? 'on' : ''}" aria-pressed="${viewMode === 'raw'}">Raw</button>` : '';
   };
-
   const renderBody = () => {
     if (!bodyEl || !currentData) return;
-    const d = currentData;
-    const baseDir = d.path && d.path.startsWith('/') && !d.path.startsWith('/api/files/') && d.path.includes('/')
-      ? (d.path.slice(0, d.path.lastIndexOf('/')) || '/')
-      : '';
-    if (d.kind === 'markdown') {
-      bodyEl.innerHTML = viewMode === 'raw'
-        ? `<pre class="fv-code"><code>${esc(d.content || '')}</code></pre>`
-        : `<div class="fv-md">${renderMd(d.content || '', esc, { baseDir, project: currentProject })}</div>`;
-    } else if (d.kind === 'code' || d.kind === 'text') {
-      const langCls = d.language ? ` class="language-${esc(d.language)}"` : '';
-      bodyEl.innerHTML = `<pre class="fv-code"><code${langCls}>${esc(d.content || '')}</code></pre>`;
-    } else if (d.kind === 'pdf') {
-      bodyEl.innerHTML = `<iframe class="fv-frame fv-pdf" src="${esc(d.raw_url)}" title="${esc(d.name || 'PDF preview')}"></iframe>`;
-    } else if (d.kind === 'html') {
-      bodyEl.innerHTML = viewMode === 'raw' && typeof d.content === 'string'
-        ? `<pre class="fv-code"><code class="language-html">${esc(d.content)}</code></pre>`
-        : `<iframe class="fv-frame fv-html" sandbox="allow-scripts allow-popups" src="${esc(d.raw_url)}" title="${esc(d.name || 'HTML preview')}"></iframe>`;
-    } else {
-      const dlHref = `${d.raw_url}${String(d.raw_url || '').includes('?') ? '&' : '?'}download=1`;
-      bodyEl.innerHTML = `<div class="fv-state"><p>Binary file preview isn’t supported inline.</p><a class="btn primary" href="${esc(dlHref)}" download="${esc(d.name || '')}">Download file</a></div>`;
-    }
+    const d = currentData, baseDir = d.path && d.path.startsWith('/') && !d.path.startsWith('/api/files/') && d.path.includes('/') ? (d.path.slice(0, d.path.lastIndexOf('/')) || '/') : '';
+    if (d.kind === 'markdown') bodyEl.innerHTML = viewMode === 'raw' ? `<pre class="fv-code"><code>${esc(d.content || '')}</code></pre>` : `<div class="fv-md">${renderMd(d.content || '', esc, { baseDir, project: currentProject })}</div>`;
+    else if (d.kind === 'code' || d.kind === 'text') bodyEl.innerHTML = `<pre class="fv-code"><code${d.language ? ` class="language-${esc(d.language)}"` : ''}>${esc(d.content || '')}</code></pre>`;
+    else if (d.kind === 'pdf') bodyEl.innerHTML = `<iframe class="fv-frame fv-pdf" src="${esc(d.raw_url)}" title="${esc(d.name || 'PDF preview')}"></iframe>`;
+    else if (d.kind === 'html') bodyEl.innerHTML = viewMode === 'raw' && typeof d.content === 'string' ? `<pre class="fv-code"><code class="language-html">${esc(d.content)}</code></pre>` : `<iframe class="fv-frame fv-html" sandbox="allow-scripts allow-popups" src="${esc(d.raw_url)}" title="${esc(d.name || 'HTML preview')}"></iframe>`;
+    else bodyEl.innerHTML = `<div class="fv-state"><p>Binary file preview isn’t supported inline.</p><a class="btn primary" href="${esc(`${d.raw_url}${String(d.raw_url || '').includes('?') ? '&' : '?'}download=1`)}" download="${esc(d.name || '')}">Download file</a></div>`;
     bodyEl.scrollTop = 0;
   };
-
   const renderError = (msg, targetPath) => {
     if (modeEl) { modeEl.hidden = true; modeEl.innerHTML = ''; }
     if (dlLink) dlLink.hidden = true;
     if (metaEl) metaEl.innerHTML = `<span class="fv-meta-path" title="${esc(targetPath)}">${esc(targetPath)}</span>`;
-    if (bodyEl) {
-      bodyEl.innerHTML = `<div class="fv-err"><div class="fv-err-msg">${esc(msg || 'Could not load file.')}</div><code class="fv-err-path">${esc(targetPath)}</code><div><button type="button" class="btn fv-btn" data-fv-err-copy="1">Copy path</button></div></div>`;
-    }
+    if (bodyEl) bodyEl.innerHTML = `<div class="fv-err"><div class="fv-err-msg">${esc(msg || 'Could not load file.')}</div><code class="fv-err-path">${esc(targetPath)}</code><div><button type="button" class="btn fv-btn" data-fv-err-copy="1">Copy path</button></div></div>`;
   };
-
-  const close = () => {
-    reqSeq++;
-    if (dlg?.open) dlg.close();
-  };
-
+  const close = () => { reqSeq++; if (dlg?.open) dlg.close(); };
   if (dlg) {
-    dlg.addEventListener('click', e => {
-      if (e.target === dlg) { e.preventDefault(); e.stopPropagation(); dlg.close(); }
-    });
-    dlg.addEventListener('close', () => {
-      reqSeq++;
-      currentData = null;
-      if (bodyEl) bodyEl.innerHTML = '';
-    });
-    globalThis.document?.addEventListener('keydown', e => {
-      if (!dlg.open || e.key !== 'Escape') return;
-      if (globalThis.document?.getElementById('img-lightbox')?.open) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      dlg.close();
-    }, true);
+    dlg.addEventListener('click', e => { if (e.target === dlg) { e.preventDefault(); e.stopPropagation(); dlg.close(); } });
+    dlg.addEventListener('close', () => { reqSeq++; currentData = null; if (bodyEl) bodyEl.innerHTML = ''; });
+    globalThis.document?.addEventListener('keydown', e => { if (!dlg.open || e.key !== 'Escape' || globalThis.document?.getElementById('img-lightbox')?.open) return; e.preventDefault(); e.stopImmediatePropagation(); dlg.close(); }, true);
   }
   closeBtn?.addEventListener('click', () => close());
   copyBtn?.addEventListener('click', () => copyCurrentPath(copyBtn));
-  modeEl?.addEventListener('click', e => {
-    const btn = e.target?.closest?.('[data-fv-mode]');
-    if (!btn || !currentData) return;
-    const next = btn.dataset.fvMode === 'raw' ? 'raw' : 'rendered';
-    if (next === viewMode) return;
-    viewMode = next;
-    renderModeToggle();
-    renderBody();
-  });
-  metaEl?.addEventListener('click', e => {
-    const pathEl = e.target?.closest?.('.fv-meta-path');
-    if (pathEl) pathEl.classList.toggle('expanded');
-  });
-  bodyEl?.addEventListener('click', e => {
-    const btn = e.target?.closest?.('[data-fv-err-copy]');
-    if (btn) copyCurrentPath(btn);
-  });
-
+  modeEl?.addEventListener('click', e => { const b = e.target?.closest?.('[data-fv-mode]'); if (!b || !currentData) return; const n = b.dataset.fvMode === 'raw' ? 'raw' : 'rendered'; if (n === viewMode) return; viewMode = n; renderModeToggle(); renderBody(); });
+  metaEl?.addEventListener('click', e => { const p = e.target?.closest?.('.fv-meta-path'); if (p) p.classList.toggle('expanded'); });
+  bodyEl?.addEventListener('click', e => { const b = e.target?.closest?.('[data-fv-err-copy]'); if (b) copyCurrentPath(b); });
   const open = async (rawTarget, opts = {}) => {
-    const cleanTarget = String(rawTarget || '').trim();
-    if (!cleanTarget || !dlg) return;
-    const seq = ++reqSeq;
-    const parsed = parseFileTargetMeta(cleanTarget);
-    const displayPath = parsed.path || cleanTarget;
-    const pathNoHash = displayPath.split('#')[0];
-    const fallbackName = pathNoHash.split(/[\\/]/).filter(Boolean).pop() || 'File';
-    currentPath = pathNoHash;
-    currentProject = String(opts?.project || parsed.project || '').trim();
-    currentData = null;
-    viewMode = 'rendered';
+    const cleanTarget = String(rawTarget || '').trim(); if (!cleanTarget || !dlg) return;
+    const seq = ++reqSeq, parsed = parseFileTargetMeta(cleanTarget), pathNoHash = (parsed.path || cleanTarget).split('#')[0], fallbackName = pathNoHash.split(/[\\/]/).filter(Boolean).pop() || 'File';
+    currentPath = pathNoHash; currentProject = String(opts?.project || parsed.project || '').trim(); currentData = null; viewMode = 'rendered';
     if (titleEl) titleEl.textContent = fallbackName;
     if (metaEl) metaEl.innerHTML = `<span class="fv-meta-path" title="Click to expand full path: ${esc(pathNoHash)}">${esc(pathNoHash)}</span>`;
-    if (modeEl) { modeEl.hidden = true; modeEl.innerHTML = ''; }
-    if (dlLink) dlLink.hidden = true;
-    if (copyBtn) copyBtn.hidden = false;
+    if (modeEl) { modeEl.hidden = true; modeEl.innerHTML = ''; } if (dlLink) dlLink.hidden = true; if (copyBtn) copyBtn.hidden = false;
     if (bodyEl) bodyEl.innerHTML = '<div class="fv-state">Loading preview…</div>';
     if (!dlg.open) { dlg.showModal(); dlg.focus?.({ preventScroll: true }); }
     try {
-      const qs = new URLSearchParams({ path: cleanTarget });
-      if (currentProject) qs.set('project', currentProject);
-      if (opts?.baseDir) qs.set('base_dir', String(opts.baseDir));
-      const data = await api(`/api/file-preview?${qs.toString()}`);
-      if (seq !== reqSeq || !dlg.open) return;
+      const qs = new URLSearchParams({ path: cleanTarget }); if (currentProject) qs.set('project', currentProject); if (opts?.baseDir) qs.set('base_dir', String(opts.baseDir));
+      const data = await api(`/api/file-preview?${qs.toString()}`); if (seq !== reqSeq || !dlg.open) return;
       if (data?.kind === 'image' && data.raw_url) {
         dlg.close();
         openLightbox?.(data.raw_url, data.name || fallbackName);

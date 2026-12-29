@@ -60,7 +60,7 @@ pub(super) fn tools() -> Vec<Value> {
         tool("start_tasks", "Mark one or more Hive tasks as actively started (status='working', stamps started_at if unset, optional estimated_mins) and return elapsed/started timing info.", json!({"task":n("Task id (single task)"),"estimated_mins":n("Optional estimated duration in minutes"),"tasks":{"type":"array","description":"Batch list of task IDs or {task, estimated_mins?} objects","items":{"oneOf":[{"type":"integer"},{"type":"object","properties":{"task":n("Task id"),"estimated_mins":n("Estimated minutes")},"required":["task"]}]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool("handoff", "Hand work to another AI agent (set optional provider/model/effort/folder to spawn a live agent visible on Hive's Board; set standalone=true to spawn an independent top-level Hive Home agent instead of a nested child subagent; when a VM is connected, runs on the VM and edits the owner's local device directly by default unless sync_workspace=true explicitly transfers the workspace to the VM; optional run_at/delay_minutes/repeat_every_mins/approved_draft schedules write-only or recurring execution on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"session":s("Parent conversation ID from Hive hook context"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target provider id (omit for server default)"),"model":s("Optional model id (omit for provider default)"),"effort":s("Optional reasoning effort supported by the provider"),"folder":s("Optional local workspace folder for direct execution or device editing"),"project":s("Optional project slug"),"estimated_mins":n("Optional estimated duration in minutes (auto-filled from historical median if omitted)"),"standalone":{"type":"boolean","description":"Set true to spawn an independent top-level Hive agent on Hive Home (parent_task=0) instead of a nested child subagent"},"remote":{"type":"boolean","description":"Run on your always-on Hive Server (default true when a VM is connected; edits the owner's device directly unless sync_workspace=true)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, transfer the entire workspace onto the VM instead of editing the owner's device directly (default false)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server"),"run_at":s("Optional schedule time: ISO-8601 (e.g. 2026-12-17T09:00-06:00) or relative (+2h, +1d)"),"repeat_every_mins":n("Optional recurring interval in minutes"),"approved_draft":{"type":"boolean","description":"True when owner already reviewed & approved the exact draft/action upfront for write-only headless execution"},"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
         tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message (wakes Hive workers, resumes idle Claude/Codex CLI sessions, and immediately wakes any agent running `hive wait --task <id>` in the background).", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
-        tool("end_tasks", &format!("Finish one or more Hive tasks (single {{task, done, outcome, outcome_html?, outcome_diff?, depends_on?, options?, fields?, influences?}} or batch tasks:[{{task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, options?, fields?, influences?}}, ...]). Put the COMPLETE rich deliverable directly and visibly in the task outcome — keep the full direct answer, root causes, key findings, live bugs caught, recommended fixes, next steps, and visuals visible in plain Markdown (NEVER hide explanations or fixes inside `<details>`; use `<details>` ONLY for raw command/test logs, stack traces, or huge file/SHA dumps, and omit `<details>` entirely otherwise), with links `[Label](hive://...)` and screenshots `![caption](/abs/path/to/shot.png)` (Hive auto-uploads real local images to `/api/files/<id>` on `end_tasks` — never invent un-uploaded `/api/files/...` paths) in `outcome`, optional dark-mode interactive HTML widgets in `outcome_html`, and optional unified git diffs in `outcome_diff`; on `done=false` pauses for review/approval, include the complete reviewable drafts/details inline in `outcome` (never vague 'see prior report above' pointers—omit `outcome` to keep existing saved drafts intact) and prefer structured `fields` whenever asking 2+ decisions/parameters; never leave deferred/future roadmap items only as prose in a `done=true` outcome (always register them via `add_tasks(..., depends_on=[...])` in `waiting_on` and cite `#<id>`); cite [R<id>] or [M<id>] and pass `influences` whenever a rule or memory changed your action. {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable in rich Markdown (tables, clickable [Label](hive://...) links, rendered screenshots via real local paths ![caption](/abs/path/to/shot.png) auto-uploaded to /api/files/<id>, or verified /api/files/<id> URLs)"),"outcome_html":s("Optional self-contained dark-mode interactive HTML widget/visualization embedded directly inside this Task's outcome"),"outcome_diff":s("Optional unified git diff rendered with colored +/- file blocks directly inside this Task's outcome"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs when done=false to move this task into waiting_on status until they finish","items":{"type":"integer"}},"options":{"type":"array","description":"Optional 1-4 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"fields":clarify_fields.clone(),"influences":{"type":"array","description":"Optional contrastive deltas ONLY when an injected rule or memory changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object","properties":{"kind":s("rule|memory"),"id":n("Rule or memory id"),"title":s("Optional label"),"default_action":s("What you would have done without it"),"changed_to":s("What you did instead because of it")},"required":["id","default_action","changed_to"]}},"tasks":{"type":"array","description":"Optional batch list of {task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, options?, fields?, influences?} to close multiple completed tasks in one call","items":{"type":"object","properties":{"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Verified deliverable in Markdown"),"outcome_html":s("Optional dark-mode interactive HTML widget"),"outcome_diff":s("Optional unified git diff"),"why":s("Why stopped"),"need":s("Owner need"),"depends_on":{"type":"array","items":{"type":"integer"}},"options":{"type":"array","items":{"type":"object"}},"fields":clarify_fields,"influences":{"type":"array","items":{"type":"object"}}},"required":["task","done"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
+        tool("end_tasks", &format!("Finish one or more Hive tasks (single {{task, done, outcome, outcome_html?, outcome_diff?, depends_on?, options?, fields?, influences?}} or batch tasks:[{{task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, options?, fields?, influences?}}, ...]). Put the COMPLETE rich deliverable directly and visibly in the task outcome — keep the full direct answer, root causes, key findings, live bugs caught, recommended fixes, next steps, and visuals visible in plain Markdown (NEVER hide explanations or fixes inside `<details>`; use `<details>` ONLY for raw command/test logs, stack traces, or huge file/SHA dumps, and omit `<details>` entirely otherwise), with links `[Label](hive://...)` and fresh task-specific screenshots `![caption](/abs/path/to/shot.png)` ONLY when the task genuinely requests visual/UI proof or has a unique UI change (Hive auto-uploads real local images to `/api/files/<id>` on `end_tasks` — NEVER invent un-uploaded `/api/files/...` paths and NEVER recycle a screenshot from another task) in `outcome`, optional dark-mode interactive HTML widgets in `outcome_html`, and optional unified git diffs in `outcome_diff`; on `done=false` pauses for review/approval, include the complete reviewable drafts/details inline in `outcome` (never vague 'see prior report above' pointers—omit `outcome` to keep existing saved drafts intact) and prefer structured `fields` whenever asking 2+ decisions/parameters; never leave deferred/future roadmap items only as prose in a `done=true` outcome (always register them via `add_tasks(..., depends_on=[...])` in `waiting_on` and cite `#<id>`); cite [R<id>] or [M<id>] and pass `influences` whenever a rule or memory changed your action. {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable in rich Markdown (tables, clickable [Label](hive://...) links, rendered screenshots via real local paths ![caption](/abs/path/to/shot.png) auto-uploaded to /api/files/<id>, or verified /api/files/<id> URLs)"),"outcome_html":s("Optional self-contained dark-mode interactive HTML widget/visualization embedded directly inside this Task's outcome"),"outcome_diff":s("Optional unified git diff rendered with colored +/- file blocks directly inside this Task's outcome"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs when done=false to move this task into waiting_on status until they finish","items":{"type":"integer"}},"options":{"type":"array","description":"Optional 1-4 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"fields":clarify_fields.clone(),"influences":{"type":"array","description":"Optional contrastive deltas ONLY when an injected rule or memory changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object","properties":{"kind":s("rule|memory"),"id":n("Rule or memory id"),"title":s("Optional label"),"default_action":s("What you would have done without it"),"changed_to":s("What you did instead because of it")},"required":["id","default_action","changed_to"]}},"tasks":{"type":"array","description":"Optional batch list of {task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, options?, fields?, influences?} to close multiple completed tasks in one call","items":{"type":"object","properties":{"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Verified deliverable in Markdown"),"outcome_html":s("Optional dark-mode interactive HTML widget"),"outcome_diff":s("Optional unified git diff"),"why":s("Why stopped"),"need":s("Owner need"),"depends_on":{"type":"array","items":{"type":"integer"}},"options":{"type":"array","items":{"type":"object"}},"fields":clarify_fields,"influences":{"type":"array","items":{"type":"object"}}},"required":["task","done"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool("task_status", "List this session's tasks, or inspect a specific task or request. Save new durable corrections with add_rule even when continuing a task.", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, resume, clarify, view, view_action, view_state, open_app, ui_html) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|resume|clarify|view|view_action|view_state|open_app|ui_html"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(panel_meta)),
         tool("ui", "Manage standalone Hive Apps & Marketplace Add-ons: list installed apps (`list_apps`), publish/update an app (`publish_app`, `update_app_meta`), export/search/install/republish Marketplace Add-ons (`export_addon`, `search_addons`, `install_addon`, `publish_addon` [approval-gated]).", json!({"action":s("list_apps|export_addon|search_addons|install_addon|publish_app|update_app_meta|publish_addon"),"task":n("Optional task id for approval attribution"),"html":s("Self-contained dark-mode HTML for publish_app (optional when updating an existing app)"),"slug":s("App/add-on slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"kind":s("interface|addon"),"category":s("category"),"tags":{"type":"array","items":{"type":"string"},"description":"tags"},"oss_engines":{"type":"array","items":{"type":"string"},"description":"CLI/OSS engines"},"author":s("author"),"repo_url":s("repo URL"),"preview_url":s("preview URL"),"how_to_use":s("usage instructions"),"tweakable":{"type":"boolean","description":"whether owner agents may tweak this app"},"approval_id":s("optional approval ID when retrying a gated action"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"]),
@@ -364,24 +364,30 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
             ok(out + &format!("\nFollow it with task_status (request {}, or a task's id).", r["id"]))
         }
         "end_tasks" => {
-            let (folder, _, sess_id, _) = resolve_ctx();
+            let (folder, project, sess_id, _) = resolve_ctx();
             let batch = a["tasks"].as_array().filter(|v| !v.is_empty());
-            let any_done = batch.map_or(a["done"] == true, |items| items.iter().any(|t| t["done"] == true));
+            let items: Vec<&Value> = batch.map_or_else(|| vec![a], |arr| arr.iter().collect());
+            let any_done = items.iter().any(|t| t["done"] == true);
             let growth_warn = if any_done {
                 preferences::check(&hook_state::default_path(), &sess_id)?;
                 hook_state::check_growth(&folder, &sess_id).err()
             } else { None };
-            let close_one = |item: &Value| -> Result<i64, String> {
-                let tid = item["task"].as_i64().filter(|&n| n > 0).ok_or("give task as a positive number")?;
-                let done = item["done"] == true;
+            let ledger_path = super::outcome_media::default_ledger_path();
+            let prepared = super::outcome_media::prepare_and_check_batch_with(
+                &items, &folder, &project, &sess_id, &super::outcome_media::default_brain_roots(), &ledger_path, hive,
+            )?;
+            let mut closed = Vec::with_capacity(items.len());
+            for (item, prep) in items.into_iter().zip(prepared.into_iter()) {
+                let (tid, done) = (prep.tid, prep.done);
                 let raw_outcome = item["outcome"].as_str().unwrap_or("");
                 let outcome_html = item["outcome_html"].as_str().unwrap_or("");
-                let outcome_diff = item["outcome_diff"].as_str().unwrap_or("");
-                if done && raw_outcome.trim().is_empty() && outcome_html.trim().is_empty() && outcome_diff.trim().is_empty() {
-                    return Err(format!("Cannot mark task #{tid} done without a concrete `outcome`, `outcome_html`, or `outcome_diff` describing what has ALREADY been delivered, rendered, or verified."));
-                }
-                let outcome = upload_local_outcome_images_in(raw_outcome, &folder, &sess_id, &default_brain_roots(), hive);
-                let mut body = json!({"done":done,"outcome":outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
+                let raw_diff = item["outcome_diff"].as_str().unwrap_or("");
+                let auto_diff;
+                let outcome_diff = if done && raw_diff.trim().is_empty() && !folder.trim().is_empty() {
+                    auto_diff = super::task_diff::capture_task_diff(&folder, raw_outcome, &hook_state::touched_files(&hook_state::default_path(), &sess_id));
+                    auto_diff.as_str()
+                } else { raw_diff };
+                let mut body = json!({"done":done,"outcome":prep.outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
                 if !folder.trim().is_empty() { body["folder"] = json!(folder); }
                 if !item["depends_on"].is_null() { body["depends_on"] = item["depends_on"].clone(); }
                 if item["options"].is_array() { body["options"] = item["options"].clone(); }
@@ -396,13 +402,9 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
                 if item["not_a_bug_class_reason"].as_str().is_some_and(|s| !s.trim().is_empty()) { body["not_a_bug_class_reason"] = item["not_a_bug_class_reason"].clone(); }
                 else if a["not_a_bug_class_reason"].as_str().is_some_and(|s| !s.trim().is_empty()) { body["not_a_bug_class_reason"] = a["not_a_bug_class_reason"].clone(); }
                 hive("POST", &format!("/api/tasks/{tid}/end"), Some(&body))?;
-                Ok(tid)
-            };
-            let closed = if let Some(arr) = batch {
-                let mut ids = Vec::with_capacity(arr.len());
-                for item in arr { ids.push(close_one(item)?); }
-                ids
-            } else { vec![close_one(a)?] };
+                if done { super::outcome_media::record_ledger_keys(&ledger_path, tid, &prep.record_keys); }
+                closed.push(tid);
+            }
             mark_recorded(&sess_id, false);
             let mut msg = if closed.len() > 1 { format!("Recorded {} tasks in Hive.", closed.len()) } else { "Recorded in Hive.".into() };
             if let Some(warn) = growth_warn {
@@ -713,49 +715,32 @@ pub fn handle(m: &Value, me: &mut Option<Session>, folder: &str, hive: Hive) -> 
         let client = m["params"]["clientInfo"]["name"].as_str().or(m["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"].as_str());
         if client.is_some() || m["method"] == "tools/call" { *me = Some(Session::new(client.unwrap_or(""), folder.into())); }
     }
-    let resources = [
-        Resource { uri: MCP_TASKS_URI, name: "Hive Tasks", mime: "text/html;profile=mcp-app", text: mcp_tasks_html(), meta: json!({"ui":{"prefersBorder":false}}) },
-    ];
+    let resources = [Resource { uri: MCP_TASKS_URI, name: "Hive Tasks", mime: "text/html;profile=mcp-app", text: mcp_tasks_html(), meta: json!({"ui":{"prefersBorder":false}}) }];
     // Codex mounts a card on every UI tool call; keep Antigravity's aux_pane on app-only tasks_panel_action
     // so routine model calls (add_tasks, end_tasks, task_status) never hijack the user's active right-sidebar tab/video.
     let catalog = || {
         let mut list = tools();
         if me.as_ref().is_some_and(|s| super::harness_kind(&s.name) == "codex") {
             for t in &mut list {
-                if t["name"] == "tasks_panel_action" {
-                    t["_meta"] = json!({"ui":{"visibility":["app"]}});
-                }
-                if t["name"] == "ui" {
-                    t["_meta"] = json!({"ui":{"resourceUri":MCP_TASKS_URI}});
-                }
+                if t["name"] == "tasks_panel_action" { t["_meta"] = json!({"ui":{"visibility":["app"]}}); }
+                if t["name"] == "ui" { t["_meta"] = json!({"ui":{"resourceUri":MCP_TASKS_URI}}); }
             }
         }
         list
     };
     hive_protocol::mcp::answer_with_apps(m, INSTRUCTIONS, catalog, &resources, |name, a| {
         let client = me.as_ref().expect("named");
-        // Codex can multiplex chats on one stdio process. The host supplies
-        // the current thread on each call, including calls from a pinned app.
-        let thread = m["params"]["_meta"]["threadId"].as_str().map(str::trim)
-            .filter(|s| !s.is_empty() && super::harness_kind(&client.name) == "codex");
+        // Codex can multiplex chats on one stdio process; host supplies current thread per call.
+        let thread = m["params"]["_meta"]["threadId"].as_str().map(str::trim).filter(|s| !s.is_empty() && super::harness_kind(&client.name) == "codex");
         let scoped;
         let args = if let Some(id) = thread {
-            if name == "tasks_panel_action" && !matches!(a["action"].as_str(), Some("list" | "ui_html") | None)
-                && a["session"].as_str().is_some_and(|s| !s.is_empty() && s.trim_start_matches("codex:") != id) {
+            if name == "tasks_panel_action" && !matches!(a["action"].as_str(), Some("list" | "ui_html") | None) && a["session"].as_str().is_some_and(|s| !s.is_empty() && s.trim_start_matches("codex:") != id) {
                 return CallResult { ok: false, text: "This panel is out of date. Refresh before continuing.".into(), images: vec![], structured: None };
             }
-            let mut args = a.clone();
-            args["session"] = json!(format!("codex:{id}"));
-            scoped = args;
-            &scoped
+            let mut args = a.clone(); args["session"] = json!(format!("codex:{id}")); scoped = args; &scoped
         } else { a };
         match run(name, args, client, hive) {
-            Ok((text, images, mut structured)) => {
-                if let (Some(id), Some(panel)) = (thread, structured.as_mut()) {
-                    if panel["session"] == id { panel["threadId"] = json!(id); }
-                }
-                CallResult { ok: true, text, images, structured }
-            }
+            Ok((text, images, mut structured)) => { if let (Some(id), Some(panel)) = (thread, structured.as_mut()) { if panel["session"] == id { panel["threadId"] = json!(id); } } CallResult { ok: true, text, images, structured } }
             Err(text) => CallResult { ok: false, text, images: vec![], structured: None },
         }
     })
@@ -764,29 +749,21 @@ pub fn handle(m: &Value, me: &mut Option<Session>, folder: &str, hive: Hive) -> 
 pub fn serve() {
     let folder = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, if p == "/api/reinstall" { 600 } else if p.ends_with("wait=1") { 430 } else if p == "/api/device/call" { 120 } else { 30 });
-    let mut me = Session::claude(std::env::var("CLAUDE_CODE_SESSION_ID").ok(), &folder)
-        .or_else(|| std::env::var("CODEX_THREAD_ID").ok().filter(|s| !s.trim().is_empty())
-            .map(|sid| Session { name: format!("codex:{sid}"), folder: folder.clone(), pinned: true }));
+    let mut me = Session::claude(std::env::var("CLAUDE_CODE_SESSION_ID").ok(), &folder).or_else(|| std::env::var("CODEX_THREAD_ID").ok().filter(|s| !s.trim().is_empty()).map(|sid| Session { name: format!("codex:{sid}"), folder: folder.clone(), pinned: true }));
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         if line.trim().is_empty() { continue; }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(m) => handle(&m, &mut me, &folder, &hive),
-            Err(e) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("not JSON: {e}")}})),
-        };
+        let reply = match serde_json::from_str::<Value>(&line) { Ok(m) => handle(&m, &mut me, &folder, &hive), Err(e) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("not JSON: {e}")}})) };
         if let Some(r) = reply { if writeln!(out, "{r}").and_then(|_| out.flush()).is_err() { return; } }
     }
 }
 
-/// Always-on local Streamable HTTP MCP endpoint (`127.0.0.1:8793/mcp`) + `/favicon.ico` so hosts
-/// like Antigravity resolve Hive's favicon on chat tool-call rows with loopback-only Origin safety.
+/// Always-on local Streamable HTTP MCP endpoint (`127.0.0.1:8793/mcp`) + `/favicon.ico` for loopback hosts.
 pub fn start_http_daemon() {
     let Ok(listener) = std::net::TcpListener::bind(HTTP_MCP_ADDR) else { return };
     std::thread::spawn(move || {
         let hive = |m: &str, p: &str, b: Option<&Value>| call(m, p, b, if p == "/api/reinstall" { 600 } else if p.ends_with("wait=1") { 430 } else if p == "/api/device/call" { 120 } else { 30 });
-        for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || handle_http_conn(stream, &hive));
-        }
+        for stream in listener.incoming().flatten() { std::thread::spawn(move || handle_http_conn(stream, &hive)); }
     });
 }
 
@@ -907,124 +884,8 @@ fn handle_http_conn(mut stream: std::net::TcpStream, hive: Hive) {
     }
 }
 
-fn is_win_abs_path(s: &str) -> bool {
-    let b = s.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')) || s.starts_with("\\\\")
-}
-
-fn percent_decode(s: &str) -> String {
-    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
-    let hex = |c: u8| match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None };
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() { if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) { out.push((h << 4) | l); i += 3; continue; } }
-        out.push(b[i]); i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-fn local_outcome_image_path(raw_url: &str) -> Option<String> {
-    let raw = raw_url.trim().strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(raw_url.trim()).trim();
-    let norm = |s: &str| {
-        let dec = percent_decode(s);
-        let c = dec.strip_prefix('/').filter(|r| is_win_abs_path(r)).unwrap_or(&dec);
-        c.strip_prefix("~/").or_else(|| c.strip_prefix("~\\"))
-            .and_then(|r| std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().map(|h| format!("{}/{r}", h.trim_end_matches(['/', '\\']))))
-            .unwrap_or_else(|| c.to_string())
-    };
-    if let Some(q) = raw.strip_prefix("hive://file?") {
-        let p = norm(q.split('#').next().unwrap_or(q).split('&').find_map(|kv| kv.strip_prefix("path="))?); (!p.is_empty()).then_some(p)
-    } else if let Some(s) = raw.strip_prefix("hive:///") {
-        let p = norm(&format!("/{s}")); (!p.is_empty()).then_some(p)
-    } else if let Some(s) = raw.strip_prefix("file://").map(|s| s.strip_prefix("localhost").filter(|r| r.starts_with('/')).unwrap_or(s)) {
-        let p = norm(s); (!p.is_empty()).then_some(p)
-    } else if let Some(s) = raw.strip_prefix("/api/files").or_else(|| raw.strip_prefix("api/files")) {
-        let dec = percent_decode(s); let c = dec.strip_prefix('/').filter(|r| is_win_abs_path(r)).unwrap_or(&dec);
-        (["/Users/", "/home/", "/var/", "/tmp/", "/private/"].iter().any(|p| c.starts_with(p)) || is_win_abs_path(c)).then(|| c.to_string())
-    } else if (raw.starts_with('/') && !raw.starts_with("/api/")) || raw.starts_with("~/") || is_win_abs_path(raw) { Some(norm(raw)) } else { None }
-}
-
-fn is_outcome_image_file(p: &std::path::Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg")) && p.is_file()
-}
-
-fn default_brain_roots() -> Vec<std::path::PathBuf> {
-    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().map(|h| {
-        let b = std::path::PathBuf::from(h);
-        vec![b.join(".gemini/antigravity/brain"), b.join(".gemini/antigravity-cli/brain")]
-    }).unwrap_or_default()
-}
-
-fn resolve_local_outcome_image(raw_url: &str, folder: &str, session: &str, brain_roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
-    if let Some(lp) = local_outcome_image_path(raw_url) {
-        let p = std::path::PathBuf::from(lp);
-        if is_outcome_image_file(&p) { return Some(p); }
-    }
-    let raw = raw_url.trim().strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(raw_url.trim()).trim();
-    let rel_raw = if let Some(s) = raw.strip_prefix("/api/files/").or_else(|| raw.strip_prefix("api/files/")) {
-        let dec = percent_decode(s.split(['?', '#']).next().unwrap_or(s));
-        let clean = dec.trim_start_matches('/');
-        if clean.is_empty() || clean.chars().all(|c| c.is_ascii_digit()) { return None; }
-        clean.to_string()
-    } else if raw.is_empty() || raw.starts_with('/') || raw.starts_with('#') || raw.contains("://") || raw.starts_with("mailto:") || raw.starts_with("data:") {
-        return None;
-    } else {
-        let dec = percent_decode(raw.split(['?', '#']).next().unwrap_or(raw));
-        dec.trim_start_matches("./").to_string()
-    };
-    if rel_raw.is_empty() || rel_raw.contains("..") || rel_raw.starts_with('/') || is_win_abs_path(&rel_raw) { return None; }
-    let sid = session.trim().rsplit(':').next().unwrap_or("").trim();
-    let mut cands = Vec::new();
-    if !folder.trim().is_empty() { cands.push(std::path::PathBuf::from(folder).join(&rel_raw)); }
-    if !sid.is_empty() && !sid.contains(['/', '\\', '.']) {
-        for br in brain_roots { cands.push(br.join(sid).join("scratch").join(&rel_raw)); cands.push(br.join(sid).join(&rel_raw)); }
-    }
-    cands.push(std::env::temp_dir().join(&rel_raw));
-    if let Some(hit) = cands.into_iter().find(|p| is_outcome_image_file(p)) { return Some(hit); }
-    if rel_raw.contains(['/', '\\']) {
-        for br in brain_roots {
-            let Ok(rd) = std::fs::read_dir(br) else { continue };
-            for ent in rd.flatten().take(128) {
-                let b = ent.path();
-                for sub in [b.join("scratch").join(&rel_raw), b.join(&rel_raw)] {
-                    if is_outcome_image_file(&sub) { return Some(sub); }
-                }
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
-fn upload_local_outcome_images(outcome: &str, hive: Hive) -> String { upload_local_outcome_images_in(outcome, "", "", &[], hive) }
-
-fn upload_local_outcome_images_in(outcome: &str, folder: &str, session: &str, brain_roots: &[std::path::PathBuf], hive: Hive) -> String {
-    if !outcome.contains("](") { return outcome.to_string(); }
-    let (mut uploaded, b, mut out, mut pos) = (std::collections::HashMap::<std::path::PathBuf, Option<String>>::new(), outcome.as_bytes(), String::with_capacity(outcome.len()), 0);
-    while let Some(rel) = outcome[pos..].find('[') {
-        let (open_br, mut cb, mut next_open) = (pos + rel, None, None);
-        let mut i = open_br + 1;
-        while i < b.len() { match b[i] { b'\n' => break, b'[' => { next_open = Some(i); break; } b']' => { cb = Some(i); break; } _ => i += 1 } }
-        if let Some(j) = next_open { out.push_str(&outcome[pos..j]); pos = j; continue; }
-        let Some(cb) = cb else { out.push_str(&outcome[pos..open_br + 1]); pos = open_br + 1; continue; };
-        if cb + 1 >= b.len() || b[cb + 1] != b'(' { out.push_str(&outcome[pos..=cb]); pos = cb + 1; continue; }
-        let (url_start, mut j, mut depth, mut cp) = (cb + 2, cb + 2, 0usize, None);
-        while j < b.len() { match b[j] { b'\n' => break, b'(' => depth += 1, b')' if depth == 0 => { cp = Some(j); break; } b')' => depth -= 1, _ => {} } j += 1; }
-        let Some(cp) = cp else { out.push_str(&outcome[pos..url_start]); pos = url_start; continue; };
-        let rewritten = resolve_local_outcome_image(outcome[url_start..cp].trim(), folder, session, brain_roots).and_then(|lp| {
-            let p = lp.as_path();
-            uploaded.entry(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())).or_insert_with(|| {
-                let data = std::fs::read(p).ok().filter(|d| !d.is_empty() && d.len() <= 15 * 1024 * 1024)?;
-                let safe: String = p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
-                let res = hive("POST", &format!("/api/files?node={}&name={safe}", crate::os::KIND), Some(&json!({"data": hive_protocol::b64::encode(&data)}))).ok()?;
-                res["path"].as_str().and_then(|s| s.rsplit(['/', '\\']).next()).and_then(|f| f.split_once('-')).and_then(|(n, _)| n.parse::<i64>().ok()).map(|fid| format!("/api/files/{fid}"))
-            }).clone()
-        });
-        if let Some(api_url) = rewritten { out.push_str(&outcome[pos..url_start]); out.push_str(&api_url); out.push(')'); } else { out.push_str(&outcome[pos..=cp]); }
-        pos = cp + 1;
-    }
-    out.push_str(&outcome[pos..]);
-    out
-}
+use super::outcome_media::{local_outcome_image_path, upload_local_outcome_images, upload_local_outcome_images_in};
 
 #[cfg(test)]
 mod tests {
@@ -1068,8 +929,7 @@ mod tests {
                 _ => return Err("Hive refused".into()),
             })
         };
-        let mut me = None;
-        let mut send = |m: Value| handle(&m, &mut me, "/work/my app", &hive).unwrap();
+        let mut me = None; let mut send = |m: Value| handle(&m, &mut me, "/work/my app", &hive).unwrap();
         let init = send(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex MCP"}}}));
         assert!(init.to_string().contains("add_tasks") && init["result"]["capabilities"]["resources"].is_object());
         let tlist = send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().clone();
@@ -1083,69 +943,45 @@ mod tests {
         assert!(tlist.iter().all(|t| t["icons"].as_array().is_some_and(|ic| !ic.is_empty())), "every MCP tool must carry Hive icons");
         for name in ["add_tasks", "start_tasks", "task_status", "end_tasks"] { assert!(tlist.iter().find(|t| t["name"] == name).unwrap()["_meta"]["ui"].is_null()); }
         let meta = &tlist.iter().find(|t| t["name"] == "ui").unwrap()["_meta"];
-        assert_eq!(meta["ui"]["resourceUri"], MCP_TASKS_URI);
-        assert!(meta.get("com.google.antigravity/ui").is_none());
+        assert!(meta["ui"]["resourceUri"] == MCP_TASKS_URI && meta.get("com.google.antigravity/ui").is_none());
         for method in ["server/discover", "resources/list", "resources/templates/list", "tools/list", "resources/read"] {
             let msg = send(json!({"id":104,"method":method,"params":{"uri":MCP_TASKS_URI,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}));
             assert_eq!((msg["result"]["ttlMs"].clone(), msg["result"]["cacheScope"].clone()), (json!(0), json!("private")));
         }
-        assert_eq!(tlist.iter().find(|t| t["name"] == "tasks_panel_action").unwrap()["_meta"]["ui"]["visibility"][0], "app");
-        let ui_empty = send(json!({"id":26,"method":"tools/call","params":{"name":"ui","arguments":{}}}));
-        assert_eq!(ui_empty["result"]["isError"], true);
+        assert!(tlist.iter().find(|t| t["name"] == "tasks_panel_action").unwrap()["_meta"]["ui"]["visibility"][0] == "app" && send(json!({"id":26,"method":"tools/call","params":{"name":"ui","arguments":{}}}))["result"]["isError"] == true);
         assert_eq!(Session::new("antigravity", "/work/my app".into()).name, Session::new("antigravity", "/work/my app".into()).name);
         let rlist = send(json!({"id":20,"method":"resources/list"}));
-        assert_eq!(rlist["result"]["resources"][0]["uri"], "ui://hive/tasks.html");
-        assert!(rlist["result"]["resources"][0]["icons"].as_array().is_some_and(|ic| !ic.is_empty()));
+        assert!(rlist["result"]["resources"][0]["uri"] == "ui://hive/tasks.html" && rlist["result"]["resources"][0]["icons"].as_array().is_some_and(|ic| !ic.is_empty()));
         let rread = send(json!({"id":21,"method":"resources/read","params":{"uri":"ui://hive/tasks-deadbeef1234.html"}}));
-        assert_eq!(rread["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app");
         let rhtml = rread["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("Request timed out") && rhtml.contains("white-space:nowrap") && rhtml.contains("class=\"chips\"") && !rhtml.contains("sess-pick") && rhtml.contains(ui_rev()));
+        assert!(rread["result"]["contents"][0]["mimeType"] == "text/html;profile=mcp-app" && rhtml.contains("ui/initialize") && rhtml.contains("hive-stage") && rhtml.contains("viewReqKey") && rhtml.contains("Request timed out") && rhtml.contains("white-space:nowrap") && rhtml.contains("class=\"chips\"") && !rhtml.contains("sess-pick") && rhtml.contains(ui_rev()));
         let add_raw = send(json!({"id":22,"method":"tools/call","params":{"name":"add_tasks","arguments":{"title":"Fix","quote":"fix"}}}));
-        assert!(add_raw["result"]["isError"] == false && add_raw["result"]["structuredContent"].is_null());
         let receipt = add_raw["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(receipt.contains("R3 Use tabs") && !receipt.contains("Unpinned"));
+        assert!(add_raw["result"]["isError"] == false && add_raw["result"]["structuredContent"].is_null() && receipt.contains("R3 Use tabs") && !receipt.contains("Unpinned"));
         let panel_raw = send(json!({"id":23,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"done","task":12}}}));
-        assert!(panel_raw["result"]["isError"] == false && panel_raw["result"]["structuredContent"]["tasks"].is_array());
         let pv = send(json!({"id":24,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"view","task":12}}}));
-        assert!(pv["result"]["structuredContent"]["view"]["rev"] == 2);
         let pa = send(json!({"id":25,"method":"tools/call","params":{"name":"tasks_panel_action","arguments":{"action":"view_action","task":12,"payload":{"kind":"trim"}}}}));
-        assert!(pa["result"]["structuredContent"]["action_result"]["ok"] == true);
-        let mut tool = |n: &str, a: Value| {
-            let r = send(json!({"id":3,"method":"tools/call","params":{"name":n,"arguments":a}}));
-            (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
-        };
+        assert!(panel_raw["result"]["isError"] == false && panel_raw["result"]["structuredContent"]["tasks"].is_array() && pv["result"]["structuredContent"]["view"]["rev"] == 2 && pa["result"]["structuredContent"]["action_result"]["ok"] == true);
+        let mut tool = |n: &str, a: Value| { let r = send(json!({"id":3,"method":"tools/call","params":{"name":n,"arguments":a}})); (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap().to_string()) };
         for dead in ["add_task", "end_task", "hand_off"] { assert!(tool(dead, json!({})).0, "legacy alias {dead} must be deleted"); }
         assert!(tool("set_project_workspace", json!({"path":"/Users/you/my-game","title":"My Game","slug":"my-game"})).1.contains("my-game"));
         assert!(tool("add_tasks", json!({"title":"Prototype board","quote":"prototype","folder":"/Users/you/.gemini/antigravity/brain/conv-1/scratch"})).1.contains("set_project_workspace"));
         for removed in ["task_view", "clear_view", "kit_guide", "use_interface"] { assert!(tool("ui", json!({"action": removed, "task": 12})).0, "removed workspace action {removed} must be rejected"); }
-        let batch_res = tool("add_tasks", json!({"tasks":[{"title":"A","quote":"do a"},{"title":"B","quote":"do b"}],
-            "rules":[{"scope":"","rule":"Use layout","quote":"make the layout intuitive","when":{"pin_workspace":true}}]}));
-        assert!(!batch_res.0 && batch_res.1.contains("#12 A") && batch_res.1.contains("#13 B") && !batch_res.1.contains("R3 Use tabs"));
-        assert!(batch_res.1.contains("Saved R9"));
+        let batch_res = tool("add_tasks", json!({"tasks":[{"title":"A","quote":"do a"},{"title":"B","quote":"do b"}],"rules":[{"scope":"","rule":"Use layout","quote":"make the layout intuitive","when":{"pin_workspace":true}}]}));
+        assert!(!batch_res.0 && batch_res.1.contains("#12 A") && batch_res.1.contains("#13 B") && !batch_res.1.contains("R3 Use tabs") && batch_res.1.contains("Saved R9"));
         let partial = tool("add_tasks", json!({"title":"Fix","rules":[{"rule":"Missing scope"}]}));
-        assert!(!partial.0 && partial.1.contains("Retry only add_rule"));
-        assert!(tool("task_status", json!({"task":12})).1.contains("no key"));
+        assert!(!partial.0 && partial.1.contains("Retry only add_rule") && tool("task_status", json!({"task":12})).1.contains("no key"));
         let st_one = tool("start_tasks", json!({"task":12,"estimated_mins":15}));
-        assert!(!st_one.0 && st_one.1.contains("#12") && st_one.1.contains("started_at=1700000000000") && st_one.1.contains("est=15m"));
         let st_batch = tool("start_tasks", json!({"tasks":[12, 13]}));
-        assert!(!st_batch.0 && st_batch.1.contains("#12") && st_batch.1.contains("#13"));
-        assert!(!tool("end_tasks", json!({"task":12,"done":true,"outcome":"ok"})).0);
-        assert!(!tool("end_tasks", json!({"task":12,"done":false,"why":"waiting","depends_on":[9,10]})).0);
-        assert!(!tool("end_tasks", json!({"tasks":[{"task":12,"done":true,"outcome":"a"},{"task":13,"done":true,"outcome":"b"}]})).0);
-        assert!(tool("end_tasks", json!({"task":12,"done":true,"outcome":"   "})).0);
-        assert!(tool("end_tasks", json!({"done":true})).0);
-        assert!(tool("get_rules", json!({})).1.contains("R3 Use tabs"));
-        assert!(tool("sessions", json!({"action":"list"})).1.contains("direct"));
-        assert!(tool("sessions", json!({"action":"message","task":12,"text":"hi"})).1.contains("Delivered"));
-        assert!(tool("handoff", json!({"request":"book","goal":"A table for six","open":"No time picked"})).1.contains("request #8"));
+        assert!(!st_one.0 && st_one.1.contains("#12") && st_one.1.contains("started_at=1700000000000") && st_one.1.contains("est=15m") && !st_batch.0 && st_batch.1.contains("#12") && st_batch.1.contains("#13"));
+        assert!(!tool("end_tasks", json!({"task":12,"done":true,"outcome":"ok"})).0 && !tool("end_tasks", json!({"task":12,"done":false,"why":"waiting","depends_on":[9,10]})).0 && !tool("end_tasks", json!({"tasks":[{"task":12,"done":true,"outcome":"a"},{"task":13,"done":true,"outcome":"b"}]})).0 && tool("end_tasks", json!({"task":12,"done":true,"outcome":"   "})).0 && tool("end_tasks", json!({"done":true})).0);
+        assert!(tool("get_rules", json!({})).1.contains("R3 Use tabs") && tool("sessions", json!({"action":"list"})).1.contains("direct") && tool("sessions", json!({"action":"message","task":12,"text":"hi"})).1.contains("Delivered") && tool("handoff", json!({"request":"book","goal":"A table for six","open":"No time picked"})).1.contains("request #8"));
         let (cbin, cargs) = build_local_agent_cmd("codex", "gpt-6.3-astra", "high", "/tmp", "polish UI");
-        assert_eq!(cbin, "codex");
-        assert!(cargs.contains(&"features.hooks=false".to_string()) && cargs.contains(&"gpt-6.3-astra".to_string()));
+        assert!(cbin == "codex" && cargs.contains(&"features.hooks=false".to_string()) && cargs.contains(&"gpt-6.3-astra".to_string()));
         let tmp = std::env::temp_dir().to_string_lossy().to_string();
         let ho_local = tool("handoff", json!({"session":"codex:owner","request":"Polish board","provider":"gpt","model":"gpt-6.3-astra","effort":"high","folder":tmp,"estimated_mins":20}));
-        assert!(!ho_local.0 && ho_local.1.contains("Spawned local codex (gpt-6.3-astra, high) agent as Hive task #12"));
         let ho_remote = tool("handoff", json!({"session":"codex:owner","request":"Draft summary","provider":"claude","model":"claude-fable-5-2","remote":true}));
-        assert!(!ho_remote.0 && ho_remote.1.contains("Spawned Hive direct claude agent"));
+        assert!(!ho_local.0 && ho_local.1.contains("Spawned local codex (gpt-6.3-astra, high) agent as Hive task #12") && !ho_remote.0 && ho_remote.1.contains("Spawned Hive direct claude agent"));
         // When a VM node is online, handoff runs on the VM and edits the owner's device directly by default (zero automatic /sync).
         let vm_calls = RefCell::new(Vec::new());
         let vm_hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
@@ -1467,6 +1303,9 @@ mod tests {
         let md_rel = "Fixed.\n![QR](/api/files/staging_qa/01_qr.png)\n![UI](shots/ui.png)\n![Already](/api/files/77)";
         let out_rel = upload_local_outcome_images_in(md_rel, &ws.to_string_lossy(), "antigravity:main-conv", std::slice::from_ref(&br), &hive);
         assert_eq!(out_rel, "Fixed.\n![QR](/api/files/9001)\n![UI](/api/files/9001)\n![Already](/api/files/77)");
+        assert_eq!(uploads.borrow().len(), 4);
+        assert_eq!(upload_local_outcome_images(&md, &hive), out);
+        assert_eq!(uploads.borrow().len(), 4, "retry must hit process-local upload cache");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

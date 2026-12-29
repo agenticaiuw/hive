@@ -669,7 +669,18 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "tasks", _, "timeline"]) => timeline::handle_task_timeline(hive, id(2), &req),
         ("GET", ["api", "prompts", pid, "trace"]) => timeline::handle_prompt_trace(hive, &crate::http::decode(pid), &req),
         ("GET", ["api", "tasks", _, "outcome"]) => match crate::db::catchup_view::task_outcome_payload(hive, id(2)) {
-            Some(row) => Res::json(&row).header("Cache-Control", "no-store"),
+            Some(row) => {
+                let bytes = serde_json::to_vec(&row).unwrap_or_default();
+                let digest = Sha256::digest(&bytes);
+                let mut hex = String::with_capacity(16);
+                for b in &digest[..8] { use std::fmt::Write; let _ = write!(hex, "{b:02x}"); }
+                let etag = format!("\"o-{}-{hex}\"", id(2));
+                if state::etag_matches(&req, &etag) {
+                    Res::new(304, "application/json", "").header("ETag", &etag).header("Cache-Control", "private, no-cache")
+                } else {
+                    Res::new(200, "application/json", bytes).header("ETag", &etag).header("Cache-Control", "private, no-cache")
+                }
+            }
             None => Res::err(404, "Task not found."),
         },
         ("GET", ["api", "tasks", _, "outcome", "view"]) => {

@@ -476,7 +476,7 @@ struct CalmRailV5RootView: View {
     }
 
     func openHome() { closeTaskOverlay(restoreSession: false); route = .home; s.inspectedSubagent = nil; s.openHive() }
-    func closeSettings() { showSettingsModal = false; if [.devices, .accounts, .rules].contains(s.page) { s.page = .agents } }
+    func closeSettings() { showSettingsModal = false; if [.devices, .accounts, .rules, .knowledge].contains(s.page) { s.page = .agents } }
     func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; if overlayTaskId != nil { overlayPendingQuote = (focusToken, t) } else { pendingQuote = (focusToken, t) } }
     func addElement(_ r: WorkspaceElementRef) { focusToken += 1; if overlayTaskId != nil { overlayPendingElement = (focusToken, r) } else { pendingElement = (focusToken, r) } }
     func addAttach(_ u: URL) { focusToken += 1; if overlayTaskId != nil { overlayPendingAttachments.append(.init(id: focusToken, url: u)) } else { pendingAttachments.append(.init(id: focusToken, url: u)) } }
@@ -707,14 +707,14 @@ struct CalmRailV5RootView: View {
 
     func syncFromStore() {
         switch s.page {
-        case .devices, .accounts, .rules:
-            if s.page == .rules { s.settingsTab = "rules" } else if s.page == .accounts { s.settingsTab = "ai" }
+        case .devices, .accounts, .rules, .knowledge:
+            if s.page == .rules { s.settingsTab = "rules" }
+            else if s.page == .accounts { s.settingsTab = "ai" }
+            else if s.page == .knowledge { s.settingsTab = "knowledge" }
             showSettingsModal = true
         case .apps:
             route = .addons
             if s.market == nil { s.searchMarket("") }
-        case .knowledge:
-            if case .view = route {} else { route = .view("knowledge") }
         case .chat:
             if s.viewingOrchestrator {
                 route = .alwaysOnAgent("orchestrator")
@@ -748,9 +748,8 @@ struct CalmRailV5RootView: View {
         let allTasks = s.allTasks
         let projs = CalmRailModel.buildFolderProjects(tasks: allTasks, projects: s.projects, vmConnected: s.vmConnected, subagents: s.subagents)
         let sessions = CalmRailModel.buildStandaloneSessions(tasks: allTasks, projects: s.projects, subagents: s.subagents)
-        let waitN = allTasks.filter { $0.countsAsWaiting && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && !$0.isOwnerTask }.count
+        let waitN = allTasks.filter { $0.countsAsWaiting && $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && (!$0.isOwnerTask || $0.isActionableOwnerTask) }.count
         let curProjectSlug = activeProjectSlug
-        let isViewRoute: Bool = { if case .view = route { return true }; return false }()
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Button(action: openHome) {
@@ -866,10 +865,6 @@ struct CalmRailV5RootView: View {
                     }.buttonStyle(HandPlain()).handCursor().disabled(s.macUpdateInstalling)
                         .help(s.macUpdateDetail.isEmpty ? (installFirst ? "Install Hive update" : "Restart Hive to apply update") : s.macUpdateDetail)
                 }
-                railNav("Knowledge", icon: "books.vertical", active: isViewRoute, meta: "") {
-                    viewQuery = ""; expandedKey = nil; showFullKB = false; route = .view(activeViewId)
-                    if s.facts.isEmpty { s.show(.knowledge) }
-                }
                 railNav("Settings", icon: "gearshape", active: showSettingsModal, meta: "⌘,") { showSettingsModal = true }
             }
         }.padding(.top, 38).padding(.horizontal, 12).padding(.bottom, 12)
@@ -963,23 +958,7 @@ struct CalmRailV5RootView: View {
     }
 
     func zeroSubtitleRow(dot: Color? = nil, statusIcon: TaskStatusGlyph? = nil, title: String, right: String, exception: Bool = false, alert: Bool = false, selected: Bool = false, dimmed: Bool = false, tap: @escaping () -> Void) -> some View {
-        Button(action: tap) {
-            HStack(spacing: 10) {
-                if let statusIcon { TaskStatusIcon(statusIcon) }
-                else if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
-                Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(selected ? Ink.honey : (dimmed ? Ink.muted : Ink.text)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                if !right.isEmpty {
-                    if exception {
-                        Text(right).font(Ink.metaFont(.medium)).foregroundStyle(alert ? Ink.alert : Ink.honey)
-                            .padding(.horizontal, 8).frame(height: 22)
-                            .background(alert ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6)).fixedSize()
-                    } else {
-                        Text(right).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
-                    }
-                }
-                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-            }.padding(.horizontal, 14).frame(minHeight: 42).background(selected ? Ink.on.opacity(0.65) : Color.clear).contentShape(Rectangle())
-        }.buttonStyle(HandPlain()).handCursor().help(title)
+        CalmRailZeroSubtitleRow(dot: dot, statusIcon: statusIcon, title: title, right: right, exception: exception, alert: alert, selected: selected, dimmed: dimmed, tap: tap)
     }
 
     func centeredCanvas<C: View>(@ViewBuilder _ content: () -> C) -> some View {
@@ -1114,5 +1093,65 @@ private struct CalmRailShortcutsModifier: ViewModifier {
                 } ? nil : ev
             }
         }.onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+    }
+}
+
+private struct CalmRailZeroSubtitleRow: View {
+    var dot: Color? = nil
+    var statusIcon: TaskStatusGlyph? = nil
+    let title: String
+    let right: String
+    var exception: Bool = false
+    var alert: Bool = false
+    var selected: Bool = false
+    var dimmed: Bool = false
+    let tap: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let isRunningText = !exception && statusIcon == .running
+        let bg: Color = selected ? Ink.on.opacity(0.65) : (hovering ? Ink.card : Color.clear)
+        Button(action: tap) {
+            HStack(spacing: 10) {
+                if let statusIcon { TaskStatusIcon(statusIcon) }
+                else if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
+                Text(title)
+                    .font(Ink.bodyFont(.medium))
+                    .foregroundStyle(selected ? Ink.honey : (dimmed ? Ink.muted : Ink.text))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !right.isEmpty {
+                    if exception {
+                        Text(right)
+                            .font(Ink.metaFont(.medium))
+                            .foregroundStyle(alert ? Ink.alert : Ink.honey)
+                            .padding(.horizontal, 8).frame(height: 22)
+                            .background(alert ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6))
+                            .fixedSize()
+                    } else {
+                        Text(right)
+                            .font(isRunningText ? Ink.metaFont(.medium) : Ink.metaFont.monospacedDigit())
+                            .foregroundStyle(isRunningText ? Ink.honey : Ink.faint)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 42)
+            .background(bg)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HandPlain()).handCursor()
+        .onHover { hovering = $0 }
+        .help(title)
+        .contextMenu {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(title, forType: .string)
+            } label: {
+                Label("Copy title", systemImage: "doc.on.doc")
+            }
+        }
     }
 }

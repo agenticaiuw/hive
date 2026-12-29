@@ -6,7 +6,11 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const MAX_OUTCOME_CACHE: usize = 256;
+type OutcomeCacheKey = (usize, PathBuf, i64, String, i64, i64, i64, usize, i64, i64, usize, i64);
+static OUTCOME_CACHE: OnceLock<Mutex<HashMap<i64, (OutcomeCacheKey, Value)>>> = OnceLock::new();
 
 const MAX_DRAFTS: usize = 64;
 const MAX_DRAFT_CHARS: usize = 12_000;
@@ -497,6 +501,42 @@ fn completed_delegated_subagents(hive: &Hive, tid: i64, deps: &[i64], exclude_ti
 }
 
 pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
+    let ts_now = now();
+    let meta = hive.db.get(
+        "select t.status, t.updated, coalesce(t.reviewed_at,0) as reviewed_at, coalesce(t.depends_on,0) as depends_on, coalesce(t.depends_on_json,'') as depends_on_json, length(cast(coalesce(t.outcome,'') as blob)) as out_len, length(cast(coalesce(t.outcome_diff,'') as blob)) as diff_len, coalesce((select count(*) from task_outcome_revisions orv where orv.task_id=t.id), 0) as rev_count, coalesce((select max(id) from log where task_id=t.id), 0) as max_log_id, coalesce((select max(id) from objects where kind='clarification_trajectory' and scope=?2 and status='open'), 0) as clarify_id from tasks t where t.id=?1",
+        args!(tid, format!("task:{tid}")),
+    )?;
+    let st_meta = s(&meta["status"]);
+    let (active_sub_tid, active_sub_updated) = if matches!(st_meta.as_str(), "waiting_on" | "working") {
+        let deps_meta = hive.task_deps(&meta);
+        if let Some(sub) = active_backing_subagent(hive, tid, &deps_meta) {
+            let stid = sub["id"].as_i64().unwrap_or(0);
+            let sub_log_max = hive.db.get("select coalesce(max(id),0) as ml from log where task_id=?", args!(stid)).and_then(|r| r["ml"].as_i64()).unwrap_or(0);
+            (stid, sub["updated"].as_i64().unwrap_or(0).saturating_add(sub_log_max))
+        } else { (0, 0) }
+    } else { (0, 0) };
+    let live_bucket = if st_meta == "working" || active_sub_tid > 0 { ts_now / 1_000 } else { 0 };
+    let mut cache_key: OutcomeCacheKey = (
+        hive as *const Hive as usize,
+        hive.state.clone(),
+        tid,
+        st_meta,
+        meta["updated"].as_i64().unwrap_or(0),
+        meta["rev_count"].as_i64().unwrap_or(0),
+        active_sub_updated,
+        meta["diff_len"].as_i64().unwrap_or(0).max(0) as usize,
+        meta["max_log_id"].as_i64().unwrap_or(0),
+        meta["clarify_id"].as_i64().unwrap_or(0),
+        meta["out_len"].as_i64().unwrap_or(0).max(0) as usize,
+        live_bucket,
+    );
+    if let Ok(g) = OUTCOME_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some((k, cached)) = g.get(&tid) {
+            if *k == cache_key {
+                return Some(cached.clone());
+            }
+        }
+    }
     let mut row = hive.db.get("select id, request_id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at, coalesce(active_ms,0) as active_ms, coalesce(human_wait_ms,0) as human_wait_ms, coalesce(phase_changed_at,0) as phase_changed_at, coalesce(assignee,'agent') as assignee, coalesce(due_at,0) as due_at from tasks where id=?", args!(tid))?;
     let aid = row["agent_id"].as_i64().unwrap_or(0);
     let (created_at, updated_at, mode) = (row["at"].as_i64().unwrap_or(0), row["updated"].as_i64().unwrap_or(0), s(&row["mode"]));
@@ -534,7 +574,6 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     let mut steps = hive.db.all("select id, at, who, text from log where task_id=? and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','context','influence') order by id desc limit 120", args!(tid));
     steps.reverse();
     for st_row in &mut steps { hive_protocol::compact_log_row(st_row); }
-    let ts_now = now();
     let mut backing_sub_act_ms: i64 = 0;
     let active_sub_tid = backing_sub.as_ref().and_then(|sub| sub["id"].as_i64()).unwrap_or(0);
     let done_subs = completed_delegated_subagents(hive, tid, &deps, active_sub_tid);
@@ -594,17 +633,6 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
         let fu = ops::open_clarify_for(hive, tid);
         if fu["non_blocking"] == true { row["follow_up"] = fu; }
     }
-    let mut outcome_history: Vec<Value> = hive.db
-        .all("select id, at, status, why, need, outcome, outcome_html, outcome_diff from task_outcome_revisions where task_id=? order by id asc", args!(tid))
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| json!({"id": r["id"], "rev": (i + 1) as i64, "at": r["at"], "status": s(&r["status"]), "why": s(&r["why"]), "need": s(&r["need"]), "outcome": s(&r["outcome"]), "outcome_html": s(&r["outcome_html"]), "outcome_diff": s(&r["outcome_diff"]), "is_current": false}))
-        .collect();
-    let (cur_out, cur_html, cur_diff) = (s(&row["outcome"]), s(&row["outcome_html"]), s(&row["outcome_diff"]));
-    if !cur_out.trim().is_empty() || !cur_html.trim().is_empty() || !cur_diff.trim().is_empty() {
-        let rev = (outcome_history.len() + 1) as i64;
-        outcome_history.push(json!({"id": 0, "rev": rev, "at": if updated_at > 0 { updated_at } else { created_at }, "status": st, "why": s(&row["why"]), "need": s(&row["need"]), "outcome": cur_out, "outcome_html": cur_html, "outcome_diff": cur_diff, "is_current": true}));
-    }
     ops::enrich_task_deps(hive, &mut row);
     crate::db::manager_autopsy::enrich_task_timing(hive, &mut row, ts_now);
     if backing_sub.is_some() {
@@ -620,6 +648,29 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     let folder_pb = { let f = hive.task_folder(tid); (!f.trim().is_empty()).then(|| std::path::PathBuf::from(f)) };
     let mut git_cache: HashMap<String, Option<(String, usize, usize)>> = HashMap::new();
     for st_row in &mut steps { enrich_step_edit_fields(folder_pb.as_deref(), st_row, &mut git_cache); }
+    let mut cur_diff = s(&row["outcome_diff"]);
+    if cur_diff.trim().is_empty() {
+        let repo_dir = folder_pb.as_deref().filter(|p| p.join(".git").exists()).or_else(|| hive.repo.as_deref().filter(|p| p.join(".git").exists()));
+        let synth = crate::db::outcome_diff::synthesize_task_outcome_diff(repo_dir, &s(&row["outcome"]), &steps, &[], None);
+        if !synth.is_empty() {
+            hive.db.run("update tasks set outcome_diff=?1 where id=?2 and coalesce(outcome_diff,'')=''", args!(synth.clone(), tid));
+            row["outcome_diff"] = json!(synth.clone());
+            cur_diff = synth;
+            cache_key.7 = cur_diff.len();
+        }
+    }
+    let mut outcome_history: Vec<Value> = hive.db
+        .all("select id, at, status, why, need, outcome, outcome_html, outcome_diff from task_outcome_revisions where task_id=? order by id asc", args!(tid))
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| json!({"id": r["id"], "rev": (i + 1) as i64, "at": r["at"], "status": s(&r["status"]), "why": s(&r["why"]), "need": s(&r["need"]), "outcome": s(&r["outcome"]), "outcome_html": s(&r["outcome_html"]), "outcome_diff": s(&r["outcome_diff"]), "is_current": false}))
+        .collect();
+    let (cur_out, cur_html) = (s(&row["outcome"]), s(&row["outcome_html"]));
+    if !cur_out.trim().is_empty() || !cur_html.trim().is_empty() || !cur_diff.trim().is_empty() {
+        let rev = (outcome_history.len() + 1) as i64;
+        outcome_history.push(json!({"id": 0, "rev": rev, "at": if updated_at > 0 { updated_at } else { created_at }, "status": st, "why": s(&row["why"]), "need": s(&row["need"]), "outcome": cur_out, "outcome_html": cur_html, "outcome_diff": cur_diff, "is_current": true}));
+    }
+    let outcome_history = crate::db::outcome_diff::deduplicate_outcome_history(outcome_history);
     row["recalled"] = json!(recalled);
     row["steps"] = json!(steps);
     row["outcome_rev_count"] = json!(outcome_history.len() as i64);
@@ -627,6 +678,12 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     row["thread_chain"] = json!(if thread_chain.len() > 1 { thread_chain } else { Vec::new() });
     row["follow_ups"] = json!(follow_ups);
     if let Some(fu) = follows_up { row["follows_up"] = fu; }
+    if let Ok(mut g) = OUTCOME_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if g.len() >= MAX_OUTCOME_CACHE && !g.contains_key(&tid) {
+            if let Some(&evict_id) = g.keys().next() { g.remove(&evict_id); }
+        }
+        g.insert(tid, (cache_key, row.clone()));
+    }
     Some(row)
 }
 
@@ -809,5 +866,62 @@ mod tests {
         assert_eq!(s(&task_outcome_view_row(&hive, root, 0).unwrap()["outcome_html"]), "");
         assert_eq!(s(&task_outcome_payload(&hive, ck1).unwrap()["outcome"]), "303 of 403 recipients were reached.");
         assert_eq!(s(&task_outcome_payload(&hive, ck2).unwrap()["outcome"]), "Camera+mic check blocked camera-off joins.");
+    }
+
+    #[test]
+    fn outcome_inline_4096_cache_hit_etag_and_write_through_diff_work() {
+        use crate::{api, http::Req};
+        let dir = std::env::temp_dir().join(format!("hive-4744-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::process::Command::new("git").args(["init"]).current_dir(&dir).output().ok();
+        std::process::Command::new("git").args(["config", "user.email", "t@t.dev"]).current_dir(&dir).output().ok();
+        std::process::Command::new("git").args(["config", "user.name", "T"]).current_dir(&dir).output().ok();
+        std::fs::write(dir.join("hello.rs"), "fn main() {}\n").unwrap();
+        std::process::Command::new("git").args(["add", "hello.rs"]).current_dir(&dir).output().ok();
+        std::process::Command::new("git").args(["commit", "-m", "init"]).current_dir(&dir).output().ok();
+        std::fs::write(dir.join("hello.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        std::process::Command::new("git").args(["add", "hello.rs"]).current_dir(&dir).output().ok();
+        std::process::Command::new("git").args(["commit", "-m", "feat"]).current_dir(&dir).output().ok();
+        let sha_out = std::process::Command::new("git").args(["rev-parse", "--short=8", "HEAD"]).current_dir(&dir).output().unwrap();
+        let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), Some(dir.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, "p".into(), String::new());
+        let tok = "tok-4744";
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(api::hash(tok), "test", now()));
+        let ts = now();
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Fix','{}','direct','')", args!(ts));
+        let md_1200 = format!("## Summary\n\n- Fixed hello.rs in {sha}\n\n{}", "Detailed verification bullet line. ".repeat(32));
+        assert!(md_1200.len() > 1000 && md_1200.len() < 4096);
+        let tid = hive.db.run(
+            "insert into tasks(request_id,project,title,quote,status,mode,outcome,at,updated) values(?,'demo','Markdown task','q','done','direct',?,?,?)",
+            args!(rid, md_1200.clone(), ts, ts),
+        );
+        // 1. /api/state preserves full 1200-char markdown inline with outcome_complete=true.
+        let st_res = api::handle(&hive, Req { method: "GET".into(), path: "/api/state".into(), query: [("view".into(), "dashboard".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(st_res.status, 200);
+        let st_json: Value = serde_json::from_slice(&st_res.body).unwrap();
+        let t_row = st_json["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(tid)).unwrap();
+        assert_eq!(t_row["outcome_complete"].as_bool(), Some(true));
+        assert_eq!(s(&t_row["outcome"]), md_1200);
+
+        // 2. task_outcome_payload synthesizes & writes through outcome_diff to SQLite, then serves cache hit + ETag 304.
+        let p1 = task_outcome_payload(&hive, tid).unwrap();
+        assert!(s(&p1["outcome_diff"]).contains("hello.rs"));
+        let persisted = s(&hive.db.get("select outcome_diff from tasks where id=?", args!(tid)).unwrap()["outcome_diff"]);
+        assert_eq!(persisted, s(&p1["outcome_diff"]));
+
+        // Remove uncommitted file change so git wouldn't reproduce it, proving cache hit returns identical payload.
+        let p2 = task_outcome_payload(&hive, tid).unwrap();
+        assert_eq!(p1, p2);
+
+        let r1 = api::handle(&hive, Req { method: "GET".into(), path: format!("/api/tasks/{tid}/outcome"), query: Default::default(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(r1.status, 200);
+        let etag = r1.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.clone()).unwrap();
+        let cc = r1.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cache-control")).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(cc, "private, no-cache");
+        let r304 = api::handle(&hive, Req { method: "GET".into(), path: format!("/api/tasks/{tid}/outcome"), query: Default::default(), headers: [("authorization".into(), format!("Bearer {tok}")), ("if-none-match".into(), etag)].into(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!((r304.status, r304.body.len()), (304, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

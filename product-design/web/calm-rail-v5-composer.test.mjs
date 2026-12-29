@@ -10,6 +10,7 @@ import {
   deriveProjects,
 } from './calm-rail-v5.js';
 import { renderRightPanelHtml } from './calm-rail-v5-right-panel.js';
+import { createLocalOutbox, isTransientOutboxError } from './calm-rail-v5-tabs.js';
 import {
   renderInlineComposerHtml,
   readInlineComposerText,
@@ -478,4 +479,157 @@ test('#4005 Web composer Cmd+Z / Cmd+Shift+Z / Ctrl+Z / Ctrl+Y undo & redo acros
   assert.equal(handleInlineComposerKeydown({ key: 'z', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, '');
   assert.equal(handleInlineComposerKeydown({ key: 'y', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, 'hi');
   assert.equal(handleInlineComposerKeydown({ key: 'y', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, 'h');
+});
+
+test('#4789 createLocalOutbox persists FIFO entries, avoids duplicate concurrent flushes, and stops on failure', async () => {
+  const mem = new Map();
+  const storage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+  const ob = createLocalOutbox({ storageKey: 'test.outbox', storage });
+  ob.enqueue({ id: 'a', client_msg_id: 'c1', scopeKey: 'project:hive', endpoint: '/api/tasks/1/message', payload: { text: 'First' }, text: 'First', at: 100 });
+  ob.enqueue({ id: 'b', client_msg_id: 'c2', scopeKey: 'project:hive', endpoint: '/api/tasks/1/message', payload: { text: 'Second' }, text: 'Second', at: 200 });
+  assert.equal(ob.list().length, 2);
+
+  // Reload from same storage
+  const ob2 = createLocalOutbox({ storageKey: 'test.outbox', storage });
+  assert.deepEqual(ob2.list().map(x => x.client_msg_id), ['c1', 'c2']);
+
+  // Failure on 2nd entry removes 1st, marks error on 2nd, stops pass
+  let calls = [];
+  const res1 = await ob2.flush(async e => {
+    calls.push(e.client_msg_id);
+    if (e.client_msg_id === 'c2') throw new Error('Hive answered 503');
+  });
+  assert.deepEqual(calls, ['c1', 'c2']);
+  assert.equal(res1.sent, 1);
+  assert.equal(res1.remaining, 1);
+  assert.equal(ob2.list()[0].attempts, 1);
+  assert.match(ob2.list()[0].lastError, /503/);
+
+  // Concurrent flush deduplicates to a single in-flight call
+  let release; const gate = new Promise(r => { release = r; });
+  let slowCalls = 0;
+  const p1 = ob2.flush(async () => { slowCalls++; await gate; });
+  const p2 = ob2.flush(async () => { slowCalls++; });
+  release();
+  await Promise.all([p1, p2]);
+  assert.equal(slowCalls, 1);
+  assert.equal(ob2.list().length, 0);
+  assert.equal(isTransientOutboxError(new Error('Hive answered 400')), false);
+  assert.equal(isTransientOutboxError(new Error('Failed to fetch')), true);
+});
+
+test('#4789 Controller persists offline prompt across reload, hydrates timeline, flushes FIFO on online, and drops on Discard', async () => {
+  const mem = new Map();
+  const storage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+  const makeEnv = () => {
+    let htmlNow = '';
+    const rootListeners = new Map(), winListeners = new Map(), scScroll = { scrollTop: 420 };
+    const fakeRoot = {
+      id: 'v5-root', hidden: false,
+      get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+      contains: () => false,
+      querySelector: sel => (sel === '.v5-agent-scroll' ? scScroll : null),
+      querySelectorAll: () => [],
+      addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+    };
+    const fakeWin = {
+      addEventListener(t, fn) { (winListeners.get(t) || winListeners.set(t, []).get(t)).push(fn); },
+      dispatch(t) { return Promise.all((winListeners.get(t) || []).map(fn => fn())); },
+    };
+    const fakeDoc = {
+      body: { classList: { add() {}, remove() {} }, append() {} },
+      activeElement: null, hidden: false,
+      getElementById: id => (id === 'v5-root' ? fakeRoot : null),
+      addEventListener() {}, querySelector: () => null,
+    };
+    return { fakeRoot, fakeWin, fakeDoc, rootListeners, scScroll, getHtml: () => htmlNow };
+  };
+  const now = 1_767_500_000_000;
+  const tasks = [{ id: 801, agent_id: 80, project: 'hive', title: 'Outbox task', status: 'working', mode: 'direct', agent_role: 'worker', updated: now - 100 }];
+  const byId = new Map(tasks.map(t => [t.id, t]));
+  const st = { now, projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 80, lead_task_id: 801 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '', search: '' };
+  try {
+    // 1. Offline send persists into localStorage and renders offline queued badge + Retry/Discard
+    const env1 = makeEnv();
+    globalThis.document = env1.fakeDoc;
+    let offline = true;
+    const delivered = [];
+    const ctl1 = createCalmRailV5Controller({
+      storage, window: env1.fakeWin, document: env1.fakeDoc,
+      api: async (url, body) => {
+        if (url.endsWith('/message')) {
+          if (offline) throw new Error('Connection to Hive Server dropped — try sending again.');
+          delivered.push({ url, body });
+          return { ok: true };
+        }
+        return { ok: true, prompts: [], log: [], subagents: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl1.openProject('hive');
+    const submitForm = async (listeners, text) => {
+      const ed = { isContentEditable: true, getAttribute: k => (k === 'contenteditable' ? 'true' : null), setAttribute() {}, innerHTML: text, childNodes: [{ nodeType: 3, nodeValue: text }], querySelectorAll: () => [] };
+      const form = { id: 'v5-session-composer', querySelector: s => (s === '.v5-comp-editor' ? ed : null), querySelectorAll: s => (s === '.v5-comp-editor' ? [ed] : []) };
+      for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: form });
+    };
+    await submitForm(env1.rootListeners, 'Offline prompt one');
+    await submitForm(env1.rootListeners, 'Offline prompt two');
+    const stored = JSON.parse(storage.getItem('hive.outbox.v1') || '[]');
+    assert.equal(stored.length, 2, 'Both failed offline prompts must persist in localStorage');
+    assert.ok(env1.getHtml().includes('Offline prompt one') && env1.getHtml().includes('Queued offline — will retry'));
+    assert.ok(env1.getHtml().includes('data-v5-outbox-retry') && env1.getHtml().includes('data-v5-outbox-drop'));
+
+    // Fix A: Switching agentTaskFilter away from prompts resets .v5-agent-scroll.scrollTop = 0
+    env1.scScroll.scrollTop = 350;
+    for (const fn of env1.rootListeners.get('click') || []) {
+      await fn({ target: { closest: sel => (sel.includes('data-v5-atfilt') ? { dataset: { v5Atfilt: 'in_progress' } } : null) }, stopPropagation() {}, preventDefault() {} });
+    }
+    assert.equal(env1.scScroll.scrollTop, 0, 'Switching agentTaskFilter away from prompts must reset scrollTop to 0');
+
+    // 2. Simulate page reload: fresh controller hydrates queued prompts immediately into Prompt Timeline
+    const env2 = makeEnv();
+    globalThis.document = env2.fakeDoc;
+    const ctl2 = createCalmRailV5Controller({
+      storage, window: env2.fakeWin, document: env2.fakeDoc,
+      api: async (url, body) => {
+        if (url.endsWith('/message')) {
+          if (offline) throw new Error('Failed to fetch');
+          delivered.push({ url, body });
+          return { ok: true };
+        }
+        return { ok: true, prompts: [], log: [], subagents: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl2.openProject('hive');
+    assert.ok(env2.getHtml().includes('Offline prompt one') && env2.getHtml().includes('Offline prompt two'));
+    assert.ok(env2.getHtml().includes('Queued offline — will retry'));
+
+    // 3. Reconnect (`online` event) delivers FIFO with client_msg_id and clears localStorage
+    offline = false;
+    await env2.fakeWin.dispatch('online');
+    assert.deepEqual(delivered.map(d => d.body.text), ['Offline prompt one', 'Offline prompt two']);
+    assert.ok(delivered.every(d => Boolean(d.body.client_msg_id)), 'Delivered outbox entries must carry client_msg_id');
+    assert.equal(JSON.parse(storage.getItem('hive.outbox.v1') || '[]').length, 0, 'Outbox must clear storage after delivery');
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+test('#4790, #4786, and Visual Polish Fixes: no first-load legacy flash, no Audit codebase button, truncated timeline runner label', () => {
+  const idxHtml = readRepo('product-design/web/index.html');
+  assert.match(idxHtml, /<style>body\.v5-on>main\{display:none!important\}html,body\{background:#0b0d12\}<\/style>/);
+  assert.match(idxHtml, /<body class="v5-on">/);
+  assert.ok(idxHtml.includes("new URLSearchParams(location.search).get('legacy')==='1'"));
+  assert.ok(!idxHtml.includes('id="audit-btn"') && !idxHtml.includes('Audit codebase'), 'Legacy Audit codebase button must be removed from index.html');
+
+  const v5Css = readRepo('product-design/web/calm-rail-v5.css');
+  assert.match(v5Css, /\.v5-tl-run-lbl\s*\{[^}]*max-width:150px;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/);
+  const mob640 = v5Css.slice(v5Css.indexOf('@media (max-width:640px)'));
+  assert.match(mob640, /\.v5-tl-run-lbl\s*\{\s*max-width:92px;\s*\}/);
 });

@@ -223,8 +223,12 @@ struct TaskItem: Identifiable, Equatable {
         let k = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return k == "owner" || (k.isEmpty && !effectiveNeedsIsError)
     }
+    var blockedBy: [Int] { status == "waiting_on" ? dependsOn : [] }
+    var isActionableOwnerTask: Bool {
+        isOwnerTask && !["done", "dropped", "waiting_on"].contains(status) && blockedBy.isEmpty
+    }
     var countsAsWaiting: Bool {
-        (status == "needs" && !isPausedNonOwner) || subagentOwnerWaitingCount > 0
+        (status == "needs" && !isPausedNonOwner) || subagentOwnerWaitingCount > 0 || isActionableOwnerTask
     }
     var needsStatusLabel: String {
         hiveNeedsKindLabel(needsKind, isError: effectiveNeedsIsError)

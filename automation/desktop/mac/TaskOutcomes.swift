@@ -11,7 +11,9 @@ enum UnifiedMarkdownBuilder {
     private static let fgColor = NSColor(Ink.text)
     private static let mutedColor = NSColor(Ink.muted)
     private static let linkColor = NSColor(Ink.link)
-    private static let codeBg = NSColor(Ink.card)
+    private static let fileTintBg = NSColor(Ink.honey).withAlphaComponent(0.11)
+    private static let codeBg = NSColor(Ink.hover).withAlphaComponent(0.75)
+    private static let blockBg = NSColor(Ink.card)
     private static let headBg = NSColor(Ink.hover)
     private static let borderColor = NSColor(Ink.line)
 
@@ -68,11 +70,23 @@ enum UnifiedMarkdownBuilder {
         return href.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
     }
 
+    private static func styleLinksWithoutUnderline(_ attr: NSMutableAttributedString) {
+        let full = NSRange(location: 0, length: attr.length)
+        attr.enumerateAttribute(.link, in: full) { val, r, _ in
+            guard val != nil else { return }
+            attr.removeAttribute(.underlineStyle, range: r)
+            attr.addAttribute(.foregroundColor, value: linkColor, range: r)
+            attr.addAttribute(.backgroundColor, value: fileTintBg, range: r)
+        }
+    }
+
     private static func appendTextWithMath(_ raw: String, to out: NSMutableAttributedString, baseFont: NSFont, color: NSColor, paraStyle: NSParagraphStyle?, baseAttrs: [NSAttributedString.Key: Any], baseDir: String? = nil, projectSlug: String? = nil, allowFileLinks: Bool = true) {
         let appendPlain: (String) -> Void = { chunk in
             guard !chunk.isEmpty else { return }
             if allowFileLinks {
-                out.append(FileMentionLinker.linkifyProse(chunk, baseAttrs: baseAttrs, linkColor: linkColor, projectSlug: projectSlug, baseDir: baseDir))
+                let linked = NSMutableAttributedString(attributedString: FileMentionLinker.linkifyProse(chunk, baseAttrs: baseAttrs, linkColor: linkColor, projectSlug: projectSlug, baseDir: baseDir))
+                styleLinksWithoutUnderline(linked)
+                out.append(linked)
             } else {
                 out.append(NSAttributedString(string: chunk, attributes: baseAttrs))
             }
@@ -122,7 +136,7 @@ enum UnifiedMarkdownBuilder {
                     let sub = inlineAttributed(lbl, baseFont: baseFont, color: linkColor, paraStyle: paraStyle, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: false, depth: depth + 1)
                     let fullR = NSRange(location: 0, length: sub.length)
                     sub.addAttribute(.foregroundColor, value: linkColor, range: fullR)
-                    sub.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: fullR)
+                    sub.addAttribute(.backgroundColor, value: fileTintBg, range: fullR)
                     sub.addAttribute(.link, value: url, range: fullR)
                     out.append(sub)
                 } else {
@@ -135,7 +149,7 @@ enum UnifiedMarkdownBuilder {
                 a[.backgroundColor] = codeBg
                 if allowFileLinks, let url = FileMentionLinker.matchHiveRouteCodeSpan(codeStr) ?? FileMentionLinker.matchCodeSpan(codeStr).flatMap({ FileMentionLinker.fileURL(for: $0.path, line: $0.line, projectSlug: projectSlug, baseDir: baseDir) }) {
                     a[.foregroundColor] = linkColor
-                    a[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    a[.backgroundColor] = fileTintBg
                     a[.link] = url
                 }
                 out.append(NSAttributedString(string: codeStr, attributes: a))
@@ -165,7 +179,7 @@ enum UnifiedMarkdownBuilder {
                 block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor)
                 for e: NSRectEdge in [.minX, .maxX] { block.setWidth(8, type: .absoluteValueType, for: .padding, edge: e) }
                 for e: NSRectEdge in [.minY, .maxY] { block.setWidth(6, type: .absoluteValueType, for: .padding, edge: e) }
-                block.backgroundColor = row.isHeader ? headBg : codeBg
+                block.backgroundColor = row.isHeader ? headBg : blockBg
                 let ps = NSMutableParagraphStyle(); ps.textBlocks = [block]; ps.lineSpacing = 3
                 let cellText = cIdx < row.cells.count ? row.cells[cIdx] : ""
                 let f = row.isHeader ? boldFont : bodyFont
@@ -187,7 +201,7 @@ enum UnifiedMarkdownBuilder {
                 if inCode {
                     appendBreakIfNeeded()
                     let ps = NSMutableParagraphStyle(); ps.lineSpacing = 3; ps.paragraphSpacing = 10; ps.firstLineHeadIndent = 10; ps.headIndent = 10
-                    let block = NSTextBlock(); block.backgroundColor = codeBg; block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor); block.setWidth(10, type: .absoluteValueType, for: .padding)
+                    let block = NSTextBlock(); block.backgroundColor = blockBg; block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor); block.setWidth(10, type: .absoluteValueType, for: .padding)
                     ps.textBlocks = [block]
                     doc.append(NSAttributedString(string: codeBuf.joined(separator: "\n") + "\n", attributes: [.font: monoFont, .foregroundColor: mutedColor, .paragraphStyle: ps]))
                     codeBuf.removeAll(); inCode = false
@@ -210,7 +224,7 @@ enum UnifiedMarkdownBuilder {
                     if !expr.isEmpty {
                         appendBreakIfNeeded()
                         let ps = NSMutableParagraphStyle(); ps.alignment = .center; ps.lineSpacing = 4; ps.paragraphSpacing = 10
-                        let block = NSTextBlock(); block.backgroundColor = codeBg; block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor); block.setWidth(10, type: .absoluteValueType, for: .padding)
+                        let block = NSTextBlock(); block.backgroundColor = blockBg; block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor); block.setWidth(10, type: .absoluteValueType, for: .padding)
                         ps.textBlocks = [block]
                         let attr = NSMutableAttributedString(attributedString: LatexMathRenderer.render(expr, baseFont: bodyFont, color: fgColor, paraStyle: ps, display: true))
                         attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
@@ -232,14 +246,14 @@ enum UnifiedMarkdownBuilder {
                 let lvl = trim.prefix(while: { $0 == "#" }).count, txt = String(trim.dropFirst(lvl)).trimmingCharacters(in: .whitespaces)
                 let size: CGFloat = lvl == 1 ? 19 : (lvl == 2 ? 15 : 13.5)
                 let hf = NSFont(name: "Inter-SemiBold", size: size) ?? NSFont.systemFont(ofSize: size, weight: .semibold)
-                let ps = NSMutableParagraphStyle(); ps.paragraphSpacingBefore = doc.length > 0 ? 12 : 0; ps.paragraphSpacing = 6
+                let ps = NSMutableParagraphStyle(); ps.paragraphSpacingBefore = doc.length > 0 ? 16 : 0; ps.paragraphSpacing = 6
                 let attr = inlineAttributed(txt, baseFont: hf, color: lvl == 3 ? linkColor : fgColor, paraStyle: ps, baseDir: baseDir, projectSlug: projectSlug)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: hf, .paragraphStyle: ps]))
                 doc.append(attr); i += 1; continue
             }
             appendBreakIfNeeded()
             let isBullet = trim.hasPrefix("- ") || trim.hasPrefix("* ") || trim.hasPrefix("• ")
-            let ps = NSMutableParagraphStyle(); ps.lineSpacing = 4; ps.paragraphSpacing = isBullet ? 5 : 9
+            let ps = NSMutableParagraphStyle(); ps.lineSpacing = 4.5; ps.paragraphSpacing = isBullet ? 6 : 11
             if isBullet {
                 let indent = CGFloat(line.prefix(while: { $0 == " " }).count) * 4
                 ps.firstLineHeadIndent = 6 + indent; ps.headIndent = 18 + indent
@@ -278,7 +292,7 @@ struct UnifiedMarkdownView: NSViewRepresentable {
         view.isVerticallyResizable = false; view.isHorizontallyResizable = false
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        view.linkTextAttributes = [.foregroundColor: NSColor(Ink.link), .underlineStyle: NSUnderlineStyle.single.rawValue, .cursor: NSCursor.pointingHand]
+        view.linkTextAttributes = [.foregroundColor: NSColor(Ink.link), .cursor: NSCursor.pointingHand]
         view.delegate = context.coordinator
         apply(view)
         return view
@@ -616,7 +630,18 @@ enum DiffParser {
 struct DiffOutcomeView: View {
     let diff: String; var onOpenFile: ((String) -> Void)? = nil; var hideSingleFileHeader: Bool = false
     var onQuote: ((String) -> Void)? = nil; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false
-    @State private var collapsed: Set<Int> = []; @State private var hoveredId: Int? = nil
+    @State private var overrides: [Int: Bool] = [:]; @State private var hoveredId: Int? = nil
+
+    static func summaryStats(for sections: [DiffFileSection]) -> (files: Int, added: Int, removed: Int, totalLines: Int) {
+        let adds = sections.reduce(0) { $0 + $1.added }, dels = sections.reduce(0) { $0 + $1.removed }
+        let lines = sections.reduce(0) { $0 + $1.lines.count }
+        return (sections.count, adds, dels, lines)
+    }
+    static func defaultCollapsedIds(for sections: [DiffFileSection]) -> Set<Int> {
+        let totalLines = sections.reduce(0) { $0 + $1.lines.count }
+        if sections.count <= 3 && totalLines <= 120 { return [] }
+        return Set(sections.dropFirst(2).map(\.id))
+    }
     private func commentDiff(_ sec: DiffFileSection) {
         let excerpt = sec.lines.prefix(6).joined(separator: "\n")
         if let onPickElement {
@@ -625,27 +650,43 @@ struct DiffOutcomeView: View {
     }
     var body: some View {
         let sections = DiffParser.split(diff), suppressHeader = hideSingleFileHeader && sections.count <= 1
-        VStack(alignment: .leading, spacing: 10) {
+        let stats = Self.summaryStats(for: sections), defCollapsed = Self.defaultCollapsedIds(for: sections)
+        VStack(alignment: .leading, spacing: 8) {
+            if !suppressHeader && !sections.isEmpty {
+                HStack(spacing: 8) {
+                    Text("Changes").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
+                    Text("\(stats.files) \(stats.files == 1 ? "file" : "files")").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                    Spacer()
+                    if stats.added > 0 { Text("+\(stats.added)").font(mono(11.5)).foregroundStyle(Ink.good) }
+                    if stats.removed > 0 { Text("-\(stats.removed)").font(mono(11.5)).foregroundStyle(Ink.alert) }
+                }.padding(.horizontal, 2)
+            }
             ForEach(sections) { sec in
-                let isClosed = !suppressHeader && collapsed.contains(sec.id)
+                let defaultOpen = !defCollapsed.contains(sec.id)
+                let isClosed = !suppressHeader && !(overrides[sec.id] ?? defaultOpen)
                 VStack(alignment: .leading, spacing: 0) {
                     if !suppressHeader {
                         HStack(spacing: 8) {
-                            Button { if selectMode { commentDiff(sec) } else if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) } } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: isClosed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                    FileTypeIcon(path: sec.path, size: 13)
-                                    Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1)
-                                    Spacer()
+                            Button { if selectMode { commentDiff(sec) } else { overrides[sec.id] = isClosed } } label: {
+                                Image(systemName: isClosed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 12)
+                            }.buttonStyle(HandPlain()).handCursor()
+                            FileTypeIcon(path: sec.path, size: 13)
+                            if let onOpenFile, sec.path != "Changes", !selectMode {
+                                Button { onOpenFile(sec.path) } label: {
+                                    Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                                }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path) diff in right panel")
+                            } else {
+                                Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                            }
+                            Button { if selectMode { commentDiff(sec) } else { overrides[sec.id] = isClosed } } label: {
+                                HStack(spacing: 6) {
+                                    Spacer(minLength: 4)
                                     if sec.added > 0 { Text("+\(sec.added)").font(mono(12)).foregroundStyle(Ink.good) }
                                     if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor()
                             if (hoveredId == sec.id || selectMode), (onPickElement != nil || onQuote != nil) {
                                 Button("Comment") { commentDiff(sec) }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).handCursor().help("Comment on \(sec.path) diff")
-                            }
-                            if let onOpenFile, sec.path != "Changes" {
-                                Button { onOpenFile(sec.path) } label: { Image(systemName: "arrow.up.right.square").font(.system(size: 11)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path)")
                             }
                         }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.hover)
                         if !isClosed { Hair() }
@@ -664,7 +705,7 @@ struct DiffOutcomeView: View {
                     if let onOpenFile, sec.path != "Changes" { Button("Open \(sec.path)") { onOpenFile(sec.path) } }
                 }
             }
-        }
+        }.onChange(of: diff) { _, _ in overrides.removeAll() }
     }
 }
 
@@ -813,7 +854,7 @@ struct RichOutcomeView: View {
     var body: some View {
         let blocks = RichOutcomeParser.parse(markdown)
         let allImages = sharedGallery ?? RichOutcomeParser.collectImages(from: blocks)
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 20) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case let .document(doc):
@@ -914,10 +955,11 @@ struct TaskOutcomeWorkspaceView: View {
         let history: [TaskOutcomeRevision]; let displayed, latest: TaskOutcomeRevision?; let selectedRev: Int?; let showAll, hasNewerUpdate: Bool
     }
     static func resolveDisplayedRevision(history: [TaskOutcomeRevision], pinnedRev: Int?, showAll: Bool) -> OutcomeRevisionViewState {
-        guard let latest = history.last else { return .init(history: [], displayed: nil, latest: nil, selectedRev: nil, showAll: false, hasNewerUpdate: false) }
-        if showAll { return .init(history: history, displayed: latest, latest: latest, selectedRev: nil, showAll: true, hasNewerUpdate: false) }
-        if let pin = pinnedRev, let m = history.first(where: { $0.rev == pin }) { return .init(history: history, displayed: m, latest: latest, selectedRev: m.rev, showAll: false, hasNewerUpdate: latest.rev > m.rev) }
-        return .init(history: history, displayed: latest, latest: latest, selectedRev: latest.rev, showAll: false, hasNewerUpdate: false)
+        let clean = TaskOutcomeRevision.deduplicateHistory(history)
+        guard let latest = clean.last else { return OutcomeRevisionViewState(history: [], displayed: nil, latest: nil, selectedRev: nil, showAll: false, hasNewerUpdate: false) }
+        if showAll { return OutcomeRevisionViewState(history: clean, displayed: latest, latest: latest, selectedRev: nil, showAll: true, hasNewerUpdate: false) }
+        if let pin = pinnedRev, let m = clean.first(where: { $0.rev == pin }) { return OutcomeRevisionViewState(history: clean, displayed: m, latest: latest, selectedRev: m.rev, showAll: false, hasNewerUpdate: latest.rev > m.rev) }
+        return OutcomeRevisionViewState(history: clean, displayed: latest, latest: latest, selectedRev: latest.rev, showAll: false, hasNewerUpdate: false)
     }
     static func revisionHeaderLabel(rev: TaskOutcomeRevision, isLatest: Bool, nowMs: Int64) -> String {
         let tag = (isLatest || rev.isCurrent) ? "Latest" : "v\(rev.rev)", rel = rev.at > 0 ? IdeStore.ago(nowMs, rev.at) : ""
@@ -925,10 +967,12 @@ struct TaskOutcomeWorkspaceView: View {
         return "\(tag) — \((rel == "now" || rel.hasSuffix("ago") || rel.contains(" ")) ? rel : "\(rel) ago")"
     }
     private func syncPinnedRevision(for detail: TaskOutcomeDetail?, itemUpdated: Int64) {
-        guard pinnedRev == nil, let detail, let latest = detail.outcomeHistory.last else { return }
+        guard pinnedRev == nil, let detail else { return }
+        let clean = TaskOutcomeRevision.deduplicateHistory(detail.outcomeHistory)
+        guard let latest = clean.last else { return }
         if itemUpdated > 0 && detail.updated > 0 && detail.updated < itemUpdated { return }
         let nonempty: (String) -> Bool = { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if detail.outcomeHistory.count > 1 || [latest.outcome, latest.outcomeHtml, latest.outcomeDiff, latest.why, latest.need].contains(where: nonempty) { pinnedRev = latest.rev }
+        if clean.count > 1 || [latest.outcome, latest.outcomeHtml, latest.outcomeDiff, latest.why, latest.need].contains(where: nonempty) { pinnedRev = latest.rev }
     }
     private var taskProjectSlug: String? {
         let slug = CalmRailModel.canonicalProjectSlug(item.project, projects: s.projects)
@@ -963,8 +1007,18 @@ struct TaskOutcomeWorkspaceView: View {
     }
     @ViewBuilder private func outcomeDiffBlock(_ diff: String) -> some View {
         if !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            VStack(alignment: .leading, spacing: 6) { Text("Code Diff").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted); DiffOutcomeView(diff: diff, onOpenFile: { _ = s.openFileTab(path: $0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode) }.padding(.top, 4)
+            DiffOutcomeView(diff: diff, onOpenFile: { _ = s.openFileTab(path: $0, projectSlug: taskProjectSlug, baseDir: taskBaseDir, preferDiff: true) }, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode).padding(.top, 22)
         }
+    }
+
+    static func cleanDisplayDuration(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return "" }
+        if t.range(of: #"^(?:took\s+)?[0-4]s$"#, options: [.regularExpression, .caseInsensitive]) != nil { return "" }
+        if let r = t.range(of: #"^[0-4]s\s*/\s*"#, options: [.regularExpression, .caseInsensitive]) {
+            return String(t[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return t
     }
 
     static func sidebarIconName(for item: TaskItem, hasUnmetDeps: Bool = false) -> String {
@@ -1065,7 +1119,7 @@ struct TaskOutcomeWorkspaceView: View {
         let inlineDecision = Self.inlineDecision(for: item, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
         let statusLabel = Self.resolvedStatusLabel(for: item, detail: detail, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
         let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : ((isNeeds || isWorking || isSubBackedWorking) ? Ink.honey : Ink.muted))
-        let durText = CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
+        let durText = Self.cleanDisplayDuration(CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects))
         let latestActivityAt = max(item.updated, backingSub?.updated ?? 0, stepRows.last?.step.at ?? 0)
         let agoRaw = latestActivityAt > 0 ? IdeStore.ago(s.now, latestActivityAt) : ""
         let agoText = agoRaw.isEmpty ? "" : ((agoRaw == "now" || agoRaw.hasSuffix("ago") || agoRaw.contains(" ")) ? agoRaw : "\(agoRaw) ago")
@@ -1078,339 +1132,48 @@ struct TaskOutcomeWorkspaceView: View {
             let fallbackTitle = idx < depTitles.count ? depTitles[idx].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             return (did, CalmRailModel.cleanTitle(depTask?.title.isEmpty == false ? depTask!.title : (!fallbackTitle.isEmpty ? fallbackTitle : "Prerequisite task")))
         }
+        let controls: [TaskSettingControl] = detail?.controls ?? []
+        let earlierRevs: [TaskOutcomeRevision] = revState.history.filter { $0.rev < (revState.displayed?.rev ?? 0) }
+        let deltaRecalled: [TaskRecalledItem] = (detail?.recalled ?? []).filter { $0.source == "influence" }
+        let detailMissing = detail == nil || (item.updated > 0 && detail!.updated < item.updated)
+        let hasPinnedContent = pinnedRev != nil && revState.displayed != nil && (!bodyText.isEmpty || !fullHtml.isEmpty || !fullDiff.isEmpty)
+        let stale = !hasPinnedContent && archivedRev == nil && (!item.outcomeComplete || (isNeeds && (detail?.outcome.isEmpty != false) && item.outcome.isEmpty)) && detailMissing
+        let timedOut = loadTimedOut && stale
+        let showQuietProgress = bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent"))
+        let showSecondaryHair = !earlierRevs.isEmpty || !deltaRecalled.isEmpty || !stepRows.isEmpty || (!fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines))
+
         ScrollViewReader { scrollProxy in
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(CalmRailModel.cleanTitle(item.title.isEmpty ? item.displayTitle : item.title))
-                            .font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 10) {
-                            Text(statusLabel).font(Ink.metaFont(.medium)).foregroundStyle(statusColor)
-                            if !durText.isEmpty { Text(durText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
-                            if !agoText.isEmpty { Text(agoText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
-                            if let dec = inlineDecision {
-                                let picked = s.selectedClarifyOption.flatMap { dec.clarifyOptions.contains($0) ? $0 : nil }
-                                Button { withAnimation(.easeOut(duration: 0.2)) { scrollProxy.scrollTo("inline-decision", anchor: .bottom) } } label: {
-                                    Text(picked != nil ? "Choice selected" : (!dec.clarifyFields.isEmpty ? "Review" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision")))
-                                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
-                                }.buttonStyle(HandPlain()).handCursor().help("Jump to pending decision below")
-                            }
-                            Spacer(minLength: 8)
-                            Button { outcomeSelectMode.toggle() } label: {
-                                Text(outcomeSelectMode ? "Cancel select" : "Select").font(Ink.metaFont(.medium))
-                                    .foregroundStyle(outcomeSelectMode ? Ink.honey : Ink.muted).contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor().help("Select any image, chart, widget, or element to comment on (or ⌥Click any element)")
-                            Button { s.speakTaskOutcome(item) } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: s.ttsSpeaking ? "stop.fill" : "speaker.wave.2").font(.system(size: 11))
-                                    Text(s.ttsSpeaking ? "Stop" : "Listen").font(Ink.metaFont(.medium))
-                                    Text("⌘L").font(mono(9.5)).foregroundStyle(s.ttsSpeaking ? Ink.alert.opacity(0.8) : Ink.faint)
-                                }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
-                            if isDone || isNeeds {
-                                Button {
-                                    if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }
-                                    else { s.recordOptimisticUnread(item.id); onToggleKeepUnread() }
-                                } label: {
-                                    Text(isUnread ? "Mark read" : "Mark unread").font(Ink.metaFont(.medium))
-                                        .foregroundStyle(isUnread ? Ink.honey : Ink.muted).contentShape(Rectangle())
-                                }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark this task as read" : "Mark this task as unread")
-                            } else {
-                                Button { s.settleTask(item.id) } label: {
-                                    Text("Mark done").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).contentShape(Rectangle())
-                                }.buttonStyle(HandPlain()).handCursor()
-                            }
+                VStack(alignment: .leading, spacing: 0) {
+                    outcomeHeaderSection(statusLabel: statusLabel, statusColor: statusColor, durText: durText, agoText: agoText, isDone: isDone, isNeeds: isNeeds, isUnread: isUnread, isWaitingOn: isWaitingOn, inlineDecision: inlineDecision, blockingDeps: blockingDeps, scrollProxy: scrollProxy)
+                        .padding(.bottom, 16)
+                    Hair().opacity(0.65).padding(.bottom, 20)
+
+                    VStack(alignment: .leading, spacing: 20) {
+                        outcomeControlsSection(controls)
+                        if revState.hasNewerUpdate, let latest = revState.latest { outcomeNewerBanner(latest: latest) }
+                        if isNeeds || archivedRev != nil {
+                            outcomeLabeled("Context", markdown: showWhy)
+                            outcomeLabeled("Waiting on", markdown: showNeed)
                         }
-                        if (isWaitingOn || !blockingDeps.isEmpty) && !blockingDeps.isEmpty {
-                            HStack(spacing: 4) {
-                                Text("Waiting on").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                                ForEach(Array(blockingDeps.enumerated()), id: \.element.id) { idx, dep in
-                                    Button {
-                                        if let onSelectTask, sessionTasks.contains(where: { $0.id == dep.id }) { onSelectTask(dep.id) } else { s.open(task: dep.id) }
-                                    } label: {
-                                        Text(idx + 1 < blockingDeps.count ? "\(dep.label)," : dep.label)
-                                            .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).underline().lineLimit(1)
-                                    }.buttonStyle(HandPlain()).handCursor()
-                                }
-                                Spacer(minLength: 0)
-                            }
+                        outcomeEmbed(html: fullHtml, path: htmlPath, version: htmlVersion, loading: $htmlLoading)
+                        outcomeBodyContent(bodyText: bodyText, fullHtml: fullHtml, fullDiff: fullDiff, showQuietProgress: showQuietProgress, liveProgress: w.liveProgress, activeSubs: activeSubs, isFetching: isFetching, stale: stale, timedOut: timedOut, isNeeds: isNeeds, isDone: isDone, isWaitingOn: isWaitingOn, isSubBackedWorking: isSubBackedWorking, hasClarifyCard: hasClarifyCard, archivedRev: archivedRev, showWhy: showWhy, showNeed: showNeed, inlineDecision: inlineDecision)
+                        if let dec = inlineDecision {
+                            if !dec.clarifyFields.isEmpty { StructuredReviewCard(task: dec, s: s).id("inline-decision").padding(.top, 4) }
+                            else { ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true).id("inline-decision").padding(.top, 4) }
+                        } else if isErr && !item.hasPendingApproval && showInlineDecisionSubmit {
+                            InlineNeedsErrorCard(task: item, s: s).id("inline-decision").padding(.top, 4)
                         }
                     }
-                    let controls = detail?.controls ?? []
-                    if !controls.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "slider.horizontal.3").font(.system(size: 11)).foregroundStyle(Ink.honey)
-                                Text("Quick Settings for This Task").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
-                            }
-                            ForEach(controls) { ctrl in
-                                HStack(alignment: .center, spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 6) {
-                                            Text(ctrl.title).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).textSelection(.enabled)
-                                            if !ctrl.active && !ctrl.currentText.isEmpty {
-                                                Text("Now: \(ctrl.currentText)").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                                            }
-                                        }
-                                        if !ctrl.detail.isEmpty {
-                                            Text(ctrl.detail).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                        }
-                                    }.frame(maxWidth: .infinity, alignment: .leading)
-                                    HStack(spacing: 6) {
-                                        if ctrl.active {
-                                            Button("Undo") { s.applyTaskSetting(key: ctrl.key, value: ctrl.undoValue, taskId: item.id) }.buttonStyle(Pill()).fixedSize()
-                                        } else {
-                                            Button(ctrl.buttonLabel) { s.applyTaskSetting(key: ctrl.key, value: ctrl.targetValue, extraJson: ctrl.extraJson, taskId: item.id) }.buttonStyle(Pill(primary: true)).fixedSize()
-                                        }
-                                        Button("Settings") { s.openHiveTarget("hive://settings?tab=\(ctrl.section)") }.buttonStyle(Pill()).fixedSize()
-                                    }
-                                }
-                                .padding(.horizontal, 12).padding(.vertical, 10)
-                                .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ctrl.active ? Ink.good.opacity(0.4) : Ink.honey.opacity(0.35)))
-                            }
-                        }
-                    }
-                    if revState.hasNewerUpdate, let latest = revState.latest {
-                        HStack(spacing: 10) {
-                            Circle().fill(Ink.honey).frame(width: 6, height: 6)
-                            Text("New update available").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
-                            Spacer(minLength: 8)
-                            Button { pinnedRev = latest.rev } label: {
-                                Text("View latest").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).padding(.horizontal, 10).frame(height: 28)
-                                    .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45))).contentShape(Capsule())
-                            }.buttonStyle(HandPlain()).handCursor()
-                        }.padding(.horizontal, 12).padding(.vertical, 6).background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35)))
-                    }
-                    if isNeeds || archivedRev != nil {
-                        outcomeLabeled("Context", markdown: showWhy)
-                        outcomeLabeled("Waiting on", markdown: showNeed)
-                    }
-                    outcomeEmbed(html: fullHtml, path: htmlPath, version: htmlVersion, loading: $htmlLoading)
-                    VStack(alignment: .leading, spacing: 10) {
-                        let detailMissing = detail == nil || (item.updated > 0 && detail!.updated < item.updated)
-                        let hasPinnedContent = pinnedRev != nil && revState.displayed != nil && (!bodyText.isEmpty || !fullHtml.isEmpty || !fullDiff.isEmpty)
-                        let stale = !hasPinnedContent && archivedRev == nil && (!item.outcomeComplete || (isNeeds && (detail?.outcome.isEmpty != false) && item.outcome.isEmpty)) && detailMissing
-                        let timedOut = loadTimedOut && stale
-                        let showQuietProgress = bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent"))
-                        if showQuietProgress {
-                            let cleanProg = SubagentHistoryBody.compactFailoverNote(w.liveProgress) ?? w.liveProgress
-                            HStack(spacing: 8) {
-                                if item.status == "working" { Spinner() }
-                                Text(cleanProg).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1).textSelection(.enabled)
-                            }
-                        }
-                        ForEach(activeSubs) { sub in
-                            let subId = sub.id.isEmpty ? "task:\(sub.taskId)" : sub.id, subTitle = sub.name.isEmpty ? "Delegated subagent" : sub.name
-                            HStack(spacing: 8) {
-                                Spinner(accent: true)
-                                Text(subTitle).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                                Spacer(minLength: 4)
-                                Button { _ = s.openSubagentTab(subId: subId, title: subTitle, taskId: item.id, projectSlug: taskProjectSlug ?? "") } label: {
-                                    HStack(spacing: 3) { Text("Inspect").font(Ink.metaFont(.medium)); Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)) }.foregroundStyle(Ink.link)
-                                }.buttonStyle(HandPlain()).handCursor().help("Open live subagent transcript in right panel")
-                            }.padding(.vertical, 2)
-                        }
-                        if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
-                        if isFetching && stale && !timedOut {
-                            HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }
-                        } else if (s.taskOutcomeErrors.contains(item.id) || timedOut) && stale {
-                            HStack(spacing: 10) {
-                                Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                                Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
-                            }
-                        } else if bodyText.isEmpty && w.liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && inlineDecision == nil && (archivedRev != nil ? (showWhy.isEmpty && showNeed.isEmpty) : (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty))) {
-                            Text(archivedRev != nil ? "No details recorded for this update." : (isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : ((isWaitingOn && !isSubBackedWorking) ? "Waiting — starts automatically once its prerequisite finishes." : ((item.status == "working" || isSubBackedWorking) ? "In progress — updates will appear here." : (item.status == "idle" ? "Paused — resume to continue." : "Queued — updates will appear once work starts."))))))
-                                .font(Ink.bodyFont).foregroundStyle(Ink.faint)
-                        }
-                        outcomeDiffBlock(fullDiff)
-                    }
-                    let earlierRevs = revState.history.filter { $0.rev < (revState.displayed?.rev ?? 0) }
-                    if !earlierRevs.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button { showEarlierRevisions.toggle() } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: showEarlierRevisions ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                    Text("Earlier updates (\(earlierRevs.count))").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                    Spacer()
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
-                            if showEarlierRevisions {
-                                VStack(alignment: .leading, spacing: 14) {
-                                    ForEach(Array(earlierRevs.reversed().enumerated()), id: \.element.rev) { rIdx, rev in
-                                        let isLatest = rev.isCurrent || rev.rev == revState.latest?.rev, rWhy = Self.stripBlockedPrefix(rev.why), rNeed = Self.stripBlockedPrefix(rev.need)
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            if rIdx > 0 { Hair() }
-                                            Text(Self.revisionHeaderLabel(rev: rev, isLatest: isLatest, nowMs: s.now)).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                            outcomeLabeled("Context", markdown: (!rWhy.isEmpty && !Self.isDuplicateWaitingCopy(rWhy, of: [rev.outcome])) ? rWhy : "")
-                                            outcomeLabeled("Waiting on", markdown: (!rNeed.isEmpty && !Self.isDuplicateWaitingCopy(rNeed, of: [rWhy, rev.outcome])) ? rNeed : "")
-                                            outcomeEmbed(html: rev.outcomeHtml, path: rev.id > 0 ? "/api/tasks/\(item.id)/outcome/view?rev=\(rev.id)" : "/api/tasks/\(item.id)/outcome/view", version: rev.id > 0 ? Int64(rev.id) : max(rev.at, item.updated, 1), loading: .constant(false))
-                                            if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
-                                            outcomeDiffBlock(rev.outcomeDiff)
-                                        }
-                                    }
-                                }.padding(.top, 4)
-                            }
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(Ink.card.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
-                    }
-                    if let dec = inlineDecision {
-                        if !dec.clarifyFields.isEmpty { StructuredReviewCard(task: dec, s: s).id("inline-decision").padding(.top, 4) }
-                        else {
-                            ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true)
-                                .id("inline-decision").padding(.top, 4)
-                        }
-                    } else if isErr && !item.hasPendingApproval && showInlineDecisionSubmit {
-                        InlineNeedsErrorCard(task: item, s: s).id("inline-decision").padding(.top, 4)
-                    }
-                    let deltaRecalled = (detail?.recalled ?? []).filter { $0.source == "influence" }
-                    if !deltaRecalled.isEmpty {
-                        Hair()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button { showRecalled.toggle() } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                        .rotationEffect(.degrees(showRecalled ? 90 : 0))
-                                    Text("Adapted to \(deltaRecalled.count) preference\(deltaRecalled.count == 1 ? "" : "s")").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                    Spacer()
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
-                            if showRecalled {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(deltaRecalled) { rec in
-                                        let isExp = expandedRecalledIds.contains(rec.id)
-                                        let showMenu = openRecalledMenuId == rec.id
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            HStack(alignment: .center, spacing: 8) {
-                                                Button {
-                                                    if isExp { expandedRecalledIds.remove(rec.id) } else { expandedRecalledIds.insert(rec.id) }
-                                                } label: {
-                                                    Text(rec.title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                                }.buttonStyle(HandPlain()).handCursor()
-                                                Button {
-                                                    openRecalledMenuId = showMenu ? nil : rec.id
-                                                } label: {
-                                                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted)
-                                                        .frame(width: 26, height: 24).background(showMenu ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                                                }.buttonStyle(HandPlain()).handCursor().help("More options")
-                                            }
-                                            if isExp {
-                                                if !rec.changedTo.isEmpty { Text(rec.changedTo).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
-                                                else if !rec.detail.isEmpty { Text(rec.detail).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
-                                                if !rec.quote.isEmpty { Text("“\(rec.quote)”").font(Ink.metaFont).foregroundStyle(Ink.faint).textSelection(.enabled) }
-                                            }
-                                            if showMenu {
-                                                HStack(spacing: 8) {
-                                                    Spacer()
-                                                    Button("Edit in Settings") {
-                                                        openRecalledMenuId = nil
-                                                        s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules")
-                                                    }.buttonStyle(Pill()).fixedSize()
-                                                    Button(rec.kind == "memory" ? "Forget" : "Remove") {
-                                                        openRecalledMenuId = nil
-                                                        s.removeTaskRecalled(rec, taskId: item.id)
-                                                    }.buttonStyle(Pill()).fixedSize()
-                                                }.padding(.top, 2)
-                                            }
-                                        }
-                                        .padding(.horizontal, 10).padding(.vertical, 8)
-                                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
-                                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                        .contextMenu {
-                                            Button(rec.kind == "memory" ? "Forget" : "Remove") { s.removeTaskRecalled(rec, taskId: item.id) }
-                                            Button("Edit") { s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules") }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !stepRows.isEmpty {
-                        Hair()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button { showSteps.toggle() } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showSteps ? 90 : 0))
-                                    Text("Activity & logs").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                    Text("\(stepRows.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
-                                    Spacer()
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
-                            if showSteps {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    ForEach(Array(stepRows.enumerated()), id: \.element.step.id) { idx, row in
-                                        let st = row.step, sub = row.sub, parsed = ChatEntry.fromStepRow(id: st.id, who: st.who, text: st.text)?.entry
-                                        let label = sub.map { "Subagent: \($0.name)\($0.liveLine.isEmpty ? "" : " — \($0.liveLine)")" } ?? ((parsed?.text.isEmpty == false) ? parsed!.text : st.text)
-                                        let stepFile: String = {
-                                            guard sub == nil else { return "" }
-                                            let cand = !st.filePath.isEmpty ? st.filePath : ((parsed?.stepKind == "edit" || parsed?.stepKind == "read") ? (parsed?.stepInput.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : "")
-                                            return (!cand.isEmpty && FileViewerTarget.parse(cand, baseDir: taskBaseDir, projectSlug: taskProjectSlug) != nil) ? cand : ""
-                                        }()
-                                        let stepDiff = !st.diff.isEmpty ? st.diff : (parsed?.stepDiff ?? "")
-                                        let stepAdded = st.added > 0 ? st.added : (parsed?.stepAdded ?? 0), stepRemoved = st.removed > 0 ? st.removed : (parsed?.stepRemoved ?? 0)
-                                        let isEditStep = st.who == "files" || st.who == "edit" || !stepDiff.isEmpty || parsed?.stepKind == "edit"
-                                        let hasDetail = sub != nil || (parsed?.stepInput.isEmpty == false) || (parsed?.stepOutput.isEmpty == false), isExp = expandedStepIds.contains(st.id)
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            Button {
-                                                if let sub { _ = s.openSubagentTab(subId: sub.id, title: sub.name, taskId: item.id, projectSlug: taskProjectSlug ?? ""); return }
-                                                if !stepFile.isEmpty { _ = s.openFileTab(path: stepFile, projectSlug: taskProjectSlug, baseDir: taskBaseDir, inlineDiff: stepDiff.isEmpty ? nil : stepDiff, preferDiff: isEditStep); return }
-                                                guard hasDetail else { return }
-                                                if isExp { expandedStepIds.remove(st.id) } else { expandedStepIds.insert(st.id) }
-                                            } label: {
-                                                HStack(alignment: .center, spacing: 8) {
-                                                    if !stepFile.isEmpty {
-                                                        FileStepLabel(label: label, filePath: stepFile, font: mono(12), iconSize: 13)
-                                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                                    } else {
-                                                        if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) }
-                                                        else if sub?.isWorking == true { Spinner() }
-                                                        Text(label).font(mono(12)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                                                    }
-                                                    if sub == nil && st.source == "subagent" && !st.subagentName.isEmpty { Text(st.subagentName).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).fixedSize() }
-                                                    if let sub, sub.isWorking || sub.status == "error" { Tag(text: sub.isWorking ? "Working" : "Error", color: sub.isWorking ? Ink.honey : Ink.alert, fill: sub.isWorking ? Ink.honeyBg : Ink.alertBg).fixedSize() }
-                                                    if stepAdded > 0 { Text("+\(stepAdded)").font(mono(12)).foregroundStyle(Ink.good).fixedSize() }
-                                                    if stepRemoved > 0 { Text("-\(stepRemoved)").font(mono(12)).foregroundStyle(Ink.alert).fixedSize() }
-                                                    if st.at > 0 { Text(IdeStore.ago(s.now, st.at)).font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize() }
-                                                }.contentShape(Rectangle())
-                                            }.buttonStyle(HandPlain()).handCursor()
-                                            if isExp, let p = parsed {
-                                                VStack(alignment: .leading, spacing: 6) {
-                                                    if !p.stepInput.isEmpty { Text(p.stepInput).font(mono(12)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                                                    if !p.stepOutput.isEmpty {
-                                                        Text(TraceCraftHelpers.renderAnsiTerminalOutput(p.stepOutput, projectSlug: taskProjectSlug, baseDir: taskBaseDir)).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                                                            .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: taskProjectSlug, baseDir: taskBaseDir); return .handled })
-                                                    }
-                                                }.padding(.leading, 12).overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
-                                            }
-                                        }.padding(.vertical, 6)
-                                        if idx + 1 < stepRows.count { Hair().opacity(0.45) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines) {
-                        Hair()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button { showOriginalQuote.toggle() } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
-                                        .rotationEffect(.degrees(showOriginalQuote ? 90 : 0))
-                                    Text("Original instruction").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                    Spacer()
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
-                            if showOriginalQuote {
-                                UnifiedMarkdownView(markdown: fullQuote, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) })
-                            }
-                        }
+
+                    if showSecondaryHair {
+                        Hair().opacity(0.65).padding(.top, 24).padding(.bottom, 16)
+                        outcomeSecondarySection(earlierRevs: earlierRevs, revState: revState, deltaRecalled: deltaRecalled, stepRows: stepRows, fullQuote: fullQuote)
                     }
                 }
                 .frame(maxWidth: centeredMaxWidth ?? .infinity, alignment: .leading)
-                .padding(.horizontal, 24).padding(.vertical, 20)
+                .padding(.horizontal, 24).padding(.vertical, 22)
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.never)
@@ -1442,6 +1205,295 @@ struct TaskOutcomeWorkspaceView: View {
             try? await Task.sleep(for: .seconds(10))
             guard !Task.isCancelled else { return }
             if s.loadingTaskOutcomes.contains(item.id) { loadTimedOut = true }
+        }
+    }
+
+    @ViewBuilder private func outcomeHeaderSection(statusLabel: String, statusColor: Color, durText: String, agoText: String, isDone: Bool, isNeeds: Bool, isUnread: Bool, isWaitingOn: Bool, inlineDecision: TaskItem?, blockingDeps: [(id: Int, label: String)], scrollProxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(CalmRailModel.cleanTitle(item.title.isEmpty ? item.displayTitle : item.title))
+                    .font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 12) {
+                    Button { outcomeSelectMode.toggle() } label: {
+                        Text(outcomeSelectMode ? "Cancel select" : "Select").font(Ink.metaFont(.medium))
+                            .foregroundStyle(outcomeSelectMode ? Ink.honey : Ink.muted).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor().help("Select any image, chart, widget, or element to comment on (or ⌥Click any element)")
+                    Button { s.speakTaskOutcome(item) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: s.ttsSpeaking ? "stop.fill" : "speaker.wave.2").font(.system(size: 11))
+                            Text(s.ttsSpeaking ? "Stop" : "Listen").font(Ink.metaFont(.medium))
+                            Text("⌘L").font(mono(9.5)).foregroundStyle(s.ttsSpeaking ? Ink.alert.opacity(0.8) : Ink.faint)
+                        }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
+                    if isDone || isNeeds {
+                        Button {
+                            if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }
+                            else { s.recordOptimisticUnread(item.id); onToggleKeepUnread() }
+                        } label: {
+                            Text(isUnread ? "Mark read" : "Mark unread").font(Ink.metaFont(.medium))
+                                .foregroundStyle(isUnread ? Ink.honey : Ink.muted).contentShape(Rectangle())
+                        }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark this task as read" : "Mark this task as unread")
+                    } else {
+                        Button { s.settleTask(item.id) } label: {
+                            Text("Mark done").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).contentShape(Rectangle())
+                        }.buttonStyle(HandPlain()).handCursor()
+                    }
+                }.fixedSize()
+            }
+            HStack(spacing: 12) {
+                Text(statusLabel).font(Ink.metaFont(.medium)).foregroundStyle(statusColor)
+                if !durText.isEmpty { Text(durText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+                if !agoText.isEmpty { Text(agoText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+                if let dec = inlineDecision {
+                    let picked = s.selectedClarifyOption.flatMap { dec.clarifyOptions.contains($0) ? $0 : nil }
+                    Button { withAnimation(.easeOut(duration: 0.2)) { scrollProxy.scrollTo("inline-decision", anchor: .bottom) } } label: {
+                        Text(picked != nil ? "Choice selected" : (!dec.clarifyFields.isEmpty ? "Review" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision"))).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                    }.buttonStyle(HandPlain()).handCursor().help("Jump to pending decision below")
+                }
+                Spacer(minLength: 0)
+            }
+            if (isWaitingOn || !blockingDeps.isEmpty) && !blockingDeps.isEmpty {
+                HStack(spacing: 4) {
+                    Text("Waiting on").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                    ForEach(Array(blockingDeps.enumerated()), id: \.element.id) { idx, dep in
+                        Button {
+                            if let onSelectTask, sessionTasks.contains(where: { $0.id == dep.id }) { onSelectTask(dep.id) } else { s.open(task: dep.id) }
+                        } label: {
+                            Text(idx + 1 < blockingDeps.count ? "\(dep.label)," : dep.label)
+                                .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).underline().lineLimit(1)
+                        }.buttonStyle(HandPlain()).handCursor()
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func outcomeControlsSection(_ controls: [TaskSettingControl]) -> some View {
+        if !controls.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3").font(.system(size: 11)).foregroundStyle(Ink.honey)
+                    Text("Quick Settings for This Task").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
+                }
+                ForEach(controls) { ctrl in
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(ctrl.title).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).textSelection(.enabled)
+                                if !ctrl.active && !ctrl.currentText.isEmpty { Text("Now: \(ctrl.currentText)").font(Ink.metaFont).foregroundStyle(Ink.faint) }
+                            }
+                            if !ctrl.detail.isEmpty { Text(ctrl.detail).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 6) {
+                            if ctrl.active { Button("Undo") { s.applyTaskSetting(key: ctrl.key, value: ctrl.undoValue, taskId: item.id) }.buttonStyle(Pill()).fixedSize() }
+                            else { Button(ctrl.buttonLabel) { s.applyTaskSetting(key: ctrl.key, value: ctrl.targetValue, extraJson: ctrl.extraJson, taskId: item.id) }.buttonStyle(Pill(primary: true)).fixedSize() }
+                            Button("Settings") { s.openHiveTarget("hive://settings?tab=\(ctrl.section)") }.buttonStyle(Pill()).fixedSize()
+                        }
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(ctrl.active ? Ink.good.opacity(0.4) : Ink.honey.opacity(0.35)))
+                }
+            }
+        }
+    }
+
+    private func outcomeNewerBanner(latest: TaskOutcomeRevision) -> some View {
+        HStack(spacing: 10) {
+            Circle().fill(Ink.honey).frame(width: 6, height: 6)
+            Text("New update available").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
+            Spacer(minLength: 8)
+            Button { pinnedRev = latest.rev } label: {
+                Text("View latest").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).padding(.horizontal, 10).frame(height: 28)
+                    .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45))).contentShape(Capsule())
+            }.buttonStyle(HandPlain()).handCursor()
+        }.padding(.horizontal, 12).padding(.vertical, 6).background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35)))
+    }
+
+    @ViewBuilder private func outcomeBodyContent(bodyText: String, fullHtml: String, fullDiff: String, showQuietProgress: Bool, liveProgress: String, activeSubs: [SubagentItem], isFetching: Bool, stale: Bool, timedOut: Bool, isNeeds: Bool, isDone: Bool, isWaitingOn: Bool, isSubBackedWorking: Bool, hasClarifyCard: Bool, archivedRev: TaskOutcomeRevision?, showWhy: String, showNeed: String, inlineDecision: TaskItem?) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if showQuietProgress {
+                let cleanProg = SubagentHistoryBody.compactFailoverNote(liveProgress) ?? liveProgress
+                HStack(spacing: 8) {
+                    if item.status == "working" { Spinner() }
+                    Text(cleanProg).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1).textSelection(.enabled)
+                }
+            }
+            ForEach(activeSubs) { sub in
+                let subId = sub.id.isEmpty ? "task:\(sub.taskId)" : sub.id, subTitle = sub.name.isEmpty ? "Delegated subagent" : sub.name
+                Button { _ = s.openSubagentTab(subId: subId, title: subTitle, taskId: item.id, projectSlug: taskProjectSlug ?? "") } label: {
+                    HStack(spacing: 8) {
+                        Spinner(accent: true)
+                        Text(subTitle).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                        if !sub.model.isEmpty { Text(sub.model).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1) }
+                        Spacer(minLength: 0)
+                    }.padding(.vertical, 3).contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).handCursor().help("Open live subagent transcript in right panel")
+            }
+            if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
+            if isFetching && stale && !timedOut {
+                HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }
+            } else if (s.taskOutcomeErrors.contains(item.id) || timedOut) && stale {
+                HStack(spacing: 10) {
+                    Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                    Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
+                }
+            } else if bodyText.isEmpty && liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && inlineDecision == nil && (archivedRev != nil ? (showWhy.isEmpty && showNeed.isEmpty) : (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty))) {
+                Text(archivedRev != nil ? "No details recorded for this update." : (isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : ((isWaitingOn && !isSubBackedWorking) ? "Waiting — starts automatically once its prerequisite finishes." : ((item.status == "working" || isSubBackedWorking) ? "In progress — updates will appear here." : (item.status == "idle" ? "Paused — resume to continue." : "Queued — updates will appear once work starts."))))))
+                    .font(Ink.bodyFont).foregroundStyle(Ink.faint)
+            }
+            outcomeDiffBlock(fullDiff)
+        }
+    }
+
+    @ViewBuilder private func outcomeSecondarySection(earlierRevs: [TaskOutcomeRevision], revState: OutcomeRevisionViewState, deltaRecalled: [TaskRecalledItem], stepRows: [(step: TaskLogStep, sub: SubagentItem?)], fullQuote: String) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if !earlierRevs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button { showEarlierRevisions.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: showEarlierRevisions ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                            Text("Earlier updates (\(earlierRevs.count))").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor()
+                    if showEarlierRevisions {
+                        VStack(alignment: .leading, spacing: 16) {
+                            ForEach(Array(earlierRevs.reversed().enumerated()), id: \.element.rev) { rIdx, rev in
+                                let isLatest = rev.isCurrent || rev.rev == revState.latest?.rev, rWhy = Self.stripBlockedPrefix(rev.why), rNeed = Self.stripBlockedPrefix(rev.need)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    if rIdx > 0 { Hair().opacity(0.6) }
+                                    Text(Self.revisionHeaderLabel(rev: rev, isLatest: isLatest, nowMs: s.now)).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                    outcomeLabeled("Context", markdown: (!rWhy.isEmpty && !Self.isDuplicateWaitingCopy(rWhy, of: [rev.outcome])) ? rWhy : "")
+                                    outcomeLabeled("Waiting on", markdown: (!rNeed.isEmpty && !Self.isDuplicateWaitingCopy(rNeed, of: [rWhy, rev.outcome])) ? rNeed : "")
+                                    outcomeEmbed(html: rev.outcomeHtml, path: rev.id > 0 ? "/api/tasks/\(item.id)/outcome/view?rev=\(rev.id)" : "/api/tasks/\(item.id)/outcome/view", version: rev.id > 0 ? Int64(rev.id) : max(rev.at, item.updated, 1), loading: .constant(false))
+                                    if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
+                                    outcomeDiffBlock(rev.outcomeDiff)
+                                }
+                            }
+                        }.padding(.top, 4)
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 9).background(Ink.card.opacity(0.6), in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+            }
+            if !deltaRecalled.isEmpty { outcomeRecalledSection(deltaRecalled) }
+            if !stepRows.isEmpty { outcomeStepsSection(stepRows) }
+            if !fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button { showOriginalQuote.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showOriginalQuote ? 90 : 0))
+                            Text("Original instruction").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor()
+                    if showOriginalQuote { UnifiedMarkdownView(markdown: fullQuote, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
+                }
+            }
+        }
+    }
+
+    private func outcomeRecalledSection(_ deltaRecalled: [TaskRecalledItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { showRecalled.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(showRecalled ? 90 : 0))
+                    Text("Adapted to \(deltaRecalled.count) preference\(deltaRecalled.count == 1 ? "" : "s")").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                    Spacer()
+                }.contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).handCursor()
+            if showRecalled {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(deltaRecalled) { rec in
+                        let isExp = expandedRecalledIds.contains(rec.id), showMenu = openRecalledMenuId == rec.id
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .center, spacing: 8) {
+                                Button { if isExp { expandedRecalledIds.remove(rec.id) } else { expandedRecalledIds.insert(rec.id) } } label: {
+                                    Text(rec.title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain()).handCursor()
+                                Button { openRecalledMenuId = showMenu ? nil : rec.id } label: {
+                                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 26, height: 24).background(showMenu ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                }.buttonStyle(HandPlain()).handCursor().help("More options")
+                            }
+                            if isExp {
+                                if !rec.changedTo.isEmpty { Text(rec.changedTo).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                                else if !rec.detail.isEmpty { Text(rec.detail).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                                if !rec.quote.isEmpty { Text("“\(rec.quote)”").font(Ink.metaFont).foregroundStyle(Ink.faint).textSelection(.enabled) }
+                            }
+                            if showMenu {
+                                HStack(spacing: 8) {
+                                    Spacer()
+                                    Button("Edit in Settings") { openRecalledMenuId = nil; s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules") }.buttonStyle(Pill()).fixedSize()
+                                    Button(rec.kind == "memory" ? "Forget" : "Remove") { openRecalledMenuId = nil; s.removeTaskRecalled(rec, taskId: item.id) }.buttonStyle(Pill()).fixedSize()
+                                }.padding(.top, 2)
+                            }
+                        }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                        .contextMenu { Button(rec.kind == "memory" ? "Forget" : "Remove") { s.removeTaskRecalled(rec, taskId: item.id) }; Button("Edit") { s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules") } }
+                    }
+                }
+            }
+        }
+    }
+
+    private func outcomeStepsSection(_ stepRows: [(step: TaskLogStep, sub: SubagentItem?)]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { showSteps.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showSteps ? 90 : 0))
+                    Text("Activity & logs").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                    Text("\(stepRows.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+                    Spacer()
+                }.contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).handCursor()
+            if showSteps {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(stepRows, id: \.step.id) { row in
+                        let st = row.step, sub = row.sub, parsed = ChatEntry.fromStepRow(id: st.id, who: st.who, text: st.text)?.entry
+                        let label = sub.map { "Subagent: \($0.name)\($0.liveLine.isEmpty ? "" : " — \($0.liveLine)")" } ?? ((parsed?.text.isEmpty == false) ? parsed!.text : st.text)
+                        let stepFile: String = {
+                            guard sub == nil else { return "" }
+                            let cand = !st.filePath.isEmpty ? st.filePath : ((parsed?.stepKind == "edit" || parsed?.stepKind == "read") ? (parsed?.stepInput.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : "")
+                            return (!cand.isEmpty && FileViewerTarget.parse(cand, baseDir: taskBaseDir, projectSlug: taskProjectSlug) != nil) ? cand : ""
+                        }()
+                        let stepDiff = !st.diff.isEmpty ? st.diff : (parsed?.stepDiff ?? "")
+                        let stepAdded = st.added > 0 ? st.added : (parsed?.stepAdded ?? 0), stepRemoved = st.removed > 0 ? st.removed : (parsed?.stepRemoved ?? 0)
+                        let isEditStep = st.who == "files" || st.who == "edit" || !stepDiff.isEmpty || parsed?.stepKind == "edit"
+                        let hasDetail = sub != nil || (parsed?.stepInput.isEmpty == false) || (parsed?.stepOutput.isEmpty == false), isExp = expandedStepIds.contains(st.id)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Button {
+                                if let sub { _ = s.openSubagentTab(subId: sub.id, title: sub.name, taskId: item.id, projectSlug: taskProjectSlug ?? ""); return }
+                                if !stepFile.isEmpty { _ = s.openFileTab(path: stepFile, projectSlug: taskProjectSlug, baseDir: taskBaseDir, inlineDiff: stepDiff.isEmpty ? nil : stepDiff, preferDiff: isEditStep); return }
+                                guard hasDetail else { return }
+                                if isExp { expandedStepIds.remove(st.id) } else { expandedStepIds.insert(st.id) }
+                            } label: {
+                                HStack(alignment: .center, spacing: 8) {
+                                    if !stepFile.isEmpty {
+                                        FileStepLabel(label: label, filePath: stepFile, font: mono(12), iconSize: 13).frame(maxWidth: .infinity, alignment: .leading)
+                                    } else {
+                                        if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) }
+                                        else if sub?.isWorking == true { Spinner() }
+                                        Text(label).font(mono(12)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    if sub == nil && st.source == "subagent" && !st.subagentName.isEmpty { Text(st.subagentName).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).fixedSize() }
+                                    if let sub, sub.isWorking || sub.status == "error" { Tag(text: sub.isWorking ? "Working" : "Error", color: sub.isWorking ? Ink.honey : Ink.alert, fill: sub.isWorking ? Ink.honeyBg : Ink.alertBg).fixedSize() }
+                                    if stepAdded > 0 { Text("+\(stepAdded)").font(mono(12)).foregroundStyle(Ink.good).fixedSize() }
+                                    if stepRemoved > 0 { Text("-\(stepRemoved)").font(mono(12)).foregroundStyle(Ink.alert).fixedSize() }
+                                    if st.at > 0 { Text(IdeStore.ago(s.now, st.at)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor()
+                            if isExp, let p = parsed {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if !p.stepInput.isEmpty { Text(p.stepInput).font(mono(12)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                                    if !p.stepOutput.isEmpty {
+                                        Text(TraceCraftHelpers.renderAnsiTerminalOutput(p.stepOutput, projectSlug: taskProjectSlug, baseDir: taskBaseDir)).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                            .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: taskProjectSlug, baseDir: taskBaseDir); return .handled })
+                                    }
+                                }.padding(.leading, 12).overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
+                            }
+                        }.padding(.vertical, 4)
+                    }
+                }
+            }
         }
     }
 }

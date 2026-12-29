@@ -831,6 +831,7 @@ pub mod manager;
 pub mod manager_autopsy;
 pub mod memory;
 pub mod ops;
+pub(crate) mod outcome_diff;
 pub mod rules_ops;
 pub mod settings_catalog;
 pub mod setup;

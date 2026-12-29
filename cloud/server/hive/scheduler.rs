@@ -7,10 +7,8 @@ use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
-
 fn auto_update_clis(state: &Path) {
     let stamp = state.join("cli-update.stamp");
     if stamp.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e < Duration::from_secs(12 * 3600)) { return; }
@@ -560,8 +558,10 @@ impl Hive {
         let (tid, at, started, old_act, ph, last_log, work_logs) = (r["id"].as_i64().unwrap_or(0), r["at"].as_i64().unwrap_or(0), r["started_at"].as_i64().unwrap_or(0), r["active_ms"].as_i64().unwrap_or(0).max(0), r["phase_changed_at"].as_i64().unwrap_or(0), r["last_log_at"].as_i64().unwrap_or(0), r["work_logs"].as_i64().unwrap_or(0));
         if tid <= 0 { return; }
         let (last_act, base_ph) = (last_log.max(ph).max(started).max(at), if ph > 0 { ph } else if started > 0 { started } else { at });
-        let next_act = old_act + if work_logs > 0 && last_log > base_ph { (last_log - base_ph).min(ts - base_ph).max(0) } else { 0 };
-        self.db.run("update tasks set status='open', started_at=?, active_ms=?, phase_changed_at=?, updated=? where id=? and status='working'", args!(if next_act > 0 { started } else { 0 }, next_act, ts, if last_act > 0 { last_act } else { ts }, tid));
+        let delta = if work_logs > 0 && last_log > base_ph { (last_log - base_ph).min(ts - base_ph).max(0) } else { 0 };
+        let keep_ext = s(&r["mode"]) == "external" && old_act == 0 && delta > 0 && delta < 5_000;
+        let next_act = if keep_ext { 0 } else { old_act + delta };
+        self.db.run("update tasks set status='open', started_at=?, active_ms=?, phase_changed_at=?, updated=? where id=? and status='working'", args!(if next_act > 0 || keep_ext { started } else { 0 }, next_act, ts, if last_act > 0 { last_act } else { ts }, tid));
     }
 
     pub(crate) fn demote_excess_working_checklists(&self, aid: i64, exclude: &std::collections::HashSet<i64>, ts: i64) -> Vec<i64> {
@@ -1141,7 +1141,7 @@ impl Hive {
         let (assignee, raw_est, ts) = (Self::normalize_assignee(&t["assignee"]), t["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080), now());
         let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &proj, raw_est) } else if s(&t["quote"]) != "Imported session" { crate::db::timing_analytics::default_estimate_mins(self, &proj) } else { 0 };
         let (folder_norm, writes, reads) = (crate::db::canonical_folder(&s(&req_ctx["folder"])), Self::parse_footprints(&t["writes"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))), Self::parse_footprints(&t["reads"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))));
-        let parent_tid_ctx = req_ctx["parent_task_id"].as_i64().unwrap_or(0);
+        let parent_tid_ctx = req_ctx["parent_task_id"].as_i64().unwrap_or(0).max(req_ctx["monitor_task"].as_i64().unwrap_or(0));
         let mut exclude_fp = Self::parse_depends_on(&req_ctx["target_tasks"]);
         if parent_tid_ctx > 0 {
             if !exclude_fp.contains(&parent_tid_ctx) { exclude_fp.push(parent_tid_ctx); }
@@ -1165,17 +1165,16 @@ impl Hive {
         let blocked_by = self.unresolved_deps(&dep_ids);
         let wait_prog = self.dep_wait_label(&blocked_by, &proj);
         let bound_aid = ext_agent.as_deref().map(|req| self.agent_for_session(req, 0));
+        let replaces_id = t["replaces"].as_i64().unwrap_or(0);
         if let Some(aid) = bound_aid {
             self.fence_external_agent(aid)?;
             if mode == "external" {
-                let replaces_id = t["replaces"].as_i64().unwrap_or(0);
                 let exclude: Vec<i64> = (replaces_id > 0).then_some(replaces_id).into_iter().collect();
-                if let Some(dup) = self.find_recent_duplicate_task(aid, assignee, (&s(&t["title"]), &s(&t["quote"])), (&exclude, skip_quote_ids), 10_000) {
-                    if let Some(existing_id) = dup["id"].as_i64().filter(|&id| id > 0) {
-                        return Ok(existing_id);
-                    }
-                }
+                if let Some(existing_id) = self.find_recent_duplicate_task(aid, assignee, (&s(&t["title"]), &s(&t["quote"])), (&exclude, skip_quote_ids), 10_000).and_then(|d| d["id"].as_i64()).filter(|&id| id > 0) { return Ok(existing_id); }
             }
+        }
+        if replaces_id <= 0 && parent_tid_ctx <= 0 && s(&t["quote"]) != "Imported session" && !matches!(s(&t["status"]).as_str(), "done" | "dropped") {
+            if let Some(existing_id) = self.coalesce_near_duplicate_active_task(&proj, bound_aid.unwrap_or(0), assignee, &s(&t["title"]), &s(&t["quote"])) { return Ok(existing_id); }
         }
         let (init_status, init_agent, init_prog) = if assignee == "owner" {
             if let Some(wp) = wait_prog { let p = s(&t["progress"]); ("waiting_on".to_string(), bound_aid, if p.trim().is_empty() { wp } else { p }) }

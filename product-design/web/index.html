@@ -7,9 +7,10 @@
 <meta name="color-scheme" content="dark">
 <title>Hive</title>
 <link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png"><link rel="manifest" href="manifest.json">
+<style>body.v5-on>main{display:none!important}html,body{background:#0b0d12}</style>
 <link rel="stylesheet" href="app.css"><link rel="stylesheet" href="calm-rail-v5.css">
 </head>
-<body>
+<body class="v5-on"><script>if(new URLSearchParams(location.search).get('legacy')==='1')document.body.classList.remove('v5-on');</script>
 <dialog id="spot" aria-label="Search Hive" onclick="if(event.target===this)this.close()">
   <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and Knowledge Base" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
   <div id="results"></div>
@@ -79,7 +80,7 @@
     <div id="queued-banner" class="queued-strip" hidden></div>
     <div id="reply-banner" class="reply-banner" hidden></div>
     <div id="voice-dl" hidden></div>
-    <div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" oninput="syncComposer()" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><button type="button" id="audit-btn" class="btn" hidden onclick="loadAuditPlan()" title="Scan this folder and build an audit plan">Audit codebase</button><datalist id="s-folders"></datalist>
+    <div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" oninput="syncComposer()" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><datalist id="s-folders"></datalist>
       <span id="ai-picks" class="ai-picks" hidden></span><!-- @rule-exempt:hive.no-native-dropdowns-or-sheets reason="hidden backing form controls for custom dark popover #ai-picks" --><select id="provider" aria-label="Provider" hidden><option value="">Provider</option></select><select id="effort" aria-label="Effort" hidden><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option><option>ultra</option></select><select id="model" aria-label="Model" hidden><option value="">Model</option></select>
     </div><input id="files" type="file" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none">
     <div class="box">
@@ -98,7 +99,7 @@
 <div id="outcome-pick-box" aria-hidden="true"></div><div id="outcome-pick-tag" aria-hidden="true"></div>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js'), import('./calm-rail-v5.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, createImageLightboxController, foldLogBlocks, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, reconcileLogDelivery, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, findProjectMeta, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget, createFileViewerController }, { createCalmRailV5Controller, activeBackingSubagent, bindStructuredReviewHandlers, hasStructuredReviewFields, createOptimisticWaitingGuard, createWebDraftStore, renderThoughtDisclosureHtml }]) => {
+Promise.all([import('./chat.js'), import('./panels.js'), import('./calm-rail-v5.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, createImageLightboxController, foldLogBlocks, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, reconcileLogDelivery, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, findProjectMeta, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget, createFileViewerController }, { createCalmRailV5Controller, activeBackingSubagent, bindStructuredReviewHandlers, hasStructuredReviewFields, createOptimisticWaitingGuard, createWebDraftStore, renderThoughtDisclosureHtml, isTouchMobileDevice, syncMobileComposerAttrs, syncVisualViewport }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator', 'orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
@@ -128,7 +129,7 @@ async function api(path, body, method, opts = {}) {
     }
   }
 }
-let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'agents', chat = 0, rows = [], subagents = [], queuedMessages = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesScope = null, rulesQuery = '', rulesSort = 'default', rulesAddOpen = false, appsTab = 'yours', dataTab = 'kb_view', kbSubTab = 'people', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, pairTicket = '', pairNote = '', pairRevealed = false, build = null, dashAt = '', digestOpen = false, auditPlan = null, loadingAudit = false, voiceStatus = null, voiceSaving = false, ttsStatus = null, ttsInstalling = false, ttsSpeaking = false, submitAsQueue = false;
+let state = { tasks: [], nodes: [], objects: [], object_kinds: [], planning: false }, view = 'agents', chat = 0, rows = [], subagents = [], queuedMessages = [], openSub = null, older = false, gen = 0, busy = false, extra = null, sessions = [], viewSig = null, rulesScope = null, rulesQuery = '', rulesSort = 'default', rulesAddOpen = false, appsTab = 'yours', dataTab = 'kb_view', kbSubTab = 'people', kbQuery = '', kbOpenId = '', creds = [], credQuery = '', learnOpen = false, learnFocus = '', learnExclude = [], addCredOpen = false, kbHealth = null, managerOpen = false, managerSec = '', managerBusy = false, usageKey = '', usageCache = Object.create(null), usageLoading = false, pairTicket = '', pairNote = '', pairRevealed = false, build = null, dashAt = '', digestOpen = false, voiceStatus = null, voiceSaving = false, ttsStatus = null, ttsInstalling = false, ttsSpeaking = false, submitAsQueue = false;
 const { draftKeyFor, draftKey, pruneStaleDraftAliases, loadDraft, clearDraftNow, saveDraft, syncRemote: syncRemoteDrafts } = createWebDraftStore({
   api, getById: () => byId, getChat: () => chat,
   onClearActive: () => { const b = $('#prompt'); if (b && b.value) { b.value = ''; grow(); } },
@@ -223,7 +224,7 @@ async function go(v, id = 0, mode = 'dashboard') {
   files.switchKey(draftKey());
   if (pb) grow();
   $('#view').innerHTML = ''; $('#scroll').scrollTop = 0; note(''); renderTop(); renderBar(); renderSubRail(); await refresh(true);
-  if (view === v && chat === id && v === 'chat' && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
+  if (view === v && chat === id && v === 'chat' && !isTouchMobileDevice()) $('#prompt').focus();
 }
 const ago = (now, at) => { const m = (now - at) / 60000; return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : m < 10080 ? `${m / 1440 | 0}d` : new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); };
 const sessionKey = t => t.agent_role === 'external' && t.agent_name ? 'x:' + t.agent_name : t.agent_id > 0 ? 'a' + t.agent_id : 't' + t.id;
@@ -251,7 +252,6 @@ function syncComposer(forceOpen) {
   const hasVal = !!($('#prompt')?.value.trim() || files.count || fld);
   const focused = ask?.contains(document.activeElement);
   ask?.classList.toggle('open', view !== 'agents' || !!forceOpen || hasVal || focused);
-  if ($('#audit-btn')) $('#audit-btn').hidden = !!chat || !fld;
   renderAiPicks();
 }
 function renderTop() {
@@ -309,6 +309,7 @@ function renderTop() {
   $('#prompt').placeholder = decision ? (choice ? 'Add optional details or send your choice…' : decTask.clarify?.options?.length ? 'Choose above or type your own answer…' : 'Type your reply…') : chat ? 'Steer or reply…' : 'Ask or delegate anything…';
   const blank = !choice && !$('#prompt').value.trim() && !files.count;
   $('#send').disabled = blank;
+  syncMobileComposerAttrs();
   const qb = $('#queue-btn'), canQueue = Boolean(chat && t && t.status === 'working' && !choice);
   if (qb) { qb.hidden = !canQueue; qb.disabled = blank; }
   $('#send').title = canQueue ? 'Send now (steers active run)' : 'Send';
@@ -372,28 +373,20 @@ const md = t => renderRichOutcomeHtml(t, esc);
 let showRawAgentLogs = false;
 function blocks() {
   const t = task(), hasChecklist = t && panelTasksFor(t).length > 0;
-  const src = sessionContent(t, rows).logs.filter(r => !(hasChecklist && !showRawAgentLogs && r.who === 'agent'));
-  return foldLogBlocks(src, { hidden: HIDDEN, steps: STEPS, clean, stepInfoFn: stepInfo });
+  return foldLogBlocks(sessionContent(t, rows).logs.filter(r => !(hasChecklist && !showRawAgentLogs && r.who === 'agent')), { hidden: HIDDEN, steps: STEPS, clean, stepInfoFn: stepInfo });
 }
 function message(r, sources, inSession = Boolean(chat)) {
   if (r.thinking) return renderThoughtDisclosureHtml(r, esc);
   if (r.steps) {
-    const single = r.steps.length === 1;
-    const s0 = r.steps[0];
-    const stepProj = String(byId.get(r.task_id || chat)?.project || (typeof v5 !== 'undefined' && v5?.isActive?.() ? v5.getActiveProject?.() : '') || '').trim();
-    const stepOpts = stepProj ? { project: stepProj } : {};
+    const single = r.steps.length === 1, s0 = r.steps[0], stepProj = String(byId.get(r.task_id || chat)?.project || (typeof v5 !== 'undefined' && v5?.isActive?.() ? v5.getActiveProject?.() : '') || '').trim(), stepOpts = stepProj ? { project: stepProj } : {};
     if (single && !s0.detail && !s0.input && !s0.output) return stepRowHtml(s0, false, esc, stepOpts);
-    const body = r.steps.map(s => stepRowHtml(s, single, esc, stepOpts)).join('');
-    const stat0 = single ? ((s0.added > 0 ? ` <span class="step-add">+${s0.added}</span>` : '') + (s0.removed > 0 ? ` <span class="step-del">-${s0.removed}</span>` : '')) : '';
-    const title = single ? `${esc(s0.label)}${stat0}` : esc(r.summaryLabel || `${r.steps.length} steps`);
+    const body = r.steps.map(s => stepRowHtml(s, single, esc, stepOpts)).join(''), stat0 = single ? ((s0.added > 0 ? ` <span class="step-add">+${s0.added}</span>` : '') + (s0.removed > 0 ? ` <span class="step-del">-${s0.removed}</span>` : '')) : '', title = single ? `${esc(s0.label)}${stat0}` : esc(r.summaryLabel || `${r.steps.length} steps`);
     return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
   }
   if (r.who === 'orchestrator') return '';
   const id = r.task_id || chat, src = sourceLabel(byId.get(id)), ext = !['Hive', 'Direct'].includes(src);
   sources?.set(id, src);
-  if (r.who === 'session input') {
-    return `<details class="input-record" data-log="${Number(r.id)}"${opened.has(r.id) ? ' open' : ''}><summary>Agent instructions</summary><small>The task, rules and context Hive gave the agent.</small><pre>${esc(fullInputs.get(r.id) ?? r.text)}</pre></details>`;
-  }
+  if (r.who === 'session input') return `<details class="input-record" data-log="${Number(r.id)}"${opened.has(r.id) ? ' open' : ''}><summary>Agent instructions</summary><small>The task, rules and context Hive gave the agent.</small><pre>${esc(fullInputs.get(r.id) ?? r.text)}</pre></details>`;
   if (r.who === 'influence') return influenceMsgHtml(r, esc);
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<button type="button" class="shot" onclick="openLightbox('${u}','Screenshot')"><img src="${u}" loading="lazy" alt="Screenshot"></button>`; } catch { return ''; }
   const worker = !inSession && r.task_id && r.who === 'hive' && r.text.startsWith('New task #');
@@ -401,18 +394,14 @@ function message(r, sources, inSession = Boolean(chat)) {
   let text = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim());
   if (!text) return '';
   if (r.who.startsWith('owner')) {
-    const parts = renderOwnerMessagePartsHtml(text, esc, { taskId: r.task_id });
-    const ts = formatMsgTime(r.at), dlv = r.delivery === 'queued' ? '<span style="color:var(--honey);font-weight:500">Delivering…</span>' : (r.delivery === 'read' ? '<span>Read</span>' : '');
+    const parts = renderOwnerMessagePartsHtml(text, esc, { taskId: r.task_id }), ts = formatMsgTime(r.at), dlv = r.delivery === 'queued' ? '<span style="color:var(--honey);font-weight:500">Delivering…</span>' : (r.delivery === 'read' ? '<span>Read</span>' : '');
     return `<div class="msg me" style="flex-direction:column;align-items:flex-end;gap:3px"><div>${parts}</div>${(ts || dlv) ? `<span style="display:flex;align-items:center;gap:6px;font-size:var(--t-meta);color:var(--faint);padding-right:6px">${dlv}${ts ? `<time>${esc(ts)}</time>` : ''}</span>` : ''}</div>`;
   }
-  const taskObj = byId.get(id), msgProj = String(taskObj?.project || '').trim();
-  const projObj = msgProj ? (state.projects || []).find(p => String(p?.slug || '').toLowerCase() === msgProj.toLowerCase()) : null;
-  const agentMsg = parseAgentMessage(r, { text, resolveTask: tid => byId.get(tid), currentProject: msgProj });
+  const taskObj = byId.get(id), msgProj = String(taskObj?.project || '').trim(), projObj = msgProj ? (state.projects || []).find(p => String(p?.slug || '').toLowerCase() === msgProj.toLowerCase()) : null, agentMsg = parseAgentMessage(r, { text, resolveTask: tid => byId.get(tid), currentProject: msgProj });
   if (agentMsg) return renderAgentMessageHtml(agentMsg, { time: formatMsgTime(r.at), renderBody: b => renderRichOutcomeHtml(b, esc, { baseDir: projObj?.path || '', project: msgProj }), esc, openFn: 'openAgentView' });
   let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Waiting</span>' : '';
   if (!inSession && r.task_id) {
-    const lead = `Task #${r.task_id} (${r.task_title}) `;
-    if (text.startsWith(lead)) text = text.slice(lead.length);
+    const lead = `Task #${r.task_id} (${r.task_title}) `; if (text.startsWith(lead)) text = text.slice(lead.length);
     const done = text.startsWith('done: '); if (done) text = text.slice(6);
     tag = `<button class="tag${done ? ' ok' : ''}" onclick="openChat(${r.task_id})">${esc(r.task_title || 'Task')}</button>`;
   }
@@ -424,65 +413,35 @@ $('#view')?.addEventListener?.('toggle', async ({target:el}) => {
   if (!el.matches('details.input-record') || !el.isConnected) return;
   const id = Number(el.dataset.log), row = rows.find(r => r.id === id);
   if (!el.open) { opened.delete(id); return; }
-  opened.add(id);
-  if (!row?.truncated || !row.task_id || fullInputs.has(id)) return;
-  const pre = el.querySelector('pre');
-  pre.textContent = row.text + '\nLoading full input…';
-  try {
-    const result = await api(`/api/tasks/${row.task_id}/inputs/${id}`);
-    if (!el.isConnected) return;
-    fullInputs.set(id, result.text);
-    pre.textContent = result.text;
-  } catch { pre.textContent = row.text + '\nCouldn’t load full input. Close and reopen to retry.'; }
+  opened.add(id); if (!row?.truncated || !row.task_id || fullInputs.has(id)) return;
+  const pre = el.querySelector('pre'); pre.textContent = row.text + '\nLoading full input…';
+  try { const result = await api(`/api/tasks/${row.task_id}/inputs/${id}`); if (!el.isConnected) return; fullInputs.set(id, result.text); pre.textContent = result.text; }
+  catch { pre.textContent = row.text + '\nCouldn’t load full input. Close and reopen to retry.'; }
 }, true);
 // Within a view generation, rows only grow by appending new activity or prepending history.
 let lastActivity = null;
-function sameSpeakers(sources) {
-  for (const [id, label] of sources) {
-    if (sourceLabel(byId.get(id)) !== label) return false;
-  }
-  return true;
-}
+function sameSpeakers(sources) { for (const [id, label] of sources) if (sourceLabel(byId.get(id)) !== label) return false; return true; }
 function renderChat(stick) {
   renderSubRail();
-  const status = chat ? task()?.status : undefined;
-  const waiting = chat ? status === 'working' : !!state.planning;
-  const proof = chat && task() && taskProof(task(), state.agents);
-  const dlvSig = rows.filter(r => r?.who === 'owner' && r.delivery).map(r => `${r.id}:${r.delivery}`).join(',');
+  const status = chat ? task()?.status : undefined, waiting = chat ? status === 'working' : !!state.planning, proof = chat && task() && taskProof(task(), state.agents), dlvSig = rows.filter(r => r?.who === 'owner' && r.delivery).map(r => `${r.id}:${r.delivery}`).join(',');
   const key = JSON.stringify([gen, chat, rows.length, dlvSig, older, status, waiting, proof?.line || '']);
   if (lastActivity?.key === key && sameSpeakers(lastActivity.sources)) return;
-  const sources = new Map();
-  const el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
+  const sources = new Map(), el = $('#scroll'), atEnd = stick || el.scrollHeight - el.scrollTop - el.clientHeight < 80, list = blocks();
   let html = (older ? '<div style="text-align:center;padding:0 0 12px"><button class="btn" onclick="loadOlder(false,true)">Load earlier logs</button></div>' : '') + list.map(row => message(row, sources)).join('');
   if (proof?.line) html = `<div class="proof${proof.warn ? ' warn' : ''}" title="${esc(proof.help)}">${esc(proof.line)}</div>` + html;
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
-  if (!list.length && !waiting && !older) {
-    const st = chat ? STATUS[status] : '';
-    html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:var(--t-body)">${esc(st)}</div>` : ''}</div></div>`;
-  }
-  lastActivity = { key, sources };
-  if (html === viewSig) return;
+  if (!list.length && !waiting && !older) { const st = chat ? STATUS[status] : ''; html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:var(--t-body)">${esc(st)}</div>` : ''}</div></div>`; }
+  lastActivity = { key, sources }; if (html === viewSig) return;
   $('#view').innerHTML = viewSig = html;
-  if (atEnd) {
-    if (el.dataset) el.dataset.stickBottom = '1';
-    el.scrollTop = el.scrollHeight;
-  }
+  if (atEnd) { if (el.dataset) el.dataset.stickBottom = '1'; el.scrollTop = el.scrollHeight; }
 }
-$('#view')?.addEventListener?.('load', e => {
-  if (e.target?.tagName !== 'IMG' || pane() !== 'chat') return;
-  const el = $('#scroll');
-  if (el.dataset?.stickBottom === '1') el.scrollTop = el.scrollHeight;
-}, true);
-$('#scroll')?.addEventListener?.('scroll', () => {
-  const el = $('#scroll');
-  if (el.dataset) el.dataset.stickBottom = (el.scrollHeight - el.scrollTop - el.clientHeight < 80) ? '1' : '0';
-}, { passive: true });
+$('#view')?.addEventListener?.('load', e => { if (e.target?.tagName === 'IMG' && pane() === 'chat' && $('#scroll').dataset?.stickBottom === '1') $('#scroll').scrollTop = $('#scroll').scrollHeight; }, true);
+$('#scroll')?.addEventListener?.('scroll', () => { const el = $('#scroll'); if (el.dataset) el.dataset.stickBottom = (el.scrollHeight - el.scrollTop - el.clientHeight < 80) ? '1' : '0'; }, { passive: true });
 const subRank = s => { const st = String(s?.status || '').trim().toLowerCase(); return /^(working|running|active|in_?progress)$/.test(st) ? 0 : /^(needs|waiting_on|open|queued)$/.test(st) ? 1 : 2; };
 const sortSubagents = list => [...(list || [])].sort((a, b) => subRank(a) - subRank(b) || (Number(b?.updated) || 0) - (Number(a?.updated) || 0) || String(a?.id || '').localeCompare(String(b?.id || '')));
 const normSubRows = (r, s) => { const out = (Array.isArray(r?.log) ? r.log : []).map(x => (x && STEPS.has(x.who) ? { ...x, who: 'tool' } : x)).filter(Boolean); if (out.length) return out; const src = r?.subagent || s || {}; return [...(src.prompt ? [{ id: 1, who: 'owner', text: src.prompt }] : []), ...(src.summary ? [{ id: 2, who: 'agent', text: src.summary }] : [])]; };
 async function loadChat(stick) {
-  if (busy) return; busy = true;
-  const g = gen, after = rows.at(-1)?.id || 0;
+  if (busy) return; busy = true; const g = gen, after = rows.at(-1)?.id || 0;
   try {
     const res = chat ? await api(`/api/tasks/${chat}?session=1&after=${after}`) : null;
     const got = chat ? (res.log || []) : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent&tail=80');
@@ -490,26 +449,13 @@ async function loadChat(stick) {
     if (chat && res) {
       if (Array.isArray(res.subagents)) { subagents = sortSubagents(res.subagents); if (openSub && !openSub.loading && typeof refreshSubHistory === 'function') refreshSubHistory(); }
       if (Array.isArray(res.queued_messages)) { queuedMessages = res.queued_messages; renderQueuedBanner(); }
-      const t = task();
-      if (t) {
-        const tot = Number(res.usage?.total ?? res.tokens ?? 0);
-        if (tot > Number(t.tokens || 0)) t.tokens = tot;
-        if (res.receipt?.context_inject && !t.context_inject) t.context_inject = res.receipt.context_inject;
-      }
+      const t = task(); if (t) { const tot = Number(res.usage?.total ?? res.tokens ?? 0); if (tot > Number(t.tokens || 0)) t.tokens = tot; if (res.receipt?.context_inject && !t.context_inject) t.context_inject = res.receipt.context_inject; }
     }
     if (!after) older = chat ? Boolean(res?.has_older) : got.length >= 80;
-    if (got.length) {
-      const seen = new Set(rows.map(r => r.id));
-      rows.push(...got.filter(r => !seen.has(r.id)));
-    }
+    if (got.length) { const seen = new Set(rows.map(r => r.id)); rows.push(...got.filter(r => !seen.has(r.id))); }
     if (chat && res?.delivery_state) reconcileLogDelivery(rows, res.delivery_state);
     if (pane() === 'dashboard') renderObjectiveDash(); else if (pane() === 'tasks' && typeof renderSessionTasks === 'function') renderSessionTasks(); else renderChat(stick);
-  } catch (e) {
-    if (g === gen && pane() === 'chat' && !rows.length) {
-      lastActivity = null;
-      $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`;
-    }
-  }
+  } catch (e) { if (g === gen && pane() === 'chat' && !rows.length) { lastActivity = null; $('#view').innerHTML = viewSig = `<div class="empty">${esc(e.message)}</div>`; } }
   finally { busy = false; }
   if (g === gen && pane() === 'chat' && !chat) loadOlder();
 }
@@ -673,7 +619,7 @@ function paint(html) {
 }
 const isScheduled = (t, now = state.now || Date.now()) => isScheduledBase(t, PENDING, now);
 const fmtSchedule = (t, now = state.now || Date.now()) => fmtScheduleBase(t, now);
-function renderHome() { const ctx = { state, sessions, auditPlan, digestOpen, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc, api, openChat, tick, note }; paint(homePageHtml(ctx)); }
+function renderHome() { const ctx = { state, sessions, digestOpen, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, ago, plural, esc, api, openChat, tick, note }; paint(homePageHtml(ctx)); }
 const newAgent = folder => go('agents').then(() => { syncComposer(true); $(folder ? '#s-folder' : '#prompt').focus(); });
 const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');
 const markDone = (btn,id) => endTasks(btn, [byId.get(id)], 'Completed from Hive');
@@ -697,21 +643,23 @@ function taskOutcomeFreshnessTs(t, sessSubs = []) {
   return Math.max(Number(t.updated || 0), Number(sub?.updated || 0));
 }
 function fetchPanelTaskOutcome(id, force = false, retryCount = 0) {
-  const num = Number(id) || 0; if (!num) return;
+  const num = Number(id) || 0; if (!num) return Promise.resolve(null);
   const item = byId.get(num), cur = taskOutcomes.get(num);
   const wantTs = taskOutcomeFreshnessTs(item), curTs = Math.max(Number(cur?.updated || 0), Number(cur?.active_subagent?.updated || 0));
-  if (!force && cur && curTs >= wantTs && (curTs > 0 || wantTs === 0)) return;
-  if (taskOutcomeLoading.has(num)) return;
+  if (!force && cur && curTs >= wantTs && (curTs > 0 || wantTs === 0)) return Promise.resolve(cur);
+  if (taskOutcomeLoading.has(num)) return Promise.resolve(null);
   taskOutcomeLoading.add(num); taskOutcomeErrors.delete(num);
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : 0;
-  api(`/api/tasks/${num}/outcome`, undefined, 'GET', { idempotent: true, signal: ctrl?.signal }).then(r => {
+  return api(`/api/tasks/${num}/outcome`, undefined, 'GET', { idempotent: true, signal: ctrl?.signal }).then(r => {
     clearTimeout(timer); taskOutcomeLoading.delete(num); taskOutcomes.set(num, r);
     if (openPanelTaskId === num) { syncViewedOutcomeRev(viewedOutcomeRev, num, r, byId.get(num)?.updated); renderObjectiveDash(); } if (v5?.isActive()) v5.render(true);
+    return r;
   }).catch(() => {
     clearTimeout(timer); taskOutcomeLoading.delete(num);
     if (retryCount < 1) return void setTimeout(() => fetchPanelTaskOutcome(num, true, retryCount + 1), 1200);
     taskOutcomeErrors.add(num); if (openPanelTaskId === num) renderObjectiveDash(); if (v5?.isActive()) v5.render(true);
+    return null;
   });
 }
 let taskRailFilter = 'all', replyTargets = [];
@@ -1108,77 +1056,27 @@ async function refresh(stick) { if (v5?.isActive()) return v5.sync();
   try { const [got, hlth] = await Promise.all([api(view === 'rules' ? '/api/rules' : '/api/memory'), api('/api/knowledge/health').catch(() => kbHealth)]); if (view === 'knowledge') creds = (await api('/api/credentials').catch(() => ({ credentials: creds }))).credentials || []; if (g === gen) { extra = got; kbHealth = hlth; renderExtra(); } }
   catch (e) { if (g === gen && !extra) $('#view').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
 }
-async function addRule() {
-  const text = $('#rule').value.trim(), check_cmd = $('#rule-check')?.value.trim() || ''; if (!text) return $('#rule').focus();
-  try { await api('/api/rules', { text, quote: text, scope: rulesScope || '', check_cmd }); $('#rule').value = ''; if ($('#rule-check')) $('#rule-check').value = ''; rulesAddOpen = false; viewSig = null; await refresh(); }
-  catch (e) { alert(e.message); }
-}
-const sure = btn => {
-  if (btn.classList.contains('sure')) return true;
-  btn.classList.add('sure'); btn.textContent = 'Delete'; setTimeout(() => { btn.classList.remove('sure'); btn.textContent = '✕'; }, 3000);
-  return false;
-};
-async function delRule(btn, id) {
-  if (!sure(btn)) return;
-  await api(`/api/rules/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); viewSig = null; refresh();
-}
-function copyText(btn, text) {
-  if (!text) return;
-  const span = btn.querySelector('span') || btn, prev = span.textContent;
-  navigator.clipboard?.writeText(text).then(() => { span.textContent = prev === 'Copy' ? 'Copied' : `Copied ${prev}`; setTimeout(() => { if (span.isConnected) span.textContent = prev; }, 1200); }).catch(() => {});
-}
+async function addRule() { const text = $('#rule').value.trim(), check_cmd = $('#rule-check')?.value.trim() || ''; if (!text) return $('#rule').focus(); try { await api('/api/rules', { text, quote: text, scope: rulesScope || '', check_cmd }); $('#rule').value = ''; if ($('#rule-check')) $('#rule-check').value = ''; rulesAddOpen = false; viewSig = null; await refresh(); } catch (e) { alert(e.message); } }
+const sure = btn => { if (btn.classList.contains('sure')) return true; btn.classList.add('sure'); btn.textContent = 'Delete'; setTimeout(() => { btn.classList.remove('sure'); btn.textContent = '✕'; }, 3000); return false; };
+async function delRule(btn, id) { if (!sure(btn)) return; await api(`/api/rules/${id}`, undefined, 'DELETE').catch(e => alert(e.message)); viewSig = null; refresh(); }
+function copyText(btn, text) { if (!text) return; const span = btn.querySelector('span') || btn, prev = span.textContent; navigator.clipboard?.writeText(text).then(() => { span.textContent = prev === 'Copy' ? 'Copied' : `Copied ${prev}`; setTimeout(() => { if (span.isConnected) span.textContent = prev; }, 1200); }).catch(() => {}); }
 async function overrideRule(btn, id) {
   if (btn) btn.disabled = true;
-  try {
-    const res = await api(`/api/rules/${id}/override`, {}), item = Array.isArray(extra) && extra.find(x => x.id === id);
-    if (item) { if (res.overrides !== undefined) item.overrides = res.overrides; if (res.noisy !== undefined) item.noisy = res.noisy; }
-    viewSig = null; await refresh();
-  } catch (e) { alert(e.message); }
-  finally { if (btn && btn.isConnected) btn.disabled = false; }
+  try { const res = await api(`/api/rules/${id}/override`, {}), item = Array.isArray(extra) && extra.find(x => x.id === id); if (item) { if (res.overrides !== undefined) item.overrides = res.overrides; if (res.noisy !== undefined) item.noisy = res.noisy; } viewSig = null; await refresh(); }
+  catch (e) { alert(e.message); } finally { if (btn && btn.isConnected) btn.disabled = false; }
 }
-async function loadAuditPlan() {
-  if (loadingAudit) return;
-  const folder = ($('#s-folder')?.value || '').trim(); if (!folder) return;
-  loadingAudit = true; const b = $('#audit-btn'); if (b) { b.disabled = true; b.textContent = 'Scanning…'; }
-  try { auditPlan = await api('/api/audit/plan', { folder }); viewSig = null; if (view === 'agents') renderHome(); }
-  catch (e) { note(e.message); } finally { loadingAudit = false; if (b) { b.disabled = false; b.textContent = 'Audit codebase'; } }
-}
-function toggleAuditStep(i) { if (auditPlan?.steps?.[i]) { auditPlan.steps[i].enabled = !auditPlan.steps[i].enabled; viewSig = null; if (view === 'agents') renderHome(); } }
-function dismissAudit() { auditPlan = null; viewSig = null; if (view === 'agents') renderHome(); }
 async function openSubagentHistory(i) {
   if (v5?.isActive()) return v5.openSubagent(i);
-  const s = subagents[i]; if (!s) return;
-  if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id);
-  if (!chat) return;
+  const s = subagents[i]; if (!s) return; if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id); if (!chat) return;
   subRailOpen = true; openSub = { id: s.id, name: s.name || 'Subagent', loading: true, rows: [] }; renderSubRail();
   try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(s.id)}`); if (openSub?.id === s.id) { openSub.loading = false; openSub.name = r?.subagent?.name || openSub.name; openSub.rows = normSubRows(r, s); renderSubRail(); } }
   catch (e) { note(e.message); openSub = null; renderSubRail(); }
 }
 function closeSubHistory() { openSub = null; renderSubRail(); }
-async function refreshSubHistory() {
-  if (!openSub || !chat) return;
-  const id = openSub.id, s = subagents.find(x => x.id === id);
-  try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(id)}`); if (openSub?.id === id) { openSub.loading = false; if (s?.name) openSub.name = s.name; openSub.rows = normSubRows(r, s); renderSubRail(); } } catch {}
-}
-async function startAudit(btn) {
-  const p = auditPlan; if (!p) return;
-  if (!(p.steps || []).some(s => s.enabled)) return note('Select at least one audit step.');
-  auditPlan = null; if (btn) btn.disabled = true;
-  try {
-    const r = await api('/api/sessions', { prompt: `Audit codebase: ${p.name}`, folder: p.folder || ($('#s-folder')?.value || '').trim(), provider: provider.value, model: model.value, effort: $('#effort')?.value || '', audit_plan: p });
-    await tick(); if (r?.id) go('chat', r.id, 'dashboard');
-  } catch (e) { note(e.message); if (btn) btn.disabled = false; }
-}
+async function refreshSubHistory() { if (!openSub || !chat) return; const id = openSub.id, s = subagents.find(x => x.id === id); try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(id)}`); if (openSub?.id === id) { openSub.loading = false; if (s?.name) openSub.name = s.name; openSub.rows = normSubRows(r, s); renderSubRail(); } } catch {} }
 async function delApp(btn, slug) { await api(`/api/apps/${slug}`, undefined, 'DELETE').catch(e => alert(e.message)); tick(); }
-async function importApp(input) {
-  const file = input.files[0]; input.value = ''; if (!file) return;
-  let bundle; try { bundle = JSON.parse(await file.text()); } catch { return alert('That file is not a .hive-addon.json add-on.'); }
-  await api('/api/apps/import', bundle).then(tick, e => alert(e.message));
-}
-function copyLink(btn, slug) {
-  const url = new URL(`/app/${slug}`, location.href).href;
-  (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy share link'; }, 2000); }, () => prompt('Share link', url));
-}
+async function importApp(input) { const file = input.files[0]; input.value = ''; if (!file) return; let bundle; try { bundle = JSON.parse(await file.text()); } catch { return alert('That file is not a .hive-addon.json add-on.'); } await api('/api/apps/import', bundle).then(tick, e => alert(e.message)); }
+function copyLink(btn, slug) { const url = new URL(`/app/${slug}`, location.href).href; (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy share link'; }, 2000); }, () => prompt('Share link', url)); }
 let catalog = {}, effortCatalog = {}, syncingPickers = false, openPop = '';
 let catalogDue = 0, catalogRequest = 0, loadingCatalog = false;
 const provider = $('#provider'), model = $('#model'), effortSel = $('#effort');
@@ -1320,7 +1218,16 @@ const downloadLocalVoice = () => { if (!window.webkit?.messageHandlers?.hiveVoic
 window.__hiveSetNativeVoice = st => { nativeVoice = st || null; renderVoiceDl(); };
 window.__hiveSetIOSApp = info => { window.__hiveIOSApp = info || null; if (view === 'devices') { viewSig = null; renderDevices(); } };
 const reinstallIOSApp = () => { api('/api/approvals/resolve-event', { event: 'restart_hive', detail: 'Owner clicked Install Update in Hive for iPhone' }).catch(() => {}); window.webkit?.messageHandlers?.hiveApp?.postMessage({ action: 'reinstall' }); };
-const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => api(`/api/files?name=${encodeURIComponent(name)}`, { data }), changed: grow, error: note, onPreview: openLightbox });
+const files = attachments({ root: document.querySelector('main'), picker: $('#files'), list: $('#attachments'), upload: (name, data) => {
+  const url = `/api/files?name=${encodeURIComponent(name)}`;
+  if (typeof XMLHttpRequest !== 'function') return api(url, { data });
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest(); x.open('POST', url, true); x.setRequestHeader('content-type', 'application/json');
+    if (x.upload) x.upload.onprogress = ev => note(ev?.lengthComputable && ev.total > 0 ? `Uploading ${name}… ${Math.min(99, Math.round((ev.loaded / ev.total) * 100))}%` : `Uploading ${name}…`);
+    x.onload = () => { let r = {}; try { r = JSON.parse(x.responseText || '{}'); } catch {} x.status >= 200 && x.status < 300 ? resolve(r) : reject(new Error(r.error || `Hive answered ${x.status}`)); };
+    x.onerror = () => reject(new Error('Upload failed')); x.send(JSON.stringify({ data }));
+  });
+}, changed: grow, error: note, onPreview: openLightbox });
 $('#attach').onclick = () => $('#files').click();
 let micBtn = $('#mic'), micBox = $('#prompt'), micNote = $('#note'), stopMic, dictation = 0;
 const cancelDictation = () => { dictation++; stopMic?.(false); };
@@ -1358,7 +1265,7 @@ $('#prompt').oninput = () => { grow(); const v = $('#prompt').value; saveDraft(d
 addEventListener('beforeunload', () => { const b = $('#prompt'); if (b && b.value.trim()) saveDraft(draftKey(), b.value); });
 $('#prompt').onkeydown = e => {
   if (e.key === 'Enter' && e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.isComposing && chat && task()?.status === 'working') { e.preventDefault(); submitAsQueue = true; $('#ask').requestSubmit(); return; }
-  if (sendsOnEnter(e) && !matchMedia('(pointer:coarse)').matches) { e.preventDefault(); submitAsQueue = false; $('#ask').requestSubmit(); }
+  if (sendsOnEnter(e) && !isTouchMobileDevice()) { e.preventDefault(); submitAsQueue = false; $('#ask').requestSubmit(); }
 };
 if ($('#queue-btn')) $('#queue-btn').onclick = () => { submitAsQueue = true; $('#ask').requestSubmit(); };
 $('#ask').onsubmit = e => {
@@ -1424,10 +1331,11 @@ const renderV5SubagentLogsHtml = (subRows, subName = 'Subagent', subObj = null, 
   const raw = Array.isArray(subRows) && subRows.length ? subRows : [...(subObj?.prompt ? [{ id: 1, who: 'owner', text: subObj.prompt }] : []), ...(subObj?.summary ? [{ id: 2, who: 'agent', text: subObj.summary }] : [])];
   return foldLogBlocks(raw, { hidden: HIDDEN, steps: STEPS, rawSub: true }).map(r => (r.thinking || r.steps || r.who === 'image' || r.who === 'influence' || r.who === 'session input' || String(r.who || '').startsWith('owner') || parseAgentMessage(r)) ? message(r, null, true) : (() => { if (r.who === 'worker' && /^Task #\d+\b.*(?:needs owner:|done:)/.test(String(r.text || ''))) return ''; const txt = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim()); return txt ? `<div class="msg"><div class="who">${esc(subName || 'Subagent')}</div>${renderRichOutcomeHtml(txt, esc, mdOpts)}</div>` : ''; })()).filter(Boolean).join('');
 };
-const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), openLightbox, renderMd: renderRichOutcomeHtml, renameSession, pauseTask, resumeTask: async id => { const wg = waitingGuard.markCleared({ taskIds: [Number(id)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); v5.render(true); try { await resumeTask(id); } catch (e) { waitingGuard.rollback(wg); throw e; } }, retireTask, togglePin, markWaitingCleared: ({ taskIds = [], approvalId = '' } = {}) => { const g = waitingGuard.markCleared({ taskIds, approvalId, tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); return g; }, rollbackWaitingCleared: g => { waitingGuard.rollback(g); tick(); }, onMarkAllReadLocal: (ids, projKey = '', isGlobal = false, agentId = 0) => { const wall = Date.now(); let maxTs = Number(state.now || 0); for (const id of ids || []) { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t) { maxTs = Math.max(maxTs, Number(t.updated) || 0); readGuard.markRead(t, wall, state.now || 0); } } if (isGlobal) readGuard.markProjectCleared('*', wall, maxTs, state.projects); else if (projKey) { const pm = findProjectMeta(projKey, state.projects); if (!agentId || Number(pm?.lead_agent_id || 0) === Number(agentId)) readGuard.markProjectCleared(pm?.slug || projKey, wall, maxTs, state.projects); } }, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), getTaskOutcomeText: t => taskOutcomes.get(Number(t?.id))?.outcome || t?.outcome || '', renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated), mdOpts = projectContextFor(t.project), wantTs = taskOutcomeFreshnessTs(t, sessSubs), detTs = Math.max(Number(det?.updated || 0), Number(det?.active_subagent?.updated || 0)); if ((!det || (wantTs > 0 && detTs < wantTs)) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid, Boolean(det)); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView, ...mdOpts }), t, pTasks, esc).replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
+const isOutcomeCached = id => { const n = Number(id) || 0, t = byId.get(n), det = taskOutcomes.get(n); if (!t || t.outcome_complete === true) return true; const w = taskOutcomeFreshnessTs(t), d = Math.max(Number(det?.updated || 0), Number(det?.active_subagent?.updated || 0)); return Boolean(det && d >= w && (d > 0 || w === 0)); };
+const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), openLightbox, renderMd: renderRichOutcomeHtml, renameSession, pauseTask, resumeTask: async id => { const wg = waitingGuard.markCleared({ taskIds: [Number(id)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); v5.render(true); try { await resumeTask(id); } catch (e) { waitingGuard.rollback(wg); throw e; } }, retireTask, togglePin, markWaitingCleared: ({ taskIds = [], approvalId = '' } = {}) => { const g = waitingGuard.markCleared({ taskIds, approvalId, tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); return g; }, rollbackWaitingCleared: g => { waitingGuard.rollback(g); tick(); }, onMarkAllReadLocal: (ids, projKey = '', isGlobal = false, agentId = 0) => { const wall = Date.now(); let maxTs = Number(state.now || 0); for (const id of ids || []) { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t) { maxTs = Math.max(maxTs, Number(t.updated) || 0); readGuard.markRead(t, wall, state.now || 0); } } if (isGlobal) readGuard.markProjectCleared('*', wall, maxTs, state.projects); else if (projKey) { const pm = findProjectMeta(projKey, state.projects); if (!agentId || Number(pm?.lead_agent_id || 0) === Number(agentId)) readGuard.markProjectCleared(pm?.slug || projKey, wall, maxTs, state.projects); } }, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), isOutcomeCached, renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), getTaskOutcomeText: t => taskOutcomes.get(Number(t?.id))?.outcome || t?.outcome || '', renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated), mdOpts = projectContextFor(t.project), wantTs = taskOutcomeFreshnessTs(t, sessSubs), detTs = Math.max(Number(det?.updated || 0), Number(det?.active_subagent?.updated || 0)); if ((!det || (wantTs > 0 && detTs < wantTs)) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid, Boolean(det)); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView, ...mdOpts }), t, pTasks, esc).replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
 bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid), d = taskOutcomes.get(+tid); return hasStructuredReviewFields(t?.clarify) ? t.clarify : (hasStructuredReviewFields(d?.clarify) ? d.clarify : null); }, onSubmitted: tid => { const t = byId.get(tid); if (t) answeredClarify.set(tid, clarifyKey(t)); waitingGuard.markCleared({ taskIds: [Number(tid)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); tick(); }, note, rerender: () => { viewSig = null; v5.render(true); } });
 const openAlwaysOnRoute = () => { v5?.closeSettings?.(); v5?.openRoute?.('alwayson'); };
-Object.assign(window, { openAlwaysOnRoute, openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
+Object.assign(window, { openAlwaysOnRoute, openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
   openAgentView: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id),
   openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, commentOutcomeElement, toggleOutcomeSelect, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, setApprovalPolicy, retry });
 document.addEventListener('click', e => {
@@ -1510,7 +1418,7 @@ async function tick() {
     const res = await fetch('/api/state?view=dashboard', { headers: stateEtag ? { 'If-None-Match': stateEtag } : {} });
     if (res.status === 304) {
       state.now = Date.now(); offline = ''; notModified = true;
-      flushPendingViewState(api);
+      flushPendingViewState(api); v5?.flushOutbox?.();
     } else {
       const s = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(s.error || `Hive answered ${res.status}`);
@@ -1522,7 +1430,7 @@ async function tick() {
       }
       lastStateReqGen = reqGen;
       state = s; offline = ''; indexTasks(); renderTop();
-      flushPendingViewState(api);
+      flushPendingViewState(api); v5?.flushOutbox?.();
       if (openPanelTaskId && (wasOffline || taskOutcomeErrors.has(openPanelTaskId)) && !taskOutcomeLoading.has(openPanelTaskId)) {
         fetchPanelTaskOutcome(openPanelTaskId, true);
       }
@@ -1548,8 +1456,9 @@ async function start() {
   if (pendingAuthKey) { pendingAuthKey = ''; history.replaceState(null, '', location.pathname + (tid ? `#task=${tid}` : '')); }
   $('main').inert = false;
   chat = tid; if (chat) view = 'chat';
-  renderTop(); v5.onHash(); await tick(); setInterval(tick, 4000);
-  if (view === 'chat' && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
+  renderTop(); if (v5.isActive()) v5.onHash(); await tick(); setInterval(tick, 4000);
+  if (view === 'chat' && !isTouchMobileDevice()) $('#prompt').focus();
+  syncMobileComposerAttrs(); syncVisualViewport();
   api('/api/voice/status').catch(() => null).then(st => { if (st) { voiceStatus = st; renderVoiceDl(); } });
   api('/api/tts/status').catch(() => null).then(st => { if (st) ttsStatus = st; });
   if (window.webkit?.messageHandlers?.hiveVoice) window.webkit.messageHandlers.hiveVoice.postMessage({ action: 'status' });

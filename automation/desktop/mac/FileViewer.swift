@@ -1298,3 +1298,60 @@ struct FileViewerContentView: View {
         }
     }
 }
+
+extension TaskOutcomeRevision {
+    private static func normRevText(_ raw: String) -> String {
+        var s = raw.lowercased()
+        s = s.replacingOccurrences(of: #"/api/files/\d+[^\s)\]"']*"#, with: "/api/files/file", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\b[0-9a-f]{7,40}\b"#, with: "sha", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\[[rm]\d+\]"#, with: " ", options: .regularExpression)
+        let scalars = s.unicodeScalars.map { CharacterSet.punctuationCharacters.contains($0) ? Character(" ") : Character($0) }
+        let collapsed = String(scalars).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isRedundantRevision(_ older: TaskOutcomeRevision, against newer: TaskOutcomeRevision) -> Bool {
+        let oldHtml = older.outcomeHtml.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newHtml = newer.outcomeHtml.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !oldHtml.isEmpty && oldHtml != newHtml { return false }
+        let oldDiff = older.outcomeDiff.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newDiff = newer.outcomeDiff.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !oldDiff.isEmpty && oldDiff != newDiff { return false }
+        let oldNeed = older.need.trimmingCharacters(in: .whitespacesAndNewlines)
+        if older.status.lowercased() == "needs" && !oldNeed.isEmpty {
+            let normOldNeed = normRevText(oldNeed)
+            let normNewOut = normRevText(newer.outcome)
+            let normNewNeed = normRevText(newer.need)
+            if !normOldNeed.isEmpty && !normNewOut.contains(normOldNeed) && !normNewNeed.contains(normOldNeed) { return false }
+        }
+        let oldNorm = normRevText(older.outcome)
+        if oldNorm.isEmpty { return true }
+        let newNorm = normRevText(newer.outcome)
+        if oldNorm == newNorm { return true }
+        let oldTokens = Set(oldNorm.split(separator: " ").map(String.init).filter { $0.count >= 3 })
+        let newTokens = Set(newNorm.split(separator: " ").map(String.init).filter { $0.count >= 3 })
+        guard !oldTokens.isEmpty && !newTokens.isEmpty else { return false }
+        let inter = oldTokens.intersection(newTokens).count
+        let union = oldTokens.union(newTokens).count
+        let jaccard = Double(inter) / Double(max(1, union))
+        let overlapOldInNew = Double(inter) / Double(oldTokens.count)
+        return (jaccard >= 0.48 && overlapOldInNew >= 0.60) || overlapOldInNew >= 0.85
+    }
+
+    static func deduplicateHistory(_ history: [TaskOutcomeRevision]) -> [TaskOutcomeRevision] {
+        guard history.count > 1 else { return history }
+        var keptRev: [TaskOutcomeRevision] = []
+        for cand in history.reversed() {
+            if keptRev.isEmpty { keptRev.append(cand); continue }
+            if !keptRev.contains(where: { isRedundantRevision(cand, against: $0) }) { keptRev.append(cand) }
+        }
+        let chrono = Array(keptRev.reversed())
+        return chrono.enumerated().map { idx, r in
+            let nextRev: Int = idx + 1
+            return TaskOutcomeRevision(
+                id: r.id, rev: nextRev, at: r.at, status: r.status, why: r.why, need: r.need,
+                outcome: r.outcome, outcomeHtml: r.outcomeHtml, outcomeDiff: r.outcomeDiff, isCurrent: r.isCurrent
+            )
+        }
+    }
+}

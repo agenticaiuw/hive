@@ -1,6 +1,6 @@
 //! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic hook enforcement, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project, normalize_host, normalize_rel_path, write_private_atomic};
-const DONE_INVARIANT: &str = "Call `end_tasks(task=ID, done=true, outcome=..., outcome_html?, outcome_diff?, influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it, never leave deferred/future items only as prose (register via add_tasks with depends_on), and never close as `done=true` if a required API key, secret, env var, or owner setup step is still missing (execute any web dashboard/browser steps yourself via `hive_hive:device` first when Safari/Chrome extension is online; only pause with `done=false, why, need` or create an `assignee='owner'` task for genuine human-only blockers). Keep the full direct answer, root causes, key findings, live bugs caught, recommended fixes, next steps, and visuals directly visible in plain Markdown (NEVER hide important explanations or fixes inside `<details>`); use `<details><summary>Logs</summary>...</details>` ONLY for raw command/test logs, stack traces, or huge file/SHA dumps, and omit `<details>` entirely otherwise (use clickable `[Label](hive://...)` links, `![caption](/api/files/...)` screenshots for UI changes, optional `outcome_html` / `outcome_diff`, and `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]`; use `done=false, why, need` when blocked or awaiting sign-off). Never echo or duplicate Task outcomes into chat/Logs: once deliverables live in `end_tasks`, keep your visible chat reply to at most 1–2 short pointer lines (<=220 chars) and never expose raw internal IDs like `#88` or `R12`.";
+const DONE_INVARIANT: &str = "Call `end_tasks(task=ID, done=true, outcome=..., outcome_html?, outcome_diff?, influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it, never leave deferred/future items only as prose (register via add_tasks with depends_on), and never close as `done=true` if a required API key, secret, env var, or owner setup step is still missing (execute any web dashboard/browser steps yourself via `hive_hive:device` first when Safari/Chrome extension is online; only pause with `done=false, why, need` or create an `assignee='owner'` task for genuine human-only blockers). Keep the full direct answer, root causes, key findings, live bugs caught, recommended fixes, next steps, and visuals directly visible in plain Markdown (NEVER hide important explanations or fixes inside `<details>`); use `<details><summary>Logs</summary>...</details>` ONLY for raw command/test logs, stack traces, or huge file/SHA dumps, and omit `<details>` entirely otherwise (use clickable `[Label](hive://...)` links, fresh task-specific `![caption](/api/files/...)` screenshots ONLY for genuine visual/UI changes — NEVER recycle a screenshot from another task, optional `outcome_html` / `outcome_diff`, and `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]`; use `done=false, why, need` when blocked or awaiting sign-off). Never echo or duplicate Task outcomes into chat/Logs: once deliverables live in `end_tasks`, keep your visible chat reply to at most 1–2 short pointer lines (<=220 chars) and never expose raw internal IDs like `#88` or `R12`.";
 const RULE_CAPTURE: &str = "Save durable corrections in Hive via `add_tasks.rules` or `add_rule` and confirm the rule ID before writing local memory. Default to `folder:<cwd>` (project scope); use `scope=\"\"` ONLY for truly domain-independent principles that cannot conflict with other project types (e.g. games needing WASD), and ask the owner when global vs project scope is ambiguous. Skip one-offs, duplicates and secrets.";
 const MEMORY_INVARIANT: &str = "Save durable facts/contacts/playbooks via `memory` or `objects` (never secrets, logs, or `instruction_ledger`) and search them before asking.";
 pub fn urlencode(v: &str) -> String {
@@ -43,9 +43,7 @@ use hook_state::{agy_home, detect_agy_latest_reply, detect_agy_model_effort, det
 #[cfg(test)] use hook_state::{detect_agy_model_effort_in, parse_agy_transcript_model, parse_latest_agy_reply};
 pub(super) fn dirty_file_count(folder: &str) -> usize {
     if folder.is_empty() || !std::path::Path::new(folder).is_dir() { return 0; }
-    std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok()
-        .filter(|o| o.status.success())
-        .map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count())
+    std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok().filter(|o| o.status.success()).map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count())
 }
 pub mod hook_state;
 mod approvals;
@@ -54,6 +52,8 @@ mod post_edit;
 mod retention;
 pub mod read_set;
 mod subagent_owner;
+mod outcome_media;
+mod task_diff;
 #[cfg(test)] mod parallel_tests;
 pub mod connect {
     use serde_json::{json, Value};

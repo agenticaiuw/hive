@@ -124,10 +124,6 @@ public sealed partial class MainWindow {
                 Plain("Logs", ShowActivity, () => !_dashboard, radius: 14));
             _headTools.Children.Add(CardBox(panes));
         }
-        if (InFolder) {
-            var ab = Pill(_loadingAuditPlan ? "Scanning…" : (_auditPlan == null ? "Audit codebase" : "Hide audit"), () => _auditPlan == null ? LoadAuditPlanAsync() : Task.Run(() => Dispatcher.Invoke(() => { _auditPlan = null; Render(false); })));
-            ab.IsEnabled = !_loadingAuditPlan; ab.Margin = new(0, 0, 6, 0); _headTools.Children.Add(ab);
-        }
         var options = new StackPanel { Margin = new(6), MinWidth = 150 };
         var menu = new Popup { Child = CardBox(options), Placement = PlacementMode.Bottom, AllowsTransparency = true, StaysOpen = false };
         void item(string title, Func<Task> action) => options.Children.Add(Plain(Lbl(title, Fg, 13), () => { menu.IsOpen = false; return action(); }));

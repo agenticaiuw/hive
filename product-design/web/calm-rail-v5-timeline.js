@@ -1,5 +1,5 @@
 // Prompt-centric Hive v2 chronological timeline renderer, synthesizer, and lazy trace normalizer.
-import { isNeedsError } from './chat.js';
+import { isNeedsError, renderOwnerMessagePartsHtml } from './chat.js';
 import { cleanLabel, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, isTaskInProgress, activeBackingSubagent, waitingBlockerLabel, taskStatusIconHtml, formatTaskDurationCompact, statusIconHtml, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, fileTypeIconSvg } from './calm-rail-v5-model.js';
 import { renderAnsiAndFileLinksHtml, summarizeStepGroup, formatThoughtSummary, parseFileLineTarget } from './trace-craft.js';
 
@@ -52,6 +52,52 @@ const renderAttachmentsHtml = (atts, esc) => !atts.length ? '' : `<div class="v5
   const target = a.path || a.url;
   return target ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-open-file="${esc(target)}" title="${esc(target)}">${fileTypeIconSvg(target)}<span>${esc(a.name)}</span></button>` : `<span class="v5-qbtn v5-sub-ibtn">${fileTypeIconSvg(a.name)}<span>${esc(a.name)}</span></span>`;
 }).join('')}</div>`;
+function renderTimelineOwnerBodyHtml(rawText, parsed, { fuId = 0, fuTitle = '', esc }) {
+  const seen = new Set(), attLines = [], normLines = [];
+  for (const rawLine of String(rawText || '').replace(/\r\n/g, '\n').split('\n')) {
+    const t = rawLine.trim(), attM = t.match(/^Attachment:\s*(.+?)\s*$/i);
+    if (attM) { const u = normAttUrl(attM[1]); seen.add(u.toLowerCase()); normLines.push(`Attachment: ${attM[1].trim()}`); continue; }
+    const imgM = t.match(/^\[Image\s+\d+(?::\s*([^\]]+))?\]\s*$/i);
+    if (imgM) { const inner = String(imgM[1] || '').trim(); if (/^(?:\/api\/files\/|\/var\/lib\/hive\/files\/|blob:|https?:\/\/)/i.test(inner)) { const u = normAttUrl(inner); if (!seen.has(u.toLowerCase())) { seen.add(u.toLowerCase()); normLines.push(`Attachment: ${inner}`); } } continue; }
+    normLines.push(rawLine.replace(/!\[([^\]]*)\]\(((?:\/api\/files\/|\/var\/lib\/hive\/files\/|blob:|data:image\/|https?:\/\/)[^)\s]+)\)/gi, (_, _alt, src) => {
+      const u = normAttUrl(src); if (!seen.has(u.toLowerCase())) { seen.add(u.toLowerCase()); attLines.push(`Attachment: ${src}`); } return '';
+    }));
+  }
+  for (const a of parsed.atts || []) {
+    const u = String(a.url || a.path || '').trim();
+    if (u && !seen.has(u.toLowerCase()) && !seen.has(normAttUrl(a.path || '').toLowerCase())) { seen.add(u.toLowerCase()); attLines.push(`Attachment: ${a.path || u}`); }
+  }
+  let text = normLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (fuTitle && !/^\s*>\s*Follow up on\s+[“"]/im.test(text)) text = `> Follow up on “${fuTitle}”${text ? `\n\n${text}` : ''}`;
+  if (attLines.length) text = [text, attLines.join('\n')].filter(Boolean).join('\n\n');
+  let html = renderOwnerMessagePartsHtml(text, esc, { taskId: fuId });
+  const imgAtts = (parsed.atts || []).filter(a => a.isImg && a.url), fileAtts = (parsed.atts || []).filter(a => !a.isImg), usedImg = new Set(), usedFile = new Set();
+  let imgNum = 0;
+  html = html.replace(/<button type="button" class="attachment attachment-img" title="([^"]*)" onclick="openLightbox\('([^']*)','([^']*)'\)">Image \d+<\/button>/g, (_, ttl, url, nm) => {
+    const matched = imgAtts.find(a => !usedImg.has(a) && (a.url === url || a.url.startsWith(`${url}-`) || normAttUrl(a.path) === url || normAttUrl(a.path).startsWith(`${url}-`) || a.name === nm));
+    if (matched) usedImg.add(matched);
+    imgNum++;
+    return `<button type="button" class="attachment attachment-img" data-v5-tl-img="${esc(url)}" data-v5-tl-img-name="${esc(matched?.name || nm)}" title="${ttl}">Image ${imgNum}</button>`;
+  });
+  html = html.replace(/<span class="attachment">([^<]*)<\/span>/g, (full, baseEsc) => {
+    const rawBase = baseEsc.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    const imgHit = imgAtts.find(a => !usedImg.has(a) && (a.url.endsWith(rawBase) || a.path.endsWith(rawBase) || a.name === rawBase)) || imgAtts.find(a => !usedImg.has(a) && /^(?:blob:|data:image\/)/i.test(a.url || ''));
+    if (imgHit) {
+      usedImg.add(imgHit);
+      imgNum++;
+      return `<button type="button" class="attachment attachment-img" data-v5-tl-img="${esc(imgHit.url)}" data-v5-tl-img-name="${esc(imgHit.name)}" title="${esc(imgHit.name)} (Click to view)">Image ${imgNum}</button>`;
+    }
+    const fHit = fileAtts.find(a => !usedFile.has(a) && (a.name === rawBase || a.path.endsWith(rawBase) || a.url.endsWith(rawBase))) || fileAtts.find(a => !usedFile.has(a));
+    if (fHit) {
+      usedFile.add(fHit);
+      const target = fHit.path || fHit.url;
+      if (target) return `<button type="button" class="attachment" data-v5-open-file="${esc(target)}" title="${esc(target)}">${esc(fHit.name || rawBase)}</button>`;
+    }
+    return full;
+  });
+  if (fuId > 0) html = html.replace(/class="v5-task-assoc-chip" data-task-assoc="(\d+)" onclick="openPanelTask\(\d+\)"/g, 'class="v5-task-assoc-chip" data-task-assoc="$1" data-v5-task="$1"');
+  return html ? `<div class="v5-tl-body">${html}</div>` : '';
+}
 const FILE_EXT_RE = /\.(?:rs|swift|tsx?|m?js|cjs|jsx|svelte|py|md|markdown|mdx|json|css|scss|html?|sh|bash|zsh|sql|ya?ml|toml|txt|pdf|png|jpe?g|webp|svg|gif|heic|mp4|mov|webm|mp3|wav|m4a)$/i;
 const isFile = s => { const c = parseFileLineTarget(s).path.split('?')[0]; return Boolean(c && c.length < 280 && !/^[a-z]+:\/\//i.test(c) && !/\s/.test(c) && (FILE_EXT_RE.test(c) || c.startsWith('/api/files/'))); };
 
@@ -86,13 +132,32 @@ function normalizeStep(raw, idx) {
   return { id: String(src.id || `s-${idx}`), label, kind: cmd ? 'cmd' : (fi.filePath ? 'file' : (tool || 'tool')), status: String(src.status || (src.who === 'error' ? 'error' : (src.running ? 'working' : 'done'))).toLowerCase(), filePath: openTarget, verb: fi.verb, added, removed, diff: rawDiff, durationMs: Math.max(0, Number(src.duration_ms || src.durationMs || 0)), output, detail: String(src.detail || '').trim() };
 }
 
+const canonSubId = (id, tid = 0) => Number(tid || 0) > 0 ? `task:${Number(tid)}` : (String(id || '').trim().match(/^(?:task[-:])?(\d+)$/i) ? `task:${Number(RegExp.$1)}` : String(id || '').trim());
+const normSubSt = st => { const s = String(st || '').trim().toLowerCase(); return (!s || /^(working|running|active|in_?progress)$/.test(s)) ? 'working' : (/^(done|completed|complete)$/.test(s) ? 'done' : (/^(error|failed)$/.test(s) ? 'error' : (/^(needs|paused)$/.test(s) ? 'needs' : s))); };
+const isGenSubName = nm => { const c = cleanLabel(nm).toLowerCase(); return !c || c === 'subagent' || c === 'worker' || c === 'agent'; };
+const hashTaskIds = txt => [...String(txt || '').matchAll(/(?:^|[^A-Za-z0-9/&])#(\d+)\b/g)].map(m => Number(m[1])).filter(n => n > 0);
+const numArr = v => Array.isArray(v) ? v.map(Number).filter(n => n > 0) : (typeof v === 'number' && v > 0 ? [v] : (typeof v === 'string' && v.trim() ? (() => { try { const p = JSON.parse(v); return Array.isArray(p) ? p.map(Number).filter(n => n > 0) : []; } catch { return v.split(/\D+/).map(Number).filter(n => n > 0); } })() : []));
+export function dedupeTraceSubagents(list = []) {
+  const out = [], isSyn = id => !id || /^(?:sub-|s-|toolu_|call_|ext-)/i.test(String(id));
+  for (const r of (Array.isArray(list) ? list : [])) {
+    if (!r || typeof r !== 'object') continue;
+    const tid = Number(r.task_id || 0), id = String(r.id || (tid > 0 ? `task-${tid}` : '')).trim(), name = cleanLabel(r.name || r.title || r.prompt || 'Subagent') || 'Subagent';
+    const e = { id, task_id: tid, name, status: String(r.status || 'done'), model: String(r.model || '').trim(), effort: String(r.effort || '').trim(), activity: String(r.activity || r.summary || '').trim(), updated: Number(r.updated || 0), ...(r.needs_kind ? { needs_kind: String(r.needs_kind) } : {}), ...(r.why ? { why: String(r.why) } : {}), ...(r.need ? { need: String(r.need) } : {}), ...(r.needs_is_error !== undefined ? { needs_is_error: Boolean(r.needs_is_error) } : {}), ...(r.human_required !== undefined ? { human_required: Boolean(r.human_required) } : {}), ...(r.has_pending_approval !== undefined ? { has_pending_approval: Boolean(r.has_pending_approval) } : {}) };
+    const ec = canonSubId(e.id, e.task_id), en = cleanLabel(e.name).toLowerCase(), es = normSubSt(e.status);
+    const hit = out.findIndex(x => (ec && canonSubId(x.id, x.task_id) === ec) || (e.id && x.id === e.id) || (e.task_id > 0 && x.task_id === e.task_id) || (!isGenSubName(e.name) && !isGenSubName(x.name) && cleanLabel(x.name).toLowerCase() === en && (normSubSt(x.status) === es || x.task_id === 0 || e.task_id === 0)));
+    if (hit < 0) { out.push(e); continue; }
+    const x = out[hit], pId = (e.task_id > 0 && x.task_id === 0) || (!isSyn(e.id) && isSyn(x.id)), pSt = e.updated > x.updated || (e.updated === x.updated && normSubSt(x.status) === 'working' && es !== 'working') || (!x.status && e.status);
+    out[hit] = { ...x, id: (pId && e.id) ? e.id : (x.id || e.id), task_id: e.task_id > 0 ? e.task_id : x.task_id, name: (isGenSubName(x.name) && !isGenSubName(e.name)) || (!isGenSubName(e.name) && e.updated >= x.updated && e.name.length > x.name.length) ? e.name : x.name, status: pSt ? e.status : x.status, updated: Math.max(x.updated, e.updated), model: x.model || e.model, effort: x.effort || e.effort, activity: (e.activity && (!x.activity || (pSt && e.activity.length >= x.activity.length))) ? e.activity : x.activity, ...(e.needs_kind || x.needs_kind ? { needs_kind: (pSt && e.needs_kind) || x.needs_kind || e.needs_kind } : {}), ...(e.why || x.why ? { why: (pSt && e.why) || x.why || e.why } : {}), ...(e.need || x.need ? { need: (pSt && e.need) || x.need || e.need } : {}), ...(e.needs_is_error || x.needs_is_error ? { needs_is_error: true } : {}), ...(e.has_pending_approval || x.has_pending_approval ? { has_pending_approval: true } : {}), ...(e.human_required !== undefined || x.human_required !== undefined ? { human_required: Boolean(pSt ? (e.human_required ?? x.human_required) : (x.human_required ?? e.human_required)) } : {}) };
+  }
+  return out;
+}
+
 export function normalizePromptTrace(raw = {}) {
-  const thinking = [], steps = [], subagents = [];
+  const thinking = [], steps = [];
   const pushThink = (it, i) => { const text = typeof it === 'string' ? it.trim() : String(it?.text || it?.content || it?.body || '').trim(); if (text) thinking.push({ id: String(it?.id || `th-${i}`), text, at: Number(it?.at || 0), durationMs: Math.max(0, Number(it?.duration_ms ?? it?.durationMs ?? 0)), live: Boolean(it?.live) }); };
   if (Array.isArray(raw?.thinking)) raw.thinking.forEach(pushThink); else if (typeof raw?.thinking === 'string' && raw.thinking.trim()) pushThink(raw.thinking, 0);
   (Array.isArray(raw?.steps) ? raw.steps : (Array.isArray(raw?.log) ? raw.log : [])).forEach((s, i) => { if (s && ['thinking', 'thought'].includes(s.who || s.kind)) return pushThink(s, thinking.length); const norm = normalizeStep(s, i); if (norm) steps.push(norm); });
-  for (const s of (Array.isArray(raw?.subagents) ? raw.subagents : [])) if (s && typeof s === 'object') subagents.push({ id: String(s.id || (Number(s.task_id) > 0 ? `task-${s.task_id}` : '')), task_id: Number(s.task_id || 0), name: cleanLabel(s.name || s.title || s.prompt || 'Subagent') || 'Subagent', status: String(s.status || 'done'), model: String(s.model || '').trim(), effort: String(s.effort || '').trim(), activity: String(s.activity || s.summary || '').trim(), updated: Number(s.updated || 0) });
-  return { thinking, steps, subagents };
+  return { thinking, steps, subagents: dedupeTraceSubagents(raw?.subagents) };
 }
 
 export function synthesizePromptTimeline(tasks = [], subagents = [], logs = [], ctx = null) {
@@ -106,11 +171,22 @@ export function synthesizePromptTimeline(tasks = [], subagents = [], logs = [], 
     const at = Math.min(...ordered.map(x => Number(x.at || x.updated || 0)).filter(n => n > 0)) || Number(first.updated || 0);
     const text = ordered.map(x => String(x.quote || '').trim()).find(Boolean) || String(ownerLogs.find(l => ordered.some(x => Number(l.task_id) === Number(x.id)))?.text || '').trim() || cleanLabel(first.title || first.session_title || 'Prompt');
     const mapped = ordered.map(t => { const b = activeBackingSubagent(t, ctx); return { id: Number(t.id), title: t.title || t.session_title || 'Task', status: t.status || 'open', updated: Number(t.updated || t.at || 0), unread: isTaskUnreadDone(t), active_subagent_id: b?.subId || '', active_subagent_name: b?.name || '' }; });
-    const subCnt = Math.max(new Set(mapped.map(x => x.active_subagent_id).filter(Boolean)).size, prompts.length === groups.size - 1 ? (subagents || []).length : 0);
     const stepCnt = logs ? logs.filter(l => l && ordered.some(x => Number(l.task_id) === Number(x.id)) && ['tool-item', 'tool', 'command', 'files'].includes(l.who)).length : 0;
-    prompts.push({ id: `syn:${key}`, at, text, who: 'owner', sender_name: '', sender_project: '', sender_task_id: 0, attachments: [], tasks: mapped, trace_summary: { steps: stepCnt, subagents: subCnt, thinking: 0, has_trace: stepCnt > 0 || subCnt > 0 }, _synthesized: true });
+    prompts.push({ id: `syn:${key}`, at, text, who: 'owner', sender_name: '', sender_project: '', sender_task_id: 0, attachments: [], tasks: mapped, trace_summary: { steps: stepCnt, subagents: 0, thinking: 0, has_trace: stepCnt > 0 }, _synthesized: true });
   }
-  return prompts.sort((a, b) => (Number(a.at || 0) - Number(b.at || 0)));
+  prompts.sort((a, b) => (Number(a.at || 0) - Number(b.at || 0)));
+  const tidToPi = new Map(), subsByPi = prompts.map(() => []);
+  prompts.forEach((p, pi) => { for (const mt of p.tasks) if (mt.id > 0 && !tidToPi.has(mt.id)) tidToPi.set(mt.id, pi); });
+  for (const s of (subagents || [])) {
+    if (!s || typeof s !== 'object') continue;
+    const direct = [Number(s.backing_task_id || 0), ...numArr(s.target_task_ids), ...numArr(s.target_tasks), Number(s.target_task_id || 0), Number(s.parent_task_id || 0), Number(s.task_id || 0)].find(n => n > 0 && tidToPi.has(n));
+    let pi = direct ? tidToPi.get(direct) : -1;
+    if (pi < 0) { const ref = [s.prompt, s.name, s.title, s.summary, s.activity].flatMap(hashTaskIds).find(n => tidToPi.has(n)); if (ref) pi = tidToPi.get(ref); }
+    if (pi < 0) { const sat = Number(s.at || s.updated || 0); if (sat > 0) { pi = 0; for (let i = prompts.length - 1; i >= 0; i--) if (Number(prompts[i].at || 0) <= sat) { pi = i; break; } } else pi = prompts.length - 1; }
+    if (pi >= 0) subsByPi[pi].push(s);
+  }
+  prompts.forEach((p, pi) => { const n = Math.max(new Set(p.tasks.map(x => x.active_subagent_id).filter(Boolean)).size, dedupeTraceSubagents(subsByPi[pi]).length); p.trace_summary.subagents = n; p.trace_summary.has_trace = p.trace_summary.steps > 0 || n > 0; });
+  return prompts;
 }
 
 export const normalizeTimelineData = (raw, fallbackTasks = [], fallbackSubs = [], fallbackLogs = [], ctx = null, optimisticPrompts = []) => {
@@ -137,19 +213,18 @@ export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks
     let fuId = Number(p.followup_task_id || 0), fuTitle = cleanLabel(p.followup_task_title || parsed.fuTitle || '');
     if (!fuId && fuTitle) fuId = Number(findTaskByTitle(fuTitle)?.id || 0);
     if (fuId > 0 && !fuTitle) fuTitle = cleanLabel(byId.get(fuId)?.title || byId.get(fuId)?.session_title || 'Previous task');
-    const fuHtml = fuId > 0 ? `<button type="button" class="v5-tl-fu-btn" data-v5-task="${fuId}" title="${esc(`Open ${fuTitle}`)}">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span><span class="v5-chev">${CHEV_R}</span></button>` : (fuTitle ? `<div class="v5-tl-fu-btn is-static">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span></div>` : '');
-    const bodyHtml = parsed.body ? `<div class="v5-tl-body">${esc(parsed.body)}</div>` : '';
-    const attsHtml = renderAttachmentsHtml(parsed.atts, esc);
+    const fuHtml = isCross ? (fuId > 0 ? `<button type="button" class="v5-tl-fu-btn" data-v5-task="${fuId}" title="${esc(`Open ${fuTitle}`)}">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span><span class="v5-chev">${CHEV_R}</span></button>` : (fuTitle ? `<div class="v5-tl-fu-btn is-static">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span></div>` : '')) : '';
+    const bodyHtml = isCross ? (parsed.body ? `<div class="v5-tl-body">${esc(parsed.body)}</div>` : '') : renderTimelineOwnerBodyHtml(p.text || '', parsed, { fuId, fuTitle, esc });
+    const attsHtml = isCross ? renderAttachmentsHtml(parsed.atts, esc) : '';
     const pTasks = Array.isArray(p.tasks) ? p.tasks : [];
     const tasksHtml = pTasks.length ? `<div class="v5-tl-tasks">${pTasks.map(pt => {
       const live = byId.get(Number(pt.id)) || pt, merged = { ...pt, ...live, active_subagent_id: pt.active_subagent_id || '', active_subagent_name: pt.active_subagent_name || '' }, isDone = isTaskDone(merged), isUnread = isDone ? (live.reviewed_at !== undefined ? isTaskUnreadDone(live) : Boolean(pt.unread)) : false, isRead = isDone && !isUnread;
       const ptSubKey = String(pt.active_subagent_id || '').trim(), canClaimSub = Boolean(ptSubKey && !isDone && !claimedTimelineSubs.has(ptSubKey) && (!(subagents || []).length || subagents.some(s => String(s?.id || '') === ptSubKey && isSubWorking(s)))); if (canClaimSub) claimedTimelineSubs.add(ptSubKey);
       const hasSubWork = canClaimSub || isTaskInProgress(merged, ctx), lead = hasSubWork ? statusIconHtml('running') : (isDone ? statusIconHtml(isUnread ? 'unreadDone' : 'readDone') : taskStatusIconHtml(merged, ctx));
-      const dur = formatTaskDurationCompact(merged, now, ctx), durHtml = dur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(dur)}</span>` : '';
-      const rightMeta = merged.status === 'needs' ? `${durHtml}<span class="v5-exc${isNeedsError(merged) ? ' alert' : ''}">${isNeedsError(merged) ? 'Attention' : 'Waiting'}</span>` : (hasSubWork ? `${durHtml}<span class="v5-tl-run-lbl">${esc(pt.active_subagent_name ? `Running: ${cleanLabel(pt.active_subagent_name)}` : 'Running')}</span>` : (merged.status === 'waiting_on' ? `${durHtml}<span class="v5-meta">${esc(waitingBlockerLabel(merged, ctx))}</span>` : ((merged.status === 'open' || merged.status === 'queued') ? `${durHtml}<span class="v5-meta">Queued</span>` : `${durHtml}<span class="v5-meta">${esc(ago(now, merged.updated || pt.updated))}</span>`)));
+      const rightMeta = merged.status === 'needs' ? `<span class="v5-exc${isNeedsError(merged) ? ' alert' : ''}">${isNeedsError(merged) ? 'Attention' : 'Waiting'}</span>` : (hasSubWork ? `<span class="v5-tl-run-lbl">${esc(pt.active_subagent_name ? `Running: ${cleanLabel(pt.active_subagent_name)}` : 'Running')}</span>` : (merged.status === 'waiting_on' ? `<span class="v5-meta">${esc(waitingBlockerLabel(merged, ctx))}</span>` : ((merged.status === 'open' || merged.status === 'queued') ? (formatTaskDurationCompact(merged, now, ctx) ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(formatTaskDurationCompact(merged, now, ctx))}</span>` : '<span class="v5-meta">Queued</span>') : `<span class="v5-meta">${esc(ago(now, merged.updated || pt.updated))}</span>`)));
       const readBtn = isDone ? `<button type="button" class="v5-row-read-btn" data-v5-toggle-read="${merged.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="${isUnread ? 'Mark as read' : 'Mark as unread'}" aria-label="${isUnread ? 'Mark task as read' : 'Mark task as unread'}">${isUnread ? 'Mark read' : 'Mark unread'}</button>` : '';
       const moreBtn = isDone ? `<button type="button" class="v5-row-more-btn" data-v5-task-menu="${merged.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="More actions" aria-label="Task actions">•••</button>` : '';
-      return `<div class="v5-srow v5-tl-trow${isRead ? ' is-read' : ''}" data-v5-task-row="${merged.id}" data-v5-task-done="${isDone ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${merged.id}" title="${esc(merged.title || 'Task')}">${lead}<span class="v5-trunc">${esc(cleanLabel(merged.title || 'Task'))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${readBtn}${moreBtn}${rightMeta}<span class="v5-chev">${CHEV_R}</span></span></div>`;
+      return `<div class="v5-srow v5-tl-trow${isRead ? ' is-read' : ''}" data-v5-task-row="${merged.id}" data-v5-task-done="${isDone ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${merged.id}" title="${esc(merged.title || 'Task')}">${lead}<span class="v5-trunc">${esc(cleanLabel(merged.title || 'Task'))}</span></button><span class="v5-row-end"><span class="v5-row-rest-meta">${rightMeta}</span>${isDone ? `<span class="v5-row-hover-acts">${readBtn}${moreBtn}</span>` : ''}</span></div>`;
     }).join('')}</div>` : '';
     const ts = p.trace_summary || {}, stepsN = Number(ts.steps || 0), subsN = Number(ts.subagents || 0), thinkN = Number(ts.thinking || 0), thinkDurMs = Math.max(0, Number(ts.thinking_duration_ms || 0));
     const anyRun = pTasks.some(pt => Boolean(pt.active_subagent_id) || isTaskInProgress(byId.get(Number(pt.id)) || pt, ctx));

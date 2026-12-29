@@ -1177,7 +1177,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     assert_eq!((call("GET", "/api/index-life/config", &[], b"").status, call_j("POST", "/api/index-life/config", &[], br#"{"enabled":false,"cooldown_hours":24}"#)["enabled"].as_bool()), (200, Some(false)));
     let au = call_j("GET", "/api/autonomy", &[], b"");
     assert!(au["autonomy_mode"].is_string() && au["approval_policies"].is_array() && call("POST", "/api/autonomy", &[], br#"{"mode":"full"}"#).status == 200 && call_j("GET", "/api/autonomy", &[], b"")["autonomy_mode"] == "autopilot");
-    let (big_out, big_why, big_need) = ("Detailed outcome paragraph. ".repeat(30), "Long reason context. ".repeat(30), "Long need detail. ".repeat(40));
+    let (big_out, big_why, big_need) = ("Detailed outcome paragraph. ".repeat(160), "Long reason context. ".repeat(30), "Long need detail. ".repeat(40));
     let long_tid = hive.add_task(rid, &json!({"title":"Huge Outcome Task","quote":"q","agent":0,"status":"done","mode":"direct"}));
     hive.db.run("update tasks set status='done', outcome=?, why=?, need=? where id=?", args!(big_out.clone(), big_why.clone(), big_need.clone(), long_tid));
     let short_tid = hive.add_task(rid, &json!({"title":"Short Outcome Task","quote":"q","agent":aid,"status":"done","mode":"direct"}));
@@ -1195,7 +1195,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     let ck_row = st_tasks.iter().find(|t| t["id"] == ext_ck).unwrap();
     let root_row = st_tasks.iter().find(|t| t["id"] == ext_root).unwrap();
     assert_eq!((ck_row["session_is_external"].as_bool(), ck_row["device"].as_str(), root_row["device"].as_str()), (Some(true), Some("Owner Mac"), Some("Owner Mac")));
-    assert!(lt["outcome_complete"] == false && s(&lt["outcome"]).chars().count() <= 241 && s(&lt["why"]).chars().count() <= 321 && s(&lt["need"]).chars().count() <= 501, "got: {lt}");
+    assert!(lt["outcome_complete"] == false && s(&lt["outcome"]).chars().count() <= 4097 && s(&lt["why"]).chars().count() <= 321 && s(&lt["need"]).chars().count() <= 501, "got: {lt}");
     assert_eq!((st_short["outcome_complete"].as_bool(), st_short["outcome"].as_str()), (Some(true), Some("Concise verified result.")));
     let full_lt = call_j("GET", &format!("/api/tasks/{long_tid}/outcome"), &[], b"");
     assert_eq!((s(&full_lt["outcome"]), s(&full_lt["why"]), s(&full_lt["need"])), (big_out, big_why, big_need));

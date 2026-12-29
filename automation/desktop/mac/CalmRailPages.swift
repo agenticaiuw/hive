@@ -4,10 +4,10 @@ import AppKit
 // Secondary canvases (home, views, add-ons, always-on agents) of the calm rail.
 extension CalmRailV5RootView {
     var homeCanvas: some View {
-        let live = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && !$0.isOwnerTask }
+        let live = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && (!$0.isOwnerTask || $0.isActionableOwnerTask) }
         let waiting = live.filter { $0.countsAsWaiting }.sorted { $0.updated > $1.updated }
         let visibleLive = CalmRailModel.filterVisibleSessionTasks(live, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
-        let working = visibleLive.filter { CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects) }.sorted { $0.updated > $1.updated }
+        let working = visibleLive.filter { !$0.isOwnerTask && CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects) }.sorted { $0.updated > $1.updated }
         let readyToReview = CalmRailModel.homeReadyToReviewTasks(from: s.allTasks, projects: s.projects)
         let dateFmt: String = { let f = DateFormatter(); f.dateFormat = "EEEE, MMM d"; return f.string(from: Date()) }()
         return centeredCanvas {
@@ -28,7 +28,10 @@ extension CalmRailV5RootView {
                         ForEach(Array(waiting.enumerated()), id: \.element.id) { idx, t in
                             if idx > 0 { Hair() }
                             let m = CalmRailModel.rowMeta(for: t, now: s.now, projectLabel: CalmRailModel.projectLabel(for: t.project, projects: s.projects))
-                            zeroSubtitleRow(statusIcon: TaskStatusIcon(task: t).kind, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert) { openTaskOrWaitingSubagent(t) }
+                            let ownerPending = t.isActionableOwnerTask && t.status != "needs"
+                            let icon: TaskStatusGlyph = ownerPending ? .waiting : TaskStatusIcon(task: t).kind
+                            let right = ownerPending ? "Your turn" : m.rightText
+                            zeroSubtitleRow(statusIcon: icon, title: m.title, right: right, exception: ownerPending || m.isException, alert: m.isAlert) { openTaskOrWaitingSubagent(t) }
                         }
                     }
                 }
@@ -239,7 +242,7 @@ extension CalmRailV5RootView {
                             HStack {
                                 Text("Recent passes").font(Ink.subheadFont).foregroundStyle(Ink.text)
                                 Spacer()
-                                Button("Open Knowledge Base") { route = .view("knowledge"); if s.facts.isEmpty { s.show(.knowledge) } }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
+                                Button("Open Knowledge Base") { s.settingsTab = "knowledge"; showSettingsModal = true; s.show(.knowledge) }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                             }
                             Card {
                                 if a.history.isEmpty {
@@ -373,6 +376,7 @@ struct EmptyProjectComposer: View {
     @State private var sentPulse = false
     @State private var imeMarked = false
     @State private var dismissedMention = ""
+    @State private var composerHeight: CGFloat = 28
     @StateObject private var mentionController = ComposerMentionController()
 
     private var files: [URL] { s.files(for: draftKey) }
@@ -412,7 +416,7 @@ struct EmptyProjectComposer: View {
         let maxIdBefore = s.tasks.map(\.id).max() ?? 0
         let sendId = s.beginOptimisticSend(draftKey: draftKey, raw: raw, draftFiles: batch, text: composed, uploadFiles: uploadFiles, taskId: nil, projectSlug: slug, folder: effectiveFolder, forceNewSession: true)
         editorRef.view?.clearLiveText()
-        pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil; imeMarked = false; s.objectWillChange.send(); sentPulse = true
+        pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil; imeMarked = false; s.objectWillChange.send()
         let tempId = HomeComposer.beginOptimisticSession(in: s, text: composed, files: uploadFiles, folder: effectiveFolder, project: slug)
         Task {
             let ok = await s.send(composed, files: uploadFiles, draftKeyOverride: draftKey, projectOverride: slug, folderOverride: effectiveFolder, forceNewSession: true)
@@ -423,6 +427,7 @@ struct EmptyProjectComposer: View {
                 sentPulse = false
                 s.objectWillChange.send()
             } else {
+                sentPulse = true
                 try? await Task.sleep(for: .seconds(2.2))
                 sentPulse = false
             }
@@ -443,8 +448,8 @@ struct EmptyProjectComposer: View {
                         }
                     }
                 }
-                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention, overrideSlug: slug, overrideFolder: folder) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" })
-                    .frame(height: 74)
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, minHeight: 28, maxHeight: 160, onHeightChange: { composerHeight = $0 }, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention, overrideSlug: slug, overrideFolder: folder) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" })
+                    .frame(height: composerHeight)
                     .overlay(alignment: .topLeading) {
                         if currentText.isEmpty && !imeMarked {
                             Text("Message \(label) lead agent…").font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false)

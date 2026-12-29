@@ -136,7 +136,8 @@ final class ChatTextView: NSTextView {
     var submit: (String) -> Bool = { _ in false }, queueSubmit: ((String) -> Bool)? = nil, attach: (URL) -> Void = { _ in }, attachmentError: () -> Void = {}
     var onEscape: (() -> Void)? = nil; var onKeyDown: ((NSEvent) -> Bool)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
     var onOpenTask: ((Int) -> Void)? = nil; var onBeforeSubmit: (() -> Void)? = nil; var onDidClearLiveText: (() -> Void)? = nil
-    private var lastReportedVisualContent = false
+    var minEditorHeight: CGFloat = 28, maxEditorHeight: CGFloat = 160; var onHeightChange: ((CGFloat) -> Void)?
+    private var lastReportedHeight: CGFloat = 0; private var lastReportedVisualContent = false
     private var lastSubmitAt: TimeInterval = 0; private var lastSubmitEncoded = ""
     private var cachedAttrFontSize: CGFloat = -1; private var cachedBaseAttrs: [NSAttributedString.Key: Any] = [:]
     private final class UndoTargetBox: NSObject { weak var view: ChatTextView?; init(_ view: ChatTextView) { self.view = view } }
@@ -170,10 +171,7 @@ final class ChatTextView: NSTextView {
             layoutManager?.ensureLayout(for: tc)
         }
     }
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        syncReadOnlyWrapWidth(newSize.width)
-    }
+    override func setFrameSize(_ newSize: NSSize) { super.setFrameSize(newSize); syncReadOnlyWrapWidth(newSize.width); if !lockReadOnlyWrap && newSize.width > 1 { recalcHeight() } }
     override func layout() {
         super.layout()
         syncReadOnlyWrapWidth(bounds.width)
@@ -288,13 +286,26 @@ final class ChatTextView: NSTextView {
         }, onText: { attr.append(NSAttributedString(string: $0, attributes: baseAttributes)) })
         return attr
     }
+    func invalidateAndEnsureLayout() {
+        guard let lm = layoutManager, let tc = textContainer, let ts = textStorage else { return }
+        if ts.length > 0 { lm.invalidateLayout(forCharacterRange: NSRange(location: 0, length: ts.length), actualCharacterRange: nil) }
+        lm.ensureLayout(for: tc)
+    }
+    func measuredContentHeight() -> CGFloat {
+        guard let lm = layoutManager, let tc = textContainer, tc.containerSize.width > 1 else { return minEditorHeight }
+        lm.ensureLayout(for: tc)
+        return min(maxEditorHeight, max(minEditorHeight, ceil(lm.usedRect(for: tc).height + textContainerInset.height * 2 + 4)))
+    }
+    func recalcHeight() {
+        guard onHeightChange != nil else { return }
+        let next = measuredContentHeight(); guard abs(next - lastReportedHeight) > 0.5 else { return }
+        lastReportedHeight = next
+        DispatchQueue.main.async { [weak self] in guard let self, let cb = self.onHeightChange else { return }; let live = self.measuredContentHeight(); self.lastReportedHeight = live; cb(live) }
+    }
     func setEncodedText(_ encoded: String, recordUndo: Bool = false) {
-        if recordUndo, isEditable {
-            let prev = encodedText
-            if prev != encoded { recordEncodedSnapshotUndo(from: prev, to: encoded) }
-        }
+        if recordUndo, isEditable { let prev = encodedText; if prev != encoded { recordEncodedSnapshotUndo(from: prev, to: encoded) } }
         textStorage?.setAttributedString(attributedFromEncoded(encoded)); typingAttributes = baseAttributes
-        renumberInlineImages(); reportMarkedState(deferCallback: true)
+        renumberInlineImages(); invalidateAndEnsureLayout(); recalcHeight(); reportMarkedState(deferCallback: true)
     }
     func resetUndoHistory() { editorUndoManager.removeAllActions() }
     private func recordEncodedSnapshotUndo(from prev: String, to next: String) {
@@ -422,8 +433,23 @@ final class ChatTextView: NSTextView {
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange); reportMarkedState() }
     override func unmarkText() { super.unmarkText(); reportMarkedState() }
     override func insertText(_ string: Any, replacementRange: NSRange) { super.insertText(string, replacementRange: replacementRange); reportMarkedState() }
+    private func sanitizeUnexpectedAttachments() {
+        guard isEditable, let ts = textStorage, ts.length > 0, Self.containsAttachmentChar(ts.string) else { return }
+        var bad: [(NSRange, NSTextAttachment)] = []
+        ts.enumerateAttribute(.attachment, in: NSRange(location: 0, length: ts.length), options: []) { val, r, _ in
+            if let att = val as? NSTextAttachment, !(att is QuoteAttachment || att is ElementAttachment || att is InlineImageAttachment || att is InlineFileAttachment || att is FollowUpAttachment) { bad.append((r, att)) }
+        }
+        guard !bad.isEmpty else { return }
+        ts.beginEditing()
+        for (r, att) in bad.reversed() {
+            if let img = att.image ?? att.fileWrapper?.regularFileContents.flatMap(NSImage.init(data:)), let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]), let u = try? ChatAttachments.save(png, extension: "png") {
+                ts.replaceCharacters(in: r, with: Self.imageAttributed(u.path, base: baseAttributes)); attach(u)
+            } else { ts.replaceCharacters(in: r, with: "") }
+        }
+        ts.endEditing()
+    }
     override func didChangeText() {
-        renumberInlineImages(); enforceDarkModeTextStyle(); super.didChangeText(); reportMarkedState()
+        sanitizeUnexpectedAttachments(); renumberInlineImages(); enforceDarkModeTextStyle(); invalidateAndEnsureLayout(); recalcHeight(); super.didChangeText(); reportMarkedState()
         if isEditable, let sv = enclosingScrollView, sv.documentVisibleRect.height > 0 { scrollRangeToVisible(selectedRange()) }
     }
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
@@ -546,18 +572,17 @@ final class ChatTextView: NSTextView {
         }
         super.mouseDown(with: event)
     }
-    private static let imagePasteTypes: [NSPasteboard.PasteboardType] = [.png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")]
+    private static let imagePasteTypes: [NSPasteboard.PasteboardType] = [.png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic"), NSPasteboard.PasteboardType("org.webmproject.webp"), NSPasteboard.PasteboardType("com.compuserve.gif")]
+    private static func hasImagePasteType(_ board: NSPasteboard) -> Bool { board.availableType(from: imagePasteTypes) != nil || (board.types?.contains { UTType($0.rawValue)?.conforms(to: .image) == true } == true) }
     static func shouldAttachImage(from board: NSPasteboard, forPaste: Bool) -> Bool {
-        guard board.availableType(from: imagePasteTypes) != nil || board.canReadObject(forClasses: [NSImage.self], options: nil) else { return false }
+        guard hasImagePasteType(board) || board.canReadObject(forClasses: [NSImage.self], options: nil) else { return false }
         guard forPaste else { return true }
         let text = (board.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return true }
         if board.availableType(from: [.rtf, .rtfd, .tabularText]) != nil { return false }
         return text.hasPrefix("http://") || text.hasPrefix("https://")
     }
-    func accepts(_ pasteboard: NSPasteboard) -> Bool {
-        pasteboard.availableType(from: Self.imagePasteTypes) != nil || pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSImage.self], options: nil) || pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
-    }
+    func accepts(_ pasteboard: NSPasteboard) -> Bool { Self.hasImagePasteType(pasteboard) || pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSImage.self], options: nil) || pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) }
     @discardableResult func attachFromPasteboard(_ board: NSPasteboard, forPaste: Bool) -> Bool {
         let appendAtEnd = !forPaste
         do {
@@ -595,10 +620,15 @@ final class ChatTextView: NSTextView {
             enforceDarkModeTextStyle(fullDocument: true)
         }
     }
+    override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        if pasteEncodedFromPasteboard(pboard) || attachFromPasteboard(pboard, forPaste: true) { return true }
+        if UTType(type.rawValue)?.conforms(to: .image) == true || type == .rtfd || type == .fileURL { return true }
+        return super.readSelection(from: pboard, type: type)
+    }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender) }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { accepts(sender.draggingPasteboard) || super.prepareForDragOperation(sender) }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || super.performDragOperation(sender) }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || accepts(sender.draggingPasteboard) || super.performDragOperation(sender) }
     override func becomeFirstResponder() -> Bool { ReplyTextView.active?.clearSelection(); return super.becomeFirstResponder() }
     @discardableResult func triggerSubmit(queue: Bool = false) -> Bool {
         onBeforeSubmit?()
@@ -614,7 +644,7 @@ final class ChatTextView: NSTextView {
         inputContext?.discardMarkedText()
         if recordUndo, isEditable, !prev.isEmpty { recordEncodedSnapshotUndo(from: prev, to: "") }
         textStorage?.setAttributedString(NSAttributedString()); typingAttributes = baseAttributes
-        setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState(); onDidClearLiveText?()
+        setSelectedRange(NSRange(location: 0, length: 0)); invalidateAndEnsureLayout(); recalcHeight(); reportMarkedState(); onDidClearLiveText?()
     }
     override func cancelOperation(_ sender: Any?) {
         if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape(eventTimestamp: NSApp.currentEvent?.timestamp) { return }
@@ -643,7 +673,7 @@ struct ChatEditor: NSViewRepresentable {
     @Binding var pendingQuote: (id: Int, text: String)?
     @Binding var pendingElement: (id: Int, ref: WorkspaceElementRef)?
     @Binding var pendingAttachments: [PendingAttachmentItem]
-    var focusToken = 0, fontSize: CGFloat = 15, contextKey = ""
+    var focusToken = 0, fontSize: CGFloat = 15, contextKey = ""; var minHeight: CGFloat = 28, maxHeight: CGFloat = 160; var onHeightChange: ((CGFloat) -> Void)? = nil
     var onEscape: (() -> Void)? = nil; var onKeyDown: ((NSEvent) -> Bool)? = nil; var onUserEdit: (() -> Void)? = nil; var onBind: ((ChatTextView) -> Void)? = nil
     var onMarkedChange: ((Bool) -> Void)? = nil; var queueSubmit: ((String) -> Bool)? = nil
     let submit: (String) -> Bool, attach: (URL) -> Void, attachmentError: () -> Void
@@ -652,9 +682,10 @@ struct ChatEditor: NSViewRepresentable {
         let scroll = NSScrollView(); let view = ChatTextView()
         view.appearance = NSAppearance(named: .darkAqua)
         view.allowsUndo = true
-        view.baseFontSize = fontSize; view.isRichText = true; view.importsGraphics = false; view.allowsImageEditing = false; view.usesFontPanel = false
+        view.baseFontSize = fontSize; view.minEditorHeight = minHeight; view.maxEditorHeight = maxHeight; view.onHeightChange = onHeightChange
+        view.isRichText = true; view.importsGraphics = false; view.allowsImageEditing = false; view.usesFontPanel = false
         view.drawsBackground = false; view.font = .systemFont(ofSize: fontSize); view.textColor = ChatTextView.lightTextColor; view.insertionPointColor = ChatTextView.lightTextColor; view.typingAttributes = view.baseAttributes
-        view.registerForDraggedTypes([.fileURL, .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
+        view.registerForDraggedTypes([.fileURL, .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic"), NSPasteboard.PasteboardType("public.image")] + NSImage.imageTypes.map { NSPasteboard.PasteboardType($0) } + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
         view.minSize = NSSize(width: 0, height: 0); view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.layoutManager?.allowsNonContiguousLayout = true
@@ -670,13 +701,12 @@ struct ChatEditor: NSViewRepresentable {
             view.setSelectedRange(NSRange(location: view.textStorage?.length ?? 0, length: 0))
             context.coordinator.lastSyncedText = text
         }
-        onBind?(view)
-        scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.documentView = view
-        return scroll
+        onBind?(view); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.documentView = view; return scroll
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self; guard let view = scroll.documentView as? ChatTextView else { return }
-        view.baseFontSize = fontSize; view.onEscape = onEscape; view.onKeyDown = onKeyDown; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
+        view.baseFontSize = fontSize; view.minEditorHeight = minHeight; view.maxEditorHeight = maxHeight; view.onHeightChange = onHeightChange
+        view.onEscape = onEscape; view.onKeyDown = onKeyDown; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view); view.recalcHeight()
         if !contextKey.isEmpty, contextKey != context.coordinator.lastContextKey {
             context.coordinator.lastContextKey = contextKey; view.resetUndoHistory()
             context.coordinator.reconcileExternalText(text, into: view, contextSwitch: true)
@@ -904,7 +934,7 @@ struct Composer: View {
     @State private var localAttachSeq = 0
     @State private var editorRef = EditorRef()
     @State private var showModelPopover = false; @State private var showEffortPopover = false
-    @State private var sentPulse = false; @State private var imeMarked = false; @State private var dismissedMention = ""
+    @State private var sentPulse = false; @State private var imeMarked = false; @State private var dismissedMention = ""; @State private var composerHeight: CGFloat = 28
     @StateObject private var mentionController = ComposerMentionController()
     @FocusState private var focus: Bool
 
@@ -1058,12 +1088,12 @@ struct Composer: View {
         if !queue, let cTask = clarifyTargetTask, attachedClarifyChip != nil {
             let noteText = composed.trimmingCharacters(in: .whitespacesAndNewlines)
             let sendId = s.beginOptimisticSend(draftKey: dk, raw: raw, draftFiles: [], text: noteText, uploadFiles: [], taskId: cTask.id, projectSlug: cTask.project, persistOutbox: false)
-            editorRef.view?.clearLiveText(); imeMarked = false; sentPulse = true
+            editorRef.view?.clearLiveText(); imeMarked = false
             Task {
                 let ok = await s.submitAttachedClarify(for: cTask, note: noteText)
                 s.finishOptimisticSend(clientMsgId: sendId, draftKey: dk, raw: raw, draftFiles: [], ok: ok)
                 if !ok { sentPulse = false }
-                else { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
+                else { sentPulse = true; try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
             }
             return true
         }
@@ -1078,7 +1108,6 @@ struct Composer: View {
         let sendId = s.beginOptimisticSend(draftKey: dk, raw: raw, draftFiles: batch, text: outboxText, uploadFiles: uploadFiles, taskId: outboxTaskId, projectSlug: s.task?.project ?? s.selectedProject, folder: s.chatFolder, forceNewSession: outboxTaskId == nil && (s.direct || !s.chatFolder.isEmpty), queue: queue)
         editorRef.view?.clearLiveText()
         s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }; pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil
-        sentPulse = !queue
         Task {
             let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId, draftKeyOverride: dk, deduplicatedByUI: true)
             RecentSendDedup.finish(sendSig, ok: ok)
@@ -1086,7 +1115,7 @@ struct Composer: View {
             if !ok {
                 sentPulse = false; if s.answeredClarifyKey == submittedKey { s.answeredClarifyKey = prevAnswered }
                 if !s.lastApiFailureWasTransient && target == s.selectedChat && s.selectedClarifyOption == nil { s.selectedClarifyOption = option }
-            } else if !queue { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
+            } else if !queue { sentPulse = true; try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
         }
         return true
     }
@@ -1284,7 +1313,7 @@ struct Composer: View {
                         }
                     }
                 }
-                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, minHeight: 28, maxHeight: 160, onHeightChange: { composerHeight = $0 }, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: composerHeight).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
                     VoiceMic(target: .composer)

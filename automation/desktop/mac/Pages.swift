@@ -9,14 +9,13 @@ struct HomeComposer: View {
     @ObservedObject var s: IdeStore
     @State private var folder = ""; @State private var focused = false; @State private var imeMarked = false; @State private var focusToken = 0
     @State private var noQuote: (id: Int, text: String)? = nil; @State private var noElement: (id: Int, ref: WorkspaceElementRef)? = nil
-    @State private var pendingAttachments: [PendingAttachmentItem] = []; @State private var attachSeq = 0; @State private var showModelPopover = false; @State private var showEffortPopover = false
+    @State private var pendingAttachments: [PendingAttachmentItem] = []; @State private var attachSeq = 0; @State private var showModelPopover = false; @State private var showEffortPopover = false; @State private var composerHeight: CGFloat = 26
     private var inlineFolder: String { Composer.extractInlineAttachments(s.input).folder ?? folder }
     private var homeDraftKey: String { inlineFolder.isEmpty ? "chat:new" : "folder:\(inlineFolder)" }
     private var files: [URL] { s.files(for: homeDraftKey) }
     private var blank: Bool { s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
     private var expanded: Bool { focused || imeMarked || !s.input.isEmpty || !files.isEmpty || !inlineFolder.isEmpty }
     private var choices: [ProviderInfo] { let r = s.providers.filter(\.signedIn); return r.isEmpty ? s.providers : r }
-    private var folderSlug: String { inlineFolder.isEmpty ? "" : (s.projects.first { $0.path == inlineFolder }?.slug ?? (inlineFolder as NSString).lastPathComponent.lowercased().replacingOccurrences(of: " ", with: "-")) }
     @MainActor private static var optimisticSeq = 0
     @MainActor static var linkedRealIds: [Int: Int] = [:]
     static func isOptimistic(_ id: Int) -> Bool { id <= -100_000 }
@@ -123,16 +122,14 @@ struct HomeComposer: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     IconButton(icon: "plus", help: "Attach images, files, or a folder inline", tap: pickAttachments)
                     VoiceMic(target: .composer)
-                    ChatEditor(text: $s.input, pendingQuote: $noQuote, pendingElement: $noElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fontSize: 13.5, onMarkedChange: { imeMarked = $0 }, submit: { submit($0) }, attach: { _ in focused = true }, attachmentError: { s.statusNote = "Couldn't read picture" })
-                        .frame(height: expanded ? 48 : 26)
+                    ChatEditor(text: $s.input, pendingQuote: $noQuote, pendingElement: $noElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fontSize: 13.5, minHeight: 26, maxHeight: 140, onHeightChange: { composerHeight = $0 }, onMarkedChange: { imeMarked = $0 }, submit: { submit($0) }, attach: { _ in focused = true }, attachmentError: { s.statusNote = "Couldn't read picture" })
+                        .frame(height: expanded ? max(26, composerHeight) : 26)
                         .overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text("Ask Hive anything…").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false) } }
                     Text("fn").font(mono(10.5)).foregroundStyle(Ink.faint).padding(.horizontal, 6).frame(height: 22).background(Ink.bg, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line)).help("Hold fn to dictate")
                     Button { _ = submit() } label: { Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle()) }.buttonStyle(HandPlain()).disabled(blank).help("Send")
                 }
-                if expanded && (!inlineFolder.isEmpty || s.developerMode) {
+                if expanded && s.developerMode {
                     HStack(spacing: 8) {
-                        if !inlineFolder.isEmpty { Button("Audit codebase") { s.selectedChat = nil; s.attachedPath = inlineFolder; s.selectedProject = folderSlug; s.runTarget = "local"; s.direct = true; s.page = .chat; s.loadAuditPlan() }.buttonStyle(Pill()) }
-                        if s.developerMode {
                             Button { showModelPopover.toggle() } label: {
                                 HStack(spacing: 4) { Image(systemName: "slider.horizontal.3").font(.system(size: 11)); Text([s.currentProvider?.label ?? (s.provider.isEmpty ? "Provider" : s.provider.capitalized), s.activeModel].filter { !$0.isEmpty }.joined(separator: " ")).font(Ink.metaFont) }.foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24).background(Ink.hover, in: Capsule())
                             }.buttonStyle(HandPlain()).fixedSize().handCursor()
@@ -153,7 +150,6 @@ struct HomeComposer: View {
                                     ForEach(s.efforts(for: s.provider, model: s.activeModel), id: \.self) { eff in DarkPopoverRow(title: Composer.effortOptionLabel(eff, defaultEffort: s.defaultEffort), selected: eff == (s.activeEffort.isEmpty ? "default" : s.activeEffort)) { s.effort = (eff == s.defaultEffort ? "default" : eff); showEffortPopover = false } }
                                 }.padding(8).frame(minWidth: 160).background(Ink.card).preferredColorScheme(.dark)
                             }
-                        }
                         Spacer()
                     }.padding(.leading, 4)
                 }
@@ -344,6 +340,8 @@ struct AppsPage: View {
                 Spacer()
                 if tab == 1 {
                     FilterField(prompt: "Search apps & extensions…", text: $query).frame(width: 240)
+                } else if s.settingsTab == "knowledge" {
+                    KnowledgeSettingsSection(s: s)
                 } else {
                     Button("+ New Mac App") { genStatus = ""; genError = false; showGenMacApp = true }.buttonStyle(Pill())
                 }
@@ -533,6 +531,7 @@ struct DevicesPage: View {
         ("ai", "AI & Harnesses", "cpu"),
         ("voice", "Voice & Transcriptions", "mic"),
         ("rules", "Rules & Vault", "checklist"),
+        ("knowledge", "Knowledge", "books.vertical"),
         ("advanced", "Advanced", "wrench.and.screwdriver"),
     ]
     var body: some View {
@@ -577,7 +576,9 @@ struct DevicesPage: View {
                                 if p.configurable {
                                     Button(p.allowed ? "Auto-allow" : "Ask first") { s.setApprovalPolicy(tool: p.tool, action: p.action, allow: !p.allowed) }
                                         .buttonStyle(Pill(primary: p.allowed)).fixedSize()
-                                } else {
+                                } else if s.settingsTab == "knowledge" {
+                    KnowledgeSettingsSection(s: s)
+                } else {
                                     Tag(text: "Always asks", color: Ink.muted, fill: Ink.hover).fixedSize()
                                 }
                             }.padding(.horizontal, 14).padding(.vertical, 10)
@@ -590,7 +591,9 @@ struct DevicesPage: View {
                                 Tag(text: "New version available", color: Ink.honey, fill: Ink.honeyBg); Button(s.macUpdateInstalling ? "Installing…" : "Install Update") { s.installMacApp() }.buttonStyle(Pill(primary: true)).disabled(s.macUpdateInstalling)
                             } else if s.macUpdateNeedsRestart {
                                 Tag(text: "Restart ready", color: Ink.honey, fill: Ink.honeyBg); Button("Restart Hive") { s.restartToApplyMacUpdate() }.buttonStyle(Pill(primary: true))
-                            } else {
+                            } else if s.settingsTab == "knowledge" {
+                    KnowledgeSettingsSection(s: s)
+                } else {
                                 Tag(text: "Up to date", color: Ink.good, fill: Ink.goodBg); Button("Check for Updates") { s.refreshMacUpdateAvailability(announce: true) }.buttonStyle(Pill())
                             }
                         }
@@ -635,7 +638,9 @@ struct DevicesPage: View {
                         Hair()
                         if s.vmConnected {
                             devRow("cloud", "24/7 Cloud VM", "Connected") { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
-                        } else {
+                        } else if s.settingsTab == "knowledge" {
+                    KnowledgeSettingsSection(s: s)
+                } else {
                             devRow("cloud", "24/7 Cloud VM (Free on Oracle)", "Optional always-on server via Cloudflare Edge.") {
                                 Button("Deploy to Oracle") {
                                     s.copyPairTicket()
@@ -659,7 +664,9 @@ struct DevicesPage: View {
                             if let first = missing.first {
                                 Tag(text: "\(3 - missing.count)/3", color: Ink.honey, fill: Ink.hover)
                                 Button("Enable \(first.0)") { s.openPrivacyPane(first.1) }.buttonStyle(Pill(primary: true))
-                            } else { Tag(text: "All granted", color: Ink.good, fill: Ink.goodBg) }
+                            } else if s.settingsTab == "knowledge" {
+                    KnowledgeSettingsSection(s: s)
+                } else { Tag(text: "All granted", color: Ink.good, fill: Ink.goodBg) }
                         }
                         Hair()
                         let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.isOnline(now: s.now) && (n.engine == "safari" || (n.engine.isEmpty && n.name.localizedCaseInsensitiveContains("safari"))) }
@@ -875,6 +882,8 @@ struct DevicesPage: View {
                             }
                         }
                     }
+                } else if s.settingsTab == "knowledge" {
+                    KnowledgeSettingsSection(s: s)
                 } else {
                     SectionLabel(text: "Advanced").padding(.leading, -6)
                     Card {
@@ -907,6 +916,82 @@ struct DevicesPage: View {
                         }
                     }.frame(width: 860, height: 600).background(Ink.bg)
                 }
+            }
+        }
+    }
+}
+
+struct KnowledgeSettingsSection: View {
+    @ObservedObject var s: IdeStore
+    @State private var activeId = "knowledge"
+    @State private var query = ""
+    @State private var showFullKB = false
+    @State private var expandedKey: String? = nil
+
+    var body: some View {
+        let views = CalmRailModel.buildViews(objects: s.objects, facts: s.facts, now: s.now)
+        let col = views.first { $0.id == activeId } ?? views.first { $0.id == "knowledge" } ?? views[0]
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rows = q.isEmpty ? col.items : col.items.filter { "\($0.title) \($0.meta) \($0.body)".lowercased().contains(q) }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(views) { v in
+                            filterPill("\(v.label) (\(v.count))", active: v.id == col.id) {
+                                activeId = v.id; query = ""; expandedKey = nil
+                                if s.facts.isEmpty { s.show(.knowledge) }
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 6)
+                HStack(spacing: 4) {
+                    filterPill("List", active: !showFullKB) { showFullKB = false }
+                    filterPill("Full KB", active: showFullKB) { showFullKB = true }
+                }.fixedSize()
+            }
+            if showFullKB {
+                Card {
+                    EmbeddedSingleKBView(tab: col.kbTab, version: s.kbViewRev)
+                        .frame(height: 500)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    SectionLabel(text: "\(col.label) (\(rows.count))").padding(.leading, -6)
+                    Spacer()
+                    FilterField(prompt: "Filter \(col.label.lowercased())…", text: $query)
+                }
+                Card {
+                    if rows.isEmpty {
+                        Text("No items yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                    }
+                    ForEach(Array(rows.prefix(80).enumerated()), id: \.element.id) { idx, e in
+                        if idx > 0 { Hair() }
+                        let exp = expandedKey == e.id
+                        Button { expandedKey = exp ? nil : e.id } label: {
+                            HStack(spacing: 10) {
+                                Text(e.title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                if !e.meta.isEmpty { Text(e.meta).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1) }
+                                if !e.body.isEmpty { Image(systemName: exp ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint) }
+                            }.padding(.horizontal, 14).frame(minHeight: 40).contentShape(Rectangle())
+                        }.buttonStyle(HandPlain()).handCursor()
+                        if exp && !e.body.isEmpty {
+                            Text(e.body).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14).padding(.vertical, 10).background(Ink.hover.opacity(0.45))
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if s.facts.isEmpty { s.show(.knowledge) }
+            let sr = s.searchResult.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if sr.hasPrefix("obj:") {
+                let k = String(sr.dropFirst(4))
+                let map: [String: String] = ["life_goal": "goals", "note": "notes", "knowledge_node": "knowledge", "life_signal": "signals", "opportunity": "opportunities", "nudge": "opportunities", "relationships": "relationships"]
+                if let hit = map[k] { activeId = hit }
             }
         }
     }
