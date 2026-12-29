@@ -1366,10 +1366,11 @@ impl Hive {
         let (folder, edits) = self.remote_mac_uncommitted_target(agent, task, ctx)?;
         let since = now().saturating_sub(600_000);
         if self.db.get("select 1 from log where ((?1>0 and agent_id=?1) or (?2>0 and task_id=?2)) and who='hint' and text='remote workspace commit' and at>=?3 limit 1", args!(agent, task, since)).is_some() { return None; }
-        let probed = (!self.is_stub()).then(|| self.db.all("select id, kind, coalesce(display_name,name) as name, seen from nodes where kind='mac' order by seen desc", &[]).into_iter().find(super::node_online))
+        let probe_raw = (!self.is_stub()).then(|| self.db.all("select id, kind, coalesce(display_name,name) as name, seen from nodes where kind='mac' order by seen desc", &[]).into_iter().find(super::node_online))
             .flatten().and_then(|mac| self.call_node(&mac, "mac_shell", &json!({"command": hive_protocol::rules::remote_repo_probe_command(&folder), "timeout": 8}), agent, 10).ok())
-            .and_then(|o| hive_protocol::rules::parse_remote_repo_probe(&if o.is_string() { s(&o) } else { s(&o["text"]) }));
-        let msg = if let Some(h) = probed {
+            .map(|o| if o.is_string() { s(&o) } else { s(&o["text"]) });
+        if probe_raw.as_deref().is_some_and(|t| t.lines().any(|l| l.trim() == "HIVE_NOT_GIT")) { return None; }
+        let msg = if let Some(h) = probe_raw.as_deref().and_then(hive_protocol::rules::parse_remote_repo_probe) {
             let (need_c, notice) = hive_protocol::rules::format_repo_checkpoint_notice(&folder, &h, Some("mac"), true)?;
             if !need_c { self.log(agent, task, 0, "hint", &format!("unpushed commits: {notice}")); return None; }
             notice

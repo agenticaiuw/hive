@@ -545,9 +545,9 @@ mod tests {
         assert!(hive.tool_inner("end_tasks", &json!({"task":t_lay,"done":true,"outcome":"Audited both layouts. Which layout do you prefer?\n- Option A: Compact\n- Option B: Detailed"}), aid, root).unwrap_err().contains("Buried prose decision fork"));
         assert!(hive.tool_inner("end_tasks", &json!({"task":t_lay,"done":true,"outcome":"Audited both layouts; see #1234 and M35."}), aid, root).unwrap_err().contains("Unexplained raw internal ID"));
         let fu_res: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_lay,"done":true,"outcome":"Audited compact vs detailed task headers across desktop and web; compact reduces vertical overflow by 40%, no further action needed until you pick a preference.","follow_up":{"question":"Which layout density should be default?","options":[{"label":"Compact (Recommended)","recommended":true},{"label":"Detailed"}]}}), aid, root).unwrap())).unwrap();
-        assert_eq!((s(&fu_res["updated"][0]["status"]).as_str(), fu_res["updated"][0]["follow_up"]["non_blocking"].as_bool()), ("done", Some(true)));
+        assert_eq!((s(&fu_res["updated"][0]["status"]).as_str(), s(&fu_res["updated"][0]["needs_kind"]).as_str()), ("needs", "owner"));
         let cl = ops::open_clarify_for(&hive, t_lay);
-        assert_eq!((cl["non_blocking"].as_bool(), cl["options"].as_array().map(Vec::len)), (Some(true), Some(2)));
+        assert_eq!((cl["non_blocking"].as_bool(), cl["options"].as_array().map(Vec::len)), (None, Some(2)));
         let ask_desc = s(&hive.tools_for(&["vm".into()]).into_iter().find(|t| t["name"] == "ask_owner").unwrap()["description"]);
         assert!(ask_desc.contains("rule scope") && ask_desc.contains("UX/design forks") && ask_desc.contains("high-impact tradeoffs"));
         // 4. Subagent-backed working checklist task is excluded from Lead's unfinished session tasks gate.

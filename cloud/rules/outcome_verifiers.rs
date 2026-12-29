@@ -722,10 +722,18 @@ fn has_backend_only(s: &str) -> bool {
     s.split(|c: char| !c.is_ascii_alphanumeric()).any(is_backend_only_word) || s.contains(".rs") || s.contains("end_tasks") || s.contains("rules.json") || s.contains("habit miner") || s.contains("preference detection") || s.contains("model routing") || s.contains("model selection") || s.contains("rest api") || s.contains("unit test") || s.contains("rule engine")
 }
 
+fn is_non_visual_qa_or_rule_task(title_low: &str) -> bool {
+    let t = title_low.trim();
+    let is_meta = ["save rule", "add rule", "record rule", "update rule", "save preference", "record preference", "answer ", "explain ", "clarify ", "confirm whether", "check whether", "advise on "]
+        .iter().any(|p| t.starts_with(p));
+    let mutates_ui = ["implement ", "fix ", "redesign ", "build ", "polish ", "capture ", "mockup ", "render "].iter().any(|k| t.contains(k));
+    is_meta && !mutates_ui
+}
+
 /// True when `title`/`quote` explicitly asks for Before & After visual/UI/screenshot proof.
 pub fn requests_before_after_visual(title: &str, quote: &str) -> bool {
     let (title_low, quote_low, raw_quote_low) = clean_task_spec_parts(title, quote);
-    if is_backend_gate_meta_task(&title_low, &raw_quote_low) { return false; }
+    if is_backend_gate_meta_task(&title_low, &raw_quote_low) || is_non_visual_qa_or_rule_task(&title_low) { return false; }
     let spec_low = format!("{title_low} {quote_low}");
     if !["before & after", "before and after", "before/after", "before-and-after", "before vs after", "before vs. after"].iter().any(|p| spec_low.contains(p)) { return false; }
     if !has_ui_surface(&spec_low) && !["screenshot", "screenshots", "visual", "preview", "rendered", "screen", "image", "images", "snapshot", "ui ", " ui", "desktop", "mobile"].iter().any(|k| spec_low.contains(k)) { return false; }
@@ -746,6 +754,7 @@ pub fn is_ui_visual_task(title: &str, quote: &str, outcome_diff: &str) -> bool {
     let diff_files: Vec<&str> = outcome_diff.lines().filter_map(|l| l.strip_prefix("+++ b/").map(str::trim)).filter(|p| !p.is_empty()).collect();
     if diff_files.iter().any(|p| is_frontend_ui_diff_path(p)) { return true; }
     let (title_low, quote_low, raw_quote_low) = clean_task_spec_parts(title, quote);
+    if diff_files.is_empty() && is_non_visual_qa_or_rule_task(&title_low) { return false; }
     let has_fe_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/web/"].iter().any(|p| raw_quote_low.contains(p));
     let title_backend = has_backend_only(&title_low);
     let title_has_ui = !title_backend && (has_ui_surface(&title_low) || ["ui ", " ui", "visual"].iter().any(|k| title_low.contains(k)));

@@ -54,7 +54,7 @@ fn worker_selection_honors_deliberate_catalog_model_and_effort() {
     assert_eq!(hive.resolve_worker_selection(&agy, "gemini-helium", "low").unwrap(), ("gemini-helium-low".into(), "low".into()));
     let task = json!({"provider":"antigravity","model":"gemini-4-neon","effort":"xhigh"});
     let g = crate::hive::model_routing::build_runtime_model_guidance(&hive, &task, false);
-    assert!(g.contains("task complexity and latency") && g.contains("handoff(action=\"reconfigure\"") && !g.contains("computer use"));
+    assert!(g.contains("fast-tier") && g.contains("handoff(action=\"reconfigure\"") && !g.contains("computer use"));
 }
 
 #[test]

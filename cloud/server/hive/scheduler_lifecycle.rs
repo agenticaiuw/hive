@@ -245,7 +245,7 @@ impl Hive {
         if st == "sleeping" || st == "offline" {
             for r in self.db.all("select t.id, r.context from tasks t join requests r on r.id=t.request_id where t.status in ('working','open','queued') and t.mode!='checklist'", &[]) {
                 let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or_else(|_| json!({}));
-                if ctx["auto_failover"].as_bool() == Some(true) && (s(&ctx["edit_on_device"]).eq_ignore_ascii_case(kind) || s(&ctx["execution_target"]).eq_ignore_ascii_case(kind)) {
+                if ctx["auto_failover"].as_bool() != Some(false) && (s(&ctx["edit_on_device"]).eq_ignore_ascii_case(kind) || s(&ctx["execution_target"]).eq_ignore_ascii_case(kind)) {
                     let tid = r["id"].as_i64().unwrap_or(0);
                     if tid > 0 && self.handoff_task_node_auto_failover(tid, kind, &format!("{kind} went to sleep — automatic Cloud VM failover")).is_ok() { handed_off.push(tid); }
                 }
