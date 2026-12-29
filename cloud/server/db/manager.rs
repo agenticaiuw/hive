@@ -120,7 +120,7 @@ fn contains_token(hay: &str, tok: &str) -> bool {
     while let Some(i) = hay[off..].find(&t) { let (st, en) = (off + i, off + i + t.len()); if (st == 0 || !b[st - 1].is_ascii_alphanumeric()) && (en == b.len() || !b[en].is_ascii_alphanumeric()) { return true; } off = st + 1; }
     false
 }
-fn detect_rule_scope_target(text: &str, quote: &str, projects: &[(String, String)]) -> Option<(String, String, String)> {
+pub(crate) fn detect_rule_scope_target(text: &str, quote: &str, projects: &[(String, String)]) -> Option<(String, String, String)> {
     let qlow = quote.to_ascii_lowercase();
     if projects.is_empty() || ["all projects", "every project", "across all", "every repo", "all repos", "across projects", "apply globally", "global rule"].iter().any(|p| qlow.contains(p)) { return None; }
     let low = format!("{text} {quote}").to_ascii_lowercase();
@@ -234,14 +234,14 @@ pub fn resolve_decision(hive: &Hive, decision_id: i64, choice: &str) -> Result<V
         return Ok(json!({"ok": true, "decision_id": decision_id, "choice": ch, "rule_id": rid, "scope": applied_sc, "archived": Value::Null}));
     }
     let (older, newer) = if a > 0 && b > 0 { if itype != "memory" { let at = |id: i64| hive.db.get("select coalesce(at,0) as at from rules where id=?", args!(id)).and_then(|r| r["at"].as_i64()).unwrap_or(0); if (at(a), a) <= (at(b), b) { (a, b) } else { (b, a) } } else { (a.min(b), a.max(b)) } } else { (a, b) };
-    let archive_one = |lose: i64, win: i64| -> Option<Value> { (lose > 0).then(|| { if itype == "memory" { let _ = crate::memory::archive_row(&hive.db, lose, win, "owner decision"); } else { hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(now(), win, lose)); } json!({"kind": if itype == "memory" { "memory" } else { "rule" }, "id": lose}) }) };
+    let archive_one = |lose: i64, win: i64| -> Option<Value> { (lose > 0).then(|| { if itype == "memory" { let _ = crate::memory::archive_row(&hive.db, lose, win, "owner decision"); } else { hive.db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(now(), win, lose)); } json!({"kind": if itype == "memory" { "memory" } else { "rule" }, "id": lose}) }) };
     let (st, archived) = match ch.as_str() { "keep_newer" => ("resolved", archive_one(older, newer)), "keep_older" => ("resolved", archive_one(newer, older)), "keep_both" => ("resolved", None), "dismiss" | "ignore" => ("dismissed", None), other => return Err(format!("Unknown choice '{other}' (use keep_newer|keep_older|keep_both|dismiss|ignore).")) };
     ops::update_object(hive, decision_id, &json!({"status": st, "data": {"item_type": itype, "item_a_id": a, "item_b_id": b, "summary": data["summary"], "choice": ch, "archived": archived}}))?;
     if archived.is_some() { prune_stale_decisions(hive); } hive.bump(); Ok(json!({"ok": true, "decision_id": decision_id, "choice": ch, "archived": archived}))
 }
 pub fn restore_item(hive: &Hive, kind: &str, id: i64) -> Result<Value, String> {
     if id <= 0 { return Err("Give a valid id.".into()); }
-    let r = match kind.trim() { "rule" => { hive.db.run("update rules set active=1, archived_at=0, superseded_by=0 where id=?", args!(id)); json!({"ok": true, "kind": "rule", "id": id}) } "memory" => crate::memory::restore_row(&hive.db, id)?, "object" => { hive.db.run("update objects set status='open', updated=? where id=?", args!(now(), id)); json!({"ok": true, "kind": "object", "id": id}) } other => return Err(format!("Unknown kind '{other}' (use rule|memory|object).")) };
+    let r = match kind.trim() { "rule" => { hive.db.run("update rules set active=1, status='active', archived_at=0, superseded_by=0 where id=?", args!(id)); json!({"ok": true, "kind": "rule", "id": id}) } "memory" => crate::memory::restore_row(&hive.db, id)?, "object" => { hive.db.run("update objects set status='open', updated=? where id=?", args!(now(), id)); json!({"ok": true, "kind": "object", "id": id}) } other => return Err(format!("Unknown kind '{other}' (use rule|memory|object).")) };
     hive.bump(); Ok(r)
 }
 

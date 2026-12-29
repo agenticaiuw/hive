@@ -168,9 +168,26 @@ pub fn backpressure_for_snapshot_with_project(snap: &Value, is_owner_interactive
 pub fn backpressure_for_snapshot(snap: &Value, is_owner_interactive: bool) -> BackpressureDecision {
     backpressure_for_snapshot_with_project(snap, is_owner_interactive, None)
 }
+const SLEEP_HEARTBEAT_GRACE_MS: i64 = 45_000;
+const SLEEP_VITALS_GRACE_MS: i64 = 30_000;
+
+fn is_stale_sleep_flag(n: &Value) -> bool {
+    let power_at = n["power_at"].as_i64().unwrap_or(0);
+    if power_at <= 0 || n["online"].as_bool() != Some(true) || n["stale"] == true || n["clamshell_closed"].as_bool() == Some(true) {
+        return false;
+    }
+    if n["seen_age_s"].as_i64().is_some_and(|a| a > 90) {
+        return false;
+    }
+    let seen = n["seen"].as_i64().unwrap_or(0);
+    let vitals_at = n["vitals_collected_at"].as_i64().unwrap_or(0);
+    (vitals_at > 0 && vitals_at >= power_at.saturating_add(SLEEP_VITALS_GRACE_MS))
+        || (seen > 0 && seen >= power_at.saturating_add(SLEEP_HEARTBEAT_GRACE_MS))
+}
+
 fn mac_gate_reason(n: &Value, hw: &NodeHw, failover: bool) -> Option<(u8, String)> {
     let power = n["power"].as_str().map(|p| p.trim().to_ascii_lowercase()).unwrap_or_default();
-    if power == "sleeping" { return Some((1, "Mac is sleeping".into())); }
+    if power == "sleeping" && !is_stale_sleep_flag(n) { return Some((1, "Mac is sleeping".into())); }
     if n["online"].as_bool() != Some(true) || n["stale"] == true || power == "offline" { return Some((0, "No online Mac node".into())); }
     if let Some(age) = n["seen_age_s"].as_i64().filter(|&a| a > 90) { return Some((0, format!("No online Mac node (last seen {age}s ago)"))); }
     if n["clamshell_closed"].as_bool() == Some(true) { return Some((2, "Mac clamshell closed".into())); }
@@ -279,7 +296,7 @@ fn node_vitals_entry(r: &Value, ts: i64) -> Option<Value> {
     let meta = serde_json::from_str::<Value>(&s(&r["meta"])).ok()?;
     let mv = Value::Object(meta["vitals"].as_object()?.clone());
     let (seen, hw, power) = (r["seen"].as_i64().unwrap_or(0), node_hw(&mv), meta["power"].as_str().or_else(|| mv["power"].as_str()));
-    Some(json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": (ts - seen).max(0) / 1000, "online": crate::hive::node_online(r), "power": power, "disk": {"free_gb": hw.df, "total_gb": hw.dt, "used_pct": mv["disk"]["used_pct"].as_f64().or_else(|| mv["disk_used_pct"].as_f64()), "inode_used_pct": mv["disk"]["inode_used_pct"].as_f64().or_else(|| mv["inode_pct"].as_f64())}, "ram": {"avail_gb": hw.ra, "total_gb": hw.rt, "used_pct": hw.rp}, "cpu": {"cores": hw.cores, "load1": hw.l1, "load_per_cpu": hw.lpc}, "battery_pct": mv["battery_pct"], "power_source": mv["power_source"], "clamshell_closed": mv["clamshell_closed"], "heavy_jobs": mv["heavy_jobs"], "heavy_jobs_total": mv["heavy_jobs_total"]}))
+    Some(json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": (ts - seen).max(0) / 1000, "online": crate::hive::node_online(r), "power": power, "power_at": meta["power_at"], "vitals_collected_at": mv["collected_at"], "disk": {"free_gb": hw.df, "total_gb": hw.dt, "used_pct": mv["disk"]["used_pct"].as_f64().or_else(|| mv["disk_used_pct"].as_f64()), "inode_used_pct": mv["disk"]["inode_used_pct"].as_f64().or_else(|| mv["inode_pct"].as_f64())}, "ram": {"avail_gb": hw.ra, "total_gb": hw.rt, "used_pct": hw.rp}, "cpu": {"cores": hw.cores, "load1": hw.l1, "load_per_cpu": hw.lpc}, "battery_pct": mv["battery_pct"], "power_source": mv["power_source"], "clamshell_closed": mv["clamshell_closed"], "heavy_jobs": mv["heavy_jobs"], "heavy_jobs_total": mv["heavy_jobs_total"]}))
 }
 fn collect_nodes_vitals(db: &Db, ts: i64) -> Vec<Value> {
     db.all("select id, kind, coalesce(display_name, name) as name, seen, meta from nodes order by seen desc limit 16", &[]).into_iter().filter_map(|r| node_vitals_entry(&r, ts)).collect()
@@ -369,13 +386,43 @@ impl Hive {
         for r in self.db.all("select id, kind, coalesce(display_name, name) as name, seen, meta from nodes where lower(kind)='mac' order by seen desc limit 16", &[]) {
             let (id, seen, meta) = (s(&r["id"]), r["seen"].as_i64().unwrap_or(0), serde_json::from_str::<Value>(&s(&r["meta"])).unwrap_or(Value::Null));
             let (power, age, online) = (meta["power"].as_str().or_else(|| meta["vitals"]["power"].as_str()), (ts - seen).max(0) / 1000, crate::hive::node_online(&r));
-            if let Some(&idx) = by_id.get(&id) { nodes[idx]["power"] = power.map(|p| json!(p)).unwrap_or(Value::Null); nodes[idx]["online"] = json!(online); nodes[idx]["seen_age_s"] = json!(age); }
-            else { by_id.insert(id, nodes.len()); nodes.push(node_vitals_entry(&r, ts).unwrap_or_else(|| json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": age, "online": online, "power": power}))); }
+            if let Some(&idx) = by_id.get(&id) {
+                nodes[idx]["power"] = power.map(|p| json!(p)).unwrap_or(Value::Null);
+                nodes[idx]["power_at"] = meta["power_at"].clone();
+                nodes[idx]["seen"] = json!(seen);
+                nodes[idx]["vitals_collected_at"] = meta["vitals"]["collected_at"].clone();
+                nodes[idx]["online"] = json!(online);
+                nodes[idx]["seen_age_s"] = json!(age);
+            } else {
+                by_id.insert(id, nodes.len());
+                nodes.push(node_vitals_entry(&r, ts).unwrap_or_else(|| json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": age, "online": online, "power": power, "power_at": meta["power_at"], "vitals_collected_at": meta["vitals"]["collected_at"], "clamshell_closed": meta["vitals"]["clamshell_closed"]})));
+            }
         }
         nodes
     }
     pub fn mac_compute_eligible(&self) -> Result<MacNodeInfo, String> { evaluate_mac_compute_eligibility(&self.mac_nodes_for_compute()) }
     pub fn mac_failover_reason(&self) -> Option<String> { mac_compute_failover_reason(&self.mac_nodes_for_compute()) }
+    /// Restores unstarted (`agent_id=0`) tasks that were auto-failed-over from Mac to VM once Mac is awake & eligible again.
+    pub(crate) fn restore_mac_tasks_on_wake(self: &Arc<Self>) -> Vec<i64> {
+        let rows = self.db.all(
+            "select t.id, r.context from tasks t join requests r on r.id=t.request_id \
+             where t.status in ('waiting_on','queued','open') and coalesce(t.agent_id,0)=0 \
+               and coalesce(t.mode,'worker')!='checklist' and instr(coalesce(r.context,''), 'failover_from')>0 order by t.id",
+            &[],
+        );
+        if rows.is_empty() || self.mac_compute_eligible().is_err() { return Vec::new(); }
+        let mut restored = Vec::new();
+        for r in rows {
+            let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or(Value::Null);
+            if s(&ctx["failover_from"]).eq_ignore_ascii_case("mac") && s(&ctx["execution_target"]).eq_ignore_ascii_case("vm") {
+                let tid = r["id"].as_i64().unwrap_or(0);
+                if tid > 0 && self.handoff_task_node(tid, "mac", "Mac is awake — restored unstarted task to Mac").is_ok() {
+                    restored.push(tid);
+                }
+            }
+        }
+        restored
+    }
     pub fn is_spin_breaker_tripped(&self, task_id: i64) -> Option<String> {
         if task_id <= 0 { return None; }
         self.vitals.lock().unwrap().tripped_spins.get(&task_id).cloned()

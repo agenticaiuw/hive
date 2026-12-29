@@ -601,6 +601,43 @@ fn periodic_tick_fails_over_auto_failover_mac_tasks_and_preserves_pinned_tasks()
 }
 
 #[test]
+fn waiting_on_skips_premature_failover_unstarted_tasks_restore_on_wake_and_resume_avoids_exhausted_codex() {
+    let state = std::env::temp_dir().join(format!("hive-wake-restore-{}", now()));
+    std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    hive.seed_agy_models(&["gemini-4-neon-high", "gemini-helium-medium"]);
+    let ts = now();
+    let mac_meta = |pw: &str, pw_at: i64| json!({"power": pw, "power_at": pw_at, "vitals": {"collected_at": ts, "disk_free_gb": 120.0, "disk_total_gb": 512.0, "ram_avail_gb": 14.0, "ram_total_gb": 32.0, "cpu_cores": 8, "load1": 1.2, "battery_pct": 95, "power_source": "AC Power", "clamshell_closed": false, "heavy_jobs_total": 0}}).to_string();
+    hive.db.run("insert into nodes(id, kind, name, seen, version, meta) values('mac-1','mac','Dev MacBook',?,'1.0',?)", args!(ts, mac_meta("awake", ts)));
+    let _ = hive.refresh_vitals();
+    let mk = |title: &str, status: &str, dep: i64| -> (i64, i64) {
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','',?,?,'direct','')", args!(ts, title, json!({"execution_target": "mac", "edit_on_device": "mac", "auto_failover": true, "provider": "antigravity", "model": "gemini-4-neon", "effort": "high"}).to_string()));
+        (hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,depends_on,provider,model,effort,mode,at,updated) values(?,'demo',?,?,?,'normal',?,null,?,'antigravity','','high','direct',?,?)", args!(rid, title, title, "[\"mac\"]", status, dep, ts, ts)), rid)
+    };
+    let ((t_dep, _), (t_queued, r_queued)) = (mk("Prereq", "working", 0), mk("Queued child", "queued", 0));
+    let (t_wait, r_wait) = mk("Waiting child", "waiting_on", t_dep);
+    let running_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Active','working',?,?)", args!(ts, ts));
+    let r_run = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Running',?,'direct','')", args!(ts, json!({"execution_target":"mac","edit_on_device":"mac","auto_failover":true}).to_string()));
+    let t_run = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Running','Running','[\"mac\"]','normal','working',?,'direct',?,?)", args!(r_run, running_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_run, running_aid));
+    let ctx_of = |rid: i64| serde_json::from_str::<Value>(&s(&hive.db.get("select context from requests where id=?", args!(rid)).unwrap()["context"])).unwrap();
+
+    let pw_res = hive.handle_node_power("mac", "sleeping");
+    assert!(pw_res["handed_off"].as_array().unwrap().iter().any(|v| v.as_i64() == Some(t_queued)) && pw_res["handed_off"].as_array().unwrap().iter().any(|v| v.as_i64() == Some(t_run)));
+    assert_eq!((ctx_of(r_wait)["execution_target"].as_str(), ctx_of(r_queued)["execution_target"].as_str(), ctx_of(r_queued)["failover_from"].as_str()), (Some("mac"), Some("vm"), Some("mac")));
+    let wake_res = hive.handle_node_power("mac", "awake");
+    assert!(wake_res["restored"].as_array().unwrap().iter().any(|v| v.as_i64() == Some(t_queued)));
+    assert_eq!((ctx_of(r_queued)["execution_target"].as_str(), ctx_of(r_queued)["edit_on_device"].as_str(), ctx_of(r_queued)["failover_from"].is_null(), ctx_of(r_run)["execution_target"].as_str()), (Some("mac"), Some("mac"), true, Some("vm")));
+
+    hive.log(running_aid, t_run, 0, "hive", "Turn failed: You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Jan 25th, 2027 9:02 PM.");
+    hive.log(running_aid, t_run, 0, "hive", "Auto-switched provider from Codex to Antigravity (gemini-4-neon) after quota/rate limit.");
+    let res = hive.resume_task_with_retry(t_queued, false).unwrap();
+    assert_eq!((res["provider"].as_str(), res["switched"].as_bool()), (Some("antigravity"), Some(false)), "{res}");
+    let _ = t_wait;
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
 fn atomic_start_tasks_cap_error_and_single_item_hardcode_gate() {
     let hive = make_test_hive();
     let ts = now();

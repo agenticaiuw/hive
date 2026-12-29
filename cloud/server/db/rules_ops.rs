@@ -24,7 +24,9 @@ pub fn hydrate_rule(mut r: Value) -> Value {
     let exp = r["exposures"].as_i64().unwrap_or(0).max(h);
     let mode = hive_protocol::rules::infer_enforcement_mode(&s(&r["text"]), &s(&r["enforcement_mode"])).to_string();
     let u = (((acks.max(0) as f64 + 1.0) / (exp.max(0) as f64 + 5.0)) * 100.0).round() / 100.0;
-    for (k, v) in [("overrides", json!(o)), ("exposures", json!(exp)), ("acks", json!(acks)), ("enforcement_mode", json!(mode)), ("utility", json!(u)), ("unused_noise", json!(false)), ("noisy", json!(rule_is_noisy(exp.max(acks).max(1), o)))] { r[k] = v; }
+    let st = { let raw = s(&r["status"]); if !raw.trim().is_empty() { raw } else if r["active"].as_i64().unwrap_or(1) == 1 { "active".into() } else if r["archived_at"].as_i64().unwrap_or(0) > 0 { "archived".into() } else { "active".into() } };
+    for (k, v) in [("overrides", json!(o)), ("exposures", json!(exp)), ("acks", json!(acks)), ("enforcement_mode", json!(mode)), ("utility", json!(u)), ("unused_noise", json!(false)), ("noisy", json!(rule_is_noisy(exp.max(acks).max(1), o))), ("status", json!(st))] { r[k] = v; }
+    if let Ok(dr) = serde_json::from_str::<Value>(&s(&r["dry_run_json"])) { if dr.is_object() { r["dry_run"] = dr; } }
     r
 }
 
@@ -157,7 +159,7 @@ pub fn resolve_rule_scope(requested_scope: &str, folder: &str, quote: &str, owne
         .unwrap_or_else(|| format!("folder:{canon}"));
     (scoped.clone(), Some(format!("Scoped to {scoped} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects.")))
 }
-fn validate_scope(hive: &Hive, scope: &str) -> Result<String, String> {
+pub(crate) fn validate_scope(hive: &Hive, scope: &str) -> Result<String, String> {
     let projects = crate::db::project_paths(&hive.db);
     let mut eff = scope.trim().to_string();
     if let Some(f) = eff.strip_prefix("folder:") { eff = format!("folder:{}", canonicalize_scratch_folder(f, &projects, hive.repo.as_deref())?); }
@@ -410,7 +412,7 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
     );
     if rid <= 0 { return Err("Hive could not save this rule.".into()); }
     if let Some(old_id) = supersede_target.filter(|&n| n > 0 && n != rid) {
-        hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(ts, rid, old_id));
+        hive.db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(ts, rid, old_id));
         if let Some(old_row) = hive.db.get("select * from rules where id=?", args!(old_id)) {
             crate::db::embeddings::index_rule_row(&hive.db, &old_row);
         }
@@ -450,32 +452,17 @@ pub fn set_rule_meta(hive: &Hive, id: i64, check_cmd: &str, when: &Value) {
     }
 }
 
-pub fn record_rule_exposures(hive: &Hive, ids: &[i64]) {
-    let (ts, mut changed) = (now(), false);
+fn bump_rule_counters(hive: &Hive, ids: &[i64], sql: &str, extra: &[Value]) {
+    let mut changed = false;
     for &id in ids.iter().filter(|&&i| i > 0) {
-        hive.db.run("update rules set exposures=coalesce(exposures,0)+1, last_hit=? where id=?", args!(ts, id));
-        changed = true;
+        let mut a = extra.to_vec(); a.push(json!(id));
+        hive.db.run(sql, &a); changed = true;
     }
     if changed { hive.bump(); }
 }
-
-pub fn record_rule_acks(hive: &Hive, ids: &[i64], passed: bool) {
-    let (ts, mut changed) = (now(), false);
-    for &id in ids.iter().filter(|&&i| i > 0) {
-        hive.db.run("update rules set acks=coalesce(acks,0)+?, hits=coalesce(hits,0)+1, fails=coalesce(fails,0)+?, last_ack=?, last_hit=? where id=?", args!(i64::from(passed), i64::from(!passed), ts, ts, id));
-        changed = true;
-    }
-    if changed { hive.bump(); }
-}
-
-pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) {
-    let (ts, mut changed) = (now(), false);
-    for &id in ids.iter().filter(|&&i| i > 0) {
-        hive.db.run("update rules set hits=coalesce(hits,0)+1, exposures=coalesce(exposures,0)+1, fails=coalesce(fails,0)+?, last_hit=? where id=?", args!(i64::from(!passed), ts, id));
-        changed = true;
-    }
-    if changed { hive.bump(); }
-}
+pub fn record_rule_exposures(hive: &Hive, ids: &[i64]) { bump_rule_counters(hive, ids, "update rules set exposures=coalesce(exposures,0)+1, last_hit=? where id=?", args!(now())); }
+pub fn record_rule_acks(hive: &Hive, ids: &[i64], passed: bool) { let ts = now(); bump_rule_counters(hive, ids, "update rules set acks=coalesce(acks,0)+?, hits=coalesce(hits,0)+1, fails=coalesce(fails,0)+?, last_ack=?, last_hit=? where id=?", args!(i64::from(passed), i64::from(!passed), ts, ts)); }
+pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) { bump_rule_counters(hive, ids, "update rules set hits=coalesce(hits,0)+1, exposures=coalesce(exposures,0)+1, fails=coalesce(fails,0)+?, last_hit=? where id=?", args!(i64::from(!passed), now())); }
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_telemetry_event(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, kind: &str, rule_ids: &[i64], memory_ids: &[i64], note: &str) {

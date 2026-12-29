@@ -115,6 +115,7 @@ pub fn slice(hive: &Hive, tab: &str, item_id: i64) -> Value {
         "transcripts" => json!({"ok": true, "transcripts": transcripts_list(hive)}),
         "brief" => json!({"ok": true, "brief": brief_bundle(hive)}),
         "agents" | "diagnostics" => json!({"ok": true, "tools": tool_telemetry(hive, "")}),
+        "triage" => { let c = crate::db::rule_triage::compute_triage_clusters(hive); json!({"ok": true, "triage_clusters": c, "triage": c}) }
         _ => json!({"ok": true}),
     }
 }
@@ -183,30 +184,24 @@ fn snapshot_inner(hive: &Hive, light_tab: Option<&str>) -> Value {
     let objects: Vec<Value> = hive.db.all(&format!("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind not in {hidden_kinds} order by updated desc, id desc limit 260"), &[]).into_iter().map(&map_obj).collect();
     let total_transcripts = hive.db.get("select count(*) as n from objects where status not in ('deleted','archived') and kind='transcript'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
     let transcripts = if !is_light || tab == "transcripts" { transcripts_list(hive) } else { Vec::new() };
-    let rules: Vec<Value> = hive.db.all("select id, scope, text, quote, acks, at from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id desc limit 400", &[]).into_iter().map(|r| {
-        json!({"id":r["id"],"scope":s(&r["scope"]),"text":s(&r["text"]),"quote":s(&r["quote"]),"acks":r["acks"].as_i64().unwrap_or(0),"updated":r["at"]})
+    let rules: Vec<Value> = hive.db.all("select id, scope, text, quote, acks, at from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id desc limit 400", &[]).into_iter().map(|r| json!({"id":r["id"],"scope":s(&r["scope"]),"text":s(&r["text"]),"quote":s(&r["quote"]),"acks":r["acks"].as_i64().unwrap_or(0),"updated":r["at"]})).collect();
+    let proposed_rules = crate::db::rule_proposals::list_proposed_rules(hive, "", "");
+    let triage_clusters = if is_light { Vec::new() } else { crate::db::rule_triage::compute_triage_clusters(hive) };
+    let triage_count = if is_light { crate::db::rule_triage::count_triage_clusters(hive) } else { triage_clusters.len() };
+    let projects: Vec<Value> = hive.db.all("select slug, coalesce(title,'') as title, coalesce(path,'') as path from projects where coalesce(status,'active')!='archived' order by updated desc limit 60", &[]).into_iter().filter_map(|p| {
+        let sl = s(&p["slug"]); (!sl.trim().is_empty()).then(|| json!({"slug":sl,"title":if s(&p["title"]).trim().is_empty(){sl.clone()}else{s(&p["title"])},"scope":format!("project:{sl}"),"path":s(&p["path"])}))
     }).collect();
     let health = manager::health_report(hive);
     let brief = if !is_light || tab == "brief" { brief_bundle(hive) } else { json!({}) };
     let tools = if !is_light || tab == "agents" || tab == "diagnostics" { tool_telemetry(hive, "") } else { json!({"tools": []}) };
     json!({
-        "summary": {
-            "total_contacts": contacts.len(), "total_defaults": defaults.len(),
-            "total_profiles": profiles.len(), "total_facts": profiles.len() + defaults.len(), "playbooks": playbooks.len(),
-            "total_rules": rules.len(), "total_transcripts": total_transcripts,
-            "total_objects": total_objects,
-            "open_decisions": health["open_decisions"].as_array().map(Vec::len).unwrap_or(0)
-        },
+        "summary": {"total_contacts":contacts.len(),"total_defaults":defaults.len(),"total_profiles":profiles.len(),"total_facts":profiles.len()+defaults.len(),"playbooks":playbooks.len(),"total_rules":rules.len(),"proposed_rules":proposed_rules.len(),"triage_clusters":triage_count,"total_transcripts":total_transcripts,"total_objects":total_objects,"open_decisions":health["open_decisions"].as_array().map(Vec::len).unwrap_or(0)},
+        "rules_review_counts": {"proposed": proposed_rules.len(), "triage": triage_count},
         "contacts": contacts, "defaults": defaults, "profiles": profiles, "playbooks": playbooks,
-        "rules": rules, "transcripts": transcripts,
+        "rules": rules, "proposed_rules": proposed_rules, "triage_clusters": triage_clusters, "projects": projects, "transcripts": transcripts,
         "objects": objects, "object_kinds": object_kinds,
-        "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief,
-        "tools": tools,
-        "_deferred": {
-            "transcripts": is_light && tab != "transcripts",
-            "brief": is_light && tab != "brief",
-            "tools": is_light && tab != "agents" && tab != "diagnostics"
-        }
+        "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief, "tools": tools,
+        "_deferred": {"transcripts":is_light&&tab!="transcripts","brief":is_light&&tab!="brief","tools":is_light&&tab!="agents"&&tab!="diagnostics","triage":is_light}
     })
 }
 
@@ -303,8 +298,21 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
         "archive_rule" => {
             let rid = body["id"].as_i64().unwrap_or(0);
             if rid <= 0 { return Err("Give a valid rule id.".into()); }
-            hive.db.run("update rules set active=0, archived_at=? where id=?", args!(crate::db::now(), rid)); manager::prune_stale_decisions(hive);
+            hive.db.run("update rules set active=0, status='archived', archived_at=? where id=?", args!(crate::db::now(), rid)); manager::prune_stale_decisions(hive);
             json!({"ok": true})
+        }
+        "dry_run_rule" => {
+            let id = body["id"].as_i64().unwrap_or(0);
+            let dr = crate::db::rule_proposals::dry_run_proposal(hive, id, body)?;
+            json!({"ok": true, "id": id, "dry_run": dr})
+        }
+        "edit_rule_proposal" => crate::db::rule_proposals::edit_rule_proposal(hive, body["id"].as_i64().unwrap_or(0), body)?,
+        "confirm_rule_proposal" => crate::db::rule_proposals::confirm_rule_proposal(hive, body["id"].as_i64().unwrap_or(0), body)?,
+        "dismiss_rule_proposal" => crate::db::rule_proposals::dismiss_rule_proposal(hive, body["id"].as_i64().unwrap_or(0))?,
+        "resolve_triage_cluster" => {
+            let mut r = crate::db::rule_triage::resolve_triage_cluster(hive, body)?;
+            r["triage_clusters"] = json!(crate::db::rule_triage::compute_triage_clusters(hive));
+            r
         }
         "restore" => manager::restore_item(hive, &s(&body["item_kind"]), body["id"].as_i64().unwrap_or(0))?,
         "resolve_decision" => manager::resolve_decision(hive, body["id"].as_i64().unwrap_or(0), &s(&body["choice"]))?,
@@ -426,5 +434,25 @@ mod tests {
         let sl_item = slice(&hive, "", def_id);
         assert_eq!(sl_item["ok"], json!(true));
         assert!(sl_item["data"].to_string().contains("EVA Air"));
+        // Proposals, triage slice, Glass-Box actions & anti-clutter HTML assertions.
+        let pr = crate::db::rule_proposals::propose_rule(&hive, &json!({"text":"Never use `legacy_bad_token`","scope":"","path_glob":"**/*.rs","verifier_snippet":{"kind":"diff_ban","added_literals":["legacy_bad_token"]}})).unwrap();
+        let pid = pr["id"].as_i64().unwrap();
+        hive.db.run("insert into rules(text,quote,scope,at,active,status) values('Always keep replies brief and direct','brief','',2,1,'active')", &[]);
+        let snap2 = snapshot(&hive);
+        assert_eq!((snap2["proposed_rules"].as_array().unwrap().len(), snap2["rules_review_counts"]["proposed"].as_i64()), (1, Some(1)));
+        let sl_tri = slice(&hive, "triage", 0);
+        assert!(sl_tri["triage_clusters"].as_array().is_some_and(|a| !a.is_empty()));
+        let dr_act = handle_action(&hive, &json!({"kind":"dry_run_rule","id":pid,"text":"Never use `legacy_bad_token`","scope":""})).unwrap();
+        assert_eq!(dr_act["dry_run"]["clean"], json!(true));
+        assert_eq!(handle_action(&hive, &json!({"kind":"edit_rule_proposal","id":pid,"text":"Never use `legacy_bad_token_v2`","scope":""})).unwrap()["ok"], json!(true));
+        assert_eq!(handle_action(&hive, &json!({"kind":"confirm_rule_proposal","id":pid,"text":"Never use `legacy_bad_token_v2`","scope":""})).unwrap()["ok"], json!(true));
+        assert_eq!(snapshot(&hive)["proposed_rules"].as_array().unwrap().len(), 0);
+        let pid2 = crate::db::rule_proposals::propose_rule(&hive, &json!({"text":"Another proposal","scope":""})).unwrap()["id"].as_i64().unwrap();
+        assert_eq!(handle_action(&hive, &json!({"kind":"dismiss_rule_proposal","id":pid2})).unwrap()["ok"], json!(true));
+        let cid = s(&sl_tri["triage_clusters"][0]["id"]);
+        let tr_res = handle_action(&hive, &json!({"kind":"resolve_triage_cluster","cluster_id":cid,"action":"keep"})).unwrap();
+        assert!(tr_res["ok"] == json!(true) && tr_res["triage_clusters"].is_array());
+        let r_html = render_html_with_chrome(&snapshot(&hive), "rules", true);
+        assert!(!r_html.contains("#fff") && !r_html.contains("<select") && !r_html.contains('▸') && !r_html.contains('▶') && r_html.contains("Activate rule") && r_html.contains("Dismiss proposal"));
     }
 }

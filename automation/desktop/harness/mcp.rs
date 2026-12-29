@@ -9,6 +9,8 @@ const HIVE_KIT_HTML: &str = include_str!("../../../product-design/web/hive-kit.h
 const HIVE_ICON_PNG: &[u8] = include_bytes!("../../../product-design/icon.png");
 pub const HTTP_MCP_ADDR: &str = "127.0.0.1:8793";
 pub const HTTP_MCP_URL: &str = "http://127.0.0.1:8793/mcp";
+const MCP_SCHEMA_VER: u64 = 2;
+const MCP_END_TASKS_FIELDS: &[&str] = &["task","status","done","outcome","outcome_html","outcome_diff","bug_class","not_a_bug_class_reason","why","need","depends_on","options","fields","influences"];
 
 fn ui_rev() -> &'static str {
     static REV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -52,6 +54,9 @@ pub(super) fn tools() -> Vec<Value> {
     let preference = json!({"scope":s("Default to `folder:<cwd>` (project scope) or `project:`, `node:`, `site:`, `app:`. Use empty string ONLY for truly domain-independent principles (confirm with owner via ask_owner and pass owner_confirmed_global=true)."),"rule":s("Reusable principle, without project details for global rules"),"quote":s("Exact supporting words from the owner"),"owner_confirmed_global":{"type":"boolean","description":"Set true ONLY after owner explicitly confirms this rule applies across ALL projects"},"when":{"type":"object","description":"Optional event, path_glob, tool_glob, cmd_prefix, domain, category (ui|mac_control|comms|video), keywords. Set pin_workspace=true ONLY for universal principles."},"rationale":s("Optional why this rule exists"),"failure_mode":s("Optional failure mode prevented"),"tradeoff":s("Optional accepted tradeoff"),"synthesis_note":s("Required when reversing an active/recent rule on the same topic")});
     let mut rule = preference.clone();
     rule["session"] = s("Conversation id"); rule["folder"] = s("Optional workspace folder"); rule["replaces"] = n("Rule id to update"); rule["check_cmd"] = s("Optional check returning 0 when satisfied");
+    rule["status"] = json!({"type":"string","enum":["active","proposed"],"description":"'active' (default) or 'proposed' to stage a non-blocking proposal in Settings -> Rules & Vault"});
+    rule["path_glob"] = s("Optional file path glob narrowing this rule's deterministic check");
+    rule["verifier_snippet"] = json!({"type":"object","description":"Optional declarative rules.json check object"});
     let clarify_fields = json!({"type":"array","description":"Optional structured multi-field review inputs — RECOMMENDED whenever asking 2+ decisions/parameters so the owner gets pre-filled interactive controls + 1-click Approve defaults instead of a bullet list: [{id, label, kind:'choice'|'text'|'toggle'|'confirm', options?:[{label, detail? (<=180 chars), recommended?}], default?, placeholder?, hint?, required?}]","items":{"type":"object","properties":{"id":s("Slug identifier (e.g. org_id, stage)"),"label":s("Short clear question/field label"),"kind":s("choice | text | toggle | confirm"),"options":{"type":"array","items":{"type":"object","properties":{"label":s("Option label"),"detail":s("Concise single-line detail (<=180 chars)"),"recommended":{"type":"boolean"}},"required":["label"]}},"default":s("Recommended pre-filled value"),"placeholder":s("Optional placeholder"),"hint":s("Optional short note"),"required":{"type":"boolean"}},"required":["id","label","kind"]}});
     let status_prop = json!({"type":"string","enum":["done","waiting_for_owner","blocked"],"description":"First-class task outcome status (preferred over done:bool): 'done' (completed), 'waiting_for_owner' (needs owner decision/input), or 'blocked' (waiting on depends_on or external blocker). Backwards-compatible with done:bool."});
     let bug_class_prop = json!({"type":"object","description":"Structured reusable bug class when closing a code bug-fix task: {title, invariant, category, detection_pattern?, population_audit_cmd?, sibling_sweep?, prevention_guard, applies_globally?}"});
@@ -137,12 +142,19 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
         }
     };
     let save_rule = |r: &Value, session: &str, folder: &str| -> Result<(i64, Option<String>), String> {
+        let is_prop = r["status"].as_str().is_some_and(|st| st.trim().eq_ignore_ascii_case("proposed"));
         let scope = r["scope"].as_str().ok_or("Give the rule scope (empty string for global).")?;
-        let (eff_scope, note) = resolve_rule_scope(scope, folder, r["quote"].as_str().unwrap_or(""), r["owner_confirmed_global"] == true);
+        let (eff_scope, note) = if is_prop { (scope.trim().into(), None) } else { resolve_rule_scope(scope, folder, r["quote"].as_str().unwrap_or(""), r["owner_confirmed_global"] == true) };
         let mut body = json!({"scope":eff_scope,"text":r["rule"],"quote":r["quote"],"when":r["when"]});
-        for k in ["rationale", "failure_mode", "tradeoff", "synthesis_note"] { if !r[k].is_null() { body[k] = r[k].clone(); } }
+        for k in ["rationale", "failure_mode", "tradeoff", "synthesis_note", "path_glob", "verifier_snippet"] { if !r[k].is_null() { body[k] = r[k].clone(); } }
+        if is_prop { body["status"] = json!("proposed"); }
         if name == "add_rule" { body["replaces"] = r["replaces"].clone(); body["check_cmd"] = r["check_cmd"].clone(); }
-        let id = hive("POST", "/api/rules", Some(&body))?["id"].as_i64().filter(|id| *id > 0).ok_or("Hive did not confirm the rule.")?;
+        let res = hive("POST", "/api/rules", Some(&body))?;
+        let id = res["id"].as_i64().filter(|id| *id > 0).ok_or("Hive did not confirm the rule.")?;
+        if is_prop {
+            let sum = res["dry_run"]["summary"].as_str().unwrap_or("staged for review");
+            return Ok((id, Some(format!("Staged non-blocking rule proposal #{id} in Settings -> Rules & Vault ({sum})."))));
+        }
         preferences::confirmed(&hook_state::default_path(), session, id);
         hook_state::clear_pending_rule_cue(&hook_state::default_path(), session);
         Ok((id, note))
@@ -389,6 +401,7 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
                 &items, &folder, &project, &sess_id, &super::outcome_media::default_brain_roots(), &ledger_path, hive,
             )?;
             let mut closed = Vec::with_capacity(items.len());
+            let mut end_warnings: Vec<String> = Vec::new();
             for (item, prep) in items.into_iter().zip(prepared.into_iter()) {
                 let (tid, done) = (prep.tid, prep.done);
                 let raw_outcome = item["outcome"].as_str().unwrap_or("");
@@ -415,12 +428,16 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
                 else if a["bug_class"].is_object() { body["bug_class"] = a["bug_class"].clone(); }
                 if item["not_a_bug_class_reason"].as_str().is_some_and(|s| !s.trim().is_empty()) { body["not_a_bug_class_reason"] = item["not_a_bug_class_reason"].clone(); }
                 else if a["not_a_bug_class_reason"].as_str().is_some_and(|s| !s.trim().is_empty()) { body["not_a_bug_class_reason"] = a["not_a_bug_class_reason"].clone(); }
-                hive("POST", &format!("/api/tasks/{tid}/end"), Some(&body))?;
+                body["_mcp_schema_ver"] = json!(MCP_SCHEMA_VER);
+                body["_mcp_end_fields"] = json!(MCP_END_TASKS_FIELDS);
+                let end_res = hive("POST", &format!("/api/tasks/{tid}/end"), Some(&body))?;
+                if let Some(w) = end_res["warning"].as_str().map(str::trim).filter(|s| !s.is_empty()) { end_warnings.push(w.to_string()); }
                 if done { super::outcome_media::record_ledger_keys(&ledger_path, tid, &prep.record_keys); }
                 closed.push(tid);
             }
             mark_recorded(&sess_id, false);
             let mut msg = if closed.len() > 1 { format!("Recorded {} tasks in Hive.", closed.len()) } else { "Recorded in Hive.".into() };
+            for w in end_warnings { msg.push_str(&format!("\nWarning: {w}")); }
             if let Some(warn) = growth_warn {
                 msg.push_str(&format!("\nCheckpoint commit needed: {warn} Stage and commit in logical slices."));
             }
@@ -582,8 +599,9 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
         }
         "add_rule" => {
             let (folder, _, session, _) = resolve_ctx();
+            let is_prop = a["status"].as_str().is_some_and(|st| st.trim().eq_ignore_ascii_case("proposed"));
             let (rid, note) = save_rule(a, &session, &folder)?;
-            ok(match note { Some(n) => format!("Saved R{rid}. {n}"), None => format!("Saved R{rid}.") })
+            ok(if is_prop { note.unwrap_or_else(|| format!("Staged non-blocking rule proposal #{rid} in Settings -> Rules & Vault.")) } else { match note { Some(n) => format!("Saved R{rid}. {n}"), None => format!("Saved R{rid}.") } })
         }
         "get_rules" => {
             let (folder, project, session, _) = resolve_ctx();
@@ -1400,8 +1418,20 @@ mod tests {
         let log = calls.borrow();
         let end_posts: Vec<&Value> = log.iter().filter(|(k, _)| k.starts_with("POST /api/tasks/") && k.ends_with("/end")).map(|(_, v)| v).collect();
         assert_eq!(end_posts.len(), 3);
-        assert_eq!((&end_posts[0]["done"], &end_posts[0]["status"], &end_posts[0]["bug_class"]["title"]), (&json!(true), &json!("done"), &json!("Parser class")));
+        assert_eq!((&end_posts[0]["done"], &end_posts[0]["status"], &end_posts[0]["bug_class"]["title"], end_posts[0]["_mcp_schema_ver"].as_u64()), (&json!(true), &json!("done"), &json!("Parser class"), Some(MCP_SCHEMA_VER)));
+        assert!(end_posts[0]["_mcp_end_fields"].as_array().is_some_and(|a| a.iter().any(|x| x == "bug_class") && a.iter().any(|x| x == "not_a_bug_class_reason")));
         assert_eq!((&end_posts[1]["done"], &end_posts[1]["status"]), (&json!(false), &json!("waiting_for_owner")));
         assert_eq!((&end_posts[2]["done"], &end_posts[2]["status"], &end_posts[2]["depends_on"]), (&json!(false), &json!("blocked"), &json!([12])));
+        // Server warnings on end_tasks are surfaced cleanly, and add_rule(status="proposed") stages non-blocking proposals.
+        let warn_hive = |_: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+            if p == "/api/rules" {
+                assert_eq!((&b.unwrap()["status"], &b.unwrap()["path_glob"]), (&json!("proposed"), &json!("**/*.rs")));
+                return Ok(json!({"id": 44, "status": "proposed", "dry_run": {"summary": "Clean: 0 hits"}}));
+            }
+            Ok(json!({"ok": true, "warning": "Schema skew warning surfaced"}))
+        };
+        assert!(run("end_tasks", &json!({"task": 12, "done": true, "outcome": "Done"}), &me, &warn_hive).unwrap().0.contains("Schema skew warning surfaced"));
+        let prop = run("add_rule", &json!({"scope": "", "rule": "Avoid legacy helper", "quote": "avoid legacy", "status": "proposed", "path_glob": "**/*.rs", "verifier_snippet": {"kind": "diff_ban", "added_literals": ["legacy_fn"]}}), &me, &warn_hive).unwrap().0;
+        assert!(prop.contains("Staged non-blocking rule proposal #44") && prop.contains("Clean: 0 hits"));
     }
 }

@@ -409,7 +409,7 @@ fn compact_state_object(mut o: Value, full: bool) -> Value {
 
 fn compact_state_rule(mut r: Value, dash: bool, include_refs: bool) -> Value {
     if s(&r["code"]).chars().count() > 160 { r["code"] = json!("1"); }
-    if let Some(m) = r.as_object_mut() { for k in ["quote", "verifier_kind", "verifier_config", "last_hit", "last_ack", "at", "archived_at", "superseded_by", "active", "utility"] { m.remove(k); } if dash && !include_refs { m.remove("code_refs"); } }
+    if let Some(m) = r.as_object_mut() { for k in ["quote", "verifier_kind", "verifier_config", "last_hit", "last_ack", "at", "archived_at", "superseded_by", "active", "utility", "dry_run_json", "dry_run"] { m.remove(k); } if dash && !include_refs { m.remove("code_refs"); } }
     r
 }
 fn compact_context_inject(raw: Option<&str>) -> Value {
@@ -779,6 +779,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         "anti_slop_ui_verification": crate::db::settings_catalog::anti_slop_ui_verification_enabled(hive),
         "tasks": tasks, "approvals": pending_approvals, "auto_allows": objs("approval_allow", "open", 40, false), "approval_policies": ops::approval_policies(hive), "autonomy_mode": ops::autonomy_mode(hive),
         "rules": rules_payload(hive, all_active_rules(hive), "", "", refs).into_iter().map(|r| compact_state_rule(r, dash, refs)).collect::<Vec<_>>(),
+        "rules_review_counts": {"proposed": crate::db::rule_proposals::count_proposed_rules(hive), "triage": crate::db::rule_triage::count_triage_clusters(hive)},
         "objects": objs("", "", 60, full_objs), "nudges": objs("nudge", "open", 6, false), "object_kinds": ops::object_kinds_summary(hive), "apps": ops::list_apps(hive),
         "agents": agents, "nodes": nodes, "requests": if dash { vec![] } else { hive.db.all("select * from requests order by id desc limit 30", &[]) },
     })).unwrap_or_default();

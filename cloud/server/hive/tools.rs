@@ -1173,12 +1173,19 @@ impl Hive {
             "reinstall" => { self.require_node(task, "hive")?; return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message)); }
             "add_rule" => {
                 let folder = { let f = s(&a["folder"]); if !f.is_empty() { f } else { self.task_folder(task) } };
+                if s(&a["status"]).trim().eq_ignore_ascii_case("proposed") {
+                    let mut pay = a.clone();
+                    if let Some(m) = pay.as_object_mut() { m.insert("origin_task_id".into(), json!(task)); if !folder.is_empty() && m.get("scope").and_then(Value::as_str).unwrap_or("").trim().is_empty() { if let Some(cs) = hive_protocol::rules::canonical_project_scope_from_folder(&folder, &crate::db::project_paths(&self.db)) { m.insert("scope".into(), json!(cs)); } } }
+                    let res = crate::db::rule_proposals::propose_rule(self, &pay)?;
+                    return Ok(json!(if res["already_active"] == true { format!("Already covered by active rule R{}.", res["id"]) } else { format!("Staged non-blocking rule proposal #{} in Settings -> Rules & Vault ({}).", res["id"], s(&res["dry_run"]["summary"])) }));
+                }
                 let ns = { let v = s(&a["namespace"]); if !v.trim().is_empty() { v } else { s(&a["when"]["namespace"]) } };
                 let sk = { let v = s(&a["source_kind"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_kind"]) } };
                 let su = { let v = s(&a["source_url"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_url"]) } };
                 let meta = crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: task, namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&a["source_quote"]), enforce_provenance: true, allow_downgrade: a["allow_downgrade"] == true };
                 let (rid, _, note) = ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &folder, a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), meta)?;
-                ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
+                let (cmd, wj) = crate::db::rule_proposals::merge_when_meta(a, "", "", false);
+                ops::set_rule_meta(self, rid, &cmd, &json!(wj));
                 return Ok(json!(match note { Some(n) => format!("Saved as R{rid}. {n}"), None => format!("Saved as R{rid}.") }));
             }
             "page_code" => {

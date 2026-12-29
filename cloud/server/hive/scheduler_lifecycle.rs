@@ -162,19 +162,14 @@ impl Hive {
     }
 
     /// 1-click handoff of a session between Local-First Mac and 24/7 Cloud VM (with optional auto-failover on Mac sleep).
-    pub fn handoff_task_node(self: &Arc<Self>, tid: i64, target: &str, reason: &str) -> Result<Value, String> {
+    pub fn handoff_task_node(self: &Arc<Self>, tid: i64, target: &str, reason: &str) -> Result<Value, String> { self.handoff_task_node_inner(tid, target, reason, None) }
+    pub(crate) fn handoff_task_node_auto_failover(self: &Arc<Self>, tid: i64, from_node: &str, reason: &str) -> Result<Value, String> { self.handoff_task_node_inner(tid, "vm", reason, Some(from_node)) }
+    fn handoff_task_node_inner(self: &Arc<Self>, tid: i64, target: &str, reason: &str, failover_from: Option<&str>) -> Result<Value, String> {
         let tgt = target.trim().to_ascii_lowercase();
-        if !matches!(tgt.as_str(), "mac" | "vm" | "auto") {
-            return Err("Target must be `mac`, `vm`, or `auto`.".into());
-        }
+        if !matches!(tgt.as_str(), "mac" | "vm" | "auto") { return Err("Target must be `mac`, `vm`, or `auto`.".into()); }
         let t = self.db.get("select t.id, t.request_id, t.agent_id, t.status, t.nodes, t.project from tasks t where t.id=?", args!(tid)).ok_or("No such task.")?;
-        let req_id = t["request_id"].as_i64().unwrap_or(0);
-        let aid = t["agent_id"].as_i64().unwrap_or(0);
-        let proj = crate::hive::project_lead::canonical_project_slug(self, &s(&t["project"]));
-        let want_node = if tgt == "mac" { "mac" } else { "vm" };
-        let edit_dev = if tgt == "mac" { "mac" } else { "" };
-        let ts = now();
-        let mut restored_local_folder = String::new();
+        let (req_id, aid, proj) = (t["request_id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0), crate::hive::project_lead::canonical_project_slug(self, &s(&t["project"])));
+        let (want_node, edit_dev, ts, mut restored_local_folder) = (if tgt == "mac" { "mac" } else { "vm" }, if tgt == "mac" { "mac" } else { "" }, now(), String::new());
         let apply_one = |task_id: i64, rid: i64, nodes_val: &Value, restored_out: &mut String| {
             let mut nodes = list(nodes_val);
             if !nodes.iter().any(|n| n == want_node) { nodes.push(want_node.into()); }
@@ -186,13 +181,8 @@ impl Hive {
                         m.insert("execution_target".into(), json!(tgt));
                         m.insert("edit_on_device".into(), json!(edit_dev));
                         m.insert("auto_failover".into(), json!(true));
-                        if tgt == "mac" {
-                            let lf = s(m.get("local_folder").unwrap_or(&Value::Null)).trim().to_string();
-                            if !lf.is_empty() {
-                                m.insert("folder".into(), json!(lf.clone()));
-                                if restored_out.is_empty() { *restored_out = lf; }
-                            }
-                        }
+                        if tgt == "vm" && failover_from.is_some_and(|d| !d.trim().is_empty()) { m.insert("failover_from".into(), json!(failover_from.unwrap().trim().to_ascii_lowercase())); } else { m.remove("failover_from"); }
+                        if tgt == "mac" { let lf = s(m.get("local_folder").unwrap_or(&Value::Null)).trim().to_string(); if !lf.is_empty() { m.insert("folder".into(), json!(lf.clone())); if restored_out.is_empty() { *restored_out = lf; } } }
                     }
                     self.db.run("update requests set context=? where id=?", args!(ctx.to_string(), rid));
                 }
@@ -249,30 +239,22 @@ impl Hive {
 
     /// Record Mac sleep/wake power transitions and automatically fail over active Mac-local tasks to 24/7 Cloud VM on sleep.
     pub fn handle_node_power(self: &Arc<Self>, node_kind: &str, power_state: &str) -> Value {
-        let kind = if node_kind.trim().is_empty() { "mac" } else { node_kind.trim() };
-        let st = power_state.trim().to_ascii_lowercase();
-        let ts = now();
-        let mut handed_off = Vec::new();
+        let (kind, st, ts) = (if node_kind.trim().is_empty() { "mac" } else { node_kind.trim() }, power_state.trim().to_ascii_lowercase(), now());
+        self.db.run("update nodes set meta=json_set(coalesce(meta,'{}'), '$.power', ?, '$.power_at', ?) where lower(kind)=lower(?)", args!(st.clone(), ts, kind));
+        let (mut handed_off, mut restored) = (Vec::new(), Vec::new());
         if st == "sleeping" || st == "offline" {
-            let rows = self.db.all(
-                "select t.id, r.context from tasks t join requests r on r.id=t.request_id where t.status in ('working','open','queued','waiting_on') and t.mode!='checklist'",
-                &[],
-            );
-            for r in rows {
+            for r in self.db.all("select t.id, r.context from tasks t join requests r on r.id=t.request_id where t.status in ('working','open','queued') and t.mode!='checklist'", &[]) {
                 let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or_else(|_| json!({}));
-                let on_dev = s(&ctx["edit_on_device"]);
-                let exec_tgt = s(&ctx["execution_target"]);
-                if on_dev == kind || exec_tgt == kind {
+                if ctx["auto_failover"].as_bool() != Some(false) && (s(&ctx["edit_on_device"]).eq_ignore_ascii_case(kind) || s(&ctx["execution_target"]).eq_ignore_ascii_case(kind)) {
                     let tid = r["id"].as_i64().unwrap_or(0);
-                    if tid > 0 && self.handoff_task_node(tid, "vm", &format!("{kind} went to sleep — automatic Cloud VM failover")).is_ok() {
-                        handed_off.push(tid);
-                    }
+                    if tid > 0 && self.handoff_task_node_auto_failover(tid, kind, &format!("{kind} went to sleep — automatic Cloud VM failover")).is_ok() { handed_off.push(tid); }
                 }
             }
+        } else if st == "awake" && kind.eq_ignore_ascii_case("mac") {
+            restored = self.restore_mac_tasks_on_wake();
         }
-        self.db.run("update nodes set meta=json_set(coalesce(meta,'{}'), '$.power', ?, '$.power_at', ?) where kind=?", args!(st.clone(), ts, kind));
         self.bump();
-        json!({"ok": true, "node": kind, "state": st, "handed_off": handed_off})
+        json!({"ok": true, "node": kind, "state": st, "handed_off": handed_off, "restored": restored})
     }
 
     pub fn start_now(&self, task_id: i64) -> Result<(), String> {
@@ -395,13 +377,10 @@ impl Hive {
             }
         }
 
-        // If the task's current provider/model is exhausted/cooling down or last failed on quota/expiry,
-        // automatically fail over to the highest-scoring healthy available provider/model before waking.
-        let mut cur_p = s(&task["provider"]);
+        let (mut cur_p, mut cur_m, mut cur_e, mut switched, req_id_ctx) = (s(&task["provider"]), s(&task["model"]), s(&task["effort"]), false, task["request_id"].as_i64().unwrap_or(0));
         if cur_p.is_empty() { cur_p = self.engine_name().to_string(); }
-        let mut cur_m = s(&task["model"]);
-        let mut cur_e = s(&task["effort"]);
-        let mut switched = false;
+        if cur_m.is_empty() && aid > 0 { cur_m = self.db.get("select coalesce(model,'') as m from agents where id=?", args!(aid)).map(|r| s(&r["m"])).unwrap_or_default(); }
+        if cur_m.is_empty() && req_id_ctx > 0 { cur_m = self.db.get("select coalesce(json_extract(context,'$.model'),'') as m from requests where id=?", args!(req_id_ctx)).map(|r| s(&r["m"])).unwrap_or_default(); }
         let prev_quota_or_exp = matches!(
             super::router::classify_provider_error(&prev_why),
             super::router::ProviderErrorKind::Cooldown(_) | super::router::ProviderErrorKind::Expired
@@ -411,14 +390,17 @@ impl Hive {
                 let mut cfg = json!({"provider": next_p.as_str(), "effort": next_e.as_str(), "resume": false});
                 if !next_m.is_empty() { cfg["model"] = json!(next_m.as_str()); }
                 if let Ok(sw) = self.update_task_config(task_id, &cfg) {
-                    cur_p = s(&sw["provider"]);
-                    cur_m = s(&sw["model"]);
-                    cur_e = s(&sw["effort"]);
-                    switched = true;
-                    if agent_exists {
-                        self.db.run("update agents set thread=NULL, updated=? where id=?", args!(now(), aid));
-                    }
+                    cur_p = s(&sw["provider"]); cur_m = s(&sw["model"]); cur_e = s(&sw["effort"]); switched = true;
+                    if agent_exists { self.db.run("update agents set thread=NULL, updated=? where id=?", args!(now(), aid)); }
                     self.log(aid, task_id, 0, "hive", &format!("Auto-switched to {} ({cur_m} · {cur_e}) on resume after quota/provider error.", crate::setup::label(&cur_p)));
+                }
+            }
+        }
+        if !agent_exists && req_id_ctx > 0 {
+            if let Some(rc) = self.db.get("select context from requests where id=?", args!(req_id_ctx)) {
+                let ctx: Value = serde_json::from_str(&s(&rc["context"])).unwrap_or(Value::Null);
+                if s(&ctx["failover_from"]).eq_ignore_ascii_case("mac") && s(&ctx["execution_target"]).eq_ignore_ascii_case("vm") && self.mac_compute_eligible().is_ok() {
+                    let _ = self.handoff_task_node(task_id, "mac", "Mac is awake — restored unstarted task to Mac");
                 }
             }
         }

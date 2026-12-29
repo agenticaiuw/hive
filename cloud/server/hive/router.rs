@@ -53,53 +53,93 @@ pub fn is_antigravity_third_party_model(model: &str) -> bool {
         || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| matches!(t, "o1" | "o3" | "o4"))
 }
 
-pub fn classify_provider_error(err: &str) -> ProviderErrorKind {
+const MAX_COOLDOWN_MS: i64 = 30 * 86_400_000;
+
+fn default_cooldown_ms(low: &str) -> i64 {
+    if ["upgrade to plus", "upgrade to pro", "upgrade your subscription", "usage limit", "weekly limit", "monthly limit", "quota reached", "quota exceeded"].iter().any(|k| low.contains(k)) { 6 * 3_600_000 } else { 15 * 60_000 }
+}
+
+pub fn classify_provider_error(err: &str) -> ProviderErrorKind { classify_provider_error_at(err, now()) }
+pub(crate) fn classify_provider_error_at(err: &str, now_ms: i64) -> ProviderErrorKind {
     let low = err.to_ascii_lowercase();
-    if [
-        "subscription expired",
-        "subscription inactive",
-        "plan inactive",
-        "payment required",
-        "402 ",
-        "http 402",
-        "billing",
-        "invalid_grant",
-        "token expired",
-        "refresh token",
-        "re-authenticate",
-        "reauthenticate",
-        "not logged in",
-        "not authenticated",
-        "unauthorized",
-        "401 ",
-        "http 401",
-        "sign in again",
-        "account expired",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
-    {
+    if ["subscription expired", "subscription inactive", "plan inactive", "payment required", "402 ", "http 402", "billing", "invalid_grant", "token expired", "refresh token", "re-authenticate", "reauthenticate", "not logged in", "not authenticated", "unauthorized", "401 ", "http 401", "sign in again", "account expired"].iter().any(|k| low.contains(k)) {
         return ProviderErrorKind::Expired;
     }
-    if [
-        "429",
-        "rate limit",
-        "rate_limit",
-        "quota",
-        "usage limit",
-        "too many requests",
-        "resource_exhausted",
-        "capacity",
-        "overloaded",
-        "try again in",
-        "try again at",
-    ]
-    .iter()
-    .any(|k| low.contains(k))
-    {
-        return ProviderErrorKind::Cooldown(parse_retry_after_ms(&low).unwrap_or(15 * 60_000));
+    if ["429", "rate limit", "rate_limit", "quota", "usage limit", "too many requests", "resource_exhausted", "capacity", "overloaded", "try again in", "try again at"].iter().any(|k| low.contains(k)) {
+        return ProviderErrorKind::Cooldown(parse_retry_after_ms_at(&low, now_ms).unwrap_or_else(|| default_cooldown_ms(&low)));
     }
     ProviderErrorKind::Other
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+    if !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) { return None; }
+    let max_d = match m { 4 | 6 | 9 | 11 => 30, 2 => if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }, _ => 31 };
+    if d > max_d { return None; }
+    let (y, doy) = (if m <= 2 { y - 1 } else { y }, (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1);
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
+}
+
+fn civil_year_from_epoch_ms(ms: i64) -> i64 {
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mp = (5 * (doe - (365 * yoe + yoe / 4 - yoe / 100)) + 2) / 153;
+    yoe + era * 400 + i64::from(mp >= 10)
+}
+
+fn parse_month_name(t: &str) -> Option<i64> {
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|&m| t == m || (t.len() > 3 && t.starts_with(m) && matches!(t, "january" | "february" | "march" | "april" | "june" | "july" | "august" | "sept" | "september" | "october" | "november" | "december"))).map(|i| i as i64 + 1)
+}
+
+fn parse_day_tok(t: &str) -> Option<(i64, bool)> {
+    let (d, ord) = ["st", "nd", "rd", "th"].iter().find_map(|s| t.strip_suffix(s).map(|x| (x, true))).unwrap_or((t, false));
+    ((1..=2).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())).then(|| d.parse::<i64>().ok()).flatten().filter(|n| (1..=31).contains(n)).map(|n| (n, ord))
+}
+
+fn parse_time_hm(tokens: &[&str]) -> Option<(i64, i64)> {
+    let first = *tokens.first()?;
+    let (body, inline_ap) = first.strip_suffix("am").map(|b| (b, Some("am"))).or_else(|| first.strip_suffix("pm").map(|b| (b, Some("pm")))).unwrap_or((first.trim_end_matches('z'), None));
+    let ap = inline_ap.or_else(|| tokens.get(1).copied().filter(|&n| matches!(n, "am" | "pm")));
+    let (mut h, m) = if let Some((hs, rest)) = body.split_once(':') {
+        let ms = rest.split(':').next().unwrap_or("");
+        if hs.is_empty() || ms.len() != 2 || !hs.bytes().all(|b| b.is_ascii_digit()) || !ms.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        (hs.parse::<i64>().ok()?, ms.parse::<i64>().ok()?)
+    } else if ap.is_some() && (1..=2).contains(&body.len()) && body.bytes().all(|b| b.is_ascii_digit()) { (body.parse::<i64>().ok()?, 0) } else { return None; };
+    if !(0..=59).contains(&m) { return None; }
+    match ap { Some("am") if (1..=12).contains(&h) => if h == 12 { h = 0; }, Some("pm") if (1..=12).contains(&h) => if h != 12 { h += 12; }, None if (0..=23).contains(&h) => {}, _ => return None }
+    Some((h, m))
+}
+
+fn parse_calendar_reset_ms(low: &str, now_ms: i64) -> Option<i64> {
+    let raw: Vec<&str> = low.split_whitespace().collect();
+    let toks: Vec<&str> = raw.iter().map(|t| t.trim_matches(|c: char| ".,;()[]{}\"'!?".contains(c))).collect();
+    let cur_y = civil_year_from_epoch_ms(now_ms);
+    let parse_yr = |t: &str| (t.len() == 4 && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse::<i64>().ok()).flatten().filter(|y| (1970..=2100).contains(y));
+    let resolve = |y_opt: Option<i64>, m: i64, d: i64, hm: Option<(i64, i64)>| -> Option<i64> {
+        let ((h, mn), mk) = (hm.unwrap_or((0, 0)), |yr: i64, h: i64, mn: i64| days_from_civil(yr, m, d).map(|days| (days * 86_400 + h * 3600 + mn * 60) * 1000));
+        let target = if let Some(yr) = y_opt { mk(yr, h, mn)? } else { let t0 = mk(cur_y, h, mn)?; if t0 < now_ms - 86_400_000 { mk(cur_y + 1, h, mn)? } else { t0 } };
+        (target > now_ms).then(|| (target - now_ms).clamp(60_000, MAX_COOLDOWN_MS))
+    };
+    for i in 0..toks.len() {
+        let (t, cue) = (toks[i], i > 0 && matches!(toks[i - 1], "at" | "on" | "until" | "after" | "before" | "resets" | "by"));
+        if t.len() >= 10 && t.as_bytes().get(4) == Some(&b'-') && t.as_bytes().get(7) == Some(&b'-') {
+            if let (Ok(y), Ok(m), Ok(d)) = (t[0..4].parse::<i64>(), t[5..7].parse::<i64>(), t[8..10].parse::<i64>()) {
+                let hm = t.get(10..).and_then(|r| r.strip_prefix('t')).and_then(|x| parse_time_hm(&[x])).or_else(|| parse_time_hm(&toks[i + 1..]));
+                if let Some(dur) = resolve(Some(y), m, d, hm) { return Some(dur); }
+            }
+        }
+        let pair = parse_month_name(t).and_then(|m| toks.get(i + 1).and_then(|x| parse_day_tok(x)).map(|(d, ord)| (m, d, ord, raw.get(i + 1).is_some_and(|rt| rt.contains(',')) || (t != "may" && cue))))
+            .or_else(|| parse_day_tok(t).and_then(|(d, ord)| toks.get(i + 1).and_then(|x| parse_month_name(x)).map(|m| (m, d, ord, cue))));
+        if let Some((m, d, ord, cue_ok)) = pair {
+            let y = toks.get(i + 2).and_then(|x| parse_yr(x));
+            let hm = parse_time_hm(&toks[if y.is_some() { i + 3 } else { i + 2 }..]);
+            if y.is_some() || ord || hm.is_some() || cue_ok {
+                if let Some(dur) = resolve(y, m, d, hm) { return Some(dur); }
+            }
+        }
+    }
+    None
 }
 
 fn parse_compact_hms_ms(low: &str) -> Option<i64> {
@@ -140,9 +180,7 @@ fn parse_compact_hms_ms(low: &str) -> Option<i64> {
             if matched && total_ms > 0 {
                 // Ensure preceding char wasn't alphanumeric (avoid "gpt4h" or hex).
                 let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-                if prev_ok {
-                    return Some(total_ms.clamp(60_000, 14 * 86_400_000));
-                }
+                if prev_ok { return Some(total_ms.clamp(60_000, MAX_COOLDOWN_MS)); }
             }
             i = j.max(i + 1);
         } else {
@@ -152,30 +190,23 @@ fn parse_compact_hms_ms(low: &str) -> Option<i64> {
     None
 }
 
-fn parse_retry_after_ms(low: &str) -> Option<i64> {
-    if let Some(ms) = parse_compact_hms_ms(low) {
-        return Some(ms);
-    }
+pub fn parse_retry_after_ms_at(low: &str, now_ms: i64) -> Option<i64> {
+    if let Some(ms) = parse_calendar_reset_ms(low, now_ms) { return Some(ms); }
+    if let Some(ms) = parse_compact_hms_ms(low) { return Some(ms); }
     for unit in [("day", 86_400_000i64), ("hour", 3_600_000i64), ("hr", 3_600_000), ("min", 60_000), ("sec", 1_000)] {
         if let Some(pos) = low.find(unit.0) {
-            let num: String = low[..pos]
-                .chars()
-                .rev()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            if let Ok(n) = num.parse::<i64>() {
-                if n > 0 {
-                    return Some((n * unit.1).clamp(60_000, 14 * 86_400_000));
-                }
-            }
+            let num: String = low[..pos].chars().rev().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect::<String>().chars().rev().collect();
+            if let Ok(n) = num.parse::<i64>() { if n > 0 { return Some((n * unit.1).clamp(60_000, MAX_COOLDOWN_MS)); } }
         }
     }
     None
 }
+
+pub fn parse_retry_after_until_ms(low: &str, now_ms: i64) -> Option<i64> {
+    parse_retry_after_ms_at(low, now_ms).map(|dur| now_ms.saturating_add(dur))
+}
+
+fn parse_retry_after_ms(low: &str) -> Option<i64> { parse_retry_after_ms_at(low, now()) }
 
 pub fn format_reset_duration(rem_ms: i64) -> String {
     if rem_ms <= 0 {
@@ -298,39 +329,65 @@ pub fn provider_health(hive: &Hive, scope: &str) -> Value {
         return json!({"provider": prov, "state": "healthy", "available": true, "until_ms": 0, "reason": ""});
     };
     let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
-    let st = s(&d["state"]);
-    let until = d["until_ms"].as_i64().unwrap_or(0);
-    let ts = now();
+    let (st, reason, ts) = (s(&d["state"]), s(&d["reason"]), now());
+    let mut until = d["until_ms"].as_i64().unwrap_or(0);
+    if st == "cooling_down" && !reason.is_empty() {
+        let low = reason.to_ascii_lowercase();
+        let upd = d["updated_at"].as_i64().unwrap_or(0);
+        let inferred = if upd > 0 {
+            parse_retry_after_until_ms(&low, upd).unwrap_or_else(|| upd.saturating_add(default_cooldown_ms(&low)))
+        } else {
+            parse_calendar_reset_ms(&low, ts).map(|dur| ts.saturating_add(dur)).unwrap_or(0)
+        };
+        if inferred > until { until = inferred; }
+    }
     if st == "cooling_down" && until > 0 && ts >= until {
         return json!({"provider": prov, "state": "healthy", "available": true, "until_ms": 0, "reason": ""});
     }
     let avail = !matches!(st.as_str(), "cooling_down" | "expired");
-    json!({
-        "provider": prov,
-        "state": if st.is_empty() { "healthy" } else { st.as_str() },
-        "available": avail,
-        "until_ms": until,
-        "reason": s(&d["reason"]),
-    })
+    json!({"provider": prov, "state": if st.is_empty() { "healthy" } else { st.as_str() }, "available": avail, "until_ms": until, "reason": reason})
 }
 
 pub fn is_provider_available(hive: &Hive, provider: &str) -> bool {
     provider_health(hive, provider)["available"].as_bool().unwrap_or(true)
 }
 
+fn infer_error_provider(why: &str) -> Option<&'static str> {
+    if is_third_party_quota_error(why) { return Some("antigravity"); }
+    let low = why.to_ascii_lowercase();
+    if low.contains("using codex") || low.contains("chatgpt.com/explore/plus") || low.contains("codex usage limit") || low.contains("openai") { return Some("codex"); }
+    if low.contains("antigravity") { return Some("antigravity"); }
+    if low.contains("anthropic") || low.contains("claude.ai") { return Some("claude"); }
+    None
+}
+
+fn parse_switched_from_provider(text: &str) -> Option<&'static str> {
+    let from = text.strip_prefix("Auto-switched provider from ")?.split(" to ").next()?.trim().to_ascii_lowercase();
+    match from.as_str() { "codex" => Some("codex"), "claude" => Some("claude"), "antigravity" | "agy" => Some("antigravity"), _ => None }
+}
+
 /// Scans recent task failures & logs (last 6 hours) for quota/rate-limit drops so models are flagged
 /// EXHAUSTED even when provider APIs omit explicit remaining percentages (e.g. "Third-party quota reached").
 pub fn recent_db_quota_drops(hive: &Hive) -> HashMap<String, (String, i64)> {
-    let ts = now();
-    let cutoff = ts - 6 * 3_600_000;
+    let (ts, cutoff) = (now(), now() - 6 * 3_600_000);
+    let mut healthy_since: HashMap<String, i64> = HashMap::new();
+    for r in hive.db.all("select lower(scope) as sc, coalesce(updated,0) as obj_upd, coalesce(cast(json_extract(data_json,'$.updated_at') as integer),0) as data_upd from objects where kind='provider_health' and status!='deleted' and lower(coalesce(json_extract(data_json,'$.state'),''))='healthy'", &[]) {
+        let (sc, h_at) = (s(&r["sc"]), r["data_upd"].as_i64().unwrap_or(0).max(r["obj_upd"].as_i64().unwrap_or(0)));
+        if !sc.is_empty() && h_at > 0 { healthy_since.entry(sc).and_modify(|v| *v = (*v).max(h_at)).or_insert(h_at); }
+    }
     let mut out: HashMap<String, (String, i64)> = HashMap::new();
-    let mut ingest = |mut prov: String, mdl: &str, why: &str, at: i64| {
+    let mut ingest = |mut prov: String, mut mdl: String, why: &str, at: i64| {
         if prov == "agy" { prov = "antigravity".into(); }
-        if prov.is_empty() || !matches!(classify_provider_error(why), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) { return; }
-        let fam = norm_model_family(mdl);
+        if !matches!(classify_provider_error_at(why, at.max(1)), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) { return; }
+        if let Some(inferred) = infer_error_provider(why) {
+            if !prov.eq_ignore_ascii_case(inferred) { prov = inferred.into(); mdl.clear(); }
+        }
+        if prov.is_empty() { return; }
+        let (fam, low) = (norm_model_family(&mdl), why.to_ascii_lowercase());
+        let until = parse_retry_after_until_ms(&low, at).unwrap_or_else(|| at.saturating_add(default_cooldown_ms(&low).max(60 * 60_000)));
         let mut record = |key: String| {
-            let until = at.saturating_add(parse_retry_after_ms(&why.to_ascii_lowercase()).unwrap_or(60 * 60_000));
-            if until > ts { out.entry(key).and_modify(|e| { if until > e.1 { *e = (short(why, 160), until); } }).or_insert_with(|| (short(why, 160), until)); }
+            if healthy_since.get(&key).is_some_and(|&h| h > at) || until <= ts { return; }
+            out.entry(key).and_modify(|e| { if until > e.1 { *e = (short(why, 160), until); } }).or_insert_with(|| (short(why, 160), until));
         };
         if prov == "antigravity" && (is_third_party_quota_error(why) || is_antigravity_third_party_model(&fam)) {
             record("antigravity:third_party".into());
@@ -341,11 +398,21 @@ pub fn recent_db_quota_drops(hive: &Hive) -> HashMap<String, (String, i64)> {
         }
     };
     for r in hive.db.all("select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, coalesce(t.why,'') as why, coalesce(t.updated,t.at,0) as at from tasks t left join agents a on a.id=t.agent_id where coalesce(t.updated,t.at,0)>=? and trim(coalesce(t.why,''))!='' and (coalesce(t.needs_is_error,0)=1 or t.status in ('needs','dropped')) order by coalesce(t.updated,t.at,0) desc limit 60", args!(cutoff)) {
-        ingest(s(&r["prov"]), &s(&r["mdl"]), &s(&r["why"]), r["at"].as_i64().unwrap_or(0));
+        ingest(s(&r["prov"]), s(&r["mdl"]), &s(&r["why"]), r["at"].as_i64().unwrap_or(0));
     }
-    for r in hive.db.all("select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, l.text as why, l.at as at from log l join tasks t on t.id=l.task_id left join agents a on a.id=t.agent_id where l.at>=? and l.who='hive' and l.text like 'Turn failed:%' order by l.id desc limit 40", args!(cutoff)) {
+    for r in hive.db.all("select l.id as lid, l.task_id, lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, l.text as why, l.at as at from log l join tasks t on t.id=l.task_id left join agents a on a.id=t.agent_id where l.at>=? and l.who='hive' and l.text like 'Turn failed:%' order by l.id desc limit 40", args!(cutoff)) {
         let raw_why = s(&r["why"]);
-        ingest(s(&r["prov"]), &s(&r["mdl"]), raw_why.strip_prefix("Turn failed:").unwrap_or(&raw_why).trim(), r["at"].as_i64().unwrap_or(0));
+        let why = raw_why.strip_prefix("Turn failed:").unwrap_or(&raw_why).trim();
+        let (lid, tid, at) = (r["lid"].as_i64().unwrap_or(0), r["task_id"].as_i64().unwrap_or(0), r["at"].as_i64().unwrap_or(0));
+        let (mut prov, mut mdl) = (s(&r["prov"]), s(&r["mdl"]));
+        if tid > 0 && lid > 0 {
+            let sws = hive.db.all("select text from log where task_id=? and id>? and who='hive' and (text like 'Auto-switched provider from %' or text like 'Auto-switched to %' or text like 'Switched to %') order by id asc limit 2", args!(tid, lid));
+            if !sws.is_empty() {
+                if let Some(orig) = sws.iter().find_map(|sw| parse_switched_from_provider(&s(&sw["text"]))).or_else(|| infer_error_provider(why)) { prov = orig.into(); mdl.clear(); }
+                else { continue; }
+            }
+        }
+        ingest(prov, mdl, why, at);
     }
     out
 }
@@ -759,5 +826,43 @@ mod tests {
         hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('hive_config',?,'open','fp',?,?,?)", args!(format!("task_footprint:{tid}"), json!({"writes": ["data/vendors.json"]}).to_string(), ts, ts));
         record_model_failure(&hive, "antigravity", "claude-opus-5-5", "Third-party quota reached. Resets in 8h.");
         assert_eq!(pick_best_failover_target_for_task(&hive, tid, "antigravity", "claude-opus-5-5", "high"), Some(("antigravity".into(), "gemini-next-fast".into(), "medium".into())));
+    }
+
+    #[test]
+    fn calendar_date_cooldown_and_usage_limit_floor_prevent_15m_retry_loop() {
+        let now_ms = days_from_civil(2026, 12, 29).unwrap() * 86_400_000 + (19 * 3600 + 25 * 60 + 55) * 1000;
+        let err = "You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Jan 25th, 2027 9:02 PM.";
+        assert!(matches!(classify_provider_error_at(err, now_ms), ProviderErrorKind::Cooldown(d) if d > 26 * 86_400_000 && d <= MAX_COOLDOWN_MS));
+        for sample in ["try again at jan 25, 2027", "resets 2027-01-25", "resets at 2027-01-25t21:02:00z", "try again on 25 jan 2027 9:02 pm", "try again at jan 25th 9:02 pm"] {
+            let until = parse_retry_after_until_ms(sample, now_ms).unwrap_or_else(|| panic!("failed: {sample}"));
+            assert!(until > now_ms + 25 * 86_400_000 && until <= now_ms + MAX_COOLDOWN_MS, "{sample}: {until}");
+        }
+        assert_eq!(parse_retry_after_ms_at("resets 2027-08-01", now_ms), Some(MAX_COOLDOWN_MS));
+        assert_eq!(classify_provider_error_at("You've hit your usage limit. Upgrade to Plus to continue.", now_ms), ProviderErrorKind::Cooldown(6 * 3_600_000));
+        assert_eq!(classify_provider_error_at("429 too many requests", now_ms), ProviderErrorKind::Cooldown(15 * 60_000));
+        assert_eq!(classify_provider_error_at("Copyright 2024. 429 rate limit, try again in 10 min", now_ms), ProviderErrorKind::Cooldown(600_000));
+        assert_eq!(classify_provider_error_at("429 error: you may 3 times retry in 5 min", now_ms), ProviderErrorKind::Cooldown(300_000));
+        let (hive, past_upd) = (test_hive(), now() - 20 * 60_000);
+        let _ = ops::put_object(&hive, &json!({"kind": "provider_health", "scope": "codex", "status": "open", "title": "Provider health: codex", "data": {"provider": "codex", "state": "cooling_down", "until_ms": past_upd + 15 * 60_000, "reason": "You’ve hit your usage limit. Upgrade to Plus to continue using Codex.", "updated_at": past_upd}}));
+        let ph = provider_health(&hive, "codex");
+        assert!(ph["available"] == json!(false) && ph["until_ms"].as_i64().unwrap_or(0) >= past_upd + 6 * 3_600_000, "{ph}");
+    }
+
+    #[test]
+    fn recent_db_quota_drops_never_poisons_healthy_provider_after_failover() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&["claude-opus-5-5-high", "gemini-4-neon-high", "gemini-helium-medium"]);
+        let ts = now();
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,at,updated) values(0,'agy','worker','Worker','working','gemini-4-neon',?,?)", args!(ts, ts));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,provider,model,effort,mode,at,updated) values(0,'demo','UI Fix','q','[\"vm\"]','normal','done',?,'antigravity','','high','direct',?,?)", args!(aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        hive.log(aid, tid, 0, "hive", "Turn failed: You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Jan 25th, 2027 9:02 PM.");
+        hive.log(aid, tid, 0, "hive", "Switched to Antigravity (gemini-4-neon · high) — resuming.");
+        hive.log(aid, tid, 0, "hive", "Auto-switched provider from Codex to Antigravity (gemini-4-neon) after quota/rate limit.");
+        hive.log(aid, tid, 0, "hive", "Turn failed: HTTP 429 rate limit exceeded");
+        hive.log(aid, tid, 0, "hive", "Auto-switched provider from Codex to Antigravity (gemini-4-neon) after quota/rate limit.");
+        let drops = recent_db_quota_drops(&hive);
+        assert!(drops.contains_key("codex") && !drops.contains_key("antigravity") && !drops.contains_key("antigravity:gemini-4-neon"), "{drops:?}");
+        assert!(is_model_available(&hive, "antigravity", "gemini-4-neon") && is_model_available(&hive, "antigravity", "") && !is_model_available(&hive, "codex", "gpt-5.6-luna"));
     }
 }

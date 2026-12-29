@@ -829,6 +829,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "end"]) => {
             let tid = id(2);
             let mut payload = b.clone();
+            crate::hive::Hive::stamp_http_end_mcp_schema(&mut payload, &req.headers);
             if payload["manual"] != true {
                 if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
             }
@@ -863,12 +864,13 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     }
                 }
             }
+            let skew_warn = hive.legacy_mcp_schema_skew_warning_for_task(tid, &payload);
             ok_or(hive.end_task(tid, &payload).map(|()| {
                 if payload["done"] == true {
                     hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(now(), tid));
                     hive.bump();
                 }
-                json!({"ok":true})
+                if let Some(w) = skew_warn { json!({"ok":true,"warning":w,"schema_skew":{"missing_fields":["bug_class"],"min_schema_ver":crate::hive::Hive::CURRENT_END_TASKS_SCHEMA_VER}}) } else { json!({"ok":true}) }
             }), 400)
         }
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
@@ -1051,13 +1053,18 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"commit": hive.version, "changes": changes}))
         }
         ("GET", ["api", "rules"]) => {
-            let base = if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) {
-                all_active_rules(hive)
-            } else {
-                ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project"))
-            };
-            Res::json(&json!(rules_payload(hive, base, req.q("folder"), req.q("project"), req.q("include_refs") == "1")))
+            let st_q = req.q("status").trim().to_ascii_lowercase();
+            if st_q == "proposed" { return Res::json(&json!(crate::db::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project")))); }
+            let base = if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) { all_active_rules(hive) } else { ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project")) };
+            let mut out = rules_payload(hive, base, req.q("folder"), req.q("project"), req.q("include_refs") == "1");
+            if st_q == "all" { out.extend(crate::db::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project"))); }
+            Res::json(&json!(out))
         }
+        ("GET", ["api", "rules", "triage"]) => Res::json(&crate::db::rule_triage::triage_payload(hive)),
+        ("POST", ["api", "rules", "triage", "resolve"]) => ok_or(crate::db::rule_triage::resolve_triage_cluster(hive, &b), 400),
+        ("POST", ["api", "rules", _, "dry-run"]) => ok_or(crate::db::rule_proposals::dry_run_proposal(hive, id(2), &b), 400),
+        ("POST", ["api", "rules", _, "confirm"]) => ok_or(crate::db::rule_proposals::confirm_rule_proposal(hive, id(2), &b), 400),
+        ("POST", ["api", "rules", _, "dismiss"]) => ok_or(crate::db::rule_proposals::dismiss_rule_proposal(hive, id(2)), 400),
         ("POST", ["api", "rules", _, "override"]) => ok_or(ops::override_rule(hive, id(2)), 404),
         ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
         ("POST", ["api", "approvals"]) => ok_or(ops::request_external_approval(hive, &b), 400),
@@ -1065,11 +1072,15 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "approvals", "policy"]) => ok_or(ops::set_approval_policy(hive, &s(&b["tool"]), &s(&b["action"]), b["allow"].as_bool().unwrap_or(false)), 400),
         ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, &b), 400),
         ("POST", ["api", "approvals", "resolve-event"]) => ok_or(ops::resolve_matching_approvals(hive, &s(&b["event"]), &s(&b["detail"]), &s(&b["target"])), 400),
-        ("POST", ["api", "rules"]) => ok_or({
+        // @synthesis: preserves 2a59a6fe rule provenance enforcement on active rules while routing status="proposed" to non-blocking rule_proposals::propose_rule
+        ("POST", ["api", "rules"]) => ok_or(if s(&b["status"]).trim().eq_ignore_ascii_case("proposed") {
+            crate::db::rule_proposals::propose_rule(hive, &b)
+        } else {
             let ns = { let v = s(&b["namespace"]); if !v.trim().is_empty() { v } else { s(&b["when"]["namespace"]) } };
             let sk = { let v = s(&b["source_kind"]); if !v.trim().is_empty() { v } else { s(&b["when"]["source_kind"]) } };
             let su = { let v = s(&b["source_url"]); if !v.trim().is_empty() { v } else { s(&b["when"]["source_url"]) } };
-            ops::add_rule_replacing_with_rationale(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&b["rationale"]), failure_mode: &s(&b["failure_mode"]), tradeoff: &s(&b["tradeoff"]), synthesis_note: &s(&b["synthesis_note"]), origin_task_id: b["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&b["source_quote"]), enforce_provenance: sk.trim() != "system", allow_downgrade: b["allow_downgrade"] == true }).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) })
+            let (cmd, wj) = crate::db::rule_proposals::merge_when_meta(&b, "", "", false);
+            ops::add_rule_replacing_with_rationale(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&b["rationale"]), failure_mode: &s(&b["failure_mode"]), tradeoff: &s(&b["tradeoff"]), synthesis_note: &s(&b["synthesis_note"]), origin_task_id: b["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&b["source_quote"]), enforce_provenance: sk.trim() != "system", allow_downgrade: b["allow_downgrade"] == true }).map(|rid| { ops::set_rule_meta(hive, rid, &cmd, &json!(wj)); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) })
         }, 400),
         ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::db::manager::health_report(hive)),
         ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::kb_view::render_html_with_focus(&crate::db::kb_view::snapshot_for_view(hive, req.q("tab")), req.q("tab"), req.q("chrome") == "single", req.q("focus")), json!({"home":"/api/knowledge"})))
@@ -1079,7 +1090,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "knowledge", "consolidate"]) => Res::json(&if s(&b["mode"]) == "hygiene" { crate::db::manager::run_hygiene(hive) } else { crate::db::manager::run_manager_cycle(hive) }),
         ("POST", ["api", "knowledge", "resolve"]) => ok_or(crate::db::manager::resolve_decision(hive, b["id"].as_i64().unwrap_or(0), &s(&b["choice"])), 400),
         ("POST", ["api", "knowledge", "restore"]) => ok_or(crate::db::manager::restore_item(hive, &s(&b["kind"]), b["id"].as_i64().unwrap_or(0)), 400),
-        ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).inspect(|_| { if b.get("check_cmd").is_some() || b.get("when").is_some() { ops::set_rule_meta(hive, id(2), &s(&b["check_cmd"]), &b["when"]); } }), 400),
+        ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(if hive.db.get("select 1 from rules where id=? and active=0 and status='proposed' and coalesce(archived_at,0)=0", args!(id(2))).is_some() {
+            crate::db::rule_proposals::edit_rule_proposal(hive, id(2), &b)
+        } else {
+            ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).inspect(|_| { if b.get("check_cmd").is_some() || b.get("when").is_some() || b.get("path_glob").is_some() || b.get("verifier_snippet").is_some() { let (cmd, wj) = crate::db::rule_proposals::merge_when_meta(&b, "", "", false); ops::set_rule_meta(hive, id(2), &cmd, &json!(wj)); } })
+        }, 400),
         ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
         ("POST", ["api", "rules", "telemetry"]) => {
             let ids: Vec<i64> = b["rule_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
@@ -1193,8 +1208,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "node", "hello"]) => {
             if let Some(d) = hive.moved_to.lock().unwrap().clone() { return Res::new(410, "application/json", json!({"error":"This Hive Server has moved.","moved_to":d}).to_string()); }
             let nid = s(&b["id"]);
-            let mac_reconnected = s(&b["kind"]) == "mac" && !hive.db.all("select id,kind,name,seen,tools from nodes where kind='mac' order by seen desc limit 4", &[]).iter().any(crate::hive::node_online);
-            hive.db.run("delete from nodes where kind=? and name=? and id!=? and display_name is null and seen < ?", args!(s(&b["kind"]), s(&b["name"]), nid.clone(), now() - 3_600_000));
+            let kind = s(&b["kind"]);
+            let mac_reconnected = kind == "mac" && !hive.db.all("select id,kind,name,seen,tools from nodes where kind='mac' order by seen desc limit 4", &[]).iter().any(crate::hive::node_online);
+            hive.db.run("delete from nodes where kind=? and name=? and id!=? and display_name is null and seen < ?", args!(kind.clone(), s(&b["name"]), nid.clone(), now() - 3_600_000));
             let mut nmeta = serde_json::Map::new();
             let (eng, plat) = (s(&b["engine"]), s(&b["platform"]));
             if !eng.trim().is_empty() { nmeta.insert("engine".into(), json!(eng)); }
@@ -1203,15 +1219,38 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if b["vitals"].is_object() { nmeta.insert("vitals".into(), b["vitals"].clone()); }
             let phone_live = nid != crate::hive::PHONE_ID || hive_phone::connected();
             let seen_at = if phone_live { now() } else { 0 };
+            let mut auto_woke_mac = false;
+            let explicit_pw = s(&b["power"]).trim().to_ascii_lowercase();
+            if !explicit_pw.is_empty() {
+                nmeta.insert("power".into(), json!(explicit_pw.clone()));
+                nmeta.insert("power_at".into(), json!(seen_at));
+                auto_woke_mac = kind.eq_ignore_ascii_case("mac") && explicit_pw == "awake";
+            } else if seen_at > 0 {
+                if let Some(ex_meta) = hive.db.get("select meta from nodes where id=?", args!(nid.clone())).and_then(|r| serde_json::from_str::<Value>(&s(&r["meta"])).ok()) {
+                    let cur_pw = s(&ex_meta["power"]).trim().to_ascii_lowercase();
+                    if matches!(cur_pw.as_str(), "sleeping" | "offline") {
+                        let pw_at = ex_meta["power_at"].as_i64().unwrap_or(0);
+                        let clamshell = b["vitals"]["clamshell_closed"].as_bool().or_else(|| ex_meta["vitals"]["clamshell_closed"].as_bool()).unwrap_or(false);
+                        let vitals_after = b["vitals"]["collected_at"].as_i64().is_some_and(|c| c >= pw_at.saturating_add(15_000));
+                        let grace_ok = pw_at <= 0 || seen_at >= pw_at.saturating_add(30_000);
+                        if !clamshell && (grace_ok || vitals_after) {
+                            nmeta.insert("power".into(), json!("awake"));
+                            nmeta.insert("power_at".into(), json!(seen_at));
+                            auto_woke_mac = kind.eq_ignore_ascii_case("mac");
+                        }
+                    }
+                }
+            }
             hive.db.run(
                 "insert into nodes(id,kind,name,notes,tools,seen,version,meta) values(?,?,?,?,?,?,?,?) on conflict(id) do update set kind=excluded.kind,name=excluded.name,notes=excluded.notes,tools=excluded.tools,seen=case when excluded.seen>0 then excluded.seen else nodes.seen end,version=excluded.version,meta=json_patch(case when json_valid(nodes.meta) and json_type(nodes.meta)='object' then nodes.meta else '{}' end, excluded.meta)",
-                args!(nid, s(&b["kind"]), s(&b["name"]), s(&b["notes"]), b["tools"].clone(), seen_at, s(&b["version"]), Value::Object(nmeta).to_string()),
+                args!(nid.clone(), kind.clone(), s(&b["name"]), s(&b["notes"]), b["tools"].clone(), seen_at, s(&b["version"]), Value::Object(nmeta).to_string()),
             );
-            let (th, label) = (hash(&token(&req)), format!("{}:{}", s(&b["kind"]), s(&b["name"])));
+            let (th, label) = (hash(&token(&req)), format!("{}:{}", kind, s(&b["name"])));
             if hive.db.get("select 1 from tokens where hash=? and node=?", args!(th.clone(), label)).is_some() {
                 hive.db.run("update tokens set node_id='' where node_id=? and hash!=?", args!(nid.clone(), th.clone()));
                 hive.db.run("update tokens set node_id=? where hash=?", args!(nid, th));
             }
+            if auto_woke_mac { let _ = hive.restore_mac_tasks_on_wake(); }
             #[cfg(not(test))]
             if mac_reconnected { let h = hive.clone(); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(2)); let _ = h.retry_pending_external_wakes(); }); }
             #[cfg(test)] let _ = mac_reconnected;
@@ -1220,8 +1259,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "node", "next"]) => {
             if let Some(d) = hive.moved_to.lock().unwrap().clone() { return Res::new(410, "application/json", json!({"error":"This Hive Server has moved.","moved_to":d}).to_string()); }
             let nid = req.q("id").to_string();
+            const NODE_NEXT_SEEN_SQL: &str = "update nodes set seen=?1, meta=case when json_valid(meta) and json_type(meta)='object' and lower(coalesce(json_extract(meta,'$.power'),'')) in ('sleeping','offline') and coalesce(json_extract(meta,'$.vitals.clamshell_closed'),0)!=1 and cast(coalesce(json_extract(meta,'$.power_at'),0) as integer)>0 and ?1>=cast(coalesce(json_extract(meta,'$.power_at'),0) as integer)+45000 then json_set(meta,'$.power','awake','$.power_at',?1) else meta end where id=?2";
             if nid != crate::hive::PHONE_ID || hive_phone::connected() {
-                hive.db.run("update nodes set seen=? where id=?", args!(now(), nid.clone()));
+                hive.db.run(NODE_NEXT_SEEN_SQL, args!(now(), nid.clone()));
             }
             let call = hive.wait_until(25_000, || {
                 if hive.moved_to.lock().unwrap().is_some() { return Some(json!({"_moved":true})); }
@@ -1230,7 +1270,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             });
             if call.as_ref().is_some_and(|c| c["_moved"] == true) { return Res::new(410, "application/json", json!({"error":"Moved","moved_to":hive.moved_to.lock().unwrap().clone().unwrap_or_else(|| "auto".into())}).to_string()); }
             if nid != crate::hive::PHONE_ID || hive_phone::connected() {
-                hive.db.run("update nodes set seen=? where id=?", args!(now(), nid.clone()));
+                hive.db.run(NODE_NEXT_SEEN_SQL, args!(now(), nid.clone()));
             }
             match call {
                 Some(c) => {

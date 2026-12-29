@@ -203,3 +203,43 @@ fn antigravity_3p_zero_quota_never_sets_global_agy_zero_when_gemini_is_healthy()
     let alerts = snap["alerts"].as_array().unwrap();
     assert!(alerts.iter().any(|a| a["id"] == "quota_3p-weekly" && a["action"].as_str().unwrap_or("").contains("native Gemini")), "alerts={alerts:?}");
 }
+
+#[test]
+fn stale_sleep_flag_heals_on_live_heartbeats_while_preserving_real_sleep_and_clamshell() {
+    let (hive, _state) = stub_hive("sleep-heal");
+    let (ts, tok) = (db::now(), "mac-heartbeat-token");
+    hive.db.run("insert into tokens(hash, node, at) values(?,?,?)", &[json!(api::hash(tok)), json!("mac:Laptop"), json!(ts)]);
+    let post_hello = |body: Value| {
+        let mut h = HashMap::new(); h.insert("authorization".into(), format!("Bearer {tok}"));
+        api::handle(&hive, Req { method: "POST".into(), path: "/api/node/hello".into(), query: Default::default(), headers: h, body: serde_json::to_vec(&body).unwrap(), peer: "127.0.0.1:1".into() })
+    };
+    let meta = |pw: &str, pw_at: i64, col_at: i64, clam: bool| json!({"power": pw, "power_at": pw_at, "vitals": {"collected_at": col_at, "disk_free_gb": 120.0, "disk_total_gb": 512.0, "ram_avail_gb": 12.0, "ram_total_gb": 24.0, "cpu_cores": 8, "load1": 2.0, "battery_pct": 100, "power_source": "AC Power", "clamshell_closed": clam, "heavy_jobs_total": 1}}).to_string();
+    let cur_pw = || serde_json::from_str::<Value>(hive.db.get("select meta from nodes where id='mac-1'", &[]).unwrap()["meta"].as_str().unwrap()).unwrap()["power"].as_str().map(String::from);
+
+    // 1. Fresh sleep inside grace window stays sleeping even if an in-flight heartbeat arrives.
+    hive.db.run("insert into nodes(id, kind, name, seen, version, meta) values('mac-1','mac','Laptop',?,'1.0',?)", &[json!(ts - 2_000), json!(meta("sleeping", ts - 10_000, ts - 12_000, false))]);
+    let _ = hive.refresh_vitals();
+    assert!(hive.mac_failover_reason().unwrap_or_default().contains("sleeping"));
+    assert_eq!(post_hello(json!({"id":"mac-1","kind":"mac","name":"Laptop","tools":[],"vitals":{"collected_at":ts - 5_000,"clamshell_closed":false}})).status, 200);
+    assert_eq!(cur_pw().as_deref(), Some("sleeping"));
+
+    // 2. Stale sleep with closed clamshell stays rejected.
+    hive.db.run("update nodes set seen=?, meta=? where id='mac-1'", &[json!(ts - 2_000), json!(meta("sleeping", ts - 3_600_000, ts - 5_000, true))]);
+    let _ = hive.refresh_vitals();
+    assert!(hive.mac_compute_eligible().is_err() && hive.mac_failover_reason().is_some());
+    assert_eq!(post_hello(json!({"id":"mac-1","kind":"mac","name":"Laptop","tools":[],"vitals":{"collected_at":ts,"clamshell_closed":true}})).status, 200);
+    assert_eq!(cur_pw().as_deref(), Some("sleeping"));
+
+    // 3. Stale sleep with lid open + live vitals is treated awake by vitals and healed by /api/node/hello.
+    hive.db.run("update nodes set seen=?, meta=? where id='mac-1'", &[json!(ts - 2_000), json!(meta("sleeping", ts - 3_600_000, ts - 5_000, false))]);
+    let _ = hive.refresh_vitals();
+    assert_eq!((hive.mac_compute_eligible(), hive.mac_failover_reason()), (Ok(MacNodeInfo { id: "mac-1".into(), name: "Laptop".into() }), None));
+    assert_eq!(post_hello(json!({"id":"mac-1","kind":"mac","name":"Laptop","tools":[],"vitals":{"collected_at":ts,"clamshell_closed":false}})).status, 200);
+    assert_eq!(cur_pw().as_deref(), Some("awake"));
+
+    // 4. GET /api/node/next also heals stale sleeping after 45s grace when lid is open.
+    hive.db.run("update nodes set seen=?, meta=? where id='mac-1'", &[json!(ts - 2_000), json!(meta("sleeping", ts - 120_000, ts - 125_000, false))]);
+    hive.db.run("insert into calls(at,node,agent_id,tool,args,status) values(?,'mac-1',0,'mac_shell','{}','queued')", &[json!(ts)]);
+    assert_eq!(api::handle(&hive, get_req("/api/node/next", &[("id", "mac-1")], Some(tok))).status, 200);
+    assert_eq!(cur_pw().as_deref(), Some("awake"));
+}

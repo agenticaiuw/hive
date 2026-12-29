@@ -38,7 +38,6 @@ pub fn resolve_timing(row: &Value, dur: TaskDuration, now_ms: i64) -> (i64, i64,
 fn apply_timing(t: &mut Value, a: i64, w: i64, p: bool) { t["active_ms"] = json!(a); t["human_wait_ms"] = json!(w); t["active_mins"] = json!(rnd(a as f64 / 60_000.0, 100.0)); t["human_wait_mins"] = json!(rnd(w as f64 / 60_000.0, 100.0)); t["timing_paused"] = json!(p); }
 pub fn enrich_tasks_timing(hive: &Hive, rows: &mut [Value], now_ms: i64) { let durs = timing_analytics::task_durations_batch(hive, rows, now_ms); for r in rows { let tid = r["id"].as_i64().unwrap_or(0); let (a, w, p) = resolve_timing(r, durs.get(&tid).copied().unwrap_or_default(), now_ms); apply_timing(r, a, w, p); } }
 pub fn enrich_task_timing(hive: &Hive, row: &mut Value, now_ms: i64) { let (a, w, p) = resolve_timing(row, timing_analytics::task_duration(hive, row, now_ms), now_ms); apply_timing(row, a, w, p); }
-pub fn enrich_target_from_task(hive: &Hive, task: &Value, target: &mut Value, now_ms: i64) { let (a, w, p) = resolve_timing(task, timing_analytics::task_duration(hive, task, now_ms), now_ms); apply_timing(target, a, w, p); }
 
 fn infer_overrun_cause(hive: &Hive, tid: i64, progress: &str, now_ms: i64) -> (String, &'static str) {
     let logs = hive.db.all("select at, who, substr(coalesce(text,''),1,240) as text from log where task_id=? and who in ('tool-item','command','progress','check','error','gate','hook') order by id desc limit 24", args!(tid));

@@ -684,18 +684,34 @@ extension IdeStore {
         else { _ = try? Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c '\(Self.standaloneInstallScript(reopen: false))' _ \"$1\" >\"$2\" 2>&1 </dev/null &", "_", pending, logPath]) }
     }
 
+    private static var powerReportEpoch: Int = 0
+
+    private func reportMacAwakeWithRetry() {
+        Self.powerReportEpoch &+= 1
+        let epoch = Self.powerReportEpoch
+        Task { @MainActor [weak self] in
+            for delayNs: UInt64 in [0, 3_000_000_000, 8_000_000_000, 15_000_000_000] {
+                if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+                guard let self, Self.powerReportEpoch == epoch else { return }
+                if let res = await self.api("POST", "/api/nodes/power", body: ["node": "mac", "state": "awake"], timeout: 8) as? [String: Any],
+                   res["ok"] as? Bool == true { return }
+            }
+        }
+    }
+
     func installPowerObservers() {
         guard !powerObserversInstalled else { return }; powerObserversInstalled = true
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in guard let self else { return }; self.flushAllDraftsSynchronously(); _ = await self.api("POST", "/api/nodes/power", body: ["node": "mac", "state": "sleeping"], timeout: 5) }
+            Task { @MainActor [weak self] in guard let self else { return }; Self.powerReportEpoch &+= 1; self.flushAllDraftsSynchronously(); _ = await self.api("POST", "/api/nodes/power", body: ["node": "mac", "state": "sleeping"], timeout: 5) }
         }
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in guard let self else { return }; HiveInstance.registerSafariExtension(); await self.ensureDaemonOnWake(); self.refreshMacUpdateAvailability(); _ = await self.api("POST", "/api/nodes/power", body: ["node": "mac", "state": "awake"], timeout: 8); self.refreshState(); await self.drainDurableOutbox() }
+            Task { @MainActor [weak self] in guard let self else { return }; HiveInstance.registerSafariExtension(); await self.ensureDaemonOnWake(); self.refreshMacUpdateAvailability(); self.reportMacAwakeWithRetry(); self.refreshState(); await self.drainDurableOutbox() }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.flushAllDraftsSynchronously() }
         }
+        reportMacAwakeWithRetry()
         if DurableOutboxStore.shared.hasPending {
             Task { @MainActor [weak self] in try? await Task.sleep(for: .milliseconds(900)); await self?.drainDurableOutbox() }
         }

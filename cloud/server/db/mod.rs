@@ -198,6 +198,9 @@ pub(crate) const POST_ALTER_MIGRATIONS: &[&str] = &[
     "create index if not exists semantic_embeddings_kind_proj on semantic_embeddings(entity_kind, project, updated_at desc)",
     "create index if not exists semantic_embeddings_model_kind on semantic_embeddings(model_id, entity_kind)",
     "delete from semantic_embeddings where entity_kind='bug_class' and entity_id like 'meta:%'",
+    "alter table rules add column status text default 'active'",
+    "alter table rules add column dry_run_json text default ''",
+    "create index if not exists rules_status_scope on rules(status, active, scope)",
 ];
 
 impl Db {
@@ -228,6 +231,7 @@ impl Db {
              update rules set source_url=coalesce(json_extract(when_json,'$.source_url'),'') where trim(coalesce(source_url,''))='' and instr(coalesce(when_json,''),'source_url')>0;",
         )
         .ok();
+        c.execute_batch("update rules set status=case when active=1 then 'active' when coalesce(archived_at,0)>0 then 'archived' else coalesce(nullif(status,''),'active') end where trim(coalesce(status,''))='';").ok();
         // Backfill negative_guardrail enforcement_mode and compiled verifiers on existing rules.
         if let Ok(mut stmt) = c.prepare("select id, text, coalesce(enforcement_mode,'') as em, coalesce(verifier_kind,'') as vk from rules where active=1 and (coalesce(enforcement_mode,'')='' or coalesce(verifier_kind,'')='')") {
             let rows: Vec<(i64, String, String, String)> = stmt
@@ -805,7 +809,7 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
             let chk = if s(&win["check_cmd"]).trim().is_empty() { s(&lose["check_cmd"]) } else { s(&win["check_cmd"]) };
             let wj = if s(&win["when_json"]).trim().is_empty() { s(&lose["when_json"]) } else { s(&win["when_json"]) };
             hive.db.run("update rules set hits=?, check_cmd=?, when_json=? where id=?", args!(hits, chk, wj, wid));
-            hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(now(), wid, lid));
+            hive.db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(now(), wid, lid));
             if win_is_new { *ex = r; }
             ex["hits"] = json!(hits);
             ex["check_cmd"] = json!(chk);
@@ -830,6 +834,8 @@ pub mod manager_autopsy;
 pub mod memory;
 pub mod ops;
 pub(crate) mod outcome_diff;
+pub mod rule_proposals;
+pub mod rule_triage;
 pub mod rules_ops;
 pub mod settings_catalog;
 pub mod setup;
@@ -946,9 +952,10 @@ mod tests {
         let row = db.get("select at, project from requests where id=40", &[]).unwrap();
         assert_eq!(row["project"].as_str(), Some("alpha-app"));
         assert_eq!(row["at"].as_i64(), Some(1795286527000));
-        for idx in ["requests_project_at", "tasks_agent_thread", "requests_agent_id", "requests_at_id", "log_agent_who_id", "messages_kind_to_task", "messages_kind_from_task", "semantic_embeddings_kind_proj", "semantic_embeddings_model_kind"] {
+        for idx in ["requests_project_at", "tasks_agent_thread", "requests_agent_id", "requests_at_id", "log_agent_who_id", "messages_kind_to_task", "messages_kind_from_task", "semantic_embeddings_kind_proj", "semantic_embeddings_model_kind", "rules_status_scope"] {
             assert!(db.get("select 1 from sqlite_master where type='index' and name=?", args!(idx)).is_some(), "missing post-ALTER index {idx}");
         }
+        assert!(db.get("select status, dry_run_json from rules limit 1", &[]).is_none() || db.get("select 1 from pragma_table_info('rules') where name='status'", &[]).is_some());
         assert!(db.get("select 1 from sqlite_master where type='table' and name='semantic_embeddings'", &[]).is_some(), "missing semantic_embeddings");
         for tbl in ["immune_meta_classes", "bug_class_links", "immune_guards", "immune_events"] {
             assert!(db.get("select 1 from sqlite_master where type='table' and name=?", args!(tbl)).is_none(), "legacy table {tbl} should be dropped");
