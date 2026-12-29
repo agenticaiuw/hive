@@ -542,17 +542,19 @@ extension IdeStore {
     func openSubagentHistory(_ sub: SubagentItem, parentTaskId: Int? = nil) {
         let tid = (parentTaskId ?? 0) > 0 ? parentTaskId! : (selectedChat ?? sub.taskId)
         guard tid > 0 else { return }
-        let live = subagents.first(where: { $0.id == sub.id }) ?? sub
+        let live = subagents.first(where: { $0.id == sub.id }) ?? sub, expectedScope = rightPanelScopeKey
         inspectedSubagent = live; inspectedSubagentParentTaskId = tid; subagentLog = []; loadingSubagent = true
         Task {
-            defer { if inspectedSubagent?.id == live.id { loadingSubagent = false } }
+            defer { if inspectedSubagent?.id == live.id && rightPanelScopeKey == expectedScope { loadingSubagent = false } }
             let local = await fetchLocalSubagent(live, tid: tid)
+            guard rightPanelScopeKey == expectedScope else { return }
             if inspectedSubagent?.id == live.id && !local.1.isEmpty {
                 subagentLog = Self.entries(Self.mergeSubagentLog(local: local.1, server: [], sub: live, extraPrompt: local.0), inTask: true)
                 loadingSubagent = false
             }
             let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
             let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
+            guard rightPanelScopeKey == expectedScope else { return }
             let updatedSub = Self.mergedSubagentFromServer(live, payload: resp?["subagent"] as? [String: Any])
             let srvPrompt = updatedSub.prompt
             let merged = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: updatedSub, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
@@ -566,14 +568,16 @@ extension IdeStore {
         guard !refreshingInspectedSubagent else { return }
         let tid = inspectedSubagentParentTaskId > 0 ? inspectedSubagentParentTaskId : (selectedChat ?? 0)
         guard let sub = inspectedSubagent, tid > 0 else { return }
-        let live = subagents.first(where: { $0.id == sub.id }) ?? sub
+        let live = subagents.first(where: { $0.id == sub.id }) ?? sub, expectedScope = rightPanelScopeKey
         if live != sub { inspectedSubagent = live }
         refreshingInspectedSubagent = true
         Task {
             defer { refreshingInspectedSubagent = false }
             let local = await fetchLocalSubagent(live, tid: tid)
+            guard rightPanelScopeKey == expectedScope else { return }
             let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
             let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
+            guard rightPanelScopeKey == expectedScope else { return }
             let updatedSub = Self.mergedSubagentFromServer(live, payload: resp?["subagent"] as? [String: Any])
             let srvPrompt = updatedSub.prompt
             let next = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: updatedSub, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)

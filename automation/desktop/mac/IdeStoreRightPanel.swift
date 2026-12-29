@@ -38,6 +38,21 @@ extension IdeStore {
     }
     static func rightPanelTabsStorageKey(for scope: String) -> String { "hive.rightPanelTabs.\(normalizedRightPanelScope(scope))" }
     static func rightPanelActiveTabStorageKey(for scope: String) -> String { "hive.rightPanelActiveTab.\(normalizedRightPanelScope(scope))" }
+    static func rightPanelOpenStorageKey(for scope: String) -> String { "hive.rightPanelOpen.\(normalizedRightPanelScope(scope))" }
+    static func rightPanelScopeProjectSlug(_ rawScope: String) -> String? {
+        let s = normalizedRightPanelScope(rawScope)
+        guard s.hasPrefix("proj:") else { return nil }
+        let slug = String(s.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return slug.isEmpty ? nil : slug
+    }
+    private static func sanitizeRightPanelTabs(_ tabs: [RightPanelTabItem], forScope scope: String) -> [RightPanelTabItem] {
+        let scopeProj = rightPanelScopeProjectSlug(scope)
+        return tabs.filter { tab in
+            if tab.kind == .changes { return false }
+            if let scopeProj, !tab.projectSlug.isEmpty, tab.projectSlug.caseInsensitiveCompare(scopeProj) != .orderedSame { return false }
+            return true
+        }
+    }
     static func defaultRightPanelTabs(projectSlug: String = "") -> [RightPanelTabItem] {
         [RightPanelTabItem(id: "empty:1", kind: .empty, title: "New Tab", closable: true, projectSlug: projectSlug)]
     }
@@ -47,8 +62,9 @@ extension IdeStore {
         let scope = Self.normalizedRightPanelScope(rawScope)
         guard rightPanelTabsByScope[scope] == nil else { return }
         if let data = defaults.data(forKey: Self.rightPanelTabsStorageKey(for: scope)),
-           let decoded = try? JSONDecoder().decode([RightPanelTabItem].self, from: data), !decoded.isEmpty {
-            rightPanelTabsByScope[scope] = decoded
+           let decoded = try? JSONDecoder().decode([RightPanelTabItem].self, from: data) {
+            let cleaned = Self.sanitizeRightPanelTabs(decoded, forScope: scope)
+            rightPanelTabsByScope[scope] = cleaned.isEmpty ? Self.defaultRightPanelTabs(projectSlug: projectSlug) : cleaned
         } else {
             rightPanelTabsByScope[scope] = Self.defaultRightPanelTabs(projectSlug: projectSlug)
         }
@@ -62,9 +78,21 @@ extension IdeStore {
         loadRightPanelTabsIfNeeded(for: scope, projectSlug: projectSlug)
         if rightPanelScopeKey != scope {
             rightPanelScopeKey = scope
+            inspectedSubagent = nil
+            inspectedSubagentParentTaskId = 0
+            subagentLog = []
+            loadingSubagent = false
+            rightPanelFullscreen = false
             rightPanelFileModel.target = nil
             rightPanelShowFilesList = true
             rightPanelQuickOpen = false
+            let nextOpen: Bool = {
+                if scope == "global" { return false }
+                if let mem = rightPanelOpenByScope[scope] { return mem }
+                let key = Self.rightPanelOpenStorageKey(for: scope)
+                return defaults.object(forKey: key) != nil ? defaults.bool(forKey: key) : false
+            }()
+            syncingRightPanelOpen = true; rightPanelOpen = nextOpen; syncingRightPanelOpen = false
             let nextCanon = CalmRailModel.canonicalProjectSlug(projectSlug, projects: projects)
             if nextCanon.isEmpty || rightPanelFilesSlug.caseInsensitiveCompare(nextCanon) != .orderedSame {
                 rightPanelProjectFiles = []
@@ -78,9 +106,15 @@ extension IdeStore {
 
     var rightPanelTabs: [RightPanelTabItem] {
         let scope = Self.normalizedRightPanelScope(rightPanelScopeKey)
-        if let list = rightPanelTabsByScope[scope] { return list }
+        if let list = rightPanelTabsByScope[scope] {
+            let cleaned = Self.sanitizeRightPanelTabs(list, forScope: scope)
+            return cleaned.isEmpty ? Self.defaultRightPanelTabs() : cleaned
+        }
         if let data = defaults.data(forKey: Self.rightPanelTabsStorageKey(for: scope)),
-           let decoded = try? JSONDecoder().decode([RightPanelTabItem].self, from: data), !decoded.isEmpty { return decoded }
+           let decoded = try? JSONDecoder().decode([RightPanelTabItem].self, from: data) {
+            let cleaned = Self.sanitizeRightPanelTabs(decoded, forScope: scope)
+            if !cleaned.isEmpty { return cleaned }
+        }
         return Self.defaultRightPanelTabs()
     }
 
@@ -101,8 +135,15 @@ extension IdeStore {
     }
 
     private func ensureTabsInitialized(projectSlug: String = "") -> String {
+        let cleanSlug = CalmRailModel.canonicalProjectSlug(projectSlug, projects: projects)
+        if CalmRailModel.isNamedProject(cleanSlug) {
+            let targetScope = Self.normalizedRightPanelScope("proj:\(cleanSlug)")
+            if Self.normalizedRightPanelScope(rightPanelScopeKey) != targetScope {
+                setRightPanelScope(targetScope, projectSlug: cleanSlug)
+            }
+        }
         let scope = Self.normalizedRightPanelScope(rightPanelScopeKey)
-        loadRightPanelTabsIfNeeded(for: scope, projectSlug: projectSlug); return scope
+        loadRightPanelTabsIfNeeded(for: scope, projectSlug: cleanSlug); return scope
     }
 
     func selectRightPanelTab(id: String) {
@@ -115,7 +156,7 @@ extension IdeStore {
         let scope = ensureTabsInitialized(), tabs = rightPanelTabsByScope[scope] ?? []
         if let curId = activeRightPanelTabIdByScope[scope], let cur = tabs.first(where: { $0.id == curId }), cur.kind != .empty, cur.legacyTab == legacy { return }
         if let ex = tabs.first(where: { $0.kind != .empty && $0.legacyTab == legacy }) { activeRightPanelTabIdByScope[scope] = ex.id; persistRightPanelTabs(for: scope); return }
-        let kind: RightPanelTabKind = legacy == .files ? .files : (legacy == .changes ? .changes : (legacy == .browser ? .browser : (legacy == .terminal ? .terminal : .subagents)))
+        let kind: RightPanelTabKind = (legacy == .files || legacy == .changes) ? .files : (legacy == .browser ? .browser : (legacy == .terminal ? .terminal : .subagents))
         _ = openBuiltInTab(kind: kind, activatePanel: false)
     }
 
@@ -157,7 +198,8 @@ extension IdeStore {
     }
 
     @discardableResult
-    func openBuiltInTab(kind: RightPanelTabKind, projectSlug: String = "", activatePanel: Bool = true) -> RightPanelTabItem {
+    func openBuiltInTab(kind rawKind: RightPanelTabKind, projectSlug: String = "", activatePanel: Bool = true) -> RightPanelTabItem {
+        let kind: RightPanelTabKind = rawKind == .changes ? .files : rawKind
         if kind == .empty { return openEmptyTab(projectSlug: projectSlug, activatePanel: activatePanel) }
         let scope = ensureTabsInitialized(projectSlug: projectSlug)
         var list = rightPanelTabsByScope[scope] ?? []

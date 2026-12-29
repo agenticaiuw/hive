@@ -48,9 +48,14 @@ final class IdeStore: ObservableObject {
     @Published var rightPanelOpen = false {
         didSet {
             if !rightPanelOpen && rightPanelFullscreen { rightPanelFullscreen = false }
+            guard !syncingRightPanelOpen else { return }
+            let scope = Self.normalizedRightPanelScope(rightPanelScopeKey)
+            rightPanelOpenByScope[scope] = rightPanelOpen
+            defaults.set(rightPanelOpen, forKey: Self.rightPanelOpenStorageKey(for: scope))
             defaults.set(rightPanelOpen, forKey: "hive.rightPanelOpen")
         }
     }
+    @Published var rightPanelOpenByScope: [String: Bool] = [:]; var syncingRightPanelOpen = false
     @Published var rightPanelFullscreen = false
     @Published var rightPanelWidth: CGFloat = 420
     @Published var rightPanelTab: RightPanelTab = .subagents {
@@ -346,7 +351,7 @@ final class IdeStore: ObservableObject {
         self.defaults = defaults
         self.syncSelection = startPolling
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        if defaults.object(forKey: "hive.rightPanelOpen") != nil { rightPanelOpen = defaults.bool(forKey: "hive.rightPanelOpen") }
+        if defaults.object(forKey: "hive.rightPanelOpen") != nil { syncingRightPanelOpen = true; rightPanelOpen = defaults.bool(forKey: "hive.rightPanelOpen"); syncingRightPanelOpen = false }
         if let rawTab = defaults.string(forKey: "hive.rightPanelTab"), let t = RightPanelTab(rawValue: rawTab) { rightPanelTab = t }
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
         uiDrafts = (defaults.dictionary(forKey: "hive.ui_drafts") as? [String: String]) ?? [:]
@@ -475,22 +480,28 @@ final class IdeStore: ObservableObject {
     }
 
     private static let apiSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.httpMaximumConnectionsPerHost = 12
-        cfg.waitsForConnectivity = false
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let cfg = URLSessionConfiguration.default; cfg.httpMaximumConnectionsPerHost = 12; cfg.waitsForConnectivity = false; cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+    private static let mediaSession: URLSession = {
+        let cfg = URLSessionConfiguration.default; cfg.httpMaximumConnectionsPerHost = 6; cfg.waitsForConnectivity = false; cfg.timeoutIntervalForRequest = 10; cfg.timeoutIntervalForResource = 20; cfg.requestCachePolicy = .useProtocolCachePolicy
+        cfg.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 128 * 1024 * 1024, diskPath: "hive-media-cache")
         return URLSession(configuration: cfg)
     }()
 
     func apiData(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15, idempotent: Bool = false, silent: Bool = false) async -> Data? {
         lastApiFailureWasTransient = false
-        guard var req = request(method, path, timeout: timeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; lastApiFailureWasTransient = true; return nil }
+        let isMedia = method == "GET" && (path.hasPrefix("/api/files/") || path.hasPrefix("/api/file-preview?"))
+        let effTimeout = isMedia ? min(timeout, 10) : timeout
+        guard var req = request(method, path, timeout: effTimeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; lastApiFailureWasTransient = true; return nil }
+        if isMedia { req.cachePolicy = .useProtocolCachePolicy }
         if let body { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = safeJSONData(body) }
+        let session = isMedia ? Self.mediaSession : Self.apiSession
         var data: Data?, resp: URLResponse?
-        let delays: [UInt64] = timeout <= 10 ? [350_000_000] : [350_000_000, 1_000_000_000, 2_000_000_000]
+        let delays: [UInt64] = isMedia ? [400_000_000] : (effTimeout <= 10 ? [350_000_000] : [350_000_000, 1_000_000_000, 2_000_000_000])
         for attempt in 0...delays.count {
             do {
-                let pair = try await Self.apiSession.data(for: req); let status = (pair.1 as? HTTPURLResponse)?.statusCode ?? 0
+                let pair = try await session.data(for: req); let status = (pair.1 as? HTTPURLResponse)?.statusCode ?? 0
                 if attempt < delays.count && (method == "GET" || idempotent) && Self.shouldRetryTransientHTTPStatus(status) { try? await Task.sleep(nanoseconds: delays[attempt]); continue }
                 data = pair.0; resp = pair.1; break
             } catch {

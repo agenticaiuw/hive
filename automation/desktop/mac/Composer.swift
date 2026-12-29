@@ -897,7 +897,7 @@ struct ComposerDecisionCard: View {
                         Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5).padding(.top, 5)
                         Text(task.decisionPrompt).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(expanded ? nil : 2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         if hasExtra {
-                            Button { expanded.toggle() } label: { Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(expanded ? 90 : 0)).frame(width: 22, height: 22).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help(expanded ? "Collapse" : "Show details")
+                            Button { expanded.toggle() } label: { Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(expanded ? 180 : 0)).frame(width: 22, height: 22).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help(expanded ? "Collapse" : "Show details")
                         }
                     }
                     if expanded && !distinctWhy.isEmpty { Text(distinctWhy).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.leading, 14) }

@@ -1185,8 +1185,11 @@ private struct VoiceWakeWordSheet: View {
                     }.disabled(busy)
                 }
 
-                DisclosureGroup("In-app continuous listening (optional)", isExpanded: $showBackground) {
-                    VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button { showBackground.toggle() } label: {
+                        HStack { Text("In-app continuous listening (optional)").font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted); Spacer(); Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(HiveTheme.muted).rotationEffect(.degrees(showBackground ? 180 : 0)) }
+                    }.buttonStyle(.plain)
+                    if showBackground {
                         Toggle(isOn: Binding(get: { wake.active }, set: { v in onToggleContinuous(v) })) {
 #if HIVE_APPSTORE
                             Text("Listen for “hive <command>” while Hive is open").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.fg)
@@ -1194,16 +1197,10 @@ private struct VoiceWakeWordSheet: View {
                             Text("Listen for “hive <command>” while open/minimized").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.fg)
 #endif
                         }.tint(HiveTheme.accent)
-                        if !wake.lastHeard.isEmpty {
-                            Text("Last heard: “\(wake.lastHeard)”").font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.muted)
-                        }
-                        if !wake.lastError.isEmpty {
-                            Text(wake.lastError).font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.alert)
-                        }
-                    }.padding(.top, 6)
-                }.font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted).tint(HiveTheme.muted)
-                    .padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
+                        if !wake.lastHeard.isEmpty { Text("Last heard: “\(wake.lastHeard)”").font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.muted) }
+                        if !wake.lastError.isEmpty { Text(wake.lastError).font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.alert) }
+                    }
+                }.padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
             }.padding(18)
         }.scrollIndicators(.never).background(HiveTheme.bg).preferredColorScheme(.dark)
     }
@@ -1252,13 +1249,14 @@ private struct AppStoreEditionSheet: View {
                 }.padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
                     .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
 
-                DisclosureGroup("Optional power-user device automation", isExpanded: $showPowerUser) {
-                    VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button { showPowerUser.toggle() } label: {
+                        HStack { Text("Optional power-user device automation").font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted); Spacer(); Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(HiveTheme.muted).rotationEffect(.degrees(showPowerUser ? 180 : 0)) }
+                    }.buttonStyle(.plain)
+                    if showPowerUser {
                         Text("Standard App Store apps cannot automate touches inside other iOS apps. If you need full cross-app iPhone screen control, build or self-sign the open-source power-user companion from the Hive GitHub repository (github.com/agenticaiuw/hive) with SideStore or Xcode.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
-                    }.padding(.top, 6)
-                }.font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted).tint(HiveTheme.muted)
-                    .padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
+                    }
+                }.padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
             }.padding(18)
         }.scrollIndicators(.never).background(HiveTheme.bg).preferredColorScheme(.dark)
     }

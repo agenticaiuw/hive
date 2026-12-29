@@ -1,5 +1,5 @@
 // Unified right-side inspector panel + shell renderer for Hive Web/Mobile: Dynamic Tabs & Flat Obsidian UI.
-import { isNeedsError, isPanelTaskUnread, stepInfo } from './chat.js';
+import { isNeedsError, isPanelTaskUnread, stepInfo, lookupDiffSlice } from './chat.js';
 import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, sessionGroupKey, sortSessionSubagents, matchSubagentRef, canonicalProjectSlug, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, deriveProjectLead, deriveCanonicalWaiting, isBg, isSub, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, isTaskInProgress, isTaskNotStarted, isSubagentBackedWorking, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, renderUnreadStepperHtml, fileTypeIconSvg } from './calm-rail-v5-model.js';
 import { renderInlineComposerHtml } from './composer-inline.js';
 import { createDynamicTabsState, renderDynamicRpTabBarHtml } from './calm-rail-v5-tabs.js';
@@ -54,7 +54,7 @@ export function renderContextMenuHtml(ctx) {
   const x = Math.max(8, Math.round(Number(ctx.x) || 12)), y = Math.max(8, Math.round(Number(ctx.y) || 12));
   if (ctx.kind === 'task') {
     const isUnread = Boolean(ctx.unread);
-    return `<div class="v5-ctx-scrim" data-v5-ctx-close="backdrop"></div><div id="v5-ctx-menu" class="v5-ctx-menu" role="menu" aria-label="Task actions" style="left:${x}px;top:${y}px"><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="toggle-task-read">${isUnread ? 'Mark read' : 'Mark unread'}</button></div>`;
+    return `<div class="v5-ctx-scrim" data-v5-ctx-close="backdrop"></div><div id="v5-ctx-menu" class="v5-ctx-menu" role="menu" aria-label="Task actions" style="left:${x}px;top:${y}px"><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="open-task">Open task</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="toggle-task-read">${isUnread ? 'Mark as read' : 'Mark as unread'}</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="copy-task-title">Copy title</button></div>`;
   }
   if (ctx.kind === 'runtime') {
     const safeLbl = String(ctx.runtimeLabel || 'Runtime').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -98,7 +98,8 @@ const RP_IC = {
   chevDown: ico('<polyline points="6 9 12 15 18 9"/>', 13, 1.8),
 };
 
-const RP_MIN_W = 320, RP_MAX_W = 860, RP_DEFAULT_W = 400, RP_W_KEY = 'hive.v5.rightPanelWidth', RP_OPEN_KEY = 'hive.v5.rightPanelOpen', RP_TAB_KEY = 'hive.v5.rightPanelTab', RP_TABS = ['empty', 'subagents', 'files', 'changes', 'browser', 'terminal'];
+const RP_MIN_W = 320, RP_MAX_W = 860, RP_DEFAULT_W = 400, RP_W_KEY = 'hive.v5.rightPanelWidth', RP_OPEN_KEY = 'hive.v5.rightPanelOpen', RP_OPEN_KEY_PREFIX = 'hive.v5.rightPanelOpen.', RP_TAB_KEY = 'hive.v5.rightPanelTab', RP_TABS = ['empty', 'subagents', 'files', 'browser', 'terminal'];
+const scopeOpenKey = scope => `${RP_OPEN_KEY_PREFIX}${String(scope || '').trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, '_') || 'global'}`;
 const clampRpWidth = w => Math.min(RP_MAX_W, Math.max(RP_MIN_W, Math.round(Number(w) || RP_DEFAULT_W)));
 const readStoredRpWidth = () => {
   try {
@@ -106,8 +107,15 @@ const readStoredRpWidth = () => {
     return Number.isFinite(v) && v >= RP_MIN_W && v <= RP_MAX_W ? Math.round(v) : RP_DEFAULT_W;
   } catch { return RP_DEFAULT_W; }
 };
-const readStoredRpOpen = () => {
-  try { return globalThis.localStorage?.getItem?.(RP_OPEN_KEY) === '1'; } catch { return false; }
+const readStoredRpOpen = (scope = '', allowLegacy = true) => {
+  try {
+    const sc = String(scope || '').trim();
+    if (sc) {
+      const sv = globalThis.localStorage?.getItem?.(scopeOpenKey(sc));
+      if (sv === '1' || sv === '0') return sv === '1';
+    }
+    return allowLegacy ? globalThis.localStorage?.getItem?.(RP_OPEN_KEY) === '1' : false;
+  } catch { return false; }
 };
 const readStoredRpTab = () => {
   try {
@@ -175,14 +183,15 @@ export function sortProjectFiles(rawList = []) {
     .map(item => {
       if (typeof item === 'string') {
         const clean = item.trim();
-        return clean ? { path: clean, relPath: clean, name: clean.split(/[\\/]/).pop() || clean, size: 0 } : null;
+        return clean ? { path: clean, relPath: clean, name: clean.split(/[\\/]/).pop() || clean, size: 0, gitStatus: '', added: 0, removed: 0 } : null;
       }
       if (!item || typeof item !== 'object' || item.is_dir || item.type === 'dir') return null;
       const p = String(item.path || item.full_path || item.rel_path || item.name || '').trim();
       if (!p) return null;
       const rel = String(item.relPath || item.rel_path || item.relative_path || item.name || p).trim();
       const name = String(item.name || rel.split(/[\\/]/).pop() || p).trim();
-      return { path: p, relPath: rel, name, size: Number(item.size || 0) };
+      const gitStatus = String(item.gitStatus ?? item.git_status ?? '').trim().toLowerCase();
+      return { path: p, relPath: rel, name, size: Number(item.size || 0), gitStatus, added: Math.max(0, Number(item.added || 0)), removed: Math.max(0, Number(item.removed || 0)) };
     })
     .filter(Boolean);
   return items.sort((a, b) => {
@@ -195,7 +204,7 @@ export function sortProjectFiles(rawList = []) {
 
 export function buildProjectFileTree(files = []) {
   const sorted = sortProjectFiles(files).filter(f => !isNonRepoArtifactPath(f.relPath || f.path));
-  const mkNode = (name, dirPath) => ({ name, path: dirPath, dirs: [], files: [], fileCount: 0, _dirMap: new Map() });
+  const mkNode = (name, dirPath) => ({ name, path: dirPath, dirs: [], files: [], fileCount: 0, changedCount: 0, _dirMap: new Map() });
   const root = mkNode('', '');
   for (const f of sorted) {
     const norm = String(f.relPath || f.name || f.path || '').replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
@@ -219,9 +228,9 @@ export function buildProjectFileTree(files = []) {
     }
     node.dirs.sort((a, b) => a.name.localeCompare(b.name));
     node.files.sort((a, b) => ((isMarkdownPath(a.name) ? 0 : 1) - (isMarkdownPath(b.name) ? 0 : 1)) || a.name.localeCompare(b.name));
-    let count = node.files.length;
-    for (const d of node.dirs) count += d.fileCount;
-    node.fileCount = count;
+    let count = node.files.length, changed = node.files.filter(f => f.gitStatus || f.added > 0 || f.removed > 0).length;
+    for (const d of node.dirs) { count += d.fileCount; changed += d.changedCount; }
+    node.fileCount = count; node.changedCount = changed;
     return count;
   };
   finalize(root);
@@ -544,30 +553,9 @@ export function mergeFileWithInlineDiff(content, diffText) {
   return { lines: out, added, removed, hasDiff: true };
 }
 
-function filterMergedToChangesOnly(mergedLines, contextRadius = 3) {
-  const keep = new Uint8Array(mergedLines.length);
-  for (let i = 0; i < mergedLines.length; i++) {
-    if (mergedLines[i].kind === 'add' || mergedLines[i].kind === 'del') {
-      for (let j = Math.max(0, i - contextRadius); j <= Math.min(mergedLines.length - 1, i + contextRadius); j++) keep[j] = 1;
-    }
-  }
-  const out = [];
-  let skipping = false;
-  for (let i = 0; i < mergedLines.length; i++) {
-    if (keep[i]) {
-      if (skipping && out.length) out.push({ kind: 'sep', oldLn: null, newLn: null, text: '' });
-      skipping = false;
-      out.push(mergedLines[i]);
-    } else if (mergedLines[i].kind !== 'sep') {
-      skipping = true;
-    }
-  }
-  return out;
-}
-
-function renderUnifiedCodeDiffHtml({ content = '', diff = '', cleanPath = '', findQuery = '', changesOnly = false, targetLine = null, targetLineEnd = null, esc }) {
+function renderUnifiedCodeDiffHtml({ content = '', diff = '', cleanPath = '', findQuery = '', targetLine = null, targetLineEnd = null, esc }) {
   const merged = mergeFileWithInlineDiff(content, diff);
-  const srcLines = (changesOnly && merged.hasDiff) ? filterMergedToChangesOnly(merged.lines, 3) : merged.lines;
+  const srcLines = merged.lines;
   const q = String(findQuery || '').trim().toLowerCase(), tl = Number(targetLine || 0) > 0 ? Number(targetLine) : null, tle = tl ? Math.max(tl, Number(targetLineEnd || tl)) : null;
   const capLimit = tl && tl > 1400 ? Math.min(srcLines.length, tl + 140) : 1400;
   const capped = srcLines.slice(0, capLimit);
@@ -587,21 +575,18 @@ function renderUnifiedCodeDiffHtml({ content = '', diff = '', cleanPath = '', fi
 }
 
 const countDiffStats = d => { let added = 0, removed = 0; for (const l of String(d || '').split('\n')) { if (l.startsWith('+') && !l.startsWith('+++')) added++; else if (l.startsWith('-') && !l.startsWith('---')) removed++; } return { added, removed }; };
+const gitStatusTag = st => ({ untracked: 'A', added: 'A', deleted: 'D', renamed: 'R', conflicted: '!', modified: 'M' }[String(st || '').toLowerCase()] || '');
 const STEP_EDIT_VERB_RE = /^(?:edit(?:ed)?|write|wrote|patch(?:ed)?|create[d]?|update[d]?|modif(?:y|ied))\b/i;
-function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
-  const { path = '', loading = false, error = '', data = null, mode = 'rendered', viewMode = 'file', diff = '', diffLoading = false, copied = false, targetLine = null, targetLineEnd = null } = fileState;
+function renderFilesPane({ fileState = {}, projectFiles = [], changesState = {}, filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
+  const { path = '', loading = false, error = '', data = null, mode = 'rendered', diff = '', diffLoading = false, copied = false, targetLine = null, targetLineEnd = null } = fileState;
   if (path) {
     const cleanPath = parseFileLineTarget(data?.path || path).path, name = data?.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'File';
     const dStat = diff ? countDiffStats(diff) : { added: 0, removed: 0 }, hasDiff = dStat.added > 0 || dStat.removed > 0;
-    const changesOnly = viewMode === 'changes';
     const isCodeLike = Boolean(data && ['markdown', 'code', 'text'].includes(data.kind));
     const hasMdToggle = Boolean(data && (data.kind === 'markdown' || (data.kind === 'html' && typeof data.content === 'string')));
-    const showingMdPreview = Boolean(hasMdToggle && mode !== 'raw' && !changesOnly && !fileFindQuery && !targetLine && !(hasDiff && viewMode === 'diff'));
+    const showingMdPreview = Boolean(hasMdToggle && mode !== 'raw' && !fileFindQuery && !targetLine && (!hasDiff || mode === 'rendered'));
     const canFind = Boolean((isCodeLike && typeof data?.content === 'string' && data.content.length > 0) || hasDiff);
     const dlHref = data?.raw_url ? `${data.raw_url}${String(data.raw_url).includes('?') ? '&' : '?'}download=1` : '';
-    const diffScopeToggle = hasDiff && typeof data?.content === 'string' && data.content.length > 0
-      ? `<div class="v5-tabs" role="group" aria-label="Inline diff scope"><button type="button" class="v5-tbtn${!changesOnly ? ' on' : ''}" data-v5-file-view="file">Inline diff</button><button type="button" class="v5-tbtn${changesOnly ? ' on' : ''}" data-v5-file-view="changes">Changes</button></div>`
-      : '';
     const toggleHtml = hasMdToggle ? `<div class="v5-tabs" role="group" aria-label="View mode"><button type="button" class="v5-tbtn${showingMdPreview ? ' on' : ''}" data-v5-file-mode="rendered">${data.kind === 'markdown' ? 'Preview' : 'Rendered'}</button><button type="button" class="v5-tbtn${!showingMdPreview ? ' on' : ''}" data-v5-file-mode="raw">${data.kind === 'markdown' ? 'Source' : 'Raw'}</button></div>` : '';
     const findBtn = canFind ? `<button type="button" class="v5-qbtn v5-br-ibtn${fileFindOpen ? ' on' : ''}" data-v5-file-find-toggle="1" aria-label="Search in file" title="Search in file">${RP_IC.search}</button>` : '';
     const lineJumpForm = canFind ? `<form id="v5-file-line-form" class="v5-line-jump-form"><input id="v5-file-line-inp" class="v5-in v5-line-jump-in" type="text" inputmode="numeric" value="${targetLine ? String(targetLine) : ''}" placeholder="Jump to :line" aria-label="Jump to line" title="Jump to line number" autocomplete="off"></form>` : '';
@@ -614,14 +599,14 @@ function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts =
     const errBody = `<div class="v5-rp-pad"><div class="fv-err"><div class="fv-err-msg">${esc(error)}</div><code class="fv-err-path">${esc(cleanPath)}</code><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button><button type="button" class="v5-qbtn" data-v5-file-browse="1">Browse project files</button></div></div></div>`;
     const renderUnifiedData = () => {
       const baseDir = cleanPath.startsWith('/') && !cleanPath.startsWith('/api/files/') && cleanPath.includes('/') ? (cleanPath.slice(0, cleanPath.lastIndexOf('/')) || '/') : '';
-      if (data?.kind === 'markdown') return !showingMdPreview ? renderUnifiedCodeDiffHtml({ content: data.content || '', diff, cleanPath, findQuery: fileFindQuery, changesOnly, targetLine, targetLineEnd, esc }) : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderUnifiedCodeDiffHtml({ content: data.content || '', diff, cleanPath, findQuery: fileFindQuery, changesOnly, targetLine, targetLineEnd, esc })}</div>`;
-      if (data?.kind === 'code' || data?.kind === 'text') return renderUnifiedCodeDiffHtml({ content: data.content || '', diff, cleanPath, findQuery: fileFindQuery, changesOnly, targetLine, targetLineEnd, esc });
+      if (data?.kind === 'markdown') return !showingMdPreview ? renderUnifiedCodeDiffHtml({ content: data.content || '', diff, cleanPath, findQuery: fileFindQuery, targetLine, targetLineEnd, esc }) : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderUnifiedCodeDiffHtml({ content: data.content || '', diff, cleanPath, findQuery: fileFindQuery, targetLine, targetLineEnd, esc })}</div>`;
+      if (data?.kind === 'code' || data?.kind === 'text') return renderUnifiedCodeDiffHtml({ content: data.content || '', diff, cleanPath, findQuery: fileFindQuery, targetLine, targetLineEnd, esc });
       if (data?.kind === 'image' && data.raw_url) return `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;gap:6px;padding:0;border:0;background:transparent;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;border-radius:10px;border:1px solid var(--line)"><span>${esc(name)}</span></button></div>`;
       if (data?.kind === 'video' && data.raw_url) return `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="auto" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
       if (data?.kind === 'audio' && data.raw_url) return `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="auto" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
       if (data?.kind === 'pdf') return `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
-      if (data?.kind === 'html') return !showingMdPreview && typeof data.content === 'string' ? renderUnifiedCodeDiffHtml({ content: data.content, diff, cleanPath, findQuery: fileFindQuery, changesOnly, targetLine, targetLineEnd, esc }) : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" allow="fullscreen; autoplay" allowfullscreen src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
-      if (hasDiff) return renderUnifiedCodeDiffHtml({ content: '', diff, cleanPath, findQuery: fileFindQuery, changesOnly: false, targetLine, targetLineEnd, esc });
+      if (data?.kind === 'html') return !showingMdPreview && typeof data.content === 'string' ? renderUnifiedCodeDiffHtml({ content: data.content, diff, cleanPath, findQuery: fileFindQuery, targetLine, targetLineEnd, esc }) : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" allow="fullscreen; autoplay" allowfullscreen src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
+      if (hasDiff) return renderUnifiedCodeDiffHtml({ content: '', diff, cleanPath, findQuery: fileFindQuery, targetLine, targetLineEnd, esc });
       return `<div class="v5-rp-empty"><p style="margin:0 0 10px">Binary file preview is not supported inline.</p>${dlHref ? `<a class="v5-pbtn" href="${esc(dlHref)}" download="${esc(name)}">Download file</a>` : ''}</div>`;
     };
     const body = (loading && !data && !hasDiff)
@@ -629,28 +614,32 @@ function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts =
       : (data || hasDiff ? renderUnifiedData() : (diffLoading ? '<div class="v5-rp-empty">Loading diff…</div>' : (error ? errBody : '<div class="v5-rp-empty">File unavailable.</div>')));
     const isFrame = Boolean(data && (data.kind === 'pdf' || (data.kind === 'html' && showingMdPreview))), openAct = data?.raw_url ? `<a href="${esc(data.raw_url)}" target="_blank" rel="noopener" title="Open file in new tab">Open</a>` : '', revealAct = !isNonRepoArtifactPath(cleanPath) ? `<button type="button" data-v5-file-reveal="${esc(cleanPath)}">Reveal in files</button>` : '';
     const menuHtml = `<details class="ov-menu v5-rp-fmenu"><summary aria-label="File actions" title="File actions">•••</summary><div class="ov-pop">${lineJumpForm}${revealAct}${openAct}<button type="button" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" data-v5-file-browse="1">Project files</button></div></details>`;
-    return `<div class="v5-rp-fhead v5-rp-fhead-compact"><div class="v5-rp-fhead-l">${crumbsHtml}${diffStatHtml}${targetLine ? `<span class="v5-meta">L${targetLine}${targetLineEnd && targetLineEnd > targetLine ? `-${targetLineEnd}` : ''}</span>` : ''}${data?.truncated ? '<span class="v5-exc alert">Truncated</span>' : ''}</div><div class="v5-rp-fhead-r">${diffScopeToggle}${toggleHtml}${findBtn}${menuHtml}</div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
+    return `<div class="v5-rp-fhead v5-rp-fhead-compact"><div class="v5-rp-fhead-l">${crumbsHtml}${diffStatHtml}${targetLine ? `<span class="v5-meta">L${targetLine}${targetLineEnd && targetLineEnd > targetLine ? `-${targetLineEnd}` : ''}</span>` : ''}${data?.truncated ? '<span class="v5-exc alert">Truncated</span>' : ''}</div><div class="v5-rp-fhead-r">${toggleHtml}${findBtn}${menuHtml}</div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
   }
-  const allSorted = sortProjectFiles(projectFiles);
-  const sorted = allSorted.filter(f => !isNonRepoArtifactPath(f.relPath || f.path));
-  const extraScratch = allSorted.filter(f => isNonRepoArtifactPath(f.relPath || f.path));
-  const isApiFile = p => String(p || '').trim().toLowerCase().startsWith('/api/files/');
-  const combinedMent = [...(Array.isArray(projectArtifacts) ? projectArtifacts : []), ...(Array.isArray(mentionedFiles) ? mentionedFiles : []), ...extraScratch].sort((a, b) => (Number(b?.ts || b?.modified || b?.at || 0) - Number(a?.ts || a?.modified || a?.at || 0)) || ((isApiFile(b?.path) ? 1 : 0) - (isApiFile(a?.path) ? 1 : 0)));
-  const seenMent = new Set(), seenArtBase = new Set(), mergedMent = [];
-  for (const f of combinedMent) {
-    const fp = String(f?.path || f?.url || f?.relPath || '').trim(), key = fp.replace(/^\/+/, '').toLowerCase();
-    if (!key || seenMent.has(key)) continue;
-    const base = String(f?.name || fp).split(/[\\/]/).pop().replace(/^\d+-/, '').toLowerCase();
-    const isArt = isNonRepoArtifactPath(fp) || Boolean(f?.source);
-    if (isArt && base && seenArtBase.has(base)) continue;
-    seenMent.add(key); if (isArt && base) seenArtBase.add(base);
-    mergedMent.push({ ...f, path: fp, name: String(f?.name || fp.split(/[\\/]/).pop() || fp).trim(), relPath: String(f?.relPath || f?.name || fp).trim() });
+  const chgMap = new Map();
+  if (changesState?.isGit && Array.isArray(changesState.files)) {
+    for (const c of changesState.files) {
+      const cp = String(c?.path || '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
+      if (cp) chgMap.set(cp.toLowerCase(), { gitStatus: String(c.status || 'modified').toLowerCase(), added: Math.max(0, Number(c.added || 0)), removed: Math.max(0, Number(c.removed || 0)) });
+    }
   }
+  const sorted = sortProjectFiles(projectFiles).filter(f => !isNonRepoArtifactPath(f.relPath || f.path)).map(f => {
+    const c = chgMap.get(String(f.relPath || f.path).toLowerCase());
+    return c && !f.gitStatus && !f.added && !f.removed ? { ...f, ...c } : f;
+  });
   const q = String(fileFilter || '').trim().toLowerCase();
   const filtered = q ? sorted.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : sorted;
-  const filteredMent = q ? mergedMent.filter(f => `${f.name} ${f.relPath} ${f.path}`.toLowerCase().includes(q)) : mergedMent;
-  const mentHtml = filteredMent.length
-    ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Mentioned in session</span><span class="v5-meta">${filteredMent.length}</span></div><div class="v5-rp-list">${filteredMent.map(f => `<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" title="${esc(f.taskTitle ? `${f.name} — ${f.taskTitle}` : f.path)}">${fileTypeIconSvg(f.name || f.relPath || f.path)}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : ''}<span class="v5-chev">${CHEV}</span></span></button>`).join('')}</div>`
+  const renderFileMeta = f => {
+    const hasChg = Boolean(f.gitStatus || f.added > 0 || f.removed > 0);
+    if (hasChg) {
+      const tag = gitStatusTag(f.gitStatus);
+      return `${f.added > 0 ? `<span class="v5-diff-stat-add">+${f.added}</span>` : ''}${f.removed > 0 ? `<span class="v5-diff-stat-del">-${f.removed}</span>` : ''}${!f.added && !f.removed && tag ? `<span class="v5-meta">${tag}</span>` : ''}`;
+    }
+    return f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : '';
+  };
+  const changedFiles = filtered.filter(f => f.gitStatus || f.added > 0 || f.removed > 0);
+  const changedHtml = changedFiles.length
+    ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Changed since last commit</span><span class="v5-meta">${changedFiles.length}</span></div><div class="v5-rp-list">${changedFiles.slice(0, 40).map(f => `<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" title="${esc(f.relPath)}">${fileTypeIconSvg(f.relPath || f.path || f.name)}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${renderFileMeta(f)}<span class="v5-chev">${CHEV}</span></span></button>`).join('')}</div>`
     : '';
   const tree = buildProjectFileTree(filtered);
   const forceExpand = Boolean(q), smartExpand = filtered.length <= 12, hasAnyDirs = tree.dirs.length > 0;
@@ -668,41 +657,23 @@ function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts =
     for (const dir of node.dirs) {
       if (rowsArr.length >= MAX_ROWS) return;
       const openDir = isDirOpen(dir.path), pad = 12 + depth * 14;
-      rowsArr.push(`<button type="button" class="v5-srow v5-tree-dir${openDir ? ' is-open' : ''}" data-v5-dir-toggle="${esc(dir.path)}" aria-expanded="${openDir}" style="padding-left:${pad}px" title="${esc(dir.path)}"><span class="v5-tree-chev">${openDir ? RP_IC.chevDown : RP_IC.chevRight}</span>${RP_IC.folder}<span class="v5-trunc">${esc(dir.name)}</span><span class="v5-meta">${dir.fileCount}</span></button>`);
+      const meta = dir.changedCount > 0 ? `<span class="v5-meta v5-accent">${dir.changedCount} changed</span>` : `<span class="v5-meta">${dir.fileCount}</span>`;
+      rowsArr.push(`<button type="button" class="v5-srow v5-tree-dir${openDir ? ' is-open' : ''}" data-v5-dir-toggle="${esc(dir.path)}" aria-expanded="${openDir}" style="padding-left:${pad}px" title="${esc(dir.path)}">${RP_IC.folder}<span class="v5-trunc">${esc(dir.name)}</span>${meta}<span class="v5-tree-chev">${RP_IC.chevDown}</span></button>`);
       if (openDir) walkTree(dir, depth + 1);
     }
     for (const f of node.files) {
       if (rowsArr.length >= MAX_ROWS) return;
-      const fPad = 12 + depth * 14 + (hasAnyDirs ? 14 : 0);
-      rowsArr.push(`<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" style="padding-left:${fPad}px" title="${esc(f.relPath)}">${fileTypeIconSvg(f.relPath || f.path || f.name)}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : ''}<span class="v5-chev">${CHEV}</span></span></button>`);
+      const fPad = 12 + depth * 14 + (hasAnyDirs ? 12 : 0);
+      rowsArr.push(`<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" style="padding-left:${fPad}px" title="${esc(f.relPath)}">${fileTypeIconSvg(f.relPath || f.path || f.name)}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${renderFileMeta(f)}<span class="v5-chev">${CHEV}</span></span></button>`);
     }
   };
   walkTree(tree, 0);
   const rows = rowsArr.join('');
-  const treeHead = mentHtml && rows ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Project files</span><span class="v5-meta">${filtered.length}</span></div>` : '';
-  const listBody = filesLoading && !sorted.length && !mentHtml
+  const treeHead = changedHtml && rows ? `<div class="v5-rp-sec-hd"><span class="v5-meta">All files</span><span class="v5-meta">${filtered.length}</span></div>` : '';
+  const listBody = filesLoading && !sorted.length
     ? '<div class="v5-rp-empty">Loading project files…</div>'
-    : (filesError && !sorted.length && !mentHtml ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : ((mentHtml || rows) ? `${mentHtml}${treeHead}${rows ? `<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : ''}` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
+    : (filesError && !sorted.length ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : (rows ? `${changedHtml}${treeHead}<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
   return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-qopen-open="1" title="Quick open file (⌘P)"><span class="v5-kbd-hint">⌘P</span></button><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
-}
-
-function renderChangesPane({ changesState = {}, projectSlug = '', now = Date.now(), esc }) {
-  const { loading = false, error = '', isGit = false, branch = '', files = [] } = changesState;
-  const label = isGit ? (branch ? `Changes (${branch})` : 'Changes') : 'Recent files';
-  const rows = (files || []).map(f => {
-    const p = String(f.path || ''), name = p.split(/[\\/]/).pop() || p;
-    const added = Number(f.added || 0), removed = Number(f.removed || 0);
-    const metaHtml = isGit
-      ? `${added > 0 ? `<span class="v5-diff-stat-add">+${added}</span>` : ''}${removed > 0 ? `<span class="v5-diff-stat-del">-${removed}</span>` : ''}${!added && !removed ? `<span class="v5-meta">${esc(f.status || 'modified')}</span>` : ''}`
-      : (f.modified_ms ? `<span class="v5-meta">${esc(agoShort(now, f.modified_ms))}</span>` : '');
-    return `<button type="button" class="v5-srow v5-tree-file" data-v5-change-file="${esc(p)}" data-v5-change-git="${isGit ? '1' : '0'}" title="${esc(p)}">${fileTypeIconSvg(p)}<span class="v5-trunc">${esc(name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${metaHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
-  }).join('');
-  const body = !projectSlug
-    ? '<div class="v5-rp-empty">Open a project to inspect modified files.</div>'
-    : (loading && !files.length ? '<div class="v5-rp-empty">Checking changes…</div>'
-      : (error && !files.length ? `<div class="v5-rp-empty">${esc(error)}</div>`
-        : (rows ? `<div class="v5-rp-list">${rows}</div>` : `<div class="v5-rp-empty">${isGit ? 'Working tree clean.' : 'No recent file changes found.'}</div>`)));
-  return `<div class="v5-rp-subhead"><span class="v5-meta">${esc(label)}</span><button type="button" class="v5-qbtn" data-v5-changes-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${body}</div>`;
 }
 
 function renderBrowserPane({ browserState = {}, esc }) {
@@ -749,7 +720,6 @@ function renderEmptyLauncherPane({ tabId = 'empty:1', subagents = [], esc }) {
     ['files', 'Open File', RP_IC.file],
     ['terminal', 'Terminal', RP_IC.terminal],
     ['browser', 'Browser', RP_IC.browser],
-    ['changes', 'Review Changes', RP_IC.changes],
   ];
   const actHtml = actions.map(([kind, label, icon]) => `<button type="button" class="v5-rp-launch-row" data-v5-launcher-act="${kind}" data-v5-launcher-tab="${esc(tabId)}" title="${esc(label)}"><span class="v5-rp-launch-ic">${icon}</span><span class="v5-trunc">${esc(label)}</span><span class="v5-chev">${CHEV}</span></button>`).join('');
   const allSubs = Array.isArray(subagents) ? subagents : [], activeSubs = sortSessionSubagents(allSubs.filter(isSubWorking)), pastCount = Math.max(0, allSubs.length - activeSubs.length);
@@ -790,15 +760,14 @@ export function renderRightPanelHtml({
     const tr = subTranscriptsById?.get?.(sid) || openSubTranscript;
     body = renderSubagentsPane({ subagents, openSubId: sid, openSubTranscript: tr, now, esc });
   } else if (kind === 'subagents') {
-    const fallbackSid = Array.isArray(tabs) && tabs.some(t => t.kind === 'subagent') ? '' : openSubId;
+    const hasOpenMatch = Boolean(openSubId && (subagents.some(s => matchSubagentRef(s, openSubId)) || (openSubTranscript?.subagent && matchSubagentRef(openSubTranscript.subagent, openSubId))));
+    const fallbackSid = Array.isArray(tabs) && tabs.some(t => t.kind === 'subagent') ? '' : (hasOpenMatch ? openSubId : '');
     body = renderSubagentsPane({ subagents, openSubId: fallbackSid, openSubTranscript, now, esc });
   } else if (kind === 'file') {
-    body = renderFilesPane({ fileState, projectFiles, projectArtifacts, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
-  } else if (kind === 'files') {
+    body = renderFilesPane({ fileState, projectFiles, changesState, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
+  } else if (kind === 'files' || kind === 'changes') {
     const fsArg = Array.isArray(tabs) ? {} : fileState;
-    body = renderFilesPane({ fileState: fsArg, projectFiles, projectArtifacts, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
-  } else if (kind === 'changes') {
-    body = renderChangesPane({ changesState, projectSlug, now, esc });
+    body = renderFilesPane({ fileState: fsArg, projectFiles, changesState, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
   } else {
     body = renderBrowserPane({ browserState, esc });
   }
@@ -812,11 +781,16 @@ export function createRightPanelController({
 }) {
   const currentSlug = () => String(getProjectSlug?.() || '').trim();
   const currentScope = () => String(getScopeKey?.() || currentSlug() || 'global').trim() || 'global';
-  let open = readStoredRpOpen(), fullscreen = false, width = readStoredRpWidth(), copyTimer = 0;
-  const tabStore = createDynamicTabsState(currentScope(), readStoredRpTab());
+  const initScope = currentScope(), openByScope = new Map();
+  let open = readStoredRpOpen(initScope, true), fullscreen = false, width = readStoredRpWidth(), copyTimer = 0;
+  openByScope.set(initScope, open);
+  const tabStore = createDynamicTabsState(initScope, readStoredRpTab());
   const activeTabKind = () => tabStore.getActiveTab()?.kind || 'empty';
   const persistRpState = () => {
+    const sc = tabStore.getScope();
+    openByScope.set(sc, open);
     try {
+      globalThis.localStorage?.setItem?.(scopeOpenKey(sc), open ? '1' : '0');
       globalThis.localStorage?.setItem?.(RP_OPEN_KEY, open ? '1' : '0');
       const k = activeTabKind();
       globalThis.localStorage?.setItem?.(RP_TAB_KEY, k === 'file' ? 'files' : (k === 'subagent' ? 'subagents' : k));
@@ -913,12 +887,13 @@ export function createRightPanelController({
     fetchFileDiffText(project, rel, raw, baseDir).then(d => { if (fs.seq === mySeq) { if (d) fs.diff = d; fs.diffLoading = false; fs.diffLoaded = true; onRender?.(true); } }).catch(() => { if (fs.seq === mySeq) { fs.diffLoading = false; fs.diffLoaded = true; onRender?.(true); } });
   };
   const fetchFileIntoTab = (tabId, rawPath, opts = {}) => {
-    const fs = tabStore.getFileState(tabId), parsed = parseFileLineTarget(rawPath), clean = parsed.path, line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null, vMode = opts?.viewMode === 'changes' ? 'changes' : (opts?.viewMode === 'diff' ? 'diff' : (opts?.viewMode === 'file' ? 'file' : (fs.viewMode || 'file'))), inlDiff = String(opts?.inlineDiff || '').trim(), fbDiff = String(opts?.fallbackDiff || '').trim();
+    const fs = tabStore.getFileState(tabId), parsed = parseFileLineTarget(rawPath), clean = parsed.path, line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null, vMode = opts?.viewMode === 'diff' ? 'diff' : 'file', inlDiff = String(opts?.inlineDiff || '').trim(), fbDiff = String(opts?.fallbackDiff || '').trim();
     if (!opts?.force && fs.data && !fs.loading && !fs.error && parseFileLineTarget(fs.path).path === clean) { fs.viewMode = vMode; if (inlDiff) { fs.diff = inlDiff; fs.diffLoaded = true; fs.diffLoading = false; } else if (!fs.diff && fbDiff) { fs.diff = fbDiff; fs.diffLoaded = true; } else if (!fs.diffLoaded) loadFileDiffIntoTab(tabId, clean, opts); if (line) Object.assign(fs, { targetLine: line, targetLineEnd: lineEnd, mode: 'raw', jumpSeq: (fs.jumpSeq || 0) + 1 }); onRender?.(true); if (line) scrollTargetLine(line); return; }
     const seq = ++fs.seq, project = String(opts?.project || currentSlug() || '').trim(), baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim();
-    Object.assign(fs, { path: clean, project, loading: true, error: '', data: null, mode: line ? 'raw' : 'rendered', viewMode: vMode, diff: inlDiff, diffLoading: false, diffLoaded: Boolean(inlDiff), copied: false, findOpen: false, findQuery: '', targetLine: line, targetLineEnd: lineEnd, jumpSeq: line ? (fs.jumpSeq || 0) + 1 : 0 });
+    Object.assign(fs, { path: clean, project, loading: true, error: '', data: null, mode: line ? 'raw' : '', viewMode: vMode, diff: inlDiff, diffLoading: false, diffLoaded: Boolean(inlDiff), copied: false, findOpen: false, findQuery: '', targetLine: line, targetLineEnd: lineEnd, jumpSeq: line ? (fs.jumpSeq || 0) + 1 : 0 });
     onRender?.(true);
-    const qs = new URLSearchParams({ path: clean, diff: '1', ...(project ? { project } : {}), ...(baseDir ? { base_dir: baseDir } : {}) });
+    const workingTreeOnly = vMode !== 'diff' && !fbDiff && !inlDiff;
+    const qs = new URLSearchParams({ path: clean, diff: '1', ...(workingTreeOnly ? { working_tree: '1' } : {}), ...(project ? { project } : {}), ...(baseDir ? { base_dir: baseDir } : {}) });
     api(`/api/file-preview?${qs.toString()}`).then(data => {
       if (seq !== fs.seq) return;
       fs.loading = false;
@@ -926,11 +901,9 @@ export function createRightPanelController({
       fs.path = data?.path || clean;
       if (!fs.diff && data?.diff && String(data.diff).trim()) { fs.diff = String(data.diff).trim(); fs.diffLoaded = true; }
       if (data?.name) tabStore.updateTabMeta(tabId, { title: data.name, fullTitle: fs.path });
-      if (!fs.diff && !fs.diffLoaded && (vMode === 'diff' || vMode === 'changes')) {
+      if (!fs.diff && !fs.diffLoaded) {
         if (fbDiff) { fs.diff = fbDiff; fs.diffLoaded = true; }
-        else loadFileDiffIntoTab(tabId, clean, { ...opts, project, baseDir });
-      } else if (!fs.diff && fbDiff) {
-        fs.diff = fbDiff; fs.diffLoaded = true;
+        else if (['code', 'text', 'markdown'].includes(fs.data?.kind)) loadFileDiffIntoTab(tabId, clean, { ...opts, project, baseDir });
       }
       onRender?.(true);
       if (fs.targetLine) scrollTargetLine(fs.targetLine);
@@ -943,11 +916,13 @@ export function createRightPanelController({
       onRender?.(true);
     });
   };
-  const openFile = (rawPath, opts = {}) => { const parsed = parseFileLineTarget(rawPath), clean = parsed.path; if (!clean) return; const line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null; const t = tabStore.addTab({ kind: 'file', path: clean, line, lineEnd, viewMode: opts?.viewMode || 'file', inlineDiff: opts?.inlineDiff || '' }); open = true; persistRpState(); fetchFileIntoTab(t.id, clean, { ...opts, line, lineEnd }); };
+  const openFile = (rawPath, opts = {}) => { const parsed = parseFileLineTarget(rawPath), clean = parsed.path; if (!clean) return; const proj = String(opts?.project || currentSlug() || '').trim(); if (opts?.scope || opts?.project) syncProject(proj, opts?.scope || proj || currentScope()); const line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null; const t = tabStore.addTab({ kind: 'file', path: clean, line, lineEnd, viewMode: opts?.viewMode || 'file', inlineDiff: opts?.inlineDiff || '', ...(proj ? { projectSlug: proj } : {}) }); open = true; persistRpState(); fetchFileIntoTab(t.id, clean, { ...opts, line, lineEnd }); };
   const openDiffTab = (rawPath, opts = {}) => openFile(rawPath, { ...opts, viewMode: 'diff' });
-  const openSubagentTab = (subId, title = '') => {
+  const openSubagentTab = (subId, title = '', opts = {}) => {
     const clean = String(subId || '').trim(); if (!clean) return;
-    tabStore.addTab({ kind: 'subagent', subId: clean, title: title || 'Subagent' });
+    const proj = String(opts?.projectSlug || currentSlug() || '').trim(), targetScope = String(opts?.scope || proj || '').trim();
+    if (targetScope) syncProject(proj, targetScope);
+    tabStore.addTab({ kind: 'subagent', subId: clean, title: title || 'Subagent', ...(proj ? { projectSlug: proj } : {}) });
     open = true; persistRpState(); onRender?.(true);
   };
   const loadBrowserLinks = (force = false) => {
@@ -1058,8 +1033,7 @@ export function createRightPanelController({
     if (d.v5CrumbDir) { revealFileInTree(d.v5CrumbDir, true); return true; }
     if (d.v5FileReveal) { revealFileInTree(d.v5FileReveal, false); return true; }
     if (d.v5FileBrowse) { addTab({ kind: 'files' }); loadProjectFiles(false); return true; }
-    if (d.v5FileView) { const fs = activeFileState(); if (fs) { fs.viewMode = d.v5FileView === 'changes' ? 'changes' : (d.v5FileView === 'diff' ? 'diff' : 'file'); if (!fs.diffLoaded) loadFileDiffIntoTab(tabStore.getActiveTabId(), fs.path); } onRender?.(true); return true; }
-    if (d.v5FileMode) { const fs = activeFileState(); if (fs) { fs.viewMode = 'file'; fs.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; } onRender?.(true); return true; }
+    if (d.v5FileMode) { const fs = activeFileState(); if (fs) { fs.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; } onRender?.(true); return true; }
     if (d.v5FileFindToggle) { const fs = activeFileState(); if (fs) { fs.findOpen = !fs.findOpen; if (!fs.findOpen) fs.findQuery = ''; } onRender?.(true); return true; }
     if (d.v5FileCopy) {
       const fs = activeFileState(), val = fs?.data?.path || fs?.path || '';
@@ -1071,9 +1045,8 @@ export function createRightPanelController({
     if (d.v5OpenDiff || (d.v5OpenFile && b.classList?.contains?.('v5-step-file-btn') && STEP_EDIT_VERB_RE.test(String(b.textContent || '').trim()))) {
       e.preventDefault?.(); e.stopPropagation?.();
       if (d.v5KeepOverlay !== '1') onOpenInteractive?.();
-      const cardBody = b.closest?.('.diff-card')?.querySelector?.('.diff-body');
-      const cardDiff = cardBody ? [...cardBody.querySelectorAll('.diff-add,.diff-del,.diff-ctx')].map(el => el.textContent || '').join('\n').trim() : '';
-      openDiffTab(d.v5OpenDiff || d.v5OpenFile, { inlineDiff: d.v5DiffStep ? (resolveStepDiff?.(d.v5DiffStep) || '') : '', fallbackDiff: cardDiff });
+      const cachedSlice = d.v5DiffKey ? lookupDiffSlice(d.v5DiffKey) : '';
+      openDiffTab(d.v5OpenDiff || d.v5OpenFile, { inlineDiff: d.v5DiffStep ? (resolveStepDiff?.(d.v5DiffStep) || '') : '', fallbackDiff: cachedSlice });
       return true;
     }
     if (d.v5OpenFile) { e.preventDefault?.(); e.stopPropagation?.(); if (d.v5KeepOverlay !== '1') onOpenInteractive?.(); openFile(d.v5OpenFile, { viewMode: 'file' }); return true; }
@@ -1131,7 +1104,19 @@ export function createRightPanelController({
     if (e.target?.id === 'v5-term-form') { e.preventDefault(); const tid = e.target.dataset?.v5TermTab || tabStore.getActiveTabId(); runTerminalCommand(tid, e.target.querySelector?.('#v5-term-inp')?.value ?? activeTerminalState()?.cmdDraft ?? ''); return true; }
     return false;
   };
-  const syncProject = (slug, scope = '') => { const s = String(slug || '').trim(), ch = tabStore.switchScope(scope || s || 'global'); if (ch || s !== lastFilesSlug) { fileFilter = ''; filesError = ''; filesLoading = false; } if (s !== lastChangesSlug) { Object.assign(changesState, { loading: false, error: '', isGit: false, branch: '', files: [], selectedFile: '', diff: '', diffLoading: false }); if (s) loadChanges(true); else lastChangesSlug = ''; } if (!open || !s) { if (ch) onRender?.(true); return; } activateLazyForCurrent(); if (ch) onRender?.(true); };
+  const syncProject = (slug, scope = '') => {
+    const s = String(slug || '').trim(), nextScope = String(scope || s || 'global').trim() || 'global', prevScope = tabStore.getScope();
+    if (prevScope !== nextScope) openByScope.set(prevScope, open);
+    const ch = tabStore.switchScope(nextScope, s);
+    if (ch) {
+      open = nextScope === 'global' ? false : (openByScope.has(nextScope) ? Boolean(openByScope.get(nextScope)) : readStoredRpOpen(nextScope, false));
+      if (!open) fullscreen = false;
+    }
+    if (ch || s !== lastFilesSlug) { fileFilter = ''; filesError = ''; filesLoading = false; }
+    if (s !== lastChangesSlug) { Object.assign(changesState, { loading: false, error: '', isGit: false, branch: '', files: [], selectedFile: '', diff: '', diffLoading: false }); if (s) loadChanges(true); else lastChangesSlug = ''; }
+    if (!open || !s) { if (ch) onRender?.(true); return; }
+    activateLazyForCurrent(); if (ch) onRender?.(true);
+  };
   return {
     isOpen: () => open, isFullscreen: () => fullscreen, getTab: () => activeTabKind(), getActiveTabId: () => tabStore.getActiveTabId(),
     getTabs: () => tabStore.getTabs(), getWidth: () => width, setOpen, setFullscreen, startResize,
@@ -1247,11 +1232,9 @@ export function renderCalmRailShellHtml({
   };
   const taskRowHtml = (t, { ctx = null, threadBtnHtml = '', isChild = false } = {}) => {
     const isDoneRow = isTaskDone(t), isUnread = isTaskUnreadDone(t), isRead = isDoneRow && !isUnread;
-    const readBtn = isDoneRow ? `<button type="button" class="v5-row-read-btn" data-v5-toggle-read="${t.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="${isUnread ? 'Mark as read' : 'Mark as unread'}" aria-label="${isUnread ? 'Mark task as read' : 'Mark task as unread'}">${isUnread ? 'Mark read' : 'Mark unread'}</button>` : '';
-    const moreBtn = isDoneRow ? `<button type="button" class="v5-row-more-btn" data-v5-task-menu="${t.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="More actions" aria-label="Task actions">•••</button>` : '';
     const cls = `v5-srow${isRead ? ' is-read' : ''}${isChild ? ' v5-thread-child' : ''}`;
     const title = t.title || t.session_title || 'Task';
-    const endHtml = `${threadBtnHtml}<span class="v5-row-rest-meta">${taskRightMeta(t, ctx)}</span>${isDoneRow ? `<span class="v5-row-hover-acts">${readBtn}${moreBtn}</span>` : ''}`;
+    const endHtml = `${threadBtnHtml}<span class="v5-row-rest-meta">${taskRightMeta(t, ctx)}</span>`;
     return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}"><span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-row-end">${endHtml}</span></div>`;
   };
   const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, mentions = sessMentions, draft = sessDraft, associatedTask = null, scopeKey = '', choicesChip = null, dockClean = true } = {}) => {
@@ -1268,7 +1251,8 @@ export function renderCalmRailShellHtml({
     }
     return `${aprHtml}${rendered}`;
   };
-  const rpOpen = Boolean(rightPanel?.open);
+  const allowRightPanel = ['project', 'agent', 'task'].includes(ui.route) || hasOverlay;
+  const rpOpen = allowRightPanel && Boolean(rightPanel?.open);
   const rpToggleBtn = (waitSubCnt = 0) => `<button type="button" class="v5-rp-toggle-btn${rpOpen ? ' on' : ''}" data-v5-rp-toggle="1" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" aria-label="${rpOpen ? 'Hide right panel' : 'Toggle right panel'}" title="${rpOpen ? 'Hide right panel (⌘\\)' : 'Toggle right panel (⌘\\)'}">${IC.panel}${waitSubCnt > 0 ? '<span class="v5-rp-alert-dot" aria-hidden="true"></span>' : ''}</button>`;
   const taskLimit = Number(ui.taskLimit) > 0 ? Number(ui.taskLimit) : 60;
   const moreTasksBtn = rem => rem > 0 ? `<button type="button" class="v5-srow" data-v5-more-tasks="1" style="color:var(--honey);font-size:var(--t-meta);font-weight:500">Show ${rem} more</button>` : '';
@@ -1384,13 +1368,13 @@ export function renderCalmRailShellHtml({
     const waitSubsCnt = panelSubagents.filter(isSubOwnerWaiting).length;
     main = `<div id="v5-task-canvas" class="v5-task-canvas" data-v5-task-canvas="${ui.overlayTaskId}"><header class="v5-sub-bar v5-task-ov-head"><div class="v5-crumb"><button type="button" class="v5-back-btn" data-v5-close-task-overlay="btn" title="${esc(`Back to ${backLabel} (Esc)`)}">${BACK_ARROW}<span>${esc(backLabel)}</span></button></div><div class="v5-acts" style="flex:none">${renderUnreadStepperHtml(unreadNav, esc)}${rpToggleBtn(waitSubsCnt)}</div></header><div class="v5-agent-wrap"><div class="v5-agent-scroll v5-task-ov-body">${ovBody}</div>${ovComp}</div></div>`;
   }
-  const rightPanelHtml = renderRightPanelHtml({ ...(rightPanel || {}), subagents: panelSubagents, openSubId: ui.openSubId || '', openSubTranscript, subTranscriptsById, projectSlug: rightPanel?.projectSlug || activeProjSlug, now, renderMd, esc });
+  const rightPanelHtml = allowRightPanel ? renderRightPanelHtml({ ...(rightPanel || {}), subagents: panelSubagents, openSubId: ui.openSubId || '', openSubTranscript, subTranscriptsById, projectSlug: rightPanel?.projectSlug || activeProjSlug, now, renderMd, esc }) : '';
   const ctxMenuHtml = renderContextMenuHtml(ui.ctxMenu);
   const isKnowledgeSettings = ui.settingsTab ? ui.settingsTab === 'knowledge' : v5KnowledgeSettingsActive;
   const resolvedSettingsBody = ui.settingsOpen ? decorateSettingsBodyWithKnowledge(settingsBodyHtml, { isKnowledge: isKnowledgeSettings, knowledgeHtml: isKnowledgeSettings ? renderKnowledgeViewHtml({ views, ui, now, esc }) : '' }) : '';
   const modal = ui.settingsOpen ? `<div class="v5-backdrop" data-v5-close-modal="backdrop"><div class="v5-modal" role="dialog" aria-modal="true" aria-label="Settings"><div class="v5-modal-head v5-flex-sb"><span class="v5-h2">Settings</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-close-modal="btn" aria-label="Close settings"><span class="v5-kbd-hint">Esc</span><span class="v5-mob-only" aria-hidden="true">Close</span></button></div></div><div class="v5-modal-body">${resolvedSettingsBody}</div></div></div>` : '';
   const toast = ui.toast ? `<div class="v5-toast" role="status"><div class="v5-flex-sb"><span class="v5-h2">${esc(ui.toast.title)}</span><button type="button" class="v5-qbtn" data-v5-toast-close="1">Dismiss</button></div>${ui.toast.detail ? `<div class="v5-muted">${esc(ui.toast.detail)}</div>` : ''}${ui.toast.cmd ? `<div class="v5-cmd">${esc(ui.toast.cmd)}</div>` : ''}<div class="v5-acts">${ui.toast.cmd ? '<button type="button" class="v5-pbtn" data-v5-copy-toast="1">Copy command</button>' : ''}${ui.toast.taskId ? `<button type="button" class="v5-qbtn" data-v5-agent-task="${ui.toast.taskId}">Open session</button>` : ''}</div></div>` : '';
-  const rpFull = Boolean(rightPanel?.open && rightPanel?.fullscreen), rpStyle = rightPanel?.width ? ` style="--v5-rp-w:${Math.round(Number(rightPanel.width))}px"` : '';
+  const rpFull = allowRightPanel && Boolean(rightPanel?.open && rightPanel?.fullscreen), rpStyle = rightPanel?.width ? ` style="--v5-rp-w:${Math.round(Number(rightPanel.width))}px"` : '';
   const mobProjMeta = activeProjSlug ? (regProjs.find(p => String(p?.slug || '').toLowerCase() === activeProjSlug.toLowerCase()) || projects.find(p => p.slug === activeProjSlug)) : null;
   const mobHasCtx = ['project', 'agent', 'task'].includes(ui.route) || hasOverlay;
   const mobTitle = mobHasCtx ? (activeProjSlug ? (projectDisplayLabel(activeProjSlug, mobProjMeta) || prettySlug(activeProjSlug)) : (resolvedAgent?.title || 'General')) : ({ home: 'Home', addons: 'Add-ons', view: 'Knowledge' }[ui.route] || 'Hive');

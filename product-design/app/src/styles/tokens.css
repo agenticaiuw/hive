@@ -125,6 +125,19 @@ label:has(input) {
   cursor: pointer;
 }
 
+details > summary {
+  list-style: none;
+}
+
+details > summary::-webkit-details-marker {
+  display: none;
+}
+
+details > summary::marker {
+  content: '';
+  display: none;
+}
+
 button:disabled,
 input:disabled,
 [aria-disabled='true'],

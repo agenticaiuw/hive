@@ -327,14 +327,14 @@
       "id": "hive.no-primitive-disclosure-triangles",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Never render primitive default <details>/<summary> triangle markers (▸/▶) on buttons or disclosure controls in Hive UI.",
+      "summary": "Never render primitive default disclosure triangles (▸/▾/▶/▼/►/◄) or SwiftUI DisclosureGroup in Hive UI.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/*.{html,css,js,ts,svelte}|product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|automation/desktop/mac/*.swift"
+        "diff_glob": "product-design/web/*.{html,css,js,ts,svelte}|product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["▸", "▶"]
+        "added_literals": ["▸", "▾", "▶", "▼", "►", "◄", "DisclosureGroup"]
       }
     },
     {

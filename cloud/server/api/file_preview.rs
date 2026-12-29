@@ -987,10 +987,15 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         "raw_url": raw_url,
     });
     if want_diff {
+        let working_tree_only = matches!(req.q("working_tree"), "1" | "true");
         let dp_str = disk_for_diff.as_ref().map(|dp| dp.to_string_lossy().into_owned());
         let diff_target = dp_str.as_deref().unwrap_or(&parsed.path);
         let diff_base = disk_for_diff.as_deref().and_then(|dp| dp.parent());
-        let (diff, added, removed) = super::inspector::resolve_historical_diff(hive, diff_base, diff_target, commit, task_id).unwrap_or_default();
+        let (diff, added, removed) = if working_tree_only && commit.is_empty() && task_id <= 0 {
+            super::project_browser::working_tree_diff_for_file(diff_base, diff_target).unwrap_or_default()
+        } else {
+            super::inspector::resolve_historical_diff(hive, diff_base, diff_target, commit, task_id).unwrap_or_default()
+        };
         payload["diff"] = json!(diff);
         payload["added"] = json!(added);
         payload["removed"] = json!(removed);

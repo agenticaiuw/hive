@@ -136,6 +136,13 @@ enum CalmRailRoute: Equatable {
         let clean = slug.trimmingCharacters(in: .whitespacesAndNewlines)
         return clean.isEmpty ? "chat:new" : "project:\(clean)"
     }
+    static func showsRightPanel(for route: CalmRailRoute, overlayTaskId: Int?) -> Bool {
+        if overlayTaskId != nil { return true }
+        switch route {
+        case .project, .agent, .task: return true
+        case .home, .addons: return false
+        }
+    }
     static func emptyProjectComposerTarget(route: CalmRailRoute, overlayTaskId: Int?, allTasks: [TaskItem], projects: [ProjectItem]) -> (slug: String, label: String, folder: String, draftKey: String)? {
         guard overlayTaskId == nil, case .project(let rawSlug) = route else { return nil }
         let canon = canonicalProjectSlug(rawSlug, projects: projects)
@@ -215,6 +222,11 @@ struct CalmRailV5RootView: View {
     var standaloneSessionsList: [CalmRailAgentSession] { s.cachedStandaloneSessions }
     var projectsList: [CalmRailProjectSummary] { s.cachedProjectsList }
     var activeProjectSlug: String? {
+        if let tid = overlayTaskId, route == .home || route == .addons,
+           let t = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) {
+            let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
+            if !sl.isEmpty { return sl }
+        }
         switch route {
         case .project(let sl): return sl
         case .agent(let key, let fid):
@@ -261,6 +273,7 @@ struct CalmRailV5RootView: View {
         projQuery = ""
         s.inspectedSubagent = nil
         let canon = CalmRailModel.canonicalProjectSlug(slug, projects: s.projects)
+        s.setRightPanelScope("proj:\(canon)", projectSlug: canon)
         if CalmRailModel.isNamedProject(canon) {
             route = .project(canon)
             agentTaskFilter = CalmRailModel.savedTaskFilter(for: "proj:\(canon.lowercased())")
@@ -315,6 +328,7 @@ struct CalmRailV5RootView: View {
                     let lead = CalmRailModel.buildProjectLead(slug: pSlug, allTasks: s.allTasks, projects: s.projects, liveSubagents: s.subagents)
                     let pTid = parent?.id ?? lead.leadAgent?.representative.id ?? tid
                     s.pendingInspectSubagentId = subId; route = .project(pSlug)
+                    s.setRightPanelScope("proj:\(pSlug)", projectSlug: pSlug)
                     s.open(task: pTid); s.activeOutcomeTaskId = nil; s.sessionTab = .tasks
                     s.rightPanelOpen = true; s.rightPanelTab = .subagents
                     let hit = matchedSub ?? (lead.secondarySubagents + s.subagents).first(where: { $0.taskId == tid || $0.id == subId || $0.id == "task:\(tid)" || $0.id == "task-\(tid)" })
@@ -337,6 +351,7 @@ struct CalmRailV5RootView: View {
     func openAgent(sessionKey: String, focusTaskId: Int, inspectSub: SubagentItem? = nil) {
         closeTaskOverlay(restoreSession: false)
         route = .agent(sessionKey, focusTaskId)
+        s.setRightPanelScope("sess:\(sessionKey)", projectSlug: "")
         agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(sessionKey)")
         if inspectSub == nil { s.inspectedSubagent = nil }
         s.open(task: focusTaskId)
@@ -424,6 +439,7 @@ struct CalmRailV5RootView: View {
                 if CalmRailModel.isNamedProject(sl) {
                     closeTaskOverlay(restoreSession: false)
                     route = .project(sl)
+                    s.setRightPanelScope("proj:\(sl)", projectSlug: sl)
                     s.open(task: t.id)
                     s.activeOutcomeTaskId = nil
                     s.sessionTab = .tasks
@@ -472,7 +488,7 @@ struct CalmRailV5RootView: View {
         }
     }
 
-    func openHome() { closeTaskOverlay(restoreSession: false); route = .home; s.inspectedSubagent = nil; s.openHive() }
+    func openHome() { closeTaskOverlay(restoreSession: false); route = .home; s.setRightPanelScope("global", projectSlug: ""); s.openHive() }
     func closeSettings() { showSettingsModal = false; s.settingsOverlay = nil; if [.devices, .accounts, .rules, .knowledge].contains(s.page) { s.page = .agents } }
     func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; if overlayTaskId != nil { overlayPendingQuote = (focusToken, t) } else { pendingQuote = (focusToken, t) } }
     func addElement(_ r: WorkspaceElementRef) { focusToken += 1; if overlayTaskId != nil { overlayPendingElement = (focusToken, r) } else { pendingElement = (focusToken, r) } }
@@ -488,7 +504,17 @@ struct CalmRailV5RootView: View {
         }
     }
 
+    var showsRightPanel: Bool { CalmRailModel.showsRightPanel(for: route, overlayTaskId: overlayTaskId) }
+
     var rightPanelScope: String {
+        if let tid = overlayTaskId, route == .home || route == .addons {
+            if let t = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) {
+                let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
+                if CalmRailModel.isNamedProject(sl) { return "proj:\(sl)" }
+                if !t.isOwnerTask { return "sess:\(t.groupKey)" }
+            }
+            return "task:\(tid)"
+        }
         switch route {
         case .project(let sl): return "proj:\(CalmRailModel.canonicalProjectSlug(sl, projects: s.projects))"
         case .agent(let k, _): return "sess:\(k)"
@@ -498,10 +524,11 @@ struct CalmRailV5RootView: View {
     }
 
     var body: some View {
+        let canShowRightPanel = showsRightPanel
         HStack(spacing: 0) {
             leftRail.frame(width: 232).background(Ink.side)
             Rectangle().fill(Ink.line).frame(width: 1)
-            if !(s.rightPanelOpen && s.rightPanelFullscreen) {
+            if !(canShowRightPanel && s.rightPanelOpen && s.rightPanelFullscreen) {
                 VStack(spacing: 0) {
                     if !s.serverOnline || s.tccNotice || s.savedVmBackup != nil { ConnectionBanner(s: s).padding(.top, 10) }
                     mainCanvas.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -528,7 +555,7 @@ struct CalmRailV5RootView: View {
                     }
                 }
             }
-            if s.rightPanelOpen {
+            if canShowRightPanel && s.rightPanelOpen {
                 let ctx = activeSessionContext
                 if !s.rightPanelFullscreen { RightPanelResizeHandle(s: s) }
                 CalmRailRightPanel(
@@ -545,12 +572,13 @@ struct CalmRailV5RootView: View {
         .modifier(CalmRailShortcutsModifier(
             canSwitchFilter: overlayTaskId == nil && !showSettingsModal && { switch route { case .project, .agent: return true; default: return false } }(),
             canReviewUnread: overlayTaskId == nil && !showSettingsModal,
-            canQuickOpen: !showSettingsModal && !s.searching,
+            canQuickOpen: showsRightPanel && !showSettingsModal && !s.searching,
             onSwitchFilter: { switchFilterTab(index: $0) },
             onReviewUnread: { reviewFirstUnread() },
             onFocusComposer: { focusActiveComposer() },
-            onToggleRightPanel: { s.rightPanelOpen.toggle() },
+            onToggleRightPanel: { guard showsRightPanel else { return }; s.rightPanelOpen.toggle() },
             onQuickOpenFile: {
+                guard showsRightPanel else { return }
                 s.rightPanelOpen = true
                 let slug = activeSessionContext.slug
                 if !slug.isEmpty && s.rightPanelFilesSlug.caseInsensitiveCompare(slug) != .orderedSame { s.fetchProjectFiles(slug: slug) }
@@ -581,8 +609,10 @@ struct CalmRailV5RootView: View {
             let savedW = UserDefaults.standard.double(forKey: "hive.rightPanelWidth")
             if savedW >= 320 && savedW <= 860 { s.rightPanelWidth = CGFloat(savedW) }
             FileViewerPanel.shared.openInRightPanelHandler = { target, slug, dir in
+                let canon = CalmRailModel.canonicalProjectSlug(slug ?? activeProjectSlug ?? "", projects: s.projects)
                 if overlayTaskId != nil { closeTaskOverlay(restoreSession: false) }
-                return s.openFileInRightPanel(target: target, projectSlug: slug, baseDir: dir)
+                if !showsRightPanel, CalmRailModel.isNamedProject(canon) { route = .project(canon) }
+                return s.openFileInRightPanel(target: target, projectSlug: slug ?? (canon.isEmpty ? nil : canon), baseDir: dir)
             }
             s.setRightPanelScope(rightPanelScope, projectSlug: activeProjectSlug ?? "")
             syncFromStore()
@@ -637,8 +667,11 @@ struct CalmRailV5RootView: View {
         .onChange(of: agentTaskFilter) { _, _ in
             taskVisibleLimit = 60
         }
+        .onChange(of: overlayTaskId) { _, _ in
+            s.setRightPanelScope(rightPanelScope, projectSlug: activeProjectSlug ?? "")
+        }
         .onChange(of: s.inspectedSubagent?.id) { _, nextId in
-            if nextId != nil {
+            if nextId != nil && showsRightPanel {
                 s.rightPanelOpen = true
                 s.rightPanelTab = .subagents
             }
@@ -652,13 +685,13 @@ struct CalmRailV5RootView: View {
                 if !subId.isEmpty {
                     s.pendingInspectSubagentId = subId
                     closeTaskOverlay(restoreSession: false)
-                    if CalmRailModel.isNamedProject(sl) { route = .project(sl) }
-                    else { route = .agent(t.groupKey, tid) }
+                    if CalmRailModel.isNamedProject(sl) { route = .project(sl); s.setRightPanelScope("proj:\(sl)", projectSlug: sl) }
+                    else { route = .agent(t.groupKey, tid); s.setRightPanelScope("sess:\(t.groupKey)", projectSlug: "") }
                     s.rightPanelOpen = true
                     s.rightPanelTab = .subagents
                     if let hit = SubagentItem.resolveWaiting(id: subId, in: s.subagents) {
                         s.pendingInspectSubagentId = nil
-                        s.openSubagentHistory(hit, parentTaskId: tid)
+                        _ = s.openSubagentTab(subId: hit.id, title: hit.name, taskId: tid, projectSlug: CalmRailModel.isNamedProject(sl) ? sl : "")
                     } else {
                         s.refreshChat()
                     }

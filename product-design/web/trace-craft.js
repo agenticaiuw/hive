@@ -1,7 +1,7 @@
 // Reusable high-craft trace, ANSI/file-link, breadcrumb, and @// mention helpers for Hive Web.
 const defaultEsc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const jsAttr = s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, '&#39;');
-const CHEV_SVG = '<svg class="v5-thought-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
+const CHEV_SVG = '<svg class="v5-thought-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
 const ANSI_FG = { red: ['v5-ansi-red', 'color:var(--alert,#f87171)'], green: ['v5-ansi-green', 'color:var(--good,#8fc79a)'], blue: ['v5-ansi-blue', 'color:var(--honey,#5b9bf8)'], cyan: ['v5-ansi-cyan', 'color:#67e8f9'], magenta: ['v5-ansi-magenta', 'color:#c084fc'], muted: ['v5-ansi-muted', 'color:var(--muted,#9ca3af)'] };
 const ANSI_CODE_FG = { 30: 'muted', 31: 'red', 32: 'green', 33: 'blue', 34: 'blue', 35: 'magenta', 36: 'cyan', 37: 'muted', 90: 'muted', 91: 'red', 92: 'green', 93: 'blue', 94: 'blue', 95: 'magenta', 96: 'cyan' };
 const ANSI_256_FG = { 1: 'red', 2: 'green', 3: 'blue', 4: 'blue', 5: 'magenta', 6: 'cyan', 8: 'muted', 9: 'red', 10: 'green', 11: 'blue', 12: 'blue', 13: 'magenta', 14: 'cyan' };
@@ -93,7 +93,7 @@ export function renderThoughtDisclosureHtml(entries, esc = defaultEsc) {
   if (!items.length) return '';
   let dur = isObj ? Math.max(0, +(entries.durationMs ?? entries.duration_ms ?? 0) || 0) : 0;
   if (!dur) { const sum = items.reduce((n, x) => n + Math.max(0, x.dur), 0), ts = items.map(x => x.at).filter(n => n > 0); dur = sum > 0 ? sum : (ts.length >= 2 ? Math.max(...ts) - Math.min(...ts) : 0); }
-  return `<details class="v5-thought-block"><summary class="v5-thought-summary" style="list-style:none">${CHEV_SVG}<span>${safeEsc(formatThoughtSummary(dur, Boolean((isObj && entries.live) || items.at(-1)?.live)))}</span></summary><div class="v5-thought-body">${items.map(it => `<div class="v5-thought-item">${safeEsc(it.text)}</div>`).join('')}</div></details>`;
+  return `<details class="v5-thought-block"><summary class="v5-thought-summary" style="list-style:none"><span>${safeEsc(formatThoughtSummary(dur, Boolean((isObj && entries.live) || items.at(-1)?.live)))}</span>${CHEV_SVG}</summary><div class="v5-thought-body">${items.map(it => `<div class="v5-thought-item">${safeEsc(it.text)}</div>`).join('')}</div></details>`;
 }
 
 export function renderBreadcrumbsHtml(filePath, esc = defaultEsc) {

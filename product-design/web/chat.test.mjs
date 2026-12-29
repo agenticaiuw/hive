@@ -1059,12 +1059,11 @@ test('Universal Task Outcome selection and commenting across HTML widgets, image
   assert.ok(richHtml.includes('<button type="button" class="ev-shot"') && richHtml.includes('onclick="openLightbox(\'/api/files/123-diagram.png\',\'System diagram\')"'));
   assert.ok(richHtml.includes('data-comment-el="1"') && richHtml.includes('commentOutcomeElement(this)') && richHtml.includes('title="Quote image" aria-label="Quote image">Quote</button>') && !richHtml.includes('>Comment</button>'));
 
-  // 2. Diff cards default to collapsed (both Changes section and per-file rows), strip raw git plumbing headers, replace 2nd+ hunks with clean dividers, and suppress duplicate +N/-M when single-file Changes opens
+  // 2. Task Outcome Changes renders clickable file rows opening in right sidebar (zero inline diff-body expansion) + clean Quote affordance
   const diffHtml = renderDiffOutcomeHtml('diff --git a/app.js b/app.js\nindex 111..222 100644\n--- a/app.js\n+++ b/app.js\n@@ -1,3 +1,3 @@ fn a()\n ctx1\n-old1\n+new1\n@@ -20,3 +20,3 @@ fn b()\n ctx2\n-old2\n+new2', esc);
   assert.ok(diffHtml.startsWith('<details class="diff-wrap"><summary class="diff-sum-bar">') && !diffHtml.includes('<details class="diff-wrap" open'), 'Changes disclosure must default to collapsed');
-  assert.ok(diffHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="app.js"') && !diffHtml.includes('class="diff-card" open') && diffHtml.includes('diff-file-card') && diffHtml.includes('diff-file-head') && diffHtml.includes('data-v5-open-file="app.js"') && diffHtml.includes('Changes') && diffHtml.includes('1 file') && diffHtml.includes('class="diff-stat is-single"') && diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)') && diffHtml.includes('title="Quote diff" aria-label="Quote diff">Quote</button>') && !diffHtml.includes('>Comment</button>'));
+  assert.ok(diffHtml.includes('class="diff-file-card diff-file-row"') && diffHtml.includes('data-outcome-el="diff" data-outcome-label="app.js"') && !diffHtml.includes('class="diff-body"') && diffHtml.includes('data-v5-open-diff="app.js"') && diffHtml.includes('data-v5-diff-key=') && diffHtml.includes('Changes') && diffHtml.includes('1 file') && diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)') && diffHtml.includes('title="Quote diff" aria-label="Quote diff">Quote</button>') && !diffHtml.includes('>Comment</button>'));
   assert.ok(!diffHtml.includes('diff --git') && !diffHtml.includes('index 111') && !diffHtml.includes('--- a/app.js') && !diffHtml.includes('+++ b/app.js') && !diffHtml.includes('@@ -1,3') && !diffHtml.includes('@@ -20,3'), 'must strip raw git plumbing & hunk headers');
-  assert.equal((diffHtml.match(/class="diff-sep"/g) || []).length, 1, 'must render one clean divider between hunk 1 and hunk 2');
   const fileIdDup = deduplicateOutcomeHistory([{ id: 601, rev: 1, at: 100, status: 'done', outcome: 'Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R12].', is_current: false }, { id: 0, rev: 2, at: 200, status: 'done', outcome: 'Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R13].', is_current: true }]);
   assert.ok(fileIdDup.length === 1 && fileIdDup[0].rev === 1 && fileIdDup[0].outcome.includes('18877'));
   const nearDupHist = [{ id: 701, rev: 1, at: 100, status: 'done', outcome: 'Initial draft summary of completely separate billing migration', outcome_html: '<div>billing</div>', is_current: false }, { id: 702, rev: 2, at: 200, status: 'done', outcome: 'Fixed header alignment and spacing across sidebar prompt rows', is_current: false }, { id: 0, rev: 3, at: 300, status: 'done', outcome: 'Fixed the header alignment and spacing cleanly across all sidebar prompt rows', is_current: true }];
@@ -1072,7 +1071,7 @@ test('Universal Task Outcome selection and commenting across HTML widgets, image
   assert.deepEqual([nearDedup.map(r => r.rev), nearDedup.map(r => r.id), resolvedNear.history.length], [[1, 2], [701, 0], 2]);
   assert.equal(deduplicateOutcomeHistory([{ id: 801, rev: 1, status: 'done', outcome: 'Same summary', outcome_diff: 'diff --git a/x.js b/x.js\n@@ -1 +1 @@\n-a\n+b' }, { id: 0, rev: 2, status: 'done', outcome: 'Same summary', outcome_diff: 'diff --git a/x.js b/x.js\n@@ -1 +1 @@\n-b\n+c', is_current: true }]).length, 2);
   const multiHtml = renderDiffOutcomeHtml('diff --git a/a.swift b/a.swift\n@@ -1 +1,2 @@\n-oldA\n+newA1\n+newA2\ndiff --git a/b.py b/b.py\n@@ -1,2 +1 @@\n-oldB1\n-oldB2\n+newB\ndiff --git a/c.ts b/c.ts\n@@ -1 +1 @@\n-oldC\n+newC\ndiff --git a/d.rs b/d.rs\n@@ -1 +1 @@\n-oldD\n+newD', esc);
-  assert.ok(multiHtml.startsWith('<details class="diff-wrap"><summary class="diff-sum-bar">') && !multiHtml.includes('class="diff-card" open') && multiHtml.includes('4 files') && multiHtml.includes('+5') && multiHtml.includes('-5') && !multiHtml.includes('is-single') && multiHtml.includes('data-v5-open-file="a.swift"') && multiHtml.includes('data-v5-open-file="d.rs"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="b.py"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="c.ts"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="d.rs"'));
+  assert.ok(multiHtml.startsWith('<details class="diff-wrap"><summary class="diff-sum-bar">') && !multiHtml.includes('class="diff-body"') && multiHtml.includes('4 files') && multiHtml.includes('+5') && multiHtml.includes('-5') && !multiHtml.includes('is-single') && multiHtml.includes('data-v5-open-diff="a.swift"') && multiHtml.includes('data-v5-open-diff="d.rs"') && multiHtml.includes('data-outcome-label="b.py"') && multiHtml.includes('data-outcome-label="c.ts"') && multiHtml.includes('data-outcome-label="d.rs"'));
 
   // 3. Task Outcome wraps outcome_html iframe with widget comment affordance, omits retired Select button, and wraps Listen shortcut in .v5-kbd-hint
   const wsHtml = taskOutcomeWorkspaceHtml({
@@ -1254,5 +1253,25 @@ test('Settings Rules & Vault review badge, framed hive-kit direct actions, and g
   assert.ok(els['kb-master'].innerHTML.includes('Proposed (2)') && els['kb-master'].innerHTML.includes('Triage (1)') && els['kb-master'].innerHTML.includes('class="on" data-rf="proposed"'));
   assert.ok(els['kb-detail'].innerHTML.includes('0 false positives across 10 commits &amp; 4 files') && els['kb-detail'].innerHTML.includes('data-draft="kb:prop:11:text"') && !els['kb-detail'].innerHTML.includes('<details class="kb-sub" open'));
   assert.equal(sliced.length, 0, 'triage slice must stay lazy until Triage tab is selected');
+});
+
+test('Clarification dedupe and zero default disclosure triangles across Mac, iOS, Web, and Svelte 5', async () => {
+  const { dedupeClarificationText } = await import('./chat.js');
+  const dup = 'Clarification selected:\n- Scope: Production\n- Mode: Fast\n\nScope: Production\nMode: Fast';
+  assert.equal(dedupeClarificationText(dup), 'Clarification selected:\n- Scope: Production\n- Mode: Fast');
+  assert.equal(dedupeClarificationText('Clarification selected:\n- Scope: Production\nNote: run tests'), 'Clarification selected:\n- Scope: Production\nNote: run tests');
+  const repoRoot = new URL('../..', import.meta.url);
+  for (const rel of ['product-design/web/app.css', 'product-design/web/calm-rail-v5.css', 'product-design/web/hive-kit.html', 'product-design/app/src/styles/tokens.css']) {
+    const src = fs.readFileSync(new URL(rel, repoRoot), 'utf8');
+    assert.ok(src.includes('::-webkit-details-marker') && src.includes('list-style:none') || src.includes('list-style: none'), `${rel} must strip default browser disclosure triangles`);
+  }
+  for (const dir of ['automation/desktop/mac', 'automation/phone/ios/ui']) {
+    const full = new URL(dir, repoRoot);
+    for (const f of fs.readdirSync(full).filter(x => x.endsWith('.swift'))) {
+      const src = fs.readFileSync(new URL(`${dir}/${f}`, repoRoot), 'utf8');
+      assert.ok(!src.includes('DisclosureGroup'), `${dir}/${f} must not use SwiftUI DisclosureGroup`);
+      assert.ok(!/[▸▾▶▼►◄]/.test(src), `${dir}/${f} must not contain raw Unicode disclosure triangles`);
+    }
+  }
 });
 

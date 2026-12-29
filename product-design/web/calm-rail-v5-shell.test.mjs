@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { renderRichOutcomeHtml, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { devicesPageHtml, taskOutcomeWorkspaceHtml, resolveHiveTarget } from './panels.js';
-import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, firstUnreadTaskId, renderUnreadStepperHtml, isSubagentBackedWorking, waitingBlockerLabel, isTaskInProgress, isTaskNotStarted, countTaskFilterBuckets, sortDoneTasks, groupFollowUpThreads } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, renderContextMenuHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, firstUnreadTaskId, renderUnreadStepperHtml, isSubagentBackedWorking, waitingBlockerLabel, isTaskInProgress, isTaskNotStarted, countTaskFilterBuckets, sortDoneTasks, groupFollowUpThreads } from './calm-rail-v5.js';
 import { buildProjectFileTree, isNonRepoArtifactPath, createRightPanelController, extractSessionMentionedFiles } from './calm-rail-v5-right-panel.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -193,22 +193,18 @@ test('Right panel fullscreen, drag-resize, video/audio playback, Changes tab, in
   const audHtml = renderRightPanelHtml({ open: true, tab: 'files', fileState: { path: '/tmp/clip.mp3', data: { path: '/tmp/clip.mp3', name: 'clip.mp3', kind: 'audio', raw_url: '/api/file-preview?path=%2Ftmp%2Fclip.mp3&raw=1' } }, esc });
   assert.ok(audHtml.includes('<audio class="v5-rp-audio"') && audHtml.includes('preload="auto"'));
 
-  // 4. In-file find & line quote + Mentioned in session
+  // 4. In-file find & line quote + Project files with git change badges (no Mentioned/Artifacts section)
   assert.deepEqual(extractSessionMentionedFiles([{ outcome: 'Check README.md and src/app.js' }]).map(f => f.name), ['README.md', 'app.js']);
   const codeHtml = renderRightPanelHtml({ open: true, tab: 'files', fileFindOpen: true, fileFindQuery: 'needle', fileState: { path: '/repo/a.js', data: { path: '/repo/a.js', name: 'a.js', kind: 'code', content: 'alpha\nneedle here\nomega' } }, esc });
   assert.ok(codeHtml.includes('id="v5-file-find-inp"') && codeHtml.includes('1 line') && codeHtml.includes('is-match') && codeHtml.includes('data-v5-quote-line="2"'));
-  const mentHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'hive', mentionedFiles: [{ path: 'README.md', relPath: 'README.md', name: 'README.md', size: 0 }], projectFiles: [], esc });
-  assert.ok(mentHtml.includes('Mentioned in session') && mentHtml.includes('README.md'));
+  const filesGitHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'hive', mentionedFiles: [{ path: 'README.md', relPath: 'README.md', name: 'README.md', size: 0 }], projectFiles: [{ path: 'src/app.js', relPath: 'src/app.js', name: 'app.js', gitStatus: 'modified', added: 3, removed: 1 }], esc });
+  assert.ok(!filesGitHtml.includes('Mentioned in session') && !filesGitHtml.includes('Artifacts') && filesGitHtml.includes('Changed since last commit') && filesGitHtml.includes('+3') && filesGitHtml.includes('-1'));
 
-  // 5. Minimal Changes tab list + diff + line quote
-  rp.setOpen(true, 'changes');
-  await new Promise(r => setTimeout(r, 0));
-  const chListHtml = renderRightPanelHtml({ ...rp.getRenderProps(), esc });
-  assert.ok(chListHtml.includes('Changes (main)') && chListHtml.includes('app.js') && chListHtml.includes('+1') && chListHtml.includes('-1'));
-  await rp.handleClick({ target: { closest: sel => sel.includes('data-v5-change-file') ? { dataset: { v5ChangeFile: 'src/app.js', v5ChangeGit: '1' } } : null } });
+  // 5. Full-file inline diff via openDiffTab + line quote (no separate Review Changes tab)
+  rp.openDiffTab('src/app.js', { project: 'hive', inlineDiff: '@@ -1,1 +1,2 @@\n-old line\n+new line\n' });
   await new Promise(r => setTimeout(r, 0));
   const chDiffHtml = renderRightPanelHtml({ ...rp.getRenderProps(), esc });
-  assert.ok(chDiffHtml.includes('v5-diff-add') && chDiffHtml.includes('v5-diff-del') && chDiffHtml.includes('new line'));
+  assert.ok(chDiffHtml.includes('v5-diff-add') && chDiffHtml.includes('v5-diff-del') && chDiffHtml.includes('new line') && !chDiffHtml.includes('Review Changes'));
   await rp.handleClick({ target: { closest: sel => sel.includes('data-v5-quote-path') ? { dataset: { v5QuotePath: 'src/app.js', v5QuoteLine: '1', v5QuoteText: 'new line' } } : null } });
   assert.ok(quotes.some(q => q.includes('`src/app.js:1` new line')));
 
@@ -908,7 +904,10 @@ test('Unified Done, single Send composer, full-canvas detail, threads, right sid
   };
   const h1Unread = renderCalmRailShellHtml({ state: st1Unread, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'done' }, projects: deriveProjects(st1Unread), views: [], market: [], esc });
   assert.ok(!h1Unread.includes('data-v5-mark-all-read="1"'), 'Mark all read must stay hidden when fewer than 2 unread items exist');
-  assert.ok(h1Unread.includes('data-v5-task-menu="601"') && h1Unread.includes('data-v5-task-menu="602"') && h1Unread.includes('data-v5-toggle-read="601"') && h1Unread.includes('>Mark read<') && h1Unread.includes('>Mark unread<') && !h1Unread.includes('data-v5-atfilt="unread"'), 'Done rows expose explicit Mark read/Mark unread hover toggle + ••• menu');
+  assert.ok(!h1Unread.includes('data-v5-task-menu=') && !h1Unread.includes('data-v5-toggle-read=') && !h1Unread.includes('v5-row-hover-acts') && !h1Unread.includes('data-v5-atfilt="unread"'), 'Done rows omit inline hover buttons and ••• menu (right-click context menu only)');
+  const ctxRead = renderContextMenuHtml({ x: 10, y: 10, kind: 'task', taskId: 601, unread: true });
+  const ctxUnread = renderContextMenuHtml({ x: 10, y: 10, kind: 'task', taskId: 602, unread: false });
+  assert.ok(ctxRead.includes('Open task') && ctxRead.includes('Mark as read') && ctxRead.includes('Copy title') && ctxUnread.includes('Mark as unread'));
 
   // 3. Direct 1-hop Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
   const tV3 = { id: 700, agent_id: 10, project: 'hive', title: 'Ship v3', status: 'done', mode: 'checklist', thread_root_id: 700, updated: now - 4000, reviewed_at: now - 3000 };
@@ -1056,9 +1055,8 @@ test('v2 Files fixes: cross-project file tab isolation, exclude non-repo scratch
   assert.equal(mentioned[0].name, '912-preview.mp4');
   assert.equal(mentioned[1].name, 'demo-v3.5.mp4', 'newest subagent deliverable must sort ahead of older v3.4');
   assert.ok(mentioned.findIndex(f => f.name === 'demo-v3.5.mp4') < mentioned.findIndex(f => f.name === 'demo-v3.4.mp4'));
-  const filesPaneHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'demo', projectFiles: mixedFiles, mentionedFiles: mentioned, esc });
-  assert.ok(filesPaneHtml.includes('Mentioned in session') && filesPaneHtml.includes('demo-v3.5.mp4') && filesPaneHtml.includes('packages/core/src'));
-  assert.equal((filesPaneHtml.match(/data-v5-open-file="\/api\/files\/912-preview\.mp4"/g) || []).length, 1, '912-preview.mp4 must appear once, never duplicated between Mentioned and Project files');
+  const filesPaneHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'demo', projectFiles: [...mixedFiles, { path: '/repo/src/changed.js', rel_path: 'src/changed.js', git_status: 'modified', added: 4, removed: 2 }], mentionedFiles: mentioned, esc });
+  assert.ok(!filesPaneHtml.includes('Mentioned in session') && !filesPaneHtml.includes('Artifacts') && filesPaneHtml.includes('packages/core/src') && filesPaneHtml.includes('Changed since last commit') && filesPaneHtml.includes('+4') && filesPaneHtml.includes('-2'));
   assert.ok(!filesPaneHtml.includes('data-v5-dir-toggle="var"'), 'var/lib/hive 7-level pyramid must never appear in Project files');
 
   // Fix 1: Switching projects clears/scopes open file tab so Project A file breadcrumb never leaks into Project B
@@ -1099,11 +1097,19 @@ test('v2 Files fixes: cross-project file tab isolation, exclude non-repo scratch
     ctl.openFile('/var/lib/hive/work/4407/demo-v3.4.mp4');
     await new Promise(r => setTimeout(r, 0));
     assert.ok(htmlNow.includes('demo-v3.4.mp4') && ctl.getRightPanelTabs().some(t => t.kind === 'file' && t.title === 'demo-v3.4.mp4'));
+    ctl.openSubagent('sub-a1');
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(ctl.getRightPanelTabs().some(t => t.kind === 'subagent' && t.subId === 'sub-a1'));
     ctl.openProject('proj-b');
     await new Promise(r => setTimeout(r, 0));
-    assert.ok(!ctl.getRightPanelTabs().some(t => t.kind === 'file'), 'switching to proj-b must not inherit proj-a open file tab');
-    assert.ok(!htmlNow.includes('demo-v3.4.mp4'), 'proj-a file breadcrumb must NEVER leak into proj-b');
+    assert.ok(!ctl.getRightPanelTabs().some(t => t.kind === 'file' || t.kind === 'subagent'), 'switching to proj-b must not inherit proj-a open file or subagent tabs');
+    assert.ok(!htmlNow.includes('demo-v3.4.mp4') && !htmlNow.includes('sub-a1') && !htmlNow.includes('id="v5-rpanel"'), 'proj-a file/subagent and open state must NEVER leak into proj-b');
     ctl.openProject('proj-a');
-    assert.ok(ctl.getRightPanelTabs().some(t => t.kind === 'file' && t.title === 'demo-v3.4.mp4'), 'returning to proj-a restores its own scoped tabs');
+    assert.ok(ctl.getRightPanelTabs().some(t => t.kind === 'file' && t.title === 'demo-v3.4.mp4') && ctl.getRightPanelTabs().some(t => t.kind === 'subagent' && t.subId === 'sub-a1') && htmlNow.includes('id="v5-rpanel"'), 'returning to proj-a restores its own independent open right sidebar and tabs');
+    // Home page must have ZERO right sidebar and ZERO toggle button
+    ctl.openRoute('home');
+    assert.ok(!htmlNow.includes('id="v5-rpanel"') && !htmlNow.includes('rpanel-open') && !htmlNow.includes('data-v5-rpanel-toggle="1"'), 'Home route must render zero right sidebar and zero toggle button');
+    const homeWithOpenProp = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), views: [], market: [], rightPanel: { open: true, tab: 'files' }, esc });
+    assert.ok(!homeWithOpenProp.includes('id="v5-rpanel"') && !homeWithOpenProp.includes('rpanel-open') && !homeWithOpenProp.includes('data-v5-rpanel-toggle="1"'), 'Home must suppress right sidebar even if rightPanel.open is true');
   } finally { globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.localStorage = origLS; }
 });

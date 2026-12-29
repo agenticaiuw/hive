@@ -869,10 +869,10 @@ struct SubagentHistoryBody: View {
         let isOpen = expandedInstructions.contains(id)
         VStack(alignment: .leading, spacing: 6) {
             Button { if isOpen { expandedInstructions.remove(id) } else { expandedInstructions.insert(id) } } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint)
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                HStack(spacing: 5) {
                     Text("Instructions").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint)
+                        .rotationEffect(.degrees(isOpen ? 180 : 0))
                     Spacer(minLength: 0)
                 }.frame(minHeight: 24).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()

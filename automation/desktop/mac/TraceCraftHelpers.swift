@@ -196,9 +196,9 @@ struct ThinkingGroupView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { open.toggle() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
+                HStack(spacing: 5) {
                     Text(TraceCraftHelpers.formatThoughtSummary(durationMs: durationMs, live: live)).font(Ink.metaFont(.medium).monospacedDigit())
+                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0))
                     Spacer(minLength: 0)
                 }.foregroundStyle(Ink.faint).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor().accessibilityValue(open ? "Expanded" : "Collapsed")

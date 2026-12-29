@@ -401,8 +401,17 @@ export function approvalPrimaryAction(a) {
 export const shouldAutoMarkReadOnLeave = (task, keptUnreadSet) => !!(task && isPanelTaskUnread(task)) && !(keptUnreadSet && keptUnreadSet.has(Number(task.id)));
 
 const diffLangSvg = p => { const c = ({ py: '#3776ab', rs: '#de6b35', swift: '#f05138', ts: '#3178c6', tsx: '#3178c6', js: '#d97706', jsx: '#d97706', mjs: '#d97706', css: '#264de4', html: '#e34f26', go: '#00add8', rb: '#cc342d', svelte: '#ff3e00', sh: '#4ade80', md: '#60a5fa', json: '#7dd3fc' })[(String(p || '').split('/').pop().split('.').pop() || '').toLowerCase()] || 'currentColor'; return `<svg class="diff-f-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="${c}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5z"/><path d="M9.5 1.5V5H13"/></svg>`; };
-const DIFF_CHEV_SVG = `<svg class="diff-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
+const DIFF_CHEV_SVG = `<svg class="diff-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
 const DIFF_PLUMBING_RE = /^(?:diff --git |index |--- |\+\+\+ |old mode |new mode |new file mode |deleted file mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to )/;
+const diffSliceCache = new Map();
+let diffSliceSeq = 0;
+function registerDiffSlice(rawSlice) {
+  const k = `ds:${++diffSliceSeq}`;
+  diffSliceCache.set(k, rawSlice);
+  if (diffSliceCache.size > 200) diffSliceCache.delete(diffSliceCache.keys().next().value);
+  return k;
+}
+export const lookupDiffSlice = key => diffSliceCache.get(String(key || '')) || '';
 export function renderDiffOutcomeHtml(raw, esc, { iconFn } = {}) {
   const txt = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').replace(/\n$/, ''); if (!txt.trim()) return '';
   const files = []; let cur = { path: 'Changes', fb: '', lines: [] }, tAdd = 0, tDel = 0;
@@ -413,17 +422,18 @@ export function renderDiffOutcomeHtml(raw, esc, { iconFn } = {}) {
     cur.lines.push(line);
   } push();
   const parsed = files.map(f => {
-    let add = 0, del = 0, seen = false, rows = '';
+    let add = 0, del = 0, seen = false;
     for (const l of f.lines) {
-      if (l === '@@' || l.startsWith('@@ ')) { if (seen) rows += '<div class="diff-sep" aria-hidden="true"></div>'; seen = true; continue; }
+      if (l === '@@' || l.startsWith('@@ ')) { seen = true; continue; }
       if (!seen && DIFF_PLUMBING_RE.test(l)) continue;
-      const isA = l.startsWith('+') && (seen || !l.startsWith('+++')), isD = l.startsWith('-') && (seen || !l.startsWith('---'));
-      if (isA) add++; else if (isD) del++; rows += `<div class="${isA ? 'diff-add' : (isD ? 'diff-del' : 'diff-ctx')}">${esc(l || ' ')}</div>`;
+      if (l.startsWith('+') && (seen || !l.startsWith('+++'))) add++;
+      else if (l.startsWith('-') && (seen || !l.startsWith('---'))) del++;
     }
-    tAdd += add; tDel += del; return { path: f.path, add, del, rows };
+    tAdd += add; tDel += del;
+    return { path: f.path, add, del, key: registerDiffSlice(f.lines.join('\n')) };
   });
-  const sumBar = `<summary class="diff-sum-bar">${DIFF_CHEV_SVG}<span class="diff-sum-l"><span class="diff-sum-title">Changes</span><span class="diff-sum-files">${parsed.length} ${parsed.length === 1 ? 'file' : 'files'}</span></span><span class="diff-stat${parsed.length === 1 ? ' is-single' : ''}">${tAdd ? `<b class="add">+${tAdd}</b>` : ''}${tDel ? `<b class="del">-${tDel}</b>` : ''}</span></summary>`;
-  return `<details class="diff-wrap">${sumBar}<div class="diff-files">${parsed.map(f => `<div class="diff-file-card"><details class="diff-card" data-outcome-el="diff" data-outcome-label="${esc(f.path)}"><summary class="diff-file-head">${DIFF_CHEV_SVG}<span class="diff-f-ico-wrap">${iconFn ? iconFn(f.path) : diffLangSvg(f.path)}</span>${f.path !== 'Changes' ? `<button type="button" class="diff-path diff-path-btn" data-v5-open-file="${esc(f.path)}" data-v5-open-diff="${esc(f.path)}" data-v5-keep-overlay="1" onclick="event.preventDefault()" title="${esc(`Open ${f.path} inline diff in panel`)}">${esc(f.path)}</button>` : '<span class="diff-path">Changes</span>'}<span class="diff-stat">${f.add ? `<b class="add">+${f.add}</b>` : ''}${f.del ? `<b class="del">-${f.del}</b>` : ''}</span><button type="button" class="el-comment-btn diff-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Quote diff" aria-label="Quote diff">Quote</button></summary><div class="diff-body">${f.rows}</div></details></div>`).join('')}</div></details>`;
+  const sumBar = `<summary class="diff-sum-bar"><span class="diff-sum-l"><span class="diff-sum-title">Changes</span><span class="diff-sum-files">${parsed.length} ${parsed.length === 1 ? 'file' : 'files'}</span>${DIFF_CHEV_SVG}</span><span class="diff-stat">${tAdd ? `<b class="add">+${tAdd}</b>` : ''}${tDel ? `<b class="del">-${tDel}</b>` : ''}</span></summary>`;
+  return `<details class="diff-wrap">${sumBar}<div class="diff-files">${parsed.map(f => `<div class="diff-file-card diff-file-row" data-outcome-el="diff" data-outcome-label="${esc(f.path)}"><span class="diff-f-ico-wrap">${iconFn ? iconFn(f.path) : diffLangSvg(f.path)}</span>${f.path !== 'Changes' ? `<button type="button" class="diff-path diff-path-btn" data-v5-open-file="${esc(f.path)}" data-v5-open-diff="${esc(f.path)}" data-v5-diff-key="${esc(f.key)}" data-v5-keep-overlay="1" title="${esc(`Open ${f.path} inline diff in panel`)}">${esc(f.path)}</button>` : '<span class="diff-path">Changes</span>'}<span class="diff-stat">${f.add ? `<b class="add">+${f.add}</b>` : ''}${f.del ? `<b class="del">-${f.del}</b>` : ''}</span><button type="button" class="el-comment-btn diff-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Quote diff" aria-label="Quote diff">Quote</button></div>`).join('')}</div></details>`;
 }
 
 const OUTCOME_IMG_EXT = /\.(?:png|jpe?g|webp|gif|svg)$/i;
@@ -1146,7 +1156,32 @@ export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSu
   return out;
 }
 
+export function dedupeClarificationText(raw) {
+  const str = String(raw || '').replace(/\r\n/g, '\n');
+  if (!/^clarification selected:/i.test(str.trim())) return raw;
+  const lines = str.split('\n');
+  if (lines.length <= 1) return raw;
+  const norm = s => String(s || '').trim().replace(/^[-•*–—\s]+/, '').trim().toLowerCase();
+  const seen = new Set(), out = [];
+  lines.forEach((line, idx) => {
+    if (idx === 0) {
+      const t = line.trim(), after = t.slice(23).trim();
+      if (after) { const k = norm(after); if (k) seen.add(k); out.push(`Clarification selected: ${after.replace(/^[-•*–—\s]+/, '').trim()}`); }
+      else out.push(t);
+      return;
+    }
+    const t = line.trim();
+    if (!t) { if (out.at(-1) !== '') out.push(''); return; }
+    const k = norm(t);
+    if (k && seen.has(k)) return;
+    if (k) seen.add(k);
+    out.push(line);
+  });
+  return out.join('\n').trimEnd();
+}
+
 export function renderOwnerMessagePartsHtml(text, esc, opts = {}) {
+  text = dedupeClarificationText(text);
   let imgIdx = 0;
   const renderAtt = rawLine => {
     const m = rawLine.match(/^Attachment:\s*(.+)$/);

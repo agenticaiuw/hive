@@ -76,7 +76,7 @@ test('v2 Phase 1: flat 1px-hairline list, minimal header, clean core rail (no Ch
   assert.ok(!rail.includes('Always-On') && !rail.includes('Projects (') && rail.includes('v5-rail-loc'));
   // Standalone Logs tab/button removed from project/session filter bar
   assert.ok(!html.includes('data-v5-atab-sess="logs"') && !html.includes('>Logs<'), 'standalone Logs button must be removed from project/session filter bar');
-  assert.ok(html.includes('data-v5-task-menu="1"') && html.includes('data-v5-toggle-read="1"') && html.includes('>Mark read<'), 'Done row exposes explicit Mark read/Mark unread hover toggle + ••• menu');
+  assert.ok(!html.includes('data-v5-task-menu=') && !html.includes('data-v5-toggle-read=') && !html.includes('v5-row-hover-acts'), 'Done row omits hover buttons and ••• menu (right-click context menu only)');
 
   const webDir = import.meta.dirname;
   assert.ok(!fs.existsSync(path.join(webDir, 'calm-rail-v5-modes.js')) && !fs.existsSync(path.join(webDir, 'calm-rail-v5-lenses.js')), 'unrequested modes.js and lenses.js files must be deleted');
@@ -135,7 +135,7 @@ test('v2 Wave-2: Antigravity single empty New Tab launcher, in-place conversion,
     await new Promise(r => setTimeout(r, 0));
     ctl.openRightPanel();
     assert.deepEqual(ctl.getRightPanelTabs().map(t => t.kind), ['empty'], 'right panel opens with ONE single empty New Tab');
-    assert.ok(getHtml().includes('Open File') && getHtml().includes('Terminal') && getHtml().includes('Browser') && getHtml().includes('Review Changes') && !getHtml().includes('data-v5-launcher-act="subagents"') && getHtml().includes('>Subagents<') && getHtml().includes('Helper'));
+    assert.ok(getHtml().includes('Open File') && getHtml().includes('Terminal') && getHtml().includes('Browser') && !getHtml().includes('Review Changes') && !getHtml().includes('data-v5-launcher-act="subagents"') && getHtml().includes('>Subagents<') && getHtml().includes('Helper'));
     // Clicking Active Subagent converts empty tab in-place to subagent:sub-9
     await clickAttr({ v5LauncherSub: 'sub-9', v5LauncherTab: 'empty:1' });
     await new Promise(r => setTimeout(r, 0));
@@ -390,14 +390,13 @@ test('Server contract alignment: typed string prompt IDs (req:/log:/task:/ext:),
         if (url.startsWith('/api/prompts/req%3A42/trace')) return { prompt_id: 'req:42', thinking: [{ at: now - 59000, text: 'Deep reasoning', duration_ms: 4800 }], steps: [], subagents: [] };
         if (url === '/api/projects/hive/files') return {
           ok: true, slug: 'hive', base_dir: '/Users/you/hive',
-          files: [{ path: 'README.md', name: 'README.md', size: 120 }],
+          files: [{ path: 'README.md', name: 'README.md', size: 120, git_status: 'modified', added: 5, removed: 2 }, { path: 'src/index.js', name: 'index.js', size: 320 }],
           artifacts: [
-            { id: 0, name: 'zhuyinwen-demo-v3.7.mp4', path: '/api/files/zhuyinwen-demo-v3.7.mp4', url: '/api/files/zhuyinwen-demo-v3.7.mp4', ext: 'mp4', kind: 'video', size: 2048, modified: now, task_id: 1, task_title: 'Render demo', source: 'disk' },
-            { id: 12, name: 'old-notes.md', path: '/api/files/12', url: '/api/files/12', ext: 'md', kind: 'doc', size: 512, modified: now - 10000, task_id: 1, task_title: 'Render demo', source: 'db' },
+            { id: 0, name: 'demo-v3.7.mp4', path: '/api/files/demo-v3.7.mp4', url: '/api/files/demo-v3.7.mp4', ext: 'mp4', kind: 'video', size: 2048, modified: now, task_id: 1, task_title: 'Render demo', source: 'disk' },
           ],
         };
         if (url === '/api/projects/other/files') return { ok: true, slug: 'other', base_dir: '/Users/you/other', files: [{ path: 'other.rs', name: 'other.rs' }], artifacts: [] };
-        if (url.startsWith('/api/file-preview')) return { path: '/api/files/zhuyinwen-demo-v3.7.mp4', name: 'zhuyinwen-demo-v3.7.mp4', kind: 'video', size: 2048, raw_url: '/api/files/zhuyinwen-demo-v3.7.mp4' };
+        if (url.startsWith('/api/file-preview')) return { path: 'README.md', name: 'README.md', kind: 'markdown', content: '# Hi\n', size: 5 };
         return { ok: true, log: [], subagents: [] };
       },
       esc, byId: () => byId, getState: () => st,
@@ -405,7 +404,7 @@ test('Server contract alignment: typed string prompt IDs (req:/log:/task:/ext:),
     });
     ctl.openProject('hive');
     await new Promise(r => setTimeout(r, 15));
-    assert.ok(getHtml().includes('data-v5-prompt-id="req:42"') && getHtml().includes('data-v5-prompt-id="log:105"') && getHtml().includes('Thought for 5s') && getHtml().includes('Thought for 2s'));
+    assert.ok(getHtml().includes('data-v5-prompt-id="req:42"') && getHtml().includes('data-v5-prompt-id="log:105"') && getHtml().includes('Thought for 5s') && getHtml().includes('Thought for 2s') && !getHtml().includes('v5-tl-who') && !getHtml().includes('>You<'));
     await clickAttr({ v5TraceToggle: 'req:42' });
     await new Promise(r => setTimeout(r, 15));
     assert.ok(apiUrls.some(u => u.startsWith('/api/prompts/req%3A42/trace')) && getHtml().includes('Deep reasoning') && getHtml().includes('Thought for 5s'));
@@ -413,15 +412,13 @@ test('Server contract alignment: typed string prompt IDs (req:/log:/task:/ext:),
     ctl.openRightPanel('files');
     await new Promise(r => setTimeout(r, 15));
     const h = getHtml();
-    assert.ok(h.includes('zhuyinwen-demo-v3.7.mp4') && h.includes('data-v5-open-file="/api/files/zhuyinwen-demo-v3.7.mp4"') && h.includes('old-notes.md') && h.includes('data-v5-open-file="/api/files/12"'));
-    assert.ok(h.indexOf('zhuyinwen-demo-v3.7.mp4') < h.indexOf('old-notes.md'), 'artifacts must sort newest-first');
-    assert.ok(!h.includes('/var/lib/hive/files/zhuyinwen-demo-v3.7.mp4'), 'disk /api/files artifact must dedup raw /var/lib/hive mention by basename');
-    await clickAttr({ v5OpenFile: '/api/files/zhuyinwen-demo-v3.7.mp4' });
+    assert.ok(h.includes('Changed since last commit') && h.includes('README.md') && h.includes('+5') && h.includes('-2') && !h.includes('demo-v3.7.mp4') && !h.includes('Artifacts'));
+    await clickAttr({ v5OpenFile: 'README.md' });
     await new Promise(r => setTimeout(r, 15));
-    assert.ok(apiUrls.some(u => u.includes('/api/file-preview') && u.includes(encodeURIComponent('/api/files/zhuyinwen-demo-v3.7.mp4'))));
+    assert.ok(apiUrls.some(u => u.includes('/api/file-preview') && u.includes('working_tree=1') && u.includes('README.md')));
     ctl.openProject('other'); ctl.openRightPanel('files');
     await new Promise(r => setTimeout(r, 15));
-    assert.ok(getHtml().includes('other.rs') && !getHtml().includes('zhuyinwen-demo-v3.7.mp4'), 'switching projects must clear previous project artifacts');
+    assert.ok(getHtml().includes('other.rs') && !getHtml().includes('README.md'), 'switching projects must clear previous project files');
   });
 });
 
@@ -599,7 +596,7 @@ test('Right Side Panel New Tab combines Subagents section (working only + View m
     ctl.openRightPanel();
     const h = getHtml();
     const launchList = h.slice(h.indexOf('class="v5-rp-launch-list"'), h.indexOf('class="v5-rp-sec-hd"'));
-    assert.ok(launchList.includes('Open File') && launchList.includes('Terminal') && launchList.includes('Browser') && launchList.includes('Review Changes') && !launchList.includes('Subagents'), 'top launcher list must not repeat Subagents row');
+    assert.ok(launchList.includes('Open File') && launchList.includes('Terminal') && launchList.includes('Browser') && !launchList.includes('Review Changes') && !launchList.includes('Subagents'), 'top launcher list must omit Review Changes and not repeat Subagents row');
     const secIdx = h.indexOf('class="v5-rp-sec-hd"'), subSec = h.slice(secIdx, h.indexOf('</aside>', secIdx));
     assert.ok(subSec.includes('>Subagents<') && subSec.includes('>1<') && subSec.includes('Active Auditor') && !subSec.includes('Finished Helper') && !subSec.includes('Paused Helper'));
     assert.ok(subSec.includes('data-v5-rp-launch="subagents"') && subSec.includes('View more (2)'));
@@ -658,7 +655,7 @@ test('Web fixes: step diff stats & click-to-diff, SVG language logos, clamped Le
       api: async url => {
         apiUrls.push(url);
         if (url === '/api/projects/hive/timeline') return { project: 'hive', has_more: false, next_before_at: 0, prompts: [{ id: 'p-1', at: now - 1000, who: 'owner', text: 'Owner priority prompt', tasks: [{ id: 101, title: 'First task', status: 'waiting_on' }], replies: [{ id: 'rep-1', at: now - 500, text: longReply }, { id: 'rep-2', at: now - 200, text: 'Short ok.' }], trace_summary: { steps: 1, has_trace: true } }] };
-        if (url.startsWith('/api/prompts/p-1/trace')) return { steps: [{ id: 's-edit', tool: 'edit', path: 'src/app.py', diff: '@@ -1,2 +1,3 @@\n-old()\n+new()\n+more()' }] };
+        if (url.startsWith('/api/prompts/p-1/trace')) return { steps: [{ id: 's-edit', tool: 'edit', path: 'src/app.py', diff: '@@ -1,2 +1,3 @@\n-old()\n+new()\n+more()' }, { id: 's-cmd', tool: 'shell', label: 'npm test', status: 'done', output: '8 passed' }] };
         if (url.startsWith('/api/projects/hive/file?') && url.includes('diff=1')) throw new Error('404');
         if (url.startsWith('/api/projects/hive/diff?')) return { diff: '@@ -5 +5 @@\n-a\n+b' };
         if (url.startsWith('/api/file-preview?')) return { path: 'src/app.py', name: 'app.py', kind: 'code', content: 'new()\nmore()\nprint("ok")\n', size: 26 };
@@ -672,22 +669,24 @@ test('Web fixes: step diff stats & click-to-diff, SVG language logos, clamped Le
     await new Promise(r => setTimeout(r, 15));
     // Pure task-centric Prompt Timeline: zero Lead prose replies rendered even if present in payload
     assert.ok(!getHtml().includes('v5-tl-replies') && !getHtml().includes('v5-tl-reply') && !getHtml().includes('Line one summary.') && !getHtml().includes('Short ok.'));
-    // Expand trace & verify inline diff stats + click-to-diff opening unified Cursor-style Inline Diff view
+    // Expand trace & verify inline diff stats, zero completed checkmarks, zero Output button (whole step row toggles output), and unified full-file Cursor-style Inline Diff view
     await clickAttr({ v5TraceToggle: 'p-1' });
     await new Promise(r => setTimeout(r, 15));
     assert.ok(getHtml().includes('v5-diff-stat-add">+2') && getHtml().includes('v5-diff-stat-del">-1') && getHtml().includes('data-v5-open-diff="src/app.py"'));
+    assert.ok(!getHtml().includes('>Output<') && !getHtml().includes('polyline points="20 6 9 17 4 12"') && getHtml().includes('v5-tl-step-hit') && getHtml().includes('data-v5-step-toggle="p-1:s-cmd"'));
+    await clickAttr({ v5StepToggle: 'p-1:s-cmd' });
+    assert.ok(getHtml().includes('8 passed'), 'clicking trace step row itself must toggle its output');
     await clickAttr({ v5OpenDiff: 'src/app.py', v5OpenFile: 'src/app.py', v5DiffStep: 'p-1:s-edit' });
     await new Promise(r => setTimeout(r, 15));
-    assert.ok(getHtml().includes('data-v5-file-view="file"') && getHtml().includes('data-v5-file-view="changes"') && getHtml().includes('v5-udiff-lines') && getHtml().includes('v5-diff-add') && getHtml().includes('class="v5-udiff-sig" aria-hidden="true">+</span>') && getHtml().includes('v5-tok-fn">new</span>') && getHtml().includes('v5-tok-str'));
-    await clickAttr({ v5FileView: 'changes' });
-    assert.ok(getHtml().includes('v5-code-line') && getHtml().includes('v5-diff-add') && getHtml().includes('v5-tok-fn'));
-    await clickAttr({ v5FileView: 'file' });
-    assert.ok(getHtml().includes('v5-code-line') && getHtml().includes('v5-tok-fn') && getHtml().includes('v5-tok-str'));
-    // Done row explicit Mark read / Mark unread toggle + single-line New Tab Subagents + single empty tab reuse
+    assert.ok(!getHtml().includes('data-v5-file-view=') && getHtml().includes('v5-udiff-lines') && getHtml().includes('v5-diff-add') && getHtml().includes('class="v5-udiff-sig" aria-hidden="true">+</span>') && getHtml().includes('v5-tok-fn">new</span>') && getHtml().includes('v5-tok-str'));
+    // Done row uses right-click context menu ONLY (no inline Mark read button or ••• menu)
     await clickAttr({ v5Atfilt: 'done' });
-    assert.ok(getHtml().includes('data-v5-toggle-read="103"') && getHtml().includes('>Mark read<'));
-    await clickAttr({ v5ToggleRead: '103' });
-    assert.ok(getHtml().includes('>Mark unread<') && st.tasks.find(t => t.id === 103).reviewed_at > 0);
+    assert.ok(!getHtml().includes('data-v5-toggle-read=') && !getHtml().includes('data-v5-task-menu='));
+    const fakeRow = { dataset: { v5TaskRow: '103', v5TaskDone: '1', v5TaskUnread: '1' }, querySelector: () => ({ getAttribute: () => 'Done task' }) };
+    for (const cb of listeners.get('contextmenu') || []) cb({ preventDefault() {}, clientX: 20, clientY: 20, target: { closest: sel => (sel.includes('[data-v5-task-row]') ? fakeRow : null) } });
+    assert.ok(getHtml().includes('data-v5-ctx-act="toggle-task-read"') && getHtml().includes('Mark as read'));
+    await clickAttr({ v5CtxAct: 'toggle-task-read' });
+    assert.ok(st.tasks.find(t => t.id === 103).reviewed_at > 0);
     await clickAttr({ v5Atfilt: 'prompts' });
     // Clicking right-side chevron / row padding ([data-v5-task-row]) opens Task Detail + .v5-step-file-btn edit opens unified inline Diff with /diff fallback
     await clickAttr({ v5TaskRow: '101' });
@@ -938,16 +937,16 @@ test('Web & Mobile Design Overhaul invariants', async () => {
   const stRows = { now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10 }], tasks: [doneT] };
   const rowShell = renderCalmRailShellHtml({ state: stRows, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTaskFilter: 'done' }, projects: deriveProjects(stRows), views: [], market: [], esc });
   const rowHtml = rowShell.slice(rowShell.indexOf('data-v5-task-row="601"'), rowShell.indexOf('</div>', rowShell.indexOf('data-v5-task-row="601"')));
-  assert.ok(!rowHtml.includes('Took ') && !rowHtml.includes('v5-chev') && rowHtml.includes('v5-row-rest-meta') && rowHtml.includes('v5-row-hover-acts'));
+  assert.ok(!rowHtml.includes('Took ') && !rowHtml.includes('v5-chev') && rowHtml.includes('v5-row-rest-meta') && !rowHtml.includes('v5-row-hover-acts'));
   const tlRowHtml = renderPromptTimelineHtml({ timeline: { prompts: [{ id: 'p-row', at: now - 60_000, who: 'owner', text: 'Check row', tasks: [{ id: 601, title: doneT.title, status: 'done', updated: doneT.updated, unread: true }], trace_summary: { has_trace: false } }] }, allTasks: [doneT], now, esc });
-  assert.ok(!tlRowHtml.includes('Took ') && !tlRowHtml.slice(tlRowHtml.indexOf('data-v5-task-row="601"')).includes('v5-chev'));
-  assert.ok(v5Css.includes('.v5-row-hover-acts { display:none;') && v5Css.includes('-webkit-line-clamp:2') && v5Css.includes('.v5-srow[data-v5-task-done="1"]:hover .v5-row-rest-meta'));
+  assert.ok(!tlRowHtml.includes('Took ') && !tlRowHtml.slice(tlRowHtml.indexOf('data-v5-task-row="601"')).includes('v5-chev') && !tlRowHtml.includes('v5-tl-who'));
+  assert.ok(!v5Css.includes('.v5-row-hover-acts') && v5Css.includes('-webkit-line-clamp:2'));
 
   // 2. Single mobile detail header, touch comment pill hidden, calm metadata (<5s suppressed, no Est/Took cram), inline file links without 999px capsule, aligned title+actions with Listen icon, clean subagent & preference rows, generous timeline spacing
   assert.ok(v5Css.includes('.v5-shell:has(.v5-task-canvas) .v5-mob-bar { display:none; }'));
   assert.ok(appCss.includes('@media (hover:none), (pointer:coarse) { .ev-shot-wrap > .el-comment-btn, .outcome-frame-wrap > .el-comment-btn { display:none !important; } }'));
   assert.ok(appCss.includes('.md-rich a.hive-jump { display:inline; padding:1px 5px; border-radius:4px; border:0;'));
-  assert.ok(v5Css.includes('.v5-tl-list { display:flex; flex-direction:column; gap:36px; }') && v5Css.includes('.v5-tl-step { border-bottom:0; padding:3px 2px; }'));
+  assert.ok(v5Css.includes('.v5-tl-list { display:flex; flex-direction:column; gap:36px; }') && v5Css.includes('.v5-tl-step { border-bottom:0;'));
   assert.equal(formatHonestTiming({ status: 'done', estimated_mins: 21, active_ms: 800 }).activeText, '');
   assert.equal(formatHonestTiming({ status: 'done', estimated_mins: 21, active_ms: 22_000 }).activeText, 'Took 22s');
   const wsDetail = taskOutcomeWorkspaceHtml({

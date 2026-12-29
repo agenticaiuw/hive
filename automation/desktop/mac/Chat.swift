@@ -672,9 +672,9 @@ struct LogInputView: View {
         VStack(alignment: .leading, spacing: 6) {
             Button { open.toggle() } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0))
                     Text(entry.inputLabel ?? "Input").font(inter(13, .medium)); Spacer()
                     Text(open ? "Hide" : "Show").font(inter(12)).foregroundStyle(Ink.faint)
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0))
                 }.foregroundStyle(Ink.muted).frame(minHeight: 28).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).accessibilityValue(open ? "Expanded" : "Collapsed")
             if open {
@@ -697,7 +697,7 @@ struct OwnerInlineMessageView: NSViewRepresentable {
     var taskId: Int = 0
     var onOpenTask: ((Int) -> Void)? = nil
     static func encodedFromLog(_ text: String, taskId: Int = 0) -> String {
-        let parts = text.components(separatedBy: "\n\n")
+        let parts = PromptTimelineItem.dedupeClarificationText(text).components(separatedBy: "\n\n")
         var attachedPaths: [String] = []
         for p in parts where p.hasPrefix("Attachment: ") {
             attachedPaths.append(String(p.dropFirst("Attachment: ".count)).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -982,7 +982,7 @@ struct InfluenceDisclosureView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "slider.horizontal.3").font(.system(size: 10)).foregroundStyle(Ink.honey)
                         Text("Adjusted by \(list.count) \(list.count == 1 ? "rule/memory" : "rules & memories")").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
-                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(open ? 90 : 0))
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(open ? 180 : 0))
                     }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain())
                 if open {
@@ -1000,7 +1000,7 @@ struct InfluenceDisclosureView: View {
                                     } label: {
                                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                                             Text(info.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(expanded ? nil : 2).multilineTextAlignment(.leading)
-                                            Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(expanded ? 90 : 0))
+                                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(expanded ? 180 : 0))
                                         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                     }.buttonStyle(HandPlain())
                                     if expanded {
@@ -1068,9 +1068,6 @@ struct StepsView: View {
     @ViewBuilder private func stepRow(_ step: ChatEntry, expandable: Bool, expanded: Bool, toggle: @escaping () -> Void) -> some View {
         let fp = TraceCraftHelpers.stepFilePath(for: step)
         HStack(spacing: 6) {
-            if expandable {
-                Button(action: toggle) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(expanded ? 90 : 0)).foregroundStyle(Ink.faint).frame(width: 14, height: 18).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor()
-            }
             if let fp {
                 Button { openFile(fp) } label: { HStack(spacing: 5) { FileTypeIcon(path: fp, size: 12); Text(step.text).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1) }.contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Open \(fp)")
             } else {
@@ -1082,6 +1079,9 @@ struct StepsView: View {
             if step.stepRemoved > 0 { Text("-\(step.stepRemoved)").font(mono(11)).foregroundStyle(Ink.alert) }
             if !step.stepBadge.isEmpty { let err = step.stepBadge == "failed" || step.stepBadge == "error"; Tag(text: step.stepBadge, color: err ? Ink.alert : Ink.honey, fill: err ? Ink.alertBg : Ink.honeyBg).fixedSize() }
             Spacer(minLength: 0)
+            if expandable && fp != nil {
+                Button(action: toggle) { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(expanded ? 180 : 0)).foregroundStyle(Ink.faint).frame(width: 14, height: 18).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor()
+            }
         }
     }
     @ViewBuilder private func stepBody(_ step: ChatEntry) -> some View {
@@ -1109,7 +1109,7 @@ struct StepsView: View {
             if single, let first = list.first { stepRow(first, expandable: hasBody(first), expanded: open) { open.toggle() } }
             else {
                 Button { open.toggle() } label: {
-                    HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0)); Text(TraceCraftHelpers.summarizeStepGroup(list)).font(inter(12.5, .medium)); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
+                    HStack(spacing: 5) { Text(TraceCraftHelpers.summarizeStepGroup(list)).font(inter(12.5, .medium)); Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0)); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor()
             }
             if open {

@@ -778,6 +778,45 @@ fn before_after_screenshot_verifier_blocks_prose_only_after_only_and_duplicate_u
     assert!(verifiers::check_task_outcome_alignment_with_policy(meta_title, meta_title, "Implemented check_before_after_screenshots and wired it into end_tasks completion gates with regression tests.", "", rs_diff, true).is_none());
 }
 
+#[test]
+fn repo_rules_json_blocks_disclosure_group_and_triangle_markers() {
+    let root = mk_git_temp("disclosure-rule");
+    let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("rules.json");
+    std::fs::copy(&repo_rules, root.join("rules.json")).unwrap();
+    for rel in [
+        "automation/desktop/mac/View.swift",
+        "automation/phone/ios/ui/App.swift",
+        "product-design/web/panel.js",
+        "product-design/app/src/Panel.svelte",
+    ] {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "// base\n").unwrap();
+    }
+    git_cmd(&root, &["add", "."]);
+    git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+    std::fs::write(root.join("automation/desktop/mac/View.swift"), format!("{}(\"More\") {{}}\n", concat!("Disclosure", "Group"))).unwrap();
+    std::fs::write(root.join("automation/phone/ios/ui/App.swift"), format!("{}(\"Details\") {{}}\n", concat!("Disclosure", "Group"))).unwrap();
+    std::fs::write(root.join("product-design/web/panel.js"), "const icon = '\u{25BE}';\n").unwrap();
+    std::fs::write(root.join("product-design/app/src/Panel.svelte"), "<span>\u{25BC}</span>\n").unwrap();
+
+    let hits: Vec<String> = verifiers::check_repo_rules_json(&root, "HEAD")
+        .into_iter()
+        .filter(|v| v.rule_id == "hive.no-primitive-disclosure-triangles")
+        .map(|v| v.file)
+        .collect();
+    for rel in [
+        "automation/desktop/mac/View.swift",
+        "automation/phone/ios/ui/App.swift",
+        "product-design/web/panel.js",
+        "product-design/app/src/Panel.svelte",
+    ] {
+        assert!(hits.iter().any(|f| f == rel), "expected disclosure-triangle violation for {rel}, got {hits:?}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]

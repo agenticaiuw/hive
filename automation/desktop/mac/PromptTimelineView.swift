@@ -119,7 +119,31 @@ struct PromptTimelineItem: Identifiable, Equatable {
     private static let imgTagRe = try? NSRegularExpression(pattern: #"^\[Image\s+\d+:[^\]]*\]$"#, options: [.caseInsensitive])
     private static let fileTagRe = try? NSRegularExpression(pattern: #"^\[File:\s*[^\]]+\]$"#, options: [.caseInsensitive])
 
+    static func dedupeClarificationText(_ raw: String) -> String {
+        let normRaw = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        guard normRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("clarification selected:") else { return raw }
+        let lines = normRaw.components(separatedBy: "\n")
+        guard lines.count > 1 else { return raw }
+        let norm: (String) -> String = { $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "-•*–— ")).lowercased() }
+        var seen: Set<String> = [], out: [String] = []
+        for (i, line) in lines.enumerated() {
+            if i == 0 {
+                let first = line.trimmingCharacters(in: .whitespaces), after = String(first.dropFirst(23)).trimmingCharacters(in: .whitespaces)
+                if !after.isEmpty { let k = norm(after); if !k.isEmpty { seen.insert(k) }; out.append("Clarification selected: \(after.trimmingCharacters(in: CharacterSet(charactersIn: "-•*–— ")))") }
+                else { out.append(first) }
+                continue
+            }
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty { if out.last?.isEmpty == false { out.append("") }; continue }
+            let k = norm(t); if !k.isEmpty && !seen.insert(k).inserted { continue }
+            out.append(line)
+        }
+        while out.last?.isEmpty == true { out.removeLast() }
+        return out.joined(separator: "\n")
+    }
+
     static func ownerInlineRaw(text: String, attachments: [PromptTimelineAttachment] = [], followupTaskId: Int = 0, followupTitle: String = "") -> String {
+        let text = dedupeClarificationText(text)
         var blocks: [String] = []
         var quoteBuf: [String] = []
         var proseBuf: [String] = []
@@ -204,6 +228,7 @@ struct PromptTimelineItem: Identifiable, Equatable {
     }
 
     static func cleanContent(_ raw: String, existingAttachments: [PromptTimelineAttachment] = [], extractFollowup: Bool = true) -> (text: String, attachments: [PromptTimelineAttachment], followupTitle: String) {
+        let raw = dedupeClarificationText(raw)
         var atts: [PromptTimelineAttachment] = [], seen: Set<String> = []
         func addAtt(_ rawPath: String, nameHint: String = "") {
             let np = PromptTimelineAttachment.normalizePath(rawPath); guard !np.isEmpty else { return }
@@ -447,6 +472,7 @@ struct PromptTimelineView: View {
     let onOpenTask: (Int) -> Void; let onOpenProject: (String) -> Void; let onOpenAgentTask: (Int) -> Void
     @State private var expandedTraces: Set<String> = []; @State private var expandedThinking: Set<String> = []
     @State private var expandedGroups: Set<String> = []; @State private var expandedStepOutputs: Set<String> = []
+    @State private var hoveredStepKey: String? = nil
     private var scopeKey: String { PromptTimelineStore.scopeKey(projectSlug: projectSlug, taskId: taskId) }
     private var localBaseDir: String? { projectSlug.isEmpty ? nil : s.resolvedProjectBaseDir(slug: projectSlug) }
     private func relTime(_ ms: Int64) -> String { guard ms > 0 else { return "" }; let a = IdeStore.ago(s.now, ms); return (a.isEmpty || a == "now" || a.hasSuffix("ago") || a.contains(" ")) ? a : "\(a) ago" }
@@ -546,14 +572,12 @@ struct PromptTimelineView: View {
                 if p.at > 0 { Text(relTime(p.at)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
             }
         } else {
-            HStack(spacing: 6) {
-                Text("You").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                Spacer()
-                if p.isOptimistic {
-                    HStack(spacing: 5) { Spinner(); Text("Sending…").font(Ink.metaFont).foregroundStyle(Ink.faint) }
-                } else {
-                    let ts = relTime(p.at)
-                    if !ts.isEmpty { Text(ts).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+            let ts = relTime(p.at)
+            if p.isOptimistic || !ts.isEmpty {
+                HStack(spacing: 6) {
+                    Spacer()
+                    if p.isOptimistic { HStack(spacing: 5) { Spinner(); Text("Sending…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
+                    else if !ts.isEmpty { Text(ts).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
                 }
             }
         }
@@ -638,9 +662,9 @@ struct PromptTimelineView: View {
                         if traceOpen { expandedTraces.remove(p.id) }
                         else { expandedTraces.insert(p.id); s.fetchPromptTrace(promptId: p.id, projectSlug: projectSlug, taskId: taskId, force: isLive) }
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(traceOpen ? 90 : 0))
+                        HStack(spacing: 5) {
                             Text(p.traceSummary.label(isLive: isLive)).font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint)
+                            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(traceOpen ? 180 : 0))
                             Spacer()
                         }.frame(minHeight: 24).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
@@ -651,21 +675,27 @@ struct PromptTimelineView: View {
     }
 
     @ViewBuilder private func traceStepRow(_ st: PromptTraceStep, promptId: String, indented: Bool = false) -> some View {
-        let openable = !st.filePath.isEmpty, outKey = "\(promptId):\(st.id)", outOpen = expandedStepOutputs.contains(outKey)
+        let openable = !st.filePath.isEmpty, interactive = openable || st.hasOutput
+        let outKey = "\(promptId):\(st.id)", outOpen = expandedStepOutputs.contains(outKey), isHover = hoveredStepKey == outKey && interactive
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                if st.isRunning { Spinner(accent: true) } else { Image(systemName: st.isFailed ? "xmark" : "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(st.isFailed ? Ink.alert : Ink.faint).frame(width: 12) }
-                FileStepLabel(label: st.label, filePath: openable ? st.filePath : "", font: mono(11.5), iconSize: 13, fallbackColor: openable ? Ink.text : Ink.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if st.hasOutput { Button(outOpen ? "Hide" : "Output") { if outOpen { expandedStepOutputs.remove(outKey) } else { expandedStepOutputs.insert(outKey) } }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint) }
-                if st.added > 0 { Text("+\(st.added)").font(mono(11)).foregroundStyle(Ink.good).fixedSize() }
-                if st.removed > 0 { Text("-\(st.removed)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
-                if !st.durationText.isEmpty { Text(st.durationText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(st.isRunning ? Ink.honey : Ink.faint).fixedSize() }
-            }.padding(.leading, indented ? 18 : 6).padding(.trailing, 6).frame(minHeight: 28).contentShape(Rectangle())
-                .onTapGesture { if openable { _ = s.openFileTab(path: st.filePath, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, inlineDiff: st.diff.isEmpty ? nil : st.diff, preferDiff: st.kind == "edit") } else if st.hasOutput { if outOpen { expandedStepOutputs.remove(outKey) } else { expandedStepOutputs.insert(outKey) } } }.handCursor()
+            Button {
+                if openable { _ = s.openFileTab(path: st.filePath, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, inlineDiff: st.diff.isEmpty ? nil : st.diff, preferDiff: st.kind == "edit") }
+                else if st.hasOutput { if outOpen { expandedStepOutputs.remove(outKey) } else { expandedStepOutputs.insert(outKey) } }
+            } label: {
+                HStack(spacing: 8) {
+                    if st.isRunning { Spinner(accent: true) }
+                    else if st.isFailed { Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.alert).frame(width: 12) }
+                    FileStepLabel(label: st.label, filePath: openable ? st.filePath : "", font: mono(11.5), iconSize: 13, fallbackColor: openable ? Ink.text : Ink.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if st.added > 0 { Text("+\(st.added)").font(mono(11)).foregroundStyle(Ink.good).fixedSize() }
+                    if st.removed > 0 { Text("-\(st.removed)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
+                    if !st.durationText.isEmpty { Text(st.durationText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(st.isRunning ? Ink.honey : Ink.faint).fixedSize() }
+                }.padding(.leading, indented ? 18 : 6).padding(.trailing, 6).frame(minHeight: 28)
+                    .background(isHover ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).disabled(!interactive).onHover { over in hoveredStepKey = over ? outKey : (hoveredStepKey == outKey ? nil : hoveredStepKey) }
             if outOpen && st.hasOutput {
                 Text(TraceCraftHelpers.renderAnsiTerminalOutput(st.output, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir)).font(mono(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir); return .handled }).padding(.leading, indented ? 28 : 16).padding(.trailing, 8).padding(.bottom, 6)
+                    .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir); return .handled }).padding(.leading, indented ? 24 : 12).padding(.trailing, 8).padding(.bottom, 6)
             }
         }
     }
@@ -684,7 +714,7 @@ struct PromptTimelineView: View {
                     let thinkLabel = TraceCraftHelpers.formatThoughtSummary(durationMs: dur, live: isLive, defaultLabel: "Thinking")
                     VStack(alignment: .leading, spacing: 6) {
                         Button { if open { expandedThinking.remove(p.id) } else { expandedThinking.insert(p.id) } } label: {
-                            HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0)); Text(thinkLabel).font(Ink.metaFont(.medium).monospacedDigit()); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
+                            HStack(spacing: 5) { Text(thinkLabel).font(Ink.metaFont(.medium).monospacedDigit()); Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0)); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
                         }.buttonStyle(HandPlain()).handCursor()
                         if open {
                             Text(trace.thinking.joined(separator: "\n\n")).font(Ink.metaFont).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).padding(.leading, 12)
@@ -701,9 +731,9 @@ struct PromptTimelineView: View {
                                 let gKey = "\(p.id):\(grp.id)", gOpen = expandedGroups.contains(gKey)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Button { if gOpen { expandedGroups.remove(gKey) } else { expandedGroups.insert(gKey) } } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(gOpen ? 90 : 0)).frame(width: 12)
+                                        HStack(spacing: 5) {
                                             Text(grp.summary).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                                            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(gOpen ? 180 : 0))
                                             Spacer()
                                         }.padding(.horizontal, 6).frame(minHeight: 28).contentShape(Rectangle())
                                     }.buttonStyle(HandPlain()).handCursor()

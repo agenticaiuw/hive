@@ -277,7 +277,6 @@ struct CalmRailTaskRowView: View {
     var onToggleRead: (() -> Void)? = nil
     let onOpen: () -> Void
     @State private var hovering = false
-    @State private var actionsOpen = false
 
     static func restingDisplayLabel(right: String, glyph: TaskStatusGlyph) -> String {
         let trimmed = right.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -293,7 +292,6 @@ struct CalmRailTaskRowView: View {
     var body: some View {
         let rowH: CGFloat = isChild ? 36 : 42
         let hPad: CGFloat = isChild ? 10 : 14
-        let showHover: Bool = hovering || actionsOpen
         let restingRight: String = Self.restingDisplayLabel(right: right, glyph: glyph)
         let isRunningText: Bool = !exception && glyph == .running
         let hoverBg: Color = Ink.card
@@ -307,7 +305,7 @@ struct CalmRailTaskRowView: View {
                 Button(action: onToggleThread) {
                     HStack(spacing: 4) {
                         Text("\(followUpCount) \(followUpCount == 1 ? "follow-up" : "follow-ups")").font(Ink.metaFont(.medium).monospacedDigit())
-                        Image(systemName: threadExpanded ? "chevron.down" : "chevron.right").font(.system(size: 9.5, weight: .semibold))
+                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).rotationEffect(.degrees(threadExpanded ? 180 : 0))
                     }.foregroundStyle(Ink.faint).padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor().help(threadExpanded ? "Collapse follow-ups" : "Expand follow-ups")
             }
@@ -320,33 +318,11 @@ struct CalmRailTaskRowView: View {
                             Text(restingRight).font(isRunningText ? Ink.metaFont(.medium) : Ink.metaFont.monospacedDigit()).foregroundStyle(isRunningText ? Ink.honey : Ink.faint)
                         }
                     }.lineLimit(1).fixedSize().frame(minHeight: rowH).contentShape(Rectangle())
-                }.buttonStyle(HandPlain()).handCursor().opacity(showHover ? 0 : 1).allowsHitTesting(!showHover)
+                }.buttonStyle(HandPlain()).handCursor()
             }
         }
         .padding(.horizontal, hPad).frame(minHeight: rowH)
-        .overlay(alignment: .trailing) {
-            if showHover {
-                HStack(spacing: 0) {
-                    LinearGradient(colors: [hoverBg.opacity(0), hoverBg], startPoint: .leading, endPoint: .trailing).frame(width: 24, height: rowH).allowsHitTesting(false)
-                    HStack(spacing: 4) {
-                        if isDone, let onToggleRead {
-                            Button(action: onToggleRead) { Text(isUnread ? "Mark read" : "Mark unread").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 6).frame(height: 24).contentShape(Rectangle()) }
-                                .buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark as read" : "Mark as unread")
-                        }
-                        Button { actionsOpen.toggle() } label: { Image(systemName: "ellipsis").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(actionsOpen ? Ink.text : Ink.muted).frame(width: 30, height: 30).contentShape(Rectangle()) }
-                        .buttonStyle(HandPlain()).handCursor().help("More actions")
-                        .popover(isPresented: $actionsOpen, arrowEdge: .bottom) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                DarkPopoverRow(title: "Open task", icon: "arrow.up.right.square") { actionsOpen = false; onOpen() }
-                                if isDone, let onToggleRead { DarkPopoverRow(title: isUnread ? "Mark as read" : "Mark as unread", icon: isUnread ? "checkmark.circle" : "circle.fill") { actionsOpen = false; onToggleRead() } }
-                                DarkPopoverRow(title: "Copy title", icon: "doc.on.doc") { actionsOpen = false; copyTitle() }
-                            }.padding(6).frame(minWidth: 168).background(Ink.card).preferredColorScheme(.dark)
-                        }
-                    }.padding(.trailing, hPad).frame(height: rowH).background(hoverBg)
-                }
-            }
-        }
-        .background(showHover ? hoverBg : Color.clear, in: RoundedRectangle(cornerRadius: isChild ? 6 : 0))
+        .background(hovering ? hoverBg : Color.clear, in: RoundedRectangle(cornerRadius: isChild ? 6 : 0))
         .onHover { hovering = $0 }
         .help(title)
         .contextMenu {

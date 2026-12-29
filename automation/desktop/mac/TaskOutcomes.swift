@@ -621,7 +621,7 @@ struct DiffOutcomeView: View {
     let diff: String; var onOpenFile: ((String) -> Void)? = nil; var onOpenFileDiff: ((String, String) -> Void)? = nil; var hideSingleFileHeader: Bool = false
     var onQuote: ((String) -> Void)? = nil; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false
     static let defaultChangesExpanded = false
-    @State private var showChanges = DiffOutcomeView.defaultChangesExpanded; @State private var overrides: [Int: Bool] = [:]; @State private var hoveredId: Int? = nil
+    @State private var showChanges = DiffOutcomeView.defaultChangesExpanded; @State private var hoveredId: Int? = nil
 
     static func summaryStats(for sections: [DiffFileSection]) -> (files: Int, added: Int, removed: Int, totalLines: Int) {
         let adds = sections.reduce(0) { $0 + $1.added }, dels = sections.reduce(0) { $0 + $1.removed }
@@ -634,71 +634,57 @@ struct DiffOutcomeView: View {
             onPickElement(WorkspaceElementRef(label: "Diff: \(sec.path)", selector: "diff:\(sec.path)", tag: "diff", text: excerpt, frameHref: "", cropPath: ""))
         } else { onQuote?(excerpt) }
     }
+    private func openFile(_ sec: DiffFileSection) {
+        guard sec.path != "Changes" else { return }
+        if let onOpenFileDiff { onOpenFileDiff(sec.path, sec.rawSlice) }
+        else if let onOpenFile { onOpenFile(sec.path) }
+        else { _ = IdeStore.shared.openFileTab(path: sec.path, inlineDiff: sec.rawSlice.isEmpty ? nil : sec.rawSlice, preferDiff: true) }
+    }
     var body: some View {
         let sections = DiffParser.split(diff), suppressHeader = hideSingleFileHeader && sections.count <= 1
-        let stats = Self.summaryStats(for: sections), defCollapsed = Self.defaultCollapsedIds(for: sections)
+        let stats = Self.summaryStats(for: sections)
         VStack(alignment: .leading, spacing: 8) {
             if !suppressHeader && !sections.isEmpty {
                 Button { showChanges.toggle() } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showChanges ? 90 : 0))
                         Text("Changes").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
                         Text("\(stats.files) \(stats.files == 1 ? "file" : "files")").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(showChanges ? 180 : 0))
                         Spacer()
-                        if stats.files >= 2 || !showChanges {
-                            if stats.added > 0 { Text("+\(stats.added)").font(mono(11.5)).foregroundStyle(Ink.good) }
-                            if stats.removed > 0 { Text("-\(stats.removed)").font(mono(11.5)).foregroundStyle(Ink.alert) }
-                        }
+                        if stats.added > 0 { Text("+\(stats.added)").font(mono(11.5)).foregroundStyle(Ink.good) }
+                        if stats.removed > 0 { Text("-\(stats.removed)").font(mono(11.5)).foregroundStyle(Ink.alert) }
                     }.padding(.horizontal, 2).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor()
             }
             if suppressHeader || showChanges {
-                ForEach(sections) { sec in
-                    let defaultOpen = !defCollapsed.contains(sec.id)
-                    let isClosed = !suppressHeader && !(overrides[sec.id] ?? defaultOpen)
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !suppressHeader {
-                            HStack(spacing: 8) {
-                                Button { if selectMode { commentDiff(sec) } else { overrides[sec.id] = isClosed } } label: {
-                                    Image(systemName: isClosed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 12)
-                                }.buttonStyle(HandPlain()).handCursor()
-                                FileTypeIcon(path: sec.path, size: 13)
-                                if (onOpenFileDiff != nil || onOpenFile != nil), sec.path != "Changes", !selectMode {
-                                    Button { if let onOpenFileDiff { onOpenFileDiff(sec.path, sec.rawSlice) } else { onOpenFile?(sec.path) } } label: {
-                                        Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                                    }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path) diff in right panel")
-                                } else {
+                FlatHairlineList {
+                    ForEach(Array(sections.enumerated()), id: \.element.id) { idx, sec in
+                        if idx > 0 { Hair() }
+                        HStack(spacing: 8) {
+                            Button { if selectMode { commentDiff(sec) } else { openFile(sec) } } label: {
+                                HStack(spacing: 8) {
+                                    FileTypeIcon(path: sec.path, size: 13)
                                     Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                                }
-                                Button { if selectMode { commentDiff(sec) } else { overrides[sec.id] = isClosed } } label: {
-                                    HStack(spacing: 6) {
-                                        Spacer(minLength: 4)
-                                        if sec.added > 0 { Text("+\(sec.added)").font(mono(12)).foregroundStyle(Ink.good) }
-                                        if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(HandPlain()).handCursor()
-                                if (hoveredId == sec.id || selectMode), (onPickElement != nil || onQuote != nil) {
-                                    Button("Quote") { commentDiff(sec) }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).handCursor().help("Quote \(sec.path) diff")
-                                }
-                            }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.hover)
-                            if !isClosed { Hair() }
+                                    Spacer(minLength: 4)
+                                    if sec.added > 0 { Text("+\(sec.added)").font(mono(11.5)).foregroundStyle(Ink.good).fixedSize() }
+                                    if sec.removed > 0 { Text("-\(sec.removed)").font(mono(11.5)).foregroundStyle(Ink.alert).fixedSize() }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path) in right panel")
+                            if (hoveredId == sec.id || selectMode), (onPickElement != nil || onQuote != nil) {
+                                Button("Quote") { commentDiff(sec) }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).handCursor().help("Quote \(sec.path) diff")
+                            }
                         }
-                        if !isClosed {
-                            ScrollView(.horizontal) {
-                                SelectableDiffTextView(lines: sec.lines, onQuote: onQuote ?? { _ in })
-                            }.scrollIndicators(.never)
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .background(hoveredId == sec.id ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                        .onHover { hoveredId = $0 ? sec.id : (hoveredId == sec.id ? nil : hoveredId) }
+                        .contextMenu {
+                            if sec.path != "Changes" { Button("Open \(sec.path)") { openFile(sec) } }
+                            if onPickElement != nil || onQuote != nil { Button("Quote diff") { commentDiff(sec) } }
                         }
-                    }
-                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selectMode && hoveredId == sec.id ? Ink.honey : Ink.line))
-                    .onHover { hoveredId = $0 ? sec.id : (hoveredId == sec.id ? nil : hoveredId) }
-                    .contextMenu {
-                        if onPickElement != nil || onQuote != nil { Button("Quote diff") { commentDiff(sec) } }
-                        if (onOpenFileDiff != nil || onOpenFile != nil), sec.path != "Changes" { Button("Open \(sec.path)") { if let onOpenFileDiff { onOpenFileDiff(sec.path, sec.rawSlice) } else { onOpenFile?(sec.path) } } }
                     }
                 }
             }
-        }.onChange(of: diff) { _, _ in overrides.removeAll() }
+        }
     }
 }
 
@@ -710,9 +696,9 @@ private struct CollapsibleOutcomeSection: View {
         VStack(alignment: .leading, spacing: 8) {
             Button { open.toggle() } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(open ? 90 : 0))
                     Text(summary).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                     Spacer()
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(open ? 180 : 0))
                 }.contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
             if open {
@@ -1344,9 +1330,9 @@ struct TaskOutcomeWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Button { showEarlierRevisions.toggle() } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: showEarlierRevisions ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                             Text("Earlier updates (\(earlierRevs.count))").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                             Spacer()
+                            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(showEarlierRevisions ? 180 : 0))
                         }.contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     if showEarlierRevisions {
@@ -1372,9 +1358,9 @@ struct TaskOutcomeWorkspaceView: View {
             if !fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines) {
                 VStack(alignment: .leading, spacing: 8) {
                     Button { showOriginalQuote.toggle() } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showOriginalQuote ? 90 : 0))
+                        HStack(spacing: 5) {
                             Text("Original instruction").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(showOriginalQuote ? 180 : 0))
                             Spacer()
                         }.contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
@@ -1387,9 +1373,9 @@ struct TaskOutcomeWorkspaceView: View {
     private func outcomeRecalledSection(_ deltaRecalled: [TaskRecalledItem]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button { showRecalled.toggle() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(showRecalled ? 90 : 0))
+                HStack(spacing: 5) {
                     Text("Adapted to \(deltaRecalled.count) preference\(deltaRecalled.count == 1 ? "" : "s")").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(showRecalled ? 180 : 0))
                     Spacer()
                 }.contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
@@ -1430,10 +1416,10 @@ struct TaskOutcomeWorkspaceView: View {
         let distinctSubCount = Set(stepRows.compactMap { $0.sub == nil && $0.step.source == "subagent" ? $0.step.subagentName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : nil }.filter { !$0.isEmpty }).count
         return VStack(alignment: .leading, spacing: 8) {
             Button { showSteps.toggle() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showSteps ? 90 : 0))
+                HStack(spacing: 5) {
                     Text("Activity & logs").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                     Text("\(stepRows.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(showSteps ? 180 : 0))
                     Spacer()
                 }.contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
@@ -1461,8 +1447,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 HStack(alignment: .center, spacing: 8) {
                                     if !stepFile.isEmpty { FileStepLabel(label: label, filePath: stepFile, font: mono(12), iconSize: 13).frame(maxWidth: .infinity, alignment: .leading) }
                                     else {
-                                        if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) }
-                                        else if sub?.isWorking == true { Spinner() }
+                                        if sub?.isWorking == true { Spinner() }
                                         Text(label).font(mono(12)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                     if !subLabel.isEmpty { Text(subLabel).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).frame(maxWidth: 160, alignment: .trailing) }

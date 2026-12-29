@@ -150,18 +150,50 @@ fn resolve_project_root(hive: &Hive, slug: &str) -> (Option<PathBuf>, String) {
 pub(super) fn handle_project_files(hive: &Hive, slug: &str) -> Res {
     let artifacts = list_files_with_disk(hive, slug);
     let (root_opt, base_dir) = resolve_project_root(hive, slug);
-    let Some(root) = root_opt else { return Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "files": [], "artifacts": artifacts })); };
+    let Some(root) = root_opt else { return Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "is_git": false, "branch": "", "changed_count": 0, "files": [], "artifacts": artifacts })); };
     let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let mut entries: Vec<(u8, usize, i64, String, Value)> = walk_project_files(&canon_root, 5, 900, 1500).into_iter().map(|(rel, abs, name, size, modified)| { let ext = file_ext(&name); (u8::from(!matches!(ext.as_str(), "md" | "markdown" | "mdx")), rel.matches('/').count(), modified, rel.clone(), json!({ "path": rel, "abs_path": abs, "name": name, "ext": ext, "size": size, "modified": modified })) }).collect();
+    let git_snap = collect_git_file_changes(&root, &canon_root);
+    let git_by_path: HashMap<&str, &GitChangedFile> = git_snap.files.iter().map(|c| (c.path.as_str(), c)).collect();
+    let changed_count = git_snap.files.len();
+    let make_entry = |rel: String, abs: String, name: String, size: u64, modified: i64| -> (u8, usize, i64, String, Value) {
+        let ext = file_ext(&name);
+        let mut obj = json!({ "path": rel, "abs_path": abs, "name": name, "ext": ext, "size": size, "modified": modified });
+        if let Some(gc) = git_by_path.get(rel.as_str()) {
+            obj["git_status"] = json!(gc.status);
+            obj["added"] = json!(gc.added);
+            obj["removed"] = json!(gc.removed);
+            if gc.untracked { obj["untracked"] = json!(true); }
+        }
+        (u8::from(!matches!(ext.as_str(), "md" | "markdown" | "mdx")), rel.matches('/').count(), modified, rel, obj)
+    };
+    let mut entries: Vec<(u8, usize, i64, String, Value)> = walk_project_files(&canon_root, 5, 900, 1500)
+        .into_iter()
+        .map(|(rel, abs, name, size, modified)| make_entry(rel, abs, name, size, modified))
+        .collect();
+    let walked_paths: HashSet<String> = entries.iter().map(|e| e.3.clone()).collect();
+    for gc in &git_snap.files {
+        if walked_paths.contains(&gc.path) { continue; }
+        let full = canon_root.join(&gc.path);
+        let abs = std::fs::canonicalize(&full).unwrap_or(full.clone()).to_string_lossy().into_owned();
+        let name = Path::new(&gc.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| gc.path.clone());
+        let meta = std::fs::metadata(&full).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+        entries.push(make_entry(gc.path.clone(), abs, name, size, modified));
+    }
     let mut newest_idx: Vec<usize> = (0..entries.len()).collect(); newest_idx.sort_by(|&a, &b| entries[b].2.cmp(&entries[a].2));
     let newest_keep: HashSet<String> = newest_idx.into_iter().take(60).map(|i| entries[i].3.clone()).collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
     let (mut files, mut seen) = (Vec::with_capacity(MAX_PROJECT_FILES), HashSet::new());
-    for e in entries.iter().take(MAX_PROJECT_FILES.saturating_sub(60)).chain(entries.iter().filter(|e| newest_keep.contains(&e.3))).chain(entries.iter()) {
+    for e in entries.iter().filter(|e| git_by_path.contains_key(e.3.as_str()))
+        .chain(entries.iter().take(MAX_PROJECT_FILES.saturating_sub(60)))
+        .chain(entries.iter().filter(|e| newest_keep.contains(&e.3)))
+        .chain(entries.iter())
+    {
         if files.len() >= MAX_PROJECT_FILES { break; }
         if seen.insert(e.3.clone()) { files.push(e.4.clone()); }
     }
-    Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "files": files, "artifacts": artifacts }))
+    Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "is_git": git_snap.is_git, "branch": git_snap.branch, "changed_count": changed_count, "files": files, "artifacts": artifacts }))
 }
 
 fn extract_urls(text: &str, out: &mut Vec<String>) {
@@ -462,6 +494,97 @@ fn synthesize_untracked_diff(root: &Path, canon_root: &Path, rel: &str) -> Resul
     Ok(truncate_diff_utf8(out))
 }
 
+struct GitChangedFile {
+    path: String,
+    status: &'static str,
+    added: u64,
+    removed: u64,
+    untracked: bool,
+}
+
+struct GitChangesSnapshot {
+    is_git: bool,
+    branch: String,
+    has_head: bool,
+    files: Vec<GitChangedFile>,
+    untracked_set: HashSet<String>,
+}
+
+fn count_untracked_text_lines(root: &Path, canon_root: &Path, rel: &str) -> u64 {
+    let Ok(canon) = std::fs::canonicalize(root.join(rel)) else { return 0 };
+    if !canon.starts_with(canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) { return 0; }
+    let Ok(mut f) = std::fs::File::open(&canon) else { return 0 };
+    let mut buf = vec![0u8; 64 * 1024];
+    let Ok(n) = f.read(&mut buf) else { return 0 };
+    buf.truncate(n);
+    if buf.is_empty() || buf.contains(&0) { return 0; }
+    String::from_utf8_lossy(&buf).lines().count() as u64
+}
+
+fn collect_git_file_changes(root: &Path, canon_root: &Path) -> GitChangesSnapshot {
+    if !root.join(".git").exists() {
+        return GitChangesSnapshot { is_git: false, branch: String::new(), has_head: false, files: Vec::new(), untracked_set: HashSet::new() };
+    }
+    let timeout = Duration::from_secs(5);
+    let branch = run_git_with_timeout(root, &["rev-parse", "--abbrev-ref", "HEAD"], timeout).map(|s| s.trim().to_string()).unwrap_or_default();
+    let status_out = run_git_with_timeout(root, &["status", "--porcelain=v1", "-uall"], timeout).unwrap_or_default();
+    let mut numstat: HashMap<String, (u64, u64)> = HashMap::new();
+    let has_head = match run_git_with_timeout(root, &["diff", "--numstat", "HEAD"], timeout) {
+        Ok(out) => { parse_numstat(&out, &mut numstat); true }
+        Err(_) => { for a in [&["diff", "--cached", "--numstat"][..], &["diff", "--numstat"][..]] { if let Ok(o) = run_git_with_timeout(root, a, timeout) { parse_numstat(&o, &mut numstat); } } false }
+    };
+    let (mut files, mut untracked_set) = (Vec::new(), HashSet::new());
+    for line in status_out.lines().filter(|l| l.len() >= 4) {
+        let (xy, raw_path) = (&line[..2], &line[3..]);
+        let rel = unquote_git_path(raw_path.split_once(" -> ").map_or(raw_path, |(_, n)| n));
+        if super::file_preview::is_blocked_fs_path(&rel) { continue; }
+        let untracked = xy == "??";
+        if untracked { untracked_set.insert(rel.clone()); }
+        let status = match xy { "??" => "untracked", s if s.contains('U') || s == "AA" || s == "DD" => "conflicted", s if s.contains('D') => "deleted", s if s.contains('R') => "renamed", s if s.contains('A') => "added", _ => "modified" };
+        let (mut added, removed) = numstat.get(&rel).copied().unwrap_or((0, 0));
+        if untracked && added == 0 && removed == 0 {
+            added = count_untracked_text_lines(root, canon_root, &rel);
+        }
+        files.push(GitChangedFile { path: rel, status, added, removed, untracked });
+    }
+    GitChangesSnapshot { is_git: true, branch, has_head, files, untracked_set }
+}
+
+pub(super) fn working_tree_diff_for_file(base_dir: Option<&Path>, raw_path: &str) -> Option<(String, usize, usize)> {
+    let clean = raw_path.trim();
+    if clean.is_empty() || clean.starts_with("/api/files/") || clean.contains('\0') { return None; }
+    let p = Path::new(clean);
+    let probe = if p.is_absolute() {
+        let mut cur = p;
+        loop { if cur.is_dir() { break Some(cur.to_path_buf()); } cur = cur.parent()?; }
+    } else {
+        base_dir.filter(|d| d.is_dir()).map(Path::to_path_buf)
+    }?;
+    let timeout = Duration::from_secs(5);
+    let root_raw = run_git_with_timeout(&probe, &["rev-parse", "--show-toplevel"], timeout).ok()?;
+    let root = std::fs::canonicalize(root_raw.trim()).unwrap_or_else(|_| PathBuf::from(root_raw.trim()));
+    let rel = if p.is_absolute() {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/")
+    } else {
+        clean.trim_start_matches("./").replace('\\', "/")
+    };
+    if rel.is_empty() || rel.contains("..") || super::file_preview::is_blocked_fs_path(&rel) { return None; }
+    let status = run_git_with_timeout(&root, &["status", "--porcelain=v1", "--", &rel], timeout).unwrap_or_default();
+    let diff = if status.lines().any(|l| l.starts_with("?? ")) {
+        synthesize_untracked_diff(&root, &root, &rel).ok()?
+    } else if let Ok(d) = run_git_with_timeout(&root, &["diff", "HEAD", "--", &rel], timeout) {
+        truncate_diff_utf8(d)
+    } else {
+        let mut combined = run_git_with_timeout(&root, &["diff", "--cached", "--", &rel], timeout).unwrap_or_default();
+        let unstaged = run_git_with_timeout(&root, &["diff", "--", &rel], timeout).unwrap_or_default();
+        if !unstaged.trim().is_empty() { if !combined.is_empty() && !combined.ends_with('\n') { combined.push('\n'); } combined.push_str(&unstaged); }
+        truncate_diff_utf8(combined)
+    };
+    if diff.trim().is_empty() { return None; }
+    let (added, removed) = crate::db::catchup_view::count_unified_diff_lines(&diff);
+    Some((diff, added, removed))
+}
+
 /// `GET /api/projects/:slug/changes`
 pub(super) fn handle_project_changes(hive: &Hive, slug: &str, req: &Req) -> Res {
     let (root_opt, _) = resolve_project_root(hive, slug);
@@ -478,31 +601,15 @@ pub(super) fn handle_project_changes(hive: &Hive, slug: &str, req: &Req) -> Res 
     }
 
     let timeout = Duration::from_secs(5);
-    let branch = run_git_with_timeout(&root, &["rev-parse", "--abbrev-ref", "HEAD"], timeout).map(|s| s.trim().to_string()).unwrap_or_default();
-    let status_out = run_git_with_timeout(&root, &["status", "--porcelain=v1", "-uall"], timeout).unwrap_or_default();
-    let mut numstat: HashMap<String, (u64, u64)> = HashMap::new();
-    let has_head = match run_git_with_timeout(&root, &["diff", "--numstat", "HEAD"], timeout) {
-        Ok(out) => { parse_numstat(&out, &mut numstat); true }
-        Err(_) => { for a in [&["diff", "--cached", "--numstat"][..], &["diff", "--numstat"][..]] { if let Ok(o) = run_git_with_timeout(&root, a, timeout) { parse_numstat(&o, &mut numstat); } } false }
-    };
-    let (mut files, mut untracked_set) = (Vec::new(), HashSet::new());
-    for line in status_out.lines().filter(|l| l.len() >= 4) {
-        let (xy, raw_path) = (&line[..2], &line[3..]);
-        let rel = unquote_git_path(raw_path.split_once(" -> ").map_or(raw_path, |(_, n)| n));
-        if super::file_preview::is_blocked_fs_path(&rel) { continue; }
-        let untracked = xy == "??";
-        if untracked { untracked_set.insert(rel.clone()); }
-        let status = match xy { "??" => "untracked", s if s.contains('U') || s == "AA" || s == "DD" => "conflicted", s if s.contains('D') => "deleted", s if s.contains('R') => "renamed", s if s.contains('A') => "added", _ => "modified" };
-        let (added, removed) = numstat.get(&rel).copied().unwrap_or((0, 0));
-        files.push(json!({ "path": rel, "status": status, "added": added, "removed": removed, "untracked": untracked }));
-    }
+    let snap = collect_git_file_changes(&root, &canon_root);
+    let files: Vec<Value> = snap.files.iter().map(|f| json!({ "path": f.path, "status": f.status, "added": f.added, "removed": f.removed, "untracked": f.untracked })).collect();
     let req_file = req.q("file").trim();
-    if req_file.is_empty() { return Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": branch, "files": files })); }
+    if req_file.is_empty() { return Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": snap.branch, "files": files })); }
     let rel = match validate_safe_rel_path(req_file) { Ok(r) => r, Err((code, msg)) => return Res::err(code, msg) };
     if let Ok(canon) = std::fs::canonicalize(root.join(&rel)) { if !canon.starts_with(&canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) { return Res::err(403, "Access to this sensitive or restricted path is blocked."); } }
-    let diff = if untracked_set.contains(&rel) {
+    let diff = if snap.untracked_set.contains(&rel) {
         match synthesize_untracked_diff(&root, &canon_root, &rel) { Ok(d) => d, Err((code, msg)) => return Res::err(code, msg) }
-    } else if has_head {
+    } else if snap.has_head {
         truncate_diff_utf8(run_git_with_timeout(&root, &["diff", "HEAD", "--", &rel], timeout).unwrap_or_default())
     } else {
         let mut combined = run_git_with_timeout(&root, &["diff", "--cached", "--", &rel], timeout).unwrap_or_default();
@@ -510,7 +617,7 @@ pub(super) fn handle_project_changes(hive: &Hive, slug: &str, req: &Req) -> Res 
         if !unstaged.is_empty() { if !combined.is_empty() && !combined.ends_with('\n') { combined.push('\n'); } combined.push_str(&unstaged); }
         truncate_diff_utf8(combined)
     };
-    Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": branch, "files": files, "diff": diff }))
+    Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": snap.branch, "files": files, "diff": diff }))
 }
 
 #[cfg(test)]
@@ -645,6 +752,17 @@ mod tests {
 
         let diff_new: Value = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/projects/repo/changes", &[("file", "new.txt")], &auth, Value::Null)).body).unwrap();
         assert!(s(&diff_new["diff"]).contains("+hello\n+world\n"));
+
+        // GET /api/projects/:slug/files annotates uncommitted git changes directly on project files
+        let pf_res = api_handle(&hive, req("GET", "/api/projects/repo/files", &[], &auth, Value::Null));
+        assert_eq!(pf_res.status, 200);
+        let pf_j: Value = serde_json::from_slice(&pf_res.body).unwrap();
+        assert_eq!((pf_j["is_git"].as_bool(), pf_j["branch"].as_str(), pf_j["changed_count"].as_u64()), (Some(true), Some("main"), Some(2)));
+        let pf_files = pf_j["files"].as_array().unwrap();
+        let pf_app = pf_files.iter().find(|f| s(&f["path"]) == "app.rs").unwrap();
+        assert_eq!((s(&pf_app["git_status"]).as_str(), pf_app["added"].as_u64()), ("modified", Some(1)));
+        let pf_new = pf_files.iter().find(|f| s(&f["path"]) == "new.txt").unwrap();
+        assert_eq!((s(&pf_new["git_status"]).as_str(), pf_new["added"].as_u64(), pf_new["untracked"].as_bool()), ("untracked", Some(2), Some(true)));
 
         let trav = api_handle(&hive, req("GET", "/api/projects/repo/changes", &[("file", "../notes/doc.md")], &auth, Value::Null));
         assert_eq!(trav.status, 403);

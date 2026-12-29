@@ -3,7 +3,7 @@ import { fileTypeIconSvg, isSubOwnerWaiting, isSubWorking } from './calm-rail-v5
 import { parseFileLineTarget } from './trace-craft.js';
 
 export const RP_TABS_KEY_PREFIX = 'hive.v5.rightPanelTabs.';
-export const RP_VALID_KINDS = ['empty', 'files', 'file', 'changes', 'subagents', 'subagent', 'browser', 'terminal'];
+export const RP_VALID_KINDS = ['empty', 'files', 'file', 'subagents', 'subagent', 'browser', 'terminal'];
 const ico = (b, sz = 15, sw = 2) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const PLUS_IC = ico('<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>');
 
@@ -19,22 +19,25 @@ export function normalizeRpTab(raw) {
   const path = kind === 'file' ? String(raw.path || '').trim() : '';
   const subId = kind === 'subagent' ? String(raw.subId || '').trim() : '';
   const url = kind === 'browser' ? String(raw.url || '').trim() : '';
-  const def = { empty: 'New Tab', files: 'Files', changes: 'Changes', subagents: 'Subagents', terminal: 'Terminal', browser: url ? shortHost(url) : 'Browser', file: fileBaseName(path), subagent: 'Subagent' }[kind];
+  const projectSlug = String(raw.projectSlug || '').trim();
+  const def = { empty: 'New Tab', files: 'Files', subagents: 'Subagents', terminal: 'Terminal', browser: url ? shortHost(url) : 'Browser', file: fileBaseName(path), subagent: 'Subagent' }[kind];
   const title = String(raw.title || def).trim() || def;
-  return { id, kind, title, fullTitle: String(raw.fullTitle || path || url || title).trim(), closable: true, ...(path ? { path } : {}), ...(subId ? { subId } : {}), ...(url ? { url } : {}) };
+  return { id, kind, title, fullTitle: String(raw.fullTitle || path || url || title).trim(), closable: true, ...(path ? { path } : {}), ...(subId ? { subId } : {}), ...(url ? { url } : {}), ...(projectSlug ? { projectSlug } : {}) };
 }
 
-export function loadPersistedRpTabs(scope, fallbackTab = '') {
+export function loadPersistedRpTabs(scope, fallbackTab = '', projectSlug = '') {
+  const cleanProj = String(projectSlug || '').trim().toLowerCase();
   try {
     const raw = globalThis.localStorage?.getItem?.(scopeStorageKey(scope));
     if (raw) {
       const p = JSON.parse(raw), seen = new Set();
-      const ded = (Array.isArray(p?.tabs) ? p.tabs : []).map(normalizeRpTab).filter(t => t && !seen.has(t.id) && (seen.add(t.id), true));
+      const ded = (Array.isArray(p?.tabs) ? p.tabs : []).map(normalizeRpTab).filter(t => t && (!cleanProj || !t.projectSlug || t.projectSlug.toLowerCase() === cleanProj) && !seen.has(t.id) && (seen.add(t.id), true));
       if (ded.length) return { tabs: ded, activeTabId: ded.some(t => t.id === p?.activeTabId) ? p.activeTabId : ded[0].id };
     }
   } catch {}
-  if (fallbackTab && fallbackTab !== 'empty' && ['files', 'changes', 'subagents', 'browser', 'terminal'].includes(fallbackTab)) {
-    const t = normalizeRpTab({ id: fallbackTab, kind: fallbackTab, closable: true });
+  const normFallback = fallbackTab === 'changes' ? 'files' : fallbackTab;
+  if (normFallback && normFallback !== 'empty' && ['files', 'subagents', 'browser', 'terminal'].includes(normFallback)) {
+    const t = normalizeRpTab({ id: normFallback, kind: normFallback, closable: true, ...(projectSlug ? { projectSlug } : {}) });
     return { tabs: [t], activeTabId: t.id };
   }
   const tabs = defaultRpTabs();
@@ -43,7 +46,7 @@ export function loadPersistedRpTabs(scope, fallbackTab = '') {
 
 export function savePersistedRpTabs(scope, tabs, activeTabId) {
   try {
-    const compact = (tabs || []).map(t => ({ id: t.id, kind: t.kind, title: t.title, closable: true, ...(t.path ? { path: t.path } : {}), ...(t.subId ? { subId: t.subId } : {}), ...(t.url ? { url: t.url } : {}) }));
+    const compact = (tabs || []).map(t => ({ id: t.id, kind: t.kind, title: t.title, closable: true, ...(t.path ? { path: t.path } : {}), ...(t.subId ? { subId: t.subId } : {}), ...(t.url ? { url: t.url } : {}), ...(t.projectSlug ? { projectSlug: t.projectSlug } : {}) }));
     globalThis.localStorage?.setItem?.(scopeStorageKey(scope), JSON.stringify({ tabs: compact, activeTabId }));
   } catch {}
 }
@@ -52,7 +55,7 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
   let scope = String(initialScope || 'global').trim() || 'global', browserSeq = 1, emptySeq = 1, termSeq = 1;
   let { tabs, activeTabId } = loadPersistedRpTabs(scope, initialTab);
   const fileStates = new Map(), browserStates = new Map(), terminalStates = new Map();
-  const mkFile = (path = '', line = null, lineEnd = null, viewMode = 'file', inlineDiff = '') => ({ path, project: '', loading: false, error: '', data: null, mode: line ? 'raw' : 'rendered', viewMode: viewMode === 'diff' ? 'diff' : 'file', diff: String(inlineDiff || ''), diffLoading: false, diffLoaded: Boolean(inlineDiff), copied: false, findOpen: false, findQuery: '', targetLine: line || null, targetLineEnd: lineEnd || null, jumpSeq: line ? 1 : 0, seq: 0 });
+  const mkFile = (path = '', line = null, lineEnd = null, viewMode = 'file', inlineDiff = '') => ({ path, project: '', loading: false, error: '', data: null, mode: line ? 'raw' : '', viewMode: viewMode === 'diff' ? 'diff' : 'file', diff: String(inlineDiff || ''), diffLoading: false, diffLoaded: Boolean(inlineDiff), copied: false, findOpen: false, findQuery: '', targetLine: line || null, targetLineEnd: lineEnd || null, jumpSeq: line ? 1 : 0, seq: 0 });
   const mkBrowser = (url = '') => ({ url, draftUrl: url, pickMode: false, history: url ? [url] : [], historyIdx: url ? 0 : -1, reloadSeq: 0, links: { saved: [], discovered: [] }, linksLoading: false, consoleErrors: [] });
   const mkTerminal = () => ({ cmdDraft: '', running: false, entries: [], cwd: '' });
   const hydrate = () => {
@@ -73,20 +76,20 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
     const kind = String(spec.kind || '').trim();
     if (!RP_VALID_KINDS.includes(kind)) return null;
     if (kind === 'empty') { let id = `empty:${++emptySeq}`; while (tabs.some(t => t.id === id && t.id !== excludeId)) id = `empty:${++emptySeq}`; return { tab: normalizeRpTab({ id, kind: 'empty', title: 'New Tab', closable: true }), reuse: null }; }
-    if (['files', 'changes', 'subagents'].includes(kind)) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); return ex ? { tab: ex, reuse: ex } : { tab: normalizeRpTab({ id: kind, kind, closable: true }), reuse: null }; }
+    if (['files', 'subagents'].includes(kind)) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); return ex ? { tab: ex, reuse: ex } : { tab: normalizeRpTab({ id: kind, kind, closable: true }), reuse: null }; }
     if (kind === 'file') {
       const parsed = parseFileLineTarget(spec.path || ''), cleanPath = parsed.path, line = Number(spec.line || parsed.line || 0) || null, lineEnd = Number(spec.lineEnd || parsed.lineEnd || 0) || null, vMode = spec.viewMode === 'diff' ? 'diff' : 'file', inlDiff = String(spec.inlineDiff || spec.diff || '');
       if (!cleanPath) return buildSpecTab({ kind: 'files' }, excludeId);
       const id = `file:${cleanPath}`, ex = tabs.find(t => t.id === id && t.id !== excludeId);
       if (ex) { if (spec.title) ex.title = spec.title; const st = fileStates.get(id) || (fileStates.set(id, mkFile(cleanPath, line, lineEnd, vMode, inlDiff)), fileStates.get(id)); if (spec.viewMode) st.viewMode = vMode; if (inlDiff) { st.diff = inlDiff; st.diffLoaded = true; st.diffLoading = false; } if (line) { st.targetLine = line; st.targetLineEnd = lineEnd; st.mode = 'raw'; st.jumpSeq = (st.jumpSeq || 0) + 1; } return { tab: ex, reuse: ex }; }
-      const tab = normalizeRpTab({ id, kind: 'file', path: cleanPath, title: spec.title || fileBaseName(cleanPath), fullTitle: cleanPath, closable: true });
+      const tab = normalizeRpTab({ id, kind: 'file', path: cleanPath, title: spec.title || fileBaseName(cleanPath), fullTitle: cleanPath, ...(spec.projectSlug ? { projectSlug: spec.projectSlug } : {}), closable: true });
       fileStates.set(id, mkFile(cleanPath, line, lineEnd, vMode, inlDiff)); return { tab, reuse: null };
     }
     if (kind === 'subagent') {
       const subId = String(spec.subId || '').trim(); if (!subId) return buildSpecTab({ kind: 'subagents' }, excludeId);
       const id = `subagent:${subId}`, ex = tabs.find(t => t.id === id && t.id !== excludeId);
       if (ex) { if (spec.title) ex.title = spec.title; return { tab: ex, reuse: ex }; }
-      return { tab: normalizeRpTab({ id, kind: 'subagent', subId, title: spec.title || 'Subagent', fullTitle: spec.title || subId, closable: true }), reuse: null };
+      return { tab: normalizeRpTab({ id, kind: 'subagent', subId, title: spec.title || 'Subagent', fullTitle: spec.title || subId, ...(spec.projectSlug ? { projectSlug: spec.projectSlug } : {}), closable: true }), reuse: null };
     }
     const isTerm = kind === 'terminal', stMap = isTerm ? terminalStates : browserStates;
     if (!spec.forceNew) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); if (ex) { if (!stMap.has(ex.id)) stMap.set(ex.id, isTerm ? mkTerminal() : mkBrowser(ex.url)); return { tab: ex, reuse: ex }; } }
@@ -119,7 +122,7 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
     persist(); return true;
   };
   const activateTab = tabId => { const hit = tabs.find(t => t.id === tabId); if (!hit) return false; activeTabId = hit.id; persist(); return true; };
-  const switchScope = nextScope => { const n = String(nextScope || 'global').trim() || 'global'; if (n === scope) return false; persist(); scope = n; const l = loadPersistedRpTabs(scope, ''); tabs = l.tabs; activeTabId = l.activeTabId; hydrate(); return true; };
+  const switchScope = (nextScope, projectSlug = '') => { const n = String(nextScope || 'global').trim() || 'global'; if (n === scope) return false; persist(); scope = n; const l = loadPersistedRpTabs(scope, '', projectSlug); tabs = l.tabs; activeTabId = l.activeTabId; hydrate(); return true; };
   const updateTabMeta = (tabId, patch = {}) => { const t = tabs.find(x => x.id === tabId); if (!t) return; if (patch.title) t.title = String(patch.title).trim(); if (patch.fullTitle) t.fullTitle = String(patch.fullTitle).trim(); if (patch.url !== undefined) { t.url = String(patch.url || '').trim(); if (t.kind === 'browser' && t.url && !patch.title) t.title = shortHost(t.url); } persist(); };
   return {
     getScope: () => scope, getTabs: () => tabs.map(t => ({ ...t })), getActiveTabId: () => activeTabId, getActiveTab,
@@ -144,7 +147,6 @@ export function renderDynamicRpTabBarHtml({ tabs = null, activeTabId = '', fallb
   } else if (!list.some(t => t.id === curId)) curId = list[0].id;
   const ownerWait = (subagents || []).filter(isSubOwnerWaiting).length;
   const runningCnt = (subagents || []).filter(isSubWorking).length;
-  const changedCnt = Array.isArray(changesState?.files) ? changesState.files.length : 0;
   const tabHtml = list.map(t => {
     const isOn = t.id === curId;
     let label = t.title, lead = '';
@@ -152,7 +154,6 @@ export function renderDynamicRpTabBarHtml({ tabs = null, activeTabId = '', fallb
       label = ownerWait > 0 ? `Subagents (${ownerWait} waiting)` : (runningCnt > 0 ? `Subagents (${runningCnt})` : 'Subagents');
       if (ownerWait > 0) lead = '<span class="v5-dot cobalt" aria-hidden="true"></span>';
     }
-    else if (t.kind === 'changes') label = changedCnt > 0 ? `Changes (${changedCnt})` : 'Changes';
     else if (t.kind === 'file') lead = fileTypeIconSvg(t.path || t.title);
     else if (t.kind === 'browser') { const liveUrl = String((browserStatesById?.get?.(t.id) || (isOn ? browserState : null))?.url || t.url || '').trim(); if (liveUrl) lead = '<span class="v5-dot good" aria-hidden="true"></span>'; label = t.title || (liveUrl ? shortHost(liveUrl) : 'Browser'); }
     const btn = `<button type="button" class="v5-rp-tab${isOn ? ' on' : ''}" data-v5-rp-tab-id="${esc(t.id)}" data-v5-rptab="${esc(t.kind)}" role="tab" aria-selected="${isOn}" title="${esc(t.fullTitle || label)}">${lead}<span class="v5-rp-tab-lbl">${esc(label)}</span></button>`;

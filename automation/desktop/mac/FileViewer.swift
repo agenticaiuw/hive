@@ -561,7 +561,7 @@ struct FileViewerTarget: Equatable {
         return nil
     }
 
-    nonisolated static func computeLocalGitDiff(localPath: String) -> String {
+    nonisolated static func computeLocalGitDiff(localPath: String, allowCommitFallback: Bool = true) -> String {
         let trimmed = localPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let dir = (trimmed as NSString).deletingLastPathComponent, nm = (trimmed as NSString).lastPathComponent
@@ -577,14 +577,17 @@ struct FileViewerTarget: Equatable {
             let (_, noIdxOut) = IdeStore.runSync("/usr/bin/git", ["diff", "--no-index", "--", "/dev/null", nm], cwd: dir, pathEnv: "", mergeStderr: false)
             if !noIdxOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return noIdxOut }
         }
-        let (okPrev, prevOut) = IdeStore.runSync("/usr/bin/git", ["diff", "HEAD~1", "HEAD", "--", nm], cwd: dir, pathEnv: "", mergeStderr: false)
-        if okPrev && !prevOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return prevOut }
+        if allowCommitFallback {
+            let (okPrev, prevOut) = IdeStore.runSync("/usr/bin/git", ["diff", "HEAD~1", "HEAD", "--", nm], cwd: dir, pathEnv: "", mergeStderr: false)
+            if okPrev && !prevOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return prevOut }
+        }
         return ""
     }
 
-    func loadDiffIfNeeded(projectSlug: String? = nil, baseDir: String? = nil) {
+    func loadDiffIfNeeded(projectSlug: String? = nil, baseDir: String? = nil, allowCommitFallback: Bool? = nil) {
         guard let target else { return }
-        let slug = (projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target.projectSlug ?? "", key = "\(slug)|\(target.path)"
+        let commitFallback = allowCommitFallback ?? showDiff
+        let slug = (projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target.projectSlug ?? "", key = "\(slug)|\(target.path)|\(commitFallback ? 1 : 0)"
         if (loadingDiff && diffFetchedKey == key) || (diffFetchedKey == key && !diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { return }
         diffFetchedKey = key; diffSeq += 1; let seq = diffSeq; loadingDiff = true
         let bd = (baseDir?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target.baseDir ?? ""
@@ -595,10 +598,11 @@ struct FileViewerTarget: Equatable {
             defer { if self.diffSeq == seq { self.loadingDiff = false } }
             var found = ""
             if let lp = localPath {
-                found = await Task.detached(priority: .userInitiated) { Self.computeLocalGitDiff(localPath: lp) }.value
+                found = await Task.detached(priority: .userInitiated) { Self.computeLocalGitDiff(localPath: lp, allowCommitFallback: commitFallback) }.value
             }
-            if found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && localPath == nil {
                 var qItems = [URLQueryItem(name: "path", value: target.path), URLQueryItem(name: "diff", value: "1")]
+                if !commitFallback { qItems.append(URLQueryItem(name: "working_tree", value: "1")) }
                 if !slug.isEmpty { qItems.append(URLQueryItem(name: "project", value: slug)) }
                 if !bd.isEmpty { qItems.append(URLQueryItem(name: "base_dir", value: bd)) }
                 var fpComps = URLComponents(); fpComps.queryItems = qItems
@@ -607,7 +611,7 @@ struct FileViewerTarget: Equatable {
                     if self.content.isEmpty, let c = (res["file_content"] as? String ?? res["content"] as? String), !c.isEmpty { self.content = c }
                 }
             }
-            if found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !slug.isEmpty {
+            if found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, localPath == nil, !slug.isEmpty {
                 let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
                 var comps = URLComponents(); comps.queryItems = [URLQueryItem(name: "file", value: rel)]
                 if let res = await IdeStore.shared.api("GET", "/api/projects/\(enc)/changes?\(comps.percentEncodedQuery ?? "")", timeout: 12, idempotent: true, silent: true) as? [String: Any],

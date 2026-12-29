@@ -4,75 +4,61 @@ import SwiftUI
 
 struct ProjectFileEntry: Identifiable, Equatable {
     var id: String { path.lowercased() }
-    let path: String
-    let name: String
-    let ext: String
-    let size: Int
-    let modified: Int64
-    let isMarkdown: Bool
-    let isMentioned: Bool
-    let taskTitle: String
-    let source: String
+    let path: String, name: String, ext: String
+    let size: Int, modified: Int64
+    let isMarkdown: Bool, isMentioned: Bool
+    let taskTitle: String, source: String
+    let gitStatus: String, added: Int, removed: Int
+    var hasGitChange: Bool { !gitStatus.isEmpty || added > 0 || removed > 0 }
     var iconHint: String { !ext.isEmpty ? "f.\(ext)" : ((name as NSString).pathExtension.isEmpty ? path : name) }
 
-    init(path: String, name: String? = nil, size: Int = 0, isMentioned: Bool = false, modified: Int64 = 0, ext: String? = nil, taskTitle: String = "", source: String = "") {
+    init(path: String, name: String? = nil, size: Int = 0, isMentioned: Bool = false, modified: Int64 = 0, ext: String? = nil, taskTitle: String = "", source: String = "", gitStatus: String = "", added: Int = 0, removed: Int = 0) {
         self.path = path
         let nm = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (path as NSString).lastPathComponent
         self.name = nm.isEmpty ? path : nm
         let cleanExt = (ext?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 }
         self.ext = cleanExt ?? (self.name as NSString).pathExtension.lowercased()
-        self.size = size
-        self.modified = modified
+        self.size = size; self.modified = modified
         self.isMarkdown = ["md", "markdown", "mdx"].contains(self.ext)
         self.isMentioned = isMentioned
         self.taskTitle = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         self.source = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.gitStatus = gitStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.added = max(0, added); self.removed = max(0, removed)
     }
 }
 
 struct ProjectFileTreeNode: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let isFolder: Bool
-    let folderPath: String
-    let file: ProjectFileEntry?
-    let fileCount: Int
-    let children: [ProjectFileTreeNode]
+    let id: String, name: String, isFolder: Bool, folderPath: String
+    let file: ProjectFileEntry?, fileCount: Int, changedCount: Int, children: [ProjectFileTreeNode]
 }
 
 struct ProjectFileTreeRow: Identifiable, Equatable {
-    let id: String
-    let node: ProjectFileTreeNode
-    let depth: Int
-    let isExpanded: Bool
+    let id: String, node: ProjectFileTreeNode, depth: Int, isExpanded: Bool
 }
 
 enum ProjectFileTreeBuilder {
     private final class MutableFolder {
-        let name: String
-        let path: String
-        var folders: [String: MutableFolder] = [:]
-        var files: [ProjectFileEntry] = []
+        let name: String, path: String
+        var folders: [String: MutableFolder] = [:], files: [ProjectFileEntry] = []
         init(name: String, path: String) { self.name = name; self.path = path }
-        func buildChildren() -> ([ProjectFileTreeNode], Int) {
-            var out: [ProjectFileTreeNode] = []
-            var total = 0
+        func buildChildren() -> ([ProjectFileTreeNode], Int, Int) {
+            var out: [ProjectFileTreeNode] = [], total = 0, changed = 0
             for f in folders.values.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
                 var cur = f, displayName = f.name
                 while cur.files.isEmpty && cur.folders.count == 1, let only = cur.folders.values.first {
-                    displayName += "/\(only.name)"
-                    cur = only
+                    displayName += "/\(only.name)"; cur = only
                 }
-                let (kids, cnt) = cur.buildChildren()
+                let (kids, cnt, chg) = cur.buildChildren()
                 guard cnt > 0 else { continue }
-                total += cnt
-                out.append(ProjectFileTreeNode(id: "dir:\(cur.path.lowercased())", name: displayName, isFolder: true, folderPath: cur.path, file: nil, fileCount: cnt, children: kids))
+                total += cnt; changed += chg
+                out.append(ProjectFileTreeNode(id: "dir:\(cur.path.lowercased())", name: displayName, isFolder: true, folderPath: cur.path, file: nil, fileCount: cnt, changedCount: chg, children: kids))
             }
             for entry in files.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
-                total += 1
-                out.append(ProjectFileTreeNode(id: "file:\(entry.id)", name: entry.name, isFolder: false, folderPath: "", file: entry, fileCount: 1, children: []))
+                total += 1; let c = entry.hasGitChange ? 1 : 0; changed += c
+                out.append(ProjectFileTreeNode(id: "file:\(entry.id)", name: entry.name, isFolder: false, folderPath: "", file: entry, fileCount: 1, changedCount: c, children: []))
             }
-            return (out, total)
+            return (out, total, changed)
         }
     }
 
@@ -258,53 +244,78 @@ extension IdeStore {
         openFileTab(path: raw, projectSlug: projectSlug, baseDir: baseDir, title: title) != nil
     }
 
+    nonisolated static func localGitChanges(in dir: String) -> [String: (status: String, added: Int, removed: Int)] {
+        guard FileManager.default.fileExists(atPath: URL(fileURLWithPath: dir).appendingPathComponent(".git").path) else { return [:] }
+        let (okS, porc) = runSync("/usr/bin/git", ["status", "--porcelain=v1", "-uall"], cwd: dir, pathEnv: "", mergeStderr: false)
+        guard okS else { return [:] }
+        var nums: [String: (Int, Int)] = [:]
+        let (okN, nOut) = runSync("/usr/bin/git", ["diff", "--numstat", "HEAD"], cwd: dir, pathEnv: "", mergeStderr: false)
+        let statOut = okN ? nOut : runSync("/usr/bin/git", ["diff", "--numstat"], cwd: dir, pathEnv: "", mergeStderr: false).1
+        for l in statOut.split(separator: "\n") {
+            let cs = l.split(separator: "\t", maxSplits: 2)
+            if cs.count == 3 {
+                let p = String(cs[2]).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                let prev = nums[p] ?? (0, 0); nums[p] = (prev.0 + (Int(cs[0]) ?? 0), prev.1 + (Int(cs[1]) ?? 0))
+            }
+        }
+        var out: [String: (String, Int, Int)] = [:]
+        for line in porc.split(separator: "\n") where line.count >= 4 {
+            let xy = String(line.prefix(2)), raw = String(line.dropFirst(3))
+            let p = (raw.components(separatedBy: " -> ").last ?? raw).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            let st = xy == "??" ? "untracked" : (xy.contains("D") ? "deleted" : (xy.contains("R") ? "renamed" : (xy.contains("A") ? "added" : "modified")))
+            let c = nums[p] ?? (0, 0); out[p.lowercased()] = (st, c.0, c.1)
+        }
+        return out
+    }
+
     func fetchProjectFiles(slug rawSlug: String, force: Bool = false) {
         let slug = CalmRailModel.canonicalProjectSlug(rawSlug, projects: projects)
         guard !slug.isEmpty else {
-            rightPanelProjectFiles = []
-            rightPanelProjectArtifacts = []
-            rightPanelFilesSlug = ""
-            return
+            rightPanelProjectFiles = []; rightPanelProjectArtifacts = []; rightPanelFilesSlug = ""; return
         }
-        if !force && rightPanelFilesSlug == slug && (!rightPanelProjectFiles.isEmpty || !rightPanelProjectArtifacts.isEmpty) { return }
+        if !force && rightPanelFilesSlug == slug && !rightPanelProjectFiles.isEmpty { return }
         if rightPanelLoadingFiles && rightPanelFilesSlug == slug { return }
         if rightPanelFilesSlug != slug { rightPanelProjectFiles = []; rightPanelProjectArtifacts = [] }
-        rightPanelFilesSlug = slug
-        rightPanelLoadingFiles = true
+        rightPanelFilesSlug = slug; rightPanelLoadingFiles = true
         let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+        let localDir = resolvedProjectBaseDir(slug: slug)
         Task {
             defer { if rightPanelFilesSlug == slug { rightPanelLoadingFiles = false } }
-            guard let res = await api("GET", "/api/projects/\(enc)/files", timeout: 15, idempotent: true, silent: true) else { return }
+            async let localGitTask: [String: (status: String, added: Int, removed: Int)] = Task.detached(priority: .userInitiated) {
+                guard let localDir, !localDir.isEmpty else { return [:] }
+                return Self.localGitChanges(in: localDir)
+            }.value
+            let res = await api("GET", "/api/projects/\(enc)/files", timeout: 15, idempotent: true, silent: true)
+            let localGit = await localGitTask
             guard rightPanelFilesSlug == slug else { return }
-            let rawItems: [Any] = {
-                if let d = res as? [String: Any] {
-                    return (d["files"] as? [Any]) ?? (d["items"] as? [Any]) ?? []
-                }
-                return (res as? [Any]) ?? []
-            }()
-            let rawArtifacts: [Any] = (res as? [String: Any])?["artifacts"] as? [Any] ?? []
-            var parsed: [ProjectFileEntry] = []
-            var seen: Set<String> = []
+            let rawItems: [Any] = (res as? [String: Any]).map { ($0["files"] as? [Any]) ?? ($0["items"] as? [Any]) ?? [] } ?? ((res as? [Any]) ?? [])
+            var parsed: [ProjectFileEntry] = [], seen: Set<String> = []
             for item in rawItems {
                 if let p = item as? String, !p.isEmpty {
-                    let entry = ProjectFileEntry(path: p)
+                    let g = localGit[p.lowercased()]
+                    let entry = ProjectFileEntry(path: p, gitStatus: g?.status ?? "", added: g?.added ?? 0, removed: g?.removed ?? 0)
                     if seen.insert(entry.id).inserted { parsed.append(entry) }
                 } else if let d = item as? [String: Any] {
                     let p = (d["path"] as? String) ?? (d["rel_path"] as? String) ?? (d["name"] as? String) ?? ""
                     guard !p.isEmpty else { continue }
-                    let nm = d["name"] as? String
-                    let sz = (d["size"] as? NSNumber)?.intValue ?? 0
-                    let mod = (d["modified"] as? NSNumber)?.int64Value ?? 0
-                    let entry = ProjectFileEntry(path: p, name: nm, size: sz, modified: mod, ext: d["ext"] as? String)
+                    let g = localGit[p.lowercased()]
+                    let gs = g?.status ?? (d["git_status"] as? String ?? "")
+                    let add = g?.added ?? ((d["added"] as? NSNumber)?.intValue ?? 0)
+                    let rem = g?.removed ?? ((d["removed"] as? NSNumber)?.intValue ?? 0)
+                    let entry = ProjectFileEntry(path: p, name: d["name"] as? String, size: (d["size"] as? NSNumber)?.intValue ?? 0, modified: (d["modified"] as? NSNumber)?.int64Value ?? 0, ext: d["ext"] as? String, gitStatus: gs, added: add, removed: rem)
                     if seen.insert(entry.id).inserted { parsed.append(entry) }
                 }
+            }
+            for (k, g) in localGit where !seen.contains(k) {
+                let entry = ProjectFileEntry(path: k, gitStatus: g.status, added: g.added, removed: g.removed)
+                if seen.insert(entry.id).inserted { parsed.append(entry) }
             }
             parsed.sort { a, b in
                 if a.isMarkdown != b.isMarkdown { return a.isMarkdown }
                 return a.path.lowercased() < b.path.lowercased()
             }
             rightPanelProjectFiles = parsed
-            rightPanelProjectArtifacts = ProjectFileTreeBuilder.parseServerArtifacts(rawArtifacts)
+            rightPanelProjectArtifacts = []
         }
     }
 
@@ -336,18 +347,6 @@ extension IdeStore {
             refreshState()
         }
     }
-}
-
-struct ProjectChangeItem: Identifiable, Equatable {
-    var id: String { path }
-    let path: String
-    let status: String
-    let added: Int
-    let removed: Int
-    let modifiedMs: Int64
-    let isGit: Bool
-
-    var name: String { (path as NSString).lastPathComponent }
 }
 
 private struct SubagentWaitingReplyBar: View {
@@ -450,122 +449,6 @@ extension View {
     }
 }
 
-struct ProjectChangesPane: View {
-    @ObservedObject var s: IdeStore
-    let projectSlug: String
-    let localBaseDir: String?
-    let onQuote: (String) -> Void
-
-    @State private var loading = false
-    @State private var isGit = false
-    @State private var branch = ""
-    @State private var files: [ProjectChangeItem] = []
-    @State private var loadError = ""
-    @State private var loadedSlug = ""
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(isGit ? (branch.isEmpty ? "Changes" : "Changes (\(branch))") : "Recent files")
-                    .font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                Spacer(minLength: 4)
-                if !projectSlug.isEmpty {
-                    Button { loadChanges(force: true) } label: {
-                        Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted)
-                            .frame(width: 30, height: 30)
-                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
-                    }.buttonStyle(HandPlain()).handCursor().help("Refresh changes")
-                }
-            }
-            .padding(.horizontal, 12).frame(height: 42)
-            .background(Ink.card)
-            Hair()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if projectSlug.isEmpty {
-                        Text("Open a project to inspect modified files.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                    } else if loading && files.isEmpty {
-                        HStack(spacing: 8) { Spinner(); Text("Checking changes…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(14)
-                    } else if !loadError.isEmpty && files.isEmpty {
-                        Text(loadError).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                    } else if files.isEmpty {
-                        Text(isGit ? "Working tree clean." : "No recent file changes found.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                    } else {
-                        FlatHairlineList {
-                            ForEach(Array(files.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 { Hair() }
-                                Button {
-                                    _ = s.openFileTab(path: item.path, projectSlug: projectSlug, baseDir: localBaseDir, preferDiff: item.isGit)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        FileTypeIcon(path: item.path)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(item.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                                            if item.path != item.name { Text(item.path).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
-                                        }.frame(maxWidth: .infinity, alignment: .leading)
-                                        if item.isGit {
-                                            HStack(spacing: 4) {
-                                                if item.added > 0 { Text("+\(item.added)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.good) }
-                                                if item.removed > 0 { Text("-\(item.removed)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.alert) }
-                                                if item.added == 0 && item.removed == 0 { Text(item.status.capitalized).font(Ink.metaFont).foregroundStyle(Ink.faint) }
-                                            }.fixedSize()
-                                        } else if item.modifiedMs > 0 { Text(IdeStore.ago(s.now, item.modifiedMs)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
-                                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                    }.padding(.horizontal, 6).padding(.vertical, 8).contentShape(Rectangle())
-                                }.buttonStyle(HandPlain()).handCursor().help(item.path)
-                                .contextMenu {
-                                    Button("Open with inline diff") { _ = s.openFileTab(path: item.path, projectSlug: projectSlug, baseDir: localBaseDir, preferDiff: true) }
-                                    Button("Quote file") { onQuote("> `\(item.path)`") }
-                                }
-                            }
-                        }
-                    }
-                }.padding(12)
-            }.scrollIndicators(.never)
-        }
-        .onAppear { loadChanges(force: false) }
-        .onChange(of: projectSlug) { _, _ in
-            files = []; loadedSlug = ""
-            loadChanges(force: true)
-        }
-    }
-
-    private func loadChanges(force: Bool) {
-        let slug = projectSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !slug.isEmpty else { files = []; isGit = false; branch = ""; return }
-        if !force && loadedSlug == slug && !files.isEmpty { return }
-        loadedSlug = slug
-        loading = true
-        loadError = ""
-        let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
-        Task {
-            defer { if loadedSlug == slug { loading = false } }
-            guard let res = await s.api("GET", "/api/projects/\(enc)/changes", timeout: 12, idempotent: true, silent: true) as? [String: Any] else {
-                loadError = "Changes view unavailable right now."
-                return
-            }
-            guard loadedSlug == slug else { return }
-            let gitFlag = (res["is_git"] as? Bool) ?? false
-            isGit = gitFlag
-            branch = res["branch"] as? String ?? ""
-            let arr = res["files"] as? [[String: Any]] ?? []
-            files = arr.compactMap { d in
-                let p = (d["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !p.isEmpty else { return nil }
-                return ProjectChangeItem(
-                    path: p,
-                    status: d["status"] as? String ?? "modified",
-                    added: (d["added"] as? NSNumber)?.intValue ?? 0,
-                    removed: (d["removed"] as? NSNumber)?.intValue ?? 0,
-                    modifiedMs: (d["modified_ms"] as? NSNumber)?.int64Value ?? 0,
-                    isGit: gitFlag
-                )
-            }
-        }
-    }
-}
-
 struct CalmRailRightPanel: View {
     @ObservedObject var s: IdeStore
     let projectSlug: String
@@ -651,25 +534,6 @@ struct CalmRailRightPanel: View {
         return "Subagents"
     }
 
-    private var scopedServerArtifacts: [ProjectFileEntry] {
-        guard !projectSlug.isEmpty, s.rightPanelFilesSlug.caseInsensitiveCompare(projectSlug) == .orderedSame else { return [] }
-        return s.rightPanelProjectArtifacts
-    }
-
-    private var mentionedFiles: [ProjectFileEntry] {
-        let localMentioned = ProjectFileTreeBuilder.collectMentionedFiles(
-            sessionTasks: sessionTasks, allTasks: s.allTasks, subagents: dedupedSubs,
-            taskOutcomes: s.taskOutcomes, projectSlug: projectSlug, projects: s.projects
-        )
-        return ProjectFileTreeBuilder.mergeArtifactsAndMentioned(serverArtifacts: scopedServerArtifacts, mentionedFiles: localMentioned)
-    }
-
-    private var filteredMentionedFiles: [ProjectFileEntry] {
-        let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return mentionedFiles }
-        return mentionedFiles.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) || $0.taskTitle.lowercased().contains(q) }
-    }
-
     private var filteredTreeFiles: [ProjectFileEntry] {
         guard !projectSlug.isEmpty, s.rightPanelFilesSlug.caseInsensitiveCompare(projectSlug) == .orderedSame else { return [] }
         var seen: Set<String> = []
@@ -692,12 +556,8 @@ struct CalmRailRightPanel: View {
                 case .terminal: terminalTabBody
                 case .subagents: subagentsBody
                 case .subagent: subagentTabBody(tab)
-                case .files: filesBody
+                case .files, .changes: filesBody
                 case .file: fileTabBody(tab)
-                case .changes:
-                    ProjectChangesPane(s: s, projectSlug: projectSlug, localBaseDir: localBaseDir, onQuote: { snippet in
-                        if let onQuote { onQuote(snippet) } else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied quote") }
-                    })
                 case .browser:
                     ProjectBrowserPanel(
                         s: s, tabId: tab.id, initialURL: tab.url, projectSlug: projectSlug, sessionTasks: sessionTasks,
@@ -717,7 +577,7 @@ struct CalmRailRightPanel: View {
         .background(Ink.bg)
         .overlay {
             if s.rightPanelQuickOpen {
-                RightPanelQuickOpenView(s: s, projectSlug: projectSlug, localBaseDir: localBaseDir, mentionedFiles: mentionedFiles, onDismiss: { s.rightPanelQuickOpen = false })
+                RightPanelQuickOpenView(s: s, projectSlug: projectSlug, localBaseDir: localBaseDir, mentionedFiles: [], onDismiss: { s.rightPanelQuickOpen = false })
             }
         }
         .onAppear {
@@ -818,10 +678,6 @@ struct CalmRailRightPanel: View {
                     emptyLauncherRow("globe", "Browser") {
                         let url = s.rightPanelBrowserURL
                         _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "browser:\(UUID().uuidString.prefix(8))", kind: .browser, title: IdeStore.browserTabLabel(url: url, pageTitle: ""), url: url, projectSlug: projectSlug))
-                    }
-                    Hair()
-                    emptyLauncherRow("arrow.left.arrow.right", "Review Changes") {
-                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:changes", kind: .changes, title: "Changes", projectSlug: projectSlug))
                     }
                 }
                 VStack(alignment: .leading, spacing: 8) {
@@ -970,6 +826,7 @@ struct CalmRailRightPanel: View {
     }
     @ViewBuilder private func subagentTabBody(_ tab: RightPanelTabItem) -> some View {
         let matched = resolveSubagent(for: tab)
+        let scopeMatch = tab.projectSlug.isEmpty || projectSlug.isEmpty || tab.projectSlug.caseInsensitiveCompare(projectSlug) == .orderedSame
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Text(matched.name.isEmpty ? tab.title : matched.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
@@ -979,20 +836,21 @@ struct CalmRailRightPanel: View {
             }.padding(.horizontal, 12).frame(height: 42).background(Ink.bg)
             Hair()
             subagentDetailBody(matched)
-                .onAppear { if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } }
-                .task(id: "sub-poll-\(tab.id)-\(matched.id)-\(matched.status)-\(s.rightPanelOpen)-\(s.activeRightPanelTabId)") {
+                .onAppear { if scopeMatch && s.activeRightPanelTabId == tab.id && s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } }
+                .task(id: "sub-poll-\(projectSlug)-\(tab.id)-\(matched.id)-\(matched.status)-\(s.rightPanelOpen)-\(s.activeRightPanelTabId)") {
+                    guard scopeMatch && s.activeRightPanelTabId == tab.id else { return }
                     if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) }
                     while !Task.isCancelled && IdeStore.shouldAutoPollInspectedSubagent(rightPanelOpen: s.rightPanelOpen, activeTabKind: s.activeRightPanelTab?.kind, sub: s.inspectedSubagent ?? matched) {
                         try? await Task.sleep(for: .seconds(3))
-                        guard !Task.isCancelled else { break }
+                        guard !Task.isCancelled && s.activeRightPanelTabId == tab.id else { break }
                         s.refreshInspectedSubagent()
                     }
                 }
-        }.id(tab.id)
+        }.id("\(projectSlug):\(tab.id)")
     }
     @ViewBuilder private var subagentsBody: some View {
-        if let rawSub = s.inspectedSubagent {
-            let sub = dedupedSubs.first(where: { $0.id == rawSub.id || (rawSub.taskId > 0 && $0.taskId == rawSub.taskId) }) ?? rawSub
+        if let rawSub = s.inspectedSubagent,
+           let sub = dedupedSubs.first(where: { $0.id == rawSub.id || (rawSub.taskId > 0 && $0.taskId == rawSub.taskId) }) {
             let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused, isPaused = isEmptyPausedSub(sub)
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
@@ -1105,30 +963,28 @@ struct CalmRailRightPanel: View {
             Hair()
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    let mentioned = filteredMentionedFiles, treeFiles = filteredTreeFiles, q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let treeFiles = filteredTreeFiles, changedFiles = treeFiles.filter(\.hasGitChange), q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
                     let treeNodes = ProjectFileTreeBuilder.buildTree(from: treeFiles, baseDir: localBaseDir)
                     let effectiveExpanded = initializedTreeSlug == projectSlug ? expandedFolders : ProjectFileTreeBuilder.defaultExpandedFolders(for: treeNodes)
                     let treeRows = ProjectFileTreeBuilder.flatten(nodes: treeNodes, expanded: effectiveExpanded, forceExpandAll: !q.isEmpty)
-                    if s.rightPanelLoadingFiles && treeFiles.isEmpty && mentioned.isEmpty {
+                    if s.rightPanelLoadingFiles && treeFiles.isEmpty {
                         HStack(spacing: 8) { Spinner(); Text("Loading project files…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(16)
-                    } else if treeRows.isEmpty && mentioned.isEmpty {
-                        Text("No project or mentioned files found yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                    } else if treeRows.isEmpty {
+                        Text("No project files found yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
                     } else {
-                        if !mentioned.isEmpty {
+                        if !changedFiles.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
-                                HStack { Text(scopedServerArtifacts.isEmpty ? "Mentioned in session" : "Artifacts & deliverables").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer(); Text("\(mentioned.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
-                                FlatHairlineList { ForEach(Array(mentioned.prefix(32).enumerated()), id: \.element.id) { idx, file in if idx > 0 { Hair() }; fileRowButton(file, depth: 0, showSubtitle: !file.taskTitle.isEmpty || (file.path != file.name && !file.path.lowercased().hasPrefix("/api/files/"))) } }
+                                HStack { Text("Changed since last commit").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer(); Text("\(changedFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
+                                FlatHairlineList { ForEach(Array(changedFiles.prefix(40).enumerated()), id: \.element.id) { idx, file in if idx > 0 { Hair() }; fileRowButton(file, depth: 0, showSubtitle: file.path != file.name) } }
                             }
                         }
-                        if !treeRows.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if !mentioned.isEmpty { HStack { Text("Project files").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer(); Text("\(treeFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }.padding(.horizontal, 2) }
-                                LazyFlatHairlineList {
-                                    ForEach(Array(treeRows.prefix(240).enumerated()), id: \.element.id) { idx, row in
-                                        if idx > 0 { Hair() }
-                                        if row.node.isFolder { folderRowButton(row, seedExpanded: effectiveExpanded) }
-                                        else if let file = row.node.file { fileRowButton(file, depth: row.depth, showSubtitle: false, inTree: true) }
-                                    }
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !changedFiles.isEmpty { HStack { Text("All files").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer(); Text("\(treeFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }.padding(.horizontal, 2) }
+                            LazyFlatHairlineList {
+                                ForEach(Array(treeRows.prefix(240).enumerated()), id: \.element.id) { idx, row in
+                                    if idx > 0 { Hair() }
+                                    if row.node.isFolder { folderRowButton(row, seedExpanded: effectiveExpanded) }
+                                    else if let file = row.node.file { fileRowButton(file, depth: row.depth, showSubtitle: false, inTree: true) }
                                 }
                             }
                         }
@@ -1144,27 +1000,43 @@ struct CalmRailRightPanel: View {
             if expandedFolders.contains(row.node.folderPath) { expandedFolders.remove(row.node.folderPath) } else { expandedFolders.insert(row.node.folderPath) }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(row.isExpanded ? 90 : 0)).frame(width: 10)
-                Image(systemName: row.isExpanded ? "folder.fill" : "folder").font(.system(size: 12)).foregroundStyle(Ink.muted).frame(width: 15)
+                Image(systemName: row.isExpanded ? "folder.fill" : "folder").font(.system(size: 12)).foregroundStyle(row.node.changedCount > 0 ? Ink.honey : Ink.muted).frame(width: 15)
                 Text(row.node.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
-                Text("\(row.node.fileCount)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+                if row.node.changedCount > 0 { Text("\(row.node.changedCount) changed").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.honey).fixedSize() }
+                else { Text("\(row.node.fileCount)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
+                Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(row.isExpanded ? 180 : 0)).frame(width: 10)
             }.padding(.leading, 10 + CGFloat(row.depth) * 14).padding(.trailing, 12).padding(.vertical, 7).contentShape(Rectangle())
         }.buttonStyle(HandPlain()).handCursor().help(row.node.folderPath)
     }
 
+    private func gitBadge(_ file: ProjectFileEntry) -> (label: String, color: Color)? {
+        switch file.gitStatus {
+        case "untracked", "added": return ("A", Ink.good)
+        case "deleted": return ("D", Ink.alert)
+        case "renamed": return ("R", Ink.honey)
+        case "conflicted": return ("!", Ink.alert)
+        case "modified": return ("M", Ink.honey)
+        default: return nil
+        }
+    }
+
     private func fileRowButton(_ file: ProjectFileEntry, depth: Int, showSubtitle: Bool, inTree: Bool = false) -> some View {
-        let sub = !file.taskTitle.isEmpty ? CalmRailModel.cleanTitle(file.taskTitle) : file.path
-        return Button { _ = s.openFileInRightPanel(target: file.path, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, title: file.name) } label: {
+        Button { _ = s.openFileInRightPanel(target: file.path, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, title: file.name) } label: {
             HStack(spacing: 7) {
                 FileTypeIcon(path: file.iconHint)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(file.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                    if showSubtitle && !sub.isEmpty { Text(sub).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
+                    if showSubtitle { Text(file.path).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                if file.size > 0 { Text(FileViewerTarget.formatBytes(file.size)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
+                if file.hasGitChange {
+                    HStack(spacing: 4) {
+                        if file.added > 0 { Text("+\(file.added)").font(mono(11)).foregroundStyle(Ink.good) }
+                        if file.removed > 0 { Text("-\(file.removed)").font(mono(11)).foregroundStyle(Ink.alert) }
+                        if file.added == 0 && file.removed == 0, let b = gitBadge(file) { Text(b.label).font(mono(11)).foregroundStyle(b.color) }
+                    }.fixedSize()
+                } else if file.size > 0 { Text(FileViewerTarget.formatBytes(file.size)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
                 else if file.modified > 0 { Text(IdeStore.ago(s.now, file.modified)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
-                else if file.isMentioned && !showSubtitle { Text("Session").font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize() }
-            }.padding(.leading, (inTree ? 24 : 12) + CGFloat(depth) * 14).padding(.trailing, 12).padding(.vertical, 7).contentShape(Rectangle())
+            }.padding(.leading, (inTree ? 22 : 12) + CGFloat(depth) * 14).padding(.trailing, 12).padding(.vertical, 7).contentShape(Rectangle())
         }.buttonStyle(HandPlain()).handCursor().help(file.path)
     }
 }
