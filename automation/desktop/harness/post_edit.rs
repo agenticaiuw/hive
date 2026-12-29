@@ -1,6 +1,6 @@
 //! Fast deterministic PostToolUse file checks (<50ms) and structural scoped commit gate.
 use super::{canonical_folder, hook_state};
-use hive_protocol::rules::{is_source_file, read_text_file};
+use hive_protocol::rules::{is_source_file, is_test_source_file, read_text_file};
 use serde_json::Value;
 use std::path::Path;
 
@@ -88,7 +88,7 @@ pub(super) fn scoped_dirty_stats(folder: &str, touched: &[String]) -> Option<(us
     let bases = [top.as_str(), top_raw.as_str(), f_canon.as_str(), f_raw.as_str()];
     let rels: Vec<String> = touched.iter().map(|p| rel_from_bases(p, &bases)).filter(|s| !s.is_empty()).collect();
     let st_o = std::process::Command::new("git").args(["-C", &top, "status", "--porcelain", "-uall"]).output().ok().filter(|o| o.status.success())?;
-    let (mut dirty, mut net, mut tracked) = (0usize, 0usize, Vec::new());
+    let (mut dirty, mut net, mut tracked_prod) = (0usize, 0usize, Vec::new());
     for line in String::from_utf8_lossy(&st_o.stdout).lines() {
         if line.len() < 4 { continue; }
         let (st, mut rp) = (&line[..2], line[3..].trim());
@@ -96,12 +96,13 @@ pub(super) fn scoped_dirty_stats(folder: &str, touched: &[String]) -> Option<(us
         let rp = rp.trim_matches('"').replace('\\', "/");
         if !rels.iter().any(|r| r == &rp || r.eq_ignore_ascii_case(&rp)) { continue; }
         dirty += 1;
-        if st == "??" { net += read_text_file(&Path::new(&top).join(&rp)).map_or(0, |t| t.lines().count()); } else { tracked.push(rp); }
+        if is_test_source_file(&rp) { continue; }
+        if st == "??" { net += read_text_file(&Path::new(&top).join(&rp)).map_or(0, |t| t.lines().count()); } else { tracked_prod.push(rp); }
     }
     if dirty == 0 { return Some((0, 0)); }
     for cmd in [&["diff", "--numstat", "HEAD", "--"][..], &["diff", "--cached", "--numstat", "--"][..]] {
-        if tracked.is_empty() { break; }
-        if let Ok(o) = std::process::Command::new("git").args(["-C", &top]).args(cmd).args(&tracked).output() {
+        if tracked_prod.is_empty() { break; }
+        if let Ok(o) = std::process::Command::new("git").args(["-C", &top]).args(cmd).args(&tracked_prod).output() {
             if o.status.success() {
                 for l in String::from_utf8_lossy(&o.stdout).lines() { let c: Vec<&str> = l.split('\t').collect(); if c.len() >= 3 { net += c[0].parse::<usize>().unwrap_or(0) + c[1].parse::<usize>().unwrap_or(0); } }
                 if cmd[1] == "--numstat" { break; }
@@ -112,12 +113,12 @@ pub(super) fn scoped_dirty_stats(folder: &str, touched: &[String]) -> Option<(us
 }
 
 fn gate_msg(kind: &str, folder: &str, dirty: usize, net: usize) -> Option<String> {
-    (dirty >= 8 || net >= 250).then(|| format!("Scoped commit gate ({kind}): {dirty} session-touched files ({net} net changed lines) uncommitted in `{folder}`. Make a focused local `git commit` of your verified slice NOW (`git add`/`git commit`/`git diff`/`git status`/tests/`end_tasks` stay allowed; do NOT `git push`)."))
+    (dirty >= 8 || net >= 250).then(|| format!("Scoped commit gate ({kind}): {dirty} session-touched files ({net} net changed lines) uncommitted in `{folder}`. Make a focused local commit of your verified slice NOW (`git -C \"{folder}\" add <files> && git -C \"{folder}\" commit -m \"...\"`; tests/`git diff`/`git status`/`end_tasks` stay allowed; never force-push)."))
 }
 pub(super) fn is_scoped_commit_gate_exempt(target_path: &str) -> bool {
     let norm = norm_slashes(target_path.trim()).to_ascii_lowercase();
     let rel = norm.trim_start_matches("./");
-    rel == ".hive/decisions.jsonl" || rel.ends_with("/.hive/decisions.jsonl")
+    rel == ".hive/decisions.jsonl" || rel.ends_with("/.hive/decisions.jsonl") || is_test_source_file(target_path)
 }
 pub(super) fn pretool_scoped_commit_gate(p: &Path, session: &str, folder: &str, target_path: &str) -> Option<String> {
     if is_scoped_commit_gate_exempt(target_path) { return None; }
@@ -217,7 +218,15 @@ mod tests {
         let big = dir.join("src/big.rs"); std::fs::write(&big, "pub fn b() {}\n".repeat(255)).unwrap(); hook_state::record_touched(&st, "s1", &[(big.to_string_lossy().into(), 255)]);
         assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, "src/other.rs").unwrap().contains("255 net"));
         assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, ".hive/decisions.jsonl").is_none());
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, "tests/verify_test.rs").is_none());
         assert!(check_scoped_commit_stop(&st, "s1", &dir_s).unwrap().contains("255 net"));
+        git(&["add", "src/big.rs"]); git(&["commit", "-qm", "big"]);
+        // Large test-only edits do not trip the 250-line scoped commit gate.
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        let big_test = dir.join("tests/suite_test.rs"); std::fs::write(&big_test, "fn t() {}\n".repeat(380)).unwrap();
+        hook_state::record_touched(&st, "s1", &[(big_test.to_string_lossy().into(), 380)]);
+        assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s, "src/other.rs").is_none());
+        assert!(check_scoped_commit_stop(&st, "s1", &dir_s).is_none());
         // Windows backslash / \\?\ verbatim prefix normalization matches git porcelain forward slashes.
         assert_eq!(rel_from_bases(r"\\?\C:\Temp\repo\src\f0.rs", &["c:/temp/repo"]), "src/f0.rs");
         let _ = std::fs::remove_dir_all(&dir);

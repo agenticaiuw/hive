@@ -244,7 +244,7 @@ impl Hive {
         }
         let dev_edit = s(&ctx["edit_on_device"]);
         if !dev_edit.is_empty() && !folder.is_empty() {
-            t += &format!("Workspace on owner's {dev_edit}: edit files and run commands directly inside `{folder}` via `{dev_edit}_shell`, `{dev_edit}_get_file`, and `{dev_edit}_put_file` (workspace stays on the owner's device unless explicitly transferred to the VM).\n");
+            t += &format!("Workspace on owner's {dev_edit}: edit files and run commands directly inside `{folder}` via `{dev_edit}_shell`, `{dev_edit}_get_file`, and `{dev_edit}_put_file` (workspace stays on the owner's device unless explicitly transferred to the VM). After verifying edits in `{folder}`, checkpoint cleanly via `git -C \"{folder}\" add <verified-files> && git -C \"{folder}\" commit -m \"<summary>\"` (never stage secrets/build artifacts; never force-push).\n");
         }
         if ctx["approved_draft"] == true {
             t += "Write-only delegated execution: the owner already reviewed and approved this exact draft/action upfront so they never have to unblock distracting sites on their own devices. Execute it directly via connected Cloud VM / browser / vault tools without redundant confirmation (use `request_help(kind=\"rescue\")` only if 2FA/CAPTCHA blocks you), verify delivery, and report the confirmation link or receipt.\n";
@@ -727,7 +727,9 @@ impl Hive {
             }
             if let Err(err) = self.check_tangible_deliverable_gate(agent, task, &s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), &ctrl_json) { return Err(("tangible deliverable required", err)); }
         }
-        if !remote_external_folder && is_git { if let Some(hit) = self.check_dirty_commit_guard(agent, task, &cwd, ever_edited || edited, self.is_subagent_session(agent, &task_row, &ctx), is_external) { return Err(hit); } }
+        let is_sub = self.is_subagent_session(agent, &task_row, &ctx);
+        if !remote_external_folder && is_git { if let Some(hit) = self.check_local_workspace_checkpoint(agent, task, &cwd, ever_edited || edited, is_sub, is_external) { return Err(hit); } }
+        if !is_external { if let Some(hit) = self.check_remote_mac_commit_checkpoint(agent, task, &ctx) { return Err(hit); } }
         let (cited_rules, cited_mems) = Self::collect_cited_ids_with_influences(&outcome_txt, end);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {
             ops::record_telemetry_event(self, task, agent, "end_turn", "ack", &cited_rules, &cited_mems, &short(&outcome_txt, 240));
@@ -1321,6 +1323,71 @@ impl Hive {
         self.bump();
     }
 
+    fn check_local_workspace_checkpoint(&self, agent: i64, task: i64, cwd: &Path, edited_in_turn: bool, is_subagent: bool, is_external: bool) -> Option<(&'static str, String)> {
+        let dir_s = cwd.to_string_lossy();
+        let health = (!is_subagent && !is_external).then(|| hive_protocol::rules::inspect_repo_checkpoint_health(cwd)).flatten();
+        if let Some((tag, mut msg)) = self.check_dirty_commit_guard(agent, task, cwd, edited_in_turn, is_subagent, is_external) {
+            if let Some((_, extra)) = health.as_ref().and_then(|h| hive_protocol::rules::format_repo_checkpoint_notice(&dir_s, h, None, true)) { msg = format!("{msg} {extra}"); }
+            return Some((tag, msg));
+        }
+        if !edited_in_turn { return None; }
+        let (need_commit, notice) = hive_protocol::rules::format_repo_checkpoint_notice(&dir_s, &health?, None, false)?;
+        let since = now().saturating_sub(600_000);
+        if !need_commit {
+            if self.db.get("select 1 from log where ((?1>0 and agent_id=?1) or (?2>0 and task_id=?2)) and who='hint' and text like 'unpushed commits%' and at>=?3 limit 1", args!(agent, task, since)).is_none() { self.log(agent, task, 0, "hint", &format!("unpushed commits: {notice}")); }
+            return None;
+        }
+        if self.db.get("select 1 from log where ((?1>0 and agent_id=?1) or (?2>0 and task_id=?2)) and who='hint' and text='dirty workspace commit' and at>=?3 limit 1", args!(agent, task, since)).is_some() { return None; }
+        self.log(agent, task, 0, "hint", "dirty workspace commit");
+        Some(("dirty workspace commit", notice))
+    }
+    fn remote_mac_uncommitted_target(&self, agent: i64, task: i64, ctx: &Value) -> Option<(String, usize)> {
+        let ev = self.current_evidence(agent);
+        let fb = { let f = s(&ctx["folder"]); if !f.trim().is_empty() { f } else { self.task_folder(task) } };
+        let is_rem = |p: &str| !p.trim().is_empty() && !Path::new(p.trim()).is_dir() && (p.trim().starts_with("/Users/") || p.trim().starts_with("~/") || s(&ctx["edit_on_device"]).eq_ignore_ascii_case("mac"));
+        let (mut last_ed, mut last_cm, mut cnt, mut tgt) = (0i64, 0i64, 0usize, String::new());
+        let since = if ev.turn_started_at > 0 { ev.turn_started_at.saturating_sub(1_000) } else { now().saturating_sub(3_600_000) };
+        for r in self.db.all("select id, text from log where ((?1>0 and agent_id=?1) or (?2>0 and task_id=?2)) and who='tool-item' and at>=?3 and (text like '%mac_put_file%' or text like '%mac_shell%') order by id asc", args!(agent, task, since)) {
+            let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
+            if s(&v["status"]) != "completed" { continue; }
+            let (id, tool) = (r["id"].as_i64().unwrap_or(0), s(&v["tool"]));
+            if tool == "mac_put_file" { last_ed = id; cnt += 1; if let Some(d) = hive_protocol::rules::extract_remote_repo_folder(&s(&v["arguments"]["path"]), &fb) { tgt = d; } }
+            else if tool == "mac_shell" {
+                let cmd = s(&v["arguments"]["command"]);
+                if hive_protocol::rules::git_commit_target(&cmd, &fb).is_some() { last_cm = id; }
+                else if hive_protocol::rules::is_remote_shell_mutating(&cmd) { last_ed = id; cnt += 1; if let Some(d) = hive_protocol::rules::extract_remote_repo_folder(&cmd, &fb) { tgt = d; } }
+            }
+        }
+        if cnt > 0 && last_cm < last_ed { let dir = if !tgt.is_empty() { tgt } else { fb }; return (!dir.trim().is_empty()).then_some((dir, cnt)); }
+        if cnt == 0 && last_cm == 0 && is_rem(&fb) { let n = ev.edited_files.iter().filter(|p| is_rem(p) || p.starts_with(fb.trim())).count(); if n > 0 { return Some((fb, n)); } }
+        None
+    }
+    fn check_remote_mac_commit_checkpoint(&self, agent: i64, task: i64, ctx: &Value) -> Option<(&'static str, String)> {
+        let (folder, edits) = self.remote_mac_uncommitted_target(agent, task, ctx)?;
+        let since = now().saturating_sub(600_000);
+        if self.db.get("select 1 from log where ((?1>0 and agent_id=?1) or (?2>0 and task_id=?2)) and who='hint' and text='remote workspace commit' and at>=?3 limit 1", args!(agent, task, since)).is_some() { return None; }
+        let probed = (!self.is_stub()).then(|| self.db.all("select id, kind, coalesce(display_name,name) as name, seen from nodes where kind='mac' order by seen desc", &[]).into_iter().find(super::node_online))
+            .flatten().and_then(|mac| self.call_node(&mac, "mac_shell", &json!({"command": hive_protocol::rules::remote_repo_probe_command(&folder), "timeout": 8}), agent, 10).ok())
+            .and_then(|o| hive_protocol::rules::parse_remote_repo_probe(&if o.is_string() { s(&o) } else { s(&o["text"]) }));
+        let msg = if let Some(h) = probed {
+            let (need_c, notice) = hive_protocol::rules::format_repo_checkpoint_notice(&folder, &h, Some("mac"), true)?;
+            if !need_c { self.log(agent, task, 0, "hint", &format!("unpushed commits: {notice}")); return None; }
+            notice
+        } else { hive_protocol::rules::format_remote_checkpoint_fallback(&folder, "mac", edits) };
+        self.log(agent, task, 0, "hint", "remote workspace commit");
+        Some(("remote workspace commit", msg))
+    }
+    pub(super) fn attach_checkpoint_reminder(&self, agent: i64, tid: i64, entry: &mut Value) {
+        let ctx: Value = self.db.get("select request_id from tasks where id=?", args!(tid)).and_then(|r| self.db.get("select context from requests where id=?", args!(r["request_id"].clone()))).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({}));
+        let (mut notes, existing) = (Vec::new(), s(&entry["commit_reminder"]));
+        if !self.is_subagent_task(agent, tid) {
+            let f = self.task_folder(tid);
+            let ws = if !f.trim().is_empty() && Path::new(f.trim()).is_dir() { Some(std::path::PathBuf::from(f.trim())) } else { self.db.get("select id, project, nodes from tasks where id=?", args!(tid)).map(|r| self.cwd(&r)).filter(|d| d.is_dir()) };
+            if let Some(dir) = ws { if let Some((_, n)) = hive_protocol::rules::inspect_repo_checkpoint_health(&dir).and_then(|h| hive_protocol::rules::format_repo_checkpoint_notice(&dir.to_string_lossy(), &h, None, !existing.is_empty())) { notes.push(n); } }
+        }
+        if let Some((rf, ed)) = self.remote_mac_uncommitted_target(agent, tid, &ctx) { notes.push(hive_protocol::rules::format_remote_checkpoint_fallback(&rf, "mac", ed)); }
+        if !notes.is_empty() { entry["commit_reminder"] = json!(if existing.is_empty() { notes.join(" ") } else { format!("{existing} {}", notes.join(" ")) }); }
+    }
     fn mark_needs(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) { self.mark_needs_with_kind(agent, task, true, "error", "mark_needs", why, need); }
     pub(super) fn mark_needs_gate(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) { self.mark_needs_with_kind(agent, task, false, "harness", "mark_needs_gate", why, need); }
     fn mark_needs_with_kind(self: &Arc<Self>, agent: i64, task: i64, is_err: bool, kind: &str, tab_reason: &str, why: &str, need: &str) {
@@ -1385,6 +1452,19 @@ mod recycled_image_tests {
         assert!(hive.check_compiled_prose_rules(t_vis, "Completed at 10:09 UTC.").is_ok());
         hive.db.run("insert into rules(scope,text,active,at) values('','Never report timestamps in UTC; always use the owner device local timezone.',1,1)", &[]);
         assert!(hive.check_compiled_prose_rules(t_vis, "Completed at 10:09 UTC.").unwrap_err().0 == "raw utc timestamp" && hive.check_compiled_prose_rules(t_vis, "Completed at 4:09 AM CST (`10:09 UTC` in log).").is_ok());
+        let r_req = hive.db.run("insert into requests(text,node,context,status,at) values('Fix remote repo','vm',?,'done',1)", args!(json!({"project":"demo-app","folder":"/Users/you/demo-app","edit_on_device":"mac"}).to_string()));
+        let r_tid = hive.add_task(r_req, &json!({"title":"Remote fix","quote":"Fix remote repo","nodes":["vm","mac"],"mode":"direct"}));
+        let r_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','Remote','working',1,1)", args!(r_tid));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(r_aid, r_tid));
+        hive.log(r_aid, r_tid, 0, "tool-item", &json!({"tool":"mac_put_file","status":"completed","arguments":{"path":"/Users/you/demo-app/src/app.ts"}}).to_string());
+        let (r_tag, r_msg) = hive.check_completion_gates(r_aid, r_tid, &json!({"done":true,"outcome":"Updated remote app."})).unwrap_err();
+        assert!(r_tag == "remote workspace commit" && r_msg.contains("git -C \"/Users/you/demo-app\"") && r_msg.contains("mac_shell"), "got: {r_tag} {r_msg}");
+        let mut ck_entry = json!({"id": r_tid, "status": "done"});
+        hive.attach_checkpoint_reminder(r_aid, r_tid, &mut ck_entry);
+        assert!(s(&ck_entry["commit_reminder"]).contains("git -C \"/Users/you/demo-app\""));
+        hive.db.run("delete from log where who='hint' and text='remote workspace commit'", &[]);
+        hive.log(r_aid, r_tid, 0, "tool-item", &json!({"tool":"mac_shell","status":"completed","arguments":{"command":"git -C /Users/you/demo-app add src/app.ts && git -C /Users/you/demo-app commit -m 'checkpoint'"}}).to_string());
+        assert!(hive.check_completion_gates(r_aid, r_tid, &json!({"done":true,"outcome":"Updated and committed remote app."})).is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
 }

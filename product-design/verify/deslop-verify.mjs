@@ -423,15 +423,18 @@ export async function auditDeslopUrl(target, opts = {}) {
     const targets = await (await fetch(browser.wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*/, '/json/list'))).json();
     ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
-    let seq = 1; const pend = new Map();
+    let seq = 1, onLoad = null; const pend = new Map();
     ws.addEventListener('message', ev => {
       const m = JSON.parse(ev.data);
+      if (m.method === 'Page.loadEventFired' && onLoad) { const fn = onLoad; onLoad = null; fn(); }
       if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); }
     });
     const cdp = (method, params = {}) => new Promise((resolve, reject) => { const id = seq++; pend.set(id, { resolve, reject }); ws.send(JSON.stringify({ id, method, params })); });
     await cdp('Page.enable'); await cdp('Runtime.enable');
     await cdp('Emulation.setDeviceMetricsOverride', { width: opts.width || 1280, height: opts.height || 800, deviceScaleFactor: 2, mobile: Boolean(opts.mobile) });
+    const loaded = new Promise(r => { const t = setTimeout(() => { onLoad = null; r(); }, opts.loadTimeoutMs ?? 8_000); onLoad = () => { clearTimeout(t); r(); }; });
     await cdp('Page.navigate', { url });
+    await loaded;
     await new Promise(r => setTimeout(r, opts.waitMs ?? 250));
     const metrics = (await cdp('Runtime.evaluate', { returnByValue: true, expression: buildDeslopDomExpression({ ...opts, profile }) })).result?.value;
     return { target, mode: 'dom', metrics, violations: collectDomViolations(metrics, opts.check || 'all', { ...opts, profile }) };

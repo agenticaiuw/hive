@@ -238,10 +238,18 @@ impl Hive {
         let (id, arguments) = (crate::api::random(12), if name.contains("password") { json!({}) } else { a.clone() });
         let rec = |st: &str, out: &str| self.log(agent, task, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out}).to_string());
         rec("inProgress", "");
-        let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else { name.into() };
+        let is_remote_put = matches!(name, "mac_put_file" | "windows_put_file");
+        let is_remote_shell = matches!(name, "mac_shell" | "windows_shell");
+        let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else if is_remote_put { s(&a["path"]) } else { name.into() };
         let (ok, mut text, images) = match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }) {
             Ok(v) => {
-                self.record_evidence_for_epoch(agent, call_epoch, false, &ev_cmd, None);
+                self.record_evidence_for_epoch(agent, call_epoch, is_remote_put, &ev_cmd, None);
+                if is_remote_shell && hive_protocol::rules::is_remote_shell_mutating(&ev_cmd) {
+                    if let Some(rfolder) = hive_protocol::rules::extract_remote_repo_folder(&ev_cmd, &self.task_folder(task)) {
+                        self.record_evidence_for_epoch(agent, call_epoch, false, &format!("git -C \"{rfolder}\" apply"), None);
+                        if agent > 0 && self.runner_epoch(agent) == call_epoch { self.with_evidence_mut(agent, |ev| { ev.edited_files.insert(rfolder); }); }
+                    }
+                }
                 let images: Vec<String> = v["images"].as_array().map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 for img in &images {
                     if let Some((hdr, enc)) = img.split_once(',') {
@@ -732,7 +740,11 @@ impl Hive {
                         if let Some(trow) = self.db.get("select * from tasks where id=?", args!(task)) {
                             let cwd = self.cwd(&trow);
                             if cwd.join(".git").exists() {
-                                if let Some(bloat) = hive_protocol::rules::bloat_report_from(&cwd.to_string_lossy(), &base_ref, &[]) {
+                                let scope: Vec<String> = ev.edited_files.iter().map(|p| std::path::Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())).collect();
+                                let bloat = if !scope.is_empty() { hive_protocol::rules::bloat_report_scoped(&cwd.to_string_lossy(), &base_ref, &[], &scope) }
+                                    else if self.is_subagent_task(agent, task) { None }
+                                    else { hive_protocol::rules::bloat_report_from(&cwd.to_string_lossy(), &base_ref, &[]) };
+                                if let Some(bloat) = bloat {
                                     msg.push_str(&format!("\n[Milestone diff-growth notice (0 tokens): {}]", short(&bloat, 260)));
                                 }
                             }
@@ -1073,7 +1085,8 @@ impl Hive {
                     }
                     let owner_agent = if (is_assigned_target || is_same_named_project_authorized) && row_aid > 0 { row_aid } else { agent };
                     if item["done"] == true {
-                        let res = self.close_checklist_task_done(owner_agent, tid, &row, &item, ts, if is_assigned_target { task } else { 0 })?;
+                        let mut res = self.close_checklist_task_done(owner_agent, tid, &row, &item, ts, if is_assigned_target { task } else { 0 })?;
+                        self.attach_checkpoint_reminder(agent, tid, &mut res);
                         if is_assigned_target {
                             self.log(agent, task, 0, "hive", &format!("Saved verified deliverable directly to assigned target task #{tid}."));
                         } else if is_same_named_project_authorized && row_aid != agent {
