@@ -370,6 +370,9 @@ impl Hive {
                 return Err(format!("Blocked command: {why}."));
             }
         }
+        if let Some(err) = self.check_mac_background_window_guard(name, a, agent) {
+            return Err(err);
+        }
         if let Some((action, summary, target_app, target_url, preview, preview_html)) = self.classify_one_way_door_with_ctx(name, a) {
             let covered_by_outbound_grant = matches!(action, "publish_action" | "outbound_message")
                 && self.has_recent_outbound_grant(task, &target_app, &target_url);

@@ -411,11 +411,13 @@ mod guards;
 mod bloat;
 mod outbound;
 pub mod compiler;
+pub mod mac_gui;
 pub mod rationale;
 pub mod verifiers;
 pub use bloat::*;
 pub use compiler::*;
 pub use guards::*;
+pub use mac_gui::*;
 pub use outbound::*;
 
 #[path = "../audit.rs"]

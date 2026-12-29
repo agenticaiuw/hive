@@ -111,5 +111,6 @@ impl Hive {
             || e.contains("coordinator_conflict")
             || e.starts_with("A floating approval popup is already active")
             || e.starts_with("Blocked one-way door [approval=")
+            || e.starts_with("Blocked background macOS window")
     }
 }

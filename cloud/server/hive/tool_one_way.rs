@@ -7,6 +7,26 @@ use std::collections::{HashMap};
 use std::sync::Arc;
 
 impl Hive {
+    pub(crate) fn holds_mac_takeover_lock(&self, agent: i64) -> bool {
+        if agent <= 0 { return false; }
+        let input_nodes: Vec<String> = self.locks.lock().unwrap().iter()
+            .filter_map(|(k, (holder, _))| (*holder == agent).then(|| k.strip_suffix(" input").map(String::from)).flatten())
+            .collect();
+        input_nodes.into_iter().any(|nid| {
+            self.db.get("select kind from nodes where id=?", args!(nid)).map_or(true, |r| s(&r["kind"]) == "mac")
+        })
+    }
+    pub(super) fn check_mac_background_window_guard(&self, name: &str, a: &Value, agent: i64) -> Option<String> {
+        if !matches!(name, "mac_shell" | "mac_apple") || self.holds_mac_takeover_lock(agent) {
+            return None;
+        }
+        if name == "mac_shell" {
+            let cmd = ["command", "cmd"].iter().map(|k| s(&a[*k])).find(|v| !v.is_empty()).unwrap_or_default();
+            hive_protocol::rules::check_mac_background_window_cmd(&cmd)
+        } else {
+            hive_protocol::rules::check_mac_apple_foreground(a)
+        }
+    }
     pub(super) fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
         if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
             let site = s(&a["site"]);

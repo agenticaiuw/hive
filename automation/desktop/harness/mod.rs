@@ -637,6 +637,8 @@ pub mod hook {
                 hook_state::record_touched(&state_path, session, &files);
                 if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, session)) { return Some(deny_pretool(agy, msg)); } else { super::approvals::observe_pre_edit(&state_path, &[session, raw_sid, root_session_id(e)], &folder, &files); }
             }
+            let base_t = norm_tool_base(e, &tname);
+            if let Some(deny) = super::approvals::gate_mac_window_pretool(&state_path, hive, agy, e, &base_t, shell_cmd(e)) { return Some(deny); }
             if let Some(cmd) = shell_cmd(e) {
                 if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(cmd) { return Some(deny_pretool(agy, format!("Blocked shell command: {why}."))); }
                 if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd) { return Some(deny); }

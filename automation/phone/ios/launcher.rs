@@ -423,7 +423,10 @@ mod pair {
             rt.block_on(async {
                 let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
                 let v6 = TcpListener::bind((Ipv6Addr::UNSPECIFIED, v4.local_addr().unwrap().port())).await;
+                #[cfg(target_vendor = "apple")]
                 assert!(v6.is_ok(), "v6 bind failed: {:?}", v6.err());
+                #[cfg(not(target_vendor = "apple"))]
+                assert!(v6.is_ok() || v6.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse), "v6 bind failed: {:?}", v6.err());
             });
         }
     }

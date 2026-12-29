@@ -1,6 +1,6 @@
 //! External-harness PreToolUse floating 1-click Approval HUD gate (`POST /api/approvals` + poll).
 use super::{canonical_folder, hook::{deny_pretool, PRETOOL_CACHE_TTL}, hook_state, mcp::Hive, urlencode};
-use hive_protocol::rules::{analyze_shell_paths, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell, is_protected_path};
+use hive_protocol::rules::{analyze_shell_paths, check_mac_apple_foreground, check_mac_background_window_cmd, check_mac_background_window_cmd_local, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell, is_protected_path};
 use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
@@ -193,6 +193,55 @@ pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, 
     }
     Some(waiting_deny(agy, &why))
 }
+pub(super) fn check_mac_window_pretool(is_mac_host: bool, e: &Value, base_tool: &str, cmd: Option<&str>, holds_takeover: bool) -> Option<String> {
+    if holds_takeover { return None; }
+    let roots = [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"], e];
+    if base_tool == "device" {
+        for r in roots {
+            for o in [r, &r["Arguments"], &r["arguments"]] {
+                if o["action"].as_str().unwrap_or("").eq_ignore_ascii_case("call") {
+                    let dt = o["tool"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                    let da = &o["args"];
+                    if dt == "mac_shell" {
+                        let c = da["command"].as_str().or(da["cmd"].as_str()).unwrap_or("");
+                        if let Some(err) = check_mac_background_window_cmd(c) { return Some(err); }
+                    } else if dt == "mac_apple" {
+                        if let Some(err) = check_mac_apple_foreground(da) { return Some(err); }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if base_tool == "mac_shell" {
+        return cmd.and_then(check_mac_background_window_cmd);
+    }
+    if base_tool == "mac_apple" {
+        for r in roots {
+            for o in [r, &r["Arguments"], &r["arguments"]] {
+                if o.is_object() {
+                    if let Some(err) = check_mac_apple_foreground(o) { return Some(err); }
+                }
+            }
+        }
+        return None;
+    }
+    if is_mac_host {
+        return cmd.and_then(check_mac_background_window_cmd_local);
+    }
+    None
+}
+pub(super) fn gate_mac_window_pretool(state_path: &Path, hive: Hive, agy: bool, e: &Value, base_tool: &str, cmd: Option<&str>) -> Option<Value> {
+    let err = check_mac_window_pretool(crate::os::KIND == "mac", e, base_tool, cmd, false)?;
+    let my_aid: i64 = std::env::var("HIVE_AGENT_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if my_aid > 0 {
+        let locks = hook_state::cached_get(state_path, "locks", PRETOOL_CACHE_TTL, || hive("GET", "/api/locks", None));
+        if locks.as_array().into_iter().flatten().any(|l| l["agent"].as_i64() == Some(my_aid) && l["lock"].as_str().is_some_and(|k| k.ends_with(" input"))) {
+            return None;
+        }
+    }
+    Some(deny_pretool(agy, err))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +362,23 @@ mod tests {
         assert!(gate(&["sub-2", "root-1"], "rm -rf /Users/you/app/font/tmp_probe.py /Users/you/app/tmp_stage").is_none());
         assert!(gate(&["root-1"], "rm -rf /Users/you/app/font/__pycache__ /Users/you/app/font/build_font.py").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_window_pretool_blocks_external_mac_gui_launches_and_spares_safe_or_takeover() {
+        let repro = "cat <<'EOF' > /tmp/wk_repro2.swift\nimport AppKit\nlet win = NSWindow()\nwin.orderBack(nil)\napp.run()\nEOF\nswiftc /tmp/wk_repro2.swift -o /tmp/wk_repro2 && /tmp/wk_repro2";
+        assert!(check_mac_window_pretool(true, &json!({}), "run_command", Some(repro), false).is_some());
+        assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("open -a Safari"), false).is_some());
+        assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("osascript -e 'tell application \"Safari\" to activate'"), false).is_some());
+        assert!(check_mac_window_pretool(false, &json!({"tool_input":{"action":"call","tool":"mac_shell","args":{"command":"open -a Safari"}}}), "device", None, false).is_some());
+        assert!(check_mac_window_pretool(false, &json!({"tool_input":{"action":"call","tool":"mac_apple","args":{"action":"osascript","script":"tell application \"Safari\" to activate"}}}), "device", None, false).is_some());
+        assert!(check_mac_window_pretool(false, &json!({"tool_input":{"action":"osascript","script":"tell application \"Safari\" to activate"}}), "mac_apple", None, false).is_some());
+        // Legitimate commands, non-Mac local commands, and active takeover sessions are allowed.
+        assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("swiftc -parse-as-library -typecheck automation/desktop/mac/*.swift"), false).is_none());
+        assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("bash automation/desktop/chat.test.sh"), false).is_none());
+        assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("rg \"NSWindow\" automation/desktop/mac/"), false).is_none());
+        assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("osascript -e 'tell application \"Mail\" to get sender of every message of inbox'"), false).is_none());
+        assert!(check_mac_window_pretool(true, &json!({}), "bash", Some("open -a Safari"), true).is_none());
+        assert!(check_mac_window_pretool(false, &json!({}), "bash", Some("npx playwright test --headed"), false).is_none());
     }
 }

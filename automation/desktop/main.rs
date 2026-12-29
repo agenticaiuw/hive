@@ -561,6 +561,10 @@ mod common {
                         "Hand back Mac control before running shell commands: mac_input(action=\"hand_back\").".into(),
                     );
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(why) = hive_protocol::rules::check_mac_background_window_cmd_local(st("command")) {
+                    return Err(why);
+                }
                 if os::blocks_automation_popup(st("command")) {
                     return Err("Blocked osascript 'tell application' (triggers per-app macOS Automation popups). Use Hive's zero-popup universal tools instead: mac_input(action=\"open\"|\"read\"|\"press\"|\"set_value\"|\"close_app\", app=...), mac_screenshot(app=...), mac_apple, or direct SQLite/file reads.".into());
                 }
