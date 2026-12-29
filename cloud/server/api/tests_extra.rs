@@ -232,14 +232,23 @@ fn batch_subagent_resume_respects_concurrency_cap_and_dismiss_drops_paused() {
         sub_ids.push(stid);
     }
 
-    // Resume all 6 paused subagents: at most MAX_CONCURRENT_SUBAGENTS (4) start immediately; remaining 2 queue cleanly!
+    // Resume all 6 paused writer subagents: at most MAX_CONCURRENT_WRITERS (3) start immediately; remaining 3 queue cleanly!
     let (st_r, res_r) = call("POST", &format!("/api/tasks/{p_tid}/subagents/resume-paused"), json!({}));
-    assert_eq!((st_r, res_r["ok"].as_bool(), res_r["count"].as_i64(), res_r["started"].as_i64(), res_r["queued"].as_i64()), (200, Some(true), Some(6), Some(4), Some(2)));
+    assert_eq!((st_r, res_r["ok"].as_bool(), res_r["count"].as_i64(), res_r["started"].as_i64(), res_r["queued"].as_i64()), (200, Some(true), Some(6), Some(3), Some(3)));
     let queued_cnt = sub_ids.iter().filter(|&&id| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]) == "queued").count();
-    assert_eq!(queued_cnt, 2, "excess paused subagents must queue instead of bypassing concurrency cap");
+    assert_eq!(queued_cnt, 3, "excess paused writer subagents must queue instead of bypassing writer cap");
+
+    // A paused readonly subagent resumes immediately in the reader swimlane even while all 3 writer slots are active!
+    let ro_rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Read',?,'direct','')", args!(json!({"parent_task_id": p_tid, "project": "proj-a", "subagent_mode": "readonly"}).to_string()));
+    let ro_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','ReadSub','idle',1,1)", &[]);
+    let ro_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,needs_is_error,needs_kind,why,need,agent_id,mode,at,updated) values(?,'proj-a','ReadSub','Read','[\"vm\"]','needs',1,'error','transient fail','Retry',?,'direct',1,1)", args!(ro_rid, ro_aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(ro_tid, ro_aid));
+    let (st_ro, res_ro) = call("POST", &format!("/api/tasks/{p_tid}/subagents/resume-paused"), json!({"ids": [ro_tid]}));
+    assert_eq!((st_ro, res_ro["started"].as_i64(), res_ro["queued"].as_i64()), (200, Some(1), Some(0)));
+    let _ = hive.pause_task(ro_tid);
 
     // Stop resumed stub runners cleanly, then put 3 subagents back into `needs` and test selective + bulk dismiss-paused.
-    for &id in &sub_ids[0..4] { let _ = hive.pause_task(id); }
+    for &id in &sub_ids[0..3] { let _ = hive.pause_task(id); }
     for &id in &sub_ids[0..3] {
         hive.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error' where id=?", args!(id));
     }

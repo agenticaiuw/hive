@@ -442,13 +442,15 @@ fn classify_routing_tier_with_reason(spec: &Value, is_subagent: bool) -> (Routin
     if !is_subagent { return (RoutingTier::FullRigor, "top-level owner task -> full rigor (R357)"); }
     if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true
         || !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) { return (RoutingTier::FullRigor, "explicit model/effort override preserved"); }
-    if spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor (R357)"); }
+    let mode = { let m = s(&spec["mode"]).trim().to_ascii_lowercase(); if m.is_empty() { s(&spec["subagent_mode"]).trim().to_ascii_lowercase() } else { m } };
+    let is_ro_mode = matches!(mode.as_str(), "readonly" | "read_only" | "read-only");
+    if mode == "write" || spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor (R357)"); }
     let (role, kind) = (s(&spec["role"]).trim().to_ascii_lowercase(), s(&spec["kind"]).trim().to_ascii_lowercase());
     let prompt = { let p = s(&spec["prompt"]); if p.trim().is_empty() { s(&spec["quote"]) } else { p } };
     let combined = format!("{role} {kind} {} {prompt}", s(&spec["title"])).to_ascii_lowercase();
     if HIGH_RIGOR_ROLES.contains(&role.as_str()) || HIGH_RIGOR_ROLES.contains(&kind.as_str()) || HIGH_RIGOR_PHRASES.iter().any(|p| combined.contains(p))
         || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && HIGH_RIGOR_TOKENS.contains(&t)) { return (RoutingTier::FullRigor, "coding/architecture/verification/review intent -> full rigor (R357)"); }
-    if spec["read_only"] == true || spec["readonly"] == true || FAST_SCAN_ROLES.contains(&role.as_str()) || FAST_SCAN_KINDS.contains(&kind.as_str()) {
+    if is_ro_mode || spec["read_only"] == true || spec["readonly"] == true || FAST_SCAN_ROLES.contains(&role.as_str()) || FAST_SCAN_KINDS.contains(&kind.as_str()) {
         return (RoutingTier::FastReadOnlyScan, "strictly bounded read-only/research/triage scan");
     }
     (RoutingTier::FullRigor, "default full rigor (R357)")
@@ -608,8 +610,50 @@ pub(crate) fn resolve_direct_runtime(hive: &Hive, b: &Value, parent_row: Option<
     resolve_direct_runtime_base(hive, b, parent_row)
 }
 
+/// Steps up a subagent running a fast/lighter model or low/medium effort by one capability/effort tier
+/// when `same_twice` triggers (`gate_rejections == 2`), staying within healthy live-catalog models.
+pub(crate) fn step_up_subagent_tier(hive: &Hive, cur_prov: &str, cur_model: &str, cur_effort: &str) -> Option<(String, String, String)> {
+    let cur_fast = is_fast_tier_model(cur_model);
+    let eff_low = cur_effort.trim().to_ascii_lowercase();
+    let next_effort = match eff_low.as_str() { "" | "none" | "minimal" | "low" => "medium", "medium" => "high", _ => "" };
+    if !cur_fast && next_effort.is_empty() { return None; }
+    let target_eff = if !next_effort.is_empty() { next_effort.to_string() } else { eff_low };
+    if !cur_fast { return Some((cur_prov.to_string(), cur_model.to_string(), target_eff)); }
+    let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
+    let cur_fam = canonicalize_display_model(strip_effort_suffix(cur_model)).to_ascii_lowercase();
+    let mut seen = Vec::<String>::new();
+    let mut best: Option<(u8, usize, String)> = None;
+    for (idx, raw) in hive.provider_models(cur_prov).into_iter().enumerate() {
+        let fam = canonicalize_display_model(if cur_prov.eq_ignore_ascii_case("antigravity") { strip_effort_suffix(&raw) } else { raw.as_str() });
+        let fl = fam.to_ascii_lowercase();
+        if fam.is_empty() || fl == cur_fam || fl.contains("orchestrator") || is_fast_tier_model(&fam) || seen.contains(&fl) { continue; }
+        seen.push(fl.clone());
+        if quarantined.contains(&(cur_prov.to_ascii_lowercase(), fl.clone())) { continue; }
+        let q_pen = match super::router::model_quota_status(hive, cur_prov, &fam, &quotas, &db_drops) {
+            super::router::ModelQuotaState::Exhausted { .. } => continue,
+            super::router::ModelQuotaState::LowQuota { .. } => 10u8,
+            super::router::ModelQuotaState::Healthy { .. } => 0u8,
+        };
+        let tier_rank = if fl.contains("carbon") || fl.contains("sonnet") { 0u8 } else if fl.contains("neon") || fl.contains("opus") || fl.contains("pro") { 1 } else { 2 };
+        let cand = (q_pen + tier_rank, idx, fam);
+        if best.as_ref().is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) { best = Some(cand); }
+    }
+    if let Some((_, _, fam)) = best { return Some((cur_prov.to_string(), fam, target_eff)); }
+    if let Some((fp, fm, fe)) = super::router::pick_best_failover_target(hive, cur_prov, cur_model, &target_eff) {
+        if !is_fast_tier_model(&fm) { return Some((fp, fm, fe)); }
+    }
+    if let Ok(eng) = hive.resolve_engine(cur_prov) {
+        let (dm, de) = Hive::default_for_engine(&eng);
+        let dfam = canonicalize_display_model(super::model_family(&eng, dm));
+        if !dfam.is_empty() && !dfam.eq_ignore_ascii_case(&cur_fam) && !is_fast_tier_model(&dfam) {
+            return Some((cur_prov.to_string(), dfam, if target_eff.is_empty() { de.to_string() } else { target_eff }));
+        }
+    }
+    (!next_effort.is_empty()).then(|| (cur_prov.to_string(), cur_model.to_string(), target_eff))
+}
+
 pub(crate) fn reconfigure_subagent(hive: &std::sync::Arc<Hive>, to_tid: i64, a: &Value) -> Result<Value, String> {
-    let mut cfg = serde_json::json!({"resume": true});
+    let mut cfg = serde_json::json!({"resume": a["resume"].as_bool().unwrap_or(true)});
     let cur = hive.db.get("select provider, model, effort from tasks where id=?", crate::args!(to_tid));
     let has_any = ["provider", "model", "effort"].iter().any(|k| !s(&a[*k]).trim().is_empty());
     if has_any {
@@ -621,6 +665,20 @@ pub(crate) fn reconfigure_subagent(hive: &std::sync::Arc<Hive>, to_tid: i64, a: 
         }
     }
     hive.update_task_config(to_tid, &cfg)
+}
+
+/// Automatically escalates a subagent running a fast/lighter model or low/medium effort
+/// on its 2nd consecutive same-gate rejection (`same_twice`) and returns a log/prompt note.
+pub(crate) fn escalate_subagent_on_double_rejection(hive: &std::sync::Arc<Hive>, agent: i64, task: i64, tag: &str) -> String {
+    let Some(tr) = hive.db.get("select t.provider, t.model, t.effort, coalesce(a.kind,'') as akind, coalesce(a.model,'') as amod, coalesce(a.effort,'') as aeff from tasks t left join agents a on a.id=t.agent_id where t.id=?", crate::args!(task)) else { return String::new(); };
+    let cur_p = { let p = s(&tr["provider"]); if !p.trim().is_empty() { p } else { s(&tr["akind"]) } };
+    let cur_m = { let m = s(&tr["model"]); if !m.trim().is_empty() { m } else { s(&tr["amod"]) } };
+    let cur_e = { let e = s(&tr["effort"]); if !e.trim().is_empty() { e } else { s(&tr["aeff"]) } };
+    let Some((np, nm, ne)) = step_up_subagent_tier(hive, &cur_p, &cur_m, &cur_e) else { return String::new(); };
+    let Ok(res) = reconfigure_subagent(hive, task, &serde_json::json!({"provider": np, "model": nm, "effort": ne, "resume": false})) else { return String::new(); };
+    let note = format!("Auto-escalated subagent #{task} tier from {cur_m}/{cur_e} to {}/{} after 2nd same-gate rejection ({tag}).", s(&res["model"]), s(&res["effort"]));
+    hive.log(agent, task, 0, "hive", &note);
+    format!("[{note}]\n")
 }
 
 #[cfg(test)]

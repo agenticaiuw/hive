@@ -1143,13 +1143,14 @@ fn paused_child_subagents(hive: &Hive, parent_tid: i64, b: &Value) -> Result<Vec
 
 pub(super) fn handle_resume_paused_subagents(hive: &Arc<Hive>, parent_tid: i64, b: &Value) -> Res {
     let candidates = match paused_child_subagents(hive, parent_tid, b) { Ok(v) => v, Err(r) => return r };
-    let (mut running, _) = hive.session_subagent_counts(parent_tid);
+    let mut pools = hive.session_subagent_pool_counts(parent_tid);
     let ts = now();
     let (mut resumed, mut started, mut queued) = (Vec::new(), 0usize, 0usize);
     for (sub_tid, sub_aid) in candidates {
-        if running < crate::hive::scheduler::MAX_CONCURRENT_SUBAGENTS {
+        let ro = hive.is_readonly_subagent_task(sub_tid);
+        if pools.running_for(ro) < crate::hive::SubagentPoolCounts::cap_for(ro) {
             if hive.resume_task(sub_tid).is_ok() {
-                running += 1;
+                if ro { pools.running_readers += 1; } else { pools.running_writers += 1; }
                 started += 1;
                 resumed.push(sub_tid);
             }

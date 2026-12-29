@@ -250,8 +250,11 @@ impl Hive {
             }
             let active_subs = self.session_active_subagents(aid_for_tasks, tid_for_subs);
             if !active_subs.is_empty() {
-                let running_cnt = active_subs.iter().filter(|r| matches!(s(&r["status"]).as_str(), "open" | "working")).count();
-                t += &format!("\nActive/queued subagents already running for this session ({running_cnt}/{} concurrent slots — do NOT duplicate their work):\n", super::scheduler::MAX_CONCURRENT_SUBAGENTS);
+                let pools = self.session_subagent_pool_counts(tid_for_subs);
+                t += &format!(
+                    "\nActive/queued subagents already running for this session (writers {}/{}, readers {}/{} — do NOT duplicate their work):\n",
+                    pools.running_writers, super::scheduler::MAX_CONCURRENT_WRITERS, pools.running_readers, super::scheduler::MAX_CONCURRENT_READERS
+                );
                 for sub in &active_subs {
                     let pr = s(&sub["progress"]);
                     let suffix = if pr.trim().is_empty() { String::new() } else { format!(" — {}", short(pr.trim(), 120)) };
@@ -311,7 +314,7 @@ impl Hive {
                 t += "\nSubagent tracking & reporting: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal steps. You report strictly to your parent lead agent — NEVER ask the human owner directly for scope, file-boundary, sibling-worker coordination, or implementation choices. Return blockers or questions to your lead agent via `end_turn(done=false, why=..., need=...)` or `handoff`; only the lead agent decides whether to escalate to the owner. Finish and report your verified deliverable via `end_turn` (1-3 short scannable visible lines + visible screenshots/links above `<details>`). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n";
             }
         } else {
-            t += "\nProject Lead Manager (strict pure non-blocking orchestrator): immediately register every discrete owner ask via `add_tasks`, manage rules/tasks/subagents, recover paused subagents, and delegate ALL substantive coding, research, and browser execution to specialist `spawn_subagent(title, prompt, provider, model, effort)` workers (2–4 cohesive tracks; max 4 concurrent, extras auto-queue) — NEVER execute long solo coding/research on the lead thread so new owner prompts are answered immediately without interrupting active work. Use `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding with verbatim `quote` — NEVER invent subtasks for internal phases; declare `depends_on`/`writes`/`reads` broadly for shared files/schemas/builds; keep `end_tasks` outcomes to 1-3 short scannable lines + visible screenshots/links above `<details>`), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'|'resume'|'drop'), `ui`, `request_help` on demand.\n";
+            t += "\nProject Lead Manager (strict pure non-blocking orchestrator): immediately register every discrete owner ask via `add_tasks`, manage rules/tasks/subagents, recover paused subagents, and delegate ALL substantive coding, research, and browser execution to specialist `spawn_subagent(title, prompt, provider, model, effort)` workers (2–4 cohesive tracks; max 3 writers + 3 readers concurrent, extras auto-queue) — NEVER execute long solo coding/research on the lead thread so new owner prompts are answered immediately without interrupting active work. Use `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding with verbatim `quote` — NEVER invent subtasks for internal phases; declare `depends_on`/`writes`/`reads` broadly for shared files/schemas/builds; keep `end_tasks` outcomes to 1-3 short scannable lines + visible screenshots/links above `<details>`), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'|'resume'|'drop'), `ui`, `request_help` on demand.\n";
         }
         if let Some(signin) = self.autonomous_signin_guidance() { t += &format!("\n{signin}"); }
         let followups: String = self.db.all(
@@ -700,20 +703,6 @@ impl Hive {
         Err(if last_err.is_empty() { "no verifier engine available".to_string() } else { last_err })
     }
 
-    pub(super) fn protected_file_hash(cwd: &Path, rel: &str) -> Option<String> {
-        std::fs::read(cwd.join(rel)).ok().map(|b| crate::api::hash(&String::from_utf8_lossy(&b)))
-    }
-
-    pub(super) fn snapshot_protected_files(cwd: &Path, base_ref: &str) -> std::collections::HashMap<String, Option<String>> {
-        let mut snap = std::collections::HashMap::new();
-        for f in hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref) {
-            if hive_protocol::rules::is_protected_path(&f) {
-                snap.insert(f.clone(), Self::protected_file_hash(cwd, &f));
-            }
-        }
-        snap
-    }
-
     pub(crate) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
         let (edited, ever_edited, edited_files, base_head, protected_baseline) = {
             let ev = self.current_evidence(agent);
@@ -781,6 +770,7 @@ impl Hive {
             }
             rules_list
         } else { vec![] };
+        self.run_subagent_verify_cmd(agent, task, &ctx, &cwd, remote_external_folder, &ctx_folder)?;
         let (mut diff_stat, mut needs_review) = (String::new(), false);
         // Skip bloat/diff/verifier checks for internal workers that made zero edits/commits in the repo
         // (prevents unrelated concurrent commits or dirty edits in a shared checkout from blocking read-only or non-code tasks).
@@ -838,9 +828,9 @@ impl Hive {
         if self.is_subagent_session(agent, &task_row, &ctx) {
             let assigned = self.assigned_target_tasks(task);
             let open_assigned: Vec<String> = assigned.iter().filter_map(|&ttid| {
-                let r = self.db.get("select title, status from tasks where id=?", args!(ttid))?;
+                let r = self.db.get("select title, status, depends_on, depends_on_json, outcome, outcome_html, outcome_diff, controls_json from tasks where id=?", args!(ttid))?;
                 let st = s(&r["status"]);
-                (!matches!(st.as_str(), "done" | "dropped")).then(|| format!("#{ttid} “{}” ({st})", short(&s(&r["title"]), 64)))
+                (!matches!(st.as_str(), "done" | "dropped") && !self.promote_waiting_target_on_caller(ttid, task, &r)).then(|| format!("#{ttid} “{}” ({st})", short(&s(&r["title"]), 64)))
             }).collect();
             if !open_assigned.is_empty() {
                 return Err((
@@ -1355,6 +1345,7 @@ impl Hive {
                     let prefix = match tag {
                         "protected path modified" => "Paused because a human-owned file was edited",
                         "check_cmd failed" => "Paused because an automated verification check failed",
+                        "verify_cmd failed" => "Paused because the subagent's verification command failed",
                         "anti-bloat guard" => "Paused because the diff exceeded Hive's file-size or diff-growth guard",
                         "independent verifier rejected" => "Paused because the independent code verifier flagged issues",
                         "independent verifier unavailable" => "Paused because the independent code verifier could not run",
@@ -1379,7 +1370,10 @@ impl Hive {
                     }
                     self.evidence.lock().unwrap().remove(&agent);
                 } else {
-                    if same_twice { msg = format!("Attack the Premise: two attempts failed the same gate — stop patching symptoms and challenge the underlying assumption.\n\n{msg}"); }
+                    let escalation_note = if same_twice && rejections == 2 && self.is_subagent_task(agent, task) {
+                        super::model_routing::escalate_subagent_on_double_rejection(self, agent, task, tag)
+                    } else { String::new() };
+                    if same_twice { msg = format!("{escalation_note}Attack the Premise: two attempts failed the same gate — stop patching symptoms and challenge the underlying assumption.\n\n{msg}"); }
                     self.spawn_turn(agent, msg);
                 }
             }

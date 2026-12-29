@@ -496,18 +496,19 @@ impl Hive {
             self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(agent)).and_then(|r| r["tid"].as_i64()).unwrap_or(0)
         } else { 0 };
         let rows = self.db.all(
-            "select t.id, coalesce(t.agent_id,0) as agent_id, t.project, t.status, coalesce(t.updated, t.at, 0) as updated, coalesce(a.status,'') as agent_status, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) left join agents a on a.id=t.agent_id where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
+            "select t.id, coalesce(t.agent_id,0) as agent_id, t.project, t.status, coalesce(t.updated, t.at, 0) as updated, coalesce(a.status,'') as agent_status, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
             &[],
         );
         let mut out = Vec::new();
         for r in rows {
-            let (tid, row_aid, row_proj, st, upd, ag_st) = (
+            let (tid, row_aid, row_proj, st, upd, ag_st, parent_tid) = (
                 r["id"].as_i64().unwrap_or(0),
                 r["agent_id"].as_i64().unwrap_or(0),
                 s(&r["project"]),
                 s(&r["status"]),
                 r["updated"].as_i64().unwrap_or(0),
                 s(&r["agent_status"]),
+                r["parent_task_id"].as_i64().unwrap_or(0),
             );
             // Exclude same-session tasks (same agent_id or session's own root_tid) so a worker never self-deadlocks onto its own tasks; within one session, explicit depends_on/after links serialize work.
             if tid <= 0 || (agent > 0 && row_aid == agent) || (own_root > 0 && tid == own_root) { continue; }
@@ -516,10 +517,10 @@ impl Hive {
             let (writes, reads) = (list_of("writes"), list_of("reads"));
             let has_global = writes.iter().chain(reads.iter()).any(|tok| Self::is_global_resource_footprint(tok));
             // Never let stale abandoned waiting_on/needs tasks lock out fresh work forever.
-            // Global compute/quota holders in waiting_on stay eligible within the 2h window so cross-project FIFO queues chain cleanly.
+            // Global compute/quota holders and waiting subagents stay eligible within the 2h window so chains serialize cleanly.
             if matches!(st.as_str(), "waiting_on" | "needs") && upd < stale_cutoff { continue; }
             if st == "needs" && ag_st != "working" { continue; }
-            if st == "waiting_on" && !has_global && ag_st != "working" { continue; }
+            if st == "waiting_on" && !has_global && parent_tid <= 0 && ag_st != "working" { continue; }
             let row_folder = s(&data["folder"]);
             let same_scope = (!folder_norm.is_empty() && !row_folder.is_empty() && crate::db::folder_matches(folder_norm, &row_folder))
                 || (!project.is_empty() && !row_proj.is_empty() && row_proj.eq_ignore_ascii_case(project) && (folder_norm.is_empty() || row_folder.is_empty()));
@@ -538,16 +539,23 @@ impl Hive {
         out
     }
 
+    #[cfg(test)]
     pub(super) fn save_task_footprint(&self, (tid, agent, ts): (i64, i64, i64), (project, folder_norm): (&str, &str), (writes, reads): (&[String], &[String])) {
         self.save_task_footprint_with_auto((tid, agent, ts), (project, folder_norm), (writes, reads), &[]);
     }
 
     pub(super) fn save_task_footprint_with_auto(&self, (tid, agent, ts): (i64, i64, i64), (project, folder_norm): (&str, &str), (writes, reads): (&[String], &[String]), auto_deps: &[i64]) {
-        if tid <= 0 || (writes.is_empty() && reads.is_empty() && auto_deps.is_empty()) { return; }
+        self.save_task_footprint_with_meta((tid, agent, ts), (project, folder_norm), (writes, reads), auto_deps, "", "", false);
+    }
+
+    pub(super) fn save_task_footprint_with_meta(&self, (tid, agent, ts): (i64, i64, i64), (project, folder_norm): (&str, &str), (writes, reads): (&[String], &[String]), auto_deps: &[i64], mode: &str, verify_cmd: &str, always_save: bool) {
+        if tid <= 0 || (!always_save && writes.is_empty() && reads.is_empty() && auto_deps.is_empty()) { return; }
         let scope = format!("task_footprint:{tid}");
-        let payload = json!({"task_id": tid, "agent_id": agent, "project": project, "folder": folder_norm, "writes": writes, "reads": reads, "auto_deps": auto_deps}).to_string();
+        let mut payload = json!({"task_id": tid, "agent_id": agent, "project": project, "folder": folder_norm, "writes": writes, "reads": reads, "auto_deps": auto_deps});
+        if !mode.trim().is_empty() { payload["mode"] = json!(mode.trim()); }
+        if !verify_cmd.trim().is_empty() { payload["verify_cmd"] = json!(verify_cmd.trim()); }
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(scope.clone()));
-        self.db.run("insert into objects(kind, scope, status, title, data_json, created, updated) values('hive_config', ?, 'open', ?, ?, ?, ?)", args!(scope, format!("Footprint #{tid}"), payload, ts, ts));
+        self.db.run("insert into objects(kind, scope, status, title, data_json, created, updated) values('hive_config', ?, 'open', ?, ?, ?, ?)", args!(scope, format!("Footprint #{tid}"), payload.to_string(), ts, ts));
     }
 
     pub(crate) fn task_folder(&self, task: i64) -> String {
@@ -693,60 +701,12 @@ impl Hive {
             }
             "spawn_subagent" => {
                 if task <= 0 { return Err("spawn_subagent requires an active parent task.".into()); }
-                let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
-                if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for spawn_subagent.".into()); }
-                super::model_routing::validate_subagent_runtime(self, task, a)?;
-                let grand_parent = self.db.get("select cast(coalesce(json_extract(pr.context,'$.parent_task_id'),0) as integer) as gp from tasks t join requests r on r.id=t.request_id left join tasks pt on pt.id=cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) left join requests pr on pr.id=pt.request_id where t.id=?", args!(task)).and_then(|r| r["gp"].as_i64()).unwrap_or(0);
-                if grand_parent > 0 { return Err("Subagent nesting limit reached (max depth 2).".into()); }
-                let (active_kids, queued_kids) = self.session_subagent_counts(task);
-                if active_kids + queued_kids >= super::scheduler::MAX_SESSION_SUBAGENTS {
-                    return Err(format!(
-                        "Subagent queue limit reached ({active_kids} active, {queued_kids} queued; max {} total per session). Group related work into existing subagents or wait for one to finish.",
-                        super::scheduler::MAX_SESSION_SUBAGENTS
-                    ));
-                }
                 let target_tasks = { let t = Self::parse_depends_on(&a["target_tasks"]); if !t.is_empty() { t } else { Self::parse_depends_on(&a["target_task_id"]) } };
                 if target_tasks.len() > 1 { return Err(format!("Each subagent binds 1:1 to a single target task (got {} IDs: {:?}). Spawn parallel subagents (one per task) with a single `target_tasks: [task_id]` each.", target_tasks.len(), target_tasks)); }
                 if let Some(&ttid) = target_tasks.first() {
-                    let caller_req = self.db.get("select coalesce(request_id,0) as rid from tasks where id=?", args!(task)).and_then(|r| r["rid"].as_i64()).unwrap_or(0);
-                    let Some(tr) = self.db.get("select id, coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(ttid)) else { return Err(format!("target_tasks contains unknown task #{ttid}.")); };
-                    let same_session = (agent > 0 && tr["aid"].as_i64().unwrap_or(0) == agent) || (caller_req > 0 && tr["rid"].as_i64().unwrap_or(0) == caller_req);
-                    if !same_session || !matches!(s(&tr["mode"]).as_str(), "checklist" | "direct" | "worker") || s(&tr["status"]) == "dropped" { return Err(format!("target_tasks #{ttid} must be an active checklist task belonging to this session.")); }
                     if let Some(live) = self.live_subagent_for_target_task(ttid, 0, false) { return Err(format!("Target task #{ttid} already has a live running subagent (#{} \"{}\"). Wait for it, steer it via `handoff`, or drop it before spawning another.", live["id"], short(&s(&live["title"]), 60))); }
                 }
-                let bp_defer = matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. });
-                let queue_for_balance = (active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS || bp_defer) && a["depends_on"].is_null();
-                let dep_warning = (!Self::parse_depends_on(&a["depends_on"]).is_empty() && !a.get("writes").is_some_and(|w| match w { Value::Array(arr) => arr.iter().any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())), Value::String(s) => !s.trim().is_empty(), _ => false })).then_some("Warning: `depends_on` was passed without `writes` — only serialize subagents that modify overlapping files/resources; launch disjoint subagents in parallel.");
-                let sub_rats = self.spawn_subagent_rationale(agent, task, &target_tasks, prompt.trim());
-                let eff_prompt = if sub_rats.is_empty() { prompt.trim().to_string() } else { format!("{}\n\n[Pre-edit file rationale:\n{}\n]", prompt.trim(), sub_rats.join("\n")) };
-                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": eff_prompt, "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance});
-                for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
-                for k in ["execution_target", "verify_cmd"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
-                if a["auto_failover"].is_boolean() { req["auto_failover"] = a["auto_failover"].clone(); }
-                if !a["edit_on_device"].is_null() { req["edit_on_device"] = a["edit_on_device"].clone(); }
-                if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
-                if let Some(&ttid) = target_tasks.first() { req["target_tasks"] = json!(target_tasks); req["backing_task_id"] = json!(ttid); }
-                let started = self.start_direct_session(&req)?;
-                let st_str = s(&started["status"]);
-                if !target_tasks.is_empty() && !matches!(st_str.as_str(), "queued" | "waiting_on") {
-                    let sub_id = started["id"].as_i64().unwrap_or(0);
-                    if self.db.get("select status from tasks where id=?", args!(sub_id)).is_some_and(|r| matches!(s(&r["status"]).as_str(), "open" | "working")) { self.activate_assigned_target_tasks(sub_id, now()); self.bump(); }
-                }
-                let (new_active, new_queued) = if st_str == "queued" || st_str == "waiting_on" {
-                    (active_kids, queued_kids + 1)
-                } else {
-                    (active_kids + 1, queued_kids)
-                };
-                let note = if queue_for_balance && st_str == "queued" {
-                    format!("Subagent queued for balanced concurrency ({new_active}/{} active slots in use, {new_queued} queued) — it starts automatically as soon as a slot opens.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
-                } else {
-                    format!("Subagent launched under this session ({new_active}/{} active slots) and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
-                };
-                let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "backing_task_id": target_tasks.first().copied().unwrap_or(0), "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "file_rationale": sub_rats, "note": note});
-                if !s(&started["execution_target"]).is_empty() { resp["execution_target"] = started["execution_target"].clone(); }
-                if started["auto_failover"].is_boolean() { resp["auto_failover"] = started["auto_failover"].clone(); }
-                if let Some(w) = dep_warning { resp["warning"] = json!(w); }
-                return Ok(json!(resp.to_string()));
+                return self.spawn_subagent_exec(agent, task, a, &target_tasks);
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
@@ -1077,14 +1037,14 @@ impl Hive {
                 self.attach_generalization_context(&parent_proj, &folder, &task_pairs, &mut resp);
                 if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
-                    let (active_subs, queued_subs) = self.session_subagent_counts(task);
-                    let cap = super::scheduler::MAX_CONCURRENT_SUBAGENTS;
+                    let pools = self.session_subagent_pool_counts(task);
+                    let (active_subs, queued_subs, cap) = (pools.total_running(), pools.total_queued(), super::scheduler::MAX_CONCURRENT_WRITERS);
                     let tip = if active_subs == 0 {
-                        format!("You now have {open_indep} independent ready tasks and 0 active subagents — delegate a balanced batch of 2–{cap} cohesive non-overlapping workstreams via `spawn_subagent(title, prompt, provider, model, effort)` instead of running everything solo (group related small tasks rather than spawning 10–20 tiny subagents; max {cap} run concurrently and extras auto-queue).")
-                    } else if active_subs < cap {
-                        format!("You have {open_indep} independent ready tasks ({active_subs}/{cap} subagent slots active) — delegate remaining disjoint workstreams into balanced cohesive subagents up to {cap} concurrent (extras auto-queue cleanly).")
+                        format!("You now have {open_indep} independent ready tasks and 0 active subagents — delegate a balanced batch of 2–{cap} cohesive non-overlapping workstreams via `spawn_subagent(title, prompt, provider, model, effort)` instead of running everything solo (up to {cap} writers + {} readers run concurrently and extras auto-queue).", super::scheduler::MAX_CONCURRENT_READERS)
+                    } else if pools.running_writers < cap {
+                        format!("You have {open_indep} independent ready tasks (writers {}/{cap}, readers {}/{}) — delegate remaining disjoint workstreams into cohesive subagents (extras auto-queue cleanly).", pools.running_writers, pools.running_readers, super::scheduler::MAX_CONCURRENT_READERS)
                     } else {
-                        format!("You have {open_indep} independent ready tasks ({active_subs}/{cap} subagent slots active, {queued_subs} queued) — avoid spawning excess subagents; fold related fixes into active tracks or let extra spawns auto-queue.")
+                        format!("You have {open_indep} independent ready tasks (writers {}/{cap}, readers {}/{}, {queued_subs} queued) — avoid spawning excess writers; fold related fixes into active tracks or use `mode='readonly'` for parallel research.", pools.running_writers, pools.running_readers, super::scheduler::MAX_CONCURRENT_READERS)
                     };
                     resp["tip"] = json!(tip);
                 }
@@ -1115,7 +1075,7 @@ impl Hive {
                     }
                     let owner_agent = if (is_assigned_target || is_same_named_project_authorized) && row_aid > 0 { row_aid } else { agent };
                     if item["done"] == true {
-                        let res = self.close_checklist_task_done(owner_agent, tid, &row, &item, ts)?;
+                        let res = self.close_checklist_task_done(owner_agent, tid, &row, &item, ts, if is_assigned_target { task } else { 0 })?;
                         if is_assigned_target {
                             self.log(agent, task, 0, "hive", &format!("Saved verified deliverable directly to assigned target task #{tid}."));
                         } else if is_same_named_project_authorized && row_aid != agent {

@@ -113,19 +113,23 @@ fn subagent_direct_target_tasks_and_r394_outcome_and_handoff_rollover_preservati
     let gate_err = hive.check_completion_gates(sub_aid, sub_tid, &json!({"done": true, "outcome": "Finished work."})).unwrap_err();
     assert_eq!(gate_err.0, "assigned target tasks open");
 
-    // Subagent saves verified deliverable directly onto parent checklist task #ck1 via end_tasks!
+    // Subagent saves verified deliverable directly onto parent checklist task #ck1 via end_tasks,
+    // even when #ck1 has depends_on=[sub_tid] (circular completion deadlock regression).
+    hive.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=? where id=?", args!(sub_tid, json!([sub_tid]).to_string(), ck1));
     let end_res: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({
         "task": ck1,
         "done": true,
         "outcome": "Removed subtitle line from Subagents sidebar rows on Mac & Web; verified 71/71 tests green."
     }), sub_aid, sub_tid).unwrap())).unwrap();
-    assert_eq!(end_res["ok"], json!(true));
+    assert_eq!((&end_res["ok"], &end_res["updated"][0]["status"]), (&json!(true), &json!("done")));
     let ck1_after = hive.db.get("select status, outcome from tasks where id=?", args!(ck1)).unwrap();
     assert_eq!(s(&ck1_after["status"]), "done");
     assert!(s(&ck1_after["outcome"]).contains("Removed subtitle line"));
 
-    // Now subagent's end_turn(done=true) passes the assigned-target gate cleanly.
+    // Defense-in-depth: even if #ck1 was already waiting_on ONLY [sub_tid] with a saved outcome, check_completion_gates promotes it cleanly.
+    hive.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=? where id=?", args!(sub_tid, json!([sub_tid]).to_string(), ck1));
     assert!(hive.check_completion_gates(sub_aid, sub_tid, &json!({"done": true, "outcome": "Saved deliverable directly to target checklist task."})).is_ok());
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(ck1)).unwrap()["status"]), "done");
 
     // 2. R394 Bug 1: Built-in `finish.outcome` stub (even 18+ words!) NEVER overwrites a substantive Hive MCP `end_turn.outcome`.
     let mcp_rich = json!({
@@ -153,4 +157,115 @@ fn subagent_direct_target_tasks_and_r394_outcome_and_handoff_rollover_preservati
     assert!(hive.collect_pending_handoffs_for_fresh_turn(p_aid, ck2, false).is_empty());
 
     std::fs::remove_dir_all(&state).ok();
+}
+
+#[test]
+fn wave3c_spawn_subagent_writes_lock_verify_cmd_split_wip_pools_and_double_gate_escalation() {
+    use crate::{args, db::{Db, now}, hive::{Engine, Hive, s}};
+    let state = std::env::temp_dir().join(format!("hive-wave3c-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    let repo = state.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(state.join("files")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
+    hive.seed_agy_models(&["gemini-helium-low", "gemini-helium-medium", "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-neon-xhigh"]);
+    let ts = now();
+
+    // 1. orchestrator.md aligns with Wave-3B pure non-blocking Lead/Subagent boundaries.
+    assert!(!crate::hive::planner::PLANNER.contains("owning research, direct code work"));
+    assert!(!crate::hive::planner::PLANNER.contains("Handle focused single-track work directly"));
+    assert!(crate::hive::planner::PLANNER.contains("pure non-blocking Lead Coordinator") && crate::hive::planner::PLANNER.contains("<15s"));
+
+    let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Build auth and audit docs',?,'direct','')", args!(ts, json!({"folder": repo.to_string_lossy(), "project": "demo"}).to_string()));
+    let p_tid = hive.add_task(p_req, &json!({"title": "Lead", "quote": "Build auth and audit docs", "nodes": ["vm"], "provider": "antigravity", "model": "gemini-4-neon", "effort": "high", "status": "working"}));
+    let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Lead','working',?,?)", args!(p_tid, ts, ts));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(p_aid, p_tid));
+
+    // 2. mode='readonly' rejects non-empty writes[]; writes[] persists task_footprint:{tid} and auto-chains overlapping writers while keeping readonly parallel.
+    let err_ro = hive.tool_inner("spawn_subagent", &json!({"title":"Bad RO","prompt":"Edit","provider":"antigravity","model":"gemini-helium","effort":"low","mode":"readonly","writes":["src/a.rs"]}), p_aid, p_tid).unwrap_err();
+    assert!(err_ro.contains("readonly"));
+
+    let spawn = |args_v: Value| -> Value {
+        serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &args_v, p_aid, p_tid).unwrap())).unwrap()
+    };
+    let s1 = spawn(json!({"title":"Writer 1","prompt":"Edit auth","provider":"antigravity","model":"gemini-4-neon","effort":"high","mode":"write","writes":["src/auth.rs"]}));
+    let s1_id = s1["task_id"].as_i64().unwrap();
+    let fp1 = hive.db.get("select data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{s1_id}"))).unwrap();
+    assert!(s(&fp1["data_json"]).contains("src/auth.rs") && s(&fp1["data_json"]).contains("\"mode\":\"write\""));
+
+    let s2 = spawn(json!({"title":"Writer 2","prompt":"Edit auth too","provider":"antigravity","model":"gemini-4-neon","effort":"high","writes":["src/auth.rs"]}));
+    let s2_id = s2["task_id"].as_i64().unwrap();
+    assert_eq!((s(&s2["status"]).as_str(), &s2["auto_depends_on"]), ("waiting_on", &json!([s1_id])));
+
+    let s3 = spawn(json!({"title":"Writer 3","prompt":"Edit auth third","provider":"antigravity","model":"gemini-4-neon","effort":"high","writes":["src/auth.rs"]}));
+    let s3_id = s3["task_id"].as_i64().unwrap();
+    assert_eq!(s(&s3["status"]), "waiting_on");
+    assert!(s3["auto_depends_on"].as_array().unwrap().iter().any(|x| x.as_i64() == Some(s2_id)), "3rd overlapping writer must chain onto 2nd waiting writer: {s3}");
+
+    // Readonly subagents sharing reads[] stay parallel; reading an active writer's file chains onto the writer(s).
+    let r1 = spawn(json!({"title":"Reader 1","prompt":"Inspect docs","provider":"antigravity","model":"gemini-helium","effort":"low","mode":"readonly","reads":["docs/spec.md"]}));
+    let r2 = spawn(json!({"title":"Reader 2","prompt":"Inspect docs too","provider":"antigravity","model":"gemini-helium","effort":"low","mode":"readonly","reads":["docs/spec.md"]}));
+    let r3 = spawn(json!({"title":"Reader Auth","prompt":"Read auth","provider":"antigravity","model":"gemini-helium","effort":"low","mode":"readonly","reads":["src/auth.rs"]}));
+    assert_ne!(s(&r1["status"]), "waiting_on");
+    assert_ne!(s(&r2["status"]), "waiting_on");
+    assert_eq!((s(&r3["status"]).as_str(), &r3["auto_depends_on"]), ("waiting_on", &json!([s1_id, s2_id, s3_id])));
+
+    // 3. Split writer (MAX_CONCURRENT_WRITERS=3) vs reader (MAX_CONCURRENT_READERS=3) WIP pools without cross-lane starvation.
+    let w2 = spawn(json!({"title":"Writer Disjoint A","prompt":"Edit a.rs","provider":"antigravity","model":"gemini-4-neon","effort":"high","writes":["src/a.rs"]}));
+    let w3 = spawn(json!({"title":"Writer Disjoint B","prompt":"Edit b.rs","provider":"antigravity","model":"gemini-4-neon","effort":"high","writes":["src/b.rs"]}));
+    let w4 = spawn(json!({"title":"Writer Queued","prompt":"Edit c.rs","provider":"antigravity","model":"gemini-4-neon","effort":"high","writes":["src/c.rs"]}));
+    let r_third = spawn(json!({"title":"Reader 3","prompt":"Inspect ui","provider":"antigravity","model":"gemini-helium","effort":"low","mode":"readonly","reads":["docs/ui.md"]}));
+    let r4_q = spawn(json!({"title":"Reader Queued","prompt":"Inspect api","provider":"antigravity","model":"gemini-helium","effort":"low","mode":"readonly","reads":["docs/api.md"]}));
+    assert_eq!((s(&w2["status"]).as_str(), s(&w3["status"]).as_str(), s(&w4["status"]).as_str()), ("open", "open", "queued"));
+    assert_eq!((s(&r_third["status"]).as_str(), s(&r4_q["status"]).as_str()), ("open", "queued"));
+    let pools = hive.session_subagent_pool_counts(p_tid);
+    assert_eq!((pools.running_writers, pools.running_readers), (3, 3));
+
+    // Completing a reader promotes the queued reader EVEN while all 3 writer slots are full and w4 is queued ahead!
+    let r1_id = r1["task_id"].as_i64().unwrap();
+    hive.db.run("update tasks set status='done' where id=?", args!(r1_id));
+    hive.promote_queued_subagents(p_tid);
+    let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+    assert!(matches!(st_of(r4_q["task_id"].as_i64().unwrap()).as_str(), "open" | "working"));
+    assert_eq!(st_of(w4["task_id"].as_i64().unwrap()).as_str(), "queued");
+
+    // Clean up pool subagents before testing verify_cmd & same_twice escalation.
+    for id in [s1_id, s2_id, s3["task_id"].as_i64().unwrap(), r2["task_id"].as_i64().unwrap(), r3["task_id"].as_i64().unwrap(), w2["task_id"].as_i64().unwrap(), w3["task_id"].as_i64().unwrap(), w4["task_id"].as_i64().unwrap(), r_third["task_id"].as_i64().unwrap(), r4_q["task_id"].as_i64().unwrap()] {
+        hive.db.run("update tasks set status='done' where id=?", args!(id));
+    }
+
+    // 4. verify_cmd executes deterministically on end_turn(done=true) in gates.rs before accepting completion.
+    let v_sub = spawn(json!({"title":"Verify Gate Sub","prompt":"Create flag","provider":"antigravity","model":"gemini-4-neon","effort":"high","verify_cmd":"test -f ok.flag"}));
+    let v_tid = v_sub["task_id"].as_i64().unwrap();
+    let v_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','subagent','Verify','working',?,?)", args!(v_tid, ts, ts));
+    hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(v_aid, v_tid));
+    hive.last.lock().unwrap().insert(v_aid, json!({"done": true, "outcome": "Created flag.", "reply": "Done"}).to_string());
+    hive.after_turn(v_aid, v_tid, "completed", None);
+    assert_eq!(st_of(v_tid), "working");
+    assert!(hive.db.all("select text from log where task_id=? and who='gate'", args!(v_tid)).iter().any(|r| s(&r["text"]) == "verify_cmd failed"));
+    std::fs::write(repo.join("ok.flag"), "ok").unwrap();
+    hive.last.lock().unwrap().insert(v_aid, json!({"done": true, "outcome": "Created ok.flag and verified.", "reply": "Done"}).to_string());
+    hive.after_turn(v_aid, v_tid, "completed", None);
+    assert_eq!(st_of(v_tid), "done");
+
+    // 5. same_twice (gate_rejections == 2) auto-escalates fast/low-effort subagent tier alongside Attack-the-Premise before 3rd-try harness pause.
+    let esc_sub = spawn(json!({"title":"Fast Sub","prompt":"Fix check","provider":"antigravity","model":"gemini-helium","effort":"low","verify_cmd":"exit 1"}));
+    let esc_tid = esc_sub["task_id"].as_i64().unwrap();
+    let esc_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(?,'antigravity','subagent','Fast','working','gemini-helium','low',?,?)", args!(esc_tid, ts, ts));
+    hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(esc_aid, esc_tid));
+    for attempt in 1..=3 {
+        hive.last.lock().unwrap().insert(esc_aid, json!({"done": true, "outcome": format!("Attempt {attempt}"), "reply": "Done"}).to_string());
+        hive.after_turn(esc_aid, esc_tid, "completed", None);
+        if attempt == 1 {
+            assert_eq!(s(&hive.db.get("select model from tasks where id=?", args!(esc_tid)).unwrap()["model"]), "gemini-helium");
+        } else if attempt == 2 {
+            let row = hive.db.get("select model, effort, status from tasks where id=?", args!(esc_tid)).unwrap();
+            assert_eq!((s(&row["model"]).as_str(), s(&row["effort"]).as_str(), s(&row["status"]).as_str()), ("gemini-4-carbon", "medium", "working"));
+            assert!(hive.db.all("select text from log where task_id=? and who='hive'", args!(esc_tid)).iter().any(|r| s(&r["text"]).contains("Auto-escalated subagent")));
+        } else {
+            let row = hive.db.get("select status, needs_kind from tasks where id=?", args!(esc_tid)).unwrap();
+            assert_eq!((s(&row["status"]).as_str(), s(&row["needs_kind"]).as_str()), ("needs", "harness"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&state);
 }

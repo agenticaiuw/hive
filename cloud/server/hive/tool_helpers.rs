@@ -281,7 +281,7 @@ impl Hive {
         out
     }
 
-    pub(crate) fn close_checklist_task_done(self: &Arc<Self>, agent: i64, tid: i64, row: &Value, item: &Value, ts: i64) -> Result<Value, String> {
+    pub(crate) fn close_checklist_task_done(self: &Arc<Self>, agent: i64, tid: i64, row: &Value, item: &Value, ts: i64, caller_task_id: i64) -> Result<Value, String> {
         let (old_out, old_html, old_diff, old_ctrl) = (s(&row["outcome"]), s(&row["outcome_html"]), s(&row["outcome_diff"]), s(&row["controls_json"]));
         let (existing_updated, existing_reviewed) = (row["updated"].as_i64().unwrap_or(0), row["reviewed_at"].as_i64().unwrap_or(0));
         let has_existing = !old_out.trim().is_empty() || !old_html.trim().is_empty() || !old_diff.trim().is_empty() || !old_ctrl.trim().is_empty();
@@ -293,7 +293,7 @@ impl Hive {
         }
         let out = if keep_req || raw_out.trim().is_empty() { String::new() } else { self.auto_upload_outcome_images(&raw_out, &self.task_folder(tid)) };
         if item["manual"] != true {
-            let unresolved = self.unresolved_deps(&self.task_deps(row));
+            let unresolved: Vec<i64> = self.unresolved_deps(&self.task_deps(row)).into_iter().filter(|&d| d != caller_task_id).collect();
             if !unresolved.is_empty() {
                 if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                 let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
@@ -1133,5 +1133,153 @@ impl Hive {
         self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id));
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{old_id}")));
         active_fps.retain(|(id, _, _)| *id != old_id);
+    }
+
+    pub(crate) fn run_subagent_verify_cmd(&self, agent: i64, task: i64, ctx: &Value, cwd: &std::path::Path, remote_external_folder: bool, ctx_folder: &str) -> Result<(), (&'static str, String)> {
+        let verify_cmd = {
+            let v = s(&ctx["verify_cmd"]).trim().to_string();
+            if !v.is_empty() { v } else {
+                self.db.get("select data_json from objects where kind='hive_config' and scope=? limit 1", args!(format!("task_footprint:{task}")))
+                    .and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).map(|d| s(&d["verify_cmd"]).trim().to_string()).unwrap_or_default()
+            }
+        };
+        let remote_dev_missing_dir = !s(&ctx["edit_on_device"]).trim().is_empty() && !ctx_folder.trim().is_empty() && !std::path::Path::new(ctx_folder.trim()).is_dir() && self.repo.is_none();
+        if verify_cmd.is_empty() || remote_external_folder || remote_dev_missing_dir { return Ok(()); }
+        match hive_protocol::rules::run_check_cmd(&verify_cmd, cwd, 60) {
+            Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: verify_cmd `{}`", short(&verify_cmd, 80))); Ok(()) }
+            Err(err) => {
+                self.log(agent, task, 0, "check", &format!("fail: verify_cmd `{}`: {}", short(&verify_cmd, 80), short(&err, 240)));
+                Err(("verify_cmd failed", format!("Subagent `verify_cmd` (`{}`) failed:\n{err}\nFix the failure, verify, and end again.", short(&verify_cmd, 80))))
+            }
+        }
+    }
+
+    pub(super) fn spawn_subagent_exec(self: &Arc<Self>, agent: i64, task: i64, a: &Value, target_tasks: &[i64]) -> Result<Value, String> {
+        let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
+        if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for spawn_subagent.".into()); }
+        super::model_routing::validate_subagent_runtime(self, task, a)?;
+        let grand_parent = self.db.get("select cast(coalesce(json_extract(pr.context,'$.parent_task_id'),0) as integer) as gp from tasks t join requests r on r.id=t.request_id left join tasks pt on pt.id=cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) left join requests pr on pr.id=pt.request_id where t.id=?", args!(task)).and_then(|r| r["gp"].as_i64()).unwrap_or(0);
+        if grand_parent > 0 { return Err("Subagent nesting limit reached (max depth 2).".into()); }
+        let (active_kids, queued_kids) = self.session_subagent_counts(task);
+        if active_kids + queued_kids >= super::scheduler::MAX_SESSION_SUBAGENTS {
+            return Err(format!("Subagent queue limit reached ({active_kids} active, {queued_kids} queued; max {} total per session). Group related work into existing subagents or wait for one to finish.", super::scheduler::MAX_SESSION_SUBAGENTS));
+        }
+        if let Some(&ttid) = target_tasks.first() {
+            let caller_req = self.db.get("select coalesce(request_id,0) as rid from tasks where id=?", args!(task)).and_then(|r| r["rid"].as_i64()).unwrap_or(0);
+            let Some(tr) = self.db.get("select id, coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(ttid)) else { return Err(format!("target_tasks contains unknown task #{ttid}.")); };
+            let same_session = (agent > 0 && tr["aid"].as_i64().unwrap_or(0) == agent) || (caller_req > 0 && tr["rid"].as_i64().unwrap_or(0) == caller_req);
+            if !same_session || !matches!(s(&tr["mode"]).as_str(), "checklist" | "direct" | "worker") || s(&tr["status"]) == "dropped" { return Err(format!("target_tasks #{ttid} must be an active checklist task belonging to this session.")); }
+        }
+        let folder_norm = crate::db::canonical_folder(&self.task_folder(task));
+        let parent_proj = self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(task)).map(|r| s(&r["p"])).unwrap_or_default();
+        let (writes, reads) = (Self::parse_footprints(&a["writes"], &folder_norm), Self::parse_footprints(&a["reads"], &folder_norm));
+        let raw_mode = s(&a["mode"]).trim().to_ascii_lowercase();
+        let sub_mode = match raw_mode.as_str() {
+            "" => if writes.is_empty() && (a["readonly"] == true || a["read_only"] == true || super::model_routing::classify_routing_tier(a, true) == super::model_routing::RoutingTier::FastReadOnlyScan) { "readonly" } else { "write" },
+            "write" => "write",
+            "readonly" | "read_only" | "read-only" => {
+                if !writes.is_empty() { return Err("spawn_subagent with mode='readonly' cannot declare non-empty `writes[]`. Use mode='write' or clear `writes[]`.".into()); }
+                "readonly"
+            }
+            other => return Err(format!("Invalid spawn_subagent `mode` ({other}): expected 'write' or 'readonly'.")),
+        };
+        let mut dep_ids = Self::parse_depends_on(&a["depends_on"]);
+        let (mut auto_deps, mut overlap_paths) = (Vec::new(), Vec::new());
+        if !writes.is_empty() || !reads.is_empty() {
+            let active_fps = self.active_footprints(agent, &parent_proj, &folder_norm);
+            let active_writes = self.active_write_footprints(agent, &parent_proj, &folder_norm);
+            if !writes.is_empty() {
+                for (otid, owrites, oreads) in &active_fps {
+                    if *otid <= 0 || *otid == task { continue; }
+                    if let Some(hit) = writes.iter().find(|w| owrites.iter().chain(oreads.iter()).any(|o| Self::footprints_overlap(w, o))) {
+                        if !dep_ids.contains(otid) { dep_ids.push(*otid); }
+                        if !auto_deps.contains(otid) { auto_deps.push(*otid); }
+                        if !overlap_paths.contains(hit) { overlap_paths.push(hit.clone()); }
+                    }
+                }
+            } else {
+                for (otid, owrites) in &active_writes {
+                    if *otid <= 0 || *otid == task { continue; }
+                    if let Some(hit) = reads.iter().find(|r| owrites.iter().any(|ow| Self::footprints_overlap(r, ow))) {
+                        if !dep_ids.contains(otid) { dep_ids.push(*otid); }
+                        if !auto_deps.contains(otid) { auto_deps.push(*otid); }
+                        if !overlap_paths.contains(hit) { overlap_paths.push(hit.clone()); }
+                    }
+                }
+            }
+        }
+        let bp_defer = matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. });
+        let pools = self.session_subagent_pool_counts(task);
+        let is_ro = sub_mode == "readonly";
+        let pool_cap = super::scheduler_lifecycle::SubagentPoolCounts::cap_for(is_ro);
+        let queue_for_balance = (pools.running_for(is_ro) >= pool_cap || bp_defer) && dep_ids.is_empty();
+        let dep_warning = (!Self::parse_depends_on(&a["depends_on"]).is_empty() && writes.is_empty() && reads.is_empty()).then_some("Warning: `depends_on` was passed without `writes` — only serialize subagents that modify overlapping files/resources; launch disjoint subagents in parallel.");
+        let sub_rats = self.spawn_subagent_rationale(agent, task, &target_tasks, prompt.trim());
+        let eff_prompt = if sub_rats.is_empty() { prompt.trim().to_string() } else { format!("{}\n\n[Pre-edit file rationale:\n{}\n]", prompt.trim(), sub_rats.join("\n")) };
+        let verify_cmd = s(&a["verify_cmd"]).trim().to_string();
+        let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": eff_prompt, "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance, "subagent_mode": sub_mode});
+        for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
+        for k in ["execution_target", "verify_cmd"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
+        if !writes.is_empty() { req["writes"] = json!(writes); }
+        if !reads.is_empty() { req["reads"] = json!(reads); }
+        if a["auto_failover"].is_boolean() { req["auto_failover"] = a["auto_failover"].clone(); }
+        if !a["edit_on_device"].is_null() { req["edit_on_device"] = a["edit_on_device"].clone(); }
+        if !dep_ids.is_empty() { req["depends_on"] = json!(dep_ids); }
+        if let Some(&ttid) = target_tasks.first() { req["target_tasks"] = json!(target_tasks); req["backing_task_id"] = json!(ttid); }
+        let started = self.start_direct_session(&req)?;
+        let sub_id = started["id"].as_i64().unwrap_or(0);
+        if sub_id > 0 {
+            let sub_aid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(sub_id)).and_then(|r| r["aid"].as_i64()).unwrap_or(0);
+            self.save_task_footprint_with_meta((sub_id, sub_aid, crate::db::now()), (&parent_proj, &folder_norm), (&writes, &reads), &auto_deps, sub_mode, &verify_cmd, true);
+        }
+        let st_str = s(&started["status"]);
+        if !target_tasks.is_empty() && !matches!(st_str.as_str(), "queued" | "waiting_on")
+            && self.db.get("select status from tasks where id=?", args!(sub_id)).is_some_and(|r| matches!(s(&r["status"]).as_str(), "open" | "working"))
+        {
+            self.activate_assigned_target_tasks(sub_id, crate::db::now());
+            self.bump();
+        }
+        let pools_after = self.session_subagent_pool_counts(task);
+        let (new_active, new_queued) = (pools_after.total_running(), pools_after.total_queued());
+        let (lane_lbl, lane_active) = (if is_ro { "reader" } else { "writer" }, pools_after.running_for(is_ro));
+        let note = if !auto_deps.is_empty() && st_str == "waiting_on" {
+            format!("Subagent auto-chained into waiting_on after {} due to overlapping footprint ({}).", auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", "), short(&overlap_paths.join(", "), 120))
+        } else if queue_for_balance && st_str == "queued" {
+            format!("Subagent queued in {lane_lbl} swimlane ({lane_active}/{pool_cap} active {lane_lbl} slots in use, {new_queued} queued) — starts automatically when a {lane_lbl} slot opens.")
+        } else {
+            format!("Subagent launched in {lane_lbl} swimlane ({lane_active}/{pool_cap} active {lane_lbl}s; total {new_active} active) and visible live in the Subagents rail.")
+        };
+        let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "mode": sub_mode, "writes": writes, "reads": reads, "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "backing_task_id": target_tasks.first().copied().unwrap_or(0), "active_subagents": new_active, "queued_subagents": new_queued, "active_writers": pools_after.running_writers, "active_readers": pools_after.running_readers, "max_writers": super::scheduler::MAX_CONCURRENT_WRITERS, "max_readers": super::scheduler::MAX_CONCURRENT_READERS, "max_concurrent": pool_cap, "file_rationale": sub_rats, "note": note});
+        if !verify_cmd.is_empty() { resp["verify_cmd"] = json!(verify_cmd); }
+        if !auto_deps.is_empty() { resp["auto_depends_on"] = json!(auto_deps); resp["auto_wired_reason"] = json!(format!("Overlapping footprint with {}", auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", "))); }
+        if !s(&started["execution_target"]).is_empty() { resp["execution_target"] = started["execution_target"].clone(); }
+        if started["auto_failover"].is_boolean() { resp["auto_failover"] = started["auto_failover"].clone(); }
+        if let Some(w) = dep_warning { resp["warning"] = json!(w); }
+        Ok(json!(resp.to_string()))
+    }
+
+    pub(super) fn protected_file_hash(cwd: &std::path::Path, rel: &str) -> Option<String> {
+        std::fs::read(cwd.join(rel)).ok().map(|b| crate::api::hash(&String::from_utf8_lossy(&b)))
+    }
+
+    pub(super) fn snapshot_protected_files(cwd: &std::path::Path, base_ref: &str) -> std::collections::HashMap<String, Option<String>> {
+        let mut snap = std::collections::HashMap::new();
+        for f in hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref) {
+            if hive_protocol::rules::is_protected_path(&f) {
+                snap.insert(f.clone(), Self::protected_file_hash(cwd, &f));
+            }
+        }
+        snap
+    }
+
+    pub(crate) fn promote_waiting_target_on_caller(&self, ttid: i64, caller_task: i64, r: &Value) -> bool {
+        if s(&r["status"]) != "waiting_on" || caller_task <= 0 { return false; }
+        let has_saved = ["outcome", "outcome_html", "outcome_diff", "controls_json"].iter().any(|k| !s(&r[*k]).trim().is_empty());
+        if !has_saved { return false; }
+        let unresolved = self.unresolved_deps(&self.task_deps(r));
+        if unresolved.is_empty() || unresolved.iter().any(|&d| d != caller_task) { return false; }
+        let ts = crate::db::now();
+        self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'deliverable saved%' or lower(coalesce(progress,'')) like 'waiting%' then '[done]' else progress end, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=? where id=?", args!(ts, ts, ttid));
+        true
     }
 }

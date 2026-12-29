@@ -509,6 +509,60 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
     json!({"synthesized_memories": sm, "archived_memories": am, "consolidated_objects": co, "retired_rules": rr, "decisions_created": dc, "advisories_sent": ad, "upserted_defaults": ud, "playbooks_updated": pb, "scoped_rules_proposed": sr, "bug_classes_upserted": bc_n, "sibling_projects_flagged": sib_n, "promoted_rules": pr_n, "index_gaps": ig, "brief_compiled": brief_updated, "changes": changes})
 }
 pub(crate) fn apply_manager_llm_output(hive: &Arc<Hive>, plan: &Value, usage: Option<&Value>) -> Value { if let Some(u) = usage { hive.db.save_usage(&format!("mgr-{}", now()), 0, u); } apply_manager_plan(hive, plan) }
+/// Computes rolling 72h outcome-measured policy-fitness metrics from existing hive.db telemetry
+/// (prompt-wait p50/p95 latency, dropped/interrupted rate, subagent cold-start & completion rate,
+/// and gate-failure / follow-up steering rate) so policy updates optimize measured invariants.
+pub fn compute_policy_fitness_scorecard(hive: &Hive, now_ms: i64) -> Value {
+    let cutoff = now_ms.saturating_sub(72 * 3_600_000);
+    let rows = hive.db.all(
+        "select t.status, t.at, coalesce(t.started_at,0) as started_at, coalesce(t.completed_at,0) as completed_at, coalesce(t.follows_up_id,0) as follows_up_id, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.at>=? and coalesce(t.mode,'worker') not in ('background','system','service','checklist')",
+        args!(cutoff),
+    );
+    let mut wait_ms: Vec<i64> = Vec::new();
+    let mut sub_cold_ms: Vec<i64> = Vec::new();
+    let (mut total, mut dropped, mut sub_total, mut sub_done, mut sub_needs, mut followups) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    for r in &rows {
+        total += 1;
+        let (st, at, st_at, parent_tid) = (s(&r["status"]), r["at"].as_i64().unwrap_or(0), r["started_at"].as_i64().unwrap_or(0), r["parent_task_id"].as_i64().unwrap_or(0));
+        if st == "dropped" { dropped += 1; }
+        if r["follows_up_id"].as_i64().unwrap_or(0) > 0 { followups += 1; }
+        if at > 0 && st_at >= at {
+            let w = st_at - at;
+            wait_ms.push(w);
+            if parent_tid > 0 { sub_cold_ms.push(w); }
+        }
+        if parent_tid > 0 {
+            sub_total += 1;
+            if st == "done" { sub_done += 1; } else if st == "needs" { sub_needs += 1; }
+        }
+    }
+    wait_ms.sort_unstable();
+    sub_cold_ms.sort_unstable();
+    let pct = |vals: &[i64], p: usize| -> i64 {
+        if vals.is_empty() { 0 } else { vals[((vals.len() - 1) * p) / 100] }
+    };
+    let gate_fails = hive.db.get("select count(*) as n from log where at>=? and ((who='check' and lower(text) like 'fail:%') or who='gate')", args!(cutoff))
+        .and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let steers = hive.db.get("select count(*) as n from messages where at>=? and kind='owner_steer'", args!(cutoff))
+        .and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let round_pct = |num: i64, den: i64| if den > 0 { ((num as f64 * 1000.0) / den as f64).round() / 10.0 } else { 0.0 };
+    json!({
+        "window_hours": 72,
+        "total_tasks": total,
+        "prompt_wait_p50_ms": pct(&wait_ms, 50),
+        "prompt_wait_p95_ms": pct(&wait_ms, 95),
+        "dropped_rate_pct": round_pct(dropped, total),
+        "subagent_total": sub_total,
+        "subagent_done": sub_done,
+        "subagent_needs": sub_needs,
+        "subagent_completion_rate_pct": round_pct(sub_done, sub_total),
+        "subagent_cold_start_p50_ms": pct(&sub_cold_ms, 50),
+        "gate_failures_72h": gate_fails,
+        "followup_steering_72h": followups + steers,
+        "steering_rate_pct": round_pct(followups + steers, total),
+    })
+}
+
 pub(crate) fn build_manager_input(hive: &Hive, since: i64) -> Value {
     let retro_since = manager_status_row(hive).1["retrospective_cursor_ms"].as_i64().unwrap_or(0).max(since);
     let friction = collect_execution_friction(hive, retro_since);
@@ -524,6 +578,7 @@ pub(crate) fn build_manager_input(hive: &Hive, since: i64) -> Value {
     if !prefs.is_empty() { out["recurring_workflow_preferences"] = Value::Array(prefs); }
     let quota_summary = crate::hive::model_routing::build_quota_and_scorecard_summary(hive);
     if !quota_summary.is_empty() { out["quota_and_scorecard"] = json!(quota_summary); }
+    out["policy_fitness_72h"] = compute_policy_fitness_scorecard(hive, now());
     out
 }
 pub(crate) fn manager_llm_due(hive: &Hive) -> bool {
@@ -792,5 +847,21 @@ mod tests {
         assert_eq!((r2["bug_classes_upserted"].as_u64(), r2["promoted_rules"].as_u64(), r2["consolidated_objects"].as_u64(), ops::list_objects(&hive, "bug_class", "", "open", "", 10).len(), hive.db.get("select count(*) as n from rules where active=1", &[]).unwrap()["n"].as_i64()), (Some(1), Some(0), Some(0), 1, Some(1)));
         assert!(format_pass_summary(&r1).contains("1 bug class distilled") && format_pass_summary(&r1).contains("1 sibling project flagged") && format_pass_summary(&r1).contains("1 guard rule promoted"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn policy_fitness_72h_scorecard_computes_wait_completion_and_steering_rates() {
+        let hive = test_hive();
+        let ts = now();
+        let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Root','{}','direct','')", args!(ts - 20_000));
+        let p_tid = hive.db.run("insert into tasks(request_id,project,title,status,at,started_at,updated) values(?,'demo','Lead','done',?,?,?)", args!(p_req, ts - 20_000, ts - 18_000, ts));
+        let s_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','', 'Sub',?,'direct','')", args!(ts - 15_000, json!({"parent_task_id": p_tid}).to_string()));
+        hive.db.run("insert into tasks(request_id,project,title,status,at,started_at,updated) values(?,'demo','Sub Done','done',?,?,?)", args!(s_req, ts - 15_000, ts - 10_000, ts));
+        hive.db.run("insert into tasks(request_id,project,title,status,follows_up_id,at,started_at,updated) values(?,'demo','Sub Dropped','dropped',?,?,?,?)", args!(s_req, p_tid, ts - 12_000, ts - 9_000, ts));
+        hive.db.run("insert into log(at,task_id,agent_id,who,text) values(?,?,0,'gate','check_cmd failed')", args!(ts - 5_000, p_tid));
+        hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,0,?,'owner_steer',1,'Steer',0)", args!(ts - 4_000, p_tid));
+        let sc = compute_policy_fitness_scorecard(&hive, ts);
+        assert_eq!((sc["total_tasks"].as_i64(), sc["subagent_total"].as_i64(), sc["subagent_done"].as_i64(), sc["subagent_completion_rate_pct"].as_f64(), sc["gate_failures_72h"].as_i64(), sc["followup_steering_72h"].as_i64()), (Some(3), Some(2), Some(1), Some(50.0), Some(1), Some(2)));
+        assert!(sc["prompt_wait_p50_ms"].as_i64().unwrap_or(0) >= 2000 && sc["subagent_cold_start_p50_ms"].as_i64().unwrap_or(0) >= 3000);
+        assert!(build_manager_input(&hive, ts - 60_000)["policy_fitness_72h"]["total_tasks"].as_i64() == Some(3));
     }
 }
