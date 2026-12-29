@@ -489,15 +489,31 @@ extension IdeStore {
         if mode == "plan" { sb["mode"] = "plan" }
         return sb
     }
+    enum AttachmentSendResolution: Equatable, Sendable { case resolved(parts: [String]), failed(fileName: String, message: String) }
+    nonisolated static func resolveAttachmentsForSend(draft: String, files: [URL], maxUploadBytes: Int64 = PendingAttachment.defaultMaxUploadBytes, upload: (PendingAttachment, Data) async -> String?) async -> AttachmentSendResolution {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts = trimmed.isEmpty ? [] : [trimmed]
+        for url in files {
+            guard let att = PendingAttachment.from(url: url, maxUploadBytes: maxUploadBytes) else { return .failed(fileName: url.lastPathComponent, message: "Couldn't attach \(url.lastPathComponent). File must exist and be readable.") }
+            if att.isLocalPathRef { if !trimmed.contains(att.localPath) { parts.append(att.inlineReferenceText) }; continue }
+            let data: Data? = await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return try? Data(contentsOf: url)
+            }.value
+            guard let data, let path = await upload(att, data), !path.isEmpty else { return .failed(fileName: att.name, message: "Couldn't attach \(att.name). File couldn't be read or uploaded.") }
+            parts.append("Attachment: \(path)")
+        }
+        return .resolved(parts: parts)
+    }
     func send(_ draft: String, files: [URL], option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil, projectOverride: String? = nil, folderOverride: String? = nil, forceNewSession: Bool = false, deduplicatedByUI: Bool = false) async -> Bool {
         lastApiFailureWasTransient = false
         let uiChat = forceNewSession ? nil : selectedChat, tid = forceNewSession ? nil : (targetTaskId ?? selectedChat), proj = projectOverride ?? selectedProject, folder = folderOverride ?? chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = forceNewSession || tid == nil
         let draftKey = draftKeyOverride ?? (tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)"))
         let clientMsgId = DurableOutboxStore.shared.activeClientMsgId(forDraftKey: draftKey) ?? UUID().uuidString
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        var previewParts = trimmed.isEmpty ? [] : [trimmed]
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines), outbox = PendingAttachment.partitionForOutbox(text: trimmed, files: files)
+        var previewParts = outbox.text.isEmpty ? [] : [outbox.text]
         if let option { previewParts.insert(option.label, at: 0) }
-        for url in files { previewParts.append("Attachment: \(url.path)") }
+        for path in outbox.uploadPaths { previewParts.append("Attachment: \(path)") }
         let previewText = previewParts.joined(separator: "\n\n")
         guard !previewText.isEmpty else { return false }
         let sendFingerprint = "api:\(tid ?? -999)|\(proj)|\(folder)|\(queue)|\(option?.label ?? "")|\(previewText)"
@@ -516,30 +532,29 @@ extension IdeStore {
         let optProj = (CalmRailModel.isNamedProject(canonProj) && (CalmRailModel.projectHasFolder(canonProj, projects: projects) || !projects.contains { $0.slug.caseInsensitiveCompare(canonProj) == .orderedSame })) ? canonProj : ""
         let fuIdSnap = followUpIds.first ?? replyTargets.first?.id ?? 0
         let fuTitleSnap = (fuIdSnap > 0 ? (tasks.first(where: { $0.id == fuIdSnap })?.title ?? replyTargets.first?.title) : nil) ?? ""
-        let optBody = option.map { trimmed.isEmpty ? $0.label : "\($0.label)\n\n\(trimmed)" } ?? trimmed
+        let optBody = option.map { outbox.text.isEmpty ? $0.label : "\($0.label)\n\n\(outbox.text)" } ?? outbox.text
         let optMsg = (!replyTargets.isEmpty && !optBody.contains("Follow up on ")) ? "\(replyTargets.map { "> Follow up on “\($0.title)”" }.joined(separator: "\n"))\n\n\(optBody)" : optBody
-        PromptTimelineStore.shared.appendOptimistic(clientMsgId: clientMsgId, projectSlug: optProj, taskId: tid ?? uiChat, text: optMsg, attachmentPaths: files.map(\.path), followUpTaskId: fuIdSnap, followUpTaskTitle: fuTitleSnap)
+        PromptTimelineStore.shared.appendOptimistic(clientMsgId: clientMsgId, projectSlug: optProj, taskId: tid ?? uiChat, text: optMsg, attachmentPaths: outbox.uploadPaths, followUpTaskId: fuIdSnap, followUpTaskTitle: fuTitleSnap)
         let pid = nextPendingId; nextPendingId -= 1
         if !queue {
             pendingMessages.append(PendingMessage(id: pid, target: uiChat ?? tid, folder: folder, text: previewText, createdAt: Date()))
             if selectedChat == (uiChat ?? tid) && chatFolder == folder { ownerSendRevision &+= 1; applyLog(target: uiChat ?? tid, folder: folder) }
         }
         return await DurableOutboxStore.shared.queues.enqueue(scope: draftKey) { [self] in
-            var parts = [trimmed]
-            for url in files {
-                guard let encoded = await Task.detached(priority: .userInitiated, operation: { () -> String? in
-                    let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024, let data = try? Data(contentsOf: url) else { return nil }
-                    return data.base64EncodedString()
-                }).value, let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-                      let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 60, idempotent: true) as? [String: Any],
-                      let path = result["path"] as? String else {
-                    PromptTimelineStore.shared.removeOptimistic(clientMsgId: clientMsgId); pendingMessages.removeAll { $0.id == pid }
-                    if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
-                    RecentSendDedup.finish(sendFingerprint, ok: false)
-                    flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false
-                }
-                parts.append("Attachment: \(path)")
+            let resolved = await Self.resolveAttachmentsForSend(draft: trimmed, files: files) { att, data in
+                guard let name = att.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+                      let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": data.base64EncodedString()], timeout: 60, idempotent: true) as? [String: Any] else { return nil }
+                return result["path"] as? String
+            }
+            let parts: [String]
+            switch resolved {
+            case .resolved(let p): parts = p
+            case .failed(_, let msg):
+                PromptTimelineStore.shared.removeOptimistic(clientMsgId: clientMsgId); pendingMessages.removeAll { $0.id == pid }
+                if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                RecentSendDedup.finish(sendFingerprint, ok: false)
+                if !lastApiFailureWasTransient { flash(msg) }
+                return false
             }
             let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
             guard !text.isEmpty || option != nil else {

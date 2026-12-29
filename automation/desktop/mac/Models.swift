@@ -1394,3 +1394,43 @@ struct PendingTtsDownload: Equatable {
     let label: String
     let sizeMb: Int
 }
+
+struct PendingAttachment: Equatable, Sendable {
+    static let defaultMaxUploadBytes: Int64 = 25 * 1024 * 1024
+    let name, localPath: String; let fileSize: Int64; let isLocalPathRef: Bool
+    var url: URL { URL(fileURLWithPath: localPath) }
+    var inlineReferenceText: String { "[File: \(name) (local Mac path: \(localPath), \(Self.formattedByteSize(fileSize)))]" }
+    static func from(url: URL, maxUploadBytes: Int64 = defaultMaxUploadBytes) -> PendingAttachment? {
+        let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let res = url.standardizedFileURL, path = res.path; var isDir: ObjCBool = false
+        guard !path.isEmpty, FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue, FileManager.default.isReadableFile(atPath: path) else { return nil }
+        let target = res.resolvingSymlinksInPath()
+        guard let sz = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? ((try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber)?.int64Value else { return nil }
+        return PendingAttachment(name: res.lastPathComponent.isEmpty ? "file" : res.lastPathComponent, localPath: path, fileSize: sz, isLocalPathRef: sz > maxUploadBytes)
+    }
+    static func formattedByteSize(_ b: Int64) -> String {
+        let mb = Double(b) / 1_048_576.0, p = Locale(identifier: "en_US_POSIX")
+        if mb >= 1024.0 { return String(format: "%.2f GB", locale: p, mb / 1024.0) }
+        if b >= 1_048_576 { return String(format: "%.1f MB", locale: p, mb) }
+        return b >= 1024 ? String(format: "%.1f KB", locale: p, Double(b) / 1024.0) : "\(b) B"
+    }
+    static func extractLocalPath(fromTag raw: String) -> String? {
+        guard let s = raw.range(of: "(local Mac path: ") else { return nil }
+        let tail = raw[s.upperBound...], inner = tail.lastIndex(of: ")").map { tail[..<$0] } ?? tail
+        let p = (inner.lastIndex(of: ",").map { inner[..<$0] } ?? inner).trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.isEmpty ? nil : p
+    }
+    static func stageForComposer(_ url: URL, maxUploadBytes: Int64 = defaultMaxUploadBytes, copySmall: (URL) throws -> URL) throws -> PendingAttachment {
+        guard let att = from(url: url, maxUploadBytes: maxUploadBytes) else { throw NSError(domain: "app.hive.attachment", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn't attach \(url.lastPathComponent). File must exist and be readable."]) }
+        if att.isLocalPathRef { return att }
+        return PendingAttachment(name: att.name, localPath: try copySmall(url).standardizedFileURL.path, fileSize: att.fileSize, isLocalPathRef: false)
+    }
+    static func partitionForOutbox(text: String, files: [URL], maxUploadBytes: Int64 = defaultMaxUploadBytes) -> (text: String, uploadPaths: [String]) {
+        var parts = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [text], uploadPaths: [String] = []
+        for u in files {
+            if let a = from(url: u, maxUploadBytes: maxUploadBytes), a.isLocalPathRef { if !text.contains(a.localPath) { parts.append(a.inlineReferenceText) } }
+            else { uploadPaths.append(u.path) }
+        }
+        return (parts.joined(separator: "\n\n"), uploadPaths)
+    }
+}

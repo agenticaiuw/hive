@@ -5,11 +5,12 @@ export type ComposerTarget =
   | { kind: 'decision'; taskId: number; question: string }
   | { kind: 'subagent'; subagentId: string; name: string };
 
-export type InlineQuoteKind = 'image' | 'task' | 'decision' | 'text' | 'file-line' | 'element';
+export type InlineQuoteKind = 'image' | 'task' | 'decision' | 'text' | 'file-line' | 'element' | 'local-file';
 
 export interface InlineQuotePayload {
   id: string; kind: InlineQuoteKind; label: string;
   text?: string; src?: string; taskId?: number; path?: string; line?: number; selector?: string;
+  fileSize?: number; localPathRef?: boolean;
 }
 export interface ComposerSubmitPayload {
   target: ComposerTarget; text: string; inlineQuotes: InlineQuotePayload[]; attachments: File[]; model?: string; effort?: string;

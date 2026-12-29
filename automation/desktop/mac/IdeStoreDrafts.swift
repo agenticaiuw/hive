@@ -226,10 +226,10 @@ extension IdeStore {
     }
     @discardableResult
     func beginOptimisticSend(draftKey: String, extraDraftKeys: [String] = [], raw: String, draftFiles batch: [URL], text: String, uploadFiles: [URL], taskId: Int?, projectSlug: String, folder: String = "", forceNewSession: Bool = false, queue: Bool = false, persistOutbox: Bool = true) -> String {
-        let k = draftKey.trimmingCharacters(in: .whitespacesAndNewlines), cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = draftKey.trimmingCharacters(in: .whitespacesAndNewlines), outbox = PendingAttachment.partitionForOutbox(text: text, files: uploadFiles), cleanText = outbox.text.trimmingCharacters(in: .whitespacesAndNewlines)
         var clientMsgId = UUID().uuidString
-        if persistOutbox && (!cleanText.isEmpty || !uploadFiles.isEmpty) {
-            let entry = DurableOutboxEntry(clientMsgId: clientMsgId, draftKey: k, taskId: taskId, projectSlug: projectSlug, text: text, attachmentPaths: uploadFiles.map(\.path), createdAt: Int64(Date().timeIntervalSince1970 * 1000), attempts: 0, folder: folder.isEmpty ? nil : folder, rawDraft: raw.isEmpty ? nil : raw, forceNewSession: forceNewSession ? true : nil, queue: queue ? true : nil)
+        if persistOutbox && (!cleanText.isEmpty || !outbox.uploadPaths.isEmpty) {
+            let entry = DurableOutboxEntry(clientMsgId: clientMsgId, draftKey: k, taskId: taskId, projectSlug: projectSlug, text: outbox.text, attachmentPaths: outbox.uploadPaths, createdAt: Int64(Date().timeIntervalSince1970 * 1000), attempts: 0, folder: folder.isEmpty ? nil : folder, rawDraft: raw.isEmpty ? nil : raw, forceNewSession: forceNewSession ? true : nil, queue: queue ? true : nil)
             clientMsgId = DurableOutboxStore.shared.enqueue(entry).clientMsgId
         }
         DurableOutboxStore.shared.markInFlight(clientMsgId, draftKey: k, raw: raw, files: batch)

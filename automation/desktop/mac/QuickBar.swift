@@ -416,17 +416,19 @@ final class QuickBar: ObservableObject {
         text = ""; if overrideText == nil { textField?.clearLiveText() }
         prompt = label; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; viewRev = 0; hasCustomView = false; sharing = false; shareNote = ""; sending = true; resize()
         pollTask = Task {
-            var body = q.isEmpty ? "Look at this attachment." : q
-            if let dir = parsed.folder, !dir.isEmpty { body += "\n\nFolder: \(dir)" }
-            for fileURL in parsed.files {
-                guard let data = try? Data(contentsOf: fileURL) else { continue }
-                let safeName = fileURL.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "attachment.png"
+            var seed = q.isEmpty ? "Look at this attachment." : q
+            if let dir = parsed.folder, !dir.isEmpty { seed += "\n\nFolder: \(dir)" }
+            let resolved = await IdeStore.resolveAttachmentsForSend(draft: seed, files: parsed.files) { att, data in
+                let safeName = att.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "attachment.png"
                 let uploaded = await IdeStore.shared.api("POST", "/api/files?node=quickbar&name=\(safeName)", body: ["data": data.base64EncodedString()], timeout: 120) as? [String: Any]
-                guard let path = uploaded?["path"] as? String, !path.isEmpty else {
-                    reply = "Attachment upload failed. Try again."
-                    if text.isEmpty { text = raw }; sending = false; resize(); return
-                }
-                body += "\n\nAttachment: \(path)"
+                return uploaded?["path"] as? String
+            }
+            let body: String
+            switch resolved {
+            case .resolved(let parts): body = parts.joined(separator: "\n\n")
+            case .failed(_, let msg):
+                reply = msg
+                if text.isEmpty { text = raw }; sending = false; resize(); return
             }
             let started = await IdeStore.shared.startQuickBarSession(body, frontApp: frontApp)
             guard started.id > 0 else {
@@ -593,7 +595,7 @@ struct QuickBarView: View {
                 }.buttonStyle(HandPlain())
             }.padding(.horizontal, 16).padding(.vertical, b.hasWidget ? 12 : 14)
             .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { providers in
-                ChatAttachments.attachFromItemProviders(providers, attach: { b.queueInlineAttachment($0) }, failed: { b.reply = "Couldn’t read dropped file." })
+                Composer.attachFromItemProviders(providers, attach: { b.queueInlineAttachment($0) }, failed: { b.reply = "Couldn’t read dropped file." })
             }
             VoiceStatus(target: .quickBar)
             if b.hasWidget {

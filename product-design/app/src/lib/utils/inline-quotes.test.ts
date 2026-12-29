@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { ComposerSubmitPayload, ComposerTarget, InlineQuotePayload } from '../types/composer.js';
-import { createInlineQuoteChip, draftStorageKey, findAdjacentQuoteChip, insertQuoteAtCaret, loadDraft, removeQuoteChip, saveDraft, serializeEditor } from './inline-quotes.js';
+import { createInlineQuoteChip, createLocalPathRefQuote, draftStorageKey, findAdjacentQuoteChip, formatLocalPathRef, insertQuoteAtCaret, loadDraft, MAX_UPLOAD_BYTES, removeQuoteChip, saveDraft, serializeEditor } from './inline-quotes.js';
 import BottomDockComposer from '../../components/composer/BottomDockComposer.svelte';
 const ALL_SIX: InlineQuotePayload[] = [
   { id: 'q-img', kind: 'image', label: 'Image 1', src: 'blob:img-1' },
@@ -56,5 +56,15 @@ describe('inline-quotes & BottomDockComposer', () => {
     flushSync(); expect(host.querySelector('select')).toBeNull(); expect(host.querySelectorAll('.dock-tools button').length).toBe(4);
     dev.insertInlineQuote(ALL_SIX[0]!); host.querySelector<HTMLDivElement>('.dock-editor')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
     flushSync(); expect(host.querySelectorAll('.iq-chip').length).toBe(0); unmount(dev);
+  });
+  it('supports >25 MB local-path-reference file chips inline and in drafts without uploading bytes', () => {
+    const q = createLocalPathRefQuote('q-vid', '/Users/you/Desktop/Untitled.mov', MAX_UPLOAD_BYTES + 24 * 1024 * 1024);
+    const ed = Object.assign(document.createElement('div'), { contentEditable: 'true', textContent: 'Trim ' }); document.body.appendChild(ed);
+    const chip = insertQuoteAtCaret(ed, q);
+    expect([chip.dataset.quoteKind, chip.dataset.localPathRef, chip.querySelector('.iq-lbl')?.textContent]).toEqual(['local-file', '1', 'Untitled.mov']);
+    expect(chip.title).toContain('/Users/you/Desktop/Untitled.mov');
+    expect(formatLocalPathRef(q)).toBe('[File: Untitled.mov (local Mac path: /Users/you/Desktop/Untitled.mov, 49.0 MB)]');
+    expect(serializeEditor(ed, new Map([[q.id, q]]))).toEqual({ text: 'Trim', inlineQuotes: [q] });
+    saveDraft({ kind: 'home' }, { html: ed.innerHTML, quotes: [q] }); expect(loadDraft({ kind: 'home' })?.quotes).toEqual([q]);
   });
 });

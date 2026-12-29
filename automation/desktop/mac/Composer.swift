@@ -469,7 +469,10 @@ final class ChatTextView: NSTextView {
         return chipAttributed(ElementAttachment(ref: ref), tip: tip.isEmpty ? ref.displayLabel : tip, base: base)
     }
     private static func imageAttributed(_ path: String, index: Int = 1, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineImageAttachment(path: path, index: index), tip: "Image \(index) — \((path as NSString).lastPathComponent) (Click to view)", base: base) }
-    static func fileAttributed(_ path: String, isFolder: Bool, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineFileAttachment(path: path, isFolder: isFolder), tip: path, base: base) }
+    static func fileAttributed(_ path: String, isFolder: Bool, base: [NSAttributedString.Key: Any], maxUploadBytes: Int64 = PendingAttachment.defaultMaxUploadBytes) -> NSAttributedString {
+        let resolved = isFolder ? path : (PendingAttachment.extractLocalPath(fromTag: path) ?? path), tip = (!isFolder ? PendingAttachment.from(url: URL(fileURLWithPath: resolved), maxUploadBytes: maxUploadBytes) : nil).flatMap { $0.isLocalPathRef ? "\($0.localPath) (\(PendingAttachment.formattedByteSize($0.fileSize)) — linked by local path)" : nil } ?? resolved
+        return chipAttributed(InlineFileAttachment(path: resolved, isFolder: isFolder), tip: tip, base: base)
+    }
     private static func followUpAttributed(id: Int, title: String, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(FollowUpAttachment(taskId: id, title: title), tip: "Follow up on “\(title)”", base: base) }
     private func attachmentAt(_ windowPoint: NSPoint) -> NSTextAttachment? {
         guard let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 else { return nil }
@@ -514,18 +517,18 @@ final class ChatTextView: NSTextView {
     func insertElement(_ ref: WorkspaceElementRef) {
         insertInlineAttachment(Self.elementAttributed(ref, base: baseAttributes))
     }
-    func insertAttachmentURL(_ url: URL, atEnd: Bool = false) {
+    func insertAttachmentURL(_ url: URL, atEnd: Bool = false, maxUploadBytes: Int64 = PendingAttachment.defaultMaxUploadBytes) {
         var isDir: ObjCBool = false
         let isFolder = url.hasDirectoryPath || (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue)
         if isFolder {
             insertInlineAttachment(Self.fileAttributed(url.path, isFolder: true, base: baseAttributes), atEnd: atEnd)
             return
         }
-        let isImage = UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+        let isImage = PendingAttachment.from(url: url, maxUploadBytes: maxUploadBytes)?.isLocalPathRef != true && UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
         if isImage {
             insertInlineAttachment(Self.imageAttributed(url.path, base: baseAttributes), atEnd: atEnd)
         } else {
-            insertInlineAttachment(Self.fileAttributed(url.path, isFolder: false, base: baseAttributes), atEnd: atEnd)
+            insertInlineAttachment(Self.fileAttributed(url.path, isFolder: false, base: baseAttributes, maxUploadBytes: maxUploadBytes), atEnd: atEnd)
         }
     }
     override func mouseDown(with event: NSEvent) {
@@ -588,8 +591,8 @@ final class ChatTextView: NSTextView {
                     if url.hasDirectoryPath || (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue) {
                         insertAttachmentURL(url, atEnd: appendAtEnd); attach(url)
                     } else {
-                        let copied = try ChatAttachments.copy(url)
-                        insertAttachmentURL(copied, atEnd: appendAtEnd); attach(copied)
+                        let staged = try PendingAttachment.stageForComposer(url, copySmall: ChatAttachments.copy)
+                        insertAttachmentURL(staged.url, atEnd: appendAtEnd); attach(staged.url)
                     }
                 }
                 return true
@@ -1044,7 +1047,7 @@ struct Composer: View {
     static func effortOptionLabel(_ id: String, defaultEffort: String) -> String { let l = effortLabel(id); return id == defaultEffort && !defaultEffort.isEmpty ? "\(l) (default)" : l }
     private var effortSummary: String { Self.effortLabel(shownEffort) }
     static func mergeRestoredDraft(_ failed: String, current: String) -> String { failed.isEmpty ? current : (current.isEmpty ? failed : "\(failed)\n\(current)") }
-    static func extractInlineAttachments(_ encoded: String) -> (text: String, files: [URL], folder: String?) {
+    static func extractInlineAttachments(_ encoded: String, maxUploadBytes: Int64 = PendingAttachment.defaultMaxUploadBytes) -> (text: String, files: [URL], folder: String?) {
         var sections: [String] = [], urls: [URL] = [], folder: String? = nil, imgCount = 0
         let addURL: (String) -> Void = { path in
             let p = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1056,8 +1059,12 @@ struct Composer: View {
             switch ch {
             case ChatTextView.quoteStart where !v.isEmpty: sections.append(v.components(separatedBy: "\n").map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n"))
             case ChatTextView.elemStart: if let ref = WorkspaceElementRef.decode(raw) { sections.append(ref.markdownQuote); addURL(ref.cropPath) }
-            case ChatTextView.imgStart: addURL(v); imgCount += 1; sections.append("[Image \(imgCount): \((v as NSString).lastPathComponent)]")
-            case ChatTextView.fileStart: addURL(v); sections.append("[File: \((v as NSString).lastPathComponent)]")
+            case ChatTextView.imgStart:
+                if let att = PendingAttachment.from(url: URL(fileURLWithPath: v), maxUploadBytes: maxUploadBytes), att.isLocalPathRef { sections.append(att.inlineReferenceText) }
+                else { addURL(v); imgCount += 1; sections.append("[Image \(imgCount): \((v as NSString).lastPathComponent)]") }
+            case ChatTextView.fileStart:
+                if let att = PendingAttachment.from(url: URL(fileURLWithPath: v), maxUploadBytes: maxUploadBytes), att.isLocalPathRef { sections.append(att.inlineReferenceText) }
+                else { addURL(v); sections.append("[File: \((v as NSString).lastPathComponent)]") }
             case ChatTextView.folderStart where !v.isEmpty: folder = v
             case ChatTextView.followUpStart: if let fu = ChatTextView.parseFollowUpPayload(raw) { sections.append("> Follow up on “\(fu.title)”") }
             default: break
@@ -1154,6 +1161,21 @@ struct Composer: View {
             }
         }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
     }
+    static func attachFromItemProviders(_ providers: [NSItemProvider], attach: @escaping (URL) -> Void, failed: @escaping () -> Void) -> Bool {
+        var rest: [NSItemProvider] = [], handled = false
+        for p in providers {
+            guard p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { rest.append(p); continue }
+            handled = true
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url = (item as? URL) ?? (item as? NSURL as URL?) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) ?? String(data: $0, encoding: .utf8).flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) } } ?? (item as? String).flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                var isDir: ObjCBool = false
+                if let url, url.isFileURL, url.hasDirectoryPath || (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue) { DispatchQueue.main.async { attach(url.standardizedFileURL) }; return }
+                if let url, url.isFileURL, let staged = try? PendingAttachment.stageForComposer(url, copySmall: ChatAttachments.copy) { DispatchQueue.main.async { attach(staged.url) }; return }
+                DispatchQueue.main.async { if !ChatAttachments.attachFromItemProviders([p], attach: attach, failed: failed) { failed() } }
+            }
+        }
+        return rest.isEmpty ? handled : (ChatAttachments.attachFromItemProviders(rest, attach: attach, failed: failed) || handled)
+    }
     private func queueInlineURL(_ url: URL) { localAttachSeq += 1; pendingAttachments.append(PendingAttachmentItem(id: 100_000 + localAttachSeq, url: url)) }
     private func chooseFiles() {
         let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true; panel.prompt = "Attach"
@@ -1162,8 +1184,8 @@ struct Composer: View {
             for url in panel.urls {
                 var isDir: ObjCBool = false
                 if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue { queueInlineURL(url) }
-                else if let copied = try? ChatAttachments.copy(url) { queueInlineURL(copied) }
-                else { queueInlineURL(url) }
+                else if let staged = try? PendingAttachment.stageForComposer(url, copySmall: ChatAttachments.copy) { queueInlineURL(staged.url) }
+                else { s.flash("Couldn't attach \(url.lastPathComponent). File must exist and be readable.") }
             }
         }
     }
@@ -1334,7 +1356,7 @@ struct Composer: View {
                         }
                     }
                 }
-                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, minHeight: 28, maxHeight: 160, onHeightChange: { composerHeight = $0 }, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: composerHeight).clipped().overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, minHeight: 28, maxHeight: 160, onHeightChange: { composerHeight = $0 }, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read attachment" }).frame(height: composerHeight).clipped().overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 8) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).fixedSize().layoutPriority(2).help("Attach images, files, or a folder inline")
                     VoiceMic(target: .composer).fixedSize().layoutPriority(2)
@@ -1357,7 +1379,7 @@ struct Composer: View {
             .padding(.leading, docked ? 18 : 16).padding(.trailing, docked ? 16 : 9).padding(.top, docked ? 10 : 13).padding(.bottom, docked ? 12 : 9)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: docked ? 0 : 22))
             .overlay { if !docked { RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong) } }
-            .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
+            .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { Self.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         }
         .frame(maxWidth: (fullWidth || docked) ? .infinity : 760).padding(.horizontal, docked ? 0 : (fullWidth ? 24 : 28)).padding(.top, docked ? 0 : 8).padding(.bottom, docked ? 0 : 16).frame(maxWidth: .infinity)
         .background(docked ? Ink.card : Color.clear)

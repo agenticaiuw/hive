@@ -3,9 +3,15 @@ import type { ComposerDraft, ComposerTarget, InlineQuotePayload } from '../types
 const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE', 'PRE']);
 const isChip = (n: Node | null): n is HTMLElement => n?.nodeType === 1 && (n as HTMLElement).classList.contains('iq-chip');
 
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const formatByteSize = (b: number): string => b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(2)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b} B`;
+export const createLocalPathRefQuote = (id: string, path: string, fileSize: number, name?: string): InlineQuotePayload => ({ id, kind: 'local-file', label: name || path.split(/[\\/]/).filter(Boolean).pop() || 'file', path, fileSize, localPathRef: true });
+export const formatLocalPathRef = (q: Pick<InlineQuotePayload, 'label' | 'path' | 'fileSize'>): string => `[File: ${q.label} (local Mac path: ${q.path ?? q.label}${typeof q.fileSize === 'number' ? `, ${formatByteSize(q.fileSize)}` : ''})]`;
 export function createInlineQuoteChip(q: InlineQuotePayload, doc: Document = document): HTMLSpanElement {
-  const chip = Object.assign(doc.createElement('span'), { className: 'iq-chip', title: q.text ?? q.path ?? q.selector ?? q.label });
+  const tip = q.localPathRef ? `${q.path ?? q.label}${q.fileSize ? ` (${formatByteSize(q.fileSize)} — linked by local path)` : ''}` : (q.text ?? q.path ?? q.selector ?? q.label);
+  const chip = Object.assign(doc.createElement('span'), { className: 'iq-chip', title: tip });
   chip.setAttribute('contenteditable', 'false'); chip.dataset.quoteId = q.id; chip.dataset.quoteKind = q.kind;
+  if (q.localPathRef) chip.dataset.localPathRef = '1';
   const btn = Object.assign(doc.createElement('button'), { type: 'button', className: 'iq-x', textContent: '×' });
   btn.dataset.quoteRemove = q.id; btn.setAttribute('aria-label', `Remove ${q.label}`);
   chip.append(Object.assign(doc.createElement('span'), { className: 'iq-lbl', textContent: q.label }), btn);
