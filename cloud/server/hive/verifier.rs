@@ -121,8 +121,7 @@ impl Hive {
         let mut last_err = String::new();
         for eng in &engines {
             let eid = Self::engine_id(eng);
-            let prefer_helium = eid == "antigravity" && self.provider_models("antigravity").iter().any(|m| m.to_ascii_lowercase().contains("helium"));
-            let Ok(sel) = (if prefer_helium { self.resolve_worker_selection(eng, "gemini-helium", "medium").or_else(|_| self.catalog_default(eid)) } else { self.catalog_default(eid) }) else { continue; };
+            let Ok(sel) = super::model_routing::select_fast_verifier_model(self, eng, "medium") else { continue; };
             match runner::plan(eng, cwd, &self.state, runner::PlanOpts { prompt, schema, input, mcp_url: None, selection: (sel.0.as_str(), sel.1.as_str()), timeout_secs, read_only: true }) {
                 Ok((v, _)) => { super::router::record_provider_healthy(self, eid); return Ok(v); }
                 Err(err) => { super::router::record_provider_failure(self, eid, &err); last_err = format!("{eid}: {err}"); }
