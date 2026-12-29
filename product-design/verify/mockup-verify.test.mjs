@@ -54,20 +54,20 @@ test('mockup-verify passes clean full-screen dark UI and rejects light/4-in-1/sl
   const okRes = verifyMockupPngBuffer(clean, 'clean.png');
   assert.equal(okRes.ok, true, `expected clean UI to pass: ${JSON.stringify(okRes)}`);
 
-  // 2. White/bright light-mode poster (R599/R445)
+  // 2. White/bright light-mode poster
   const bright = encodePng(200, 140, (x, y) => (x > 20 && x < 180 && y > 20 && y < 120) ? [245, 247, 250] : [255, 255, 255]);
   assert.equal(verifyMockupPngBuffer(bright, 'bright.png').ok, false);
 
-  // 3. 4-in-1 2x2 comparison grid poster (R599)
+  // 3. 4-in-1 2x2 comparison grid poster
   const grid = encodePng(200, 140, (x, y) => {
     if (Math.abs(x - 100) <= 4 || Math.abs(y - 70) <= 4) return [12, 13, 16];
     return ((x + y) % 13 === 0) ? [91, 155, 248] : [26, 28, 34];
   });
   const gridRes = verifyMockupPngBuffer(grid, 'grid.png');
   assert.equal(gridRes.ok, false);
-  assert.ok(gridRes.failures.some(f => f.includes('R599')));
+  assert.ok(gridRes.failures.some(f => f.includes('multi-panel / 4-in-1 grid gutter')));
 
-  // 4. Slide-header poster above inset framed card (R600)
+  // 4. Slide-header poster above inset framed card
   const slide = encodePng(200, 140, (x, y) => {
     if (y >= 5 && y <= 14 && x >= 65 && x <= 135 && x % 3 !== 0) return [230, 232, 236];
     if (y >= 32 && y <= 130 && x >= 22 && x <= 178) return ((x + y) % 11 === 0) ? [91, 155, 248] : [24, 26, 32];
@@ -75,5 +75,5 @@ test('mockup-verify passes clean full-screen dark UI and rejects light/4-in-1/sl
   });
   const slideRes = verifyMockupPngBuffer(slide, 'slide.png');
   assert.equal(slideRes.ok, false);
-  assert.ok(slideRes.failures.some(f => f.includes('R600')));
+  assert.ok(slideRes.failures.some(f => f.includes('slide-header banner')));
 });

@@ -29,9 +29,8 @@ extension CalmRailV5RootView {
                             if idx > 0 { Hair() }
                             let m = CalmRailModel.rowMeta(for: t, now: s.now, projectLabel: CalmRailModel.projectLabel(for: t.project, projects: s.projects))
                             let ownerPending = t.isActionableOwnerTask && t.status != "needs"
-                            let icon: TaskStatusGlyph = ownerPending ? .waiting : TaskStatusIcon(task: t).kind
                             let right = ownerPending ? "Your turn" : m.rightText
-                            zeroSubtitleRow(statusIcon: icon, title: m.title, right: right, exception: ownerPending || m.isException, alert: m.isAlert) { openTaskOrWaitingSubagent(t) }
+                            zeroSubtitleRow(title: m.title, right: right, exception: ownerPending || m.isException, alert: m.isAlert) { openTaskOrWaitingSubagent(t) }
                         }
                     }
                 }
@@ -58,7 +57,7 @@ extension CalmRailV5RootView {
                             if idx > 0 { Hair() }
                             let title = CalmRailModel.cleanTitle(t.title.isEmpty ? t.displayTitle : t.title)
                             let right = CalmRailModel.homeReadyToReviewRightText(for: t, now: s.now, projects: s.projects)
-                            zeroSubtitleRow(statusIcon: TaskStatusIcon(task: t).kind, title: title, right: right) { openTask(t.id) }
+                            zeroSubtitleRow(title: title, right: right) { openTask(t.id) }
                         }
                         if readyToReview.count > cap {
                             Hair()

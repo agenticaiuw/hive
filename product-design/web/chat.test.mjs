@@ -88,7 +88,7 @@ test('ask_owner / needs decision cards render inline inside scrollable Task Outc
   assert.equal(selectedChoiceChipHtml(inspected, null, esc), '');
   assert.ok(inlineDecisionCardHtml({ id: 902, need: 'Reply with your preference' }, null, esc).includes('Waiting on your reply'));
 
-  // #2883: viewing T_other MUST NEVER render T_waiting's decision card inside or over T_other, and mismatched clarify.task_id is rejected.
+  // Viewing T_other MUST NEVER render T_waiting's decision card inside or over T_other, and mismatched clarify.task_id is rejected.
   const otherTask = { id: 905, title: 'Completed review', status: 'done', outcome: 'All checks passed.', updated: 6200 };
   const leakedTask = { id: 906, title: 'Other wait', status: 'needs', workspace_decision: true, need: 'Own prompt', clarify: { task_id: 901, question: 'Review Draft A?', options: [{ label: 'Submit' }] }, updated: 6100 };
   const byId = new Map([[901, inspected], [905, otherTask], [906, leakedTask]]);
@@ -104,7 +104,7 @@ test('ask_owner / needs decision cards render inline inside scrollable Task Outc
   assert.ok(otherHtml.includes('All checks passed.') && !otherHtml.includes('id="inline-decision"') && !otherHtml.includes('Review Draft A'));
 });
 
-test('#2884 never-override-while-viewing and unified collapsible earlier updates (no v1/v2 pills or nested cross-task dropdowns)', () => {
+test('Never-override-while-viewing and unified collapsible earlier updates (no v1/v2 pills or nested cross-task dropdowns)', () => {
   const v1 = { id: 501, rev: 1, at: 100_000, status: 'done', why: '', need: '', outcome: 'First revision findings', outcome_html: '<div>Chart v1</div>', outcome_diff: 'diff --git a/a.js b/a.js\n@@ -1 +1 @@\n-old\n+v1', is_current: false };
   const v2 = { id: 0, rev: 2, at: 400_000, status: 'done', why: '', need: '', outcome: 'Second revision findings', outcome_html: '<div>Chart v2</div>', outcome_diff: 'diff --git a/a.js b/a.js\n@@ -1 +1 @@\n-v1\n+v2', is_current: true };
   const detV1 = { id: 2884, updated: 100_000, outcome: v1.outcome, outcome_html: v1.outcome_html, outcome_diff: v1.outcome_diff, outcome_history: [{ ...v1, id: 0, is_current: true }] };
@@ -147,13 +147,13 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.deepEqual([grp.groups.length, grp.agentCount, grp.groups[0].title, grp.groups[0].tasks.map(t => t.id)], [1, 1, 'Alpha Sprint', [401, 403]]);
   assert.deepEqual([sessionTransferMeta(state.tasks[0]).label, sessionTransferMeta(state.tasks[0]).target, sessionTransferMeta(state.tasks[3])], ['Transfer to Hive', 'hive', null]);
   assert.deepEqual(sessionRuntimeStatus(state.tasks[3], [state.tasks[3], state.tasks[4]]), { label: 'Running in Cloud', location: 'Cloud', isCloud: true, isRunning: true, icon: 'cloud', tone: 'running' });
-  assert.deepEqual(sessionRuntimeStatus({ id: 901, status: 'working', device: 'Cloud VM · hive-vm → Evan Mac' }), { label: 'Running in Cloud + Mac', location: 'Cloud + Mac', isCloud: true, isRunning: true, icon: 'cloud', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 901, status: 'working', device: 'Cloud VM · hive-vm → Dev Mac' }), { label: 'Running in Cloud + Mac', location: 'Cloud + Mac', isCloud: true, isRunning: true, icon: 'cloud', tone: 'running' });
   assert.deepEqual(sessionRuntimeStatus({ id: 902, status: 'done', device: 'Cloud VM' }), { label: 'Idle in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'neutral' });
   assert.deepEqual(sessionRuntimeStatus({ id: 903, status: 'queued', nodes: '["vm"]' }), { label: 'Queued in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'neutral' });
   assert.deepEqual(sessionRuntimeStatus({ id: 904, status: 'needs' }, [], { vmConnected: true }), { label: 'Waiting in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'waiting' });
   assert.deepEqual(sessionRuntimeStatus({ id: 905, status: 'needs', needs_is_error: true, device: 'Cloud VM' }), { label: 'Needs attention in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'alert' });
   assert.deepEqual(sessionRuntimeStatus({ id: 906, status: 'working', device: 'This Mac' }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
-  assert.deepEqual(sessionRuntimeStatus({ id: 907, status: 'working', agent_role: 'external', device: "Evan's MacBook" }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 907, status: 'working', agent_role: 'external', device: "Owner's MacBook" }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
   assert.deepEqual(sessionRuntimeStatus({ id: 908, status: 'done', agent_role: 'external' }), { label: 'Idle locally', location: 'Local', isCloud: false, isRunning: false, icon: 'device', tone: 'neutral' });
   const checkNoSubs = html => { const rows = html.match(/<(?:button|div)[^>]*class="[^"]*\bv5-(?:row|srow|flat-row)\b[^"]*"[^>]*>[\s\S]*?<\/(?:button|div)>/g) || []; assert.ok(rows.length > 0); for (const r of rows) assert.ok(!/<(?:small|p)\b|class="[^"]*(?:subtitle|preview)/.test(r)); };
   const homeHtml = renderCalmRailShellHtml({ state, ui: { route: 'home' }, projects, views, market: [], esc });
@@ -170,7 +170,7 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.ok(!aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (1)') && aExt.includes('Live helper') && aExt.includes('data-v5-runtime-menu="1"') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
   assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('title="Running in Cloud"') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('v5-rt-badge') && !aNat.includes('·') && aExt.includes('title="Running locally"'));
   assert.ok(taskStatusIconHtml({ status: 'working' }).includes('v5-st-spin') && taskStatusIconHtml(state.tasks[4]).includes('v5-st-unread') && taskStatusIconHtml(state.tasks[5]).includes('v5-st-read') && taskStatusIconHtml(state.tasks[0]).includes('v5-st-wait') && taskStatusIconHtml({ status: 'needs', needs_is_error: true }).includes('v5-st-err') && taskStatusIconHtml({ status: 'waiting_on' }).includes('v5-st-dep'));
-  assert.ok(aNat.includes('data-v5-task-row="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-st v5-st-unread"') && aNat.includes('class="v5-srow is-read" data-v5-task-row="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-st v5-st-read"'));
+  assert.ok(aNat.includes('data-v5-task-row="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-trunc">Completed report</span>') && aNat.includes('class="v5-srow is-read" data-v5-task-row="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-trunc">Reviewed report</span>') && !aNat.includes('class="v5-st'));
   assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['prompts', 'Prompts'], ['not_started', 'Not started 2'], ['in_progress', 'In progress 3'], ['done', 'Done 1']]);
   assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['prompts', 'Prompts'], ['not_started', 'Not started 0'], ['in_progress', 'In progress 0'], ['done', 'Done']]);
   assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 0 }), []);
@@ -220,17 +220,17 @@ test('reconcileLogDelivery clears queued owner receipts on cached rows and deriv
 
   const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const st = {
-    now: 5000, projects: [{ slug: 'campus-hub', title: 'campus-hub' }], approvals: [], apps: [], always_on_agents: [],
-    tasks: [{ id: 10, project: 'campus-hub', title: 'Campus Enrichment', session_title: 'CampusHub Workspace', status: 'working', agent_id: 550, agent_role: 'worker', agent_name: 'CampusHub', updated: 4900 }],
+    now: 5000, projects: [{ slug: 'demo-hub', title: 'demo-hub' }], approvals: [], apps: [], always_on_agents: [],
+    tasks: [{ id: 10, project: 'demo-hub', title: 'Directory Enrichment', session_title: 'DemoHub Workspace', status: 'working', agent_id: 550, agent_role: 'worker', agent_name: 'DemoHub', updated: 4900 }],
   };
   const html = renderCalmRailShellHtml({
     state: st, ui: { route: 'agent', agentKey: sessionGroupKey(st.tasks[0]), agentTab: 'tasks' },
     projects: deriveProjects(st), views: [], market: [],
     rightPanel: { open: true, tab: 'subagents' },
-    agentSubagents: [{ id: 'task-99', name: 'Club IG Fetch', status: 'working', model: 'gemini-helium', effort: 'low', updated: 4950 }],
+    agentSubagents: [{ id: 'task-99', name: 'Social Feed Fetch', status: 'working', model: 'gemini-helium', effort: 'low', updated: 4950 }],
     esc,
   });
-  assert.ok(html.includes('id="v5-rpanel"') && html.includes('Club IG Fetch') && html.includes('gemini-helium, low') && !html.includes('·'));
+  assert.ok(html.includes('id="v5-rpanel"') && html.includes('Social Feed Fetch') && html.includes('gemini-helium, low') && !html.includes('·'));
 });
 
 test('renderRichOutcomeHtml routes file://, bare absolute paths, viewable /api/files docs, and baseDir relative links through openHiveTarget', () => {
@@ -394,13 +394,13 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
     overlayOutcomeHtml: '<div class="md-body">Verified outcome</div>',
     esc,
   });
-  // Option A (#4186): Full-canvas Task Detail renders directly inside #v5-main without dimmed modal backdrop.
+  // Full-canvas Task Detail renders directly inside #v5-main without dimmed modal backdrop.
   assert.ok(html.includes('id="v5-task-canvas"') && html.includes('Verified outcome') && !html.includes('v5-task-backdrop') && !html.includes('data-v5-ov-pane'));
   assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rp-add="1"'));
   assert.ok(!html.includes('Your tasks') && !html.includes('Owner tasks') && !html.includes('Approve App Store metadata'));
   assert.ok(html.includes('data-v5-close-task-overlay="btn"') && html.includes('>demo-app<') && !html.includes('v5-crumb-cur'), 'Task Detail top nav bar must keep back link only without repeating task title');
 
-  // #3288 Inspecting child_task subagent renders transcript inside right-side Subagents inspector
+  // Inspecting child_task subagent renders transcript inside right-side Subagents inspector
   const subDeepHtml = renderCalmRailShellHtml({
     state,
     ui: { route: 'agent', projectSlug: 'demo-app', agentTab: 'tasks', openSubId: 'task-903' },
@@ -445,7 +445,7 @@ test('Standalone Logs tab/button is completely removed from project/session view
 });
 
 
-test('#3359 Task detail overlay patches in place without replacing .v5-task-ov-body or resetting scroll/details', () => {
+test('Task detail overlay patches in place without replacing .v5-task-ov-body or resetting scroll/details', () => {
   // Verify patch-in-place preserves the scroll container node and open <details> when ticks fire while reading
   const makeNode = (html = '') => {
     const dets = [{ open: false }];
@@ -545,7 +545,7 @@ test('#3359 Task detail overlay patches in place without replacing .v5-task-ov-b
 });
 
 
-test('#3361 Task composer auto-associates sent messages with active task, renders clickable task chip in Logs, and removes Follow up Cmd+R button', async () => {
+test('Task composer auto-associates sent messages with active task, renders clickable task chip in Logs, and removes Follow up Cmd+R button', async () => {
   // 1. taskOutcomeWorkspaceHtml must NOT include Follow up / ⌘R button (keeps Listen ⌘L + unread toggle)
   const ws = taskOutcomeWorkspaceHtml({
     inspected: { id: 3220, title: 'Merge split session agents', status: 'done', outcome: 'Merged cleanly.', updated: 9000 },
@@ -598,7 +598,7 @@ test('#3361 Task composer auto-associates sent messages with active task, render
 });
 
 
-test('#3383 Persistent offscreen file picker survives background renders, supports Home/Session photo attachments & HEIC', async () => {
+test('Persistent offscreen file picker survives background renders, supports Home/Session photo attachments & HEIC', async () => {
   const pickerListeners = new Map(), rootListeners = new Map(), appended = [], calls = [];
   const picker = {
     id: 'v5-file-picker', type: 'file', multiple: true, isConnected: true, style: {}, value: '', files: [],
@@ -653,7 +653,7 @@ test('#3383 Persistent offscreen file picker survives background renders, suppor
   }
 });
 
-test('#3421/#3422 Always-On agents open consistent full pages and waiting/idle items never inflate Active counts', () => {
+test('Always-On agents open consistent full pages and waiting/idle items never inflate Active counts', () => {
   const tasks = [
     { id: 1, agent_id: 10, project: '', title: 'Idle General Session', status: 'idle', mode: 'direct', updated: 5000 },
     { id: 2, agent_id: 11, project: '', title: 'Waiting General Session', status: 'needs', mode: 'direct', updated: 5100 },
@@ -675,7 +675,7 @@ test('#3421/#3422 Always-On agents open consistent full pages and waiting/idle i
   const gen = projects.find(p => p.slug === '');
   const alpha = projects.find(p => p.slug === 'alpha');
   assert.equal(gen.active, 0, 'General with only idle + waiting + owner tasks must have 0 active');
-  assert.equal(gen.waiting, 2, 'General waiting count includes non-owner needs task plus unblocked owner task (#4784)');
+  assert.equal(gen.waiting, 2, 'General waiting count includes non-owner needs task plus unblocked owner task');
   assert.equal(alpha.active, 1, 'Alpha active count excludes waiting_on tasks');
   const genAgents = deriveProjectAgents(gen.tasks, st.projects);
   assert.equal(genAgents.filter(a => a.active > 0).length, 0, 'Waiting/idle sessions must not appear active');
@@ -698,7 +698,7 @@ test('#3421/#3422 Always-On agents open consistent full pages and waiting/idle i
   }
 });
 
-test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right panel, sidebar New Session + Projects|Sessions + Knowledge, right-click context menu & Cloud/Local badges', async () => {
+test('Web UI Redesign: Live App removed, unified right panel, sidebar New Session + Projects|Sessions + Knowledge, right-click context menu & Cloud/Local badges', async () => {
   const now = 1_766_800_000_000;
   const st = {
     now, approvals: [], apps: [], always_on_agents: [], nodes: [],
@@ -746,7 +746,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   const sRailSlice = sessRailHtml.slice(sessRailHtml.indexOf('id="v5-rail"'), sessRailHtml.indexOf('</aside>'));
   assert.ok(sRailSlice.includes('data-v5-session="a:20"') && sRailSlice.includes('Brainstorm') && sRailSlice.includes('Scratchpad'));
 
-  // 3b. #3538 Sidebar shows completed task counts (unread done in green, read done muted, never noisy N active)
+  // 3b. Sidebar shows completed task counts (unread done in green, read done muted, never noisy N active)
   const stDone = {
     ...st,
     tasks: [
@@ -800,7 +800,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   assert.ok(elPrompt.includes('<button#submit-btn.primary.wide>') && elPrompt.includes('button#submit-btn') && elPrompt.includes('http://localhost:3000') && elPrompt.includes('Save changes'));
 });
 
-test('#3478 Auto-link mentioned file paths in inline code and prose while skipping URLs, emails, versions, and domains', () => {
+test('Auto-link mentioned file paths in inline code and prose while skipping URLs, emails, versions, and domains', () => {
   const md = [
     'Checked `ARCHITECTURE_OVERVIEW.md`, `./verify_all.sh`, and `cloud/server/hive/gates.rs:440`.',
     'Also read SYSTEM_DESIGN.md, AUDIT.md, README.md, verify_all.sh, and Exp 20/AUDIT/README.md.',
@@ -823,7 +823,7 @@ test('#3478 Auto-link mentioned file paths in inline code and prose while skippi
   assert.deepEqual(calls, [{ p: 'Exp 20/AUDIT/README.md#L12', opts: { project: 'physics-lab' } }]);
 });
 
-test('#3462/#3475/#3476 Interactive controller: New Session folder-to-project, sidebar context menu actions, and Machine Browser element picker -> composer chip', async () => {
+test('Interactive controller: New Session folder-to-project, sidebar context menu actions, and Machine Browser element picker -> composer chip', async () => {
   const rootListeners = new Map(), winListeners = new Map(), apiCalls = [];
   let htmlNow = '';
   const fakeRoot = {
@@ -877,7 +877,7 @@ test('#3462/#3475/#3476 Interactive controller: New Session folder-to-project, s
   }
 });
 
-test('#3723 Life Coach is completely removed from Web UI sources and obsolete HTML views do not exist', () => {
+test('Life Coach is completely removed from Web UI sources and obsolete HTML views do not exist', () => {
   const webDir = import.meta.dirname;
   assert.ok(!fs.existsSync(path.join(webDir, 'planner.html')));
   assert.ok(!fs.existsSync(path.join(webDir, 'life-os.html')));
@@ -887,7 +887,7 @@ test('#3723 Life Coach is completely removed from Web UI sources and obsolete HT
   }
 });
 
-test('#4019/#4142/#4198 Approval cards stay minimal with Expand toggle, inline detail preview, ZERO Show details, and ZERO primitive <details> triangles', () => {
+test('Approval cards stay minimal with Expand toggle, inline detail preview, ZERO Show details, and ZERO primitive <details> triangles', () => {
   const html = approvalsHtml([{
     id: 'apr-4019', task_id: 4019, tool: 'publish_approval', action: 'publish_action',
     summary: 'Publish release note', target_app: 'Discord', target_url: 'https://discord.com/channels/1',
@@ -908,6 +908,27 @@ test('#4019/#4142/#4198 Approval cards stay minimal with Expand toggle, inline d
   assert.ok(plainHtml.includes('systemctl restart hive-server') && plainHtml.includes('ap-detail-pre'), 'plain detail must render directly inside ap-preview-wrap');
   assert.ok(!plainHtml.includes('Show details') && !plainHtml.includes('<details'), 'plain approval must never render Show details disclosure');
 
+  const ctxHtml = approvalsHtml([
+    {
+      id: 'apr-ctx-1', task_id: 301, tool: 'run_command', action: 'git_push',
+      project: 'studio-app', folder: '/tmp/workspaces/studio-app', task_title: 'Ship OAuth callback fix', agent_name: 'claude:lead',
+      summary: 'Push release branch to origin', purpose: 'Deploy hotfix to staging before verification',
+      detail: 'git push origin main',
+    },
+    {
+      id: 'apr-ctx-2', task_id: 302, tool: 'run_command', action: 'run',
+      folder: '/tmp/workspaces/docs-site/', agent_name: 'codex:worker',
+      summary: 'Publish docs build', purpose: 'Publish docs build',
+      detail: 'npm run deploy',
+    },
+  ], { openApprovalComments: new Set(), cleanApprovalSummary: s => s, canAlwaysAllow: () => false, esc });
+  assert.ok(ctxHtml.includes('<div class="ap-ctx"><span class="ap-ctx-proj">studio-app</span><span class="ap-ctx-sep" aria-hidden="true">/</span><span class="ap-ctx-task">Ship OAuth callback fix</span></div>'), 'approval card must render project + requesting task title at top');
+  assert.ok(ctxHtml.includes('<div class="ap-purpose">Deploy hotfix to staging before verification</div>'), 'approval card must render distinct purpose below headline');
+  assert.ok(ctxHtml.includes("onclick=\"openApprovalTask(301,'apr-ctx-1')\""), 'Open task button must invoke openApprovalTask with task_id and approval id');
+  assert.ok(ctxHtml.includes('<div class="ap-ctx"><span class="ap-ctx-proj">docs-site</span><span class="ap-ctx-sep" aria-hidden="true">/</span><span class="ap-ctx-task">codex:worker</span></div>'), 'approval card must fall back to folder basename and agent_name');
+  assert.equal((ctxHtml.match(/class="ap-purpose"/g) || []).length, 1, 'purpose duplicating headline must be omitted');
+  assert.ok(!ctxHtml.includes('·'), 'approval cards must never use middle dot separators');
+
   const webDir = path.dirname(new URL(import.meta.url).pathname);
   for (const file of ['app.css', 'calm-rail-v5.css', 'catchup.html', 'knowledge.html', 'mcp-tasks.html']) {
     const src = fs.readFileSync(path.join(webDir, file), 'utf8');
@@ -916,20 +937,20 @@ test('#4019/#4142/#4198 Approval cards stay minimal with Expand toggle, inline d
   }
 });
 
-test('#4051/#4131/#4246 parseAgentMessage and renderAgentMessageHtml stay clean and attribute child subagents without echoing project slug', () => {
-  const resolveTask = id => (id === 4040
-    ? { id: 4040, session_title: 'Worker Session A', title: 'Fallback', project: 'other-proj' }
-    : id === 4234
-      ? { id: 4234, session_title: 'sinosphere-sans', title: 'Render Visual Mockups for Nav', project: 'sinosphere-sans', parent_task_id: 4100 }
+test('parseAgentMessage and renderAgentMessageHtml stay clean and attribute child subagents without echoing project slug', () => {
+  const resolveTask = id => (id === 140
+    ? { id: 140, session_title: 'Worker Session A', title: 'Fallback', project: 'other-proj' }
+    : id === 234
+      ? { id: 234, session_title: 'demo-font', title: 'Render Visual Mockups for Nav', project: 'demo-font', parent_task_id: 100 }
       : null);
-  const f = parseAgentMessage({ who: 'worker #4040', text: '[handoff:fact from worker #4040]: Live bug report\n\n1. Ghost status' }, { resolveTask, currentProject: 'hive' });
-  assert.deepEqual(f, { sourceTaskId: 4040, senderLabel: 'Worker Session A', isSubagent: false, kindLabel: 'Fact', body: 'Live bug report\n\n1. Ghost status' });
-  const sub = parseAgentMessage({ who: 'worker #4234', text: '[handoff:artifact from worker #4234]: Rendered mockup' }, { resolveTask, currentProject: 'sinosphere-sans' });
-  assert.deepEqual(sub, { sourceTaskId: 4234, senderLabel: 'Render Visual Mockups for Nav', isSubagent: true, kindLabel: 'Artifact', body: 'Rendered mockup' });
+  const f = parseAgentMessage({ who: 'worker #140', text: '[handoff:fact from worker #140]: Live bug report\n\n1. Ghost status' }, { resolveTask, currentProject: 'hive' });
+  assert.deepEqual(f, { sourceTaskId: 140, senderLabel: 'Worker Session A', isSubagent: false, kindLabel: 'Fact', body: 'Live bug report\n\n1. Ghost status' });
+  const sub = parseAgentMessage({ who: 'worker #234', text: '[handoff:artifact from worker #234]: Rendered mockup' }, { resolveTask, currentProject: 'demo-font' });
+  assert.deepEqual(sub, { sourceTaskId: 234, senderLabel: 'Render Visual Mockups for Nav', isSubagent: true, kindLabel: 'Artifact', body: 'Rendered mockup' });
   const subCard = renderAgentMessageHtml(sub, { esc });
-  assert.ok(subCard.includes('From subagent') && subCard.includes('Render Visual Mockups for Nav') && !subCard.includes('sinosphere-sans') && !subCard.includes('Message from agent'));
-  const subExplicit = parseAgentMessage({ who: 'worker #4234', text: '[handoff:artifact from subagent #4234 (Render Visual Mockups)]: Rendered mockup' });
-  assert.deepEqual(subExplicit, { sourceTaskId: 4234, senderLabel: 'Render Visual Mockups', isSubagent: true, kindLabel: 'Artifact', body: 'Rendered mockup' });
+  assert.ok(subCard.includes('From subagent') && subCard.includes('Render Visual Mockups for Nav') && !subCard.includes('demo-font') && !subCard.includes('Message from agent'));
+  const subExplicit = parseAgentMessage({ who: 'worker #234', text: '[handoff:artifact from subagent #234 (Render Visual Mockups)]: Rendered mockup' });
+  assert.deepEqual(subExplicit, { sourceTaskId: 234, senderLabel: 'Render Visual Mockups', isSubagent: true, kindLabel: 'Artifact', body: 'Rendered mockup' });
   const a = parseAgentMessage({ who: 'agent', text: '[handoff:artifact from worker #123]: Saved /tmp/report.md' });
   assert.deepEqual(a, { sourceTaskId: 123, senderLabel: 'Worker #123', isSubagent: false, kindLabel: 'Artifact', body: 'Saved /tmp/report.md' });
   const lr = parseAgentMessage({ who: 'worker #123', text: '[handoff:lock_release from worker #123]: Released build lock' });
@@ -940,37 +961,37 @@ test('#4051/#4131/#4246 parseAgentMessage and renderAgentMessageHtml stay clean 
   assert.deepEqual(mh, { sourceTaskId: 0, senderLabel: 'Agent', isSubagent: false, kindLabel: 'Handoff', body: 'Picked up task' });
   const hf = parseAgentMessage({ who: 'handoff', text: 'Subagent #88 (Audit) finished: All checks green' });
   assert.deepEqual(hf, { sourceTaskId: 88, senderLabel: 'Audit', isSubagent: true, kindLabel: 'Handoff', body: 'Subagent #88 (Audit) finished: All checks green' });
-  const dep = parseAgentMessage({ who: 'hive-dependency', text: 'Prerequisites completed — task #4051 is now unblocked and ready.' });
-  assert.deepEqual(dep, { sourceTaskId: 0, senderLabel: 'Hive dependency', isSubagent: false, kindLabel: 'Dependency', body: 'Prerequisites completed — task #4051 is now unblocked and ready.' });
-  const dep2 = parseAgentMessage({ who: 'hive-dependency', text: 'Dependency #3999 (API) completed! Unblocked.' });
-  assert.equal(dep2.sourceTaskId, 3999);
-  assert.equal(dep2.senderLabel, 'Worker #3999');
+  const dep = parseAgentMessage({ who: 'hive-dependency', text: 'Prerequisites completed — task #151 is now unblocked and ready.' });
+  assert.deepEqual(dep, { sourceTaskId: 0, senderLabel: 'Hive dependency', isSubagent: false, kindLabel: 'Dependency', body: 'Prerequisites completed — task #151 is now unblocked and ready.' });
+  const dep2 = parseAgentMessage({ who: 'hive-dependency', text: 'Dependency #199 (API) completed! Unblocked.' });
+  assert.equal(dep2.sourceTaskId, 199);
+  assert.equal(dep2.senderLabel, 'Worker #199');
   assert.equal(parseAgentMessage({ who: 'agent', text: 'Regular assistant reply.' }), null);
-  assert.equal(parseAgentMessage({ who: 'owner', text: '[handoff:fact from worker #4040]: Ignored' }), null);
+  assert.equal(parseAgentMessage({ who: 'owner', text: '[handoff:fact from worker #140]: Ignored' }), null);
 
   const folded = foldLogBlocks([
-    { id: 1, who: 'worker #4040', text: '[handoff:fact from worker #4040]: Live bug report' },
+    { id: 1, who: 'worker #140', text: '[handoff:fact from worker #140]: Live bug report' },
     { id: 2, who: 'handoff', text: 'Subagent #88 finished' },
     { id: 3, who: 'hive-dependency', text: 'Prerequisites completed — ready.' },
   ], { hidden: new Set(), steps: new Set() });
   assert.equal(folded.length, 3, 'agent-to-agent messages must never be collapsed/hidden by foldLogBlocks');
 
   const card = renderAgentMessageHtml(f, { time: '02:51', renderBody: b => renderRichOutcomeHtml(b, esc), esc });
-  assert.ok(card.includes('class="v5-amsg"') && card.includes('Message from agent') && card.includes('class="v5-amsg-nav"') && card.includes('onclick="openAgentView(4040)"') && card.includes('>Worker Session A</span>') && card.includes('<time class="v5-amsg-time">02:51</time>'));
+  assert.ok(card.includes('class="v5-amsg"') && card.includes('Message from agent') && card.includes('class="v5-amsg-nav"') && card.includes('onclick="openAgentView(140)"') && card.includes('>Worker Session A</span>') && card.includes('<time class="v5-amsg-time">02:51</time>'));
   for (const banned of ['View agent', 'v5-amsg-open', '<svg', 'v5-amsg-ic', '>Fact</span>', '[handoff:fact', '·']) {
     assert.ok(!card.includes(banned), `agent message card must not contain ${banned}`);
   }
   const qCard = renderAgentMessageHtml(q, { esc });
   assert.ok(qCard.includes('>Question</span>'), 'Question kind indicator should still appear when attention is needed');
   const customFnCard = renderAgentMessageHtml(f, { openFn: 'openChat', esc });
-  assert.ok(customFnCard.includes('onclick="openChat(4040)"') && !customFnCard.includes('View agent'));
+  assert.ok(customFnCard.includes('onclick="openChat(140)"') && !customFnCard.includes('View agent'));
   const depCard = renderAgentMessageHtml(dep, { time: '02:54', esc });
   assert.ok(depCard.includes('<span class="v5-amsg-sender">Hive dependency</span>') && !depCard.includes('onclick=') && !depCard.includes('v5-amsg-kind'));
-  const xss = renderAgentMessageHtml({ sourceTaskId: 4040, senderLabel: '<img src=x onerror=alert(1)>', kindLabel: '<b>Fact</b>', body: '<script>alert(1)</script>' }, { openFn: 'x);alert(1)//', esc });
-  assert.ok(!xss.includes('<img src=x') && !xss.includes('<b>Fact</b>') && !xss.includes('<script>alert(1)') && xss.includes('onclick="openAgentView(4040)"'));
+  const xss = renderAgentMessageHtml({ sourceTaskId: 140, senderLabel: '<img src=x onerror=alert(1)>', kindLabel: '<b>Fact</b>', body: '<script>alert(1)</script>' }, { openFn: 'x);alert(1)//', esc });
+  assert.ok(!xss.includes('<img src=x') && !xss.includes('<b>Fact</b>') && !xss.includes('<script>alert(1)') && xss.includes('onclick="openAgentView(140)"'));
 });
 
-test('#4159/#3001 createImageLightboxController navigates multi-image galleries and taskOutcomeWorkspaceHtml resolves depends_on_titles', async () => {
+test('createImageLightboxController navigates multi-image galleries and taskOutcomeWorkspaceHtml resolves depends_on_titles', async () => {
   const { createImageLightboxController } = await import('./chat.js');
   const { taskOutcomeWorkspaceHtml } = await import('./panels.js');
   const mkEl = () => {
@@ -1024,7 +1045,7 @@ test('#4159/#3001 createImageLightboxController navigates multi-image galleries 
   assert.ok(wsHtml.includes('Set up staging database'), 'dropped-prerequisite link must show real prerequisite title from depends_on_titles');
   assert.ok(wsHtml.includes('class="task-ws-dep-link is-dropped"') && !wsHtml.includes('dep-chip'), 'dropped prerequisite must render compact clickable link with dropped indicator and no pill chip');
 
-  // #4543 Web iframe autoplay/fullscreen permissions, eager right-panel media preload, and hive-kit/mcp-tasks media readiness
+  // Web iframe autoplay/fullscreen permissions, eager right-panel media preload, and hive-kit/mcp-tasks media readiness
   const panelsSrc = fs.readFileSync(new URL('./panels.js', import.meta.url), 'utf8');
   assert.ok(panelsSrc.includes('allow="autoplay; fullscreen" allowfullscreen'), 'outcome-frame iframe in panels.js must allow autoplay & fullscreen');
   const rpSrc = fs.readFileSync(new URL('./calm-rail-v5-right-panel.js', import.meta.url), 'utf8');
@@ -1033,21 +1054,21 @@ test('#4159/#3001 createImageLightboxController navigates multi-image galleries 
   assert.ok(kitSrc.includes('primeMedia') && kitSrc.includes("preload', 'auto'"), 'hive-kit.html must upgrade deferred media preload before first play');
 });
 
-test('#4614 universal Task Outcome selection and commenting across HTML widgets, images, diffs, and arbitrary elements', async () => {
+test('Universal Task Outcome selection and commenting across HTML widgets, images, diffs, and arbitrary elements', async () => {
   const { renderRichOutcomeHtml, renderDiffOutcomeHtml, createImageLightboxController } = await import('./chat.js');
   const { taskOutcomeWorkspaceHtml } = await import('./panels.js');
   const { formatPickedElementChip, formatPickedElementPrompt } = await import('./calm-rail-v5-right-panel.js');
 
-  // 1. Images keep click-to-lightbox .ev-shot while exposing hover-only Comment affordance
+  // 1. Images keep click-to-lightbox .ev-shot while exposing hover-only Quote affordance (never "Comment")
   const richHtml = renderRichOutcomeHtml('![System diagram](/api/files/123-diagram.png)\n\nProse line.', esc);
   assert.ok(richHtml.includes('class="ev-shot-wrap" data-outcome-el="image" data-outcome-src="/api/files/123-diagram.png" data-outcome-label="System diagram"'));
   assert.ok(richHtml.includes('<button type="button" class="ev-shot"') && richHtml.includes('onclick="openLightbox(\'/api/files/123-diagram.png\',\'System diagram\')"'));
-  assert.ok(richHtml.includes('data-comment-el="1"') && richHtml.includes('commentOutcomeElement(this)'));
+  assert.ok(richHtml.includes('data-comment-el="1"') && richHtml.includes('commentOutcomeElement(this)') && richHtml.includes('title="Quote image" aria-label="Quote image">Quote</button>') && !richHtml.includes('>Comment</button>'));
 
   // 2. Diff cards default to collapsed (both Changes section and per-file rows), strip raw git plumbing headers, replace 2nd+ hunks with clean dividers, and suppress duplicate +N/-M when single-file Changes opens
   const diffHtml = renderDiffOutcomeHtml('diff --git a/app.js b/app.js\nindex 111..222 100644\n--- a/app.js\n+++ b/app.js\n@@ -1,3 +1,3 @@ fn a()\n ctx1\n-old1\n+new1\n@@ -20,3 +20,3 @@ fn b()\n ctx2\n-old2\n+new2', esc);
   assert.ok(diffHtml.startsWith('<details class="diff-wrap"><summary class="diff-sum-bar">') && !diffHtml.includes('<details class="diff-wrap" open'), 'Changes disclosure must default to collapsed');
-  assert.ok(diffHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="app.js"') && !diffHtml.includes('class="diff-card" open') && diffHtml.includes('diff-file-card') && diffHtml.includes('diff-file-head') && diffHtml.includes('data-v5-open-file="app.js"') && diffHtml.includes('Changes') && diffHtml.includes('1 file') && diffHtml.includes('class="diff-stat is-single"') && diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)'));
+  assert.ok(diffHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="app.js"') && !diffHtml.includes('class="diff-card" open') && diffHtml.includes('diff-file-card') && diffHtml.includes('diff-file-head') && diffHtml.includes('data-v5-open-file="app.js"') && diffHtml.includes('Changes') && diffHtml.includes('1 file') && diffHtml.includes('class="diff-stat is-single"') && diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)') && diffHtml.includes('title="Quote diff" aria-label="Quote diff">Quote</button>') && !diffHtml.includes('>Comment</button>'));
   assert.ok(!diffHtml.includes('diff --git') && !diffHtml.includes('index 111') && !diffHtml.includes('--- a/app.js') && !diffHtml.includes('+++ b/app.js') && !diffHtml.includes('@@ -1,3') && !diffHtml.includes('@@ -20,3'), 'must strip raw git plumbing & hunk headers');
   assert.equal((diffHtml.match(/class="diff-sep"/g) || []).length, 1, 'must render one clean divider between hunk 1 and hunk 2');
   const fileIdDup = deduplicateOutcomeHistory([{ id: 601, rev: 1, at: 100, status: 'done', outcome: 'Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R12].', is_current: false }, { id: 0, rev: 2, at: 200, status: 'done', outcome: 'Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R13].', is_current: true }]);
@@ -1065,9 +1086,9 @@ test('#4614 universal Task Outcome selection and commenting across HTML widgets,
     det: { id: 4614, outcome: 'Done', outcome_html: '<section>Widget text</section>', updated: 100 },
     pTasks: [], now: 200, ago: () => 'now', esc,
   });
-  assert.ok(!wsHtml.includes('data-outcome-select-toggle') && !wsHtml.includes('toggleOutcomeSelect(') && !wsHtml.includes('>Select<') && !wsHtml.includes('Select element'), '#4874 Select button must be absent from Task Detail');
-  assert.ok(wsHtml.includes('<span class="v5-kbd-hint">⌘L</span>') || wsHtml.includes('<span class="v5-kbd-hint">Ctrl+L</span>'), '#4874 Listen shortcut must be wrapped in .v5-kbd-hint');
-  assert.ok(wsHtml.includes('class="outcome-frame-wrap" data-outcome-el="widget"') && wsHtml.includes('class="outcome-frame"'));
+  assert.ok(!wsHtml.includes('data-outcome-select-toggle') && !wsHtml.includes('toggleOutcomeSelect(') && !wsHtml.includes('>Select<') && !wsHtml.includes('Select element'), 'Select button must be absent from Task Detail');
+  assert.ok(wsHtml.includes('<span class="v5-kbd-hint">⌘L</span>') || wsHtml.includes('<span class="v5-kbd-hint">Ctrl+L</span>'), 'Listen shortcut must be wrapped in .v5-kbd-hint');
+  assert.ok(wsHtml.includes('class="outcome-frame-wrap" data-outcome-el="widget"') && wsHtml.includes('class="outcome-frame"') && wsHtml.includes('title="Quote widget" aria-label="Quote widget">Quote</button>') && !wsHtml.includes('>Comment</button>'));
 
   // 4. Lightbox Comment button invokes onComment with active image item and closes dialog
   const mkEl = () => { const ls = {}; return { open: false, hidden: false, src: '', alt: '', textContent: '', style: {}, naturalWidth: 0, naturalHeight: 0, offsetWidth: 0, offsetHeight: 0, complete: false, classList: { toggle() {}, remove() {} }, addEventListener(t, fn) { (ls[t] ||= []).push(fn); }, dispatch(t, e = {}) { for (const fn of ls[t] || []) fn({ preventDefault() {}, stopPropagation() {}, target: { closest: () => null }, ...e }); }, showModal() { this.open = true; }, close() { this.open = false; this.dispatch('close'); } }; };
@@ -1089,7 +1110,11 @@ test('#4614 universal Task Outcome selection and commenting across HTML widgets,
   const kitSrc = fs.readFileSync(new URL('./hive-kit.html', import.meta.url), 'utf8');
   assert.ok(kitSrc.includes("send('selection',") && kitSrc.includes("send('quote',") && kitSrc.includes('hive:clearSelection') && kitSrc.includes('user-select:text'));
   const idxSrc = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
-  assert.ok(idxSrc.includes("document.querySelectorAll('iframe.outcome-frame, #dash')") && idxSrc.includes("type === 'selection'") && idxSrc.includes('id="lb-comment"') && idxSrc.includes('toggleOutcomeSelect') && idxSrc.includes('#v5-root .task-ws'));
+  assert.ok(idxSrc.includes("document.querySelectorAll('iframe.outcome-frame, #dash')") && idxSrc.includes("type === 'selection'") && idxSrc.includes('id="lb-comment" aria-label="Quote image" title="Quote image">Quote</button>') && idxSrc.includes('toggleOutcomeSelect') && idxSrc.includes('#v5-root .task-ws'));
+  const appCss = fs.readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+  assert.match(appCss, /\.md-rich \.ev-shot\s*\{[^}]*padding:0;[^}]*border:0;[^}]*background:transparent;/, '.ev-shot wrapper must be borderless with zero card padding');
+  assert.match(appCss, /\.md-rich \.ev-shot img\s*\{[^}]*border-radius:10px;[^}]*border:1px solid var\(--line\);/, '.ev-shot img must carry the single clean hairline border');
+  assert.match(appCss, /\.el-comment-btn[^{]*\{[^}]*top:8px;\s*right:8px;/, 'Quote pill must sit cleanly inside top-right corner of image');
 });
 
 test('renderRichOutcomeHtml renders single-asterisk *italic* safely alongside **bold**', () => {
@@ -1099,7 +1124,7 @@ test('renderRichOutcomeHtml renders single-asterisk *italic* safely alongside **
   assert.ok(html.includes('foo*bar*baz') && html.includes('2 * 3 * 4') && html.includes('lone *star.'), 'mid-word, spaced, and unmatched asterisks must not become <em>');
 });
 
-test('#4810 owner task detail renders Your turn, What’s needed fallback, Blocking N tasks, and inline reply bar', async () => {
+test('Owner task detail renders Your turn, What’s needed fallback, Blocking N tasks, and inline reply bar', async () => {
   const { taskOutcomeWorkspaceHtml } = await import('./panels.js');
   const pTasks = [
     { id: 3615, title: 'Review staging fixes and approve production deploy', status: 'open', assignee: 'owner', updated: 500 },
@@ -1122,10 +1147,10 @@ test('#4810 owner task detail renders Your turn, What’s needed fallback, Block
   assert.ok(ctxHtml.includes('staging.example.com') && ctxHtml.includes('Blocking 3 tasks') && ctxHtml.includes('openPanelTask(3619)'), 'merges server latest_context and blocked_tasks');
 });
 
-test('#4820 Activity & logs coalesces duplicate running+done tool steps and omits repeated subagent names', async () => {
+test('Activity & logs coalesces duplicate running+done tool steps and omits repeated subagent names', async () => {
   const { taskOutcomeWorkspaceHtml, coalesceOutcomeSteps } = await import('./panels.js');
   const { stepInfo } = await import('./chat.js');
-  const subName = "Diagnose Evan's 30 staging chars & /my-font prediction quality";
+  const subName = 'Diagnose 30 staging items & /preview prediction quality';
   const steps = [
     { id: 1, at: 100, who: 'tool-item', text: JSON.stringify({ id: 'c1', type: 'mcpToolCall', tool: 'inspect', arguments: { topic: 'vitals' }, status: 'inProgress', output: '' }) },
     { id: 2, at: 101, who: 'tool-item', text: JSON.stringify({ id: 'c1', type: 'mcpToolCall', tool: 'inspect', arguments: { topic: 'vitals' }, status: 'completed', output: 'ok' }) },

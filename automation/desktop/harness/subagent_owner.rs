@@ -1,4 +1,4 @@
-//! 1:1 external subagent task binding, SessionStart ownership directive, and Stop enforcement (#4718).
+//! 1:1 external subagent task binding, SessionStart ownership directive, and Stop enforcement.
 use super::hook::{first_str, norm_tool_base};
 use super::{hook_state, hook_state::{extract_subagent_cid, extract_subagent_summary, fnv1a}, mcp::Hive, urlencode};
 use serde_json::{json, Value};

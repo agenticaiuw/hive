@@ -288,7 +288,7 @@ struct UnifiedMarkdownView: NSViewRepresentable {
     func makeNSView(context: Context) -> ReplyTextView {
         let view = ReplyTextView(frame: .zero)
         view.isEditable = false; view.isSelectable = true; view.isAutomaticLinkDetectionEnabled = false; view.drawsBackground = false
-        view.textContainerInset = .zero; view.textContainer?.lineFragmentPadding = 0; view.textContainer?.widthTracksTextView = true
+        view.textContainerInset = .zero; view.textContainer?.lineFragmentPadding = 0; view.textContainer?.widthTracksTextView = true; view.textContainer?.heightTracksTextView = false
         view.isVerticallyResizable = false; view.isHorizontallyResizable = false
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -690,7 +690,7 @@ struct DiffOutcomeView: View {
                                     }.contentShape(Rectangle())
                                 }.buttonStyle(HandPlain()).handCursor()
                                 if (hoveredId == sec.id || selectMode), (onPickElement != nil || onQuote != nil) {
-                                    Button("Comment") { commentDiff(sec) }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).handCursor().help("Comment on \(sec.path) diff")
+                                    Button("Quote") { commentDiff(sec) }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).handCursor().help("Quote \(sec.path) diff")
                                 }
                             }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.hover)
                             if !isClosed { Hair() }
@@ -705,7 +705,7 @@ struct DiffOutcomeView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selectMode && hoveredId == sec.id ? Ink.honey : Ink.line))
                     .onHover { hoveredId = $0 ? sec.id : (hoveredId == sec.id ? nil : hoveredId) }
                     .contextMenu {
-                        if onPickElement != nil || onQuote != nil { Button("Comment on diff") { commentDiff(sec) } }
+                        if onPickElement != nil || onQuote != nil { Button("Quote diff") { commentDiff(sec) } }
                         if (onOpenFileDiff != nil || onOpenFile != nil), sec.path != "Changes" { Button("Open \(sec.path)") { if let onOpenFileDiff { onOpenFileDiff(sec.path, sec.rawSlice) } else { onOpenFile?(sec.path) } } }
                     }
                 }
@@ -786,31 +786,44 @@ private struct OutcomeImageCard: View {
         let existingLocal = resolved.localURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         Group {
             if let picture {
-                ZStack(alignment: .topTrailing) {
-                    Button {
-                        if selectMode || NSEvent.modifierFlags.contains(.option) { commentImage(title: title, src: source, localURL: existingLocal) }
-                        else { openLightbox(picture: picture, title: title, localURL: existingLocal) }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Image(nsImage: picture).resizable().scaledToFit().frame(maxWidth: compact ? .infinity : 520, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
-                                .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 8)).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.8)))
-                            if compact || !caption.isEmpty {
-                                HStack(spacing: 6) { Text(title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
-                            }
-                        }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selectMode && hovering ? Ink.honey : Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
-                    }.buttonStyle(HandPlain()).handCursor().help(selectMode ? "Click to comment on image" : "Click to view full size (⌥Click to comment)")
-                    if (hovering || selectMode), (onPickElement != nil || onQuote != nil) {
-                        Button("Comment") { commentImage(title: title, src: source, localURL: existingLocal) }
-                            .buttonStyle(HandPlain()).handCursor()
-                            .font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
-                            .padding(.horizontal, 9).frame(height: 24)
-                            .background(Ink.bg.opacity(0.88), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Ink.strong))
-                            .padding(14)
-                            .help("Comment on this image")
+                let aspect = picture.size.width / max(1, picture.size.height)
+                let fitW: CGFloat? = compact ? nil : min(520, max(140, ceil(min(340 * aspect, picture.size.width))))
+                let capMaxW: CGFloat? = compact ? nil : max(fitW ?? 240, 240)
+                VStack(alignment: .leading, spacing: 6) {
+                    ZStack(alignment: .topTrailing) {
+                        Button {
+                            if selectMode || NSEvent.modifierFlags.contains(.option) { commentImage(title: title, src: source, localURL: existingLocal) }
+                            else { openLightbox(picture: picture, title: title, localURL: existingLocal) }
+                        } label: {
+                            Image(nsImage: picture).resizable().scaledToFit()
+                                .frame(maxWidth: compact ? .infinity : fitW, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
+                                .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selectMode && hovering ? Ink.honey : Ink.line.opacity(0.45)))
+                                .contentShape(RoundedRectangle(cornerRadius: 10))
+                        }.buttonStyle(HandPlain()).handCursor().help(selectMode ? "Click to quote image" : "Click to view full size (⌥Click to quote)")
+                        if (hovering || selectMode), (onPickElement != nil || onQuote != nil) {
+                            Button("Quote") { commentImage(title: title, src: source, localURL: existingLocal) }
+                                .buttonStyle(HandPlain()).handCursor()
+                                .font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
+                                .padding(.horizontal, 9).frame(height: 24)
+                                .background(Ink.bg.opacity(0.88), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Ink.strong))
+                                .padding(8).zIndex(2)
+                                .help("Quote this image")
+                        }
+                    }
+                    if compact || !caption.isEmpty {
+                        HStack(spacing: 6) {
+                            Text(title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
+                            if compact { Spacer(minLength: 4) }
+                            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                        }
+                        .frame(maxWidth: capMaxW, alignment: .leading)
+                        .padding(.horizontal, 2)
                     }
                 }.onHover { hovering = $0 }.contextMenu {
-                    if onPickElement != nil || onQuote != nil { Button("Comment on image") { commentImage(title: title, src: source, localURL: existingLocal) } }
+                    if onPickElement != nil || onQuote != nil { Button("Quote image") { commentImage(title: title, src: source, localURL: existingLocal) } }
                     Button("View Full Size") { openLightbox(picture: picture, title: title, localURL: existingLocal) }
                     Button("Open in Preview") {
                         if let loc = existingLocal { NSWorkspace.shared.open(loc) }
@@ -983,10 +996,10 @@ struct TaskOutcomeWorkspaceView: View {
                 TaskDashboard(id: item.id, version: version, customPath: path, loading: loading, onQuote: onQuote, onPickElement: commitPickedElement) // @rule-exempt:immune-62
                     .frame(minHeight: 380, idealHeight: 500).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
                 if hoveringWidget {
-                    Button("Comment") { commitPickedElement(WorkspaceElementRef(label: widgetLabel, selector: "widget", tag: "widget", text: widgetLabel, frameHref: path, cropPath: "")) }
+                    Button("Quote") { commitPickedElement(WorkspaceElementRef(label: widgetLabel, selector: "widget", tag: "widget", text: widgetLabel, frameHref: path, cropPath: "")) }
                         .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).padding(.horizontal, 9).frame(height: 24)
                         .background(Ink.bg.opacity(0.88), in: Capsule()).overlay(Capsule().strokeBorder(Ink.strong)).padding(10)
-                        .help("Comment on this HTML widget (or select any text inside)")
+                        .help("Quote this HTML widget (or select any text inside)")
                 }
             }.onHover { hoveringWidget = $0 }
         }
@@ -1398,7 +1411,7 @@ struct TaskOutcomeWorkspaceView: View {
                                     Text(rec.title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }.buttonStyle(HandPlain()).handCursor()
                                 Button { openRecalledMenuId = showMenu ? nil : rec.id } label: {
-                                    Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 26, height: 24).background(showMenu ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                    Image(systemName: "ellipsis").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 30, height: 30).background(showMenu ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                                 }.buttonStyle(HandPlain()).handCursor().help("More options")
                             }
                             if isExp {

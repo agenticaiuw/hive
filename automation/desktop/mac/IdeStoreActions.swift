@@ -574,7 +574,10 @@ extension IdeStore {
                 let msgText = (!fus.isEmpty && !text.contains("Follow up on ")) ? "\(prefix)\n\n\(text)" : text
                 var mb: [String: Any] = ["text": msgText, "client_msg_id": clientMsgId]; if m == "plan" { mb["mode"] = "plan" }; if queue { mb["queue"] = true }
                 if fuId > 0 { mb["follows_up_task_id"] = fuId }
-                let clearIds = ([tid] + followUpIds + fus.map(\.id)).filter { id in tasks.first(where: { $0.id == id })?.status == "needs" || (loadedTask?.id == id && loadedTask?.status == "needs") }
+                let clearIds = ([tid] + followUpIds + fus.map(\.id)).filter { id in
+                    guard let t = tasks.first(where: { $0.id == id }) ?? (loadedTask?.id == id ? loadedTask : nil) else { return false }
+                    return Self.shouldOptimisticallyClearWaitingOnFreeText(t)
+                }
                 if !queue && !clearIds.isEmpty { waitGuardGen = markWaitingClearedOptimistically(taskIds: clearIds) }
                 if !fus.isEmpty { clearFollowUp() }
                 let deliverText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(msgText)" : msgText

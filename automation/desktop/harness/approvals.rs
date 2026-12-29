@@ -31,6 +31,41 @@ fn sha256_hex(input: &[u8]) -> String {
     h.iter().map(|w| format!("{w:08x}")).collect()
 }
 fn payload_hash(session: &str, cmd: &str) -> String { sha256_hex(format!("shell\0{}\0{}", session.trim(), cmd.replace("\\\r\n", " ").replace("\\\n", " ").split_whitespace().collect::<Vec<_>>().join(" ")).as_bytes()) }
+pub(super) fn extract_tool_purpose(e: &Value) -> String {
+    let candidates = [
+        e["tool_input"]["toolSummary"].as_str(),
+        e["tool_input"]["description"].as_str(),
+        e["toolCall"]["args"]["toolSummary"].as_str(),
+        e["toolCall"]["args"]["description"].as_str(),
+        e["input"]["toolSummary"].as_str(),
+        e["input"]["description"].as_str(),
+        e["arguments"]["toolSummary"].as_str(),
+        e["arguments"]["description"].as_str(),
+        e["description"].as_str(),
+    ];
+    for raw in candidates.into_iter().flatten() {
+        let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() { return hive_protocol::short(&cleaned, 200); }
+    }
+    String::new()
+}
+pub(super) fn derive_project_name(folder: &str) -> String {
+    let clean = folder.trim().strip_prefix(r"\\?\").unwrap_or(folder.trim());
+    if clean.is_empty() { return String::new(); }
+    if Path::new(clean).is_dir() {
+        if let Ok(out) = std::process::Command::new("git").args(["-C", clean, "rev-parse", "--show-toplevel"]).output() {
+            if out.status.success() {
+                let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if let Some(name) = Path::new(&top).file_name().and_then(|n| n.to_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    let inferred = super::infer_project(clean);
+    if !inferred.is_empty() { return inferred; }
+    Path::new(clean).file_name().and_then(|n| n.to_str()).map(str::trim).unwrap_or("").to_string()
+}
 fn harness_label(h: &str) -> &str { match h.trim().to_ascii_lowercase().as_str() { "antigravity" => "Antigravity", "claude" => "Claude Code", "codex" => "Codex", "cursor" => "Cursor", "gemini" => "Gemini CLI", _ if !h.trim().is_empty() => h.trim(), _ => "External Agent" } }
 fn session_ref(h: &str, s: &str) -> String { let s = s.trim(); if s.is_empty() || s.contains(':') || h.trim().is_empty() { s.into() } else { format!("{}:{s}", h.trim()) } }
 fn action_auto_allowed(state_path: &Path, hive: Hive, action: &str) -> bool {
@@ -152,11 +187,11 @@ fn interpret_row(state_path: &Path, session: &str, hash: &str, aid: &str, row: &
         _ => Decision::Pending,
     }
 }
-// @hive-rule:R297
-pub(super) fn gate_shell_command(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str) -> Option<Value> {
-    gate_shell_command_with(state_path, hive, agy, ctx, cmd, POLL)
+// Approval HUD shell command gate
+pub(super) fn gate_shell_command(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, purpose: &str) -> Option<Value> {
+    gate_shell_command_with(state_path, hive, agy, ctx, cmd, purpose, POLL)
 }
-pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, poll: (Duration, Duration, usize)) -> Option<Value> {
+pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, purpose: &str, poll: (Duration, Duration, usize)) -> Option<Value> {
     let (harness, sessions, folder) = ctx;
     let session = sessions.iter().copied().find(|s| !s.trim().is_empty()).unwrap_or("");
     let (interval, budget, max_polls) = poll;
@@ -177,7 +212,8 @@ pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, 
     let aid = match aid {
         Some(existing) => existing,
         None => {
-            let body = json!({"session": session_ref(harness, session), "tool": "shell", "action": action, "summary": summary, "detail": cmd.trim(), "payload_hash": hash, "target_app": harness_label(harness), "target_url": ""});
+            let project = derive_project_name(folder);
+            let body = json!({"session": session_ref(harness, session), "tool": "shell", "action": action, "summary": summary, "detail": cmd.trim(), "payload_hash": hash, "target_app": harness_label(harness), "target_url": "", "folder": folder, "project": project, "purpose": purpose.trim()});
             let Ok(res) = hive("POST", "/api/approvals", Some(&body)) else { return Some(waiting_deny(agy, &why)); };
             if res["allowed"] == true || res["always_allowed"] == true { return None; }
             let Some(id) = res["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else { return Some(waiting_deny(agy, &why)); };
@@ -258,18 +294,18 @@ mod tests {
             if p == "/api/approvals/apr-1" { *polls.borrow_mut() += 1; return Ok(json!({"id": "apr-1", "status": if *polls.borrow() >= 2 { "approved" } else { "pending" }})); }
             Ok(if p == "/api/approvals/apr-2" { json!({"id": "apr-2", "status": "pending"}) } else { json!([]) })
         };
-        assert!(gate_shell_command_with(&st, &approve_hive, true, ("antigravity", &["s-ok"], ""), "git push --force origin main", (Duration::ZERO, Duration::from_secs(1), 3)).is_none());
-        assert_eq!((posts.borrow().len(), posts.borrow()[0]["tool"].as_str(), posts.borrow()[0]["action"].as_str(), posts.borrow()[0]["payload_hash"].as_str().unwrap().len()), (1, Some("shell"), Some("destructive_shell"), 64));
-        assert!(gate_shell_command_with(&st, &approve_hive, true, ("antigravity", &["s-ok"], ""), "git push --force origin main", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Hive's floating HUD") && posts.borrow().len() == 2);
+        assert!(gate_shell_command_with(&st, &approve_hive, true, ("antigravity", &["s-ok"], "/Users/you/acme-app"), "git push --force origin main", "Force push rebased hotfix", (Duration::ZERO, Duration::from_secs(1), 3)).is_none());
+        assert_eq!((posts.borrow().len(), posts.borrow()[0]["tool"].as_str(), posts.borrow()[0]["action"].as_str(), posts.borrow()[0]["payload_hash"].as_str().unwrap().len(), posts.borrow()[0]["folder"].as_str(), posts.borrow()[0]["project"].as_str(), posts.borrow()[0]["purpose"].as_str()), (1, Some("shell"), Some("destructive_shell"), 64, Some("/Users/you/acme-app"), Some("acme-app"), Some("Force push rebased hotfix")));
+        assert!(gate_shell_command_with(&st, &approve_hive, true, ("antigravity", &["s-ok"], "/Users/you/acme-app"), "git push --force origin main", "", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Hive's floating HUD") && posts.borrow().len() == 2);
         let (state, rposts) = (RefCell::new("pending"), RefCell::new(0usize));
         let retry_hive = |m: &str, p: &str, _: Option<&Value>| Ok(if m == "POST" { *rposts.borrow_mut() += 1; json!({"id":"apr-c","status":"pending"}) } else if p == "/api/approvals/apr-c" { json!({"id":"apr-c","status": *state.borrow()}) } else { json!([]) });
-        assert!(gate_shell_command_with(&st, &retry_hive, true, ("antigravity", &["s-r"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
+        assert!(gate_shell_command_with(&st, &retry_hive, true, ("antigravity", &["s-r"], ""), "killall HiveIDE", "", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
         *state.borrow_mut() = "approved";
-        assert!(gate_shell_command_with(&st, &retry_hive, true, ("antigravity", &["s-r"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).is_none() && *rposts.borrow() == 1);
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-cm","status":"commented","comment":"Try dry-run"})), true, ("antigravity", &["s-cm"], ""), "rm -rf ~/Documents", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Try dry-run"));
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-ro","status":"resolved_by_owner"})), true, ("antigravity", &["s-ro"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("already completed"));
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"","status":"approved","always_allowed":true})), true, ("antigravity", &["s-aa"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).is_none());
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Err("offline".into()), true, ("antigravity", &["s-off"], ""), "rm -rf ~/Documents", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
+        assert!(gate_shell_command_with(&st, &retry_hive, true, ("antigravity", &["s-r"], ""), "killall HiveIDE", "", (Duration::ZERO, Duration::ZERO, 1)).is_none() && *rposts.borrow() == 1);
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-cm","status":"commented","comment":"Try dry-run"})), true, ("antigravity", &["s-cm"], ""), "rm -rf ~/Documents", "", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Try dry-run"));
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-ro","status":"resolved_by_owner"})), true, ("antigravity", &["s-ro"], ""), "killall HiveIDE", "", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("already completed"));
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"","status":"approved","always_allowed":true})), true, ("antigravity", &["s-aa"], ""), "killall HiveIDE", "", (Duration::ZERO, Duration::ZERO, 1)).is_none());
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Err("offline".into()), true, ("antigravity", &["s-off"], ""), "rm -rf ~/Documents", "", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
         let (listener, log) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Mutex::new(Vec::<(String, String, Value)>::new())));
         let (addr, log_s) = (listener.local_addr().unwrap(), Arc::clone(&log));
         let srv = std::thread::spawn(move || {
@@ -296,13 +332,18 @@ mod tests {
         });
         let conf = hive_protocol::Conf { server: format!("http://{addr}"), token: "tok".into(), id: "n1".into() };
         let http_hive = |m: &str, p: &str, b: Option<&Value>| match hive_protocol::call(&conf, m, p, b, 2)? { (200, v) => Ok(v), (_, v) => Err(v["error"].as_str().unwrap_or("err").into()) };
-        assert!(gate_shell_command_with(&st, &http_hive, true, ("antigravity", &["h1"], ""), "git push --force origin main", (Duration::from_millis(5), Duration::from_secs(2), 4)).is_none());
-        let d = gate_shell_command_with(&st, &http_hive, false, ("claude", &["h2"], ""), "rm -rf ./src", (Duration::from_millis(5), Duration::from_secs(2), 2)).unwrap();
+        assert!(gate_shell_command_with(&st, &http_hive, true, ("antigravity", &["h1"], "/Users/you/hive-demo"), "git push --force origin main", "Deploy release tag", (Duration::from_millis(5), Duration::from_secs(2), 4)).is_none());
+        let d = gate_shell_command_with(&st, &http_hive, false, ("claude", &["h2"], "/Users/you/hive-demo"), "rm -rf ./src", "Clean source tree", (Duration::from_millis(5), Duration::from_secs(2), 2)).unwrap();
         assert_eq!((d["decision"].as_str(), d["reason"].as_str().unwrap().contains("Keep src intact")), (Some("block"), true));
-        assert!(gate_shell_command_with(&st, &http_hive, true, ("antigravity", &["h3"], ""), "sendmail boss@example.com", (Duration::from_millis(5), Duration::from_secs(2), 2)).is_none());
+        assert!(gate_shell_command_with(&st, &http_hive, true, ("antigravity", &["h3"], ""), "sendmail boss@example.com", "Send weekly update", (Duration::from_millis(5), Duration::from_secs(2), 2)).is_none());
         let _ = srv.join();
         let reqs = log.lock().unwrap();
-        assert!(reqs.iter().any(|(m, p, b)| m == "POST" && p == "/api/approvals" && b["tool"] == "shell") && reqs.iter().any(|(m, p, _)| m == "GET" && p == "/api/approvals/apr-h1") && reqs.iter().any(|(m, p, _)| m == "GET" && p == "/api/approvals"));
+        assert!(reqs.iter().any(|(m, p, b)| m == "POST" && p == "/api/approvals" && b["tool"] == "shell" && b["project"] == "hive-demo" && b["folder"] == "/Users/you/hive-demo" && b["purpose"] == "Deploy release tag") && reqs.iter().any(|(m, p, _)| m == "GET" && p == "/api/approvals/apr-h1") && reqs.iter().any(|(m, p, _)| m == "GET" && p == "/api/approvals"));
+        assert_eq!(extract_tool_purpose(&json!({"tool_input":{"toolSummary":"  Deploy  staging\nnow "}})), "Deploy staging now");
+        assert_eq!(extract_tool_purpose(&json!({"tool_input":{"description":"Run db migration"}})), "Run db migration");
+        assert_eq!(extract_tool_purpose(&json!({"toolCall":{"args":{"toolSummary":"Push release"}}})), "Push release");
+        assert_eq!(extract_tool_purpose(&json!({"toolCall":{"args":{"description":"Delete cache"}}})), "Delete cache");
+        assert_eq!(extract_tool_purpose(&json!({"description":"Top-level purpose"})), "Top-level purpose");
         let _ = std::fs::remove_file(&st);
     }
 
@@ -352,9 +393,11 @@ mod tests {
         assert!(is_workspace_safe_rm(&st, &["sub-3", "root-1"], &dir_norm, 0, &shell_dir.to_string_lossy(), &[]));
         assert!(git(&["add", "shell_created_dir/a.txt"]).success() && git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "track"]).success());
         assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &shell_dir.to_string_lossy(), &[]));
+        // A0. derive_project_name resolves git repo root basename even from nested subfolders.
+        assert_eq!(derive_project_name(&dir.join("font").to_string_lossy()), dir.file_name().unwrap().to_string_lossy());
         // B. Full gate_shell_command_with on a non-temp project path (/Users/you/app): __pycache__ & session-created pass; .env & existing dirs stay gated.
         let proj = "/Users/you/app";
-        let gate = |sessions: &[&str], cmd: &str| gate_shell_command_with(&st, &never_hive, true, ("antigravity", sessions, proj), cmd, (Duration::ZERO, Duration::ZERO, 1));
+        let gate = |sessions: &[&str], cmd: &str| gate_shell_command_with(&st, &never_hive, true, ("antigravity", sessions, proj), cmd, "", (Duration::ZERO, Duration::ZERO, 1));
         assert!(gate(&["sub-1", "root-1"], "rm -rf /Users/you/app/font/__pycache__ && ls -lh /Users/you/app/font/").is_none());
         assert!(gate(&["root-1"], "rm -rf .env").is_some());
         assert!(gate(&["root-1"], "rm -rf /Users/you/app/font").is_some());

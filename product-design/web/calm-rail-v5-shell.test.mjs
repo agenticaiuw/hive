@@ -9,7 +9,7 @@ import { buildProjectFileTree, isNonRepoArtifactPath, createRightPanelController
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pagination (Show N more), and no-op 4s poll DOM skip', async () => {
+test('Exact server done_count/unread_done_count in sidebar, 60-row task pagination (Show N more), and no-op 4s poll DOM skip', async () => {
   const now = 1_766_900_000_000;
   // 1. deriveProjects / deriveFolderProjects honor server done_count and unread_done_count when higher than capped task rows
   const tasks = [];
@@ -124,37 +124,37 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
   }
 });
 
-test('#3609/#3980/#3990 Auto-link /app/<slug> & /api/tasks/:id/view, remove v5-deliv-bar & Machine Code, and load internal apps directly in Browser iframe', () => {
-  const outcome = 'Built minimal explainer in `explainer/index.html`, live in Workspace and published at `/app/quantum-gr-explainer` or /api/tasks/3526/view.';
-  const mdHtml = renderRichOutcomeHtml(outcome, esc, { project: 'quantum-gr', baseDir: '/Users/you/quantum-gr' });
-  assert.ok(mdHtml.includes('href="hive://app/quantum-gr-explainer"'), 'backticked /app/<slug> must auto-link to hive://app/<slug>');
+test('Auto-link /app/<slug> & /api/tasks/:id/view, remove v5-deliv-bar & Machine Code, and load internal apps directly in Browser iframe', () => {
+  const outcome = 'Built minimal explainer in `explainer/index.html`, live in Workspace and published at `/app/physics-sim-explainer` or /api/tasks/3526/view.';
+  const mdHtml = renderRichOutcomeHtml(outcome, esc, { project: 'physics-sim', baseDir: '/Users/you/physics-sim' });
+  assert.ok(mdHtml.includes('href="hive://app/physics-sim-explainer"'), 'backticked /app/<slug> must auto-link to hive://app/<slug>');
   assert.ok(mdHtml.includes('href="hive://task-view/3526"'), 'bare /api/tasks/:id/view must auto-link to hive://task-view/:id');
   assert.ok(mdHtml.includes('hive://file?path=explainer%2Findex.html'), 'explainer/index.html must auto-link to file viewer');
 
-  const task = { id: 3526, title: 'Build minimal Quantum-GR explainer dashboard', status: 'done', project: 'quantum-gr', agent_id: 628, has_view: true, outcome };
+  const task = { id: 3526, title: 'Build minimal PhysicsSim explainer dashboard', status: 'done', project: 'physics-sim', agent_id: 628, has_view: true, outcome };
   const shell = renderCalmRailShellHtml({
-    state: { tasks: [task], projects: [{ slug: 'quantum-gr', name: 'Quantum GR', path: '/tmp/q', has_folder: true, lead_agent_id: 628, lead_task_id: 3526 }], approvals: [], apps: [], now: 10000 },
+    state: { tasks: [task], projects: [{ slug: 'physics-sim', name: 'PhysicsSim', path: '/tmp/q', has_folder: true, lead_agent_id: 628, lead_task_id: 3526 }], approvals: [], apps: [], now: 10000 },
     ui: { route: 'task', taskId: 3526 },
-    taskOutcomeHtml: '<div class="task-ws"><h2 class="task-ws-title">Build minimal Quantum-GR explainer dashboard</h2><div class="md-rich">ok</div></div>',
+    taskOutcomeHtml: '<div class="task-ws"><h2 class="task-ws-title">Build minimal PhysicsSim explainer dashboard</h2><div class="md-rich">ok</div></div>',
     esc,
   });
-  assert.ok(!shell.includes('v5-deliv-bar'), 'v5-deliv-bar must be completely removed (#3990)');
+  assert.ok(!shell.includes('v5-deliv-bar'), 'v5-deliv-bar must be completely removed');
 
-  const internalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: '/app/quantum-gr-explainer' }, esc });
-  assert.ok(internalPanel.includes('src="/app/quantum-gr-explainer"') && !internalPanel.includes('/api/browser/proxy?url=%2Fapp%2F'), 'internal /app/ URLs must load directly without /api/browser/proxy');
-  assert.ok(internalPanel.includes('title="Browser"') && internalPanel.includes('allow="fullscreen; autoplay"') && !internalPanel.includes('Machine Code') && !internalPanel.includes('Machine Browser') && !internalPanel.includes('data-v5-browser-mode'), 'removed Machine Code / Interactive toggle (#3980)');
+  const internalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: '/app/physics-sim-explainer' }, esc });
+  assert.ok(internalPanel.includes('src="/app/physics-sim-explainer"') && !internalPanel.includes('/api/browser/proxy?url=%2Fapp%2F'), 'internal /app/ URLs must load directly without /api/browser/proxy');
+  assert.ok(internalPanel.includes('title="Browser"') && internalPanel.includes('allow="fullscreen; autoplay"') && !internalPanel.includes('Machine Code') && !internalPanel.includes('Machine Browser') && !internalPanel.includes('data-v5-browser-mode'), 'removed Machine Code / Interactive toggle');
 
   const externalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: 'https://example.com' }, esc });
   assert.ok(externalPanel.includes('src="/api/browser/proxy?url=https%3A%2F%2Fexample.com"'), 'external URLs must continue using /api/browser/proxy');
 
   let openedUrl = '';
-  resolveHiveTarget('hive://app/quantum-gr-explainer', { openBrowserUrl: u => { openedUrl = u; } });
-  assert.equal(openedUrl, '/app/quantum-gr-explainer');
+  resolveHiveTarget('hive://app/physics-sim-explainer', { openBrowserUrl: u => { openedUrl = u; } });
+  assert.equal(openedUrl, '/app/physics-sim-explainer');
   resolveHiveTarget('hive://task-view/3526', { openBrowserUrl: u => { openedUrl = u; } });
   assert.equal(openedUrl, '/api/tasks/3526/view');
 });
 
-test('#3978/#3976/#3989 Right panel fullscreen, drag-resize, video/audio playback, Changes tab, inline find/quote, mentioned files, and auto-hidden console error badge', async () => {
+test('Right panel fullscreen, drag-resize, video/audio playback, Changes tab, inline find/quote, mentioned files, and auto-hidden console error badge', async () => {
   // 1. Fullscreen toggle & reset on close + drag-resize handle
   const rp = createRightPanelController({
     api: async url => {
@@ -220,7 +220,7 @@ test('#3978/#3976/#3989 Right panel fullscreen, drag-resize, video/audio playbac
   }
 });
 
-test('#3741/#3711 Sidebar vs header isCloud parity on external Mac checklist sessions + unified project naming', () => {
+test('Sidebar vs header isCloud parity on external Mac checklist sessions + unified project naming', () => {
   const now = 1_767_000_000_000;
   // 1. Explicit execution_target takes precedence, session_is_external is recognized, and checklist working task of an external Mac session never falls through to vmConnected/Cloud
   assert.deepEqual(sessionRuntimeStatus({ id: 1, status: 'working', execution_target: 'mac' }, [], { vmConnected: true }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
@@ -254,16 +254,16 @@ test('#3741/#3711 Sidebar vs header isCloud parity on external Mac checklist ses
   assert.ok(mainSlice.includes('data-v5-runtime="Mac"') && mainSlice.includes('title="Running on Mac"') && mainSlice.includes('data-v5-runtime-menu="1"') && !mainSlice.includes('v5-rt-badge'), 'v2 header renders quiet clickable muted runtime subtitle (no green/heavy runtime pill)');
   const hiveSubBar = mainSlice.slice(mainSlice.indexOf('class="v5-sub-bar"'), mainSlice.indexOf('class="v5-agent-wrap"'));
   assert.ok(hiveSubBar.includes('data-v5-atfilt="prompts"') && !hiveSubBar.includes('<span class="v5-hdr-title"') && !mainSlice.includes('v5-grp-hd') && !mainSlice.includes('<h1 class="v5-h1">') && !mainSlice.includes('v5-sess-meta') && !mainSlice.includes('Divergent Agent Title'), 'folder-backed named project merges filter tabs into sticky header without redundant project title or duplicate scrolling bar');
-  assert.ok(!mainSlice.includes('data-v5-add-proj-owner') && !mainSlice.includes('Your tasks') && !mainSlice.includes('Owner tasks') && mainSlice.includes('data-v5-atfilt="done"'), 'named project lead page must omit Your tasks/Owner tasks and + Your task control (#4022)');
+  assert.ok(!mainSlice.includes('data-v5-add-proj-owner') && !mainSlice.includes('Your tasks') && !mainSlice.includes('Owner tasks') && mainSlice.includes('data-v5-atfilt="done"'), 'named project lead page must omit Your tasks/Owner tasks and + Your task control');
   const emptyProjSt = { ...st, projects: [{ slug: 'emptyproj', name: 'Empty Project', path: '/Users/you/emptyproj', has_folder: true }], tasks: [] };
   const emptyProjHtml = renderCalmRailShellHtml({ state: emptyProjSt, ui: { route: 'agent', projectSlug: 'emptyproj', agentTab: 'tasks', railTab: 'projects' }, projects: deriveProjects(emptyProjSt), views: [], market: [], esc });
   const emptyMainSlice = emptyProjHtml.slice(emptyProjHtml.indexOf('id="v5-main"'));
-  assert.ok(emptyMainSlice.includes('<span class="v5-hdr-title" title="emptyproj">emptyproj</span>') && !emptyMainSlice.includes('<h1 class="v5-h1">') && !emptyMainSlice.includes('Lead agent') && emptyMainSlice.includes('Agent tasks') && !emptyMainSlice.includes('data-v5-add-proj-owner') && !emptyMainSlice.includes('Your tasks') && !emptyMainSlice.includes('Owner tasks'), 'empty named project lead page must omit redundant H1, Lead agent subtitle, and Your tasks (#4022)');
+  assert.ok(emptyMainSlice.includes('<span class="v5-hdr-title" title="emptyproj">emptyproj</span>') && !emptyMainSlice.includes('<h1 class="v5-h1">') && !emptyMainSlice.includes('Lead agent') && emptyMainSlice.includes('Agent tasks') && !emptyMainSlice.includes('data-v5-add-proj-owner') && !emptyMainSlice.includes('Your tasks') && !emptyMainSlice.includes('Owner tasks'), 'empty named project lead page must omit redundant H1, Lead agent subtitle, and Your tasks');
   const soloHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', agentKey: 'a:99', agentTab: 'tasks' }, projects: derived, views: [], market: [], esc });
   assert.ok(soloHtml.includes('<span class="v5-hdr-title" title="Solo Brainstorm">Solo Brainstorm</span>'), 'standalone sessions must display agent.title in minimal 48px header');
 });
 
-test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indicator and state transition', async () => {
+test('One-click Mark all read + Transfer to Cloud live progress indicator and state transition', async () => {
   const rootListeners = new Map(), apiCalls = [];
   let htmlNow = '', resolveTransfer = null;
   const fakeRoot = {
@@ -305,8 +305,8 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
     assert.ok(!htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('data-v5-atfilt="done"') && htmlNow.includes('<span>Done</span><span class="v5-fbtn-unread" aria-label="2 unread">2</span>') && !htmlNow.includes('v5-fbtn-unread"><span class="v5-dot'), 'project view with unread done tasks must expose Done with unread-only count and zero green dot');
     assert.ok(htmlNow.includes('data-v5-atfilt="not_started"') && htmlNow.includes('data-v5-atfilt="in_progress"') && htmlNow.includes('data-v5-atfilt="done"'));
     assert.ok(!htmlNow.includes('data-v5-atfilt="all"') && !htmlNow.includes('data-v5-atfilt="waiting"'), 'filter bar must omit All and Waiting tabs');
-    assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-st v5-st-unread"'));
-    // #3855/#4186 Full-canvas Task Detail composer draft must stay strictly isolated from main project page composer
+    assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-trunc">Unread done 1</span>') && !htmlNow.includes('class="v5-st'), 'task rows must start cleanly with title and omit leading status/check icons');
+    // Full-canvas Task Detail composer draft must stay strictly isolated from main project page composer
     for (const fn of rootListeners.get('input') || []) fn({ target: { id: 'v5-session-inp', value: 'Main project draft' } });
     await clickAttr({ v5Task: '502' });
     assert.ok(htmlNow.includes('id="v5-task-canvas"') && !htmlNow.includes('id="v5-task-overlay"'), 'clicking task must open Option A full-canvas Task Detail');
@@ -344,7 +344,7 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
   }
 });
 
-test('#3675 Right-panel Files collapsible folder tree: buildProjectFileTree, smart-expand, filter auto-expand, and controller toggle', async () => {
+test('Right-panel Files collapsible folder tree: buildProjectFileTree, smart-expand, filter auto-expand, and controller toggle', async () => {
   const files = [
     { path: '/repo/README.md', rel_path: 'README.md', size: 512 },
     { path: '/repo/src/app.js', rel_path: 'src/app.js', size: 1200 },
@@ -389,7 +389,7 @@ test('#3675 Right-panel Files collapsible folder tree: buildProjectFileTree, sma
   assert.ok(renders >= 3);
 });
 
-test('#3670 Logs view strips trailing/standalone end_turn JSON, raw JSON blobs, internal UI chrome, and duplicate bubbles', () => {
+test('Logs view strips trailing/standalone end_turn JSON, raw JSON blobs, internal UI chrome, and duplicate bubbles', () => {
   assert.equal(stripTrailingEndTurn('Summary text\n```json\n{"done":true,"outcome":"ok"}\n```'), 'Summary text');
   assert.equal(stripTrailingEndTurn('{"done":true,"outcome":"ok"}'), '');
   assert.equal(stripTrailingEndTurn('{"tool":"end_turn","arguments":{"done":true}}'), '');
@@ -422,7 +422,7 @@ test('#3670 Logs view strips trailing/standalone end_turn JSON, raw JSON blobs, 
   assert.ok(indexSrc.includes('message(b, null, Boolean(repTask?.id))'), 'V5 session Logs must pass inSession=true so legacy !chat task-tag buttons never render');
 });
 
-test('#3717/#3718 Life Coach completely removed from Web while keeping Owner tasks, Knowledge Base, Always-On, Add-ons, and Voice (Parakeet + Kokoro TTS) intact', () => {
+test('Life Coach completely removed from Web while keeping Owner tasks, Knowledge Base, Always-On, Add-ons, and Voice (Parakeet + Kokoro TTS) intact', () => {
   const webDir = import.meta.dirname;
   assert.ok(!fs.existsSync(path.join(webDir, 'planner.html')) && !fs.existsSync(path.join(webDir, 'life-os.html')));
   const devHtml = devicesPageHtml({ state: { nodes: [], rules: [] }, settingsTab: 'voice', voiceStatus: { vm_installed: true, settings: { run_on: 'auto', auto_paste: true } }, ttsStatus: { vm_installed: true }, accountList: [], sources: [], ago: () => 'now', esc });
@@ -433,12 +433,12 @@ test('#3717/#3718 Life Coach completely removed from Web while keeping Owner tas
   assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && homeHtml.includes('Buy coffee') && homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && !railFoot.includes('Always-On') && !railFoot.includes('Knowledge') && railFoot.includes('Settings') && homeHtml.includes('Add-ons') && !homeHtml.includes('data-v5-route="chat"') && !homeHtml.includes('data-v5-route="work"') && !homeHtml.includes('data-v5-route="objects"'));
   const advHtml = devicesPageHtml({ state: { nodes: [], rules: [] }, settingsTab: 'advanced', accountList: [], sources: [], ago: () => 'now', esc });
   assert.ok(advHtml.includes('Always-On Monitors') && advHtml.includes('openAlwaysOnRoute'), 'Always-On remains accessible from Settings Advanced tab');
-  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">2<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must count unblocked owner blockers (#4784)');
+  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">2<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must count unblocked owner blockers');
   const projHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'agent', projectSlug: 'hive' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
-  assert.ok(!projHtml.includes('Your tasks') && !projHtml.includes('Owner tasks') && !projHtml.includes('Buy coffee'), 'Project view must never render Your tasks or Owner tasks (#4022)');
+  assert.ok(!projHtml.includes('Your tasks') && !projHtml.includes('Owner tasks') && !projHtml.includes('Buy coffee'), 'Project view must never render Your tasks or Owner tasks');
 });
 
-test('#3795 Empty project right-click context menu renders actionable items, archives via API, and deriveProjects excludes archived projects', async () => {
+test('Empty project right-click context menu renders actionable items, archives via API, and deriveProjects excludes archived projects', async () => {
   const now = 1_767_200_000_000;
   const st = {
     now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
@@ -514,7 +514,7 @@ test('#3795 Empty project right-click context menu renders actionable items, arc
   }
 });
 
-test('#3878/#3874 Empty project composer (named + general) and Home Ready to review section (cap, disclosure, 1-click Mark all read, auto-hide when empty)', async () => {
+test('Empty project composer (named + general) and Home Ready to review section (cap, disclosure, 1-click Mark all read, auto-hide when empty)', async () => {
   const now = 1_767_400_000_000;
   const projects = [
     { slug: 'empty-app', name: 'Empty App', path: '/Users/you/empty-app', has_folder: true, unread_done_count: 0 },
@@ -550,7 +550,7 @@ test('#3878/#3874 Empty project composer (named + general) and Home Ready to rev
   };
   const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), views: [], market: [], esc });
   assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Ready to review') && homeHtml.indexOf('Waiting on you') < homeHtml.indexOf('Ready to review'), 'Ready to review must appear directly below Waiting on you');
-  assert.ok(homeHtml.includes('v5-st-unread') && homeHtml.includes('Completed result 1') && homeHtml.includes('General, 1m') && homeHtml.includes('hive, 2m') && !homeHtml.includes('·'), 'Ready to review rows must show green unread icon, clean title, and project + relative time without middle dot');
+  assert.ok(!homeHtml.includes('v5-st-unread') && !homeHtml.includes('class="v5-dot') && homeHtml.includes('data-v5-task="8741" title="Completed result 1"><span class="v5-trunc">Completed result 1</span>') && homeHtml.includes('General, 1m') && homeHtml.includes('hive, 2m') && !homeHtml.includes('·'), 'Home Waiting and Ready to review rows must omit leading status/dot icons and show clean title + project/time without middle dot');
   assert.ok(!homeHtml.includes('Completed result 7') && homeHtml.includes('data-v5-more-review="1"') && homeHtml.includes('Show all 7'), 'Ready to review must cap at 6 visible rows with Show all 7 progressive disclosure');
   assert.ok(!homeHtml.includes('Already read task') && !homeHtml.includes('Owner completed') && !homeHtml.includes('Index My Life (Incremental Sync)') && !homeHtml.includes('Subagent done'));
   assert.ok(!homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'));
@@ -607,7 +607,7 @@ test('#3878/#3874 Empty project composer (named + general) and Home Ready to rev
   }
 });
 
-test('#4007 Unread task left/right arrow navigation: ordering, snapshot stability, cross-project stepping, bounds, keyboard guards, and stepper UI', async () => {
+test('Unread task left/right arrow navigation: ordering, snapshot stability, cross-project stepping, bounds, keyboard guards, and stepper UI', async () => {
   const now = 1_767_500_000_000, projects = [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }, { slug: 'alpha', name: 'Alpha', path: '/Users/you/alpha', has_folder: true, lead_agent_id: 20, lead_task_id: 10 }];
   const makeTasks = () => [
     { id: 1, agent_id: 10, project: 'hive', title: 'H1', status: 'done', updated: now - 40_000, reviewed_at: 0 }, { id: 2, agent_id: 10, project: 'hive', title: 'H2', status: 'done', updated: now - 10_000, reviewed_at: 0 },
@@ -652,7 +652,7 @@ test('#4007 Unread task left/right arrow navigation: ordering, snapshot stabilit
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; }
 });
 
-test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread, ⌘⇧R focus composer) & zero Your/Owner tasks across routes', async () => {
+test('Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread, ⌘⇧R focus composer) & zero Your/Owner tasks across routes', async () => {
   const now = 1_767_900_000_000;
   const projects = [{ slug: 'hive', name: 'hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }];
   const tasks = [
@@ -741,7 +741,7 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
 });
 
-test('#4080/#4081 Right panel project toggle, localStorage persistence, ⌘\\ shortcut, and clickable agent/subagent navigation', async () => {
+test('Right panel project toggle, localStorage persistence, ⌘\\ shortcut, and clickable agent/subagent navigation', async () => {
   const now = 1_768_000_000_000;
   const projects = [
     { slug: 'hive', name: 'hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 100 },
@@ -851,7 +851,7 @@ test('#4080/#4081 Right panel project toggle, localStorage persistence, ⌘\\ sh
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
 });
 
-test('#4101/#4157 Task Detail modal follow-up composer renders as a flush borderless footer dock under a single top hairline (desktop & mobile)', () => {
+test('Task Detail modal follow-up composer renders as a flush borderless footer dock under a single top hairline (desktop & mobile)', () => {
   const css = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.css'), 'utf8');
   const v5js = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.js'), 'utf8');
   assert.ok(css.includes('.v5-task-modal .v5-composer-dock { padding:0; background:var(--surface); border-top:1px solid var(--line); border-right:0; border-bottom:0; border-left:0; }'), 'modal composer dock must be flush with single top hairline on var(--surface)');
@@ -864,38 +864,38 @@ test('#4101/#4157 Task Detail modal follow-up composer renders as a flush border
   // Standalone session composer outside .v5-task-modal must keep its bordered pill box intact
   assert.ok(css.includes('.v5-sess-comp { display:flex; flex-direction:column; gap:6px; min-width:0; padding:6px 8px 6px 8px; border-radius:12px; background:var(--surface); border:1px solid var(--line-strong); }'));
   assert.ok(css.includes('.v5-sess-comp:focus-within { border-color:var(--honey); }'));
-  // #4159: lightbox takes priority over unread task arrows
+  // Lightbox takes priority over unread task arrows
   assert.ok(v5js.includes("!document.getElementById('img-lightbox')?.open && unreadShortcutDelta(e)"), 'unread arrow shortcuts must yield when lightbox is open');
 });
 
-test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, single Send composer, full-canvas detail, threads, right sidebar, and subagent-backed In progress', async () => {
+test('Unified Done, single Send composer, full-canvas detail, threads, right sidebar, and subagent-backed In progress', async () => {
   const now = 1_769_000_000_000;
 
-  // 1. #4318: Subagent-backed waiting_on tasks classify under In progress (NOT Not started) + clear blocker labels
-  const subWorking = { id: 4327, agent_id: 90, project: 'buckymatch', parent_task_id: 4300, is_subagent: true, title: 'Subagent worker', session_title: 'BuckyMatch Fixer', status: 'working', mode: 'subagent', updated: now - 500 };
-  const subDone = { id: 4328, agent_id: 91, project: 'buckymatch', parent_task_id: 4300, is_subagent: true, title: 'Done sub', status: 'done', mode: 'subagent', updated: now - 1000 };
-  const ckBacked = { id: 4314, agent_id: 10, project: 'buckymatch', title: 'Fix ranking card', status: 'waiting_on', mode: 'checklist', depends_on: 4327, depends_on_ids: [4327], depends_on_titles: ['BuckyMatch Fixer'], updated: now - 400 };
-  const ckBlocked = { id: 4320, agent_id: 10, project: 'buckymatch', title: 'Deploy to TestFlight', status: 'waiting_on', mode: 'checklist', depends_on: 4321, depends_on_ids: [4321], depends_on_titles: ['iPhone fix'], updated: now - 300 };
-  const ckBlockedId = { id: 4322, agent_id: 10, project: 'buckymatch', title: 'Post release note', status: 'waiting_on', mode: 'checklist', depends_on: 3211, depends_on_ids: [3211], updated: now - 200 };
-  const ckQueuedOnDoneSub = { id: 4323, agent_id: 10, project: 'buckymatch', title: 'Verify done sub', status: 'waiting_on', mode: 'checklist', depends_on: 4328, depends_on_ids: [4328], updated: now - 100 };
-  const ctx4318 = { allTasks: [subWorking, subDone, ckBacked, ckBlocked, ckBlockedId, ckQueuedOnDoneSub], projects: [{ slug: 'buckymatch', has_folder: true, lead_agent_id: 10 }] };
+  // 1. Subagent-backed waiting_on tasks classify under In progress (NOT Not started) + clear blocker labels
+  const subWorking = { id: 227, agent_id: 90, project: 'alpha-app', parent_task_id: 200, is_subagent: true, title: 'Subagent worker', session_title: 'AlphaApp Fixer', status: 'working', mode: 'subagent', updated: now - 500 };
+  const subDone = { id: 228, agent_id: 91, project: 'alpha-app', parent_task_id: 200, is_subagent: true, title: 'Done sub', status: 'done', mode: 'subagent', updated: now - 1000 };
+  const ckBacked = { id: 214, agent_id: 10, project: 'alpha-app', title: 'Fix ranking card', status: 'waiting_on', mode: 'checklist', depends_on: 227, depends_on_ids: [227], depends_on_titles: ['AlphaApp Fixer'], updated: now - 400 };
+  const ckBlocked = { id: 220, agent_id: 10, project: 'alpha-app', title: 'Deploy to TestFlight', status: 'waiting_on', mode: 'checklist', depends_on: 221, depends_on_ids: [221], depends_on_titles: ['iPhone fix'], updated: now - 300 };
+  const ckBlockedId = { id: 222, agent_id: 10, project: 'alpha-app', title: 'Post release note', status: 'waiting_on', mode: 'checklist', depends_on: 211, depends_on_ids: [211], updated: now - 200 };
+  const ckQueuedOnDoneSub = { id: 223, agent_id: 10, project: 'alpha-app', title: 'Verify done sub', status: 'waiting_on', mode: 'checklist', depends_on: 228, depends_on_ids: [228], updated: now - 100 };
+  const ctxSub = { allTasks: [subWorking, subDone, ckBacked, ckBlocked, ckBlockedId, ckQueuedOnDoneSub], projects: [{ slug: 'alpha-app', has_folder: true, lead_agent_id: 10 }] };
 
-  assert.equal(isSubagentBackedWorking(ckBacked, ctx4318), true, 'waiting_on depending on working subagent must count as subagent-backed working');
-  assert.equal(isTaskInProgress(ckBacked, ctx4318), true);
-  assert.equal(isTaskNotStarted(ckBacked, ctx4318), false);
-  assert.equal(isTaskInProgress(ckBlocked, ctx4318), false);
-  assert.equal(isTaskNotStarted(ckBlocked, ctx4318), true);
-  assert.equal(isSubagentBackedWorking(ckQueuedOnDoneSub, ctx4318), false, 'completed subagent must not keep waiting_on in In progress');
-  assert.equal(waitingBlockerLabel(ckBacked, ctx4318), 'Running: BuckyMatch Fixer');
-  assert.equal(waitingBlockerLabel(ckBlocked, ctx4318), 'Waiting on iPhone fix');
-  assert.equal(waitingBlockerLabel(ckBlockedId, ctx4318), 'Waiting on prerequisite');
-  const ckLegacyRawProg = { id: 4324, agent_id: 10, project: 'buckymatch', title: 'Ship build', status: 'waiting_on', mode: 'checklist', progress: 'Waiting on #4320 (overlapping writes/reads: a.rs)', updated: now - 50 };
-  const ckLegacyUnknownProg = { id: 4325, agent_id: 10, project: 'buckymatch', title: 'Ship notes', status: 'waiting_on', mode: 'checklist', progress: 'Waiting on #9999', updated: now - 40 };
-  assert.equal(waitingBlockerLabel(ckLegacyRawProg, ctx4318), 'Waiting on Deploy to TestFlight', 'legacy Waiting on #<id> progress must resolve to human-readable task title');
-  assert.equal(waitingBlockerLabel(ckLegacyUnknownProg, ctx4318), 'Waiting on prerequisite', 'legacy Waiting on #<unknown> progress must never show raw #<id>');
-  assert.deepEqual(countTaskFilterBuckets([ckBacked, ckBlocked, ckBlockedId], ctx4318), { notStarted: 2, inProgress: 1, unread: 0, done: 0 });
+  assert.equal(isSubagentBackedWorking(ckBacked, ctxSub), true, 'waiting_on depending on working subagent must count as subagent-backed working');
+  assert.equal(isTaskInProgress(ckBacked, ctxSub), true);
+  assert.equal(isTaskNotStarted(ckBacked, ctxSub), false);
+  assert.equal(isTaskInProgress(ckBlocked, ctxSub), false);
+  assert.equal(isTaskNotStarted(ckBlocked, ctxSub), true);
+  assert.equal(isSubagentBackedWorking(ckQueuedOnDoneSub, ctxSub), false, 'completed subagent must not keep waiting_on in In progress');
+  assert.equal(waitingBlockerLabel(ckBacked, ctxSub), 'Running: AlphaApp Fixer');
+  assert.equal(waitingBlockerLabel(ckBlocked, ctxSub), 'Waiting on iPhone fix');
+  assert.equal(waitingBlockerLabel(ckBlockedId, ctxSub), 'Waiting on prerequisite');
+  const ckLegacyRawProg = { id: 224, agent_id: 10, project: 'alpha-app', title: 'Ship build', status: 'waiting_on', mode: 'checklist', progress: 'Waiting on #220 (overlapping writes/reads: a.rs)', updated: now - 50 };
+  const ckLegacyUnknownProg = { id: 225, agent_id: 10, project: 'alpha-app', title: 'Ship notes', status: 'waiting_on', mode: 'checklist', progress: 'Waiting on #999', updated: now - 40 };
+  assert.equal(waitingBlockerLabel(ckLegacyRawProg, ctxSub), 'Waiting on Deploy to TestFlight', 'legacy Waiting on #<id> progress must resolve to human-readable task title');
+  assert.equal(waitingBlockerLabel(ckLegacyUnknownProg, ctxSub), 'Waiting on prerequisite', 'legacy Waiting on #<unknown> progress must never show raw #<id>');
+  assert.deepEqual(countTaskFilterBuckets([ckBacked, ckBlocked, ckBlockedId], ctxSub), { notStarted: 2, inProgress: 1, unread: 0, done: 0 });
 
-  // 2. #4187: Unified Done tab floats unread to top, Mark all read only when >= 2 unread, per-row hover read toggle
+  // 2. Unified Done tab floats unread to top, Mark all read only when >= 2 unread, per-row hover read toggle
   const dUnreadNew = { id: 601, agent_id: 10, project: 'hive', title: 'Unread newest', status: 'done', mode: 'checklist', updated: now - 100, reviewed_at: 0 };
   const dReadNewer = { id: 602, agent_id: 10, project: 'hive', title: 'Read newer', status: 'done', mode: 'checklist', updated: now - 50, reviewed_at: now - 10 };
   const dUnreadOld = { id: 603, agent_id: 10, project: 'hive', title: 'Unread older', status: 'done', mode: 'checklist', updated: now - 500, reviewed_at: 0 };
@@ -909,7 +909,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   assert.ok(!h1Unread.includes('data-v5-mark-all-read="1"'), 'Mark all read must stay hidden when fewer than 2 unread items exist');
   assert.ok(h1Unread.includes('data-v5-task-menu="601"') && h1Unread.includes('data-v5-task-menu="602"') && h1Unread.includes('data-v5-toggle-read="601"') && h1Unread.includes('>Mark read<') && h1Unread.includes('>Mark unread<') && !h1Unread.includes('data-v5-atfilt="unread"'), 'Done rows expose explicit Mark read/Mark unread hover toggle + ••• menu');
 
-  // 3. #4273/#4274/#4845: Direct 1-hop Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
+  // 3. Direct 1-hop Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
   const tV3 = { id: 700, agent_id: 10, project: 'hive', title: 'Ship v3', status: 'done', mode: 'checklist', thread_root_id: 700, updated: now - 4000, reviewed_at: now - 3000 };
   const tV31 = { id: 701, agent_id: 10, project: 'hive', title: 'Ship v3.1', status: 'done', mode: 'checklist', follows_up_id: 700, thread_root_id: 700, updated: now - 3000, reviewed_at: now - 2000 };
   const tV32 = { id: 702, agent_id: 10, project: 'hive', title: 'Ship v3.2', status: 'done', mode: 'checklist', follows_up_id: 700, thread_root_id: 700, updated: now - 2000, reviewed_at: 0 };
@@ -932,7 +932,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   const hThread = renderCalmRailShellHtml({ state: stThread, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'done' }, projects: deriveProjects(stThread), views: [], market: [], esc });
   assert.ok(hThread.includes('data-v5-thread="700"') && hThread.includes('2 follow-ups') && hThread.includes('class="v5-thread-kids"') && hThread.includes('Ship v3.1') && hThread.includes('Ship v3.2'));
 
-  // 4. #4185/#4186/#4162: Unified single Send composer with removable choices chip, Full-Canvas Task Detail, and flat Right Sidebar tabs
+  // 4. Unified single Send composer with removable choices chip, Full-Canvas Task Detail, and flat Right Sidebar tabs
   const choiceTask = {
     id: 800, agent_id: 10, project: 'hive', title: 'Pick trigger gesture', status: 'needs', mode: 'checklist', updated: now - 50,
     clarify: { id: 'c-800', task_id: 800, question: 'Confirm gesture', fields: [{ id: 'g', label: 'Gesture', kind: 'choice', default: 'double', options: [{ value: 'double', label: 'Double-tap' }, { value: 'float', label: 'Floating' }] }] },
@@ -958,7 +958,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   const srcV5 = fs.readFileSync(new URL('./calm-rail-v5.js', import.meta.url), 'utf8');
   assert.ok(srcV5.includes('const layoutChanged = Boolean(curAgentScroll) !== Boolean(nxtAgentScroll)'), 'DOM patcher must detect no-composer -> composer layout transitions on #task=N');
 
-  // 6. #4371 (R437): Task duration estimates & actual duration render quietly on Calm Rail rows and Task Detail header
+  // 6. Task duration estimates & actual duration render quietly on Calm Rail rows and Task Detail header
   const durOpen = { id: 901, agent_id: 10, project: 'hive', title: 'Queued estimate', status: 'open', mode: 'checklist', estimated_mins: 22, updated: now - 10 };
   const durWork = { id: 902, agent_id: 10, project: 'hive', title: 'Working estimate', status: 'working', mode: 'checklist', estimated_mins: 22, started_at: now - 4 * 60_000, updated: now - 10 };
   const durDone = { id: 903, agent_id: 10, project: 'hive', title: 'Done actual', status: 'done', mode: 'checklist', estimated_mins: 15, started_at: now - 10 * 60_000, completed_at: now - 4 * 60_000, updated: now - 4 * 60_000 };
@@ -970,13 +970,13 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   const hDurWork = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'in_progress' }, projects: deriveProjects(stDur), views: [], market: [], esc });
   const hDurDone = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'done' }, projects: deriveProjects(stDur), views: [], market: [], esc });
   const hDurDetail = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 902 }, projects: deriveProjects(stDur), views: [], market: [], overlayOutcomeHtml: taskOutcomeWorkspaceHtml({ inspected: durWork, det: null, pTasks: [durWork], hasCanvas: false, kept: false, now, ago: () => 'now', stepInfo: () => ({ label: '' }), esc }), esc });
-  assert.ok(hDurOpen.includes('~22m') && hDurOpen.includes('data-v5-duration="1"'), '#4371 Not started row must show ~22m duration estimate');
-  assert.ok(hDurWork.includes('4m / ~22m'), '#4371 In progress row must show elapsed / ~est');
-  assert.ok(!hDurDone.includes('Took 6m') && !hDurDone.includes('v5-chev'), '#4742 Done row must show single timestamp without Took Xm or trailing chevron');
-  assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('Est 22m / Elapsed 4m') && !hDurDetail.slice(hDurDetail.indexOf('v5-task-ov-head'), hDurDetail.indexOf('</header>')).includes('Working estimate'), '#4371 Task Detail renders quiet duration in single metadata row under H1 without repeating title in top nav');
+  assert.ok(hDurOpen.includes('~22m') && hDurOpen.includes('data-v5-duration="1"'), 'Not started row must show ~22m duration estimate');
+  assert.ok(hDurWork.includes('4m / ~22m'), 'In progress row must show elapsed / ~est');
+  assert.ok(!hDurDone.includes('Took 6m') && !hDurDone.includes('v5-chev'), 'Done row must show single timestamp without Took Xm or trailing chevron');
+  assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('Est 22m / Elapsed 4m') && !hDurDetail.slice(hDurDetail.indexOf('v5-task-ov-head'), hDurDetail.indexOf('</header>')).includes('Working estimate'), 'Task Detail renders quiet duration in single metadata row under H1 without repeating title in top nav');
 });
 
-test('R620/Composer: /api/orchestrator bare array, client_msg_id, and in-flight refresh queue (no standalone Logs tab)', async () => {
+test('Composer & Orchestrator: /api/orchestrator bare array, client_msg_id, and in-flight refresh queue (no standalone Logs tab)', async () => {
   const now = 1_767_200_000_000, urls = [], posts = [], listeners = new Map();
   let htmlNow = '', chatFetches = 0, releaseInFlight = null;
   const st = {

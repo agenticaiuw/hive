@@ -12,15 +12,15 @@ import { createOptimisticReadGuard, findProjectMeta } from './chat.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & context-menu routing, and Subagent waiting-for-input UI', async () => {
+test('Load earlier logs pagination, Transfer visibility & context-menu routing, and Subagent waiting-for-input UI', async () => {
   const now = 1_767_300_000_000;
 
-  // 1. #3819: sessionTransferMeta exposes Transfer to Hive for any external task even when execution_target is 'vm'
+  // 1. sessionTransferMeta exposes Transfer to Hive for any external task even when execution_target is 'vm'
   const extVmTask = { id: 2908, agent_id: 309, project: 'demo-app', title: 'External Mac task', status: 'working', session_is_external: true, execution_target: 'vm', agent_role: 'external', mode: 'external', subagent_owner_waiting_count: 1, waiting_subagent_ids: ['3789'], updated: now };
   assert.deepEqual(sessionTransferMeta(extVmTask), { id: 2908, agentId: 309, isExternal: true, target: 'hive', label: 'Transfer to Hive' });
   assert.equal(sessionTransferMeta({ id: 2909, execution_target: 'vm', agent_role: 'worker', session_is_external: false }), null);
 
-  // 2. #3820: Pure helpers & sorting (owner -> 0, working -> 1, error -> 2, parent/harness/queued/open -> 3, done -> 4)
+  // 2. Pure helpers & sorting (owner -> 0, working -> 1, error -> 2, parent/harness/queued/open -> 3, done -> 4)
   const subOwner = { id: 'task-3789', task_id: 3789, name: 'Needs Owner', status: 'needs', needs_kind: 'owner', human_required: true, why: 'Need API scope', need: 'Choose read or write scope', updated: now - 300 };
   const subWork = { id: 's-work', name: 'Worker', status: 'working', updated: now - 400 };
   const subErr = { id: 's-err', name: 'Broken', status: 'needs', needs_kind: 'error', needs_is_error: true, updated: now - 200 };
@@ -40,7 +40,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.equal(subNeedsLabel(subErr), 'Error');
   assert.deepEqual(sortSessionSubagents([subDone, subHarness, subParent, subErr, subWork, subOwner]).map(s => s.id), ['task-3789', 's-work', 's-err', 's-harness', 's-parent', 's-done']);
 
-  // 3. #3820: 1 owner-waiting child rolls up cleanly to Waiting (1) ONCE without top-level subagent rows
+  // 3. 1 owner-waiting child rolls up cleanly to Waiting (1) ONCE without top-level subagent rows
   const stWait = {
     now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
     projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 100, subagent_owner_waiting_count: 1 }],
@@ -75,7 +75,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.ok(sessWaitHtml.includes('data-v5-sub-resume-all="1"') && sessWaitHtml.includes('Resume paused (1)') && sessWaitHtml.includes('data-v5-sub-dismiss-all="1"') && sessWaitHtml.includes('Dismiss paused'), 'Right panel must render bulk resume/dismiss controls for paused subagents');
   assert.ok(sessWaitHtml.includes('class="v5-srow v5-sub-row"') && sessWaitHtml.includes('data-v5-sub-retry="3789">Resume</button>') && sessWaitHtml.includes('data-v5-sub-dismiss="3789">Dismiss</button>'), 'Paused subagent row must render inline Resume & Dismiss without nested buttons');
 
-  // 4. #3820: 4 parent/harness-paused children keep Waiting (0) and display exact labels in right panel
+  // 4. 4 parent/harness-paused children keep Waiting (0) and display exact labels in right panel
   const stPaused = {
     now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
     projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 100, subagent_owner_waiting_count: 0 }],
@@ -101,7 +101,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
   assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('data-v5-rp-toggle="1"') && !sessPausedHtml.includes('v5-rp-alert-dot'), 'icon-only rpToggleBtn must omit alert dot when only parent/harness pauses exist');
 
-  // 5. #3820 & #4751: Owner-waiting subagent detail renders pause summary, Open task button, header Retry/Dismiss, and clean .v5-sess-comp reply composer
+  // 5. Owner-waiting subagent detail renders pause summary, Open task button, header Retry/Dismiss, and clean .v5-sess-comp reply composer
   const subDetailHtml = renderRightPanelHtml({
     open: true, tab: 'subagents', subagents: [subOwner], openSubId: 'task-3789',
     openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
@@ -196,10 +196,10 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   }
 });
 
-test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based stable ordering, 4 filter tabs with persistence, Transfer guard, and Subagent bulk wake fallback', async () => {
+test('Sidebar unread-only counts, outcome-based stable ordering, 4 filter tabs with persistence, Transfer guard, and Subagent bulk wake fallback', async () => {
   const now = 1_767_500_000_000;
 
-  // 1. #3897 (R562): sidebarRowMeta shows only waiting or numeric unread count, never total done or ago fallback
+  // 1. sidebarRowMeta shows only waiting or numeric unread count, never total done or ago fallback
   assert.deepEqual(sidebarRowMeta({ waiting: 2, unreadDone: 5, done: 400 }), { text: '2 waiting', dotCls: ' cobalt', metaCls: ' v5-accent' });
   assert.deepEqual(sidebarRowMeta({ waiting: 1, unreadDone: 0, hasError: true }), { text: '1 waiting', dotCls: ' alert', metaCls: ' v5-accent' });
   assert.deepEqual(sidebarRowMeta({ waiting: 0, unreadDone: 3, done: 381 }), { text: '3', dotCls: ' good', metaCls: ' v5-good' });
@@ -212,7 +212,7 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
   const soloSlice = soloRailHtml.slice(soloRailHtml.indexOf('id="v5-rail"'), soloRailHtml.indexOf('</aside>'));
   assert.ok(soloSlice.includes('Solo Idle') && !soloSlice.includes('>2m<') && !soloSlice.includes('1 done'), 'sidebar standalone session row must omit volatile ago fallback and total done count');
 
-  // 2. #3898: taskOutcomeAt + stable sorting strictly by lastOutcomeAt desc, createdAt desc, label/title asc
+  // 2. taskOutcomeAt + stable sorting strictly by lastOutcomeAt desc, createdAt desc, label/title asc
   assert.equal(taskOutcomeAt({ status: 'done', completed_at: 500 }), 500);
   assert.equal(taskOutcomeAt({ status: 'done', outcome_at: 900, completed_at: 500 }), 900);
   assert.equal(taskOutcomeAt({ status: 'working', completed_at: 500 }), 0);
@@ -233,7 +233,7 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
   assert.deepEqual(deriveFolderProjects(ordSt).map(p => p.slug), ['proj-newer-outcome', 'proj-waiting-volatile', 'proj-older-outcome']);
   assert.deepEqual(deriveStandaloneSessions(ordSt).map(s => s.title), ['Session A', 'Session B']);
 
-  // 3. #3900/#4190: Exact 4 task filter bucket predicates — ONLY working counts as In progress / running
+  // 3. Exact 4 task filter bucket predicates — ONLY working counts as In progress / running
   const tDep1 = { id: 1, status: 'waiting_on' };
   const tDep2 = { id: 2, status: 'open', blocked_by: [1] };
   const tDep3 = { id: 3, status: 'queued', depends_on_ids: [2] };
@@ -261,7 +261,7 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
   const agentHtml4190 = renderCalmRailShellHtml({ state: homeSt4190, ui: { route: 'agent', projectSlug: 'demo', agentKey: 'a:1', agentTab: 'tasks', agentTaskFilter: 'not_started' }, projects: deriveProjects(homeSt4190), views: [], market: [], esc });
   assert.ok(agentHtml4190.includes('>Queued<') && agentHtml4190.includes('>Waiting<') && agentHtml4190.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>'), 'open/queued must label Queued and waiting_on must label Waiting');
 
-  // 4. #3906: isExtTask / sessionTransferMeta never flag Hive-native workers/subagents/orchestrators
+  // 4. isExtTask / sessionTransferMeta never flag Hive-native workers/subagents/orchestrators
   assert.equal(isExtTask(null), false);
   assert.equal(isExtTask({ id: 1, agent_role: 'worker', mode: 'external', session_is_external: true }), false);
   assert.equal(isExtTask({ id: 2, agent_role: 'subagent', session_is_external: true }), false);
@@ -271,7 +271,7 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
   assert.equal(isExtTask({ id: 5, agent_role: 'external', agent_name: 'codex:s1' }), true);
   assert.equal(sessionTransferMeta({ id: 5, agent_role: 'external', agent_name: 'codex:s1' })?.label, 'Transfer to Hive');
 
-  // 5. #3900 localStorage persistence + #3905 bulk resume-paused fallback
+  // 5. localStorage persistence + bulk resume-paused fallback
   const store = new Map();
   const rootListeners = new Map(), apiCalls = [];
   let htmlNow = '';
@@ -319,7 +319,7 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/50/subagents/resume-paused'));
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/91/resume') && apiCalls.some(c => c.url === '/api/tasks/92/resume'));
 
-    // 6. #3918: submitting from Home opens full agent page (never floating overlay) on in_progress filter
+    // 6. submitting from Home opens full agent page (never floating overlay) on in_progress filter
     const homeTask = { id: 99, agent_id: 9, project: '', title: 'New Home Prompt', status: 'working', updated: now };
     ctl.openRoute('home');
     st.tasks.push(homeTask); byId.set(99, homeTask);
@@ -336,7 +336,7 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
   }
 });
 
-test('#3931 Optimistic read guard reconciles projects.unread_done_count across stale polls + #3927 no Choose in Workspace button', () => {
+test('Optimistic read guard reconciles projects.unread_done_count across stale polls + no Choose in Workspace button', () => {
   const now = 1_767_600_000_000;
   const guard = createOptimisticReadGuard();
   const task = { id: 701, status: 'done', assignee: 'agent', is_subagent: false, project: '/Users/you/hive', updated: 1000, reviewed_at: 0, checked_at: 0, unread_updates: 1 };
@@ -372,12 +372,12 @@ test('#3931 Optimistic read guard reconciles projects.unread_done_count across s
   assert.equal(staleReadProjs[0].unread_done_count, 1);
 });
 
-test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task overlay composer never copies session draft', () => {
+test('Optimistic waiting guard blocks stale poll flicker & task overlay composer never copies session draft', () => {
   const now = 1_767_700_000_000;
   const wg = createOptimisticWaitingGuard(15000);
   const liveTasks = [
-    { id: 3863, agent_id: 566, mode: 'checklist', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', clarify: { task_id: 3863, question: 'Pick retry mode', options: [{ label: 'Retry 20m' }] }, updated: 5000 },
-    { id: 3800, agent_id: 566, mode: 'direct', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', updated: 5000 },
+    { id: 3863, agent_id: 566, mode: 'checklist', status: 'needs', needs_kind: 'owner', why: 'GPU Worker 503', need: 'Pick retry mode', clarify: { task_id: 3863, question: 'Pick retry mode', options: [{ label: 'Retry 20m' }] }, updated: 5000 },
+    { id: 3800, agent_id: 566, mode: 'direct', status: 'needs', needs_kind: 'owner', why: 'GPU Worker 503', need: 'Pick retry mode', updated: 5000 },
   ];
   const liveApprovals = [{ id: 'apr-1', task_id: 3863, agent_id: 566, status: 'pending' }];
   // Simulate an in-flight /api/state request started BEFORE the owner replied
@@ -388,8 +388,8 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
 
   // Stale in-flight poll arrives returning status='needs' -> must NOT flicker Waiting back on answered task!
   const stalePollTasks = [
-    { id: 3863, agent_id: 566, mode: 'checklist', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', updated: 5000 },
-    { id: 3800, agent_id: 566, mode: 'direct', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', updated: 5000 },
+    { id: 3863, agent_id: 566, mode: 'checklist', status: 'needs', needs_kind: 'owner', why: 'GPU Worker 503', need: 'Pick retry mode', updated: 5000 },
+    { id: 3800, agent_id: 566, mode: 'direct', status: 'needs', needs_kind: 'owner', why: 'GPU Worker 503', need: 'Pick retry mode', updated: 5000 },
   ];
   wg.reconcile(stalePollTasks, [], staleReqGen, now + 1500);
   assert.equal(stalePollTasks[0].status, 'working', 'stale poll must not resurrect Waiting label');
@@ -410,16 +410,16 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
   assert.equal(staleAps.length, 0, 'decided approval must not flicker back on stale poll');
   assert.ok(aprGen > replyGen);
 
-  // #3959/#4186: Full-canvas Task Detail composer must NEVER inherit main project sessDraft when overlayDraft is empty/null
+  // Full-canvas Task Detail composer must NEVER inherit main project sessDraft when overlayDraft is empty/null
   const projSt = {
     now,
-    projects: [{ slug: 'bopomo', name: 'bopomo', has_folder: true, lead_agent_id: 42, lead_task_id: 801 }],
-    tasks: [{ id: 801, agent_id: 42, project: 'bopomo', title: 'TTS task', status: 'done', mode: 'checklist', agent_role: 'worker', updated: now - 1000 }],
+    projects: [{ slug: 'demo-video', name: 'demo-video', has_folder: true, lead_agent_id: 42, lead_task_id: 801 }],
+    tasks: [{ id: 801, agent_id: 42, project: 'demo-video', title: 'TTS task', status: 'done', mode: 'checklist', agent_role: 'worker', updated: now - 1000 }],
     approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
   };
   const html = renderCalmRailShellHtml({
     state: projSt,
-    ui: { route: 'agent', projectSlug: 'bopomo', agentKey: 'a:42', agentTab: 'tasks', overlayTaskId: 801 },
+    ui: { route: 'agent', projectSlug: 'demo-video', agentKey: 'a:42', agentTab: 'tasks', overlayTaskId: 801 },
     projects: deriveProjects(projSt),
     views: [],
     market: [],
@@ -430,7 +430,7 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
   const ovHtml = html.slice(html.indexOf('id="v5-task-canvas"'));
   assert.ok(!ovHtml.includes('main project demo video prompt'), 'task detail composer must NEVER copy main project draft');
 
-  // #3855: Reverse direction — typing/pasting plain text in task detail composer must NEVER leak into main project composer
+  // Reverse direction — typing/pasting plain text in task detail composer must NEVER leak into main project composer
   const listeners = new Map();
   let curHtml = '';
   const fakeOvEditor = {
@@ -465,7 +465,7 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
       esc, byId: () => byId, getState: () => projSt,
       renderSessionLogs: () => '', renderTaskOutcome: () => '<div>Outcome</div>', renderApprovals: () => '', renderSettingsBody: () => '',
     });
-    ctl.openProject('bopomo');
+    ctl.openProject('demo-video');
     ctl.openTaskOverlay(801);
     for (const fn of listeners.get('input') || []) fn({ target: fakeOvEditor });
     // Also simulate paste targeting an editor inside the task detail form
@@ -487,11 +487,11 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
   }
 });
 
-test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, Paused label & #3970 scratch standalone breadcrumb parity', () => {
+test('filterVisibleSessionTasks, completed vs paused idle classification, Paused label & scratch standalone breadcrumb parity', () => {
   const now = 1_767_800_000_000;
 
-  // 1. #3969: Hide redundant session-root anchor when checklist tasks exist
-  const rootIdle = { id: 10, agent_id: 50, mode: 'direct', status: 'idle', title: 'Sinosphere Font ML', session_title: 'Sinosphere Font ML', project: 'font-ml', updated: now - 7200_000 };
+  // 1. Hide redundant session-root anchor when checklist tasks exist
+  const rootIdle = { id: 10, agent_id: 50, mode: 'direct', status: 'idle', title: 'Demo Font ML', session_title: 'Demo Font ML', project: 'font-ml', updated: now - 7200_000 };
   const rootWorking = { id: 11, agent_id: 51, mode: 'worker', status: 'working', title: 'Active Root', updated: now - 1000 };
   const rootFlagged = { id: 12, agent_id: 52, mode: 'external', is_session_root: true, status: 'idle', title: 'Flagged Root', updated: now - 2000 };
   const ckWorking = { id: 20, agent_id: 50, mode: 'checklist', status: 'working', title: 'Train glyph CNN', project: 'font-ml', updated: now - 500 };
@@ -505,7 +505,7 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
   assert.deepEqual(filterVisibleSessionTasks([rootWorking, ckWorking]).map(t => t.id), [20], 'root anchor hides when a checklist task is actively working');
   assert.deepEqual(filterVisibleSessionTasks([rootFlagged, ckDone]).map(t => t.id), [21], 'server-flagged is_session_root anchor hides when checklist tasks exist');
 
-  // 2. #3969: Completed idle -> Done (and Unread if unreviewed); non-completed idle -> Paused (not Done)
+  // 2. Completed idle -> Done (and Unread if unreviewed); non-completed idle -> Paused (not Done)
   assert.equal(isTaskDone(ckIdleDone), true);
   assert.equal(isTaskUnreadDone(ckIdleDone), true);
   assert.equal(isTaskInProgress(ckIdleDone), false);
@@ -527,10 +527,10 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
     projects: deriveProjects(st3969), views: [], market: [], esc,
   });
   assert.ok(html3969.includes('<span>Not started</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>Done</span><span class="v5-fbtn-unread" aria-label="1 unread">1</span>') && !html3969.includes('Unread ('), '3 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done with unread-only count');
-  assert.ok(!html3969.includes('Sinosphere Font ML'), 'hidden session-root anchor row must not render inside Tasks list');
+  assert.ok(!html3969.includes('Demo Font ML'), 'hidden session-root anchor row must not render inside Tasks list');
   assert.ok(html3969.includes('Eval fonts') && html3969.includes('>Paused<'), 'non-completed idle task must display Paused status label instead of misleading age');
 
-  // 3. #3970: Treat scratch, general, _general uniformly as standalone ("") / "General"
+  // 3. Treat scratch, general, _general uniformly as standalone ("") / "General"
   for (const s of ['', 'scratch', 'Scratch', 'general', '_GENERAL']) {
     assert.equal(canonicalProjectSlug(s, [{ slug: 'scratch', name: 'Scratch', has_folder: false }]), '');
     assert.equal(projectDisplayLabel(s, { slug: s, name: 'Scratch' }), 'General');
@@ -563,13 +563,13 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
   assert.equal(disAgents.find(a => a.rep.id === 904).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
   assert.equal(disAgents.find(a => a.rep.id === 905).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
 });
-test('#4783 & #4784: empty-need paused subagent stays Paused and unblocked owner blockers surface in waiting & Not started', () => {
+test('Empty-need paused subagent stays Paused and unblocked owner blockers surface in waiting & Not started', () => {
   const now = 1_770_100_000_000, emp = { id: 'sub-empty', task_id: 4100, status: 'needs', needs_kind: 'owner', human_required: false, need: '', why: '' };
   assert.equal(isSubOwnerWaiting(emp), false); assert.equal(subNeedsLabel(emp), 'Paused');
-  const oOpen = { id: 3615, assignee: 'owner', status: 'open', project: 'sinosphere-sans', title: 'Owner blocker', updated: now - 200 }, oDone = { id: 3616, assignee: 'owner', status: 'done', project: 'sinosphere-sans', title: 'Owner done', updated: now - 300 }, agW = { id: 3620, agent_id: 10, project: 'sinosphere-sans', mode: 'checklist', status: 'waiting_on', depends_on_ids: [3615], title: 'Blocked agent task', updated: now - 100 };
+  const oOpen = { id: 3615, assignee: 'owner', status: 'open', project: 'demo-font', title: 'Owner blocker', updated: now - 200 }, oDone = { id: 3616, assignee: 'owner', status: 'done', project: 'demo-font', title: 'Owner done', updated: now - 300 }, agW = { id: 3620, agent_id: 10, project: 'demo-font', mode: 'checklist', status: 'waiting_on', depends_on_ids: [3615], title: 'Blocked agent task', updated: now - 100 };
   assert.ok(isUnblockedOwnerTask(oOpen) && !isUnblockedOwnerTask(oDone));
-  const st = { now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [{ slug: 'sinosphere-sans', name: 'sinosphere-sans', has_folder: true, lead_agent_id: 10, lead_task_id: 3620 }], tasks: [oOpen, oDone, agW] };
-  assert.equal(computeOwnerWaitCount(st), 1); assert.equal(deriveProjects(st).find(p => p.slug === 'sinosphere-sans').waiting, 1);
-  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'sinosphere-sans', agentTaskFilter: 'not_started' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner blocker'));
-  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'sinosphere-sans', agentTaskFilter: 'done' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner done'));
+  const st = { now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [{ slug: 'demo-font', name: 'demo-font', has_folder: true, lead_agent_id: 10, lead_task_id: 3620 }], tasks: [oOpen, oDone, agW] };
+  assert.equal(computeOwnerWaitCount(st), 1); assert.equal(deriveProjects(st).find(p => p.slug === 'demo-font').waiting, 1);
+  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'demo-font', agentTaskFilter: 'not_started' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner blocker'));
+  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'demo-font', agentTaskFilter: 'done' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner done'));
 });

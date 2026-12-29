@@ -147,7 +147,7 @@ static uint16_t pairingPort(void) {
         }
 #endif
 #if !HIVE_APPSTORE
-        if (HiveLink.shared.autoStartPhoneControl || s.phoneControlRequested) [HiveLink.shared requestPhoneControl];
+        if (s.phoneControlRequested) [HiveLink.shared requestPhoneControl];
 #endif
     }];
     [HiveDashboard show];
@@ -161,12 +161,6 @@ static uint16_t pairingPort(void) {
 - (void)maybeStartOnActive {
 #if TARGET_OS_SIMULATOR
     if (NSProcessInfo.processInfo.environment[@"HIVE_PROBE"] || NSProcessInfo.processInfo.environment[@"HIVE_SMOKE"]) { [self start]; return; }
-#else
-    if (!self.started && !self.phoneControlRequested && HiveLink.shared.autoStartPhoneControl) {
-        NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-        NSString *idPath = [docs URLByAppendingPathComponent:@"developer-pairing.plist"].path;
-        if ([HiveLink.shared restoreDeveloperPairingIfNeededToPath:idPath]) { [HiveLink.shared requestPhoneControl]; return; }
-    }
 #endif
     if (self.phoneControlRequested) [self start];
 }

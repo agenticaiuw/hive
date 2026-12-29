@@ -847,10 +847,10 @@ test('concurrent subagents on Safari never wedge on stalled executeScript, retry
   });
   const t0 = Date.now();
   const outs = await Promise.all([
-    h.ctx.RUN.browser_open({ url: 'https://www.facebook.com/groups/joins/', tab: 0, _owner_label: 'FB Groups & BuckyBoard', _task_id: 3073, _agent_id: 598 }),
-    h.ctx.RUN.browser_open({ url: 'https://groups.google.com/a/wisc.edu/all-groups', tab: 0, _owner_label: 'UW Platforms & KB', _task_id: 3078, _agent_id: 603 }),
-    h.ctx.RUN.browser_open({ url: 'https://www.asm.wisc.edu/funding/', tab: 0, _owner_label: 'Grants & Sponsors', _task_id: 3077, _agent_id: 602 }),
-    h.ctx.RUN.browser_open({ url: 'https://win.wisc.edu/club_signup', tab: 0, _owner_label: 'Clubs Catalog', _task_id: 3076, _agent_id: 601 }),
+    h.ctx.RUN.browser_open({ url: 'https://www.facebook.com/groups/joins/', tab: 0, _owner_label: 'Community Groups & Board', _task_id: 3073, _agent_id: 598 }),
+    h.ctx.RUN.browser_open({ url: 'https://groups.google.com/a/example.edu/all-groups', tab: 0, _owner_label: 'Docs & KB', _task_id: 3078, _agent_id: 603 }),
+    h.ctx.RUN.browser_open({ url: 'https://grants.example.org/funding/', tab: 0, _owner_label: 'Grants & Sponsors', _task_id: 3077, _agent_id: 602 }),
+    h.ctx.RUN.browser_open({ url: 'https://portal.example.org/directory', tab: 0, _owner_label: 'Directory Catalog', _task_id: 3076, _agent_id: 601 }),
   ]);
   assert.equal(outs.length, 4);
   assert.ok(Date.now() - t0 < 2000, 'bounded markAgentTab timeout must prevent 45s browser_open stalls under concurrent subagents');
@@ -858,7 +858,7 @@ test('concurrent subagents on Safari never wedge on stalled executeScript, retry
   assert.equal(h.tabCreated.every((c) => c.windowId === 1 && c.active === false), true);
   for (const tid of [200, 201, 202, 203]) assert.ok(h.ctx.agentTabs.has(tid), `subagent tab ${tid} must be tracked`);
   // Two different subagents opening the same origin must NOT steal/reuse each other's tab.
-  const sameOriginOtherAgent = await h.ctx.RUN.browser_open({ url: 'https://www.facebook.com/groups/feed/', tab: 0, _owner_label: 'FB Groups & BuckyBoard', _task_id: 0, _agent_id: 777 });
+  const sameOriginOtherAgent = await h.ctx.RUN.browser_open({ url: 'https://www.facebook.com/groups/feed/', tab: 0, _owner_label: 'Community Groups & Board', _task_id: 0, _agent_id: 777 });
   assert.match(sameOriginOtherAgent, /^Tab 204:/, 'distinct subagent agentId must open its own tab instead of hijacking agent 598 tab');
   // Failed early tabs.onUpdated injection must NOT latch lastMarkMeta and suppress the next retry on title/complete.
   let throwEarly = true;
@@ -1326,17 +1326,17 @@ test('SW restart recovers persisted agentTabs, rebadges active tabs, recovers UR
   const workerSrcText = code('worker.js');
   assert.ok(workerSrcText.includes('setInterval(() => { reapNow(false); }, REAP_INTERVAL_MS);'), 'reap interval must run unconditionally even when in-memory agentTabs starts empty after SW wake');
   // 1. SW restart: hydrate from local storage (no session storage), rebadgeActiveAgentTabs re-applies badgeAgentPage, URL change re-triggers markAgentTab.
-  const seeded = [[301, { label: 'Hydrated Task', taskId: 901, agentId: 77, windowId: 1, url: 'https://win.wisc.edu/start', createdAt: 1000, lastUsedAt: 1000, keepOpen: false, takenOver: false, grouped: false }]];
+  const seeded = [[301, { label: 'Hydrated Task', taskId: 901, agentId: 77, windowId: 1, url: 'https://portal.example.org/start', createdAt: 1000, lastUsedAt: 1000, keepOpen: false, takenOver: false, grouped: false }]];
   const h = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://sw-wake', initialLocal: { hiveAgentTabs: seeded } });
-  h.tabs.set(301, { id: 301, windowId: 1, active: false, status: 'complete', title: 'WIN Portal', url: 'https://win.wisc.edu/start' });
+  h.tabs.set(301, { id: 301, windowId: 1, active: false, status: 'complete', title: 'Grants Portal', url: 'https://portal.example.org/start' });
   h.tabs.set(302, { id: 302, windowId: 1, active: false, status: 'complete', title: '[Hive] Crashed Tab', url: 'https://stale.example' });
   h.tabs.set(303, { id: 303, windowId: 1, active: false, status: 'complete', title: '● Owner Unread Mail', url: 'https://mail.example' });
   await h.ctx.rebadgeActiveAgentTabs();
   assert.ok(h.scriptCalls.some((c) => c.target?.tabId === 301 && c.func?.name === 'badgeAgentPage'), 'SW wake must re-badge persisted agent tabs');
   const preUrlHit = h.scriptCalls.length;
-  await h.listeners.updated(301, { url: 'https://win.wisc.edu/step2' });
+  await h.listeners.updated(301, { url: 'https://portal.example.org/step2' });
   assert.equal(h.scriptCalls.length, preUrlHit + 1, 'tabs.onUpdated url change must re-apply badge even when title/status omitted');
-  assert.equal(h.ctx.agentTabs.get(301).url, 'https://win.wisc.edu/step2');
+  assert.equal(h.ctx.agentTabs.get(301).url, 'https://portal.example.org/step2');
   // 2. Orphan detection adopts legacy [Hive] tab 302 without touching owner tab 303 or active owner tab 101, then reap closes both 301 (done task) and 302 (orphan).
   const orphans = await h.ctx.detectOrphanedAgentTabs();
   assert.deepEqual(plain(orphans), [302]);
@@ -1379,7 +1379,7 @@ test('SW restart recovers persisted agentTabs, rebadges active tabs, recovers UR
   assert.equal(obsTargets[obsTargets.length - 1], head2, 'observer must re-target when document.head is replaced');
 });
 
-test('#4238 browser_open deduplicates live [Hive agent] tabs on the same normalized URL across agents/tasks without clobbering different URLs', async () => {
+test('browser_open deduplicates live [Hive agent] tabs on the same normalized URL across agents/tasks without clobbering different URLs', async () => {
   const h = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://dedup-test' });
   const first = await h.ctx.RUN.browser_open({ url: 'https://Example.COM:443/docs/guide/', tab: 0, _owner_label: 'Docs A', _task_id: 501, _agent_id: 11 });
   assert.match(first, /^Tab 200:/);
@@ -1391,7 +1391,7 @@ test('#4238 browser_open deduplicates live [Hive agent] tabs on the same normali
   assert.equal(h.tabCreated.length, 2);
 });
 
-test('#4717 Safari tab.id renumbering, shared-window active orphan adoption, durable identity & Take over cleanup, and keepalive retry alarm/reconnect force-reap', async () => {
+test('Safari tab.id renumbering, shared-window active orphan adoption, durable identity & Take over cleanup, and keepalive retry alarm/reconnect force-reap', async () => {
   // 1. badgeAgentPage stamps dataset + sessionStorage identity, pings heartbeat every 60s, and Take over / unbadgeAgentPage clear both.
   const { ctx } = makeAgentTabHarness({ runtimeOrigin: 'safari-web-extension://4717' });
   const attrs = {}, sess = new Map(), intervals = [], cleared = [];
@@ -1431,7 +1431,7 @@ test('#4717 Safari tab.id renumbering, shared-window active orphan adoption, dur
     executeScriptImpl: async (opts) => [{ result: markers.get(opts?.target?.tabId) ?? null }],
   });
   hs.tabs.clear();
-  hs.tabs.set(1259573, { id: 1259573, windowId: 1, active: false, status: 'complete', title: 'Member List', url: 'https://groups.google.com/g/buckymatch/members' });
+  hs.tabs.set(1259573, { id: 1259573, windowId: 1, active: false, status: 'complete', title: 'Member List', url: 'https://groups.google.com/g/demo-team/members' });
   hs.tabs.set(1259574, { id: 1259574, windowId: 1, active: false, status: 'complete', title: '● Owner Unread', url: 'https://mail.example' });
   hs.tabs.set(1259575, { id: 1259575, windowId: 1, active: false, status: 'complete', title: '● Project configuration', url: 'https://console.cloud.google.com/auth/overview/create' });
   hs.tabs.set(1259576, { id: 1259576, windowId: 1, active: true, status: 'complete', title: '● Data Access', url: 'https://console.cloud.google.com/auth/scopes' });
@@ -1446,7 +1446,7 @@ test('#4717 Safari tab.id renumbering, shared-window active orphan adoption, dur
   assert.match(reused, /^Tab 1259575:/); assert.equal(hs.tabCreated.length, 0);
   const fbClose = await hs.ctx.RUN.browser_close({ tab: 1245553, task_id: 4660, url: 'https://console.cloud.google.com/auth/scopes', _auto_close: true });
   assert.deepEqual(plain(fbClose), { closed: true, tab: 1259576, text: 'Closed tab 1259576.' });
-  await assert.rejects(() => hs.ctx.RUN.browser_close({ tab: 0, task_id: 4660, url: 'https://groups.google.com/g/buckymatch/members' }), /Refused to run browser_close/);
+  await assert.rejects(() => hs.ctx.RUN.browser_close({ tab: 0, task_id: 4660, url: 'https://groups.google.com/g/demo-team/members' }), /Refused to run browser_close/);
   assert.ok(hs.tabs.has(1259573) && hs.tabs.has(1259574) && hs.tabs.has(1259577));
   // Reap closes remaining finished non-keepOpen orphan 1259575 while preserving owner & takenOver tabs.
   const reaped = await hs.ctx.reapAgentTabs({}, { now: Date.now() + 10_000, force: true, fetchWorking: async () => [{ id: 4660, status: 'done' }] });

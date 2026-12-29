@@ -411,7 +411,7 @@ try {
   await waitReady('[data-v5-task="101"]');
   const readFlow = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
     const beforeRow = document.querySelector('[data-v5-task="101"]');
-    const beforeGreen = Boolean(beforeRow?.querySelector('.v5-st-unread, .v5-dot.good'));
+    const beforeHasLeftIcon = Boolean(beforeRow?.querySelector('.v5-st, .v5-dot'));
     const beforeRead = Boolean(beforeRow?.classList.contains('is-read'));
     beforeRow?.click();
     await new Promise(r => setTimeout(r, 250));
@@ -442,14 +442,15 @@ try {
     document.querySelector('[data-v5-atfilt="done"]')?.click();
     await new Promise(r => setTimeout(r, 150));
     const afterRow = document.querySelector('[data-v5-task="101"]');
-    const afterGreen = Boolean(afterRow?.querySelector('.v5-st-unread, .v5-dot.good'));
+    const afterHasLeftIcon = Boolean(afterRow?.querySelector('.v5-st, .v5-dot'));
     const afterRead = Boolean(afterRow?.classList.contains('is-read'));
-    return { beforeGreen, beforeRead, hasTaskComposer, stayedOnTask, hasFuChip, selQuoteShown, hasQuoteChip, afterGreen, afterRead, keptDraft, keptQuoteChip };
+    return { beforeHasLeftIcon, beforeRead, hasTaskComposer, stayedOnTask, hasFuChip, selQuoteShown, hasQuoteChip, afterHasLeftIcon, afterRead, keptDraft, keptQuoteChip };
   })()` })).result?.value;
-  if (!readFlow?.beforeGreen || readFlow?.beforeRead) failures.push(`interactive: unread done task 101 must start with unread badge (${JSON.stringify(readFlow)})`);
+  if (readFlow?.beforeHasLeftIcon || readFlow?.afterHasLeftIcon) failures.push(`interactive: task rows must not render leading left status/check mark icons (${JSON.stringify(readFlow)})`);
+  if (readFlow?.beforeRead) failures.push(`interactive: unread done task 101 must start unread (${JSON.stringify(readFlow)})`);
   if (!readFlow?.hasTaskComposer || !readFlow?.stayedOnTask || !readFlow?.hasFuChip) failures.push(`interactive: task detail must keep #v5-session-composer and follow-up in place (${JSON.stringify(readFlow)})`);
   if (!readFlow?.selQuoteShown || !readFlow?.hasQuoteChip || readFlow?.keptQuoteChip) failures.push(`interactive: selecting task text must show Quote button and keep quote chip isolated to task overlay (${JSON.stringify(readFlow)})`);
-  if (readFlow?.afterGreen || !readFlow?.afterRead) failures.push(`interactive: reading task 101 must clear its unread badge and mark it read (${JSON.stringify(readFlow)})`);
+  if (!readFlow?.afterRead) failures.push(`interactive: reading task 101 must mark it read (${JSON.stringify(readFlow)})`);
   if (readFlow?.keptDraft !== '') failures.push(`interactive: task overlay draft must not bleed into main project/session composer (${JSON.stringify(readFlow)})`);
 
   if (shotDir) {
@@ -460,7 +461,7 @@ try {
   await waitReady('.ev-shot');
   const lbRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
     const noReply = !document.querySelector('#v5-task-reply'), noSessBtn = !document.querySelector('[data-v5-sesstasks]'), hasComposer = Boolean(document.querySelector('#v5-session-composer'));
-    // Expand Activity & logs and any step details to deterministically verify zero left borders on .step-box / .step-detail / pre outputs (#4821).
+    // Expand Activity & logs and any step details to deterministically verify zero left borders on .step-box / .step-detail / pre outputs.
     for (const d of document.querySelectorAll('details.task-drawer')) { d.open = true; }
     for (const d of document.querySelectorAll('details.task-drawer details')) { d.open = true; }
     await new Promise(r => setTimeout(r, 80));
@@ -494,7 +495,7 @@ try {
   if (!(lbRes?.resetSt?.zoom === 1)) failures.push(`interactive: lightbox reset to Fit failed (${JSON.stringify(lbRes?.resetSt)})`);
   if (lbRes?.closed?.open) failures.push('interactive: clicking lightbox backdrop did not close #img-lightbox');
 
-  // @synthesis: extend R681/R682/R686/R689/R690 clutter & compact-header DOM invariants alongside existing prompt-timeline checks.
+  // @synthesis: extend clutter & compact-header DOM invariants alongside existing prompt-timeline checks.
   await cdp('Page.navigate', { url: `${base}/#agent/${encodeURIComponent('x:claude:demo')}` });
   await waitReady('[data-v5-rpanel-toggle]');
   const agRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {

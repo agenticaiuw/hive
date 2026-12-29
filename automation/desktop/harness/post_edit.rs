@@ -1,4 +1,4 @@
-//! Fast deterministic PostToolUse file checks (<50ms) and structural scoped commit gate (#4720-#4722).
+//! Fast deterministic PostToolUse file checks (<50ms) and structural scoped commit gate.
 use super::{canonical_folder, hook_state};
 use hive_protocol::rules::{is_source_file, read_text_file};
 use serde_json::Value;
@@ -20,17 +20,6 @@ pub(super) fn post_edit_paths(e: &Value, tname: &str, folder: &str) -> Vec<Strin
 }
 
 fn is_test_rel(rel: &str) -> bool { let l = rel.to_ascii_lowercase(); l.contains("test") || l.contains("spec") || l.contains("fixture") }
-
-fn middle_dot_in_literal(line: &str) -> bool {
-    if !line.contains('·') || line.contains("contains(") || line.contains("includes(") || line.contains("replace") || line.contains("/·/") || line.contains("[·]") { return false; }
-    let (mut q, mut esc, mut tag) = (None::<char>, false, false);
-    for c in line.chars() {
-        if esc { esc = false; continue; }
-        if q.is_some() { if c == '\\' { esc = true; } else if c == '·' { return true; } else if Some(c) == q { q = None; } continue; }
-        match c { '"' | '\'' | '`' => q = Some(c), '<' => tag = true, '>' => tag = false, '·' if !tag => return true, _ => {} }
-    }
-    false
-}
 
 fn raw_users_leak(line: &str) -> Option<&str> {
     let mut rest = line;
@@ -54,20 +43,13 @@ pub(super) fn check_edited_files(folder: &str, files: &[String]) -> Vec<String> 
         let Some(txt) = read_text_file(Path::new(&abs)) else { continue };
         let (ext, test_f) = (Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase(), is_test_rel(rel));
         if is_source_file(rel) && txt.lines().count() > 1500 { out.push(format!("Post-edit check ({rel}): exceeds 1500 LOC budget ({} lines) — split into a focused module.", txt.lines().count())); }
-        let (mut y_ln, mut js_ln, mut md_ln, mut ul_ln) = (0, 0, 0, 0);
+        let mut ul_ln = 0;
         for (idx, line) in txt.lines().enumerate() {
             let tr = line.trim();
             if ext == "rs" && tr.starts_with("#[cfg(test)]") { break; }
             if tr.starts_with("//") || tr.starts_with('#') || tr.starts_with("<!--") || tr.contains("@rule-exempt") { continue; }
-            let low = line.to_ascii_lowercase();
-            if y_ln == 0 && !test_f && matches!(ext.as_str(), "swift" | "css" | "js" | "ts" | "svelte" | "html") && (low.contains("#eab354") || low.contains("#facc15")) { y_ln = idx + 1; }
-            if js_ln == 0 && !test_f && ext == "swift" && line.contains("JSONSerialization.data(withJSONObject:") && !line.contains("safeJSONData") { js_ln = idx + 1; }
-            if md_ln == 0 && !test_f && matches!(ext.as_str(), "swift" | "js" | "svelte" | "html") && !rel.ends_with("chat_static.test.sh") && middle_dot_in_literal(line) { md_ln = idx + 1; }
-            if ul_ln == 0 && !test_f && is_source_file(rel) && raw_users_leak(line).is_some() { ul_ln = idx + 1; }
+            if ul_ln == 0 && !test_f && is_source_file(rel) && raw_users_leak(line).is_some() { ul_ln = idx + 1; break; }
         }
-        if y_ln > 0 { out.push(format!("Post-edit check ({rel}:{y_ln}): banned yellow hex (#eab354/#facc15) — use design-token colors.")); }
-        if js_ln > 0 { out.push(format!("Post-edit check ({rel}:{js_ln}): avoid raw `JSONSerialization.data(withJSONObject:` — use `JSONEncoder`/`Codable`.")); }
-        if md_ln > 0 { out.push(format!("Post-edit check ({rel}:{md_ln}): avoid middle-dot (`·`) UI separator inside UI strings.")); }
         if ul_ln > 0 { out.push(format!("Post-edit check ({rel}:{ul_ln}): raw personal `/Users/<name>/` path literal — replace with `/Users/you/` or `$HOME`.")); }
     }
     out
@@ -134,6 +116,33 @@ fn gate_msg(kind: &str, folder: &str, dirty: usize, net: usize) -> Option<String
 pub(super) fn pretool_scoped_commit_gate(p: &Path, session: &str, folder: &str) -> Option<String> {
     scoped_dirty_stats(folder, &hook_state::touched_files(p, session)).and_then(|(d, n)| gate_msg("pre-edit", folder, d, n))
 }
+pub(super) fn stop_check_paths(folder: &str, touched: &[String]) -> Vec<String> {
+    let (f_canon, f_raw) = (norm_slashes(&canonical_folder(folder)), norm_slashes(folder));
+    let bases = [f_canon.as_str(), f_raw.as_str()];
+    let mut out = Vec::new();
+    let mut push = |p: String| { if !p.is_empty() && !out.contains(&p) { out.push(p); } };
+    for raw in touched {
+        let abs = norm_slashes(&canonical_folder(raw));
+        let rel = rel_from_bases(raw, &bases);
+        push(abs); push(rel);
+    }
+    if !folder.is_empty() && Path::new(folder).is_dir() {
+        for args in [&["diff", "--name-only", "HEAD"][..], &["ls-files", "--others", "--exclude-standard"][..]] {
+            if let Ok(o) = std::process::Command::new("git").args(["-C", folder]).args(args).output() {
+                if o.status.success() {
+                    for line in String::from_utf8_lossy(&o.stdout).lines() {
+                        let rel = line.trim().trim_matches('"').replace('\\', "/");
+                        if rel.is_empty() { continue; }
+                        if !f_canon.is_empty() { push(format!("{f_canon}/{rel}")); }
+                        push(rel);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn check_scoped_commit_stop(p: &Path, session: &str, folder: &str) -> Option<String> {
     scoped_dirty_stats(folder, &hook_state::touched_files(p, session)).and_then(|(d, n)| gate_msg("stop", folder, d, n))
 }
@@ -142,17 +151,18 @@ pub(super) fn check_scoped_commit_stop(p: &Path, session: &str, folder: &str) ->
 mod tests {
     use super::*;
     #[test]
-    fn post_edit_checks_catch_all_five_violations_under_50ms_and_stay_silent_when_clean() {
+    fn post_edit_checks_catch_universal_violations_under_50ms_and_stay_silent_when_clean() {
         let dir = std::env::temp_dir().join(format!("hive-pe-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("src")).unwrap();
-        let (clean, bad_swift, bad_rs) = (dir.join("src/clean.rs"), dir.join("src/View.swift"), dir.join("src/big.rs"));
+        let (clean, taste_swift, bad_swift, bad_rs) = (dir.join("src/clean.rs"), dir.join("src/Taste.swift"), dir.join("src/View.swift"), dir.join("src/big.rs"));
         std::fs::write(&clean, "pub fn ok() -> &'static str { \"/Users/you/app\" }\n").unwrap();
-        assert!(check_edited_files(&dir.to_string_lossy(), &[clean.to_string_lossy().into()]).is_empty());
+        std::fs::write(&taste_swift, "let c = \"#eab354\"\nlet j = try JSONSerialization.data(withJSONObject: d)\nlet t = \"A · B\"\n").unwrap();
+        assert!(check_edited_files(&dir.to_string_lossy(), &[clean.to_string_lossy().into(), taste_swift.to_string_lossy().into()]).is_empty());
         let leak_home = format!("/{}/alice/dev", "Users");
-        std::fs::write(&bad_swift, format!("let c = \"#eab354\"\nlet j = try JSONSerialization.data(withJSONObject: d)\nlet t = \"A · B\"\nlet p = \"{leak_home}\"\n")).unwrap();
+        std::fs::write(&bad_swift, format!("let p = \"{leak_home}\"\n")).unwrap();
         std::fs::write(&bad_rs, "pub fn x() {}\n".repeat(1505)).unwrap();
         let t0 = std::time::Instant::now();
         let v1 = check_edited_files(&dir.to_string_lossy(), &[bad_swift.to_string_lossy().into(), bad_rs.to_string_lossy().into()]);
-        assert!(t0.elapsed().as_millis() < 50 && v1.len() == 5, "v1={v1:?}");
+        assert!(t0.elapsed().as_millis() < 50 && v1.len() == 2, "v1={v1:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

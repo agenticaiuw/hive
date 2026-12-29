@@ -563,7 +563,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { if calls != nil { phoneControlPrompted = false } else { phoneControlKeepAliveActive = false }; syncKeepAlive(); changed() } }
     @objc public var control = "" { didSet { changed() } }
     @objc public var onRequestPhoneControl: (() -> Void)?
-    static let autoStartControlKey = "HiveAutoStartPhoneControl"
+    static let autoStartControlKey = "HiveAutoStartPhoneControlOnRequest"
     private(set) var phoneControlRequested = false, phoneControlPrompted = false
     private(set) var update: URL?, latestInstallURL: URL?
     private var lastUpdateCheckAt: Date = .distantPast, pairingKeepAliveRequested = false, phoneControlKeepAliveActive = false
@@ -662,9 +662,6 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     }
     private func syncManagedConfig() {
 #if !HIVE_APPSTORE
-        if let auto = PairingStore.shared.loadManagedAutoStart(), auto != autoStartPhoneControl {
-            autoStartPhoneControl = auto
-        }
         if PairingStore.shared.loadManagedDeveloperPairing() != nil,
            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             let idURL = docs.appendingPathComponent("developer-pairing.plist")
@@ -1103,7 +1100,7 @@ private struct PhoneControlSheet: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text(active ? "Active for this session" : (starting ? (Link.shared.control.isEmpty ? "Starting…" : Link.shared.control) : "Off by default")).font(HiveTheme.bodyFont(.semibold)).foregroundStyle(active ? HiveTheme.accent : HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
-                    Text("Phone automation stays off when you open Hive to check tasks or projects. Start it only when you want an agent to control your screen — here, via the Start Phone Control Shortcut, or via hive://phone-control. Developer Mode ON alone does not pair this iPhone: tap into Developer Mode > to approve Pair with Hive (Local Network + Wi-Fi on), or connect once to your Mac over USB.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    Text("Phone automation stays off on normal app launch so Hive never dims your screen unexpectedly. Start it on demand via the button below, the Start Phone Control Shortcut, or hive://phone-control. Developer Mode ON alone does not pair this iPhone: tap into Developer Mode > to approve Pair with Hive (Local Network + Wi-Fi on), or connect once to your Mac over USB.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
                     if !active {
                         Button(action: onStart) {
                             HStack {
@@ -1114,7 +1111,7 @@ private struct PhoneControlSheet: View {
                         }
                     }
                     Toggle(isOn: $autoStart) {
-                        Text("Auto-start when an agent requests phone control").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.fg)
+                        Text("Allow agents to start phone control on demand").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.fg)
                     }.tint(HiveTheme.accent).onChange(of: autoStart) { _, v in Link.shared.autoStartPhoneControl = v }
                 }.padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
                     .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))

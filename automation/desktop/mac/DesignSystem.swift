@@ -140,7 +140,7 @@ struct FilterField: View {
     }
 }
 
-// @hive-rule:R165
+// Pointing-hand cursor for clickable interactive controls.
 struct HandCursorModifier: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
     @State private var pushed = false
@@ -463,9 +463,9 @@ struct OverflowMenuButton<MenuContent: View>: View {
     var body: some View {
         Button { open.toggle() } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(open || hover ? Ink.text : Ink.muted)
-                .frame(width: 28, height: 28)
+                .frame(width: 30, height: 30)
                 .background(open || hover ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
         }

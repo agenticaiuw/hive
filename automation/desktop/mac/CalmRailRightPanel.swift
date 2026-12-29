@@ -497,10 +497,10 @@ struct ProjectChangesPane: View {
             HStack(spacing: 8) {
                 if let sel = selectedFile {
                     Button { selectedFile = nil; diffText = ""; showLineQuotes = false } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold))
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
                             Text("Changes").font(Ink.metaFont(.medium))
-                        }.foregroundStyle(Ink.muted)
+                        }.foregroundStyle(Ink.muted).frame(minHeight: 30).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     Text(sel.name).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
@@ -527,15 +527,15 @@ struct ProjectChangesPane: View {
                     Spacer(minLength: 4)
                     if !projectSlug.isEmpty {
                         Button { loadChanges(force: true) } label: {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted)
-                                .frame(width: 24, height: 24)
-                                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                            Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted)
+                                .frame(width: 30, height: 30)
+                                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                         }.buttonStyle(HandPlain()).handCursor().help("Refresh changes")
                     }
                 }
             }
-            .padding(.horizontal, 12).frame(height: 40)
+            .padding(.horizontal, 12).frame(height: 42)
             .background(Ink.card)
             Hair()
             if let sel = selectedFile {
@@ -851,18 +851,18 @@ struct CalmRailRightPanel: View {
                         dynamicPanelTab(tab, on: tab.id == activeId)
                     }
                     Button { _ = s.openEmptyTab(projectSlug: projectSlug) } label: {
-                        Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted)
-                            .frame(width: 24, height: 24).contentShape(Rectangle())
+                        Image(systemName: "plus").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Ink.muted)
+                            .frame(width: 30, height: 30).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor().help("New Tab")
                 }
             }
             Button { s.rightPanelFullscreen.toggle() } label: {
                 Image(systemName: s.rightPanelFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(s.rightPanelFullscreen ? Ink.honey : Ink.muted)
-                    .frame(width: 26, height: 26)
-                    .background(s.rightPanelFullscreen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(s.rightPanelFullscreen ? Ink.honey.opacity(0.45) : Ink.line))
+                    .frame(width: 32, height: 32)
+                    .background(s.rightPanelFullscreen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(s.rightPanelFullscreen ? Ink.honey.opacity(0.45) : Ink.line))
             }
             .buttonStyle(HandPlain()).handCursor()
             .help(s.rightPanelFullscreen ? "Exit full screen" : "Expand panel to full screen")
@@ -897,7 +897,7 @@ struct CalmRailRightPanel: View {
         .fixedSize()
     }
 
-    // @synthesis: Decluttered single-line New Tab launcher & Subagents rows per #4666/R671 without duplicate New Tab heading or row subtitles.
+    // @synthesis: Decluttered single-line New Tab launcher & Subagents rows without duplicate New Tab heading or row subtitles.
     private func emptyLauncherRow(_ icon: String, _ title: String, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
             HStack(spacing: 10) {
@@ -1057,22 +1057,22 @@ struct CalmRailRightPanel: View {
         let tid = subagentTaskId(sub), replyTid = tid > 0 ? tid : (sessionItem?.id ?? 0)
         if sub.isOwnerWaiting && replyTid > 0 { SubagentWaitingReplyBar(s: s, sub: sub, taskId: replyTid) }
     }
-    private func subIconBtn(_ icon: String, size: CGFloat = 11, help: String, tap: @escaping () -> Void) -> some View {
+    private func subIconBtn(_ icon: String, size: CGFloat = 13, help: String, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
-            Image(systemName: icon).font(.system(size: size, weight: icon == "xmark" ? .semibold : .regular)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+            Image(systemName: icon).font(.system(size: size, weight: icon == "xmark" ? .semibold : .medium)).foregroundStyle(Ink.muted).frame(width: 30, height: 30)
+                .background(Ink.card, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
         }.buttonStyle(HandPlain()).handCursor().help(help)
     }
     @ViewBuilder private func subagentHeaderControls(_ sub: SubagentItem, onRefresh: @escaping () -> Void) -> some View {
         let subTid = subagentTaskId(sub)
         if sub.isOwnerWaiting && subTid > 0 {
             Button { s.openFromNotification(taskId: subTid) } label: {
-                Text("Open task").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).padding(.horizontal, 8).frame(height: 24)
-                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+                Text("Open task").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).padding(.horizontal, 9).frame(height: 30)
+                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.strong))
             }.buttonStyle(HandPlain()).handCursor().help("Open task detail")
         }
         if subTid > 0 && (sub.isError || sub.isPausedOrError || sub.status == "idle" || sub.status == "needs") { subIconBtn("arrow.counterclockwise", help: "Retry subagent") { s.retrySubagent(taskId: subTid) } }
-        if subTid > 0 { subIconBtn("xmark", size: 10.5, help: "Dismiss subagent") { s.dismissSubagent(taskId: subTid) } }
+        if subTid > 0 { subIconBtn("xmark", size: 12.5, help: "Dismiss subagent") { s.dismissSubagent(taskId: subTid) } }
         subIconBtn("arrow.clockwise", help: "Refresh subagent transcript", tap: onRefresh)
     }
     @ViewBuilder private func subagentTabBody(_ tab: RightPanelTabItem) -> some View {
@@ -1083,7 +1083,7 @@ struct CalmRailRightPanel: View {
                 Spacer()
                 if matched.isWorking { Spinner(accent: true) }
                 subagentHeaderControls(matched) { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) }
-            }.padding(.horizontal, 12).frame(height: 38).background(Ink.bg)
+            }.padding(.horizontal, 12).frame(height: 42).background(Ink.bg)
             Hair()
             subagentDetailBody(matched)
                 .onAppear { if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } }
@@ -1096,7 +1096,7 @@ struct CalmRailRightPanel: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button { s.inspectedSubagent = nil } label: {
-                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)); Text("Subagents").font(Ink.metaFont(.medium)) }.foregroundStyle(Ink.muted).contentShape(Rectangle())
+                        HStack(spacing: 5) { Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)); Text("Subagents").font(Ink.metaFont(.medium)) }.foregroundStyle(Ink.muted).frame(minHeight: 30).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     Spacer(minLength: 4)
                     if sub.isWorking { Spinner(accent: true) }
@@ -1106,7 +1106,7 @@ struct CalmRailRightPanel: View {
                     else if isHarnessPause { Tag(text: "Paused by check", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     else if isPaused { Tag(text: "Paused", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     subagentHeaderControls(sub) { s.refreshInspectedSubagent() }
-                }.padding(.horizontal, 12).frame(height: 40).background(Ink.card)
+                }.padding(.horizontal, 12).frame(height: 42).background(Ink.card)
                 Hair()
                 HStack(spacing: 6) {
                     Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
@@ -1178,16 +1178,16 @@ struct CalmRailRightPanel: View {
             HStack(spacing: 8) {
                 Text("Project files").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text); Spacer(minLength: 4)
                 Button { s.rightPanelQuickOpen = true } label: {
-                    Text("⌘P").font(mono(10.5)).foregroundStyle(Ink.muted).padding(.horizontal, 6).frame(height: 24)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                    Text("⌘P").font(mono(11)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 30)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help("Quick open file (⌘P)")
                 if !projectSlug.isEmpty {
                     Button { s.fetchProjectFiles(slug: projectSlug, force: true) } label: {
-                        Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 30, height: 30)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                     }.buttonStyle(HandPlain()).handCursor().help("Refresh project files")
                 }
-            }.padding(.horizontal, 12).frame(height: 40).background(Ink.card)
+            }.padding(.horizontal, 12).frame(height: 42).background(Ink.card)
             Hair()
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)

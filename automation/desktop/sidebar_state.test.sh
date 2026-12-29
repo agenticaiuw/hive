@@ -24,7 +24,7 @@ struct SidebarStateTests {
         let suite = "hive-sidebar-state-tests-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        // #3795/#3796 Mac Sidebar Context Menu: archived project filtering, path propagation, path-like slug encoding, and 1-click/confirmed archiveProject
+        // Mac Sidebar Context Menu: archived project filtering, path propagation, path-like slug encoding, and 1-click/confirmed archiveProject
         let archJSON = Data(#"{"projects":[{"slug":"active-mac","title":"Active Mac","path":"/Users/you/active-mac","status":"active"},{"slug":"active-vm","title":"Active VM","path":"","vm_path":"/opt/active-vm","status":"active"},{"slug":"old-zombie","title":"Old Zombie","path":"/Users/you/old-zombie","status":"archived"}],"tasks":[{"id":7951,"title":"Stale archived task","status":"done","project":"old-zombie","updated":1000}],"now":2000}"#.utf8)
         let archParsed = IdeStore.parseDashboardState(data: archJSON, prevTok: [:]), archBuilt = CalmRailModel.buildProjects(tasks: archParsed?.tasks ?? [], projects: archParsed?.projects ?? [])
         precondition(archBuilt.map(\.slug).sorted() == ["active-mac", "active-vm"] && archBuilt.first { $0.slug == "active-mac" }?.path == "/Users/you/active-mac" && archBuilt.first { $0.slug == "active-vm" }?.path == "/opt/active-vm", "buildProjects must exclude archived projects and resolve path else vmPath")
@@ -39,7 +39,7 @@ struct SidebarStateTests {
         precondition(archStore.pendingArchiveProject?.slug == "busy-proj" && archStore.projects.contains { $0.slug == "busy-proj" }, "Archiving a project with tasks must prompt for confirmation first")
         archStore.archiveProject(slug: "busy-proj", title: "busy-proj", hasTasks: true, confirm: false)
         precondition(archStore.pendingArchiveProject == nil && !archStore.projects.contains { $0.slug == "busy-proj" } && archStore.tasks.isEmpty && archStore.lastArchivedProjectSlug == "busy-proj" && archStore.archivedProjectSeq == 2 && archStore.statusNote == "Archived busy-proj.", "Confirmed archiveProject must optimistically remove project and tasks")
-        // #3815/#3819/#3820 Subagent waiting-for-input UI, needs_kind classification, counts, dock badge & notification dedup
+        // Subagent waiting-for-input UI, needs_kind classification, counts, dock badge & notification dedup
         let subOwner = SubagentItem(["id": "task:3789", "kind": "child_task", "task_id": 3789, "name": "Needs owner", "status": "needs", "needs_kind": "owner", "needs_is_error": false, "why": "Need API key", "need": "Paste token", "human_required": true, "updated": 100])
         let subWork = SubagentItem(["id": "task:3790", "kind": "child_task", "task_id": 3790, "name": "Working", "status": "working", "updated": 200])
         let subErr = SubagentItem(["id": "task:3791", "kind": "child_task", "task_id": 3791, "name": "Errored", "status": "needs", "needs_kind": "error", "needs_is_error": true, "why": "Timeout", "updated": 300])
@@ -67,28 +67,28 @@ struct SidebarStateTests {
         var updatedWaitTasks = waitParsed.tasks!; updatedWaitTasks[0].updated = 9999
         let freshBatch = IdeStore.ownerWaitingNotificationCandidates(tasks: updatedWaitTasks, approvals: [], seen: &seenNotif, seeded: &seededNotif)
         precondition(freshBatch.count == 1 && freshBatch[0].key == "100:9999" && freshBatch[0].subagentId == "3789", "Newly updated owner-waiting subagent must emit one notification keyed by taskId:updated")
-        // #3878 Empty named project always resolves a composer target with isolated project:<slug> draft + project/folder payload
+        // Empty named project always resolves a composer target with isolated project:<slug> draft + project/folder payload
         let emptyProjs = [ProjectItem(slug: "empty-local", title: "Empty Local", path: "/Users/you/empty-local"), ProjectItem(slug: "empty-cloud", title: "Empty Cloud", path: "", vmPath: "/opt/empty-cloud")]
         let onlyOwner = [TaskItem(id: 8781, title: "Human todo", status: "open", project: "empty-local", need: "", updated: 5000, assignee: "owner")], emptyTarget = CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: nil, allTasks: onlyOwner, projects: emptyProjs)
         precondition(emptyTarget?.slug == "empty-local" && emptyTarget?.label == "empty-local" && emptyTarget?.folder == "/Users/you/empty-local" && emptyTarget?.draftKey == "project:empty-local")
         precondition(CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: 8781, allTasks: onlyOwner, projects: emptyProjs) == nil && CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: nil, allTasks: [TaskItem(id: 8782, title: "Live lead", status: "working", project: "empty-local", need: "", updated: 6000)], projects: emptyProjs) == nil && CalmRailModel.emptyProjectComposerTarget(route: .project(""), overlayTaskId: nil, allTasks: [], projects: emptyProjs) == nil)
         let emptyCloudBody = IdeStore.newSessionRequestBody(prompt: "Start cloud work", project: "empty-cloud", folder: "", provider: "claude", model: "", effort: "", mode: "build", onMac: false, workspaceTransferred: false, clientMsgId: "cid-878"), emptyLocalBody = IdeStore.newSessionRequestBody(prompt: "Start local work", project: "empty-local", folder: "/Users/you/empty-local", provider: "claude", model: "", effort: "", mode: "build", onMac: true, workspaceTransferred: false, clientMsgId: "cid-879")
         precondition((emptyCloudBody["project"] as? String) == "empty-cloud" && (emptyCloudBody["folder"] as? String) == "" && (emptyCloudBody["edit_on_device"] as? Bool) == false && (emptyLocalBody["project"] as? String) == "empty-local" && (emptyLocalBody["folder"] as? String) == "/Users/you/empty-local" && (emptyLocalBody["edit_on_device"] as? Bool) == true)
-        // #3874 Home Ready to review selection, formatting, cap, and global 1-click Mark all read
+        // Home Ready to review selection, formatting, cap, and global 1-click Mark all read
         let rNow: Int64 = 1_000_000, rTasks: [TaskItem] = [TaskItem(id: 8741, title: "[done] Ship auth fix", status: "done", project: "empty-local", need: "", updated: rNow - 120_000, reviewedAt: 0), TaskItem(id: 8742, title: "Already reviewed", status: "done", project: "empty-local", need: "", updated: rNow - 60_000, reviewedAt: rNow - 30_000), TaskItem(id: 8743, title: "Owner completed", status: "done", project: "empty-local", need: "", updated: rNow - 60_000, reviewedAt: 0, assignee: "owner"), TaskItem(id: 8744, title: "Index My Life (Incremental Sync)", status: "done", project: "", need: "", updated: rNow - 30_000, reviewedAt: 0), TaskItem(id: 8745, title: "Child subagent done", status: "done", project: "empty-local", need: "", updated: rNow - 10_000, parentTaskId: 8741, reviewedAt: 0), TaskItem(id: 8746, title: "Newest unread report", status: "done", project: "", need: "", updated: rNow - 60_000, reviewedAt: 0)]
         let rList = CalmRailModel.homeReadyToReviewTasks(from: rTasks, projects: emptyProjs), rRight = CalmRailModel.homeReadyToReviewRightText(for: rTasks[0], now: rNow, projects: emptyProjs)
         precondition(CalmRailModel.homeReadyToReviewCap == 6 && rList.map(\.id) == [8746, 8741] && rRight == "empty-local, 2m" && !rRight.contains("·"))
         let globalMarStore = IdeStore(defaults: defaults, startPolling: false); globalMarStore.now = rNow; globalMarStore.projects = [ProjectItem(slug: "empty-local", title: "Empty Local", path: "/Users/you/empty-local", doneCount: 1, unreadDoneCount: 1)]; globalMarStore.tasks = [rTasks[0], rTasks[5]]; globalMarStore.markAllDoneTasksRead(nowMs: rNow + 1000)
         precondition(CalmRailModel.homeReadyToReviewTasks(from: globalMarStore.tasks, projects: globalMarStore.projects).isEmpty && globalMarStore.projects[0].unreadDoneCount == 0)
-        // #3898 Stable sidebar ordering: shift ONLY on new task outcomes (then createdAt, then title/label)
+        // Stable sidebar ordering: shift ONLY on new task outcomes (then createdAt, then title/label)
         let orderJSON = Data(#"{"projects":[{"slug":"proj-a","title":"Proj A","path":"/tmp/proj-a","last_outcome_at":1000,"created_at":500},{"slug":"proj-b","title":"Proj B","path":"/tmp/proj-b","last_outcome_at":5000,"created_at":100}],"tasks":[{"id":9101,"title":"Wait no outcome","status":"needs","project":"proj-a","agent_id":1,"updated":99999,"at":500},{"id":9102,"title":"Done old outcome","status":"done","project":"proj-b","agent_id":2,"updated":2000,"at":100,"outcome_at":5000}],"now":100000}"#.utf8)
         let orderParsed = IdeStore.parseDashboardState(data: orderJSON, prevTok: [:])!
         precondition(orderParsed.projects![0].lastOutcomeAt == 1000 && orderParsed.projects![0].createdAt == 500 && orderParsed.tasks![1].outcomeAt == 5000 && orderParsed.tasks![1].at == 100)
         precondition(CalmRailModel.buildProjects(tasks: orderParsed.tasks!, projects: orderParsed.projects!).map(\.slug) == ["proj-b", "proj-a"] && CalmRailModel.buildProjectAgents(orderParsed.tasks!, projects: orderParsed.projects!).agents.map(\.representative.id) == [9102, 9101] && TaskItem(id: 9103, title: "Done fallback", status: "done", project: "proj-a", need: "", updated: 4000, completedAt: 3200).effectiveOutcomeAt == 3200)
-        // #3906 Transfer to Hive must NOT appear on Hive-managed sessions
+        // Transfer to Hive must NOT appear on Hive-managed sessions
         let hiveWorker = TaskItem(id: 9201, title: "Worker", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 50, agentRole: "worker", sessionIsExternal: true), hiveSub = TaskItem(id: 9202, title: "Sub", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 51, agentRole: "subagent", sessionIsExternal: true), hiveOrch = TaskItem(id: 9203, title: "Orch", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 52, agentRole: "orchestrator", sessionIsExternal: true), hiveBound = TaskItem(id: 9204, title: "Bound", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 53, agentRole: "external", sessionIsExternal: false), trueExt = TaskItem(id: 9205, title: "Ext", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 54, agentRole: "external", sessionIsExternal: true), unboundExt = TaskItem(id: 9206, title: "Unbound", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 0, agentRole: "external")
         precondition(!hiveWorker.isExternalSession && !hiveSub.isExternalSession && !hiveOrch.isExternalSession && !hiveBound.isExternalSession && CalmRailModel.transferButtonLabel(for: hiveWorker) == nil && CalmRailModel.transferButtonLabel(for: hiveBound) == nil && trueExt.isExternalSession && unboundExt.isExternalSession && CalmRailModel.transferButtonLabel(for: trueExt) == "Transfer to Hive")
-        // #3931 Optimistic read guard must reconcile BOTH tasks and projects[i].unreadDoneCount across stale polls
+        // Optimistic read guard must reconcile BOTH tasks and projects[i].unreadDoneCount across stale polls
         let readSyncStore = IdeStore(defaults: defaults, startPolling: false); readSyncStore.now = 10_000; readSyncStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 1, unreadDoneCount: 1)]; readSyncStore.tasks = [TaskItem(id: 9301, title: "Done task", status: "done", project: "/Users/you/hive", need: "", updated: 5_000, reviewedAt: 0)]
         readSyncStore.markPanelTaskReadImmediately(9301, persist: false, nowMs: 10_000)
         var staleTasks1 = [TaskItem(id: 9301, title: "Done task", status: "done", project: "/Users/you/hive", need: "", updated: 5_000, reviewedAt: 0)], staleProjs1 = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 1, unreadDoneCount: 1)]
@@ -103,7 +103,37 @@ struct SidebarStateTests {
         var staleReadTasks = [TaskItem(id: 9302, title: "Done A", status: "done", project: "hive", need: "", updated: 15_000, reviewedAt: 15_000)], staleReadProjs = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 2, unreadDoneCount: 0)]
         marSyncStore.applyOptimisticReadState(to: &staleReadTasks, projects: &staleReadProjs, nowMs: 25_000)
         precondition(IdeStore.isPanelTaskUnread(staleReadTasks[0]) && staleReadProjs[0].unreadDoneCount == 1)
-        print("PASS: sidebar_state.test.sh (#3795/#3796, #3815/#3819/#3820, #3874, #3878, #3898, #3906, #3931)")
+        // Approval HUD context parsing (project/folder/agent_name/purpose) + Open task overlay sequence trigger
+        let aprCtxJSON = Data(#"{"approvals":[{"id":"apr-ctx-1","task_id":77,"agent_id":9,"tool":"shell","action":"git_push","summary":"Push Git commits to remote (origin main)","target_app":"Antigravity","target_url":"","status":"pending","task_title":"Release v2","detail":"git push origin main","project":"acme-web","folder":"/Users/you/acme-web","agent_name":"lead-mac","purpose":"Publish release tag to origin"},{"id":"apr-ctx-2","task_id":78,"agent_id":10,"tool":"shell","action":"destructive_shell","summary":"Delete folder permanently","target_app":"Claude Code","target_url":"","status":"pending","task_title":"","detail":"rm -rf dist","project":"","folder":"/Users/you/mobile-kit","agent_name":"ios-worker","purpose":"Delete folder permanently"},{"id":"apr-ctx-3","task_id":0,"agent_id":0,"tool":"browser","action":"publish_action","summary":"Publish post","target_app":"Safari","target_url":"","status":"pending","task_title":"","detail":"","project":"","folder":"","agent_name":"","purpose":""}],"now":30000}"#.utf8)
+        let aprCtx = IdeStore.parseDashboardState(data: aprCtxJSON, prevTok: [:])!.approvals!
+        precondition(aprCtx.count == 3 && aprCtx[0].project == "acme-web" && aprCtx[0].folder == "/Users/you/acme-web" && aprCtx[0].agentName == "lead-mac" && aprCtx[0].purpose == "Publish release tag to origin", "parseDashboardState must parse approval project, folder, agent_name, and purpose")
+        precondition(aprCtx[0].contextProjectLabel == "acme-web" && aprCtx[0].contextSubjectLabel == "Release v2" && aprCtx[0].cleanPurpose == "Publish release tag to origin")
+        precondition(aprCtx[1].contextProjectLabel == "mobile-kit" && aprCtx[1].contextSubjectLabel == "ios-worker" && aprCtx[1].cleanPurpose.isEmpty, "Approval fallback must derive folder basename, fall back to agentName, and deduplicate purpose matching summary")
+        precondition(aprCtx[2].contextProjectLabel == "Safari" && aprCtx[2].contextSubjectLabel.isEmpty && aprCtx[2].cleanPurpose.isEmpty)
+        let overlayStore = IdeStore(defaults: defaults, startPolling: false)
+        overlayStore.requestOpenTaskOverlay(0)
+        precondition(overlayStore.openTaskOverlaySeq == 0 && overlayStore.openTaskOverlayId == 0)
+        overlayStore.requestOpenTaskOverlay(77)
+        precondition(overlayStore.openTaskOverlaySeq == 1 && overlayStore.openTaskOverlayId == 77)
+        overlayStore.requestOpenTaskOverlay(77)
+        precondition(overlayStore.openTaskOverlaySeq == 2 && overlayStore.openTaskOverlayId == 77, "requestOpenTaskOverlay must increment sequence even when reopening the same task ID")
+        // Quote Cmd+E monitor + selection across links + keeping open structured question cards on free-text follow-up
+        let rtv = ReplyTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 120))
+        rtv.textContainer?.widthTracksTextView = true; rtv.textContainer?.heightTracksTextView = false
+        rtv.textStorage?.setAttributedString(UnifiedMarkdownBuilder.build("See [Models.swift](Models.swift) and verify Cmd+E quoting across links.", baseDir: "/tmp", projectSlug: "hive"))
+        rtv.setSelectedRange(NSRange(location: 4, length: 34))
+        var quotedText = ""
+        rtv.onQuote = { quotedText = $0 }
+        ReplyTextView.active = rtv
+        let selR = rtv.selectionRect()
+        precondition(!selR.isEmpty && selR.width >= 4 && selR.height >= 14, "ReplyTextView.selectionRect must return non-empty rect across link runs: \(selR)")
+        precondition(QuoteFloatingPanel.shared.handleCommandE() && quotedText.contains("Models.swift") && rtv.selectedRange().length == 0, "QuoteFloatingPanel.handleCommandE must quote selected text across links and clear selection: \(quotedText)")
+        let plainNeeds = TaskItem(id: 941, title: "Need input", status: "needs", project: "hive", need: "Reply", updated: 100)
+        var optNeeds = TaskItem(id: 942, title: "Pick option", status: "needs", project: "hive", need: "Choose", updated: 100); optNeeds.clarifyOptions = [ClarifyOption(index: 0, label: "Option A", detail: "", recommended: true)]
+        var fieldNeeds = TaskItem(id: 943, title: "Fill form", status: "needs", project: "hive", need: "Form", updated: 100); fieldNeeds.clarifyFields = [ClarifyField(id: "k", label: "Key", kind: "text", options: [], defaultValue: "", placeholder: "", hint: "", required: true)]
+        var qNeeds = TaskItem(id: 944, title: "Question card", status: "needs", project: "hive", need: "Answer", updated: 100); qNeeds.question = "Which region?"
+        precondition(IdeStore.shouldOptimisticallyClearWaitingOnFreeText(plainNeeds) && !IdeStore.shouldOptimisticallyClearWaitingOnFreeText(optNeeds) && !IdeStore.shouldOptimisticallyClearWaitingOnFreeText(fieldNeeds) && !IdeStore.shouldOptimisticallyClearWaitingOnFreeText(qNeeds), "Free-text follow-up must preserve open clarify/question cards")
+        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty composer, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard)")
     }
 }
 SWIFT

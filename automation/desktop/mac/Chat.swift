@@ -510,29 +510,22 @@ final class ReplyTextView: NSTextView {
     func selectionRect() -> CGRect {
         let r = selectedRange()
         guard r.length > 0, let lm = layoutManager, let tc = textContainer else { return .zero }
-        let gr = lm.glyphRange(forCharacterRange: r, actualCharacterRange: nil)
-        var rect = lm.boundingRect(forGlyphRange: gr, in: tc)
-        rect.origin.x += textContainerOrigin.x
-        rect.origin.y += textContainerOrigin.y
-        return rect
+        syncWrapWidth(bounds.width); lm.ensureLayout(for: tc)
+        var rect = lm.boundingRect(forGlyphRange: lm.glyphRange(forCharacterRange: r, actualCharacterRange: nil), in: tc)
+        rect.origin.x += textContainerOrigin.x; rect.origin.y += textContainerOrigin.y
+        return CGRect(x: rect.minX, y: rect.minY, width: max(rect.width, 4), height: max(rect.height, 14))
     }
-
     func clearSelection() {
         if selectedRange().length > 0 { setSelectedRange(NSRange(location: 0, length: 0)) }
-        QuoteFloatingPanel.shared.hide(ifOwner: self)
-        if Self.active === self { Self.active = nil }
+        QuoteFloatingPanel.shared.hide(ifOwner: self); if Self.active === self { Self.active = nil }
     }
-
-    @objc func replyToSelection() {
-        let snippet = selectedSnippet
-        guard !snippet.isEmpty else { return }
-        onQuote(snippet)
-        clearSelection()
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        if newWindow == nil { QuoteFloatingPanel.shared.hide(ifOwner: self) }
+    @objc func replyToSelection() { let s = selectedSnippet; guard !s.isEmpty else { return }; onQuote(s); clearSelection() }
+    override func viewWillMove(toWindow newWindow: NSWindow?) { super.viewWillMove(toWindow: newWindow); if newWindow == nil { QuoteFloatingPanel.shared.hide(ifOwner: self) } }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window != nil { QuoteFloatingPanel.shared.installKeyMonitor() } }
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        let snip = selectedSnippet
+        if !snip.isEmpty { if Self.active !== self { Self.active?.clearSelection() }; Self.active = self; QuoteFloatingPanel.shared.show(for: self, snippet: snip) }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -590,41 +583,47 @@ final class ReplyTextView: NSTextView {
 @MainActor final class QuoteFloatingPanel {
     static let shared = QuoteFloatingPanel()
     private var panel: FloatingPanel?; private var panelSize = NSSize(width: 132, height: 34)
-    private weak var ownerView: NSView?
-    private var customRectInView: NSRect?
+    private weak var ownerView: NSView?; private var customRectInView: NSRect?
+    private var currentCommit: (() -> Void)?; private var keyMonitor: Any?
     private var scrollObs: NSObjectProtocol?; private var resignObs: NSObjectProtocol?; private var closeObs: NSObjectProtocol?; private var resizeObs: NSObjectProtocol?
     private final class FloatingPanel: NSPanel, VoiceOverlayExemptPanel { override var canBecomeKey: Bool { false }; override var canBecomeMain: Bool { false } }
     private final class PointerHostingView<Content: View>: NSHostingView<Content> {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas(); for ta in trackingAreas { removeTrackingArea(ta) }
-            addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
-        }
+        override func updateTrackingAreas() { super.updateTrackingAreas(); for ta in trackingAreas { removeTrackingArea(ta) }; addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)) }
         override func cursorUpdate(with event: NSEvent) { NSCursor.pointingHand.set() }
         override func mouseEntered(with event: NSEvent) { NSCursor.pointingHand.set() }
         override func mouseMoved(with event: NSEvent) { NSCursor.pointingHand.set() }
     }
-
+    func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+            guard ev.modifierFlags.intersection([.command, .option, .control, .shift]) == .command, ev.charactersIgnoringModifiers?.lowercased() == "e" else { return ev }
+            return MainActor.assumeIsolated { QuoteFloatingPanel.shared.handleCommandE() } ? nil : ev
+        }
+    }
+    @discardableResult func handleCommandE() -> Bool {
+        if let rtv = (ownerView as? ReplyTextView) ?? ReplyTextView.active ?? (NSApp.keyWindow?.firstResponder as? ReplyTextView), (rtv.window == nil || rtv.window?.isKeyWindow == true), !rtv.selectedSnippet.isEmpty { rtv.replyToSelection(); return true }
+        if let commit = currentCommit, let v = ownerView, (v.window == nil || v.window?.isKeyWindow == true) { commit(); hide(ifOwner: v); return true }
+        return false
+    }
     func show(for view: ReplyTextView, snippet: String) {
         guard !snippet.isEmpty else { hide(ifOwner: view); return }
         present(for: view, rectInView: nil, snippet: snippet) { [weak view] in
             guard let view else { return }
-            let text = view.selectedSnippet.isEmpty ? snippet : view.selectedSnippet
-            view.onQuote(text)
-            view.clearSelection()
+            view.onQuote(view.selectedSnippet.isEmpty ? snippet : view.selectedSnippet); view.clearSelection()
         }
     }
-
     func show(for view: NSView, rectInView: NSRect, snippet: String, onCommit: @escaping () -> Void) {
         guard !snippet.isEmpty, !rectInView.isEmpty else { hide(ifOwner: view); return }
         present(for: view, rectInView: rectInView, snippet: snippet, onCommit: onCommit)
     }
-
     private func present(for view: NSView, rectInView: NSRect?, snippet: String, onCommit: @escaping () -> Void) {
+        installKeyMonitor()
         guard !snippet.isEmpty, let parent = view.window, parent.isVisible else { hide(); return }
         let selRect = rectInView ?? (view as? ReplyTextView)?.selectionRect() ?? .zero
         guard !selRect.isEmpty else { hide(); return }
-        ownerView = view; customRectInView = rectInView
+        ownerView = view; customRectInView = rectInView; currentCommit = onCommit
         let pill = Button { [weak self] in
             onCommit()
             self?.hide(ifOwner: view)
@@ -641,7 +640,7 @@ final class ReplyTextView: NSTextView {
             .background(Ink.honey, in: Capsule()).contentShape(Capsule())
         }
         .buttonStyle(HandPlain()).fixedSize().handCursor()
-        .help("Comment on selection (⌘E)").padding(4).fixedSize().preferredColorScheme(.dark)
+        .help("Quote selection (⌘E)").padding(4).fixedSize().preferredColorScheme(.dark)
 
         let host = PointerHostingView(rootView: pill); host.sizingOptions = [.intrinsicContentSize]; host.layoutSubtreeIfNeeded()
         let fit = host.fittingSize, intr = host.intrinsicContentSize
@@ -658,32 +657,21 @@ final class ReplyTextView: NSTextView {
         p.contentView = host; panel = p
         if p.parent !== parent { p.parent?.removeChildWindow(p); parent.addChildWindow(p, ordered: .above) }
         installObservers(for: view, parent: parent); reposition()
+        if view.visibleRect.isEmpty { DispatchQueue.main.async { [weak self] in self?.reposition() } }
     }
-
     func reposition() {
         guard let view = ownerView, let p = panel, let parent = view.window, parent.isVisible else { hide(); return }
-        let sel = customRectInView ?? (view as? ReplyTextView)?.selectionRect() ?? .zero, vis = view.visibleRect
+        let sel = customRectInView ?? (view as? ReplyTextView)?.selectionRect() ?? .zero, vis = view.visibleRect.isEmpty ? view.bounds : view.visibleRect
         guard !sel.isEmpty, !vis.isEmpty, vis.intersects(sel) else { p.orderOut(nil); return }
-        let clipped = sel.intersection(vis)
-        let winRect = view.convert(clipped, to: nil), scrRect = parent.convertToScreen(winRect)
-        let sz = panelSize
-        let pf = parent.frame
-        let x = max(pf.minX + 8, min(scrRect.midX - sz.width / 2, pf.maxX - sz.width - 8))
-        let aboveY = scrRect.maxY + 4
-        let belowY = scrRect.minY - sz.height - 4
+        let winRect = view.convert(sel.intersection(vis), to: nil), scrRect = parent.convertToScreen(winRect), sz = panelSize, pf = parent.frame
+        let x = max(pf.minX + 8, min(scrRect.midX - sz.width / 2, pf.maxX - sz.width - 8)), aboveY = scrRect.maxY + 4, belowY = scrRect.minY - sz.height - 4
         let y = (aboveY + sz.height <= pf.maxY - 36) ? aboveY : max(pf.minY + 8, belowY)
-        p.setFrame(NSRect(x: round(x), y: round(y), width: ceil(sz.width), height: ceil(sz.height)), display: true)
-        p.orderFront(nil)
+        p.setFrame(NSRect(x: round(x), y: round(y), width: ceil(sz.width), height: ceil(sz.height)), display: true); p.orderFront(nil)
     }
-
     func hide(ifOwner view: NSView? = nil) {
         if let view, ownerView !== view { return }
-        removeObservers()
-        ownerView = nil; customRectInView = nil
-        if let p = panel {
-            p.parent?.removeChildWindow(p)
-            p.orderOut(nil)
-        }
+        removeObservers(); ownerView = nil; customRectInView = nil; currentCommit = nil
+        if let p = panel { p.parent?.removeChildWindow(p); p.orderOut(nil) }
     }
 
     private func installObservers(for view: NSView, parent: NSWindow) {

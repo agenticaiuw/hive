@@ -90,20 +90,55 @@ struct ApprovalCard: View {
         let basePreviewH = ApprovalHUD.htmlPreviewHeight(expanded: isFull, screenFrame: ApprovalHUD.activeScreenFrame)
         let compactHtmlH: CGFloat = !hasMedia && (preview?.html.count ?? 0) < 420 ? 96 : 170
         let htmlH = isFull ? max(220, basePreviewH - (showComment ? 44 : 0)) : compactHtmlH
+        let linkedTask = a.taskId > 0 ? s.allTasks.first(where: { $0.id == a.taskId }) : nil
+        let explicitProj = a.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderBase = a.folder.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? ""
+        let linkedProj = linkedTask.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) }.flatMap { CalmRailModel.isNamedProject($0) ? CalmRailModel.projectLabel(for: $0, projects: s.projects) : nil } ?? ""
+        let projLbl = !explicitProj.isEmpty ? explicitProj : (!folderBase.isEmpty ? folderBase : (!linkedProj.isEmpty ? linkedProj : a.contextProjectLabel))
+        let rawSubj = !a.taskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? a.taskTitle.trimmingCharacters(in: .whitespacesAndNewlines) : (linkedTask.map { CalmRailModel.cleanTitle($0.title.isEmpty ? $0.displayTitle : $0.title) } ?? a.agentName.trimmingCharacters(in: .whitespacesAndNewlines))
+        let subjLbl = (!rawSubj.isEmpty && rawSubj.caseInsensitiveCompare(projLbl) != .orderedSame && rawSubj.caseInsensitiveCompare(a.cleanSummary) != .orderedSame) ? rawSubj : ""
+        let purposeText = a.cleanPurpose
         VStack(alignment: .leading, spacing: 10) {
+            if !projLbl.isEmpty || !subjLbl.isEmpty {
+                HStack(spacing: 6) {
+                    if !projLbl.isEmpty {
+                        Text(projLbl).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    }
+                    if !projLbl.isEmpty && !subjLbl.isEmpty {
+                        Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                    }
+                    if !subjLbl.isEmpty {
+                        Text(subjLbl).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.tail)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
             HStack(alignment: .top, spacing: 8) {
                 Text(a.cleanSummary).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if canFullReview || isFull || a.taskId > 0 { HStack(spacing: 6) {
                     if canFullReview || isFull {
                         Button { hud.expandedReview.toggle() } label: {
-                            HStack(spacing: 4) { Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)); Text(isFull ? "Compact" : "Expand") }
-                                .font(Ink.metaFont(.medium)).foregroundStyle(isFull ? Ink.onHoney : Ink.link).padding(.horizontal, 8).padding(.vertical, 3)
+                            HStack(spacing: 4) { Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 11.5, weight: .semibold)); Text(isFull ? "Compact" : "Expand") }
+                                .font(Ink.metaFont(.medium)).foregroundStyle(isFull ? Ink.onHoney : Ink.link).padding(.horizontal, 9).padding(.vertical, 5)
                                 .background(isFull ? Ink.honey : Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(isFull ? Ink.honey : Ink.line))
                         }.buttonStyle(HandPlain()).handCursor().fixedSize().help(isFull ? "Return to compact popup" : "Expand preview")
                     }
-                    if a.taskId > 0 { Button { s.open(task: a.taskId); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)) }.font(Ink.metaFont(.medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
+                    if a.taskId > 0 {
+                        Button {
+                            hud.expandedReview = false
+                            s.requestOpenTaskOverlay(a.taskId)
+                            (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow()
+                        } label: {
+                            HStack(spacing: 4) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 11.5, weight: .semibold)) }
+                                .font(Ink.metaFont(.medium)).foregroundStyle(Ink.link).padding(.horizontal, 9).padding(.vertical, 5)
+                                .background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+                        }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive")
+                    }
                 } }
+            }
+            if !purposeText.isEmpty {
+                Text(purposeText).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
             }
             if let preview {
                 VStack(alignment: .leading, spacing: 0) {
@@ -212,8 +247,8 @@ struct ApprovalStack: View {
                 HStack(spacing: 8) {
                     Text("\(safeIdx + 1) of \(items.count) approvals").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                     Spacer(minLength: 4)
-                    Button { index = (safeIdx - 1 + items.count) % items.count } label: { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Previous approval")
-                    Button { index = (safeIdx + 1) % items.count } label: { Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Next approval")
+                    Button { index = (safeIdx - 1 + items.count) % items.count } label: { Image(systemName: "chevron.left").font(.system(size: 13.5, weight: .semibold)).frame(width: 30, height: 30).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Previous approval")
+                    Button { index = (safeIdx + 1) % items.count } label: { Image(systemName: "chevron.right").font(.system(size: 13.5, weight: .semibold)).frame(width: 30, height: 30).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Next approval")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
@@ -548,7 +583,7 @@ final class AppUpdateIndicator {
             }
         }
         observers.append(DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main
+            forName: Notification.Name("app.hive.mac.quitForReplace"), object: nil, queue: .main
         ) { [weak self] note in
             if let sender = note.object as? String, sender == "\(ProcessInfo.processInfo.processIdentifier)" { return }
             Task { @MainActor in

@@ -418,11 +418,11 @@ struct LightboxItem: Equatable {
                 if let onComment {
                     Rectangle().fill(Ink.line).frame(width: 1, height: 14).padding(.horizontal, 4)
                     Button(action: onComment) {
-                        Text("Comment").font(Ink.metaFont(.medium))
+                        Text("Quote").font(Ink.metaFont(.medium))
                             .foregroundStyle(Ink.honey)
                             .padding(.horizontal, 9).frame(height: 26)
                             .contentShape(RoundedRectangle(cornerRadius: 6))
-                    }.buttonStyle(HandPlain()).handCursor().help("Comment on this image")
+                    }.buttonStyle(HandPlain()).handCursor().help("Quote this image")
                 }
             }
             .padding(.horizontal, 6).frame(height: 36)

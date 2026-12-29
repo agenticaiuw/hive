@@ -432,9 +432,9 @@ struct ProjectBrowserPanel: View {
                     .font(Ink.metaFont)
                     .foregroundStyle(Ink.text)
                     .onSubmit { openURL(urlDraft) }
-                    .padding(.horizontal, 8).frame(height: 26)
-                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                    .padding(.horizontal, 9).frame(height: 30)
+                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                 if browser.isLoading { Spinner() }
                 Button {
                     let target = ProjectBrowserController.normalizedURLString(urlDraft.isEmpty ? browser.currentURL : urlDraft)
@@ -442,32 +442,32 @@ struct ProjectBrowserPanel: View {
                     saveLink(url: target, title: browser.pageTitle)
                 } label: {
                     Image(systemName: currentIsSaved ? "bookmark.fill" : "bookmark")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(currentIsSaved ? Ink.honey : Ink.muted)
-                        .frame(width: 26, height: 26)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        .frame(width: 30, height: 30)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help("Bookmark link to project")
                 Button {
                     browser.pickMode.toggle()
                 } label: {
                     Image(systemName: "scope")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(browser.pickMode ? Ink.honey : Ink.muted)
-                        .frame(width: 26, height: 26)
-                        .background(browser.pickMode ? Ink.honeyBg : Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(browser.pickMode ? Ink.honey.opacity(0.5) : Ink.line))
+                        .frame(width: 30, height: 30)
+                        .background(browser.pickMode ? Ink.honeyBg : Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(browser.pickMode ? Ink.honey.opacity(0.5) : Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help(browser.pickMode ? "Cancel element picker" : "Pick element into composer")
                 Button {
                     let target = ProjectBrowserController.normalizedURLString(browser.currentURL.isEmpty ? urlDraft : browser.currentURL)
                     if let u = URL(string: target) { NSWorkspace.shared.open(u) }
                 } label: {
                     Image(systemName: "arrow.up.right.square")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(browser.currentURL.isEmpty ? Ink.faint.opacity(0.45) : Ink.muted)
-                        .frame(width: 26, height: 26)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        .frame(width: 30, height: 30)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().disabled(browser.currentURL.isEmpty).help("Open in default browser")
             }
             if browser.pickMode || !browser.consoleErrors.isEmpty {
@@ -560,11 +560,11 @@ struct ProjectBrowserPanel: View {
     private func navIcon(_ icon: String, help: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(disabled ? Ink.faint.opacity(0.45) : Ink.muted)
-                .frame(width: 24, height: 26)
-                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                .frame(width: 30, height: 30)
+                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
         }.buttonStyle(HandPlain()).handCursor().disabled(disabled).help(help)
     }
 

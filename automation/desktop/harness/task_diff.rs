@@ -1,4 +1,4 @@
-//! Auto-capture exact unified git diffs per task on `end_tasks(done=true)` (#4738).
+//! Auto-capture exact unified git diffs per task on `end_tasks(done=true)`.
 use super::canonical_folder;
 use std::collections::HashSet;
 use std::path::Path;
@@ -114,12 +114,29 @@ fn truncate_diff(mut diff: String) -> String {
 }
 
 /// Captures exact unified git diffs for a finished task:
-/// 1. Cited commit SHAs (scoped to mentioned files when present).
+/// 1. Cited commit SHAs (scoped to mentioned files when present; when a cited tip SHA has zero overlap
+///    with mentioned/subagent files, searches recent commits `git log -n 25` instead of stamping an unrelated commit).
 /// 2. Uncommitted dirty files explicitly mentioned in `outcome` (exact repo-relative path or unique basename),
 ///    strictly excluding unrelated parent/sibling `touched_files`.
-/// 3. Fallback to `touched_files` intersected with `git diff --name-only HEAD` when `outcome` mentions zero dirty files.
+/// 3. Fallback to `touched_files` intersected with `git diff --name-only HEAD` when `outcome` mentions zero dirty files
+///    (and when `hints` is empty or `touched_files` belongs to a task-bound subagent).
 /// 4. Small single-task fallback to all dirty files ONLY when `hints` & `touched_files` are both empty and the dirty set is small; otherwise omit rather than misattributing.
-pub fn capture_task_diff(folder: &str, _task_id: i64, outcome: &str, touched_files: &[String]) -> String {
+#[cfg(test)]
+pub fn capture_task_diff(folder: &str, task_id: i64, outcome: &str, touched_files: &[String]) -> String {
+    capture_task_diff_scoped(folder, task_id, outcome, touched_files, false)
+}
+
+fn append_commit_diff(top: &str, sha: &str, files: &[String], out: &mut String) {
+    if files.is_empty() || out.len() >= MAX_DIFF_BYTES { return; }
+    let mut args = vec!["show", "--format=", "--unified=3", sha, "--"];
+    args.extend(files.iter().map(String::as_str));
+    if let Some(d) = git_out(top, &args).filter(|d| !d.trim().is_empty()) {
+        if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+        out.push_str(&d);
+    }
+}
+
+pub fn capture_task_diff_scoped(folder: &str, _task_id: i64, outcome: &str, touched_files: &[String], touched_from_subagent: bool) -> String {
     if folder.trim().is_empty() || !Path::new(folder).is_dir() { return String::new(); }
     let Some(top_raw) = git_out(folder, &["rev-parse", "--show-toplevel"]) else { return String::new() };
     let top = canonical_folder(top_raw.trim());
@@ -131,19 +148,40 @@ pub fn capture_task_diff(folder: &str, _task_id: i64, outcome: &str, touched_fil
             if verified.len() >= 3 { break; }
         }
     }
+    let mut seen_hist_files = HashSet::new();
     for sha in &verified {
         let Some(names) = git_out(&top, &["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", sha]) else { continue };
         let non_lock: Vec<String> = names.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect();
         if non_lock.is_empty() { continue; }
         let matched = resolve_mentioned_files(&non_lock, &hints, &top, folder);
-        let chosen = if !matched.is_empty() { matched } else if non_lock.len() <= 12 { non_lock } else { continue };
-        let mut args = vec!["show", "--format=", "--unified=3", sha.as_str(), "--"];
-        args.extend(chosen.iter().map(String::as_str));
-        if let Some(d) = git_out(&top, &args).filter(|d| !d.trim().is_empty()) {
-            if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
-            out.push_str(&d);
-            if out.len() >= MAX_DIFF_BYTES { break; }
+        let sub_matched = if matched.is_empty() && hints.is_empty() && touched_from_subagent && !touched_files.is_empty() {
+            resolve_mentioned_files(&non_lock, touched_files, &top, folder)
+        } else { Vec::new() };
+        if !matched.is_empty() {
+            append_commit_diff(&top, sha, &matched, &mut out);
+            for f in matched { seen_hist_files.insert(f); }
+        } else if !sub_matched.is_empty() {
+            append_commit_diff(&top, sha, &sub_matched, &mut out);
+            for f in sub_matched { seen_hist_files.insert(f); }
+        } else if !hints.is_empty() || (touched_from_subagent && !touched_files.is_empty()) {
+            // Never stamp an unrelated tip/deploy commit across tasks when file hints or subagent touched files didn't match it.
+            let targets: &[String] = if !hints.is_empty() { &hints } else { touched_files };
+            if let Some(log) = git_out(&top, &["log", "-n", "25", "--format=%H", sha.as_str()]) {
+                for anc in log.lines().map(str::trim).filter(|c| !c.is_empty() && *c != sha.as_str()) {
+                    let Some(anames) = git_out(&top, &["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", anc]) else { continue };
+                    let a_non_lock: Vec<String> = anames.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect();
+                    let a_hit: Vec<String> = resolve_mentioned_files(&a_non_lock, targets, &top, folder).into_iter().filter(|f| !seen_hist_files.contains(f)).collect();
+                    if !a_hit.is_empty() {
+                        append_commit_diff(&top, anc, &a_hit, &mut out);
+                        for f in a_hit { seen_hist_files.insert(f); }
+                        if out.len() >= MAX_DIFF_BYTES { break; }
+                    }
+                }
+            }
+        } else if non_lock.len() <= 12 {
+            append_commit_diff(&top, sha, &non_lock, &mut out);
         }
+        if out.len() >= MAX_DIFF_BYTES { break; }
     }
     if out.trim().is_empty() {
         let dirty_files: Vec<String> = git_out(&top, &["diff", "--name-only", "HEAD"])
@@ -159,7 +197,7 @@ pub fn capture_task_diff(folder: &str, _task_id: i64, outcome: &str, touched_fil
             }
             let (chosen, require_small) = if !mentioned_dirty.is_empty() {
                 (mentioned_dirty, false)
-            } else if !touched_dirty.is_empty() {
+            } else if !touched_dirty.is_empty() && (hints.is_empty() || touched_from_subagent) {
                 (touched_dirty, false)
             } else if touched_files.is_empty() && hints.is_empty() && dirty_files.len() <= FALLBACK_MAX_DIRTY_FILES {
                 (dirty_files, true)
@@ -184,7 +222,8 @@ mod tests {
     use serde_json::{json, Value};
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        let o = Command::new("git").arg("-C").arg(dir).args(args)
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z").env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z").output().unwrap();
         assert!(o.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
@@ -259,6 +298,41 @@ mod tests {
         let omitted = capture_task_diff(&dir.to_string_lossy(), 4809, "Verified runtime metrics.", &[]);
         assert_eq!(omitted, "", "large multi-task dirty tree must be omitted when neither outcome nor session touched files identify scope");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cited_tip_sha_never_stamps_unrelated_commit_and_uses_subagent_touched_history() {
+        let dir = std::env::temp_dir().join(format!("hive-tdiff-tip-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        git(&dir, &["init", "-q"]); git(&dir, &["config", "user.email", "t@t"]); git(&dir, &["config", "user.name", "t"]);
+        std::fs::write(dir.join("src/feature.rs"), "pub fn feat() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.join("src/tests.rs"), "pub fn t() -> i32 { 1 }\n").unwrap();
+        git(&dir, &["add", "."]); git(&dir, &["commit", "-qm", "init"]);
+        // Commit 1: actual feature work in src/feature.rs.
+        std::fs::write(dir.join("src/feature.rs"), "pub fn feat() -> i32 { 77 }\n").unwrap();
+        git(&dir, &["add", "src/feature.rs"]); git(&dir, &["commit", "-qm", "feature work"]);
+        // Commit 2 (tip/deploy commit): unrelated 1-line flake fix in src/tests.rs.
+        std::fs::write(dir.join("src/tests.rs"), "pub fn t() -> i32 { 2 }\n").unwrap();
+        git(&dir, &["add", "src/tests.rs"]); git(&dir, &["commit", "-qm", "flake fix"]);
+        let tip = git(&dir, &["rev-parse", "--short=7", "HEAD"]);
+        // 1. Outcome cites tip SHA alongside file hint src/feature.rs -> must pull earlier feature commit, NOT tests.rs!
+        let d_hint = capture_task_diff(&dir.to_string_lossy(), 101, &format!("Shipped `src/feature.rs` fix; deployed at {tip}."), &[]);
+        assert!(d_hint.contains("src/feature.rs") && d_hint.contains("+pub fn feat() -> i32 { 77 }") && !d_hint.contains("src/tests.rs"), "must find earlier commit matching hints and never stamp tip tests.rs: {d_hint}");
+        // 2. Outcome cites tip SHA with NO hints, but subagent bound to tid=102 touched src/feature.rs -> must pull src/feature.rs, NOT tests.rs!
+        let st = dir.join("hook-state.json");
+        super::super::hook_state::remember_subagent_task(&st, "lead-s", &["sub-102"], 102, "Feature worker");
+        super::super::hook_state::record_touched(&st, "sub-102", &[(dir.join("src/feature.rs").to_string_lossy().into(), 1)]);
+        super::super::hook_state::record_touched(&st, "lead-s", &[(dir.join("src/tests.rs").to_string_lossy().into(), 1)]);
+        let (sub_files, from_sub) = super::super::hook_state::touched_files_for_task(&st, "lead-s", 102);
+        assert!(from_sub && sub_files.iter().any(|f| f.ends_with("src/feature.rs")));
+        let d_sub = capture_task_diff_scoped(&dir.to_string_lossy(), 102, &format!("Deployed at {tip}."), &sub_files, from_sub);
+        assert!(d_sub.contains("src/feature.rs") && d_sub.contains("+pub fn feat() -> i32 { 77 }") && !d_sub.contains("src/tests.rs"), "must scope to subagent touched history: {d_sub}");
+        // 3. Uncommitted unrelated parent file must NOT attach when outcome mentions a non-dirty file hint and no subagent matched!
+        std::fs::write(dir.join("src/tests.rs"), "pub fn t() -> i32 { 3 }\n").unwrap();
+        let d_unrelated = capture_task_diff_scoped(&dir.to_string_lossy(), 103, "Reviewed `src/nonexistent_other.rs`.", &[dir.join("src/tests.rs").to_string_lossy().into()], false);
+        assert_eq!(d_unrelated, "", "unrelated parent dirty file must not attach when hints didn't match: {d_unrelated}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

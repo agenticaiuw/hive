@@ -52,7 +52,6 @@
               "deny_regex": { "type": "string" },
               "added_regexes": { "type": "array", "items": { "type": "string" } },
               "added_literals": { "type": "array", "items": { "type": "string" } },
-              "ban_yellow_hex": { "type": "boolean" },
               "max_file_loc": { "type": "integer", "minimum": 50 },
               "warn_file_loc": { "type": "integer", "minimum": 50 },
               "ban_suppressions": { "type": "array", "items": { "type": "string" } },

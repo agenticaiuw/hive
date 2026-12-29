@@ -440,7 +440,7 @@ extension IdeStore {
     }
 }
 
-// @synthesis: Flat borderless task-centric prompt timeline on Ink.bg with clickable image/diff/followup support and zero Lead prose replies (#4822).
+// @synthesis: Flat borderless task-centric prompt timeline on Ink.bg with clickable image/diff/followup support and zero Lead prose replies.
 struct PromptTimelineView: View {
     @ObservedObject var s: IdeStore; @ObservedObject private var tl = PromptTimelineStore.shared
     let projectSlug: String; let taskId: Int?; let projectLabel: String; let sortedSubs: [SubagentItem]

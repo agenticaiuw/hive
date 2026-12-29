@@ -4,7 +4,7 @@ import { parseFileLineTarget } from './trace-craft.js';
 
 export const RP_TABS_KEY_PREFIX = 'hive.v5.rightPanelTabs.';
 export const RP_VALID_KINDS = ['empty', 'files', 'file', 'changes', 'subagents', 'subagent', 'browser', 'terminal'];
-const ico = (b, sz = 13, sw = 1.9) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
+const ico = (b, sz = 15, sw = 2) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const PLUS_IC = ico('<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>');
 
 export const defaultRpTabs = () => [{ id: 'empty:1', kind: 'empty', title: 'New Tab', fullTitle: 'New Tab', closable: true }];
@@ -439,7 +439,7 @@ export function createOutboxController({ storage, api, tick, optimisticPromptsBy
   return { outbox, list: sk => outbox.list(sk), flush, enqueuePrompt, discard, onMatched, decorate };
 }
 
-/** Per-project cursor pagination for older completed tasks (#4813). */
+/** Per-project cursor pagination for older completed tasks. */
 export function createOlderDoneController({ api, onRender } = {}) {
   const tasksByProject = new Map(), loading = new Set(), hasMoreByProject = new Map(), nextBeforeByProject = new Map(), nextBeforeIdByProject = new Map(), totalByProject = new Map(), byId = new Map();
   let mergedSrc = null, mergedVal = null, rev = 0, mergedRev = -1;

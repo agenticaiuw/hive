@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Deterministic zero-dep PNG pixel & layout verifier for UI mockups and diagrams (R599, R600, R601, R445).
+// Deterministic zero-dep PNG pixel & layout verifier for UI mockups and diagrams.
 // Usage: node product-design/verify/mockup-verify.mjs [--verify-changed] <image.png ...>
 import fs from 'node:fs';
 import path from 'node:path';
@@ -119,10 +119,10 @@ export function verifyMockupPngBuffer(buf, label = 'mockup.png') {
   const meanLum = sumLum / Math.max(1, totalPx);
   const brightRatio = brightPx / Math.max(1, totalPx);
   if (meanLum > 0.25 || brightRatio > 0.40) {
-    failures.push(`${label}: R599/R445 light-mode or bright poster background (meanLum=${meanLum.toFixed(3)}, brightRatio=${(brightRatio * 100).toFixed(1)}%)`);
+    failures.push(`${label}: light-mode or bright poster background (meanLum=${meanLum.toFixed(3)}, brightRatio=${(brightRatio * 100).toFixed(1)}%)`);
   }
 
-  // R599: Catch 4-in-1 / 2x2 comparison posters (simultaneous center horizontal + vertical gutter cross).
+  // Catch 4-in-1 / 2x2 comparison posters (simultaneous center horizontal + vertical gutter cross).
   const yLo = Math.floor(height * 0.42), yHi = Math.ceil(height * 0.58);
   const xLo = Math.floor(width * 0.42), xHi = Math.ceil(width * 0.58);
   const hUniform = [];
@@ -130,10 +130,10 @@ export function verifyMockupPngBuffer(buf, label = 'mockup.png') {
   const vUniform = [];
   for (let x = xLo; x < xHi; x++) vUniform.push(colUniformity(rgba, width, height, x, Math.floor(height * 0.04), Math.ceil(height * 0.96)) >= 0.94);
   if (longestContiguousRun(hUniform, Math.max(4, Math.floor(height * 0.015))) && longestContiguousRun(vUniform, Math.max(4, Math.floor(width * 0.015)))) {
-    failures.push(`${label}: R599 multi-panel / 4-in-1 grid gutter detected across center horizontal & vertical bands`);
+    failures.push(`${label}: multi-panel / 4-in-1 grid gutter detected across center horizontal & vertical bands`);
   }
 
-  // R600: Catch slide-title / poster banners above an inset framed card (centered header over symmetric 24%+ outer margins + blank divider band).
+  // Catch slide-title / poster banners above an inset framed card (centered header over symmetric 24%+ outer margins + blank divider band).
   const topEnd = Math.floor(height * 0.14);
   const marginX = Math.max(8, Math.floor(width * 0.24));
   let headerRows = 0, bandRows = 0;
@@ -152,7 +152,7 @@ export function verifyMockupPngBuffer(buf, label = 'mockup.png') {
   const belowL = colUniformity(rgba, width, height, lx, Math.floor(height * 0.25), Math.floor(height * 0.90));
   const belowR = colUniformity(rgba, width, height, rx, Math.floor(height * 0.25), Math.floor(height * 0.90));
   if (headerRows >= 4 && bandRows >= Math.max(4, Math.floor(height * 0.015)) && sameOuterEdges && belowL >= 0.95 && belowR >= 0.95) {
-    failures.push(`${label}: R600 presentation slide-header banner detected above inset framed UI`);
+    failures.push(`${label}: presentation slide-header banner detected above inset framed UI`);
   }
 
   return { ok: failures.length === 0, width, height, meanLum: +meanLum.toFixed(4), brightRatio: +brightRatio.toFixed(4), failures };

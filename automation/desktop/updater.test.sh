@@ -109,7 +109,7 @@ assert not (not pv or not dv or pv <= dv or (ps and ds and ps == ds))
 PY
 ok "package.sh stale pending-update pruning logic verified"
 
-# 3. Swift behavioral unit tests covering all 3 guarantees (R680)
+# 3. Swift behavioral unit tests covering all 3 guarantees
 SWIFT_TEST="$TMP/updater_behavior_test.swift"
 {
   echo 'import Foundation'

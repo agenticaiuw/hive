@@ -674,6 +674,27 @@ struct CalmRailV5RootView: View {
             openTask(tid)
         }
         .onChange(of: s.agentNavSeq) { _, _ in navigateToAgent(taskId: s.agentNavTaskId) }
+        .onChange(of: s.openTaskOverlaySeq) { _, _ in
+            let tid = s.openTaskOverlayId
+            guard tid > 0 else { return }
+            showSettingsModal = false
+            if s.page != .chat { s.page = .chat }
+            let target = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil)
+            if let t = target {
+                let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
+                if CalmRailModel.isNamedProject(sl) {
+                    if route != .project(sl) {
+                        route = .project(sl)
+                        agentTaskFilter = CalmRailModel.savedTaskFilter(for: "proj:\(sl.lowercased())")
+                    }
+                } else if !t.isOwnerTask, route != .agent(t.groupKey, tid) {
+                    route = .agent(t.groupKey, tid)
+                    agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(t.groupKey)")
+                }
+            }
+            openTask(tid)
+            if target == nil { s.refreshChat() }
+        }
         .onChange(of: s.archivedProjectSeq) { _, _ in
             let archived = s.lastArchivedProjectSlug
             if !archived.isEmpty, activeProjectSlug?.caseInsensitiveCompare(archived) == .orderedSame {
@@ -962,8 +983,8 @@ struct CalmRailV5RootView: View {
         }.buttonStyle(HandPlain()).handCursor().help(helpText ?? title)
     }
 
-    func zeroSubtitleRow(dot: Color? = nil, statusIcon: TaskStatusGlyph? = nil, title: String, right: String, exception: Bool = false, alert: Bool = false, selected: Bool = false, dimmed: Bool = false, tap: @escaping () -> Void) -> some View {
-        CalmRailZeroSubtitleRow(dot: dot, statusIcon: statusIcon, title: title, right: right, exception: exception, alert: alert, selected: selected, dimmed: dimmed, tap: tap)
+    func zeroSubtitleRow(dot: Color? = nil, isRunning: Bool = false, title: String, right: String, exception: Bool = false, alert: Bool = false, selected: Bool = false, dimmed: Bool = false, tap: @escaping () -> Void) -> some View {
+        CalmRailZeroSubtitleRow(dot: dot, isRunning: isRunning, title: title, right: right, exception: exception, alert: alert, selected: selected, dimmed: dimmed, tap: tap)
     }
 
     func centeredCanvas<C: View>(@ViewBuilder _ content: () -> C) -> some View {
@@ -1081,6 +1102,7 @@ private struct CalmRailShortcutsModifier: ViewModifier {
     func body(content: Content) -> some View {
         let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.canQuick = canQuickOpen; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer; box.onPanel = onToggleRightPanel; box.onQuickOpen = onQuickOpenFile }()
         content.onAppear {
+            QuoteFloatingPanel.shared.installKeyMonitor()
             guard monitor == nil else { return }; let b = box
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
                 let m = ev.modifierFlags.intersection([.command, .option, .control, .shift]), ch = ev.charactersIgnoringModifiers?.lowercased() ?? ""
@@ -1103,7 +1125,7 @@ private struct CalmRailShortcutsModifier: ViewModifier {
 
 private struct CalmRailZeroSubtitleRow: View {
     var dot: Color? = nil
-    var statusIcon: TaskStatusGlyph? = nil
+    var isRunning: Bool = false
     let title: String
     let right: String
     var exception: Bool = false
@@ -1114,12 +1136,11 @@ private struct CalmRailZeroSubtitleRow: View {
     @State private var hovering = false
 
     var body: some View {
-        let isRunningText = !exception && statusIcon == .running
+        let isRunningText = !exception && isRunning
         let bg: Color = selected ? Ink.on.opacity(0.65) : (hovering ? Ink.card : Color.clear)
         Button(action: tap) {
             HStack(spacing: 10) {
-                if let statusIcon { TaskStatusIcon(statusIcon) }
-                else if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
+                if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
                 Text(title)
                     .font(Ink.bodyFont(.medium))
                     .foregroundStyle(selected ? Ink.honey : (dimmed ? Ink.muted : Ink.text))

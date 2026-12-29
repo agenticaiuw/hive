@@ -331,7 +331,7 @@ mod tests {
             "meta_classes": [{"id": 11, "slug": "state-machine", "title": "State Machine", "root_invariant": "Never reset reviewed_at to zero"}],
             "guards": [
                 {"id": 5, "bug_class_id": 42, "meta_class_id": 11, "title": "No reviewed_at reset", "engine": "regex", "scope": "global", "path_glob": "**/*.rs", "tool_glob": "*", "pattern": r"reviewed_at\s*=\s*(0|NULL)", "fix_hint": "Keep reviewed_at monotonic", "severity": "block", "stage": "blocking", "enabled": 1, "precision_ema": 1.0},
-                {"id": 6, "bug_class_id": 43, "meta_class_id": 11, "title": "Colab OOM download", "engine": "cmd_guard", "scope": "global", "path_glob": "", "tool_glob": "*", "pattern": r"colab.*download.*\.pt", "fix_hint": "Stream checkpoint via Drive instead of base64", "severity": "block", "stage": "blocking", "enabled": 1, "precision_ema": 1.0}
+                {"id": 6, "bug_class_id": 43, "meta_class_id": 11, "title": "GPU OOM download", "engine": "cmd_guard", "scope": "global", "path_glob": "", "tool_glob": "*", "pattern": r"gpu-cli.*download.*\.pt", "fix_hint": "Stream checkpoint via object storage instead of base64", "severity": "block", "stage": "blocking", "enabled": 1, "precision_ema": 1.0}
             ],
             "jit_alerts": [{"id": 44, "title": "Task status alert", "invariant": "Check upstream state transitions", "promotion_stage": "prose", "upstream_source": "src/tasks.rs"}],
             "project_lineage": []
@@ -366,10 +366,10 @@ mod tests {
 
         let blocked_cmd = super::super::hook::handle_with_seen(&json!({
             "hook_event_name":"PreToolUse","session_id":"s-imm","cwd":&dir_s,
-            "tool_name":"Bash","tool_input":{"command":"colab download model.pt"}
+            "tool_name":"Bash","tool_input":{"command":"gpu-cli download model.pt"}
         }), "claude", "PreToolUse", &hive, Some(&seen)).unwrap();
         assert_eq!(blocked_cmd["decision"], "block");
-        assert!(blocked_cmd["reason"].as_str().unwrap().contains("Colab OOM download"));
+        assert!(blocked_cmd["reason"].as_str().unwrap().contains("GPU OOM download"));
 
         // 3. PostToolUse catches violation in modified file
         std::fs::write(dir.join("src/tasks.rs"), "pub fn bad() { let q = \"reviewed_at = NULL\"; }\n").unwrap();

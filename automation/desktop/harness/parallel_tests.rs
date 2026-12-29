@@ -97,3 +97,52 @@ fn prompt_hook_eliminates_boilerplate_and_cuts_steady_state_tokens_by_over_74_pe
     assert!(changed.contains("#502") && !changed.contains("Hive defaults:"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stop_hook_executes_file_globbed_check_cmd_for_dirty_and_touched_files() {
+    let (seen, st, dir) = tmp("stop-glob");
+    let repo = dir.join("repo"); std::fs::create_dir_all(repo.join("src")).unwrap();
+    let repo_s = repo.to_string_lossy().to_string();
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").args(["-C", &repo_s]).args(a).status().unwrap().success());
+    git(&["init", "-q"]); git(&["config", "user.email", "t@t"]); git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("src/app.css"), "body { color: #fff; }\n").unwrap();
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    git(&["add", "."]); git(&["commit", "-qm", "init"]);
+
+    let rules = json!([
+        {"id": 31, "text": "CSS check", "scope": "", "when_json": "{\"path_glob\":\"**/*.{css,swift}\"}", "check_cmd": "exit 1"}
+    ]);
+    let open_tasks = std::cell::RefCell::new(json!([]));
+    let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+        if m == "GET" && p.starts_with("/api/rules?") { return Ok(rules.clone()); }
+        if m == "GET" && p.starts_with("/api/tasks?") { return Ok(open_tasks.borrow().clone()); }
+        Ok(json!({"messages": [], "tasks": []}))
+    };
+    let stop = |sid: &str| json!({"hook_event_name":"Stop","session_id":sid,"cwd":&repo_s});
+
+    // 1. Clean repo (only non-matching .rs dirty) -> **/*.{css,swift} check_cmd does NOT run.
+    std::fs::write(repo.join("src/main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+    assert!(handle_with_seen(&stop("s-clean-rs"), "claude", "Stop", &hive, Some(&seen)).is_none());
+
+    // 2. Dirty .css file in git diff HEAD -> **/*.{css,swift} check_cmd MUST execute and block Stop!
+    std::fs::write(repo.join("src/app.css"), "body { color: #000; }\n").unwrap();
+    let blk_css = handle_with_seen(&stop("s-dirty-css"), "claude", "Stop", &hive, Some(&seen)).unwrap();
+    assert_eq!(blk_css["decision"], "block");
+    assert!(blk_css["reason"].as_str().unwrap().contains("R31"), "got: {blk_css}");
+
+    // 3. Even with open tasks + attempt > 2, edited session NEVER skips Stop check_cmd!
+    *open_tasks.borrow_mut() = json!([{"id": 44, "status": "working", "title": "Fix styles"}]);
+    hook_state::set_flag(&st, "s-esc", "edited");
+    assert!(handle_with_seen(&stop("s-esc"), "claude", "Stop", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Unfinished Hive Tasks"));
+    assert!(handle_with_seen(&stop("s-esc"), "claude", "Stop", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("SECOND STOP ATTEMPT"));
+    let third = handle_with_seen(&stop("s-esc"), "claude", "Stop", &hive, Some(&seen)).unwrap();
+    assert!(third["decision"] == "block" && third["reason"].as_str().unwrap().contains("R31"), "attempt > 2 on edited session must still run Stop check_cmd: {third}");
+
+    // 4. Touched .swift file recorded in hook_state triggers **/*.{css,swift} even after git clean.
+    git(&["checkout", "--", "src/app.css", "src/main.rs"]);
+    *open_tasks.borrow_mut() = json!([]);
+    hook_state::record_touched(&st, "s-touched-swift", &[(repo.join("src/View.swift").to_string_lossy().into_owned(), 2)]);
+    let blk_swift = handle_with_seen(&stop("s-touched-swift"), "claude", "Stop", &hive, Some(&seen)).unwrap();
+    assert!(blk_swift["decision"] == "block" && blk_swift["reason"].as_str().unwrap().contains("R31"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

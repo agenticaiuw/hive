@@ -414,7 +414,7 @@ if [ "$do_notarize" = "1" ]; then
   else
     cur_bundle_hash=$(bundle_sign_hash "$new")
     prev_bundle_hash=$(cat "$notary_stamp" 2>/dev/null || true)
-    # R572: Only reuse notarization when the exact signed bundle (HiveIDE, hive, hive-server, Safari.appex, Info.plist) matches an already-notarized & stapled bundle.
+    # Only reuse notarization when the exact signed bundle (HiveIDE, hive, hive-server, Safari.appex, Info.plist) matches an already-notarized & stapled bundle.
     if [ "$fast_mode" = "1" ] && [ -n "$cur_bundle_hash" ] && [ "$cur_bundle_hash" = "$prev_bundle_hash" ] \
       && [ -d "$out" ] && xcrun stapler validate "$out" >/dev/null 2>&1 && spctl -a -t exec -vv "$out" >/dev/null 2>&1; then
       rm -rf "$new" && ditto --noqtn "$out" "$new"

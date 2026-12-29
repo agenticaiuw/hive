@@ -111,16 +111,16 @@ export function renderAlwaysOnDetailHtml({ alwaysOn = [], alwaysOnId = 'orchestr
 const ico = (b, sz = 14, sw = 1.7) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const CHEV = ico('<polyline points="9 18 15 12 9 6"/>', 14, 1.8);
 const RP_IC = {
-  close: ico('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', 14, 1.8),
-  expand: ico('<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>', 13, 1.8),
-  collapse: ico('<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>', 13, 1.8),
-  back: ico('<polyline points="15 18 9 12 15 6"/>', 14, 1.8),
-  fwd: ico('<polyline points="9 18 15 12 9 6"/>', 14, 1.8),
-  reload: ico('<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>', 13, 1.8),
-  bookmark: ico('<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>', 13, 1.8),
-  crosshair: ico('<circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>', 14, 1.8),
-  ext: ico('<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>', 13, 1.8),
-  search: ico('<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>', 13, 1.8),
+  close: ico('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', 16, 1.85),
+  expand: ico('<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>', 15, 1.8),
+  collapse: ico('<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>', 15, 1.8),
+  back: ico('<polyline points="15 18 9 12 15 6"/>', 16, 1.85),
+  fwd: ico('<polyline points="9 18 15 12 9 6"/>', 16, 1.85),
+  reload: ico('<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>', 15, 1.8),
+  bookmark: ico('<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>', 15, 1.8),
+  crosshair: ico('<circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>', 16, 1.8),
+  ext: ico('<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>', 15, 1.8),
+  search: ico('<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>', 15, 1.8),
   alert: ico('<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>', 12, 1.8),
   file: ico('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>', 14, 1.6),
   folder: ico('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>', 14, 1.6),
@@ -448,7 +448,7 @@ function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts =
       const baseDir = cleanPath.startsWith('/') && !cleanPath.startsWith('/api/files/') && cleanPath.includes('/') ? (cleanPath.slice(0, cleanPath.lastIndexOf('/')) || '/') : '';
       if (data.kind === 'markdown') return (mode === 'raw' || fq || targetLine) ? renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd) : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd)}</div>`;
       if (data.kind === 'code' || data.kind === 'text') return renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd);
-      if (data.kind === 'image' && data.raw_url) return `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
+      if (data.kind === 'image' && data.raw_url) return `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;gap:6px;padding:0;border:0;background:transparent;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;border-radius:10px;border:1px solid var(--line)"><span>${esc(name)}</span></button></div>`;
       if (data.kind === 'video' && data.raw_url) return `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="auto" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
       if (data.kind === 'audio' && data.raw_url) return `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="auto" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
       if (data.kind === 'pdf') return `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
@@ -982,13 +982,13 @@ export function createRightPanelController({
 }
 
 const CHEV_DOWN = ico('<polyline points="6 9 12 15 18 9"/>', 13, 1.8);
-const BACK_ARROW = ico('<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>', 14, 1.8);
+const BACK_ARROW = ico('<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>', 16, 1.85);
 const IC = {
-  home: ico('<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/>'),
-  addons: ico('<path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>'),
-  panel: ico('<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>', 14, 1.7),
-  gear: ico('<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1 7 17m10-10 2.1-2.1"/>'),
-  send: ico('<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>', 14, 1.9),
+  home: ico('<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/>', 15, 1.7),
+  addons: ico('<path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>', 15, 1.7),
+  panel: ico('<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>', 16, 1.75),
+  gear: ico('<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1 7 17m10-10 2.1-2.1"/>', 15, 1.7),
+  send: ico('<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>', 15, 1.9),
   cloud: ico('<path d="M17.5 19H9a5 5 0 1 1 .9-9.9A6 6 0 0 1 21 11a4.5 4.5 0 0 1-3.5 8z"/>', 12, 1.8),
   laptop: ico('<rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/>', 12, 1.8),
 };
@@ -1045,13 +1045,13 @@ export function renderCalmRailShellHtml({
   const reqProjSlug = canonicalProjectSlug(ui.projectSlug, regProjs), hasOverlay = Number(ui.overlayTaskId || 0) > 0;
   let leadInfo = null;
   const resolvedAgent = ui.route === 'agent'
-    ? (allAgents.find(a => a.key === ui.agentKey) || (ui.agentRepId ? allAgents.find(a => a.tasks.some(x => +x.id === +ui.agentRepId)) : null) || (isNamedProject(reqProjSlug) ? (leadInfo = deriveProjectLead(reqProjSlug, state, agentSubagents), leadInfo.leadAgent) : null))
+    ? (allAgents.find(a => a.key === ui.agentKey) || (ui.agentRepId ? allAgents.find(a => a.tasks.some(x => +x.id === +ui.agentRepId)) : null) || (isNamedProject(reqProjSlug) ? (leadInfo = deriveProjectLead(reqProjSlug, state, agentSubagents, { preferredAgentKey: ui.agentKey }), leadInfo.leadAgent) : null))
     : (ui.route === 'task' && ui.taskId ? (() => { const curT = tasks.find(x => +x.id === +ui.taskId); return curT ? allAgents.find(a => a.key === sessionGroupKey(curT)) || null : null; })() : null);
   const activeProjSlug = resolvedAgent ? resolvedAgent.projectSlug : reqProjSlug, activeAgentKey = resolvedAgent?.key || ui.agentKey || '';
 
   const pBtn = p => {
     const actCnt = Number(p.working || 0), sm = sidebarRowMeta({ waiting: Number(p.waiting || 0), unreadDone: Number(p.unreadDone || 0) });
-    const pLead = isNamedProject(p.slug) ? deriveProjectLead(p.slug, state).leadAgent : null;
+    const pLead = isNamedProject(p.slug) ? deriveProjectLead(p.slug, state, [], { preferredAgentKey: activeProjSlug === p.slug ? activeAgentKey : '' }).leadAgent : null;
     const pRt = sessionRuntimeStatus(isNamedProject(p.slug) ? (pLead?.rep || null) : p.rep, (isNamedProject(p.slug) ? (pLead?.tasks || []) : (p.tasks || [])).filter(t => t.assignee !== 'owner'), { vmConnected, defaultNodes: p.defaultNodes });
     const tipParts = [pRt.location || '', p.unreadDone > 0 ? `${p.unreadDone} unread` : '', actCnt > 0 ? `${actCnt} running` : ''].filter(Boolean);
     const locIco = `<span class="v5-rail-loc" aria-hidden="true">${pRt.isCloud ? IC.cloud : IC.laptop}</span>`;
@@ -1080,14 +1080,14 @@ export function renderCalmRailShellHtml({
     if (t.status === 'open' || t.status === 'queued' || t.status === 'working') { const d = formatTaskDurationCompact(t, now, ctx); return d ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(d)}</span>` : '<span class="v5-meta">Queued</span>'; }
     return (t.status === 'idle' && !isTaskDone(t)) ? '<span class="v5-meta">Paused</span>' : `<span class="v5-meta">${esc(agoShort(now, t.updated))}</span>`;
   };
-  const taskRowHtml = (t, { ctx = null, leadHtml = '', threadBtnHtml = '', isChild = false } = {}) => {
+  const taskRowHtml = (t, { ctx = null, threadBtnHtml = '', isChild = false } = {}) => {
     const isDoneRow = isTaskDone(t), isUnread = isTaskUnreadDone(t), isRead = isDoneRow && !isUnread;
     const readBtn = isDoneRow ? `<button type="button" class="v5-row-read-btn" data-v5-toggle-read="${t.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="${isUnread ? 'Mark as read' : 'Mark as unread'}" aria-label="${isUnread ? 'Mark task as read' : 'Mark task as unread'}">${isUnread ? 'Mark read' : 'Mark unread'}</button>` : '';
     const moreBtn = isDoneRow ? `<button type="button" class="v5-row-more-btn" data-v5-task-menu="${t.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="More actions" aria-label="Task actions">•••</button>` : '';
     const cls = `v5-srow${isRead ? ' is-read' : ''}${isChild ? ' v5-thread-child' : ''}`;
     const title = t.title || t.session_title || 'Task';
     const endHtml = `${threadBtnHtml}<span class="v5-row-rest-meta">${taskRightMeta(t, ctx)}</span>${isDoneRow ? `<span class="v5-row-hover-acts">${readBtn}${moreBtn}</span>` : ''}`;
-    return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}">${leadHtml || taskStatusIconHtml(t, ctx)}<span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-row-end">${endHtml}</span></div>`;
+    return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}"><span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-row-end">${endHtml}</span></div>`;
   };
   const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, mentions = sessMentions, draft = sessDraft, associatedTask = null, scopeKey = '', choicesChip = null, dockClean = true } = {}) => {
     const ph = choicesChip?.label ? 'Add an optional note or question…' : (associatedTask ? 'Follow up on this task…' : 'Message this agent…');
@@ -1095,7 +1095,8 @@ export function renderCalmRailShellHtml({
     return `<div class="v5-composer-dock${dockClean ? ' v5-dock-clean' : ''}"${active ? '' : ' aria-hidden="true"'}><div class="v5-composer-dock-in">${formHtml}</div></div>`;
   };
   const renderTaskDetailBody = (t, { aprHtml, outHtml, errRecHtml }) => {
-    if (!t) return '<div class="v5-pad"><span class="v5-muted">Task not found.</span></div>';
+    if (!t && !aprHtml && !outHtml) return '<div class="v5-pad"><span class="v5-muted">Task not found.</span></div>';
+    if (!t) return `${aprHtml}${outHtml}`;
     let rendered = outHtml;
     if (t.status === 'needs' && !(hasStructuredReviewFields(t.clarify) || outHtml.includes('id="structured-review"')) && !(aprHtml || t.has_pending_approval) && isNeedsError(t) && !rendered.includes('switchTaskProvider') && !rendered.includes('data-v5-task-resume')) {
       rendered += `<section class="v5-card v5-pad" style="margin-top:12px" aria-label="Recovery actions">${errRecHtml || `<div class="v5-acts" style="margin-top:10px"><button type="button" class="v5-pbtn" data-primary="1" data-v5-task-resume="${t.id}">Resume task</button></div>`}</section>`;
@@ -1124,7 +1125,7 @@ export function renderCalmRailShellHtml({
       const attrs = it.subAgentKey
         ? `data-v5-open-sub-task="${it.subTaskId}" data-v5-open-sub-agent="${esc(it.subAgentKey)}" data-v5-open-sub-id="${esc(it.subId)}"`
         : (it.tid ? `data-v5-task="${it.tid}"` : `data-v5-apr="${esc(it.id)}"`);
-      return v5Row(it.title, `<span class="v5-exc${it.alert ? ' alert' : ''}">${esc(it.meta)}</span>`, attrs, esc, 'v5-srow', `<span class="v5-dot${it.alert ? ' alert' : ' cobalt'}"></span>`);
+      return v5Row(it.title, `<span class="v5-exc${it.alert ? ' alert' : ''}">${esc(it.meta)}</span>`, attrs, esc, 'v5-srow');
     }).join('');
     const waitSecHtml = waitFeed.length ? `<section><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Waiting on you</h2><span class="v5-meta v5-accent">${waitFeed.length}</span></div><div class="v5-flat-list">${waitRows}</div></section>` : '';
     const reviewT = tasks.filter(t => t && isTaskUnreadDone(t) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner').sort((a, b) => (+(b.updated || b.at || 0) - +(a.updated || a.at || 0)) || (+b.id - +a.id));
@@ -1132,7 +1133,7 @@ export function renderCalmRailShellHtml({
     const reviewRows = visReview.map(t => {
       const sl = canonicalProjectSlug(t.project, regProjs), pm = regProjs.find(p => String(p?.slug || '').toLowerCase() === sl.toLowerCase()) || projects.find(p => p.slug === sl);
       const meta = [projectDisplayLabel(sl, pm), agoShort(now, t.updated || t.at)].filter(Boolean).join(', ');
-      return v5Row(t.title || t.session_title || 'Task', `<span class="v5-meta">${esc(meta)}</span>`, `data-v5-task="${t.id}"`, esc, 'v5-srow', taskStatusIconHtml(t));
+      return v5Row(t.title || t.session_title || 'Task', `<span class="v5-meta">${esc(meta)}</span>`, `data-v5-task="${t.id}"`, esc, 'v5-srow');
     }).join('');
     const moreRevBtn = reviewT.length > reviewCap ? `<button type="button" class="v5-flat-row v5-flat-more" data-v5-more-review="1">${showAllRev ? 'Show fewer' : `Show all ${reviewT.length}`}</button>` : '';
     const reviewSecHtml = reviewT.length ? `<section${waitFeed.length ? ' style="margin-top:24px"' : ''}><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Ready to review</h2><div class="v5-acts">${reviewT.length >= 2 ? '<button type="button" class="v5-ghost-link" data-v5-mark-all-read="all">Mark all read</button>' : ''}<span class="v5-meta v5-good">${reviewT.length}</span></div></div><div class="v5-flat-list">${reviewRows}${moreRevBtn}</div></section>` : '';
@@ -1149,11 +1150,11 @@ export function renderCalmRailShellHtml({
     const shownOwnerTasks = (flt === 'not_started' || flt === 'done') ? ownerTasks.filter(t => matchesTaskFilter(t, flt, pCtx) && (!q || `${t.title || ''} ${t.outcome || ''} ${t.id}`.toLowerCase().includes(q))) : [], shownTaskCount = shownAgents.reduce((n, a) => n + filterVisibleSessionTasks(a.tasks).length, 0);
     const summary = shownAgents.length ? `${shownAgents.length} ${shownAgents.length === 1 ? 'agent' : 'agents'}, ${shownTaskCount} ${shownTaskCount === 1 ? 'task' : 'tasks'}` : 'No agents';
     const agentMeta = a => a.waiting > 0 ? `<span class="v5-exc${a.hasError ? ' alert' : ''}">${esc(a.hasError ? 'Attention' : (a.waiting > 1 ? `${a.waiting} waiting` : 'Waiting'))}</span>` : (a.working > 0 ? `<span class="v5-meta">Running, ${a.total} ${a.total === 1 ? 'task' : 'tasks'}</span>` : `<span class="v5-meta">${a.total} ${a.total === 1 ? 'task' : 'tasks'}${agoShort(now, a.latest) ? `, ${esc(agoShort(now, a.latest))}` : ''}</span>`);
-    const agentsSec = (shownAgents.length || shownOwnerTasks.length) ? `<section class="v5-grp"><div class="v5-flat-list">${shownOwnerTasks.map(t => taskRowHtml(t, { ctx: pCtx })).join('')}${shownAgents.map(a => v5Row(a.title, agentMeta(a), `data-v5-agent="${esc(a.key)}" data-v5-agent-task="${a.rep.id}"`, esc, 'v5-srow', agentStatusIconHtml(a))).join('')}</div></section>` : `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(flt))}</span></div>`;
+    const agentsSec = (shownAgents.length || shownOwnerTasks.length) ? `<section class="v5-grp"><div class="v5-flat-list">${shownOwnerTasks.map(t => taskRowHtml(t, { ctx: pCtx })).join('')}${shownAgents.map(a => v5Row(a.title, agentMeta(a), `data-v5-agent="${esc(a.key)}" data-v5-agent-task="${a.rep.id}"`, esc, 'v5-srow')).join('')}</div></section>` : `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(flt))}</span></div>`;
     main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title" title="${esc(p.label)}">${esc(p.label)}</span></div><div class="v5-acts">${pTabs.length ? v5FilterTabs(pTabs, flt, 'data-v5-pfilt', esc, pBuckets.unread) : ''}${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:20px"><div><h1 class="v5-h1">${esc(p.label)}</h1><div class="v5-meta" style="margin-top:4px">${esc(summary)}</div></div><input id="v5-proj-q" class="v5-in" type="search" value="${esc(ui.projQuery || '')}" placeholder="Filter ${esc(p.label)}…" aria-label="Filter project agents"></div>${agentsSec}</div></div>${renderStartComposer({ slug: p.slug || '', label: p.label || 'General' })}</div>`;
   } else if (ui.route === 'agent') {
     const namedSlug = isNamedProject(resolvedAgent?.projectSlug || reqProjSlug) ? (resolvedAgent?.projectSlug || reqProjSlug) : '';
-    if (namedSlug && !leadInfo) leadInfo = deriveProjectLead(namedSlug, state, agentSubagents);
+    if (namedSlug && !leadInfo) leadInfo = deriveProjectLead(namedSlug, state, agentSubagents, { preferredAgentKey: ui.agentKey });
     const agent = (namedSlug && leadInfo?.leadAgent) ? leadInfo.leadAgent : resolvedAgent;
     const projSlug = agent?.projectSlug || namedSlug || '', projMeta = regProjs.find(p => String(p?.slug || '').toLowerCase() === projSlug.toLowerCase()) || projects.find(p => p.slug === projSlug);
     const projLabel = projectDisplayLabel(projSlug, projMeta) || leadInfo?.label || prettySlug(projSlug);
@@ -1178,7 +1179,7 @@ export function renderCalmRailShellHtml({
       const isTransferring = Boolean(Number(ui.transferringTaskId || 0) > 0 && agentTasks.some(x => +x.id === +ui.transferringTaskId)), txStatus = String(ui.transferStatusText || 'Transferring to Cloud…');
       const txBanner = isTransferring ? `<div class="v5-tx-banner" role="status" aria-live="polite"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></div>` : '';
       const taskCtx = taskCtxFor(sortedSubs), visibleAgentTasks = filterVisibleSessionTasks(agentTasks, taskCtx), buckets = countTaskFilterBuckets(visibleAgentTasks, taskCtx);
-      const unreadDoneTasks = visibleAgentTasks.filter(isTaskUnreadDone), unreadDoneCount = Math.max(buckets.unread, Number(agent.unreadDone || 0), namedSlug ? Number(projMeta?.unread_done_count || 0) : 0);
+      const unreadDoneTasks = visibleAgentTasks.filter(isTaskUnreadDone), unreadDoneCount = buckets.unread;
       const filterTabs = buildTaskFilterTabs({ ...buckets, notStarted: buckets.notStarted + ownerTasks.filter(t => isTaskNotStarted(t, taskCtx)).length, done: buckets.done + ownerTasks.filter(isTaskDone).length, prompts: optimisticPrompts.length + (promptTimeline?.prompts?.length || (visibleAgentTasks.length > 0 ? 1 : 0)) }), atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
       const filteredTasks = ((atf === 'not_started' || atf === 'done') ? [...ownerTasks, ...visibleAgentTasks] : visibleAgentTasks).filter(t => matchesTaskFilter(t, atf, taskCtx)), orderedTasks = atf === 'done' ? sortDoneTasks(filteredTasks) : filteredTasks;
       const threadGroups = groupFollowUpThreads(orderedTasks, { allTasks: tasks, subagents: sortedSubs, projects: regProjs, expandedSet: expandedThreads, collapsedSet: collapsedThreads, defaultExpandAll: atf === 'not_started' || atf === 'in_progress' }), visGroups = threadGroups.slice(0, taskLimit);
@@ -1189,7 +1190,7 @@ export function renderCalmRailShellHtml({
       const renderGroupHtml = g => {
         if (!g.children.length) return taskRowHtml(g.parent, { ctx: taskCtx });
         const n = g.children.length, tBtn = `<button type="button" class="v5-thread-btn" data-v5-thread-toggle="${g.rootKey}" aria-expanded="${g.expanded}" title="${g.expanded ? 'Collapse follow-ups' : 'Expand follow-ups'}"><span>${n} ${n === 1 ? 'follow-up' : 'follow-ups'}</span>${g.expanded ? CHEV_DOWN : CHEV}</button>`;
-        return `<div class="v5-thread-grp" data-v5-thread="${g.rootKey}">${taskRowHtml(g.parent, { ctx: taskCtx, leadHtml: statusIconHtml(g.rolledStatusKind), threadBtnHtml: tBtn })}${g.expanded ? `<div class="v5-thread-kids">${g.children.map(c => taskRowHtml(c, { ctx: taskCtx, isChild: true })).join('')}</div>` : ''}</div>`;
+        return `<div class="v5-thread-grp" data-v5-thread="${g.rootKey}">${taskRowHtml(g.parent, { ctx: taskCtx, threadBtnHtml: tBtn })}${g.expanded ? `<div class="v5-thread-kids">${g.children.map(c => taskRowHtml(c, { ctx: taskCtx, isChild: true })).join('')}</div>` : ''}</div>`;
       };
       const mainListHtml = atf === 'prompts'
         ? `${subWaitRowHtml ? `<div class="v5-flat-list" style="margin-bottom:14px">${subWaitRowHtml}</div>` : ''}${renderPromptTimelineHtml({ timeline: promptTimeline, tasks: visibleAgentTasks, allTasks: tasks, subagents: sortedSubs, projects: regProjs, fallbackLogs: sessionLogsRows, optimisticPrompts, projectSlug: projSlug, expandedTraces, expandedSteps, expandedReplies, traceCache, loading: promptTimelineLoading, loadingOlder: promptTimelineLoadingOlder, now, renderMd, esc })}`

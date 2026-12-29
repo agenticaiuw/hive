@@ -264,16 +264,16 @@ private struct UnreadNavStepper: View {
     private func btn(_ prev: Bool) -> some View {
         let on = (prev ? nav.prevId : nav.nextId) != nil, tip = prev ? nav.prevTip : nav.nextTip
         return Button { onStep(prev ? -1 : 1) } label: {
-            Image(systemName: prev ? "chevron.left" : "chevron.right").font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(on ? Ink.muted : Ink.faint.opacity(0.38)).frame(width: 24, height: 24).contentShape(Rectangle())
+            Image(systemName: prev ? "chevron.left" : "chevron.right").font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(on ? Ink.muted : Ink.faint.opacity(0.38)).frame(width: 32, height: 32).contentShape(Rectangle())
         }.buttonStyle(HandPlain()).disabled(!on).handCursor().help(tip).accessibilityLabel(tip)
     }
     var body: some View {
         HStack(spacing: 6) {
             if !nav.curProjLabel.isEmpty { Text(nav.curProjLabel).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.tail).frame(maxWidth: 110, alignment: .trailing) }
             if nav.total > 0 { Text("\(nav.position) / \(nav.total)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
-            HStack(spacing: 0) { btn(true); Rectangle().fill(Ink.line).frame(width: 1, height: 24); btn(false) }
-                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line)).clipShape(RoundedRectangle(cornerRadius: 6))
+            HStack(spacing: 0) { btn(true); Rectangle().fill(Ink.line).frame(width: 1, height: 32); btn(false) }
+                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line)).clipShape(RoundedRectangle(cornerRadius: 7))
         }
     }
 }
@@ -336,12 +336,12 @@ struct TaskDetailOverlayCard: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button(action: onClose) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.left").font(.system(size: 11, weight: .semibold))
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.left").font(.system(size: 13, weight: .semibold))
                         Text(backLabel).font(Ink.metaFont(.medium)).lineLimit(1).truncationMode(.tail)
                     }
                     .foregroundStyle(Ink.muted)
-                    .frame(maxWidth: 240, alignment: .leading)
+                    .frame(maxWidth: 240, minHeight: 32, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(HandPlain()).handCursor()
@@ -349,11 +349,11 @@ struct TaskDetailOverlayCard: View {
                 Spacer(minLength: 8)
                 UnreadNavStepper(nav: unreadNav, onStep: onStepUnread)
                 Button { s.rightPanelOpen.toggle() } label: {
-                    Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium))
+                    Image(systemName: "sidebar.right").font(.system(size: 14, weight: .medium))
                         .foregroundStyle(s.rightPanelOpen ? Ink.text : Ink.muted)
-                        .frame(width: 28, height: 28)
-                        .background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        .frame(width: 32, height: 32)
+                        .background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
             }
             .padding(.horizontal, 24).frame(height: 48)
@@ -421,10 +421,8 @@ struct CalmRailTaskRowView: View {
 
         HStack(spacing: 10) {
             Button(action: onOpen) {
-                HStack(spacing: 10) {
-                    TaskStatusIcon(glyph)
-                    Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(dimmed ? Ink.muted : Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxWidth: .infinity, minHeight: rowH, alignment: .leading).contentShape(Rectangle())
+                Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(dimmed ? Ink.muted : Ink.text).lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: rowH, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
             if followUpCount > 0, let onToggleThread {
                 Button(action: onToggleThread) {
@@ -456,7 +454,7 @@ struct CalmRailTaskRowView: View {
                             Button(action: onToggleRead) { Text(isUnread ? "Mark read" : "Mark unread").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 6).frame(height: 24).contentShape(Rectangle()) }
                                 .buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark as read" : "Mark as unread")
                         }
-                        Button { actionsOpen.toggle() } label: { Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).foregroundStyle(actionsOpen ? Ink.text : Ink.muted).frame(width: 24, height: 24).contentShape(Rectangle()) }
+                        Button { actionsOpen.toggle() } label: { Image(systemName: "ellipsis").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(actionsOpen ? Ink.text : Ink.muted).frame(width: 30, height: 30).contentShape(Rectangle()) }
                         .buttonStyle(HandPlain()).handCursor().help("More actions")
                         .popover(isPresented: $actionsOpen, arrowEdge: .bottom) {
                             VStack(alignment: .leading, spacing: 3) {

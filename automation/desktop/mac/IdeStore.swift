@@ -92,6 +92,13 @@ final class IdeStore: ObservableObject {
         agentNavTaskId = tid
         agentNavSeq += 1
     }
+    @Published var openTaskOverlaySeq = 0
+    @Published var openTaskOverlayId = 0
+    func requestOpenTaskOverlay(_ id: Int) {
+        guard id > 0 else { return }
+        openTaskOverlayId = id
+        openTaskOverlaySeq &+= 1
+    }
     @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
     @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
     @Published var selectedClarifyOption: ClarifyOption? = nil; @Published var answeredClarifyKey: String? = nil
@@ -1435,7 +1442,7 @@ extension IdeStore {
         }
         return (p as NSString).abbreviatingWithTildeInPath
     }
-    // Group subfolder rules cleanly under their top-level repo folder pill (e.g. ~/agenticaiuw/hub -> ~/agenticaiuw).
+    // Group subfolder rules cleanly under their top-level repo folder pill (e.g. ~/projects/app -> ~/projects).
     static func rootScope(_ scope: String) -> String {
         guard scope.hasPrefix("folder:") else { return scope }
         let p = String(scope.dropFirst(7))

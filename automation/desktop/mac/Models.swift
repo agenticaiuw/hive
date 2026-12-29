@@ -403,13 +403,14 @@ struct ApprovalItem: Identifiable, Equatable {
     let id: String; let taskId: Int; let agentId: Int; let tool, action, summary, targetApp, targetUrl, status: String
     let taskTitle: String, detail: String?, previewHtml: String; let canAlwaysAllow: Bool
     let directExec: Bool; let directExecSilent: Bool
-    init(id: String, taskId: Int, agentId: Int = 0, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, previewHtml: String = "", canAlwaysAllow: Bool? = nil, directExec: Bool = false, directExecSilent: Bool = false) {
+    let project, folder, agentName, purpose: String
+    init(id: String, taskId: Int, agentId: Int = 0, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, previewHtml: String = "", canAlwaysAllow: Bool? = nil, directExec: Bool = false, directExecSilent: Bool = false, project: String = "", folder: String = "", agentName: String = "", purpose: String = "") {
         self.id = id; self.taskId = taskId; self.agentId = agentId; self.tool = tool; self.action = action; self.summary = summary
         self.targetApp = targetApp; self.targetUrl = targetUrl; self.status = status; self.taskTitle = taskTitle; self.detail = detail
         self.previewHtml = previewHtml
         self.canAlwaysAllow = canAlwaysAllow ?? !Self.askFirstActions.contains(action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        self.directExec = directExec
-        self.directExecSilent = directExecSilent
+        self.directExec = directExec; self.directExecSilent = directExecSilent
+        self.project = project; self.folder = folder; self.agentName = agentName; self.purpose = purpose
     }
     var rescue: Bool { tool == "human_rescue" }
     func primaryActionLabel(hasEdits: Bool) -> String {
@@ -650,6 +651,29 @@ struct ApprovalItem: Identifiable, Equatable {
             if !site.isEmpty { return low.contains("publish") ? "Publish on \(site)" : "Send on \(site)" }
         }
         return text.isEmpty ? "Approve action" : text
+    }
+    var contextProjectLabel: String {
+        let p = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty { return p }
+        let f = folder.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/")
+        let base = f.split(separator: "/").last.map(String.init) ?? ""
+        if !base.isEmpty { return base }
+        return targetApp.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var contextSubjectLabel: String {
+        let raw = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = raw.isEmpty ? agentName.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+        guard !candidate.isEmpty else { return "" }
+        if candidate.caseInsensitiveCompare(contextProjectLabel) == .orderedSame || candidate.caseInsensitiveCompare(cleanSummary) == .orderedSame { return "" }
+        return candidate
+    }
+    var cleanPurpose: String {
+        let p = purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else { return "" }
+        if p.caseInsensitiveCompare(cleanSummary) == .orderedSame { return "" }
+        let tt = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tt.isEmpty && p.caseInsensitiveCompare(tt) == .orderedSame { return "" }
+        return p
     }
     var contextLabel: String {
         let site = Self.friendlyHost(targetUrl)

@@ -157,7 +157,7 @@ extension CalmRailV5RootView {
                         ForEach(Array(shown.enumerated()), id: \.element.id) { idx, ag in
                             if idx > 0 { Hair() }
                             let rm = CalmRailModel.agentRowRightMeta(for: ag, now: s.now)
-                            zeroSubtitleRow(statusIcon: CalmRailModel.agentStatusGlyph(for: ag), title: ag.title, right: rm.text, exception: rm.isException, alert: rm.isAlert) {
+                            zeroSubtitleRow(isRunning: CalmRailModel.agentStatusGlyph(for: ag) == .running, title: ag.title, right: rm.text, exception: rm.isException, alert: rm.isAlert) {
                                 openAgent(sessionKey: ag.id, focusTaskId: ag.representative.id)
                             }
                         }
@@ -184,10 +184,10 @@ extension CalmRailV5RootView {
 
     func rightPanelToggleButton(ownerWaiting: Int = 0, activeSubs: Int = 0) -> some View {
         Button { s.rightPanelOpen.toggle() } label: {
-            Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium)).foregroundStyle(s.rightPanelOpen ? Ink.text : Ink.muted)
-                .frame(width: 28, height: 28).background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                .overlay(alignment: .topTrailing) { if ownerWaiting > 0 { Circle().fill(Ink.honey).frame(width: 6, height: 6).offset(x: -4, y: 4) } }
+            Image(systemName: "sidebar.right").font(.system(size: 14, weight: .medium)).foregroundStyle(s.rightPanelOpen ? Ink.text : Ink.muted)
+                .frame(width: 32, height: 32).background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
+                .overlay(alignment: .topTrailing) { if ownerWaiting > 0 { Circle().fill(Ink.honey).frame(width: 6, height: 6).offset(x: -5, y: 5) } }
         }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
     }
 
@@ -210,7 +210,19 @@ extension CalmRailV5RootView {
         }()
         let dnT = olderDoneExtra.isEmpty ? baseDnT : (baseDnT + olderDoneExtra)
         let unT = dnT.filter { !$0.isOwnerTask && CalmRailModel.isTaskUnreadDone($0) }
-        let unreadCnt = max(unT.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
+        let unreadCnt: Int = {
+            guard isNamedProjectLead, let p = projItem else { return unT.count }
+            let visIds = Set(dnT.map(\.id)), pl = CalmRailModel.projectLookup(for: s.projects), canon = CalmRailModel.canonicalProjectSlug(slug, lookup: pl)
+            let hidden = s.allTasks.filter { $0.status == "done" && !$0.isOwnerTask && !$0.isSubagentTask && !visIds.contains($0.id) && CalmRailModel.canonicalProjectSlug($0.project, lookup: pl) == canon }
+            return CalmRailModel.alignedProjectUnreadDoneCount(
+                visibleDone: dnT.filter { !$0.isOwnerTask }.count,
+                visibleUnread: unT.count,
+                hiddenSiblingDone: hidden.count,
+                hiddenSiblingUnread: hidden.filter { CalmRailModel.isTaskUnreadDone($0) }.count,
+                serverDoneCount: p.doneCount,
+                serverUnreadDoneCount: p.unreadDoneCount
+            )
+        }()
         let doneKey = slug.lowercased(), loadedDoneCount = dnT.filter { !$0.isOwnerTask }.count
         let serverTotalDone = max(projItem?.doneCount ?? 0, s.olderDoneTotalByProject[doneKey] ?? 0)
         let serverHasMore = s.olderDoneHasMore[doneKey], isLoadingOlderDone = s.loadingOlderDone.contains(doneKey)

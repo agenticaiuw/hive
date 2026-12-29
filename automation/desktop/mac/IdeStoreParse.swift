@@ -157,7 +157,8 @@ extension IdeStore {
                 return ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
                                     summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
                                     taskTitle: text(r, "task_title"), detail: r["detail"] as? String, previewHtml: text(r, "preview_html"), canAlwaysAllow: canAlways,
-                                    directExec: flag(r, "direct_exec"), directExecSilent: flag(r, "direct_exec_silent"))
+                                    directExec: flag(r, "direct_exec"), directExecSilent: flag(r, "direct_exec_silent"),
+                                    project: text(r, "project"), folder: text(r, "folder"), agentName: text(r, "agent_name"), purpose: text(r, "purpose"))
             }.filter { $0.status == "pending" }
         }
         let approvalPolicies: [ApprovalPolicyItem]? = (v["approval_policies"] as? [[String: Any]]).map { $0.map(ApprovalPolicyItem.init) }

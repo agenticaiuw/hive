@@ -103,7 +103,7 @@ private final class QuickBarEventTapRunner: @unchecked Sendable {
             res.ok = true; sem.signal()
             CFRunLoopRun()
         }
-        thread.name = "com.agenticaiuw.hive.eventtap"
+        thread.name = "app.hive.mac.eventtap"
         thread.qualityOfService = .userInteractive
         thread.start()
         _ = sem.wait(timeout: .now() + 1.0)
@@ -217,7 +217,7 @@ final class QuickBar: ObservableObject {
     private func attachGlobal() {
         guard !tapRunner.isEnabled, globalMon == nil else { return }
         let started = tapRunner.start(
-            onFnTap: { DispatchQueue.main.async { VoiceEngine.shared.toggle(.superwhisper) } },
+            onFnTap: { DispatchQueue.main.async { VoiceEngine.shared.toggle(.dictate) } },
             onFnShift: { DispatchQueue.main.async { QuickBar.shared.toggle() } },
             onEscape: { ts in
                 final class SwallowBox: @unchecked Sendable { var value = false }
@@ -271,7 +271,7 @@ final class QuickBar: ObservableObject {
             else if fn && flags.contains(.function) { fnDown = Date() }
             else {
                 // Bare fn tap always toggles/stops dictation and NEVER hides QuickBar.
-                if fn, let start = fnDown, Date().timeIntervalSince(start) < 1.2 { VoiceEngine.shared.toggle(.superwhisper); fnDown = nil; return true }
+                if fn, let start = fnDown, Date().timeIntervalSince(start) < 1.2 { VoiceEngine.shared.toggle(.dictate); fnDown = nil; return true }
                 fnDown = nil
             }
             return false
@@ -311,7 +311,7 @@ final class QuickBar: ObservableObject {
         let v = VoiceEngine.shared
         switch Self.resolveFnShift(visible: panel?.isVisible == true, quickBarListening: v.target == .quickBar && v.isListening, anyListening: v.isListening) {
         case .finishAndSubmit: v.finishQuickBarAndSubmit(); return
-        case .stopDictation: v.toggle(.superwhisper); return
+        case .stopDictation: v.toggle(.dictate); return
         case .hide: hide(); return
         case .openAndListen: break
         }

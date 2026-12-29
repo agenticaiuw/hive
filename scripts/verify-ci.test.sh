@@ -19,7 +19,7 @@ grep -q 'target_vendor="apple"' "$VERIFY_SH" || fail "verify-ci.sh missing cross
 grep -q 'scripts/verify-ci\.sh' "$PRE_PUSH" || fail ".githooks/pre-push must invoke scripts/verify-ci.sh"
 grep -q 'PUSH_SHA' "$PRE_PUSH" || fail ".githooks/pre-push must verify exact pushed commit snapshot when working tree is dirty"
 grep -q 'core\.bare' "$VERIFY_SH" || fail "verify-ci.sh must guard against core.bare=true corruption"
-grep -q 'git worktree list --porcelain' "$VERIFY_SH" || fail "verify-ci.sh must guard against stray git worktrees"
+! grep -q 'linked git worktrees are forbidden' "$VERIFY_SH" || fail "verify-ci.sh must not hardcode a personal git worktree ban"
 grep -q 'CARGO_TARGET_DIR' "$VERIFY_SH" || fail "verify-ci.sh must isolate CARGO_TARGET_DIR away from live /opt/hive/target"
 grep -q 'STAGE/target' "$PRE_PUSH" || fail ".githooks/pre-push must isolate CARGO_TARGET_DIR away from live /opt/hive/target"
 grep -q 'HIVE_ALLOW_LIVE_TARGET_BUILD' "$ROOT/scripts/cargo-locked.sh" || fail "scripts/cargo-locked.sh must guard against unisolated --release builds into /opt/hive/target"

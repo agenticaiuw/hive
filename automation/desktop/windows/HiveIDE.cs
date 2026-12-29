@@ -80,9 +80,10 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
     }
     private string ContextRulesPreview => ContextRules.Length == 0 ? "" : ContextRules.Split(", ", StringSplitOptions.RemoveEmptyEntries) is var list && list.Length <= 3 ? ContextRules : string.Join(", ", list.Take(3)) + $", +{list.Length - 3}";
 }
-sealed record ApprovalItem(string Id, int Task, string Tool, string Action, string Summary, string TargetApp, string TargetUrl, string Title, string? Detail, bool? CanAlwaysAllowFlag = null, int AgentId = 0) {
+sealed record ApprovalItem(string Id, int Task, string Tool, string Action, string Summary, string TargetApp, string TargetUrl, string Title, string? Detail, bool? CanAlwaysAllowFlag = null, int AgentId = 0, string Project = "", string Folder = "", string AgentName = "", string Purpose = "") {
     public bool Rescue => Tool == "human_rescue";
     public bool CanAlwaysAllow => !Rescue && (CanAlwaysAllowFlag ?? Action is not ("payment_card" or "destructive_shell" or "git_push" or "install_addon" or "publish_addon" or "outbound_message" or "one_way_door" or "rescue"));
+    public string ContextProjectLabel => !string.IsNullOrWhiteSpace(Project) ? Project.Trim() : (!string.IsNullOrWhiteSpace(Folder) ? Path.GetFileName(Folder.Trim().TrimEnd('/', '\\')) : TargetApp.Trim());
 }
 sealed record DataOrigin(int TaskId, string SessionTitle, string Source, string Context, long RecordedAt) {
     public static readonly DataOrigin Empty = new(0, "", "", "", 0);
@@ -519,7 +520,7 @@ public sealed partial class MainWindow : Window {
                 _approvals.Clear();
                 if (obj["approvals"] is JsonArray apr) foreach (var n in apr) if (Str(n, "status") == "pending") {
                     bool? canAlways = n?["can_always_allow"] is JsonValue cv ? (cv.TryGetValue<bool>(out var cb) ? cb : Val(cv) != 0) : null;
-                    _approvals.Add(new(Str(n, "id"), (int)Num(n, "task_id"), Str(n, "tool"), Str(n, "action"), Str(n, "summary"), Str(n, "target_app"), Str(n, "target_url"), Str(n, "task_title"), n?["detail"]?.ToString(), canAlways, (int)Num(n, "agent_id")));
+                    _approvals.Add(new(Str(n, "id"), (int)Num(n, "task_id"), Str(n, "tool"), Str(n, "action"), Str(n, "summary"), Str(n, "target_app"), Str(n, "target_url"), Str(n, "task_title"), n?["detail"]?.ToString(), canAlways, (int)Num(n, "agent_id"), Str(n, "project"), Str(n, "folder"), Str(n, "agent_name"), Str(n, "purpose")));
                 }
                 _nodes.Clear();
                 if (obj["nodes"] is JsonArray ns) foreach (var n in ns) _nodes.Add(new(Str(n, "name"), Str(n, "kind"), Num(n, "seen")));
@@ -1416,7 +1417,7 @@ public sealed partial class MainWindow : Window {
         frame.AppendChild(content);
         return Templates[radius] = new ControlTemplate(typeof(Button)) { VisualTree = frame };
     }
-    // @hive-rule:R165
+    // Pointing-hand cursor for interactive buttons.
     private static Button Hand(Button b) { b.Cursor = b.IsEnabled ? Cursors.Hand : null; b.IsEnabledChanged += (_, _) => b.Cursor = b.IsEnabled ? Cursors.Hand : null; return b; }
     private static Button Plain(object content, Func<Task> tap, Func<bool>? on = null, Thickness? pad = null, double radius = 8) {
         Brush rest() => on?.Invoke() == true ? Sel : Brushes.Transparent;

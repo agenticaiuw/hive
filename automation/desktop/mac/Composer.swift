@@ -499,17 +499,11 @@ final class ChatTextView: NSTextView {
             insert.append(NSAttributedString(string: " ", attributes: baseAttributes))
         }
         insert.append(attachment); insert.append(NSAttributedString(string: " ", attributes: baseAttributes))
-        if shouldChangeText(in: replaceRange, replacementString: nil) {
+        if shouldChangeText(in: replaceRange, replacementString: insert.string) {
             ts.replaceCharacters(in: replaceRange, with: insert); didChangeText(); typingAttributes = baseAttributes
             let nextRange = NSRange(location: loc + insert.length, length: 0)
-            setSelectedRange(nextRange)
-            scrollRangeToVisible(nextRange)
-            if atEnd { scrollToEndOfDocument(nil) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.scrollRangeToVisible(nextRange)
-                if atEnd { self.scrollToEndOfDocument(nil) }
-            }
+            setSelectedRange(nextRange); scrollRangeToVisible(nextRange); if atEnd { scrollToEndOfDocument(nil) }
+            DispatchQueue.main.async { [weak self] in guard let self else { return }; self.scrollRangeToVisible(nextRange); if atEnd { self.scrollToEndOfDocument(nil) } }
         }
     }
     func insertQuote(_ raw: String) {
@@ -715,16 +709,19 @@ struct ChatEditor: NSViewRepresentable {
         } else {
             context.coordinator.reconcileExternalText(text, into: view)
         }
-        if let pq = pendingQuote, context.coordinator.lastQuoteId != pq.id { context.coordinator.lastQuoteId = pq.id; view.insertQuote(pq.text); DispatchQueue.main.async { pendingQuote = nil } }
-        if let pe = pendingElement, context.coordinator.lastElementId != pe.id { context.coordinator.lastElementId = pe.id; view.insertElement(pe.ref); DispatchQueue.main.async { pendingElement = nil } }
+        if let pq = pendingQuote, context.coordinator.lastQuoteId != pq.id {
+            context.coordinator.lastQuoteId = pq.id; let coord = context.coordinator, txt = pq.text
+            DispatchQueue.main.async { view.insertQuote(txt); coord.pushToBinding(view.encodedText); pendingQuote = nil }
+        }
+        if let pe = pendingElement, context.coordinator.lastElementId != pe.id {
+            context.coordinator.lastElementId = pe.id; let coord = context.coordinator, ref = pe.ref
+            DispatchQueue.main.async { view.insertElement(ref); coord.pushToBinding(view.encodedText); pendingElement = nil }
+        }
         let freshAttachments = pendingAttachments.filter { $0.id > context.coordinator.lastAttachId }
         if !freshAttachments.isEmpty {
-            for pa in freshAttachments {
-                context.coordinator.lastAttachId = max(context.coordinator.lastAttachId, pa.id)
-                view.insertAttachmentURL(pa.url, atEnd: true)
-            }
-            let consumedMax = context.coordinator.lastAttachId
-            DispatchQueue.main.async { pendingAttachments.removeAll { $0.id <= consumedMax } }
+            for pa in freshAttachments { context.coordinator.lastAttachId = max(context.coordinator.lastAttachId, pa.id) }
+            let coord = context.coordinator, consumedMax = context.coordinator.lastAttachId
+            DispatchQueue.main.async { for pa in freshAttachments { view.insertAttachmentURL(pa.url, atEnd: true) }; coord.pushToBinding(view.encodedText); pendingAttachments.removeAll { $0.id <= consumedMax } }
         }
         if context.coordinator.lastFocusToken != focusToken { context.coordinator.lastFocusToken = focusToken; DispatchQueue.main.async { view.window?.makeFirstResponder(view) } }
         view.submit = submit; view.queueSubmit = queueSubmit; view.attach = attach; view.attachmentError = attachmentError
@@ -780,11 +777,9 @@ struct ChatEditor: NSViewRepresentable {
             if let m = flushMouseMon { NSEvent.removeMonitor(m); flushMouseMon = nil }
         }
         func markCleared() { cancelPendingSync(); lastSyncedText = "" }
-        private func pushToBinding(_ next: String) {
-            cancelPendingSync()
-            syncingFromTextView = true; defer { syncingFromTextView = false }
-            lastSyncedText = next
-            if parent.text != next { parent.text = next }
+        func pushToBinding(_ next: String) {
+            cancelPendingSync(); syncingFromTextView = true; defer { syncingFromTextView = false }
+            lastSyncedText = next; if parent.text != next { parent.text = next }
         }
         func flushPendingSync() {
             guard pendingLocalText != nil || pendingSyncWork != nil else { return }
@@ -859,7 +854,7 @@ struct ChatEditor: NSViewRepresentable {
     }
 }
 
-/// Full-width stacked clarification card with zero ellipsis truncation (R323); flows naturally inline inside scrollable views or caps height over live HTML canvas.
+/// Full-width stacked clarification card with zero ellipsis truncation; flows naturally inline inside scrollable views or caps height over live HTML canvas.
 struct ComposerDecisionCard: View {
     let task: TaskItem; @Binding var selection: ClarifyOption?; var inline = false; @State private var expanded = false
     private var distinctWhy: String {

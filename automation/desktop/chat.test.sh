@@ -12,7 +12,6 @@ import AppKit; import Combine
 import Foundation
 import SQLite3
 import SwiftUI
-
 @main
 struct ChatTests {
     @MainActor static func main() {
@@ -36,7 +35,7 @@ struct ChatTests {
             ["id": 9, "task_id": 42, "who": "done", "text": "Review complete"],
         ], inTask: true)
         precondition(display.workspaceReplies.map(\.id) == [7, 6, 3])
-        // R315: Logs keep all two-way agent replies intact and only deduplicate exact done echoes of an agent reply.
+        // Logs keep all two-way agent replies intact and only deduplicate exact done echoes of an agent reply.
         precondition(display.executionLog.map(\.id) == [1, 3, 4, 5, 6, 7, 9])
         // Keep every unread reply since the owner's last message visible in chronological order so follow-ups never hide unread text.
         let split = IdeStore.splitWorkspaceReplies(log: display.log, replies: display.workspaceReplies)
@@ -180,10 +179,10 @@ struct ChatTests {
             ["who": "model input", "text": "Worker turn input"],
         ]
         let entries = IdeStore.entries(rows, inTask: true)
-        precondition(entries.count == 3 && !entries.contains { $0.who == "model input" || $0.who == "orchestrator" }, "Session instructions and hive notices stay visible while internal orchestrator and model input turns are hidden (R620)")
+        precondition(entries.count == 3 && !entries.contains { $0.who == "model input" || $0.who == "orchestrator" }, "Session instructions and hive notices stay visible while internal orchestrator and model input turns are hidden")
         precondition(entries[1].who == "hive" && entries[1].text == "Hive status notice", "Hive notices must stay visible without internal orchestrator rows")
         let defaultSourceTask = TaskItem(id: 991, title: "Default", status: "working", project: "", need: "", updated: 1)
-        precondition(defaultSourceTask.sourceLabel == "Hive" && defaultSourceTask.harness == "Hive", "Non-external non-direct tasks must report Hive sourceLabel, never Orchestrator (R620)")
+        precondition(defaultSourceTask.sourceLabel == "Hive" && defaultSourceTask.harness == "Hive", "Non-external non-direct tasks must report Hive sourceLabel, never Orchestrator")
         precondition(display.sourceLabel(999999) == "Hive", "IdeStore.sourceLabel fallback must be Hive, never Orchestrator")
         let orchFiltered = ChatView.visibleRows(from: [ChatEntry(id: 1, who: "owner", text: "Hi"), ChatEntry(id: 2, who: "orchestrator", text: "Internal routing"), ChatEntry(id: 3, who: "hive", text: "Ready")], hasChecklist: false, showRawReplies: true, isWaiting: false)
         precondition(orchFiltered.count == 2 && !orchFiltered.contains { if case .message(let m) = $0 { return m.who == "orchestrator" }; return false }, "ChatView.visibleRows must never expose who == orchestrator")
@@ -358,7 +357,7 @@ struct ChatTests {
         let noisyRule = RuleItem.parse(["id": 79, "text": "Prefer tabs", "scope": "", "exposures": 20, "acks": 0, "enforcement_mode": "active_guidance", "unused_noise": true])
         precondition(noisyRule.unusedNoise && !noisyRule.isGuardrail && noisyRule.exposures == 20, "RuleItem must parse unused_noise flag")
         let opFact = Fact(id: 1, section: "Facts", key: "approval style", value: "ask first", group: "", origin: .empty, category: "operating_style", exposures: 12, acks: 4)
-        let bioFact = Fact(id: 2, section: "Facts", key: "hometown", value: "Madison", group: "", origin: .empty, category: "biography")
+        let bioFact = Fact(id: 2, section: "Facts", key: "hometown", value: "Portland", group: "", origin: .empty, category: "biography")
         let fallbackFact = Fact(id: 4, section: "Facts", key: "misc", value: "tea", group: "", origin: .empty)
         let contactFact = Fact(id: 3, section: "Contacts", key: "Alex", value: "teammate", group: "Club", origin: .empty, category: "people_orgs", exposures: 3, acks: 1)
         precondition(opFact.domain == "operating_style" && opFact.acks == 4 && opFact.exposures == 12, "Fact must honor explicit operational category and utility counters")
@@ -402,7 +401,7 @@ struct ChatTests {
         precondition(first.task?.id == 1077 && first.task?.title == "Older archived session", "Opening an older session outside /api/state must resolve via loadedTask instead of falling back to Agents home")
         let deskBeh = AppDelegate.desktopCollectionBehavior(from: [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace])
         precondition(deskBeh.contains(.managed) && deskBeh.contains(.fullScreenPrimary) && !deskBeh.contains(.fullScreenAuxiliary) && !deskBeh.contains(.canJoinAllSpaces) && !deskBeh.contains(.moveToActiveSpace), "Main Hive window must stay on normal Desktop Spaces, never floating over fullscreen apps")
-        precondition(AppDelegate.targetActivationPolicy(hasVisibleMainWindow: false) == .accessory && AppDelegate.targetActivationPolicy(hasVisibleMainWindow: true) == .regular, "Closing or Cmd+Q to menu bar must switch activationPolicy to .accessory; reopening restores .regular (R440)")
+        precondition(AppDelegate.targetActivationPolicy(hasVisibleMainWindow: false) == .accessory && AppDelegate.targetActivationPolicy(hasVisibleMainWindow: true) == .regular, "Closing or Cmd+Q to menu bar must switch activationPolicy to .accessory; reopening restores .regular")
         precondition(AppDelegate.needsFullScreenExitBeforeHide(styleMask: [.titled, .fullScreen]) && !AppDelegate.needsFullScreenExitBeforeHide(styleMask: [.titled]), "Fullscreen windows must exit native fullscreen before hiding so Mission Control never keeps a stuck black Fullscreen Space")
         precondition(AppDelegate.activationDelay(wasAccessory: true) > 0 && AppDelegate.activationDelay(wasAccessory: false) == 0, "Reopening from .accessory must wait for WindowServer .regular transition before presenting window")
         // Clipboard image paste: screenshots & browser Copy Image attach as PNG, while rich-text/Excel/plain URLs stay text.
@@ -427,11 +426,11 @@ struct ChatTests {
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: 1.0, transcribing: false, armed: false) == .cancel, "Short <3s recording cancels immediately on Esc")
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: 41.0, transcribing: false, armed: false) == .armConfirm, "Long >=3s recording must NOT silently discard on first accidental Esc")
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: 41.0, transcribing: false, armed: true) == .cancel, "Second Esc within confirm window discards recording")
-        precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: false) == .cancel, "Esc must cancel active transcription immediately (#2097)")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: false) == .cancel, "Esc must cancel active transcription immediately")
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: true) == .cancel, "Esc must cancel active transcription regardless of armed flag")
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: 1.0, transcribing: false, armed: false, hasFloatingOverlay: true) == .dismissOverlay, "Floating overlay above active recording must be dismissed first without cancelling voice")
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: false, hasFloatingOverlay: true) == .dismissOverlay, "Floating overlay above active transcription must be dismissed first without cancelling voice")
-        // Silence detection (#2097): reject zero/low-energy/short/single-click clips before launching transcription while preserving soft real speech.
+        // Silence detection: reject zero/low-energy/short/single-click clips before launching transcription while preserving soft real speech.
         precondition(VoiceEngine.isSilentAudio(samples: [Int16](repeating: 0, count: 32_000)), "2s digital silence must be detected as silent")
         precondition(VoiceEngine.isSilentAudio(samples: [Int16](repeating: 140, count: 32_000)), "2s low room-noise floor must be detected as silent")
         precondition(VoiceEngine.isSilentAudio(samples: [Int16](repeating: 6000, count: 4_000)), "Short <0.35s tap must be detected as silent")
@@ -444,8 +443,8 @@ struct ChatTests {
         let shortCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 3.0)
         let longCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 90.0)
         precondition(shortCaps.noPartialSeconds <= 6.0 && shortCaps.maxSeconds <= 12.0 && longCaps.maxSeconds > shortCaps.maxSeconds && longCaps.maxSeconds <= 18.0, "Short/long clips must cap timeouts safely well below 30s")
-        precondition(VoiceEngine.overallTranscriptionBudget(durationSeconds: 3.0) <= 10.0 && VoiceEngine.overallTranscriptionBudget(durationSeconds: 90.0) <= 18.0, "Overall shared transcription budget must never allow a 30s hang (#4419)")
-        // #4419 stationary elevated room/fan noise floor (~0.024 RMS, zero syllabic modulation) must fast-reject as silent, while modulated speech over noise passes:
+        precondition(VoiceEngine.overallTranscriptionBudget(durationSeconds: 3.0) <= 10.0 && VoiceEngine.overallTranscriptionBudget(durationSeconds: 90.0) <= 18.0, "Overall shared transcription budget must never allow a 30s hang")
+        // stationary elevated room/fan noise floor (~0.024 RMS, zero syllabic modulation) must fast-reject as silent, while modulated speech over noise passes:
         var fanNoise = [Int16](repeating: 0, count: 32_000)
         var lcg: UInt64 = 0x9E3779B97F4A7C15
         for i in 0..<fanNoise.count {
@@ -455,15 +454,15 @@ struct ChatTests {
             let u2 = Double((lcg >> 32) & 0xFFFF) / 65535.0 - 0.5
             fanNoise[i] = Int16((u1 + u2) * 1900.0)
         }
-        precondition(VoiceEngine.isSilentAudio(samples: fanNoise), "Steady elevated room/fan noise without speech modulation must be detected as silent (#4419)")
+        precondition(VoiceEngine.isSilentAudio(samples: fanNoise), "Steady elevated room/fan noise without speech modulation must be detected as silent")
         var speechOverNoise = fanNoise
         for i in 6_000..<14_000 {
             let env = 0.55 + 0.45 * sin(Double(i) * 0.0025)
             let v = Int32(speechOverNoise[i]) + Int32(sin(Double(i) * 0.14) * 3200.0 * env)
             speechOverNoise[i] = Int16(max(-32000, min(32000, v)))
         }
-        precondition(!VoiceEngine.isSilentAudio(samples: speechOverNoise), "Speech modulated above room noise floor must never be rejected as silent (#4419)")
-        // WAV file silence detection + Esc state transitions (.transcribing -> .idle) + overlay priority above active voice (#2097, #4419, #4420):
+        precondition(!VoiceEngine.isSilentAudio(samples: speechOverNoise), "Speech modulated above room noise floor must never be rejected as silent")
+        // WAV file silence detection + Esc state transitions (.transcribing -> .idle) + overlay priority above active voice:
         func writeTestWav(_ samples: [Int16], to url: URL) {
             var b = Data("RIFF".utf8)
             var riff = UInt32(36 + samples.count * 2).littleEndian; b.append(Data(bytes: &riff, count: 4))
@@ -488,7 +487,7 @@ struct ChatTests {
         writeTestWav(shortSpeechSamples, to: speechShortWav)
         precondition(VoiceEngine.isSilentAudio(wavURL: silentWav) && VoiceEngine.isSilentAudio(wavURL: emptyWav) && !VoiceEngine.hasSpeechEnergy(wavURL: silentWav), "Silent and empty WAV files must short-circuit before transcription")
         let ve = VoiceEngine(loadHistory: false)
-        // #4419: silent & empty WAVs must fast-exit in <50ms without calling STT backend or sticking in .transcribing:
+        // silent & empty WAVs must fast-exit in <50ms without calling STT backend or sticking in .transcribing:
         final class BackendCalls: @unchecked Sendable { let lock = NSLock(); var n = 0; func bump() { lock.withLock { n += 1 } }; var count: Int { lock.withLock { n } } }
         let backendCalls = BackendCalls()
         var silentDone = false, silentMs = 0.0, emptyMs = 0.0
@@ -504,7 +503,7 @@ struct ChatTests {
         let silentWaitLimit = Date().addingTimeInterval(0.5)
         while !silentDone && Date() < silentWaitLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
         precondition(silentDone && backendCalls.count == 0 && ve.phase == .idle && ve.target == nil && silentMs < 250.0 && emptyMs < 250.0, "Silent/empty WAV must fast-exit <250ms to .idle without invoking STT (silent=\(silentMs)ms empty=\(emptyMs)ms)")
-        // #4419: whitespace-only STT output and stalled backend timeout must both reset cleanly to .idle:
+        // whitespace-only STT output and stalled backend timeout must both reset cleanly to .idle:
         var wsDone = false
         Task {
             await ve.transcribeFileForControl(speechShortWav, destination: .composer) { _, _ in ("   \n\t  ", false) }
@@ -516,7 +515,7 @@ struct ChatTests {
         var stallFinished = false
         let tStall0 = ProcessInfo.processInfo.systemUptime
         Task {
-            await ve.transcribeFileForControl(speechShortWav, destination: .superwhisper, maxBudgetOverride: 0.08) { _, _ in
+            await ve.transcribeFileForControl(speechShortWav, destination: .dictate, maxBudgetOverride: 0.08) { _, _ in
                 try? await Task.sleep(for: .seconds(5.0))
                 return ("never", false)
             }
@@ -524,8 +523,8 @@ struct ChatTests {
         }
         let stallLimit = Date().addingTimeInterval(0.8)
         while !stallFinished && Date() < stallLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-        precondition(stallFinished && (ProcessInfo.processInfo.systemUptime - tStall0) < 0.6 && ve.phase == .idle && ve.target == nil, "Bounded watchdog timeout must preemptively abort stalled STT backend and reset cleanly to .idle (#4419)")
-        // #4420: Esc during live async .transcribing across surfaces cancels in-flight task, bumps sessionGeneration, drops late callbacks, and resets to .idle:
+        precondition(stallFinished && (ProcessInfo.processInfo.systemUptime - tStall0) < 0.6 && ve.phase == .idle && ve.target == nil, "Bounded watchdog timeout must preemptively abort stalled STT backend and reset cleanly to .idle")
+        // Esc during live async .transcribing across surfaces cancels in-flight task, bumps sessionGeneration, drops late callbacks, and resets to .idle:
         writeTestWav(shortSpeechSamples, to: speechShortWav)
         QuickBar.shared.text = ""
         let genBefore = ve.sessionGeneration
@@ -541,29 +540,29 @@ struct ChatTests {
         while ve.phase != .transcribing && Date() < waitTranscribing { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         precondition(ve.phase == .transcribing && ve.isTranscribing && ve.target == .quickBar, "VoiceEngine must enter .transcribing before Esc press")
         let genDuringTranscribing = ve.sessionGeneration
-        precondition(genDuringTranscribing > genBefore && ve.handleEscape(eventTimestamp: 4242.0), "Esc during .transcribing must immediately cancel and consume key event (#4420)")
-        precondition(ve.phase == .idle && ve.target == nil && !ve.isActive && ve.sessionGeneration > genDuringTranscribing, "Esc during .transcribing must immediately bump sessionGeneration and reset to .idle (#4420)")
+        precondition(genDuringTranscribing > genBefore && ve.handleEscape(eventTimestamp: 4242.0), "Esc during .transcribing must immediately cancel and consume key event")
+        precondition(ve.phase == .idle && ve.target == nil && !ve.isActive && ve.sessionGeneration > genDuringTranscribing, "Esc during .transcribing must immediately bump sessionGeneration and reset to .idle")
         // Cancelled Task.sleep wakes immediately; pump RunLoop until backend task unwinds and verify stale callback is 100% dropped:
         let unwindLimit = Date().addingTimeInterval(1.0)
         while !inflightExited && Date() < unwindLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-        precondition(inflightExited && QuickBar.shared.text.isEmpty && ve.lastTranscript.isEmpty && !ve.applyTranscriptionResultIfCurrent("stale direct callback", destination: .quickBar, generation: genDuringTranscribing, persistHistory: false) && QuickBar.shared.text.isEmpty, "Late callback with pre-Esc sessionGeneration must be dropped and never inject stale text (#4420)")
-        // #4420: Esc across ALL non-idle dictation phases (.starting, .transcribing, .retry, .notice, .micDenied, .relaunchNeeded, .manual, .done) across all targets must cancel to .idle:
+        precondition(inflightExited && QuickBar.shared.text.isEmpty && ve.lastTranscript.isEmpty && !ve.applyTranscriptionResultIfCurrent("stale direct callback", destination: .quickBar, generation: genDuringTranscribing, persistHistory: false) && QuickBar.shared.text.isEmpty, "Late callback with pre-Esc sessionGeneration must be dropped and never inject stale text")
+        // Esc across ALL non-idle dictation phases (.starting, .transcribing, .retry, .notice, .micDenied, .relaunchNeeded, .manual, .done) across all targets must cancel to .idle:
         for (surf, ph) in [
-            (VoiceEngine.Target.superwhisper, VoiceEngine.Phase.transcribing),
+            (VoiceEngine.Target.dictate, VoiceEngine.Phase.transcribing),
             (.composer, .starting),
             (.quickBar, .retry(speechShortWav, .quickBar)),
-            (.superwhisper, .notice("Server voice not set up")),
+            (.dictate, .notice("Server voice not set up")),
             (.composer, .micDenied),
-            (.superwhisper, .relaunchNeeded),
-            (.superwhisper, .manual("saved")),
-            (.superwhisper, .done("Pasted"))
+            (.dictate, .relaunchNeeded),
+            (.dictate, .manual("saved")),
+            (.dictate, .done("Pasted"))
         ] {
             let g0 = ve.sessionGeneration
             ve.setPhaseForControl(target: surf, phase: ph)
             precondition(ve.isActive && ve.handleEscape(), "Esc must cancel non-idle phase \(ph) on surface \(surf)")
             precondition(ve.phase == .idle && ve.target == nil && !ve.isActive && ve.sessionGeneration > g0, "Esc on \(ph) must reset to .idle and increment sessionGeneration")
         }
-        // Passive non-dismissible HUD panels must conform to VoiceOverlayExemptPanel so they never hijack Esc above active transcription (#4420):
+        // Passive non-dismissible HUD panels must conform to VoiceOverlayExemptPanel so they never hijack Esc above active transcription:
         let exemptChecks: [AnyObject] = [
             ApprovalHUDPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true),
             UpdateIndicatorPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true),
@@ -583,9 +582,9 @@ struct ChatTests {
         precondition(ve.handleEscape(), "Esc with no overlay open must cancel active transcription")
         precondition(ve.phase == .idle && ve.target == nil && !ve.isTranscribing && !ve.isRecording && !ve.isActive && pendingTimeout.isCancelled, "Esc during .transcribing must reset immediately to .idle and cancel timeouts")
         // Same overlay priority for active recording (.listening) with a QuickBar floating overlay above it:
-        ve.setPhaseForControl(target: .superwhisper, phase: .listening(Date()))
+        ve.setPhaseForControl(target: .dictate, phase: .listening(Date()))
         var quickBarDismissed = 0
-        precondition(OverlayEscapeStack.shared.dismissTopmostOverlay(quickBarVisible: true, quickBarWindow: nil, dismissQuickBar: { quickBarDismissed += 1 }, voiceTarget: ve.target), "Open QuickBar above superwhisper recording must be dismissed first on Esc")
+        precondition(OverlayEscapeStack.shared.dismissTopmostOverlay(quickBarVisible: true, quickBarWindow: nil, dismissQuickBar: { quickBarDismissed += 1 }, voiceTarget: ve.target), "Open QuickBar above dictation recording must be dismissed first on Esc")
         precondition(quickBarDismissed == 1 && ve.isListening && ve.isActive, "Dismissing accidental Fn+Shift QuickBar must NOT cancel underlying active recording")
         ve.cancelAll()
         precondition(ve.phase == .idle && ve.target == nil && !ve.isRecording, "cancelAll() must reset recording cleanly to .idle")
@@ -761,7 +760,7 @@ struct ChatTests {
             server: [["id": 100, "who": "owner", "text": "Expand catalog"], ["id": 101, "who": "owner", "text": "Clarification selected: Option 2\nAdditional owner note: no latin"], ["id": 102, "who": "hive", "text": "Couldn't wake Antigravity: run agy login"]]
         )
         precondition(merged.count == 4 && (merged[2]["text"] as? String)?.contains("Clarification selected: Option 2") == true && (merged[3]["who"] as? String) == "hive" && (merged[2]["id"] as? Int) == 1_000_000_101, "mergeLocalAndServerLogs must surface Hive clarify/owner/hive rows alongside local transcripts without duplicating local turns or colliding IDs")
-        // #2223/#2224/#2225: recursive bold+link + file:/// & hive:/// links, bulleted/local image resolution, and Dock reopen even when floating NSPanels exist:
+        // recursive bold+link + file:/// & hive:/// links, bulleted/local image resolution, and Dock reopen even when floating NSPanels exist:
         let nestedMd = "- **[index.html](hive:///Users/you/previews/index.html)** — **Option 1 (`A`)** and [notes](file:///Users/you/notes.md)"
         let nestedAttr = UnifiedMarkdownBuilder.build(nestedMd)
         precondition(!nestedAttr.string.contains("hive:///") && !nestedAttr.string.contains("file:///") && !nestedAttr.string.contains("`A`") && nestedAttr.string.contains("index.html") && nestedAttr.string.contains("Option 1 (A)"), "UnifiedMarkdownBuilder must recursively parse links and inline code inside **bold**: \(nestedAttr.string)")
@@ -778,7 +777,7 @@ struct ChatTests {
         let emptyAltGallery = RichOutcomeParser.extractImageLinks(from: "Proof: ![](/api/files/9005)")
         precondition(emptyAltGallery == [OutcomeImageItem(caption: "9005", source: "/api/files/9005")], "extractImageLinks must support empty-alt inline images: \(emptyAltGallery)")
         let fuTok = ChatTextView.followUpToken(id: 2303, title: "Home prototypes")
-        precondition(Composer.extractFollowUpIds("\(fuTok) check option 2") == [2303] && Composer.formatInlineMessage("\(fuTok) check option 2") == "> Follow up on “Home prototypes”\n\ncheck option 2", "Inline Follow-up chip must encode, extract task ID, and format markdown cleanly (R387)")
+        precondition(Composer.extractFollowUpIds("\(fuTok) check option 2") == [2303] && Composer.formatInlineMessage("\(fuTok) check option 2") == "> Follow up on “Home prototypes”\n\ncheck option 2", "Inline Follow-up chip must encode, extract task ID, and format markdown cleanly")
         let bulletImgBlocks = RichOutcomeParser.parse("- ![Shot](/api/files/Users/you/shot.png)")
         precondition(bulletImgBlocks == [.image("Shot", "/api/files/Users/you/shot.png")], "RichOutcomeParser must parse bullet-prefixed markdown images")
         let srcMistaken = AttachmentPreview.resolvedSource(for: "/api/files/Users/you/shot.png")
@@ -795,7 +794,7 @@ struct ChatTests {
         precondition(IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: false, newerSourceAvailable: false) == .upToDate && IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: false, newerSourceAvailable: true) == .available && IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: true, newerSourceAvailable: false) == .readyToRestart && IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: true, newerSourceAvailable: true) == .available && IdeStore.macUpdatePhase(staleOnDisk: true, stagedPending: false, newerSourceAvailable: false) == .readyToRestart && !IdeStore.shouldOfferRunLocally(nodeServer: "https://hive-edge.example.workers.dev") && IdeStore.shouldOfferRunLocally(nodeServer: "") && IdeStore.shouldOfferRunLocally(nodeServer: "http://127.0.0.1:8790") && IdeStore.savedVmBackupServer(nodeServer: "http://127.0.0.1:8790", backupServer: "https://hive-edge.example.workers.dev") == "https://hive-edge.example.workers.dev" && IdeStore.savedVmBackupServer(nodeServer: "https://hive-edge.example.workers.dev", backupServer: "https://hive-edge.example.workers.dev") == nil)
         let longQCell = QuoteAttachment(quotedText: "Prep ASM Operating Grant (Tue, Dec 22, 4:15p–4:55p)").attachmentCell as! InlinePillAttachmentCell
         precondition(longQCell.cellSize().width <= 230, "Quote chip must stay trimmer (<=230px) to flow inline: \(longQCell.cellSize().width)")
-        // #1814/#1817/#1819/#1820 + instant click-in sidebar read:
+        // + instant click-in sidebar read:
         precondition(TaskItem(id: 1, title: "D", status: "done", project: "", need: "", updated: 1).canRetire && TaskItem(id: 2, title: "I", status: "idle", project: "", need: "", updated: 1).canRetire && TaskItem(id: 3, title: "W", status: "waiting_on", project: "", need: "", updated: 1).canRetire && !TaskItem(id: 4, title: "X", status: "dropped", project: "", need: "", updated: 1).canRetire)
         let agyExt = TaskItem(id: 1817, title: "Agy", status: "working", project: "", need: "", updated: 1, mode: "external", agentRole: "external", agentKind: "claude", agentName: "antigravity:conv-1", provider: "", agentModel: "", agentEffort: ""), codexExt = TaskItem(id: 1818, title: "Codex", status: "working", project: "", need: "", updated: 1, mode: "external", agentRole: "external", agentKind: "claude", agentName: "codex:t1", provider: "")
         var agyXH = agyExt; agyXH.agentEffort = "xhigh"
@@ -818,7 +817,7 @@ struct ChatTests {
         var freshUpdate = [TaskItem(id: 502, title: "Skewed clock task", status: "done", project: "", need: "", updated: 5050, mode: "checklist", reviewedAt: 0)]
         rStore.applyOptimisticReadState(to: &freshUpdate, nowMs: 67_000)
         precondition(IdeStore.isPanelTaskUnread(freshUpdate[0]), "Genuine newer server update must immediately mark unread even when client wall clock is +60s skewed")
-        // Consolidated Home grouping: ONE unified Agents list sorted strictly by most recently updated activity descending (R381), never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
+        // Consolidated Home grouping: ONE unified Agents list sorted strictly by most recently updated activity descending, never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
         let extIdle = TaskItem(id: 2101, title: "Verify turn", status: "idle", project: "demo", need: "", updated: 6000, sessionTitle: "External Session", progress: "Finished turn and verified tests", mode: "external", agentRole: "external", agentName: "antigravity:conv-idle", reviewedAt: 0)
         let extOpen = TaskItem(id: 2102, title: "Open task", status: "open", project: "demo", need: "", updated: 5900, sessionTitle: "Open Session", progress: "Awaiting follow-up", reviewedAt: 0)
         let extWait = TaskItem(id: 2103, title: "Queued step", status: "waiting_on", project: "demo", need: "", updated: 5800, sessionTitle: "Up Next Session", progress: "Waiting on prerequisite", reviewedAt: 0)
@@ -836,13 +835,13 @@ struct ChatTests {
         let homeStore = IdeStore(defaults: defaults, startPolling: false)
         homeStore.tasks = [extIdle, extOpen, extWait, schedTask, schedIdle, pinnedIdle, doneUnrev, doneRev, needsItem, workingItem, focusRev, olderUnread1, olderUnread2]
         let g1 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(g1.agents.map(\.focus.id) == [2101, 2102, 2103, 2106, 2107, 2111, 2108, 2109, 2110], "Unified Agents must sort strictly by recency descending and keep read (0 unread) sessions visible (R381/R383): \(g1.agents.map(\.focus.id))")
+        precondition(g1.agents.map(\.focus.id) == [2101, 2102, 2103, 2106, 2107, 2111, 2108, 2109, 2110], "Unified Agents must sort strictly by recency descending and keep read (0 unread) sessions visible: \(g1.agents.map(\.focus.id))")
         let hiddenCheckSess = g1.agents.first { $0.focus.id == 2111 }
         precondition(hiddenCheckSess != nil && hiddenCheckSess!.unreadCount == 2 && hiddenCheckSess!.hasUnread, "Reviewed focus session with 2 older unread checklist tasks must stay in Agents with unreadCount == 2")
         precondition(g1.scheduled.map(\.focus.id) == [2104, 2105], "Only scheduled sessions belong in Digest -> Scheduled")
         let rowContent = AgentsPage.homeRowContent(for: extIdle)
         precondition(rowContent.heading == "External Session" && rowContent.detail == "Finished turn and verified tests", "Idle row must show sessionTitle and latest progress summary")
-        // Marking sessions read (0 unread) keeps them visible in recency order on Home (R383) instead of making them disappear.
+        // Marking sessions read (0 unread) keeps them visible in recency order on Home instead of making them disappear.
         homeStore.open(task: extIdle.id)
         homeStore.tasks[0].reviewedAt = 6000
         homeStore.tasks[5].reviewedAt = 5500
@@ -885,7 +884,7 @@ struct ChatTests {
         precondition(optStore.localSessions[failId]?.task.progress == "Starting…")
         HomeComposer.finishOptimisticSession(in: optStore, tempId: failId, ok: false, maxIdBefore: 301)
         precondition(optStore.localSessions[failId] == nil && HomeComposer.linkedRealIds[failId] == nil, "Failed Home send must clear optimistic entry immediately")
-        // InfluenceDisclosureView: resolve full rule/memory titles, details, quotes, and bi-directional open targets (R262).
+        // InfluenceDisclosureView: resolve full rule/memory titles, details, quotes, and bi-directional open targets.
         let infRaw = """
         {"items":[{"kind":"rule","id":14,"title":"Short fallback","default_action":"Skipped suite","changed_to":"Ran full suite","quote":"always verify"},{"kind":"memory","id":22,"title":"editor_pref","default_action":"Opened nano","changed_to":"Opened Neovim"},{"kind":"rule","id":999,"title":"Archived guidance","default_action":"Default","changed_to":"Adjusted"},{"kind":"memory","id":998,"default_action":"Old","changed_to":"New"}]}
         """
@@ -979,7 +978,7 @@ struct ChatTests {
         precondition(folded.rows.count == 2 && folded.activeSubs.count == 1 && folded.activeSubs[0].id == "sub-uuid-7" && folded.activeSubs[0].liveLine == "Running npm test")
         let doneSub = SubagentItem(id: "sub-uuid-7", kind: "inner", name: "SvelteKit Engineer", status: "done", prompt: "Complete Stage 2 SvelteKit SSR migration", summary: "All checks green", activity: "All checks green", device: "Mac", model: "", effort: "", taskId: 0, updated: 5100, hasHistory: true)
         precondition(TaskOutcomeWorkspaceView.foldSteps(for: resItem, detail: resDet, sessionSubagents: [doneSub]).activeSubs.isEmpty)
-        // #2883 Per-task inline decision isolation: viewing T_other or a task with mismatched clarifyTaskId NEVER renders T_waiting's decision card.
+        // Per-task inline decision isolation: viewing T_other or a task with mismatched clarifyTaskId NEVER renders T_waiting's decision card.
         let isoOpt = ClarifyOption(index: 0, label: "Ship now", detail: "Deploy immediately", recommended: true)
         let tWaiting = TaskItem(id: 28831, title: "Confirm deploy", status: "needs", project: "demo-app", need: "Ship this release?", updated: 6000, mode: "checklist", workspaceDecision: true, question: "Ship this release?", agentId: 77, clarifyOptions: [isoOpt], clarifyTaskId: 28831)
         let tOther = TaskItem(id: 28832, title: "Inspect metrics", status: "done", project: "demo-app", need: "", updated: 6100, outcome: "All metrics green.", mode: "checklist", agentId: 77)
@@ -988,18 +987,18 @@ struct ChatTests {
         precondition(TaskOutcomeWorkspaceView.inlineDecision(for: tWaiting, dashboard: true, allTasks: isoAll, answeredKey: nil)?.id == 28831, "Waiting task must render its own inline decision card")
         precondition(TaskOutcomeWorkspaceView.inlineDecision(for: tOther, dashboard: true, allTasks: isoAll, answeredKey: nil) == nil, "Viewing T_other must NEVER render T_waiting's decision card")
         precondition(TaskOutcomeWorkspaceView.inlineDecision(for: tMismatched, dashboard: true, allTasks: isoAll, answeredKey: nil) == nil && !TaskOutcomeWorkspaceView.waitingDisplay(item: tMismatched, detail: nil).hasClarifyCard, "Mismatched clarifyTaskId must NEVER render another task's decision card")
-        // Fast-typing burst coalescing invariants (#2880)
+        // Fast-typing burst coalescing invariants
         precondition(ChatEditor.Coordinator.shouldSyncImmediately(previousSynced: "", next: "a", elapsedSinceLastEdit: 0.01, deferredDuration: 0), "Empty->non-empty must sync immediately")
         precondition(!ChatEditor.Coordinator.shouldSyncImmediately(previousSynced: "a", next: "ab", elapsedSinceLastEdit: 0.03, deferredDuration: 0.03), "Rapid burst keystrokes must coalesce instead of triggering full SwiftUI re-render per char")
         precondition(ChatEditor.Coordinator.shouldSyncImmediately(previousSynced: "a", next: "abcdefgh", elapsedSinceLastEdit: 0.03, deferredDuration: 0.30), "Burst checkpoint must sync after max defer window")
-        // #2884 Never-override-while-viewing + append-only outcome revision switcher
+        // Never-override-while-viewing + append-only outcome revision switcher
         let parsedRevs = TaskOutcomeRevision.parseList([["id": 501, "rev": 1, "at": Int64(100_000), "status": "done", "why": "", "need": "", "outcome": "Draft v1 analysis", "outcome_html": "<div>v1</div>", "outcome_diff": "diff --git a/v1 b/v1\n@@ -1 +1 @@\n-a\n+b", "is_current": false], ["id": 0, "rev": 2, "at": Int64(400_000), "status": "done", "why": "", "need": "", "outcome": "Updated v2 analysis", "outcome_html": "<div>v2</div>", "outcome_diff": "", "is_current": true]])
         let pinnedV1 = TaskOutcomeWorkspaceView.resolveDisplayedRevision(history: parsedRevs, pinnedRev: 1, showAll: false), switchedV2 = TaskOutcomeWorkspaceView.resolveDisplayedRevision(history: parsedRevs, pinnedRev: 2, showAll: false), allRevs = TaskOutcomeWorkspaceView.resolveDisplayedRevision(history: parsedRevs, pinnedRev: 1, showAll: true), freshDef = TaskOutcomeWorkspaceView.resolveDisplayedRevision(history: parsedRevs, pinnedRev: nil, showAll: false)
         let h1 = TaskOutcomeWorkspaceView.revisionHeaderLabel(rev: parsedRevs[0], isLatest: false, nowMs: 400_000), h2 = TaskOutcomeWorkspaceView.revisionHeaderLabel(rev: parsedRevs[1], isLatest: true, nowMs: 400_000)
         precondition(TaskOutcomeRevision.parseList(nil).isEmpty && parsedRevs.count == 2 && parsedRevs[0].id == 501 && !parsedRevs[0].isCurrent && parsedRevs[1].id == 0 && parsedRevs[1].isCurrent, "TaskOutcomeRevision.parseList must parse archived and current revisions chronologically")
         precondition(pinnedV1.displayed?.rev == 1 && pinnedV1.displayed?.outcome == "Draft v1 analysis" && pinnedV1.hasNewerUpdate && !pinnedV1.showAll && switchedV2.displayed?.rev == 2 && !switchedV2.hasNewerUpdate && freshDef.displayed?.rev == 2 && !freshDef.hasNewerUpdate, "Pin-while-viewing must hold v1 with hasNewerUpdate when v2 arrives and switch cleanly to v2")
         precondition(allRevs.showAll && !allRevs.hasNewerUpdate && allRevs.history.map(\.rev) == [1, 2] && h1 == "v1 — 5m ago" && h2 == "Latest — now" && !h1.contains("·") && !h2.contains("·"), "All (N) must keep chronological order and calm em-dash headers: \(h1) | \(h2)")
-        // #2874 Structured Multi-Field Review + #2878 Calm Rail v5 unit tests
+        // Structured Multi-Field Review + Calm Rail v5 unit tests
         let rawClarify: [String: Any] = ["id": 91, "task_id": 28741, "question": "Confirm release parameters", "why": "Double-check before rollout", "submit_label": "Approve defaults", "fields": [["id": "env", "label": "Target environment", "kind": "choice", "options": [["label": "Staging"], ["label": "Production"]], "default": "Staging", "hint": "Rollout target"], ["id": "org", "label": "Org slug", "kind": "text", "default": "", "placeholder": "org-acme", "required": true], ["id": "notify", "label": "Notify Slack", "kind": "toggle", "default_value": true], ["id": "channels", "label": "Channels", "kind": "multi", "options": ["Web", "Mac", "iOS"], "default": ["Mac"]], ["id": "ack", "label": "Checked diff", "kind": "confirm", "default": false, "required": true]]]
         let parsedClarify = ClarifyPrompt.parse(rawClarify)
         precondition(parsedClarify != nil && parsedClarify!.id == 91 && parsedClarify!.taskId == 28741 && parsedClarify!.fields.count == 5 && parsedClarify!.fields[0].options == ["Staging", "Production"] && parsedClarify!.fields[2].defaultValue == "true" && parsedClarify!.fields[3].defaultValue == "Mac")
@@ -1017,12 +1016,12 @@ struct ChatTests {
         let tSibling2 = TaskItem(id: 28783, title: "Add unit test coverage", status: "open", project: "Demo App", need: "", updated: 7150, sessionTitle: "Shared Session Heading", mode: "external", agentId: 90, agentRole: "external", agentName: "codex:abc")
         precondition(CalmRailModel.readableColumnMaxWidth == 740 && CalmRailModel.transferButtonLabel(for: tExt) == "Transfer to Hive" && CalmRailModel.transferDirection(for: tExt) == "to_hive" && CalmRailModel.transferButtonLabel(for: tStruct) == nil && CalmRailModel.transferDirection(for: tStruct) == nil)
         let rtCloudRun = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28790, title: "Cloud work", status: "working", project: "hive-app", need: "", updated: 7200, device: "Cloud VM · hive-vm"))
-        let rtCloudMac = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28791, title: "Cloud mac", status: "working", project: "hive-app", need: "", updated: 7200, device: "Cloud VM · hive-vm → Evan MacBook"))
+        let rtCloudMac = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28791, title: "Cloud mac", status: "working", project: "hive-app", need: "", updated: 7200, device: "Cloud VM · hive-vm → Owner MacBook"))
         let rtCloudIdle = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28792, title: "Cloud idle", status: "done", project: "hive-app", need: "", updated: 7200, device: "Cloud VM"))
         let rtCloudWait = CalmRailModel.sessionRuntimeStatus(for: tStruct, tasks: [tStruct], vmConnected: true)
         let rtCloudErr = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28793, title: "Cloud err", status: "needs", project: "hive-app", need: "Fix", updated: 7200, device: "Cloud VM", needsIsError: true))
         let rtLocalMac = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28794, title: "Mac work", status: "working", project: "hive-app", need: "", updated: 7200, device: "This Mac"))
-        let rtExtMac = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28795, title: "Ext mac", status: "working", project: "hive-app", need: "", updated: 7200, mode: "external", device: "Evan MacBook", agentRole: "external"))
+        let rtExtMac = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28795, title: "Ext mac", status: "working", project: "hive-app", need: "", updated: 7200, mode: "external", device: "Owner MacBook", agentRole: "external"))
         let rtExtLocal = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 28796, title: "Ext local", status: "done", project: "hive-app", need: "", updated: 7200, mode: "external", agentRole: "external"))
         let rtNoLoc = CalmRailModel.sessionRuntimeStatus(for: tStruct, tasks: [tStruct], vmConnected: false)
         precondition(rtCloudRun.label == "Running in Cloud" && rtCloudRun.isCloud && rtCloudRun.isRunning && rtCloudRun.tone == .running && !rtCloudRun.label.contains("·"))
@@ -1049,7 +1048,7 @@ struct ChatTests {
         let agMetaWait = CalmRailModel.agentRowRightMeta(for: builtAgents.agents.first(where: { $0.waitingCount > 0 })!, now: 8000)
         let agMetaWork = CalmRailModel.agentRowRightMeta(for: sharedAg, now: 8000)
         precondition(agMetaWait.isException && agMetaWait.text == "Waiting" && !agMetaWork.isException && agMetaWork.text == "Running, 2 tasks" && !agMetaWork.text.contains("·"))
-        // #3051 Unread green dot vs read done dimming + #3053 shared session draft across sibling tasks
+        // Unread green dot vs read done dimming + shared session draft across sibling tasks
         let tDoneUnread = TaskItem(id: 30511, title: "Unread completed task", status: "done", project: "demo-app", need: "", updated: 9000, mode: "external", agentId: 91, agentRole: "external", agentName: "antigravity:sess1", reviewedAt: 0)
         let tDoneRead = TaskItem(id: 30512, title: "Already read task", status: "done", project: "demo-app", need: "", updated: 9000, mode: "external", agentId: 91, agentRole: "external", agentName: "antigravity:sess1", reviewedAt: 9000)
         let tNeedsErr = TaskItem(id: 30513, title: "Failed run", status: "needs", project: "demo-app", need: "Retry", updated: 9000, needsIsError: true)
@@ -1073,7 +1072,7 @@ struct ChatTests {
         precondition(!IdeStore.isPanelTaskUnread(sds.tasks[0]) && TaskStatusIcon(task: sds.tasks[0]).kind == .readDone && CalmRailModel.taskRowIsReadDone(sds.tasks[0]), "Marking a task read must immediately turn off its green badge")
         sds.openHive()
         precondition(sds.activeDraftKey == "chat:new" && sds.input == "", "Returning to Home must isolate the agent session draft")
-        // #3855 Task-detail composer draft isolation (typing/dictating in task overlay never overwrites or clears session draft)
+        // Task-detail composer draft isolation (typing/dictating in task overlay never overwrites or clears session draft)
         sds.open(task: 30511)
         sds.input = "Project page draft"
         sds.setActiveTaskDraft(30512)
@@ -1088,12 +1087,12 @@ struct ChatTests {
         precondition(sds.draft(for: "task:30512") == "" && sds.input == "Project page draft" && sds.draft(for: "session:x:antigravity:sess1") == "Project page draft", "Clearing/sending task detail draft must never clear project page draft")
         sds.setActiveTaskDraft(nil)
         precondition(sds.activeDraftKey == "session:x:antigravity:sess1" && sds.input == "Project page draft", "Closing task detail must restore project activeDraftKey cleanly")
-        // #3860 Task status glyph distinctness (running spinner vs unread green checkmark vs read dim checkmark vs amber waiting)
+        // Task status glyph distinctness (running spinner vs unread green checkmark vs read dim checkmark vs amber waiting)
         precondition(TaskStatusIcon(task: tExt).kind == .running, "Running task must show spinning ring glyph")
         precondition(TaskStatusIcon(task: tDoneUnread).kind == .unreadDone, "Unread done task must show emerald checkmark badge glyph")
         precondition(TaskStatusIcon(task: tDoneRead).kind == .readDone, "Read done task must show dim checkmark glyph")
         precondition(TaskStatusIcon(task: tStruct).kind == .waiting && TaskStatusIcon(task: tNeedsErr).kind == .error, "Waiting/error tasks must use distinct waiting/error glyphs")
-        // #4187/#4564 Prompts-first 4-tab filter (Prompts, Not started, In progress, Done), General 3-tab fallback, legacy migration
+        // Prompts-first 4-tab filter (Prompts, Not started, In progress, Done), General 3-tab fallback, legacy migration
         let fTabs1 = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3)
         let fTabsGen = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3, includePrompts: false)
         precondition(fTabs1.map(\.id) == ["prompts", "not_started", "in_progress", "done"] && fTabsGen.map(\.label) == ["Not started 1", "In progress 2", "Done 1"] && CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 0, done: 3, includePrompts: false).last?.label == "Done" && CalmRailModel.taskFilterTabs(notStarted: 0, inProgress: 0, unread: 0, done: 0, includePrompts: false).isEmpty)
@@ -1101,42 +1100,42 @@ struct ChatTests {
         let depTask = TaskItem(id: 39001, title: "Dep open", status: "open", project: "demo-app", need: "", updated: 1, dependsOn: [39000])
         let waitOnTask = TaskItem(id: 39002, title: "Waiting on", status: "waiting_on", project: "demo-app", need: "", updated: 1)
         let activeOpen = TaskItem(id: 39003, title: "Plain open", status: "open", project: "demo-app", need: "", updated: 1)
-        precondition(CalmRailModel.isTaskNotStarted(depTask) && CalmRailModel.isTaskNotStarted(waitOnTask) && CalmRailModel.isTaskNotStarted(activeOpen), "Not started must include non-working open/queued/waiting_on/paused tasks (#4190)")
-        precondition(!CalmRailModel.isTaskInProgress(depTask) && !CalmRailModel.isTaskInProgress(activeOpen) && CalmRailModel.isTaskInProgress(tExt) && !CalmRailModel.isTaskInProgress(tDoneUnread), "In progress must strictly include working tasks only (#4190)")
+        precondition(CalmRailModel.isTaskNotStarted(depTask) && CalmRailModel.isTaskNotStarted(waitOnTask) && CalmRailModel.isTaskNotStarted(activeOpen), "Not started must include non-working open/queued/waiting_on/paused tasks")
+        precondition(!CalmRailModel.isTaskInProgress(depTask) && !CalmRailModel.isTaskInProgress(activeOpen) && CalmRailModel.isTaskInProgress(tExt) && !CalmRailModel.isTaskInProgress(tDoneUnread), "In progress must strictly include working tasks only")
         precondition(CalmRailModel.matchesTaskFilter(tDoneUnread, filter: "done") && CalmRailModel.matchesTaskFilter(tDoneRead, filter: "done"), "Unified Done filter must include both unread and read completed tasks")
         precondition(CalmRailModel.sortDoneTasks([tDoneRead, tDoneUnread]).map(\.id) == [tDoneUnread.id, tDoneRead.id], "Unified Done must float unread completed tasks to top")
-        // #4318 Subagent-backed waiting_on -> In progress + clear blocker labels
-        let subWork4318 = TaskItem(id: 4327, title: "Fix cards", status: "working", project: "buckymatch", need: "", updated: 500, sessionTitle: "BuckyMatch Worker", mode: "subagent", parentTaskId: 4300, agentRole: "subagent")
-        let ckBacked4318 = TaskItem(id: 4314, title: "Fix ranking card", status: "waiting_on", project: "buckymatch", need: "", updated: 400, mode: "checklist", dependsOn: [4327], dependsOnTitles: ["BuckyMatch Worker"])
-        let ckBlocked4318 = TaskItem(id: 4320, title: "Deploy TestFlight", status: "waiting_on", project: "buckymatch", need: "", updated: 300, mode: "checklist", dependsOn: [4321], dependsOnTitles: ["iPhone fix"])
+        // Subagent-backed waiting_on -> In progress + clear blocker labels
+        let subWork4318 = TaskItem(id: 4327, title: "Fix cards", status: "working", project: "alpha-app", need: "", updated: 500, sessionTitle: "AlphaApp Worker", mode: "subagent", parentTaskId: 4300, agentRole: "subagent")
+        let ckBacked4318 = TaskItem(id: 4314, title: "Fix ranking card", status: "waiting_on", project: "alpha-app", need: "", updated: 400, mode: "checklist", dependsOn: [4327], dependsOnTitles: ["AlphaApp Worker"])
+        let ckBlocked4318 = TaskItem(id: 4320, title: "Deploy TestFlight", status: "waiting_on", project: "alpha-app", need: "", updated: 300, mode: "checklist", dependsOn: [4321], dependsOnTitles: ["iPhone fix"])
         let all4318 = [subWork4318, ckBacked4318, ckBlocked4318]
-        precondition(CalmRailModel.isSubagentBackedWorking(ckBacked4318, allTasks: all4318) && CalmRailModel.isTaskInProgress(ckBacked4318, allTasks: all4318) && !CalmRailModel.isTaskNotStarted(ckBacked4318, allTasks: all4318), "#4318 subagent-backed waiting_on must classify as In progress")
-        precondition(!CalmRailModel.isTaskInProgress(ckBlocked4318, allTasks: all4318) && CalmRailModel.isTaskNotStarted(ckBlocked4318, allTasks: all4318), "#4318 genuinely blocked waiting_on stays in Not started")
-        precondition(CalmRailModel.waitingBlockerLabel(for: ckBacked4318, allTasks: all4318) == "Running: BuckyMatch Worker" && CalmRailModel.waitingBlockerLabel(for: ckBlocked4318, allTasks: all4318) == "Waiting on iPhone fix", "#4318 blocker labels must be explicit")
-        // #4371 (R437) Restore task duration / ETA metadata on Calm Rail rows & Task Detail header
+        precondition(CalmRailModel.isSubagentBackedWorking(ckBacked4318, allTasks: all4318) && CalmRailModel.isTaskInProgress(ckBacked4318, allTasks: all4318) && !CalmRailModel.isTaskNotStarted(ckBacked4318, allTasks: all4318), "subagent-backed waiting_on must classify as In progress")
+        precondition(!CalmRailModel.isTaskInProgress(ckBlocked4318, allTasks: all4318) && CalmRailModel.isTaskNotStarted(ckBlocked4318, allTasks: all4318), "genuinely blocked waiting_on stays in Not started")
+        precondition(CalmRailModel.waitingBlockerLabel(for: ckBacked4318, allTasks: all4318) == "Running: AlphaApp Worker" && CalmRailModel.waitingBlockerLabel(for: ckBlocked4318, allTasks: all4318) == "Waiting on iPhone fix", "blocker labels must be explicit")
+        // Restore task duration / ETA metadata on Calm Rail rows & Task Detail header
         let nowDur: Int64 = 1_700_000_000_000
         let durOpen = TaskItem(id: 43711, title: "Queued", status: "open", project: "hive", need: "", updated: nowDur, estimatedMins: 22)
         let durWork = TaskItem(id: 43712, title: "Working", status: "working", project: "hive", need: "", updated: nowDur, estimatedMins: 22, startedAt: nowDur - 4 * 60_000)
         let durDone = TaskItem(id: 43713, title: "Done", status: "done", project: "hive", need: "", updated: nowDur - 4 * 60_000, estimatedMins: 15, startedAt: nowDur - 10 * 60_000, completedAt: nowDur - 4 * 60_000)
-        precondition(CalmRailModel.compactDurationSummary(for: durOpen, now: nowDur) == "~22m" && CalmRailModel.rowMeta(for: durOpen, now: nowDur).durationText == "~22m", "#4371 open task must show ~22m")
-        precondition(CalmRailModel.compactDurationSummary(for: durWork, now: nowDur) == "4m / ~22m" && CalmRailModel.rowMeta(for: durWork, now: nowDur).durationText == "4m / ~22m", "#4371 working task must show elapsed / ~est")
-        precondition(CalmRailModel.compactDurationSummary(for: durDone, now: nowDur) == "Took 6m" && CalmRailModel.rowMeta(for: durDone, now: nowDur).durationText == "Took 6m", "#4371 done task must show actual duration")
-        // #4273/#4274/#4845 Direct 1-hop follow-up threads (never merge cousins sharing absent threadRootId or 2-hop chains)
+        precondition(CalmRailModel.compactDurationSummary(for: durOpen, now: nowDur) == "~22m" && CalmRailModel.rowMeta(for: durOpen, now: nowDur).durationText == "~22m", "open task must show ~22m")
+        precondition(CalmRailModel.compactDurationSummary(for: durWork, now: nowDur) == "4m / ~22m" && CalmRailModel.rowMeta(for: durWork, now: nowDur).durationText == "4m / ~22m", "working task must show elapsed / ~est")
+        precondition(CalmRailModel.compactDurationSummary(for: durDone, now: nowDur) == "Took 6m" && CalmRailModel.rowMeta(for: durDone, now: nowDur).durationText == "Took 6m", "done task must show actual duration")
+        // Direct 1-hop follow-up threads (never merge cousins sharing absent threadRootId or 2-hop chains)
         let thRoot = TaskItem(id: 7000, title: "Ship v3", status: "done", project: "hive", need: "", updated: 100, mode: "checklist", reviewedAt: 200, threadRootId: 7000)
         let thC1 = TaskItem(id: 7001, title: "Ship v3.1", status: "done", project: "hive", need: "", updated: 200, mode: "checklist", reviewedAt: 300, followsUpId: 7000, threadRootId: 7000)
         var thC2 = TaskItem(id: 7002, title: "Ship v3.2", status: "done", project: "hive", need: "", updated: 300, mode: "checklist", reviewedAt: 0, followsUpId: 7000, threadRootId: 7000)
         let thActive = CalmRailModel.groupFollowUpThreads([thRoot, thC1, thC2])
-        precondition(thActive.count == 1 && thActive[0].parent.id == 7000 && thActive[0].children.map(\.id) == [7001, 7002] && thActive[0].rolledGlyph == .unreadDone && thActive[0].expanded, "#4274 unread follow-up child must roll up unreadDone and auto-expand")
+        precondition(thActive.count == 1 && thActive[0].parent.id == 7000 && thActive[0].children.map(\.id) == [7001, 7002] && thActive[0].rolledGlyph == .unreadDone && thActive[0].expanded, "unread follow-up child must roll up unreadDone and auto-expand")
         thC2.reviewedAt = 400
         let thCollapsed = CalmRailModel.groupFollowUpThreads([thRoot, thC1, thC2]), thGC = TaskItem(id: 7003, title: "Ship v3.1b", status: "done", project: "hive", need: "", updated: 400, mode: "checklist", reviewedAt: 450, followsUpId: 7001, threadRootId: 7000), thSep = CalmRailModel.groupFollowUpThreads([TaskItem(id: 4500, title: "Landing", status: "done", project: "bm", need: "", updated: 10, mode: "checklist", followsUpId: 4400, threadRootId: 3666), TaskItem(id: 4628, title: "Sign in", status: "done", project: "bm", need: "", updated: 20, mode: "checklist", followsUpId: 4554, threadRootId: 3666), TaskItem(id: 4753, title: "Sign in fix", status: "done", project: "bm", need: "", updated: 30, mode: "checklist", followsUpId: 4628, threadRootId: 3666)])
-        precondition(thCollapsed[0].rolledGlyph == .readDone && !thCollapsed[0].expanded && CalmRailModel.groupFollowUpThreads([thRoot, thC1, thGC]).count == 2 && thSep.count == 2 && thSep[0].children.isEmpty && thSep[1].parent.id == 4628 && thSep[1].children.map(\.id) == [4753], "#4274/#4845 collapse read-done, cap at 1-hop, and never lump cousins sharing absent threadRootId")
-        // #4185 Unified single Send composer chip for structured review & detach
+        precondition(thCollapsed[0].rolledGlyph == .readDone && !thCollapsed[0].expanded && CalmRailModel.groupFollowUpThreads([thRoot, thC1, thGC]).count == 2 && thSep.count == 2 && thSep[0].children.isEmpty && thSep[1].parent.id == 4628 && thSep[1].children.map(\.id) == [4753], "collapse read-done, cap at 1-hop, and never lump cousins sharing absent threadRootId")
+        // Unified single Send composer chip for structured review & detach
         let chipStore = IdeStore(defaults: defaults, startPolling: false)
-        precondition(chipStore.activeClarifyChip(for: tStruct)?.label == "✓ 5 choices selected", "#4185 structured review must attach removable choices chip to unified Send composer")
+        precondition(chipStore.activeClarifyChip(for: tStruct)?.label == "✓ 5 choices selected", "structured review must attach removable choices chip to unified Send composer")
         chipStore.detachClarifyChoices(for: tStruct.id)
-        precondition(chipStore.activeClarifyChip(for: tStruct) == nil, "#4185 clicking x must detach choices chip for plain follow-up")
-        // #3969 Hidden session-root anchor, completed idle vs paused idle, and Paused status label
-        let rootIdleAnchor = TaskItem(id: 39691, title: "Sinosphere Font ML", status: "idle", project: "font-ml", need: "", updated: 1000, mode: "direct")
+        precondition(chipStore.activeClarifyChip(for: tStruct) == nil, "clicking x must detach choices chip for plain follow-up")
+        // Hidden session-root anchor, completed idle vs paused idle, and Paused status label
+        let rootIdleAnchor = TaskItem(id: 39691, title: "Font ML", status: "idle", project: "font-ml", need: "", updated: 1000, mode: "direct")
         let ckLive = TaskItem(id: 39692, title: "Train glyph CNN", status: "working", project: "font-ml", need: "", updated: 2000, mode: "checklist")
         let ckIdleDone = TaskItem(id: 39693, title: "Export weights", status: "idle", project: "font-ml", need: "", updated: 2500, outcome: "Saved model.pt", mode: "checklist", completedAt: 2500)
         let ckIdlePaused = TaskItem(id: 39694, title: "Eval fonts", status: "idle", project: "font-ml", need: "", updated: 2600, mode: "checklist")
@@ -1146,12 +1145,12 @@ struct ChatTests {
         precondition(CalmRailModel.filterVisibleSessionTasks([rootActive, ckIdleDone]).map(\.id) == [39695, 39693], "Active root anchor stays visible when no checklist task is active")
         precondition(CalmRailModel.filterVisibleSessionTasks([rootActive, ckLive]).map(\.id) == [39692], "Root anchor hides when a checklist task is active")
         precondition(CalmRailModel.isTaskDone(ckIdleDone) && CalmRailModel.isTaskUnreadDone(ckIdleDone) && !CalmRailModel.isTaskInProgress(ckIdleDone) && ckIdleDone.statusLabel == "Done" && CalmRailModel.taskGlyph(for: ckIdleDone) == .unreadDone, "Completed idle task must classify as Done/Unread with checkmark glyph")
-        precondition(!CalmRailModel.isTaskDone(ckIdlePaused) && !CalmRailModel.isTaskInProgress(ckIdlePaused) && CalmRailModel.isTaskNotStarted(ckIdlePaused) && ckIdlePaused.statusLabel == "Paused" && CalmRailModel.rowMeta(for: ckIdlePaused, now: 9000).rightText == "Paused", "Non-completed idle task must display Paused and stay out of In progress (#4190)")
-        let subHandoff = AgentMessage.parse(ChatEntry(id: 9901, who: "worker #4234", text: "[handoff:artifact from subagent #4234 (Render Visual Mockups)]: Saved PNG", originTask: 0, at: 1000))
-        precondition(subHandoff?.isSubagent == true && subHandoff?.senderLabel == "Render Visual Mockups" && subHandoff?.sourceTaskId == 4234, "#4246 subagent handoff must attribute subagent title, never parent project slug")
-        let crossHandoff = AgentMessage.parse(ChatEntry(id: 9902, who: "worker #4040", text: "[handoff:fact from worker #4040]: Pushed main", originTask: 0, at: 1000), titleForTask: { $0 == 4040 ? "hive" : "" })
-        precondition(crossHandoff?.isSubagent == false && crossHandoff?.senderLabel == "hive", "#4246 cross-project agent message must keep non-subagent attribution")
-        // #3970 scratch/general/_general collapse to standalone General & project-scoped title disambiguation
+        precondition(!CalmRailModel.isTaskDone(ckIdlePaused) && !CalmRailModel.isTaskInProgress(ckIdlePaused) && CalmRailModel.isTaskNotStarted(ckIdlePaused) && ckIdlePaused.statusLabel == "Paused" && CalmRailModel.rowMeta(for: ckIdlePaused, now: 9000).rightText == "Paused", "Non-completed idle task must display Paused and stay out of In progress")
+        let subHandoff = AgentMessage.parse(ChatEntry(id: 9901, who: "worker #234", text: "[handoff:artifact from subagent #234 (Render Visual Mockups)]: Saved PNG", originTask: 0, at: 1000))
+        precondition(subHandoff?.isSubagent == true && subHandoff?.senderLabel == "Render Visual Mockups" && subHandoff?.sourceTaskId == 234, "subagent handoff must attribute subagent title, never parent project slug")
+        let crossHandoff = AgentMessage.parse(ChatEntry(id: 9902, who: "worker #240", text: "[handoff:fact from worker #240]: Pushed main", originTask: 0, at: 1000), titleForTask: { $0 == 240 ? "hive" : "" })
+        precondition(crossHandoff?.isSubagent == false && crossHandoff?.senderLabel == "hive", "cross-project agent message must keep non-subagent attribution")
+        // scratch/general/_general collapse to standalone General & project-scoped title disambiguation
         precondition(CalmRailModel.canonicalProjectSlug("scratch", projects: []) == "" && CalmRailModel.canonicalProjectSlug("Scratch", projects: []) == "" && CalmRailModel.canonicalProjectSlug("_GENERAL", projects: []) == "", "scratch/general/_general must canonicalize to empty standalone slug")
         precondition(CalmRailModel.projectDisplayLabel(slug: "scratch", project: ProjectItem(slug: "scratch", title: "Scratch", path: "")) == "General" && CalmRailModel.projectLabel(for: "scratch", projects: []) == "General", "scratch must display as General, never scratch")
         let scratchProjs = CalmRailModel.buildProjects(tasks: [], projects: [ProjectItem(slug: "scratch", title: "Scratch", path: "", hasFolder: false)])
@@ -1167,7 +1166,7 @@ struct ChatTests {
         precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "prompts" && CalmRailModel.savedTaskFilter(for: "proj:gen", defaultFilter: "done", defaults: tfDefaults) == "done")
         CalmRailModel.saveTaskFilter("in_progress", for: "proj:demo-app", defaults: tfDefaults)
         precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "in_progress" && CalmRailModel.savedTaskFilter(for: "sess:a1", defaults: tfDefaults) == "prompts")
-        // #3006 Zoomable lightbox math + HTML <img> outcome parsing
+        // Zoomable lightbox math + HTML <img> outcome parsing
         let lbFit = ImageLightboxMath.fitMetrics(nativeSize: CGSize(width: 700, height: 1400), viewport: CGSize(width: 1440, height: 900))
         precondition(lbFit.fitSize.height <= 900 * 0.88 + 1 && lbFit.nativeZoom > 1.7 && lbFit.maxZoom >= 6.0, "Tall multi-panel screenshot must compute readable 1:1 nativeZoom")
         let lbZoomed = ImageLightboxMath.zoomAt(zoom: 1.0, pan: .zero, nextZoom: lbFit.nativeZoom, cursor: CGPoint(x: 720, y: 200), viewport: CGSize(width: 1440, height: 900), fitSize: lbFit.fitSize, maxZoom: lbFit.maxZoom)
@@ -1176,7 +1175,7 @@ struct ChatTests {
         precondition(lbReset.zoom == 1.0 && lbReset.pan == .zero, "Resetting zoom to 1.0 must recenter pan to zero")
         let htmlImgBlocks = RichOutcomeParser.parse("Before:\n<img src=\"/api/files/9099\" alt=\"Dark QA panel\">\nAfter")
         precondition(htmlImgBlocks.contains(.image("Dark QA panel", "/api/files/9099")), "RichOutcomeParser must parse HTML <img> tags into clickable enlargable images")
-        // #3144 In-app File Viewer target parsing & UnifiedMarkdownBuilder file:// + relative links
+        // In-app File Viewer target parsing & UnifiedMarkdownBuilder file:// + relative links
         let vmMd = FileViewerTarget.parse("file:///var/lib/hive/work/1891/enrichment/recommender-and-ontology/RECOMMENDER_DESIGN.md#L10-L20")
         precondition(vmMd?.path == "/var/lib/hive/work/1891/enrichment/recommender-and-ontology/RECOMMENDER_DESIGN.md" && vmMd?.name == "RECOMMENDER_DESIGN.md" && vmMd?.kind == .markdown && vmMd?.anchor == "L10-L20" && vmMd?.isServerApiFile == false, "FileViewerTarget must parse VM file:// markdown URL with fragment")
         let hiveFile = FileViewerTarget.parse("hive://file?path=%2FUsers%2Fyou%2Fdemo-app%2FREADME.md")
@@ -1192,7 +1191,7 @@ struct ChatTests {
             if let u = val as? URL { foundLinks.append(u.absoluteString) }
         }
         precondition(foundLinks.contains("file:///var/lib/hive/work/1891/RECOMMENDER_DESIGN.md") && foundLinks.contains("file:///var/lib/hive/work/1891/0016_recommender_core.sql"), "UnifiedMarkdownBuilder must emit clickable file:// and relative links: \(foundLinks)")
-        // #3138/#3140/#3152 Single lead per project, zero subagents on Agents list, owner tasks separated
+        // Single lead per project, zero subagents on Agents list, owner tasks separated
         var leadTask = TaskItem(id: 901, title: "Lead work", status: "working", project: "demo-app", need: "", updated: 5000); leadTask.agentId = 50; leadTask.sessionTitle = "Demo App"
         var secErr = TaskItem(id: 902, title: "Failed launch_agent", status: "needs", project: "demo-app", need: "", updated: 6000); secErr.agentId = 51; secErr.needsIsError = true
         var explicitSub = TaskItem(id: 903, title: "Subagent", status: "working", project: "demo-app", need: "", updated: 7000); explicitSub.agentId = 52; explicitSub.parentTaskId = 901
@@ -1207,7 +1206,7 @@ struct ChatTests {
         precondition(CalmRailModel.isSecondaryProjectSubagent(secErr, projects: demoProj) && !CalmRailModel.isSecondaryProjectSubagent(leadTask, projects: demoProj), "Secondary project subagent detector must hide non-lead project agents from Home/Agents")
         let genBuilt = CalmRailModel.buildProjectAgents([leadTask, explicitSub, ownerItem], projects: demoProj)
         precondition(genBuilt.agents.count == 1 && genBuilt.agents[0].tasks.map(\.id) == [901], "buildProjectAgents must never include subagents or owner tasks in Agents list")
-        // #3288 Clicking a child_task subagent must inspect it inline without switching selectedChat or wiping parent subagents
+        // Clicking a child_task subagent must inspect it inline without switching selectedChat or wiping parent subagents
         let subStore = IdeStore(defaults: defaults, startPolling: false)
         subStore.tasks = [leadTask, explicitSub]
         subStore.selectedChat = 901
@@ -1215,7 +1214,7 @@ struct ChatTests {
         precondition(!IdeStore.shouldFetchLocalSubagent(childSub) && !IdeStore.shouldFetchLocalSubagent(SubagentItem(id: "agent-51", kind: "project_subagent", name: "Sec", status: "error", prompt: "", summary: "", activity: "", device: "", model: "", effort: "", taskId: 902, updated: 6000, hasHistory: true)) && IdeStore.shouldFetchLocalSubagent(SubagentItem(id: "uuid-abc", kind: "inner", name: "Inner", status: "working", prompt: "", summary: "", activity: "", device: "", model: "", effort: "", taskId: 0, updated: 5000, hasHistory: true)), "shouldFetchLocalSubagent must skip server-backed child_task/project_subagent IDs")
         subStore.openSubagentHistory(childSub, parentTaskId: 901)
         precondition(subStore.selectedChat == 901 && subStore.inspectedSubagent?.id == "task-903" && subStore.inspectedSubagentParentTaskId == 901 && !subStore.subagents.isEmpty, "openSubagentHistory for child_task must keep selectedChat on parent and preserve parent subagents list")
-        // #3323 Mac UnifiedMarkdownBuilder renders inline & display LaTeX math with baselineOffset scripts & symbols without false-matching currency or code
+        // Mac UnifiedMarkdownBuilder renders inline & display LaTeX math with baselineOffset scripts & symbols without false-matching currency or code
         let mathMd = "Overshoots by **$10^{122}\\times$**, ($T^{\\text{vac}}_{\\mu\\nu}k^\\mu k^\\nu = 0$), $R\\Box^{-2}R$, $\\Lambda$, $w(z)\\neq -1$, $\\dot{G}/G$. Budget $15 to $30 and `$x^2$`."
         let mathAttr = UnifiedMarkdownBuilder.build(mathMd)
         let mathStr = mathAttr.string
@@ -1227,19 +1226,19 @@ struct ChatTests {
             if let n = val as? CGFloat { if n > 1 { sawSup = true }; if n < -1 { sawSub = true } }
         }
         precondition(sawSup && sawSub, "Superscripts and subscripts must carry non-zero baselineOffset")
-        // #3358 Mac ChatScrollPosition keeps following pinned during initial hydration from empty/short content to full log height
+        // Mac ChatScrollPosition keeps following pinned during initial hydration from empty/short content to full log height
         let hydrateNext = ChatScrollPosition.nextFollowing(wasFollowing: true, old: ChatScrollPosition(offset: 0, content: 0, viewport: 600), new: ChatScrollPosition(offset: 0, content: 2800, viewport: 600))
         precondition(hydrateNext.following == true && hydrateNext.pinToBottom == true, "Initial Logs hydration must stay pinned to bottom: \(hydrateNext)")
         let userUpNext = ChatScrollPosition.nextFollowing(wasFollowing: true, old: ChatScrollPosition(offset: 2150, content: 2800, viewport: 600), new: ChatScrollPosition(offset: 1200, content: 2800, viewport: 600))
         precondition(userUpNext.following == false && userUpNext.pinToBottom == false, "Manual scroll-up must unpin Logs following")
-        // #3361 Task-scoped composer auto-associates sent messages with that task and Logs renders clickable ↩ task chip
+        // Task-scoped composer auto-associates sent messages with that task and Logs renders clickable ↩ task chip
         let assocItem = TaskItem(id: 3220, title: "Merge split session agents", status: "done", project: "hive", need: "", updated: 9000)
         let assocRes = Composer.composeTaskAssociatedSend(composed: "Please remove Cmd+R", followUpIds: [], associatedTask: assocItem)
         precondition(assocRes.targetTaskId == 3220 && assocRes.followUpIds == [3220] && assocRes.text == "> Follow up on “Merge split session agents”\n\nPlease remove Cmd+R", "Task composer must auto-associate sent message: \(assocRes)")
         let logEnc = OwnerInlineMessageView.encodedFromLog(assocRes.text, taskId: 3220)
         precondition(logEnc.contains(ChatTextView.followUpStart) && Composer.extractFollowUpIds(logEnc) == [3220], "Logs owner bubble must render clickable FollowUpAttachment chip: \(logEnc)")
         precondition(crMeta1.title == "Ship release" && crMeta1.rightText == "Waiting" && crMeta1.isException && !crMeta1.rightText.contains("·") && crMeta2.rightText == "Hive" && !crMeta2.isException && crProjs.count == 2 && crProjs.first(where: { $0.slug == "hive-app" })?.waitingCount == 1 && crProjs.first(where: { $0.slug == "demo-app" })?.totalCount == 2 && crViews.first(where: { $0.id == "goals" })?.count == 1)
-        // #3422 Waiting-for-owner (`needs`), `idle`, `waiting_on`, and owner tasks must NOT inflate project or agent activeCount
+        // Waiting-for-owner (`needs`), `idle`, `waiting_on`, and owner tasks must NOT inflate project or agent activeCount
         let genIdle = TaskItem(id: 34221, title: "Idle General Agent", status: "idle", project: "", need: "", updated: 9100, agentId: 701)
         let genWait = TaskItem(id: 34222, title: "Waiting General Agent", status: "needs", project: "", need: "Reply", updated: 9200, agentId: 702)
         let genOwnerWait = TaskItem(id: 34223, title: "Draft article", status: "needs", project: "", need: "", updated: 9300, agentId: 702, assignee: "owner")
@@ -1248,11 +1247,11 @@ struct ChatTests {
         precondition(genProjs.first(where: { $0.slug == "" })?.activeCount == 0 && genProjs.first(where: { $0.slug == "" })?.waitingCount == 1, "General waiting/idle/owner tasks must not inflate activeCount: \(genProjs)")
         let genAgents = CalmRailModel.buildProjectAgents([genIdle, genWait, genOwnerWait, genBlocked], projects: []).agents
         precondition(genAgents.allSatisfy { $0.activeCount == 0 } && genAgents.filter { $0.waitingCount > 0 }.count == 1, "Waiting/idle agent sessions must have activeCount == 0")
-        // #3421 AlwaysOnAgent parses enabled, history, gaps, and recent_runs for unified full-page views
+        // AlwaysOnAgent parses enabled, history, gaps, and recent_runs for unified full-page views
         let cmAgent = AlwaysOnAgent(["id": "consolidation_manager", "name": "Consolidation Manager", "status": "watching", "pending_events": 2, "open_decisions": 1, "history": [["at": 1000, "summary_text": "All clean"]]])
         let idxAgent = AlwaysOnAgent(["id": "continuous_indexer", "name": "Index My Life (Continuous)", "enabled": true, "status": "watching", "open_gaps": 1, "gaps": [["id": 5, "scope": "mail", "summary": "Sync mail"]], "recent_runs": [["id": 42, "title": "Index My Life — sync", "status": "done", "updated": 2000]]])
         precondition(cmAgent.history.count == 1 && idxAgent.enabled && idxAgent.gaps.count == 1 && idxAgent.recentRuns.count == 1, "AlwaysOnAgent must parse full detail payloads")
-        // #3473/#3474/#3475/#3476/#3478/#3462 Mac UI Redesign: folder projects vs standalone sessions, Cloud vs Local defaultNodes, auto-linked .md/code files, and project-scoped FileViewerTarget
+        // Mac UI Redesign: folder projects vs standalone sessions, Cloud vs Local defaultNodes, auto-linked .md/code files, and project-scoped FileViewerTarget
         let cloudProj = ProjectItem(slug: "cloud-research", title: "Cloud Research", path: "", vmPath: "/opt/cloud-research", defaultNodes: ["vm"])
         let macProj = ProjectItem(slug: "local-app", title: "Local App", path: "/Users/you/local-app", defaultNodes: ["mac"])
         let noFolderProj = ProjectItem(slug: "scratch-proj", title: "Scratch", path: "", hasFolder: false, vmPath: "", defaultNodes: [])
@@ -1267,16 +1266,16 @@ struct ChatTests {
         let folderProjs = CalmRailModel.buildFolderProjects(tasks: [tCloudIdle, tMacIdle, tSolo, tScratch], projects: [cloudProj, macProj, noFolderProj])
         let soloSessions = CalmRailModel.buildStandaloneSessions(tasks: [tCloudIdle, tMacIdle, tSolo, tScratch], projects: [cloudProj, macProj, noFolderProj])
         precondition(folderProjs.map(\.slug).sorted() == ["cloud-research", "local-app"] && soloSessions.count == 2, "Sidebar must separate folder-backed Projects from standalone Sessions: \(folderProjs.map(\.slug)) | \(soloSessions.map(\.title))")
-        // #3538 Sidebar completed count shows unread done in green and total done quietly when read (never noisy active count)
+        // Sidebar completed count shows unread done in green and total done quietly when read (never noisy active count)
         let cloudSum = folderProjs.first { $0.slug == "cloud-research" }!
         let macSum = folderProjs.first { $0.slug == "local-app" }!
         precondition(cloudSum.doneCount == 1 && cloudSum.unreadDoneCount == 1 && macSum.doneCount == 1 && macSum.unreadDoneCount == 0, "Project summaries must track doneCount and unreadDoneCount")
-        // #3897 / R562 Sidebar rows show ONLY waiting count or unread count (never total done or volatile timestamps)
+        // Sidebar rows show ONLY waiting count or unread count (never total done or volatile timestamps)
         let smUnread = CalmRailModel.sidebarCountMeta(waiting: 0, unreadDone: 1, done: 5, active: 8)
         let smRead = CalmRailModel.sidebarCountMeta(waiting: 0, unreadDone: 0, done: 5, active: 8, fallback: "2m")
         let smWait = CalmRailModel.sidebarCountMeta(waiting: 2, unreadDone: 1, done: 5, active: 8)
         precondition(smUnread.text == "1" && smUnread.isGood && smRead.text.isEmpty && !smRead.isGood && smWait.text == "2 waiting" && smWait.isAccent, "sidebarCountMeta must return waiting count, clean green unread count, or empty string")
-        // #3478 Auto-link inline code spans and bare prose file paths while never false-matching URLs, emails, versions, or domains
+        // Auto-link inline code spans and bare prose file paths while never false-matching URLs, emails, versions, or domains
         let autoMd = "Read `ARCHITECTURE_OVERVIEW.md`, `./verify_all.sh`, `cloud/server/hive/gates.rs:440`, and prose SYSTEM_DESIGN.md, AUDIT.md, Exp 20/AUDIT/README.md. Ignore https://example.com/test.md, a@b.com, v1.2.3, and example.com."
         let autoAttr = UnifiedMarkdownBuilder.build(autoMd, projectSlug: "cloud-research")
         var autoLinks: [String] = []
@@ -1291,7 +1290,7 @@ struct ChatTests {
         let parsedProjFile = FileViewerTarget.parse("hive://file?path=ARCHITECTURE_OVERVIEW.md&project=cloud-research")
         precondition(parsedProjFile?.path == "ARCHITECTURE_OVERVIEW.md" && parsedProjFile?.projectSlug == "cloud-research" && parsedProjFile?.kind == .markdown, "FileViewerTarget.parse must preserve projectSlug for VM/project-scoped files")
         precondition(ProjectBrowserController.normalizedURLString("localhost:3000") == "http://localhost:3000" && ProjectBrowserController.normalizedURLString("example.com/docs") == "https://example.com/docs", "ProjectBrowserController must normalize URLs cleanly")
-        // #3596 Mac HiveIDE Perf & Virtualization: zero-regex IdeStore.summary, background parseDashboardState, server doneCount/unreadDoneCount propagation, and O(N) project focusTask/isCloud
+        // Mac HiveIDE Perf & Virtualization: zero-regex IdeStore.summary, background parseDashboardState, server doneCount/unreadDoneCount propagation, and O(N) project focusTask/isCloud
         precondition(IdeStore.summary("{\"done\":true}") == "", "summary must suppress compact JSON")
         precondition(IdeStore.summary("{ \n\t \"a\": 1 }") == "", "summary must suppress whitespace-padded JSON")
         precondition(IdeStore.summary("prefix {{ \"nested\": 2 }}") == "", "summary must suppress nested-brace JSON")
@@ -1306,8 +1305,8 @@ struct ChatTests {
         let perfSums = CalmRailModel.buildProjects(tasks: parsedDash?.tasks ?? [], projects: parsedDash?.projects ?? [], vmConnected: true)
         let perfSum = perfSums.first { $0.slug == "perf-proj" }
         precondition(perfSum?.doneCount == 142 && perfSum?.unreadDoneCount == 3 && perfSum?.focusTask?.id == 5001 && perfSum?.isCloud == true, "buildProjects must propagate server doneCount/unreadDoneCount and precompute focusTask/isCloud: \(String(describing: perfSum))")
-        // #3741 Sidebar vs Header isCloud parity for external Mac sessions whose focus task is mode == "checklist"
-        let extStateJSON = Data(#"{"projects":[{"slug":"hive","title":"Hive","path":"/Users/you/hive","lead_agent_id":266,"default_nodes":[]}],"tasks":[{"id":6001,"title":"Root external Mac session","status":"done","project":"hive","agent_id":266,"agent_role":"external","agent_name":"antigravity:sess-mac","mode":"external","device":"Evan MacBook","session_is_external":true,"execution_target":"mac","updated":10000,"reviewed_at":10000},{"id":6002,"title":"Checklist working step","status":"working","project":"hive","agent_id":266,"mode":"checklist","device":"","session_is_external":true,"updated":11000}],"now":12000}"#.utf8)
+        // Sidebar vs Header isCloud parity for external Mac sessions whose focus task is mode == "checklist"
+        let extStateJSON = Data(#"{"projects":[{"slug":"hive","title":"Hive","path":"/Users/you/hive","lead_agent_id":266,"default_nodes":[]}],"tasks":[{"id":6001,"title":"Root external Mac session","status":"done","project":"hive","agent_id":266,"agent_role":"external","agent_name":"antigravity:sess-mac","mode":"external","device":"Owner MacBook","session_is_external":true,"execution_target":"mac","updated":10000,"reviewed_at":10000},{"id":6002,"title":"Checklist working step","status":"working","project":"hive","agent_id":266,"mode":"checklist","device":"","session_is_external":true,"updated":11000}],"now":12000}"#.utf8)
         let extParsed = IdeStore.parseDashboardState(data: extStateJSON, prevTok: [:])
         precondition(extParsed?.tasks?.count == 2 && extParsed?.tasks?[0].executionTarget == "mac" && extParsed?.tasks?[1].sessionIsExternal == true && extParsed?.tasks?[1].isExternalSession == true, "parseDashboardState must parse session_is_external and execution_target")
         let extProjList = extParsed?.projects ?? [], extTaskList = extParsed?.tasks ?? []
@@ -1325,7 +1324,7 @@ struct ChatTests {
         let rtExpWin = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 6005, title: "Win", status: "working", project: "", need: "", updated: 1, executionTarget: "windows"), vmConnected: true)
         let rtExpVm = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 6006, title: "Transferred VM", status: "working", project: "hive", need: "", updated: 2, executionTarget: "vm"), tasks: [extSib], vmConnected: false)
         precondition(!rtExpWin.isCloud && rtExpWin.location == "Windows" && rtExpWin.iconName == "desktopcomputer" && rtExpVm.isCloud && rtExpVm.location == "Cloud" && rtExpVm.iconName == "cloud", "Explicit executionTarget must take precedence: \(rtExpWin) | \(rtExpVm)")
-        // #3711/#3761 Unified project naming across sidebar, breadcrumb, and header: folder-backed projects use exact folder basename only
+        // Unified project naming across sidebar, breadcrumb, and header: folder-backed projects use exact folder basename only
         precondition(CalmRailModel.canonicalProjectSlug("/Users/you/hive", projects: []) == "hive" && CalmRailModel.projectLabel(for: "/Users/you/hive", projects: []) == "hive", "Raw folder paths must display exact folder basename without title-casing")
         let foundryProj = ProjectItem(slug: "type-foundry", title: "Type Foundry", path: "/Users/you/type-foundry")
         let hiveProjItem = ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive")
@@ -1335,7 +1334,7 @@ struct ChatTests {
         let namedLead = CalmRailModel.buildProjectLead(slug: "demo-app", allTasks: [namedDivergent], projects: demoProj)
         let namedSide = CalmRailModel.buildProjects(tasks: [namedDivergent], projects: demoProj).first { $0.slug == "demo-app" }
         precondition(namedLead.label == "demo-app" && namedLead.leadAgent?.title == "demo-app" && namedSide?.label == "demo-app", "Folder-backed named projects must display exact folder basename consistently in sidebar, breadcrumb, and header")
-        // #3710 One-click markAllDoneTasksRead clears unread done dots optimistically per project
+        // One-click markAllDoneTasksRead clears unread done dots optimistically per project
         let mStore = IdeStore(defaults: defaults, startPolling: false); mStore.now = 20_000
         mStore.projects = [ProjectItem(slug: "demo-app", title: "Demo App", path: "/Users/you/demo-app", doneCount: 2, unreadDoneCount: 2)]
         mStore.tasks = [TaskItem(id: 6201, title: "Done 1", status: "done", project: "demo-app", need: "", updated: 15_000, reviewedAt: 0, unreadUpdates: 1), TaskItem(id: 6202, title: "Done 2", status: "done", project: "demo-app", need: "", updated: 16_000, reviewedAt: 0, unreadUpdates: 2), TaskItem(id: 6203, title: "Other done", status: "done", project: "other-proj", need: "", updated: 16_000, reviewedAt: 0, unreadUpdates: 1)]
@@ -1346,7 +1345,7 @@ struct ChatTests {
         mStore.markAllDoneTasksRead(projectSlug: "demo-app", nowMs: 21_000)
         precondition(!IdeStore.isPanelTaskUnread(mStore.tasks[0]) && !IdeStore.isPanelTaskUnread(mStore.tasks[1]) && IdeStore.isPanelTaskUnread(mStore.tasks[2]) && mStore.projects[0].unreadDoneCount == 0, "markAllDoneTasksRead must clear all unread done tasks for the target project only")
         precondition(IdeStore.remoteCheckInterval <= 180, "Mac app must poll GitHub Releases frequently (<=180s)")
-        // #3675 Collapsible right-panel Files folder tree
+        // Collapsible right-panel Files folder tree
         let treeEntries = [ProjectFileEntry(path: "README.md", size: 120), ProjectFileEntry(path: "src/ui/App.swift", size: 800), ProjectFileEntry(path: "src/core.swift", size: 400), ProjectFileEntry(path: "docs/guide.md", size: 300)]
         let fileTree = ProjectFileTreeBuilder.buildTree(from: treeEntries)
         precondition(fileTree.count == 3 && fileTree[0].isFolder && fileTree[0].name == "docs" && fileTree[1].isFolder && fileTree[1].name == "src" && fileTree[1].fileCount == 2 && !fileTree[2].isFolder && fileTree[2].name == "README.md", "File tree must group nested folders and sort folders before files: \(fileTree.map(\.name))")
@@ -1354,7 +1353,7 @@ struct ChatTests {
         let expandedSrcRows = ProjectFileTreeBuilder.flatten(nodes: fileTree, expanded: ["src"], forceExpandAll: false)
         let filteredAllRows = ProjectFileTreeBuilder.flatten(nodes: fileTree, expanded: [], forceExpandAll: true)
         precondition(collapsedRows.count == 3 && expandedSrcRows.count == 5 && filteredAllRows.count == 7, "Folder tree flatten must respect expand/collapse and auto-expand matching branches when filtering: \(collapsedRows.count) / \(expandedSrcRows.count) / \(filteredAllRows.count)")
-        // #3670 Clean Logs view filtering (raw JSON, end_turn tails, duplicate system banners, checklist agent prose walls)
+        // Clean Logs view filtering (raw JSON, end_turn tails, duplicate system banners, checklist agent prose walls)
         let noisyLog: [ChatEntry] = [ChatEntry(id: 1, who: "owner", text: "Check the build"), ChatEntry(id: 2, who: "hive", text: "Transferred session to Cloud"), ChatEntry(id: 3, who: "hive", text: "Transferred session to Cloud"), ChatEntry(id: 4, who: "worker", text: "{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.swift\"}}"), ChatEntry(id: 5, who: "tool", text: "Edited App.swift", stepKind: "edit"), ChatEntry(id: 6, who: "agent", text: "Long raw agent prose wall\n{\"done\":true,\"outcome\":\"ok\",\"reply\":\"done\"}"), ChatEntry(id: 7, who: "done", text: "Build green\n{\"done\":true,\"outcome\":\"Build green\"}")]
         let cleanChecklistRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: false, isWaiting: false), rawEnabledRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: true, isWaiting: false)
         precondition(cleanChecklistRows.count == 4 && rawEnabledRows.count == 5, "Logs view must drop raw JSON, dedup banners, and hide checklist raw agent prose walls unless toggled: \(cleanChecklistRows.count) / \(rawEnabledRows.count)")
@@ -1384,7 +1383,7 @@ struct ChatTests {
         let newerSubDeliv = TaskItem(id: 4402, title: "Render v3.5", status: "done", project: "demo-vid", need: "", updated: 5000, outcome: "Rendered [v3.5](/api/files/demo-clip-v3.5.mp4)", parentTaskId: 4401)
         let mentionedDelivs = ProjectFileTreeBuilder.collectMentionedFiles(sessionTasks: [olderDeliv], allTasks: [olderDeliv, newerSubDeliv], subagents: [], taskOutcomes: [:], projectSlug: "demo-vid", projects: [])
         precondition(mentionedDelivs.map(\.name) == ["demo-clip-v3.5.mp4", "demo-clip-v3.4.mp4"] && mentionedDelivs[1].path == "/api/files/demo-clip-v3.4.mp4", "Mentioned in session must surface newest subagent deliverables first and dedup by basename preferring /api/files: \(mentionedDelivs.map(\.path))")
-        // #4321/#4550 Honest server online flag, flat node engine, integer agents[i].tokens, and array depends_on_ids
+        // Honest server online flag, flat node engine, integer agents[i].tokens, and array depends_on_ids
         let nodeJSON = Data(#"{"agents":[{"id":88,"kind":"codex","model":"gpt-5","effort":"high","tokens":6000}],"tasks":[{"id":4551,"title":"Dep task","status":"waiting_on","agent_id":88,"depends_on_ids":[10,12],"updated":60000}],"nodes":[{"id":"iphone-1","name":"Owner iPhone","kind":"ios","seen":1000,"online":false},{"id":"mac-1","name":"Owner MacBook","kind":"mac","seen":1000,"engine":"antigravity","online":true},{"id":"legacy-1","name":"Legacy Node","kind":"linux","seen":50000}],"now":60000}"#.utf8)
         let parsedClean = IdeStore.parseDashboardState(data: nodeJSON, prevTok: [:])!, parsedNodes = parsedClean.nodes!
         precondition(parsedNodes.count == 3 && !parsedNodes[0].isOnline(now: 1500) && parsedNodes[1].isOnline(now: 999_999) && parsedNodes[1].engine == "antigravity" && parsedNodes[2].isOnline(now: 60000) && !parsedNodes[2].isOnline(now: 200_000), "NodeItem must read flat engine and online flag cleanly")
@@ -1412,19 +1411,19 @@ struct ChatTests {
         precondition(stepParsed?.stepKind == "edit" && stepParsed?.stepAdded == 2 && stepParsed?.stepRemoved == 1 && stepParsed?.stepDiff.contains("+c") == true, "ChatEntry.fromStepRow must extract stepDiff & counts")
         let pyHighlighted = SyntaxHighlighter.highlightLine("def run(x): # ok", ext: "py")
         precondition(pyHighlighted.runs.contains { $0.foregroundColor == Color(hex: 0xC4A7F7) } && pyHighlighted.runs.contains { $0.foregroundColor == Ink.faint }, "SyntaxHighlighter must highlight Python keywords and comments")
-        precondition(SubagentHistoryBody.cleanTranscriptText("The following is a <SYSTEM_MESSAGE>...\n• R290 rule\n<USER_REQUEST>Real task</USER_REQUEST>", who: "owner") == "Real task" && SubagentHistoryBody.compactFailoverNote("Auto-switched provider from codex to Antigravity (gemini-4-neon). Upgrade to Plus...") == "Switched to Antigravity (gemini-4-neon)", "SubagentHistoryBody must strip system/rules and collapse failover notes")
-        // #4614 universal Task Outcome selection & commenting (outcome_html WKWebView bridge, image refs, selectable diffs)
+        precondition(SubagentHistoryBody.cleanTranscriptText("The following is a <SYSTEM_MESSAGE>...\n• R12 rule\n<USER_REQUEST>Real task</USER_REQUEST>", who: "owner") == "Real task" && SubagentHistoryBody.compactFailoverNote("Auto-switched provider from codex to Antigravity (gemini-4-neon). Upgrade to Plus...") == "Switched to Antigravity (gemini-4-neon)", "SubagentHistoryBody must strip system/rules and collapse failover notes")
+        // universal Task Outcome selection & commenting (outcome_html WKWebView bridge, image refs, selectable diffs)
         let imgRef = WorkspaceElementRef(label: "Rules screenshot", selector: "img", tag: "img", text: "Rules screenshot", frameHref: "/api/files/18353.png", cropPath: "")
         precondition(imgRef.markdownQuote == "> [Selected image: `Rules screenshot` (/api/files/18353.png)]", "Image WorkspaceElementRef must serialize cleanly with source: \(imgRef.markdownQuote)")
         precondition(TaskDashboard.outcomeSelectionScript.contains("hiveOutcomeSelect") && TaskDashboard.outcomeSelectionScript.contains("selectionchange") && TaskDashboard.pointScript.contains("el.currentSrc"), "TaskDashboard must bridge text selection and image/element picking from outcome_html")
         let _ = SelectableDiffTextView(lines: ["@@ -1 +1 @@", "-old", "+new"], onQuote: { _ in })
-        // #4736 Defensive deduplication of Earlier updates + #4738 Per-file scannable diff parsing/collapse
+        // Defensive deduplication of Earlier updates + Per-file scannable diff parsing/collapse
         let fileIdDupRevs = TaskOutcomeRevision.parseList([
             ["id": 601, "rev": 1, "at": Int64(100), "status": "done", "outcome": "Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R12].", "is_current": false],
             ["id": 0, "rev": 2, "at": Int64(200), "status": "done", "outcome": "Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R13].", "is_current": true]
         ])
         let dedupFileId = TaskOutcomeRevision.deduplicateHistory(fileIdDupRevs)
-        precondition(dedupFileId.count == 1 && dedupFileId[0].rev == 1 && dedupFileId[0].outcome.contains("18877"), "#4736 must suppress file-ID/SHA/rule-only duplicate revision")
+        precondition(dedupFileId.count == 1 && dedupFileId[0].rev == 1 && dedupFileId[0].outcome.contains("18877"), "must suppress file-ID/SHA/rule-only duplicate revision")
         let nearDupRevs = TaskOutcomeRevision.parseList([
             ["id": 701, "rev": 1, "at": Int64(100), "status": "done", "outcome": "Initial draft summary of completely separate billing migration", "outcome_html": "<div>billing</div>", "is_current": false],
             ["id": 702, "rev": 2, "at": Int64(200), "status": "done", "outcome": "Fixed header alignment and spacing across sidebar prompt rows", "is_current": false],
@@ -1432,16 +1431,16 @@ struct ChatTests {
         ])
         let dedupNear = TaskOutcomeRevision.deduplicateHistory(nearDupRevs)
         let dedupResolved = TaskOutcomeWorkspaceView.resolveDisplayedRevision(history: nearDupRevs, pinnedRev: nil, showAll: false)
-        precondition(dedupNear.count == 2 && dedupNear.map(\.rev) == [1, 2] && dedupNear[0].id == 701 && dedupNear[1].id == 0 && dedupResolved.history.count == 2, "#4736 must suppress #4720 near-duplicate rewordings while keeping distinct revisions and renumbering")
+        precondition(dedupNear.count == 2 && dedupNear.map(\.rev) == [1, 2] && dedupNear[0].id == 701 && dedupNear[1].id == 0 && dedupResolved.history.count == 2, "must suppress near-duplicate rewordings while keeping distinct revisions and renumbering")
         let multiFileDiff = "diff --git a/a.swift b/a.swift\nindex 111..222 100644\n--- a/a.swift\n+++ b/a.swift\n@@ -1 +1,2 @@\n-oldA\n+newA1\n+newA2\n@@ -20 +20 @@\n ctx\ndiff --git a/b.py b/b.py\n@@ -1,2 +1 @@\n-oldB1\n-oldB2\n+newB\ndiff --git a/c.ts b/c.ts\n@@ -1 +1 @@\n-oldC\n+newC\ndiff --git a/d.rs b/d.rs\n@@ -1 +1 @@\n-oldD\n+newD"
         let multiDiffSecs = DiffParser.split(multiFileDiff), diffStats = DiffOutcomeView.summaryStats(for: multiDiffSecs), defClosed = DiffOutcomeView.defaultCollapsedIds(for: multiDiffSecs)
-        precondition(!DiffOutcomeView.defaultChangesExpanded && multiDiffSecs.count == 4 && diffStats.files == 4 && diffStats.added == 5 && diffStats.removed == 5 && defClosed == Set([0, 1, 2, 3]) && multiDiffSecs[0].lines == ["-oldA", "+newA1", "+newA2", "⋯", " ctx"], "#4738/#4847/#4851 must collapse Changes & per-file diffs by default, strip git plumbing headers, replace 2nd+ hunks with ⋯, and keep accurate stats")
-        // #4742/#4743/#4747 Mac declutter, clean inline file links, duration suppression, and owner inline prompt rendering
-        precondition(CalmRailTaskRowView.restingDisplayLabel(right: "8h", glyph: .readDone) == "8h" && CalmRailTaskRowView.restingDisplayLabel(right: "", glyph: .running) == "Running" && CalmRailTaskRowView.restingDisplayLabel(right: "Waiting", glyph: .waiting) == "Waiting", "#4742 resting row must show single timestamp or semantic label")
-        precondition(TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 0s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 4s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("2s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("1s / ~15m") == "~15m" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 5s") == "Took 5s" && TaskOutcomeWorkspaceView.cleanDisplayDuration("4m / ~22m") == "4m / ~22m", "#4743 must suppress sub-5s duration noise")
+        precondition(!DiffOutcomeView.defaultChangesExpanded && multiDiffSecs.count == 4 && diffStats.files == 4 && diffStats.added == 5 && diffStats.removed == 5 && defClosed == Set([0, 1, 2, 3]) && multiDiffSecs[0].lines == ["-oldA", "+newA1", "+newA2", "⋯", " ctx"], "must collapse Changes & per-file diffs by default, strip git plumbing headers, replace 2nd+ hunks with ⋯, and keep accurate stats")
+        // Mac declutter, clean inline file links, duration suppression, and owner inline prompt rendering
+        precondition(CalmRailTaskRowView.restingDisplayLabel(right: "8h", glyph: .readDone) == "8h" && CalmRailTaskRowView.restingDisplayLabel(right: "", glyph: .running) == "Running" && CalmRailTaskRowView.restingDisplayLabel(right: "Waiting", glyph: .waiting) == "Waiting", "resting row must show single timestamp or semantic label")
+        precondition(TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 0s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 4s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("2s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("1s / ~15m") == "~15m" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 5s") == "Took 5s" && TaskOutcomeWorkspaceView.cleanDisplayDuration("4m / ~22m") == "4m / ~22m", "must suppress sub-5s duration noise")
         let ownerRaw = PromptTimelineItem.ownerInlineRaw(text: "> Follow up on “Ship v2”\nCheck this\n[Image 1: shot.png]\nAttachment: /var/lib/hive/files/7-shot.png", attachments: [PromptTimelineAttachment(id: "0", name: "shot.png", path: "/api/files/7-shot.png")], followupTaskId: 55, followupTitle: "Ship v2")
         let ownerEnc = OwnerInlineMessageView.encodedFromLog(ownerRaw, taskId: 55)
-        precondition(ownerEnc.contains(ChatTextView.followUpStart) && ownerEnc.contains("\(ChatTextView.imgStart)/api/files/7-shot.png\(ChatTextView.imgEnd)"), "#4747 PromptTimeline owner message must preserve inline follow-up and Image 1 chips: \(ownerEnc)")
+        precondition(ownerEnc.contains(ChatTextView.followUpStart) && ownerEnc.contains("\(ChatTextView.imgStart)/api/files/7-shot.png\(ChatTextView.imgEnd)"), "PromptTimeline owner message must preserve inline follow-up and Image 1 chips: \(ownerEnc)")
         let linkAttr = UnifiedMarkdownBuilder.build("See [Foo.swift](Foo.swift) and `Bar.rs` and SYSTEM_DESIGN.md", baseDir: "/tmp", projectSlug: "hive")
         var linkTints = 0, linkUnderlines = 0
         linkAttr.enumerateAttribute(.link, in: NSRange(location: 0, length: linkAttr.length)) { val, r, _ in
@@ -1449,41 +1448,41 @@ struct ChatTests {
             if linkAttr.attribute(.backgroundColor, at: r.location, effectiveRange: nil) != nil { linkTints += 1 }
             if linkAttr.attribute(.underlineStyle, at: r.location, effectiveRange: nil) != nil { linkUnderlines += 1 }
         }
-        precondition(linkTints == 3 && linkUnderlines == 0, "#4743 inline file links must use subtle tint without underline clutter: tints=\(linkTints) underlines=\(linkUnderlines)")
-        // #4744/#4783 Mac outcome prefetch selection/dedup and empty stalled needs subagent classification
-        let pf1 = TaskItem(id: 47441, title: "Unread", status: "done", project: "hive", need: "", updated: 500, agentId: 77, reviewedAt: 0)
-        var pf2 = TaskItem(id: 47442, title: "Complete", status: "done", project: "hive", need: "", updated: 900, agentId: 77, reviewedAt: 0); pf2.outcomeComplete = true
-        let pf3 = TaskItem(id: 47443, title: "Read", status: "done", project: "hive", need: "", updated: 800, agentId: 77, reviewedAt: 800)
-        let pf4 = TaskItem(id: 47444, title: "Unread older", status: "done", project: "hive", need: "", updated: 400, agentId: 77, reviewedAt: 0)
-        precondition(CalmRailModel.topPrefetchTaskIds(from: [pf3, pf2, pf4, pf1], limit: 8) == [47441, 47444, 47443], "#4744 must prioritize unread before read and skip outcomeComplete")
-        precondition(CalmRailModel.adjacentPrefetchTaskIds(around: 47443, allTasks: [pf1, pf2, pf3, pf4], projects: []).contains(47441), "#4744 must collect adjacent non-complete tasks")
-        let stalledEmpty = IdeStore.sanitizedSubagent(SubagentItem(["id": "agent-99", "name": "Hive CI & Releases", "status": "needs", "task_id": 9999, "why": "", "need": "", "human_required": false]))
-        precondition(!stalledEmpty.isOwnerWaiting && stalledEmpty.needsKind == "paused", "#4783 empty stalled worker must not classify as Waiting on you")
-        // #4784 actionable owner tasks + #4787 1:1 In progress == active subagent parity cap
-        let ownAct = TaskItem(id: 47841, title: "Record demo", status: "open", project: "sino", need: "", updated: 900, assignee: "owner")
-        let ownDone = TaskItem(id: 47842, title: "Done owner", status: "done", project: "sino", need: "", updated: 800, assignee: "owner")
-        let sinoLead = CalmRailModel.buildProjectLead(slug: "sino", allTasks: [TaskItem(id: 47840, title: "Lead", status: "idle", project: "sino", need: "", updated: 500, agentId: 88), ownAct, ownDone], projects: [ProjectItem(slug: "sino", title: "sino", path: "/tmp/sino", leadAgentId: 88)])
-        let sinoSum = CalmRailModel.buildProjects(tasks: [TaskItem(id: 47840, title: "Lead", status: "idle", project: "sino", need: "", updated: 500, agentId: 88), ownAct, ownDone], projects: [ProjectItem(slug: "sino", title: "sino", path: "/tmp/sino", leadAgentId: 88)]).first
-        precondition(sinoLead.ownerTasks.map(\.id) == [47841, 47842] && sinoSum?.waitingCount == 1 && IdeStore.totalOwnerWaitingBadgeCount(tasks: [ownAct, ownDone], approvalsCount: 0) == 1, "#4784 actionable owner task must count in sidebar waiting, dock badge, and lead.ownerTasks")
-        let work5 = (1...5).map { TaskItem(id: 47870 + $0, title: "W\($0)", status: "working", project: "hive", need: "", updated: Int64(100 + $0), mode: "checklist", agentId: 91) }
-        let subs2 = [SubagentItem(["id": "s1", "name": "S1", "status": "working", "task_id": 9001]), SubagentItem(["id": "s2", "name": "S2", "status": "working", "task_id": 9002])]
-        precondition(CalmRailModel.inProgressTaskIds(from: work5, allTasks: work5, subagents: subs2, projects: []).count == 2, "#4787 In progress must cap 1:1 to active subagents count when subagents > 0")
-        // #4807/#4804/#4810/#4812/#4813: memoized rail cache, ProjectLookup, owner task composer, TZ headers, older done pagination, update progress label
-        let perfStore = IdeStore(defaults: defaults, startPolling: false)
-        perfStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/tmp/hive", leadAgentId: 91, doneCount: 40)]
-        perfStore.tasks = work5 + [TaskItem(id: 48101, title: "Sign form", status: "open", project: "hive", need: "", updated: 500, assignee: "owner")]
-        precondition(perfStore.cachedFolderProjects.count == 1 && perfStore.cachedFolderProjects.first?.slug == "hive" && perfStore.cachedActiveSubagentMap.isEmpty, "#4807 cachedFolderProjects & activeSubagentMap must derive and memoize cleanly")
-        perfStore.olderDoneTasksByProject["hive"] = [TaskItem(id: 48131, title: "Archived Done", status: "done", project: "hive", need: "", updated: 50, reviewedAt: 0)]
-        perfStore.selectedChat = 48131
-        precondition(perfStore.task?.id == 48131 && perfStore.olderDoneTasks(for: "hive").map(\.id) == [48131], "#4813 olderDoneTasks must resolve for Done pagination and task detail fallback")
-        perfStore.markPanelTaskReadImmediately(48131, persist: false, nowMs: 1000)
-        precondition((perfStore.olderDoneTask(id: 48131)?.reviewedAt ?? 0) > 0, "#4813 markPanelTaskReadImmediately must update loaded older done task")
-        precondition(IdeStore.updateInstallProgressLabel(detail: "Building and notarizing newest local Hive update…") == "Building local update…" && IdeStore.updateInstallProgressLabel(detail: "[phase 2/5] Compiling") == "Building local update…" && IdeStore.updateInstallProgressLabel(detail: "Downloading Hive abc1234…") == "Downloading update…", "#4804 updateInstallProgressLabel must distinguish local build vs download")
-        // #4831/#4852 local-only drafts + FileViewerModel.computeLocalGitDiff for uncommitted & untracked files + DiffFileSection rawSlice
+        precondition(linkTints == 3 && linkUnderlines == 0, "inline file links must use subtle tint without underline clutter: tints=\(linkTints) underlines=\(linkUnderlines)")
+        // Mac outcome prefetch selection/dedup and empty stalled needs subagent classification
+        let pf1 = TaskItem(id: 47441, title: "Unread", status: "done", project: "hive", need: "", updated: 500, agentId: 77, reviewedAt: 0); var pf2 = TaskItem(id: 47442, title: "Complete", status: "done", project: "hive", need: "", updated: 900, agentId: 77, reviewedAt: 0); pf2.outcomeComplete = true; let pf3 = TaskItem(id: 47443, title: "Read", status: "done", project: "hive", need: "", updated: 800, agentId: 77, reviewedAt: 800); let pf4 = TaskItem(id: 47444, title: "Unread older", status: "done", project: "hive", need: "", updated: 400, agentId: 77, reviewedAt: 0)
+        precondition(CalmRailModel.topPrefetchTaskIds(from: [pf3, pf2, pf4, pf1], limit: 8) == [47441, 47444, 47443] && CalmRailModel.adjacentPrefetchTaskIds(around: 47443, allTasks: [pf1, pf2, pf3, pf4], projects: []).contains(47441), "must prioritize unread before read, skip outcomeComplete, and collect adjacent tasks")
+        let stalledEmpty = IdeStore.sanitizedSubagent(SubagentItem(["id": "agent-99", "name": "Hive CI & Releases", "status": "needs", "task_id": 9999, "why": "", "need": "", "human_required": false])); precondition(!stalledEmpty.isOwnerWaiting && stalledEmpty.needsKind == "paused", "empty stalled worker must not classify as Waiting on you")
+        // actionable owner tasks + 1:1 In progress == active subagent parity cap
+        let ownAct = TaskItem(id: 47841, title: "Record demo", status: "open", project: "demo", need: "", updated: 900, assignee: "owner"); let ownDone = TaskItem(id: 47842, title: "Done owner", status: "done", project: "demo", need: "", updated: 800, assignee: "owner"); let demoProjs = [ProjectItem(slug: "demo", title: "demo", path: "/tmp/demo", leadAgentId: 88)]; let demoTasks = [TaskItem(id: 47840, title: "Lead", status: "idle", project: "demo", need: "", updated: 500, agentId: 88), ownAct, ownDone]
+        let demoLead = CalmRailModel.buildProjectLead(slug: "demo", allTasks: demoTasks, projects: demoProjs); let demoSum = CalmRailModel.buildProjects(tasks: demoTasks, projects: demoProjs).first
+        precondition(demoLead.ownerTasks.map(\.id) == [47841, 47842] && demoSum?.waitingCount == 1 && IdeStore.totalOwnerWaitingBadgeCount(tasks: [ownAct, ownDone], approvalsCount: 0) == 1, "actionable owner task must count in sidebar waiting, dock badge, and lead.ownerTasks")
+        let work5 = (1...5).map { TaskItem(id: 47870 + $0, title: "W\($0)", status: "working", project: "hive", need: "", updated: Int64(100 + $0), mode: "checklist", agentId: 91) }; let subs2 = [SubagentItem(["id": "s1", "name": "S1", "status": "working", "task_id": 9001]), SubagentItem(["id": "s2", "name": "S2", "status": "working", "task_id": 9002])]
+        precondition(CalmRailModel.inProgressTaskIds(from: work5, allTasks: work5, subagents: subs2, projects: []).count == 2, "In progress must cap 1:1 to active subagents count when subagents > 0")
+        // memoized rail cache, ProjectLookup, owner task composer, TZ headers, older done pagination, update progress label
+        let perfStore = IdeStore(defaults: defaults, startPolling: false); perfStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/tmp/hive", leadAgentId: 91, doneCount: 40)]; perfStore.tasks = work5 + [TaskItem(id: 48101, title: "Sign form", status: "open", project: "hive", need: "", updated: 500, assignee: "owner")]
+        precondition(perfStore.cachedFolderProjects.count == 1 && perfStore.cachedFolderProjects.first?.slug == "hive" && perfStore.cachedActiveSubagentMap.isEmpty, "cachedFolderProjects & activeSubagentMap must derive and memoize cleanly")
+        perfStore.olderDoneTasksByProject["hive"] = [TaskItem(id: 48131, title: "Archived Done", status: "done", project: "hive", need: "", updated: 50, reviewedAt: 0)]; perfStore.selectedChat = 48131
+        precondition(perfStore.task?.id == 48131 && perfStore.olderDoneTasks(for: "hive").map(\.id) == [48131], "olderDoneTasks must resolve for Done pagination and task detail fallback")
+        perfStore.markPanelTaskReadImmediately(48131, persist: false, nowMs: 1000); precondition((perfStore.olderDoneTask(id: 48131)?.reviewedAt ?? 0) > 0, "markPanelTaskReadImmediately must update loaded older done task")
+        precondition(IdeStore.updateInstallProgressLabel(detail: "Building and notarizing newest local Hive update…") == "Building local update…" && IdeStore.updateInstallProgressLabel(detail: "[phase 2/5] Compiling") == "Building local update…" && IdeStore.updateInstallProgressLabel(detail: "Downloading Hive abc1234…") == "Downloading update…", "updateInstallProgressLabel must distinguish local build vs download")
+        // local-only drafts + FileViewerModel.computeLocalGitDiff for uncommitted & untracked files + DiffFileSection rawSlice
         var owcCount = 0; let owcSub = perfStore.objectWillChange.sink { _ in owcCount += 1 }; perfStore.setSessionDraftSilently("chat:new", "hello fast typing"); perfStore.draftBinding(for: "task:48101").wrappedValue = "task fast typing"
-        precondition(owcCount == 0 && perfStore.input == "hello fast typing" && perfStore.draft(for: "task:48101") == "task fast typing" && perfStore.draftSaveTasks.isEmpty && perfStore.dirtyDraftKeys.isEmpty, "#4831 typing drafts must be 100% local")
+        precondition(owcCount == 0 && perfStore.input == "hello fast typing" && perfStore.draft(for: "task:48101") == "task fast typing" && perfStore.draftSaveTasks.isEmpty && perfStore.dirtyDraftKeys.isEmpty, "typing drafts must be 100% local")
         let prevRev = perfStore.draftSyncRev; perfStore.appendDictatedText("dictated", forKey: "task:48101"); precondition(perfStore.draftSyncRev != prevRev && perfStore.draft(for: "task:48101").contains("dictated") && owcCount > 0); _ = owcSub
-        let gitTmp = FileManager.default.temporaryDirectory.appendingPathComponent("hive-diff-test-\(UUID().uuidString)"); try? FileManager.default.createDirectory(at: gitTmp, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: gitTmp) }; _ = IdeStore.runSync("/usr/bin/git", ["init", "-q"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.email", "t@example.com"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.name", "T"], cwd: gitTmp.path, pathEnv: ""); let tf = gitTmp.appendingPathComponent("sample.txt"); try? "alpha\n".write(to: tf, atomically: true, encoding: .utf8); _ = IdeStore.runSync("/usr/bin/git", ["add", "sample.txt"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["commit", "-q", "-m", "init"], cwd: gitTmp.path, pathEnv: ""); try? "alpha\nbeta\n".write(to: tf, atomically: true, encoding: .utf8); let locDiff = FileViewerModel.computeLocalGitDiff(localPath: tf.path); let uf = gitTmp.appendingPathComponent("newfile.txt"); try? "brandnew\n".write(to: uf, atomically: true, encoding: .utf8); let untDiff = FileViewerModel.computeLocalGitDiff(localPath: uf.path); precondition(locDiff.contains("+beta") && untDiff.contains("+brandnew") && multiDiffSecs[0].rawSlice.contains("diff --git a/a.swift"), "#4852 local git diff & rawSlice failed")
+        let gitTmp = FileManager.default.temporaryDirectory.appendingPathComponent("hive-diff-test-\(UUID().uuidString)"); try? FileManager.default.createDirectory(at: gitTmp, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: gitTmp) }; _ = IdeStore.runSync("/usr/bin/git", ["init", "-q"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.email", "t@example.com"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["config", "user.name", "T"], cwd: gitTmp.path, pathEnv: ""); let tf = gitTmp.appendingPathComponent("sample.txt"); try? "alpha\n".write(to: tf, atomically: true, encoding: .utf8); _ = IdeStore.runSync("/usr/bin/git", ["add", "sample.txt"], cwd: gitTmp.path, pathEnv: ""); _ = IdeStore.runSync("/usr/bin/git", ["commit", "-q", "-m", "init"], cwd: gitTmp.path, pathEnv: ""); try? "alpha\nbeta\n".write(to: tf, atomically: true, encoding: .utf8); let locDiff = FileViewerModel.computeLocalGitDiff(localPath: tf.path); let uf = gitTmp.appendingPathComponent("newfile.txt"); try? "brandnew\n".write(to: uf, atomically: true, encoding: .utf8); let untDiff = FileViewerModel.computeLocalGitDiff(localPath: uf.path); precondition(locDiff.contains("+beta") && untDiff.contains("+brandnew") && multiDiffSecs[0].rawSlice.contains("diff --git a/a.swift"), "local git diff & rawSlice failed")
+        // Primary project lead stability: prefer active/local external session and prevent hidden siblings from inflating unreadDoneCount
+        let stabLeadOld = TaskItem(id: 8010, title: "Old lead done", status: "done", project: "stab-p", need: "", updated: 9000, agentId: 801, reviewedAt: 9000, outcomeAt: 9000); let stabExtAct = TaskItem(id: 8020, title: "Active local ext", status: "working", project: "stab-p", need: "", updated: 4000, mode: "external", agentId: 802, agentRole: "external", agentName: "antigravity:live-mac", sessionIsExternal: true, executionTarget: "mac"); let stabProj = [ProjectItem(slug: "stab-p", title: "Stab", path: "/tmp/stab-p", leadAgentId: 801, doneCount: 1, unreadDoneCount: 0)]
+        let stabLeadRes = CalmRailModel.buildProjectLead(slug: "stab-p", allTasks: [stabLeadOld, stabExtAct], projects: stabProj); let stabSum = CalmRailModel.buildProjects(tasks: [stabLeadOld, stabExtAct], projects: stabProj).first { $0.slug == "stab-p" }
+        precondition(stabLeadRes.leadAgent?.representative.id == 8020 && stabSum?.focusTask?.id == 8020, "Active local external session must win primary project lead over idle stored lead")
+        let hidSib15 = (0..<15).map { i in TaskItem(id: 8100 + i, title: "Hidden sib \(i)", status: "done", project: "flicker-p", need: "", updated: Int64(8000 + i), agentId: 811, reviewedAt: 0, outcomeAt: Int64(8000 + i)) }; let visExtRead = [TaskItem(id: 8201, title: "Ext read 1", status: "done", project: "flicker-p", need: "", updated: 5000, mode: "external", agentId: 812, agentRole: "external", agentName: "antigravity:local", reviewedAt: 5000, outcomeAt: 5000), TaskItem(id: 8202, title: "Ext read 2", status: "done", project: "flicker-p", need: "", updated: 5100, mode: "external", agentId: 812, agentRole: "external", agentName: "antigravity:local", reviewedAt: 5100, outcomeAt: 5100)]
+        let flProj = [ProjectItem(slug: "flicker-p", title: "Flicker", path: "/tmp/flicker-p", leadAgentId: 0, doneCount: 17, unreadDoneCount: 15)]; let flLead = CalmRailModel.buildProjectLead(slug: "flicker-p", allTasks: hidSib15 + visExtRead, projects: flProj); let flSum = CalmRailModel.buildProjects(tasks: hidSib15 + visExtRead, projects: flProj).first { $0.slug == "flicker-p" }
+        precondition(flLead.leadAgent?.representative.agentId == 812 && flLead.leadAgent?.unreadDoneCount == 0 && flSum?.unreadDoneCount == 0 && flSum?.doneCount == 2, "Hidden sibling session must not hijack lead or inflate unreadDoneCount from 0 to 15: \(String(describing: flSum))")
+        let staleSum = CalmRailModel.buildProjects(tasks: visExtRead, projects: [ProjectItem(slug: "flicker-p", title: "Flicker", path: "/tmp/flicker-p", leadAgentId: 812, doneCount: 2, unreadDoneCount: 15)]).first { $0.slug == "flicker-p" }; let pagedSum = CalmRailModel.buildProjects(tasks: hidSib15 + visExtRead, projects: [ProjectItem(slug: "flicker-p", title: "Flicker", path: "/tmp/flicker-p", leadAgentId: 812, doneCount: 40, unreadDoneCount: 16)]).first { $0.slug == "flicker-p" }
+        precondition(staleSum?.unreadDoneCount == 0 && pagedSum?.unreadDoneCount == 1, "Stale unreadDoneCount must clamp to displayed Done tasks while subtracting hidden sibling unreads: stale=\(String(describing: staleSum?.unreadDoneCount)) paged=\(String(describing: pagedSum?.unreadDoneCount))")
+        var qDraft = ""; let qEd = ChatEditor(text: Binding(get: { qDraft }, set: { qDraft = $0 }), pendingQuote: .constant(nil), pendingElement: .constant(nil), pendingAttachments: .constant([]), submit: { _ in true }, attach: { _ in }, attachmentError: {}); let qCoord = ChatEditor.Coordinator(qEd); let qTv = ChatTextView(); qTv.isEditable = true; qTv.delegate = qCoord; qCoord.bind(qTv)
+        qTv.insertElement(WorkspaceElementRef(label: "Mobile shot", selector: "img", tag: "img", text: "Mobile shot", frameHref: "/api/files/7-shot.png", cropPath: "")); qCoord.pushToBinding(qTv.encodedText); qCoord.reconcileExternalText(qDraft, into: qTv); qTv.insertQuote("Selected line"); qCoord.pushToBinding(qTv.encodedText); qCoord.reconcileExternalText(qDraft, into: qTv)
+        precondition(qTv.encodedText.contains("\(ChatTextView.elemStart)") && qTv.encodedText.contains("\(ChatTextView.quoteStart)Selected line\(ChatTextView.quoteEnd)") && qDraft == qTv.encodedText, "insertElement/insertQuote must persist in encodedText and survive reconcileExternalText: \(qTv.encodedText)")
         let _ = LazyCard { EmptyView() }; let _ = FlatHairlineList { EmptyView() }; let _ = Spinner(); print("PASS: all Mac HiveIDE unit tests")
     }
 }

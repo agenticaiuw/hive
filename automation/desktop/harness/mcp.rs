@@ -384,7 +384,8 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
                 let raw_diff = item["outcome_diff"].as_str().unwrap_or("");
                 let auto_diff;
                 let outcome_diff = if done && raw_diff.trim().is_empty() && !folder.trim().is_empty() {
-                    auto_diff = super::task_diff::capture_task_diff(&folder, tid, raw_outcome, &hook_state::touched_files(&hook_state::default_path(), &sess_id));
+                    let (touched, from_sub) = hook_state::touched_files_for_task(&hook_state::default_path(), &sess_id, tid);
+                    auto_diff = super::task_diff::capture_task_diff_scoped(&folder, tid, raw_outcome, &touched, from_sub);
                     auto_diff.as_str()
                 } else { raw_diff };
                 let mut body = json!({"done":done,"outcome":prep.outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
@@ -568,7 +569,6 @@ pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(St
         "add_rule" => {
             let (folder, _, session, _) = resolve_ctx();
             let (rid, note) = save_rule(a, &session, &folder)?;
-            mark_recorded(&session, true);
             ok(match note { Some(n) => format!("Saved R{rid}. {n}"), None => format!("Saved R{rid}.") })
         }
         "get_rules" => {
@@ -916,9 +916,9 @@ mod tests {
                 "/api/tasks/12/action" => json!({"ok":true,"state":{"clip":2}}),
                 "/api/tasks/12/state" => json!({"state":{"clip":2}}),
                 "/api/ui/kit-guide" => json!({"guide":"hive.viz.graph"}),
-                "/api/memory" => json!({"results":[{"tier":"profile","key":"school","value":"UW Madison"}]}),
-                "/api/objects" => json!({"id":19,"kind":"flight_watch","title":"MSN-SFO"}),
-                p if p.starts_with("/api/objects?") => json!({"objects":[{"id":19,"kind":"flight_watch","title":"MSN-SFO"}]}),
+                "/api/memory" => json!({"results":[{"tier":"profile","key":"school","value":"State University"}]}),
+                "/api/objects" => json!({"id":19,"kind":"flight_watch","title":"PDX-SFO"}),
+                p if p.starts_with("/api/objects?") => json!({"objects":[{"id":19,"kind":"flight_watch","title":"PDX-SFO"}]}),
                 "/api/feedback" => json!({"id":21}),
                 "/api/device/tools" => json!({"devices":[{"id":"b1","kind":"browser","name":"Safari on Mac","online":true}],"tools":[{"name":"browser_screenshot"}]}),
                 "/api/device/call" => json!({"ok":true,"text":"Captured Safari tab.","images":["data:image/png;base64,iVBORw0KGgo="]}),
@@ -1026,8 +1026,8 @@ mod tests {
         assert!(tlist.iter().find(|t| t["name"] == "end_tasks").unwrap()["inputSchema"]["properties"]["fields"].is_object());
         let ar = tool("add_rule", json!({"scope":"","rule":"r","quote":"q","owner_confirmed_global":true,"check_cmd":"cargo test","when":{"event":"on_prompt","keywords":["rust"]}}));
         assert!(!ar.0 && ar.1.contains("R9") && !ar.1.contains("Scoped to folder:"));
-        assert!(tool("memory", json!({"action":"search","query":"Madison"})).1.contains("UW Madison"));
-        assert!(tool("objects", json!({"action":"put","kind":"flight_watch","title":"MSN-SFO"})).1.contains("MSN-SFO"));
+        assert!(tool("memory", json!({"action":"search","query":"Portland"})).1.contains("State University"));
+        assert!(tool("objects", json!({"action":"put","kind":"flight_watch","title":"PDX-SFO"})).1.contains("PDX-SFO"));
         assert!(tool("objects", json!({"action":"feedback","title":"Hook gap","component":"hooks"})).1.contains("#21"));
         assert!(tool("vitals", json!({})).1.contains("\"cached\":true") && tool("vitals", json!({"refresh":true})).1.contains("WARN: VM disk 9.1 GB free"));
         assert!(tool("reinstall", json!({})).1.contains("abc123"));
@@ -1148,6 +1148,11 @@ mod tests {
         hook_state::set_pending_prompt(&hook_state::default_path(), "sess-empty", "Build something ambiguous");
         let ask_new = run("ask_owner", &json!({"question":"Pick storage?","grounded_in":"Checked repo","options":[{"label":"SQLite","recommended":true}]}), &me, &|m, p, b| { calls.borrow_mut().push((format!("{m} {p}"), b.cloned().unwrap_or(Value::Null))); Ok(match p { "/api/requests" => json!({"id":5}), "/api/tasks" => json!({"id":33}), p if p.starts_with("/api/tasks?") => json!([]), _ => json!({"ok":true}) }) }).unwrap();
         assert!(ask_new.0.contains("Paused and presented options") && hook_state::pending_prompt(&hook_state::default_path(), "sess-empty").is_none() && hook_state::has_flag(&hook_state::default_path(), "sess-empty", "paused_needs") && calls.borrow().iter().any(|(c, b)| c == "POST /api/tasks/33/end" && b["done"] == false && b["need"] == "Pick storage?"));
+        // Saving a rule via add_rule must NEVER clear pending_prompt or satisfy the task tracker.
+        hook_state::set_pending_prompt(&hook_state::default_path(), "sess-empty", "Also implement telemetry filter");
+        let saved_r = run("add_rule", &json!({"scope":"folder:/repo/hive","rule":"Always keep filters pure","quote":"always keep filters pure"}), &me, &|_, p, _| Ok(if p == "/api/rules" { json!({"id":19}) } else { json!({"ok":true}) })).unwrap();
+        assert!(saved_r.0.contains("Saved R19") && hook_state::pending_prompt(&hook_state::default_path(), "sess-empty").as_deref() == Some("Also implement telemetry filter"));
+        hook_state::mark_task_recorded(&hook_state::default_path(), "sess-empty", false);
         // task_status(task=N) without explicit session binds panel strictly to task N's own session, never another project's session.
         let hive_task = |_: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
             Ok(match p {

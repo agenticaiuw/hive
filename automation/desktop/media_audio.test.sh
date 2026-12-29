@@ -35,7 +35,7 @@ grep -qF 'deadMicNotice(' automation/desktop/mac/VoiceEngine.swift
 grep -qF 'playDeadMicAlert()' automation/desktop/mac/VoiceEngine.swift
 
 if [ "$(uname -s)" != "Darwin" ]; then
-    echo "PASS: static #4543 media/audio guards (skipped Darwin-only swiftc harness on $(uname -s))"
+    echo "PASS: static media/audio guards (skipped Darwin-only swiftc harness on $(uname -s))"
     exit 0
 fi
 
@@ -53,19 +53,19 @@ import WebKit
 struct MediaAudioTests {
     @MainActor static func main() {
         _ = NSApplication.shared
-        // #4543 Systemic first-play audio readiness across TaskDashboard & ApprovalHTMLPreview (100% headless)
-        let normVid = TaskDashboard.normalizeMediaHTML(#"<video controls preload="metadata" src="/api/files/zhuyinwen-demo-v3.5.mp4"></video>"#)
+        // Systemic first-play audio readiness across TaskDashboard & ApprovalHTMLPreview (100% headless)
+        let normVid = TaskDashboard.normalizeMediaHTML(#"<video controls preload="metadata" src="/api/files/product-demo-v2.mp4"></video>"#)
         precondition(normVid.contains(#"preload="auto""#) && normVid.contains("playsinline") && !normVid.contains("metadata"), "normalizeMediaHTML must upgrade preload=metadata and add playsinline: \(normVid)")
         let normNone = TaskDashboard.normalizeMediaHTML(#"<audio controls preload='none' src="/api/files/1"></audio><video preload src="/api/files/2"></video><video-card preload="metadata"></video-card>"#)
         precondition(normNone.components(separatedBy: #"preload="auto""#).count == 3 && normNone.contains(#"<video-card preload="metadata">"#), "normalizeMediaHTML must upgrade <audio>/bare <video preload> and skip custom tags: \(normNone)")
-        let normDoc = String(decoding: TaskDashboard.prepareMediaDoc(Data(#"<video controls preload="metadata"><source src="/api/files/zhuyinwen-demo-v3.5.mp4" type="video/mp4"></video>"#.utf8), serverBase: "https://hive.example.com", token: "tok123", appMode: true), as: UTF8.self)
+        let normDoc = String(decoding: TaskDashboard.prepareMediaDoc(Data(#"<video controls preload="metadata"><source src="/api/files/product-demo-v2.mp4" type="video/mp4"></video>"#.utf8), serverBase: "https://hive.example.com", token: "tok123", appMode: true), as: UTF8.self)
         precondition(normDoc.contains(#"preload="auto""#) && normDoc.contains("playsinline") && normDoc.contains("https://hive.example.com/api/files/"), "prepareMediaDoc must rewrite /api/files/ and normalize preload=auto: \(normDoc)")
         let normApp = ApprovalHTMLPreview.rewriteHTML(#"<video controls preload="metadata" src="/api/files/demo.mp4"></video>"#, base: "https://hive.example.com", token: "tok123")
         precondition(normApp.contains(#"preload="auto""#) && normApp.contains("playsinline") && normApp.contains("https://hive.example.com/api/files/"), "ApprovalHTMLPreview.rewriteHTML must normalize preload=auto and rewrite /api/files/: \(normApp)")
         let _ = TaskDashboard.sharedMediaDataStore
         precondition(!TaskDashboard.sharedMediaDataStore.isPersistent, "sharedMediaDataStore must be nonPersistent")
         precondition(TaskDashboard.mediaScript.contains("preload") && TaskDashboard.mediaScript.contains("playsInline"), "mediaScript must enforce preload and playsInline")
-        // #4844 Silent-mic early detection (1.0s), single transparent HAL reopen retry, +1.4s failure alert, CoreAudio device notices & audio preservation
+        // Silent-mic early detection (1.0s), single transparent HAL reopen retry, +1.4s failure alert, CoreAudio device notices & audio preservation
         precondition(VoiceEngine.deadMicWatchdogDecision(ticks: 4, retried: false, maxPeakDB: -160, wavPeak: 0) == .ok, "Must not trigger before 1.0s (ticks == 5)")
         precondition(VoiceEngine.deadMicWatchdogDecision(ticks: 5, retried: false, maxPeakDB: -160, wavPeak: 0) == .retry, "Dead-zero at 1.0s (ticks == 5) must trigger single auto-recovery retry")
         precondition(VoiceEngine.deadMicWatchdogDecision(ticks: 5, retried: false, maxPeakDB: -115, wavPeak: 0) == .retry, "Boundary -115 dB + peak 0 at 1.0s must trigger retry")
@@ -110,7 +110,7 @@ struct MediaAudioTests {
         writeWav(speech, to: speechWav)
         let ve = VoiceEngine(loadHistory: false)
         var doneDead = false, doneFail = false
-        Task { await ve.transcribeFileForControl(deadWav, destination: .superwhisper) { _, _ in ("unexpected", false) }; doneDead = true }
+        Task { await ve.transcribeFileForControl(deadWav, destination: .dictate) { _, _ in ("unexpected", false) }; doneDead = true }
         while !doneDead && Date() < Date().addingTimeInterval(1.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         if case .notice(let note) = ve.phase {
             precondition(ve.noticeIsInputIssue && (note.contains("No audio from ") || note.contains("is muted")), "Dead-zero >=1s WAV must surface input notice: \(note)")
@@ -119,7 +119,7 @@ struct MediaAudioTests {
         Task { await ve.transcribeFileForControl(speechWav, destination: .composer) { _, _ in ("", true) }; doneFail = true }
         while !doneFail && Date() < Date().addingTimeInterval(1.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
         precondition(ve.phase == .retry(speechWav, .composer) && FileManager.default.fileExists(atPath: speechWav.path), "Non-zero >0.6s recording must NEVER be discarded on transcription failure")
-        print("PASS: media_audio.test.sh (#4543 first-play audio readiness + #4844 silent-mic recovery)")
+        print("PASS: media_audio.test.sh (first-play audio readiness + silent-mic recovery)")
     }
 }
 SWIFT

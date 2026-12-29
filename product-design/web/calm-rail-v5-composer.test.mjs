@@ -25,7 +25,7 @@ const repoRoot = path.resolve(__dirname, '../..');
 const readRepo = rel => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-test('#3936 All v5 composers render inline contenteditable pills inside the textbox (no separate strip)', () => {
+test('All v5 composers render inline contenteditable pills inside the textbox (no separate strip)', () => {
   const now = 1_767_500_000_000;
   const tasks = [
     { id: 101, agent_id: 10, project: 'hive', title: 'Inline chips task', session_title: 'Hive', status: 'working', mode: 'direct', agent_role: 'worker', updated: now - 1000 },
@@ -74,7 +74,7 @@ test('#3936 All v5 composers render inline contenteditable pills inside the text
     assert.ok(edBlock.includes(needle), `Session inline editor must contain ${needle}`);
   }
 
-  // Full-canvas Task Detail composer (Option A, #4186) renders inline pills inside textbox
+  // Full-canvas Task Detail composer renders inline pills inside textbox
   const ovHtml = renderCalmRailShellHtml({
     state: st, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 101 }, projects, views: [], market: [],
     overlayAttachments: atts.slice(0, 1), overlayFollowUps: fus, overlayQuotes: qs, overlayElements: els, overlayDraft: 'reply text', esc,
@@ -94,7 +94,7 @@ test('#3936 All v5 composers render inline contenteditable pills inside the text
   assert.match(emptyHtml, /data-empty="1"/);
 });
 
-test('#3936 readInlineComposerText excludes chip labels/× text and preserves typed text & newlines', () => {
+test('readInlineComposerText excludes chip labels/× text and preserves typed text & newlines', () => {
   const mkText = v => ({ nodeType: 3, nodeValue: v, textContent: v });
   const mkEl = (tag, attrs = {}, kids = [], cls = []) => ({
     nodeType: 1,
@@ -136,7 +136,7 @@ test('#3936 readInlineComposerText excludes chip labels/× text and preserves ty
   assert.equal(hasInlineComposerContent(chipOnly), true);
 });
 
-test('#3936 handleInlineComposerKeydown: Enter submits, Shift+Enter newline, IME ignored, Backspace removes adjacent chip', () => {
+test('handleInlineComposerKeydown: Enter submits, Shift+Enter newline, IME ignored, Backspace removes adjacent chip', () => {
   let submitted = 0;
   const form = { requestSubmit() { submitted += 1; } };
   const mkEditor = (kids = []) => {
@@ -210,7 +210,7 @@ test('#3936 handleInlineComposerKeydown: Enter submits, Shift+Enter newline, IME
   }
 });
 
-test('#3937 syncComposerDockChips updates patchCache so post-send patching never skips clearing stuck images', () => {
+test('syncComposerDockChips updates patchCache so post-send patching never skips clearing stuck images', () => {
   const mkChip = label => ({
     dataset: { v5ChipKey: 'att:0', v5ChipKind: 'att' },
     innerHTML: label,
@@ -273,7 +273,7 @@ test('#3937 syncComposerDockChips updates patchCache so post-send patching never
   assert.equal(picker.value, '');
 });
 
-test('#3937 Controller submit synchronously clears live composer DOM, chips, and file picker', async () => {
+test('Controller submit synchronously clears live composer DOM, chips, and file picker', async () => {
   let htmlNow = '';
   const rootListeners = new Map();
   let filePickerCleared = false;
@@ -362,7 +362,7 @@ test('#3937 Controller submit synchronously clears live composer DOM, chips, and
   }
 });
 
-test('#3938 Send button uses vivid Hive cobalt blue on Web and cobalt-tinted resting state on Mac', () => {
+test('Send button uses vivid Hive cobalt blue on Web and cobalt-tinted resting state on Mac', () => {
   const v5Css = readRepo('product-design/web/calm-rail-v5.css');
   const sendMatch = v5Css.match(/\.v5-send\s*\{([^}]+)\}/);
   assert.ok(sendMatch, '.v5-send rule must exist in calm-rail-v5.css');
@@ -382,7 +382,7 @@ test('#3938 Send button uses vivid Hive cobalt blue on Web and cobalt-tinted res
   }
 });
 
-test('#3939 All image containers preserve aspect ratio without vertical stretching', () => {
+test('All image containers preserve aspect ratio without vertical stretching', () => {
   const appCss = readRepo('product-design/web/app.css');
   const v5Css = readRepo('product-design/web/calm-rail-v5.css');
   const rpJs = readRepo('product-design/web/calm-rail-v5-right-panel.js');
@@ -398,7 +398,7 @@ test('#3939 All image containers preserve aspect ratio without vertical stretchi
   assert.ok(!rpJs.includes('data-v5-machine-img="${esc(imgSrc)}" style="width:100%"'), 'Machine Browser preview button must not force width:100% stretch');
 });
 
-test('#3940 Right-panel subagent header & mobile CSS prevent clipping on 375px-430px iOS viewports', () => {
+test('Right-panel subagent header & mobile CSS prevent clipping on 375px-430px iOS viewports', () => {
   const html = renderRightPanelHtml({
     open: true,
     tab: 'subagents',
@@ -427,7 +427,7 @@ test('#3940 Right-panel subagent header & mobile CSS prevent clipping on 375px-4
   assert.match(v5Css, /\.v5-ov-close \.v5-kbd\s*\{\s*display:none/);
 });
 
-test('#4005 Web composer Cmd+Z / Cmd+Shift+Z / Ctrl+Z / Ctrl+Y undo & redo across clear, chips, typing, and session isolation', () => {
+test('Web composer Cmd+Z / Cmd+Shift+Z / Ctrl+Z / Ctrl+Y undo & redo across clear, chips, typing, and session isolation', () => {
   const mkEd = (id = '', html = '', scope = '') => {
     const dispatched = [], form = { requestSubmit() {}, querySelector: s => (s === '.v5-comp-editor' ? ed : null), querySelectorAll: s => (s === '.v5-comp-editor' ? [ed] : []) };
     const parseChips = () => [...html.matchAll(/<span([^>]*data-v5-chip-kind="([^"]+)"[^>]*)>(.*?)<\/span>/g)].map(m => {
@@ -481,7 +481,7 @@ test('#4005 Web composer Cmd+Z / Cmd+Shift+Z / Ctrl+Z / Ctrl+Y undo & redo acros
   assert.equal(handleInlineComposerKeydown({ key: 'y', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, 'h');
 });
 
-test('#4789 createLocalOutbox persists FIFO entries, avoids duplicate concurrent flushes, and stops on failure', async () => {
+test('createLocalOutbox persists FIFO entries, avoids duplicate concurrent flushes, and stops on failure', async () => {
   const mem = new Map();
   const storage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
   const ob = createLocalOutbox({ storageKey: 'test.outbox', storage });
@@ -518,7 +518,7 @@ test('#4789 createLocalOutbox persists FIFO entries, avoids duplicate concurrent
   assert.equal(isTransientOutboxError(new Error('Failed to fetch')), true);
 });
 
-test('#4789 Controller persists offline prompt across reload, hydrates timeline, flushes FIFO on online, and drops on Discard', async () => {
+test('Controller persists offline prompt across reload, hydrates timeline, flushes FIFO on online, and drops on Discard', async () => {
   const mem = new Map();
   const storage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
   const makeEnv = () => {
@@ -621,7 +621,7 @@ test('#4789 Controller persists offline prompt across reload, hydrates timeline,
   }
 });
 
-test('#4790, #4786, and Visual Polish Fixes: no first-load legacy flash, no Audit codebase button, truncated timeline runner label', () => {
+test('Visual Polish Fixes: no first-load legacy flash, no Audit codebase button, truncated timeline runner label', () => {
   const idxHtml = readRepo('product-design/web/index.html');
   assert.match(idxHtml, /<style>body\.v5-on>main\{display:none!important\}html,body\{background:#0b0d12\}<\/style>/);
   assert.match(idxHtml, /<body class="v5-on">/);

@@ -131,9 +131,18 @@ if (typeof globalThis !== 'undefined' && !globalThis.__hiveToggleApprovalExpand)
 
 export function approvalsHtml(list, { openApprovalComments, cleanApprovalSummary, esc }) {
   const expandedSet = globalThis.__hiveExpandedApprovals instanceof Set ? globalThis.__hiveExpandedApprovals : new Set();
+  const normEq = (x, y) => Boolean(x && y && x.trim().toLowerCase() === y.trim().toLowerCase());
   return list.map(a => {
     const rescue = a.tool === 'human_rescue', url = /^https?:\/\//i.test(a.target_url || '') ? a.target_url : '';
-    const headline = cleanApprovalSummary(a.summary) || a.task_title || a.target_app || 'Approval needed';
+    const taskTitle = String(a.task_title || '').trim();
+    const headline = cleanApprovalSummary(a.summary) || taskTitle || a.target_app || 'Approval needed';
+    const folderBase = String(a.folder || '').trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+    const projLabel = String(a.project || '').trim() || folderBase || String(a.target_app || '').trim();
+    const reqLabel = taskTitle || String(a.agent_name || '').trim();
+    const ctxParts = [projLabel, reqLabel && !normEq(reqLabel, projLabel) ? reqLabel : ''].filter(Boolean);
+    const ctxHtml = ctxParts.length ? `<div class="ap-ctx">${ctxParts.map((p, i) => `${i > 0 ? '<span class="ap-ctx-sep" aria-hidden="true">/</span>' : ''}<span class="${i === 0 && projLabel ? 'ap-ctx-proj' : 'ap-ctx-task'}">${esc(p)}</span>`).join('')}</div>` : '';
+    const purposeRaw = String(a.purpose || '').trim();
+    const purposeHtml = purposeRaw && !normEq(purposeRaw, headline) && !normEq(purposeRaw, taskTitle) ? `<div class="ap-purpose">${esc(purposeRaw)}</div>` : '';
     const rawDetail = String(a.detail || a.target_url || a.target_app || '').trim();
     const previewHtml = renderOutboundPreviewHtml(a, rawDetail, { esc });
     const detail = !previewHtml && rawDetail && rawDetail !== headline ? rawDetail : '';
@@ -146,7 +155,9 @@ export function approvalsHtml(list, { openApprovalComments, cleanApprovalSummary
     const isExp = canExpand && expandedSet.has(a.id);
     const expandBtn = canExpand ? `<button type="button" class="ap-expand-btn" aria-expanded="${isExp}" onclick="window.__hiveToggleApprovalExpand?.(this,'${esc(a.id)}')">${isExp ? 'Compact' : 'Expand'}</button>` : '';
     return `<div class="banner approval${isExp ? ' is-expanded' : ''}" data-id="${esc(a.id)}">
-      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><div style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${expandBtn}${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer;flex-shrink:0" onclick="openChat(${taskId})">Open task ↗</button>` : ''}</div></div>
+      ${ctxHtml}
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><div style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${expandBtn}${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer;flex-shrink:0" onclick="openApprovalTask(${taskId},'${esc(a.id)}')">Open task ↗</button>` : ''}</div></div>
+      ${purposeHtml}
       ${previewHtml || inlineDetailHtml}
       <div class="acts">
         ${rescue && url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
@@ -166,7 +177,7 @@ const PHONE_ICON = '<rect x="5" y="1.8" width="8" height="14.4" rx="1.8"/><path 
 const KIND = { phone: PHONE_ICON, android: PHONE_ICON, browser: '<circle cx="9" cy="9" r="7"/><path d="M2 9h14M9 2c2.2 2 2.2 12 0 14M9 2c-2.2 2-2.2 12 0 14"/>' };
 const COMPUTER = '<rect x="2.6" y="3.4" width="12.8" height="8.6" rx="1.6"/><path d="M1.2 14.6h15.6"/>';
 
-export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources, vaultHtml = '', ago, esc }) {
+export function devicesPageHtml({ state, settingsTab = 'general', settingsCatalog = null, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources, vaultHtml = '', ago, esc }) {
   const now = state.now || Date.now();
   const tab = ['general', 'devices', 'ai', 'voice', 'rules', 'advanced'].includes(settingsTab) ? settingsTab : 'general';
   const mode = state.autonomy_mode || 'standard';
@@ -234,13 +245,21 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     ['rules', 'Rules & Vault'],
     ['advanced', 'Advanced'],
   ];
+  const handledCatalogKeys = new Set(['autonomy_mode', 'developer_mode', 'autopilot_enabled', 'autopilot_browser_forcelist', 'autopilot_santa_enabled', 'autopilot_ios_supervision']);
+  const catalogList = Array.isArray(settingsCatalog?.settings) ? settingsCatalog.settings : (Array.isArray(settingsCatalog) ? settingsCatalog : (Array.isArray(state?.settings_catalog) ? state.settings_catalog : []));
+  const catalogSec = s => { const sec = String(s?.section || 'general').toLowerCase(); return ['general', 'devices', 'ai', 'voice', 'rules', 'advanced'].includes(sec) ? sec : 'general'; };
+  const catalogTogglesFor = sec => {
+    const items = catalogList.filter(s => s && s.kind === 'toggle' && s.key && !handledCatalogKeys.has(s.key) && !String(s.key).startsWith('approval_policy:') && catalogSec(s) === sec);
+    if (!items.length) return '';
+    return `<div class="label">${sec === 'general' ? 'Preferences &amp; Verification' : 'Options'}</div><div class="card">${items.map(s => { const on = s.current === true || s.current === 1 || String(s.current).toLowerCase() === 'true', k = esc(String(s.key)); return `<div class="row" data-setting-key="${k}"><span>${esc(s.title || s.key)}${s.summary ? `<small>${esc(s.summary)}</small>` : ''}</span><button type="button" class="btn${on ? ' primary' : ''}" role="switch" aria-checked="${on ? 'true' : 'false'}" style="min-height:28px;padding:0 11px;font-size:var(--t-meta)" onclick="toggleCatalogSetting('${k}',${on ? 'false' : 'true'},this)">${on ? 'On' : 'Off'}</button></div>`; }).join('')}</div>`;
+  };
   const panes = {
-    general: iosApp + autonomyCard + srv + log,
-    devices: pair + devs + ext,
-    ai: accts + harnesses,
-    voice,
-    rules: agentBehavior + vaultHtml,
-    advanced: devAdv,
+    general: iosApp + autonomyCard + catalogTogglesFor('general') + srv + log,
+    devices: pair + devs + ext + catalogTogglesFor('devices'),
+    ai: accts + harnesses + catalogTogglesFor('ai'),
+    voice: voice + catalogTogglesFor('voice'),
+    rules: agentBehavior + catalogTogglesFor('rules') + vaultHtml,
+    advanced: devAdv + catalogTogglesFor('advanced'),
   };
   return `<div class="settings-shell"><nav class="settings-nav" aria-label="Settings sections">${tabs.map(([id, lbl]) => `<button type="button" class="snav-item${tab === id ? ' on' : ''}" onclick="setSettingsTab('${id}')">${esc(lbl)}</button>`).join('')}</nav><div class="settings-pane">${panes[tab] || panes.general}</div></div>`;
 }
@@ -479,7 +498,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
         return `<div class="ctrl-card${c.active ? ' active' : ''}"><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:var(--t-body)">${esc(c.title || c.key)}</strong>${curLbl}</div>${c.detail ? `<small style="display:block;color:var(--muted);margin-top:2px">${esc(c.detail)}</small>` : ''}</div><div style="display:flex;align-items:center;gap:6px;flex:none">${btn}<button type="button" class="btn" style="min-height:26px;padding:0 9px;font-size:var(--t-meta)" onclick="openHiveTarget('hive://settings?tab=${esc(c.section || 'general')}')">Settings</button></div></div>`;
       }).join('')}</div>`
     : '';
-  // Quiet collapsed footer for genuine behavioral deltas only — zero inline row buttons (R332), zero unexpandable ellipses (R323).
+  // Quiet collapsed footer for genuine behavioral deltas only — zero inline row buttons, zero unexpandable ellipses.
   const recalled = (Array.isArray(det?.recalled) ? det.recalled : []).filter(r => r.source === 'influence');
   const recalledHtml = recalled.length
     ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:var(--t-meta);color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
@@ -557,7 +576,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     : '';
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
   const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc, mdOpts)}</div>` : '';
-  const frameSec = (h, r, ttl) => h ? `<div class="outcome-frame-wrap" data-outcome-el="widget" data-outcome-label="${esc(ttl || 'HTML widget')}"><iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="autoplay; fullscreen" allowfullscreen src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe><button type="button" class="el-comment-btn" data-comment-el="1" onclick="event.stopPropagation();commentOutcomeElement(this)" title="Comment on this widget" aria-label="Comment on this widget">Comment</button></div>` : '';
+  const frameSec = (h, r, ttl) => h ? `<div class="outcome-frame-wrap" data-outcome-el="widget" data-outcome-label="${esc(ttl || 'HTML widget')}"><iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="autoplay; fullscreen" allowfullscreen src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe><button type="button" class="el-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Quote widget" aria-label="Quote widget">Quote</button></div>` : '';
   const diffSec = d => d ? `<div class="diff-sec">${renderDiffOutcomeHtml(d, esc, { iconFn: fileTypeIconSvg })}</div>` : '';
   const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
   const earlierRevs = revState.history.filter(r => r.rev < (revState.displayed?.rev || 0));

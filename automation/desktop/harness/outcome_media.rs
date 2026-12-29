@@ -1,4 +1,4 @@
-//! Outcome image extraction, local upload rewriting, and cross-task recycled-screenshot blocking (#4746).
+//! Outcome image extraction, local upload rewriting, and cross-task recycled-screenshot blocking.
 use hive_protocol::{canonical_folder, rules::verifiers::strip_markdown_code, write_private_atomic};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};

@@ -3,7 +3,7 @@
 from __future__ import annotations
 import argparse, glob, json, math, os, re, subprocess, sys, time
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +11,6 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SUITE = ROOT / ".hive/evals/harness_eval_suite.json"
 DEFAULT_OUT = ROOT / ".hive/evals/out"
 DEFAULT_TRANSCRIPTS = str(Path.home() / ".gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl")
-CST = timezone(timedelta(hours=-6))
 
 REPEAT_RX = [(re.compile(p, re.I), n) for p, n in [
     (r"\bagain\b", "again"), (r"\bstill\s+(?:not|doesn't|does not|isn't|is not|broken|showing|has|have|failing|buggy|missing|happening|stuck|wrong)\b", "still"),
@@ -32,10 +31,10 @@ TOPICS = [(n, re.compile(rf"\b({p})\b", re.I)) for n, p in [
 AUTO_PRE = ("You are ", "You own Task", "Own and complete Task", "Quick check-in", "Watchdog", "Check-in", "Owner APPROVED", "Owner DENIED", "<SYSTEM_MESSAGE>", "[from ")
 UI_RX = re.compile(r"\b(single-?row|header|subtitle|badge|pill|dot|sidebar|click|contrast|truncat|dark mode|layout shift|scroll|chevron|dropdown|<select|modal|gap|void|left-accent|glow|gradient|sparkle|pulsing|monospace|chart|card|button|overlap)\b", re.I)
 CODE_RX = re.compile(r"\b(svelte|react|rust|typescript|swift|cargo|npm|pip|dependency|crate|route|api|sql|sqlite|schema|test|mock|stub|duplicate|setinputfiles|privacy|pii|secret|localhost)\b", re.I)
-HOOK_RX = re.compile(r"\b(add_tasks|end_tasks|add_rule|ask_owner|subagent|parallel|handoff|commit|git|push|worktree|ci|deploy|browser|tab|needs you|approval|raw id|<details>|outcome|quote|cst|timezone)\b", re.I)
+HOOK_RX = re.compile(r"\b(add_tasks|end_tasks|add_rule|ask_owner|subagent|parallel|handoff|commit|git|push|worktree|ci|deploy|browser|tab|needs you|approval|raw id|<details>|outcome|quote|timezone)\b", re.I)
 PII_CHECKS = [
     (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"), "IPv4", lambda m: m.group(0) in ("127.0.0.1", "0.0.0.0")),
-    (re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|googlemail|icloud|me|mac|outlook|hotmail|yahoo|live|proton|protonmail)\.(?:com|me)\b|[A-Za-z0-9._%+-]+@(?:[a-z0-9-]+\.)*wisc\.edu\b", re.I), "email", lambda m: False),
+    (re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|googlemail|icloud|me|mac|outlook|hotmail|yahoo|live|proton|protonmail)\.(?:com|me)\b", re.I), "email", lambda m: False),
     (re.compile(r"/Users/([A-Za-z0-9._-]+)"), "home path", lambda m: m.group(1).lower() in {"you", "me", "example", "owner", "someone", "test", "user", "name", "..."}),
     (re.compile(r"\b\d{3}[-.]\d{3}[-.]\d{4}\b"), "phone", lambda m: False),
 ]
@@ -106,7 +105,7 @@ def eval_context_efficiency(t_glob: str) -> dict[str, Any]:
     for p in files:
         lines = Path(p).read_text(encoding="utf-8", errors="ignore").splitlines()
         if not any('"USER_INPUT"' in ln and "<USER_REQUEST>" in ln and "<CONTEXT_SUMMARY>" not in ln for ln in lines): continue
-        sess_n += 1; prev_sig, seen_r = None, set()
+        sess_n += 1; prev_sig, seen_r, active_scopes = None, set(), set()
         for ln in lines:
             try: o = json.loads(ln)
             except Exception: continue
@@ -123,7 +122,14 @@ def eval_context_efficiency(t_glob: str) -> dict[str, Any]:
                     else:
                         if mode == "t" and s: mode = "n"
                         if s.startswith(("System vitals", "Hive rule-capture", "Checkpoint reminder")): b["vitals"] += len(rl)
-                        elif re.match(r"^- R\d+\b", s): b["irrel" if re.match(r"^- R(376|429|289|266|259)\b", s) else "sig"] += len(rl)
+                        elif re.match(r"^- R\d+\b", s):
+                            sm = re.search(r"\[(project|folder|domain|scope):([^\]]+)\]", s, re.I)
+                            is_meta_irrel = bool(re.search(r"\[(?:archived|inactive|jit|guide)\]", s, re.I))
+                            if sm:
+                                sc = f"{sm.group(1).lower()}:{sm.group(2).strip().lower()}"
+                                if not active_scopes: active_scopes.add(sc)
+                                elif sc not in active_scopes: is_meta_irrel = True
+                            b["irrel" if is_meta_irrel else "sig"] += len(rl)
                         else: b["sig"] += len(rl)
                 if cur_t: sig = "|".join(sorted(cur_t)); b["tasks" if prev_sig == sig else "sig"] += tc; prev_sig = sig
                 for m in rid_rx.finditer(c):
@@ -171,7 +177,7 @@ def main() -> int:
         print(f"PASS: {len(json.loads(Path(args.suite_path).read_text())['cases'])} sanitized regression cases verified in {args.suite_path}")
         return 0
     snap = load_snapshot(args.db, args.days, args.ssh_host, args.ssh_key)
-    rep = {"generated_at_cst": datetime.now(CST).strftime("%Y-%m-%d %H:%M CST"), "eval_1": eval_repeat_corrections(snap), "eval_2": eval_context_efficiency(args.transcripts_glob), **eval_rules_and_vc(snap, [r.strip() for r in args.repos.split(",") if r.strip()], args.days)}
+    rep = {"generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "eval_1": eval_repeat_corrections(snap), "eval_2": eval_context_efficiency(args.transcripts_glob), **eval_rules_and_vc(snap, [r.strip() for r in args.repos.split(",") if r.strip()], args.days)}
     out_dir = Path(args.out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / "harness_evals_baseline.json"; out.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"status": "ok", "baseline_path": str(out)})); return 0

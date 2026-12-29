@@ -25,10 +25,10 @@
       "spec_ref": "product-design/SPECS.md#L3",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Maintain one obsidian dark-mode UI from product-design/tokens.json; ban light mode and theme/layout overrides.",
+      "summary": "Keep Hive's own app UI aligned with product-design/tokens.json obsidian dark tokens (never imposed on user projects); avoid light-mode or theme override toggles in Hive's own shell.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/**|automation/desktop/**|automation/phone/**|cloud/server/db/settings_catalog.rs"
+        "diff_glob": "product-design/web/**|automation/desktop/**|automation/phone/**|cloud/server/db/settings_catalog.rs"
       },
       "check": {
         "kind": "diff_ban",
@@ -44,14 +44,16 @@
       "spec_ref": "product-design/tokens.json",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Use obsidian dark + crisp blue (#5B9BF8) and Inter font across Hive UI; never introduce yellow accent hex colors.",
+      "summary": "Keep Hive's own app UI aligned with obsidian dark + crisp blue (#5B9BF8) and Inter tokens (scoped strictly to Hive's own UI, not user projects).",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
         "diff_glob": "product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift|automation/desktop/windows/*.cs"
       },
       "check": {
         "kind": "diff_ban",
-        "ban_yellow_hex": true
+        "added_regexes": [
+          "#(?:[def][0-9a-f][a-f][0-9a-f][0-5][0-9a-f]|[ef][0-9a-f]9[0-9a-f][0-3][0-9a-f]|ca8a04|d97706|eab308|eab354|facc15|fbbf24|fde047|f59e0b|ffd700|[def][a-f][0-5])(?![0-9a-f])"
+        ]
       }
     },
     {
@@ -98,20 +100,6 @@
         "added_regexes": [
           "\\b(curl\\s+-|chmod\\s+\\+x|sudo\\s+|brew\\s+install|npm\\s+install|cargo\\s+install)\\b"
         ]
-      }
-    },
-    {
-      "id": "hive.no-agenticaiuw-web-domain",
-      "severity": "block",
-      "exempt_tag": true,
-      "summary": "Do not use unrelated org web domains for Hive runtime endpoints or UI.",
-      "when": {
-        "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "cloud/**|product-design/**|automation/**"
-      },
-      "check": {
-        "kind": "diff_ban",
-        "added_regexes": ["\\bagenticaiuw\\.(?:org|com|edu|io)\\b"]
       }
     },
     {

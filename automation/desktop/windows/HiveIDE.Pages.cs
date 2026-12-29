@@ -218,8 +218,16 @@ public sealed partial class MainWindow {
         var summary = a.Summary.Trim();
         foreach (var pfx in new[] { "Run on Mac:", "Run on Windows:", "Run on VM:" }) if (summary.StartsWith(pfx, StringComparison.OrdinalIgnoreCase)) summary = summary[pfx.Length..].Trim();
         var headline = string.IsNullOrEmpty(summary) ? (a.Title.Length > 0 ? a.Title : task?.Title ?? "Approval needed") : summary;
+        var ctxProj = !string.IsNullOrWhiteSpace(a.ContextProjectLabel) ? a.ContextProjectLabel : (task?.Project ?? "").Trim();
+        var ctxSubj = !string.IsNullOrWhiteSpace(a.Title) ? a.Title.Trim() : (!string.IsNullOrWhiteSpace(task?.Title) ? task!.Title.Trim() : a.AgentName.Trim());
+        if (string.Equals(ctxSubj, ctxProj, StringComparison.OrdinalIgnoreCase) || string.Equals(ctxSubj, headline, StringComparison.OrdinalIgnoreCase)) ctxSubj = "";
+        var ctxLine = string.Join(" / ", new[] { ctxProj, ctxSubj }.Where(x => !string.IsNullOrWhiteSpace(x)));
+        if (ctxLine.Length > 0) content.Children.Add(Lbl(ctxLine, Muted, 11.5, true, m: new(0, 0, 0, 3)));
         var header = DockPair(Chip(a.Rescue ? "Ready for you" : "Approval", Honey, HoneyBg), Dock.Right, Lbl(headline, Fg, 14, true));
         content.Children.Add(header);
+        var purpose = a.Purpose.Trim();
+        if (purpose.Length > 0 && !string.Equals(purpose, headline, StringComparison.OrdinalIgnoreCase) && !string.Equals(purpose, a.Title.Trim(), StringComparison.OrdinalIgnoreCase))
+            content.Children.Add(Lbl(purpose, Muted, 12, m: new(0, 3, 0, 0)));
         var detail = string.IsNullOrEmpty(a.Detail) ? (a.TargetUrl.Length > 0 ? a.TargetUrl : a.TargetApp) : a.Detail;
         if (detail.Length > 0 && !string.Equals(detail.Trim(), headline, StringComparison.Ordinal)) {
             var detBox = new Border { Background = Bg, BorderBrush = Line, BorderThickness = new(1), CornerRadius = new(8), Padding = new(8, 6, 8, 6), Margin = new(0, 4, 0, 4), Visibility = Visibility.Collapsed };

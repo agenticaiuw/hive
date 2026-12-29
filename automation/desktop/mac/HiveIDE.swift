@@ -456,12 +456,12 @@ enum HiveInstance {
             if lock.fd >= 0 { Darwin.close(lock.fd) }; exit(0)
         case .focusExisting:
             if !shouldStartInBackground(arguments: CommandLine.arguments) {
-                DistributedNotificationCenter.default().postNotificationName(.init("com.agenticaiuw.hive.showWindow"), object: nil, userInfo: nil, deliverImmediately: true)
+                DistributedNotificationCenter.default().postNotificationName(.init("app.hive.mac.showWindow"), object: nil, userInfo: nil, deliverImmediately: true)
                 if let target = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others.first ?? holderPid.flatMap({ NSRunningApplication(processIdentifier: $0) }), target.activationPolicy == .regular { target.activate(options: []) }
             }
             if lock.fd >= 0 { Darwin.close(lock.fd) }; exit(0)
         case .replaceExisting:
-            DistributedNotificationCenter.default().postNotificationName(.init("com.agenticaiuw.hive.quitForReplace"), object: "\(me)", userInfo: nil, deliverImmediately: true)
+            DistributedNotificationCenter.default().postNotificationName(.init("app.hive.mac.quitForReplace"), object: "\(me)", userInfo: nil, deliverImmediately: true)
             for app in others { _ = app.terminate() }
             if let hp = holderPid, !others.contains(where: { $0.processIdentifier == hp }) { _ = Darwin.kill(hp, SIGTERM) }
             let deadline = Date().addingTimeInterval(2.5)
@@ -637,10 +637,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
             }
         }
-        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] note in
+        DistributedNotificationCenter.default().addObserver(forName: .init("app.hive.mac.quitForReplace"), object: nil, queue: .main) { [weak self] note in
             if note.object as? String != "\(ProcessInfo.processInfo.processIdentifier)" { self?.quitCompletely() }
         }
-        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in self?.showDesktopWindow() }
+        DistributedNotificationCenter.default().addObserver(forName: .init("app.hive.mac.showWindow"), object: nil, queue: .main) { [weak self] _ in self?.showDesktopWindow() }
         Task { @MainActor in
             HiveInstance.registerSafariExtension(); IdeStore.shared.refreshTtsStatus()
             MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.recoverPendingOnLaunch(); MacWakeWordListener.shared.startIfEnabled()
@@ -779,7 +779,7 @@ struct HiveIDEApp: App {
                 }
             }
         MenuBarExtra {
-            Button("Dictate Everywhere (fn)") { VoiceEngine.shared.toggle(.superwhisper) }
+            Button("Dictate Everywhere (fn)") { VoiceEngine.shared.toggle(.dictate) }
             if !VoiceEngine.shared.lastTranscript.isEmpty {
                 Button("Copy Last Dictation") { VoiceEngine.shared.copyManually(VoiceEngine.shared.lastTranscript) }
             }

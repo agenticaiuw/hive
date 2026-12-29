@@ -175,7 +175,7 @@ export function canonicalProjectSlug(raw, projects = []) {
 // Only actively executing tasks (`working`) count as running/active — never `open`, `queued`, `needs`, `idle`, or `waiting_on`.
 export const ACTIVE_AGENT_STATUSES = new Set(['working']);
 
-export function deriveProjects(state) {
+export function deriveProjects(state, opts = {}) {
   const reg = state?.projects || [], map = new Map(), meta = new Map(reg.map(p => [String(p?.slug || '').trim().toLowerCase(), p]));
   const isArchived = p => String(p?.status || '').toLowerCase() === 'archived';
   const hasFolderOf = p => Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
@@ -212,9 +212,17 @@ export function deriveProjects(state) {
     if (pCreated > 0 && (!g.createdAt || pCreated < g.createdAt)) g.createdAt = pCreated;
     g.label = projectDisplayLabel(sl, { ...(meta.get(sl.toLowerCase()) || p), path: g.path, vm_path: g.vmPath });
   }
+  const rawProjTasksByKey = new Map();
   for (const t of state?.tasks || []) {
-    if (!t || t.status === 'dropped' || isSub(t, reg) || (isBg(t) && t.status !== 'needs')) continue;
-    const sl = resolveProjectKey(t.project), g = ensure(sl, meta.get(sl.toLowerCase()));
+    if (!t || t.status === 'dropped' || (isBg(t) && t.status !== 'needs')) continue;
+    const sl = resolveProjectKey(t.project), lk = String(sl || '').toLowerCase();
+    if (isNamedProject(sl)) {
+      let arr = rawProjTasksByKey.get(lk);
+      if (!arr) { arr = []; rawProjTasksByKey.set(lk, arr); }
+      arr.push(t);
+    }
+    if (isSub(t, reg)) continue;
+    const g = ensure(sl, meta.get(lk));
     g.tasks.push(t);
     if (t.assignee !== 'owner') {
       g.agentTaskCount++;
@@ -231,21 +239,47 @@ export function deriveProjects(state) {
     if (tAt > 0 && (!g.createdAt || tAt < g.createdAt)) g.createdAt = tAt;
     g.latest = Math.max(g.latest, +(t.updated || t.at || 0));
   }
+  const prefSlugLow = canonicalProjectSlug(opts?.preferredProjectSlug || '', reg).toLowerCase();
+  const prefAgentKey = String(opts?.preferredAgentKey || '').trim();
   return [...map.values()].filter(p => (p.tasks.length || p.slug) && !isArchived(meta.get(String(p.slug || '').toLowerCase()))).map(g => {
-    const p = meta.get(String(g.slug || '').toLowerCase());
-    g.done = Math.max(g.done, Number(p?.done_count || 0) || 0);
-    g.unreadDone = Math.max(g.unreadDone, Number(p?.unread_done_count || 0) || 0);
+    const key = String(g.slug || '').toLowerCase(), p = meta.get(key);
+    const ctx = { allTasks: state?.tasks || [], projects: reg };
+    const rawList = isNamedProject(g.slug) ? (rawProjTasksByKey.get(key) || []) : [];
+    const leadInfo = rawList.length ? deriveProjectLead(g.slug, state, [], { projTasks: rawList, preferredAgentKey: prefAgentKey && (!prefSlugLow || prefSlugLow === key) ? prefAgentKey : '' }) : null;
+    if (leadInfo?.leadAgent) {
+      const lead = leadInfo.leadAgent, leadTaskIds = new Set(lead.tasks.map(x => Number(x.id)));
+      const visLead = filterVisibleSessionTasks(lead.tasks, ctx);
+      const visLeadDone = visLead.filter(isTaskDone).length, visLeadUnread = visLead.filter(isTaskUnreadDone).length;
+      const otherTop = rawList.filter(t => t && t.assignee !== 'owner' && !isExplicitSub(t) && !leadTaskIds.has(Number(t.id)));
+      const otherDone = filterVisibleSessionTasks(otherTop, ctx).filter(isTaskDone).length;
+      const serverDone = Number(p?.done_count || 0) || 0, serverUnread = Number(p?.unread_done_count || 0) || 0;
+      const leadAidMeta = Number(p?.lead_agent_id || 0), chosenAid = Number(lead.rep?.agent_id || 0);
+      const leadMatchesServer = leadAidMeta <= 0 || chosenAid <= 0 || leadAidMeta === chosenAid;
+      const hasUnloadedDone = leadMatchesServer && otherDone === 0 && serverDone > visLeadDone;
+      g.tasks = sortSessionTasks([...lead.tasks, ...leadInfo.ownerTasks]);
+      g.done = hasUnloadedDone ? serverDone : visLeadDone;
+      g.unreadDone = hasUnloadedDone ? Math.max(visLeadUnread, serverUnread) : visLeadUnread;
+      g.working = lead.working; g.active = lead.active;
+      g.ownWaiting = lead.ownWaiting;
+      g.subOwnerWaiting = Math.max(lead.subOwnerWaiting, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
+      g.waiting = g.ownWaiting + g.subOwnerWaiting;
+      g.rep = lead.rep;
+      if (chosenAid > 0) g.leadAgentId = chosenAid;
+      if (Number(lead.rep?.id || 0) > 0) g.leadTaskId = Number(lead.rep.id);
+    } else {
+      g.done = Math.max(g.done, Number(p?.done_count || 0) || 0);
+      g.unreadDone = Math.max(g.unreadDone, Number(p?.unread_done_count || 0) || 0);
+      g.subOwnerWaiting = Math.max(g.subWaitFromTasks, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
+      g.waiting = g.ownWaiting + g.subOwnerWaiting;
+      g.tasks = sortSessionTasks(g.tasks);
+      const visAgentTasks = filterVisibleSessionTasks(g.tasks.filter(x => x.assignee !== 'owner'), ctx);
+      g.working = visAgentTasks.filter(x => isTaskInProgress(x, ctx)).length;
+      g.active = g.working;
+      g.rep = g.tasks.find(x => x.assignee !== 'owner' && (isTaskOwnerWaiting(x) || isTaskInProgress(x, ctx))) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
+    }
     g.lastOutcomeAt = Math.max(g.lastOutcomeAt, Number(p?.last_outcome_at || 0));
     const pCreated = Number(p?.created_at || 0);
     if (pCreated > 0 && (!g.createdAt || pCreated < g.createdAt)) g.createdAt = pCreated;
-    g.subOwnerWaiting = Math.max(g.subWaitFromTasks, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
-    g.waiting = g.ownWaiting + g.subOwnerWaiting;
-    g.tasks = sortSessionTasks(g.tasks);
-    const ctx = { allTasks: state?.tasks || [], projects: reg };
-    const visAgentTasks = filterVisibleSessionTasks(g.tasks.filter(x => x.assignee !== 'owner'), ctx);
-    g.working = visAgentTasks.filter(x => isTaskInProgress(x, ctx)).length;
-    g.active = g.working;
-    g.rep = g.tasks.find(x => x.assignee !== 'owner' && (isTaskOwnerWaiting(x) || isTaskInProgress(x, ctx))) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
     return g;
   }).sort((a, b) => (b.lastOutcomeAt - a.lastOutcomeAt) || (b.createdAt - a.createdAt) || a.label.localeCompare(b.label));
 }
@@ -256,8 +290,8 @@ export function sidebarRowMeta({ waiting = 0, unreadDone = 0, hasError = false }
   return { text: '', dotCls: '', metaCls: '' };
 }
 
-export function deriveFolderProjects(state) {
-  return deriveProjects(state).filter(p => p.hasFolder === true);
+export function deriveFolderProjects(state, opts = {}) {
+  return deriveProjects(state, opts).filter(p => p.hasFolder === true);
 }
 
 export function deriveStandaloneSessions(state) {
@@ -360,20 +394,29 @@ export function mergeProjectSubagents(live = [], secondary = []) {
   return sortSessionSubagents([...byId.values()]);
 }
 
-export function deriveProjectLead(slug, state, liveSubagents = []) {
+export function deriveProjectLead(slug, state, liveSubagents = [], opts = {}) {
   const reg = state?.projects || [], canon = canonicalProjectSlug(slug, reg);
   const projMeta = reg.find(p => String(p?.slug || '').toLowerCase() === canon.toLowerCase());
   const label = projectDisplayLabel(canon, projMeta);
-  const projTasks = (state?.tasks || []).filter(t => t && t.status !== 'dropped' && (!isBg(t) || t.status === 'needs') && canonicalProjectSlug(t.project, reg) === canon);
+  const projTasks = Array.isArray(opts?.projTasks) ? opts.projTasks : (state?.tasks || []).filter(t => t && t.status !== 'dropped' && (!isBg(t) || t.status === 'needs') && canonicalProjectSlug(t.project, reg) === canon);
   const ownerTasks = sortSessionTasks(projTasks.filter(t => t.assignee === 'owner'));
   const topAgentRows = projTasks.filter(t => t.assignee !== 'owner' && !isExplicitSub(t));
   const candidates = deriveProjectAgents(topAgentRows, []);
   const leadAid = Number(projMeta?.lead_agent_id || 0), leadTid = Number(projMeta?.lead_task_id || 0);
   const isErrorOnly = a => a.tasks.every(t => t.status === 'needs' && isNeedsError(t));
-  const ranked = [...candidates].sort((a, b) => (Number(isErrorOnly(a)) - Number(isErrorOnly(b))) || (b.waiting - a.waiting) || (b.working - a.working) || (b.active - a.active) || (b.total - a.total) || (b.latest - a.latest));
-  const chosen = (leadAid > 0 && candidates.find(a => a.tasks.some(t => Number(t.agent_id) === leadAid)))
+  const isBgCandidate = a => Boolean(a && a.tasks.length && a.tasks.every(t => isBg(t) || Boolean(t.every) || t.mode === 'cron' || t.mode === 'monitor' || t.is_background === true));
+  const isHealthyExtCandidate = a => Boolean(a && a.tasks.some(t => isExtTask(t) && !(t.status === 'needs' && isNeedsError(t))));
+  const isLiveCandidate = a => Boolean(a && (a.waiting > 0 || a.working > 0 || a.active > 0 || a.tasks.some(t => t && !isTaskDone(t) && t.status !== 'dropped')));
+  const isActiveInteractiveLead = a => !isErrorOnly(a) && !isBgCandidate(a) && isHealthyExtCandidate(a) && isLiveCandidate(a);
+  const ranked = [...candidates].sort((a, b) => (Number(isErrorOnly(a)) - Number(isErrorOnly(b))) || (Number(isBgCandidate(a)) - Number(isBgCandidate(b))) || (Number(isActiveInteractiveLead(b)) - Number(isActiveInteractiveLead(a))) || (b.waiting - a.waiting) || (b.working - a.working) || (b.active - a.active) || (b.total - a.total) || (b.latest - a.latest));
+  const stored = (leadAid > 0 && candidates.find(a => a.tasks.some(t => Number(t.agent_id) === leadAid)))
     || (leadTid > 0 && candidates.find(a => a.tasks.some(t => Number(t.id) === leadTid)))
-    || ranked[0] || null;
+    || null;
+  const prefKey = String(opts?.preferredAgentKey || '').trim();
+  const preferred = prefKey ? (candidates.find(a => a.key === prefKey && !isErrorOnly(a) && !isBgCandidate(a)) || null) : null;
+  const topRanked = ranked[0] || null;
+  const storedUsable = Boolean(stored && !isErrorOnly(stored) && !isBgCandidate(stored) && (isLiveCandidate(stored) || !isActiveInteractiveLead(topRanked)));
+  const chosen = (preferred && (isLiveCandidate(preferred) || !storedUsable)) ? preferred : (storedUsable ? stored : (topRanked || stored));
   if (!chosen) return { slug: canon, label, leadAgent: null, secondarySubagents: sortSessionSubagents(liveSubagents), ownerTasks };
   const chosenAid = Number(chosen.rep?.agent_id || leadAid || 0), chosenTid = Number(chosen.rep?.id || leadTid || 0);
   const leadIds = new Set(chosen.tasks.filter(t => t.assignee !== 'owner').map(t => +t.id));
@@ -451,8 +494,8 @@ export function deriveProjectLead(slug, state, liveSubagents = []) {
     waitingSubagentIds: leadWaitSubIds,
     working: leadWorking,
     active: leadWorking,
-    done: sortedLead.filter(t => t.status === 'done').length,
-    unreadDone: sortedLead.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length,
+    done: visLead.filter(isTaskDone).length,
+    unreadDone: visLead.filter(isTaskUnreadDone).length,
     hasError: sortedLead.some(t => isTaskOwnerWaiting(t) && isNeedsError(t)),
     latest: Math.max(chosen.latest, ...sortedLead.map(t => +(t.updated || t.at || 0))),
   };
@@ -833,7 +876,7 @@ export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = []
   const ctx = { allTasks: allTasks.length ? allTasks : list, subagents, projects };
   const byId = new Map(list.map(t => [Number(t.id), t]));
   // Strict direct 1-hop grouping: attach `t` to visible root `r` only when `t.follows_up_id == r.id`,
-  // `r` is present in `list`, and `r` is not itself attached as a child (#4845).
+  // `r` is present in `list`, and `r` is not itself attached as a child.
   const attachedParent = new Map(), hasChildren = new Set();
   for (const t of [...list].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0))) {
     const tid = Number(t.id) || 0, pid = Number(t.follows_up_id || 0);
@@ -1121,7 +1164,7 @@ export function resolveAgentNavTarget(id, state, { byId = null, sessionSubs = nu
   return { kind: 'agent', key: sessionGroupKey(t), repId: t.id, tab, subId: '' };
 }
 export const firstUnreadTaskId = (tasks = [], projects = [], opts = {}) => buildUnreadTaskQueue(tasks, projects, opts)[0] || 0;
-const stepChev = pts => `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="${pts}"/></svg>`;
+const stepChev = pts => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="${pts}"/></svg>`;
 export function renderUnreadStepperHtml(nav, esc) {
   const n = nav || { total: 0, position: 0, prevId: 0, nextId: 0, prevTip: 'No unread tasks', nextTip: 'No unread tasks', curProjLabel: '' };
   const btn = (attr, id, tip, pts) => `<button type="button" class="v5-ov-step-btn" ${attr}="1"${id > 0 ? '' : ' disabled'} aria-label="${esc(tip)}" title="${esc(tip)}">${stepChev(pts)}</button>`;

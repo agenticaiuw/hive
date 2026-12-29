@@ -27,6 +27,6 @@ Both runners strip `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and 
 
 ## Human Study Checklist (Blind Counterbalanced Pilot)
 
-- **Cohorts:** Balanced **Club Member (CS/dev)** + **Non-CS Control** split (`P01..Pn` anonymous IDs; never store PII).
+- **Cohorts:** Balanced **Developer / Contributor** + **Non-CS Control** split (`P01..Pn` anonymous IDs; never store PII).
 - **Design:** Within-subject **AB/BA counterbalanced** Vanilla Chat vs Hive Workspace across **4 matched task pairs** (`ui-verify.mjs --klm`): (1) multi-block schedule edit, (2) risky outbound approval, (3) walk-away catch-up & mistake triage, (4) inline artifact controls.
 - **Blinding & Metrics:** Neutral UI labels, 1 seeded mistake per triage/approval pair; record **NASA-TLX**, **UMUX-Lite**, **Mistake Catch Rate (%)**, completion time, and follow-up prompts.

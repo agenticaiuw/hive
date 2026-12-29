@@ -1,15 +1,10 @@
 #!/usr/bin/env node
-// Deterministic zero-dependency UI deslop verifier (DOM/CSS geometry + fast static structural checks).
-// Structural checks only (zero hardcoded English phrase lists):
-//   nested-borders  — concentric bordered wrappers (depth >= 2), border clutter, colored left borders, concentric corner radii
-//   density         — card/panel word & element budgets, row line budget, multi-label inputs, routine-state badge ratio
-//   ornamentation   — gradients/glows, grid backgrounds, pulsing dots, emoji/sparkle icons, eyebrows, unusual glyphs, button arrows, >1 primary CTA, font-size budget, mono nav, curved charts
-//   layout-geometry — ragged left alignment, numeric column tabular-nums/right-align, active-tab weight shift, opacity:0 fade traps, inner scrollbars, overflow
-//   interaction     — nested modals, non-clickable list rows with tiny trailing links, stacked toasts, raw <select>
-// Usage:
-//   node product-design/verify/deslop-verify.mjs --dom <file-or-url> [--check all|nested-borders|density|ornamentation|layout-geometry|interaction] [--json]
-//   node product-design/verify/deslop-verify.mjs --static <path...> [--check ...] [--json]
-//   node product-design/verify/deslop-verify.mjs --diff [baseRef] [--check ...] [--json]
+// Deterministic zero-dependency Anti-AI-Slop UI verifier (DOM/CSS + static HTML/CSS/JS/Svelte/TSX/Vue/Swift).
+// Built-In Universal Anti-AI-Slop Checks (ON BY DEFAULT; safe for both light & dark UIs):
+//   nested-borders, density, layout-geometry, interaction
+// Configurable Style Pack / Profile Knobs (OFF BY DEFAULT; via --profile <json>, --style-pack <name>, or flags):
+//   style-pack (max_bg_luminance, banned_hue_bands, ban_middle_dot, ban_native_select, ban_uppercase_eyebrows, ban_gradients, ban_glows, ban_emoji_sparkles, ban_curved_charts)
+// Opt-out: --disable-anti-slop or HIVE_ANTI_SLOP=0.
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -17,389 +12,303 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { findChrome, launchHeadlessBrowser } from './headless-browser.mjs';
 
-export const CHECK_GROUPS = ['nested-borders', 'density', 'ornamentation', 'layout-geometry', 'interaction'];
-const UI_EXT_RE = /\.(?:html|htm|css|svelte|jsx|tsx|vue)$/i;
+export const CHECK_GROUPS = ['nested-borders', 'density', 'layout-geometry', 'interaction', 'style-pack'];
+export const YELLOW_HUE_BAND = Object.freeze({ name: 'yellow', min_hue: 34, max_hue: 68, min_sat: 0.35, min_lum: 0.25, max_lum: 0.85 });
+export const DEFAULT_PROFILE = Object.freeze({
+  anti_slop: true, max_bg_luminance: null, banned_hue_bands: [], ban_yellow: false,
+  ban_middle_dot: false, ban_native_select: false, ban_uppercase_eyebrows: false,
+  ban_gradients: false, ban_glows: false, ban_emoji_sparkles: false, ban_curved_charts: false,
+  ban_button_arrows: false, ban_zero_padded_markers: false, max_primary_buttons: null,
+  max_font_sizes: null, ban_mono_nav: false, ban_unstyled_scrollbars: false,
+});
+export const STYLE_PACKS = Object.freeze({
+  none: Object.freeze({ ...DEFAULT_PROFILE }),
+  'obsidian-minimal': Object.freeze({
+    ...DEFAULT_PROFILE, max_bg_luminance: 0.05, ban_yellow: true, banned_hue_bands: [YELLOW_HUE_BAND],
+    ban_middle_dot: true, ban_native_select: true, ban_uppercase_eyebrows: true, ban_gradients: true,
+    ban_glows: true, ban_emoji_sparkles: true, ban_curved_charts: true, ban_button_arrows: true,
+    ban_zero_padded_markers: true, max_primary_buttons: 1, max_font_sizes: 5, ban_mono_nav: true, ban_unstyled_scrollbars: true,
+  }),
+});
+
+const UI_EXT_RE = /\.(?:html|htm|css|js|mjs|jsx|ts|tsx|svelte|vue|swift)$/i;
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 const CONTAINER_TAGS = new Set(['div', 'section', 'article', 'aside', 'main', 'nav', 'header', 'footer', 'ul', 'ol', 'li', 'dl', 'details', 'figure', 'fieldset', 'form', 'blockquote', 'dialog', 'table']);
 const CARD_CLASS_RE = /\b(?:card|panel|box|tile|sheet|modal|dialog|row|list-row|item-card|approval-card|summary-card)\b/i;
+const PILL_CLASS_RE = /\b(?:badge|pill|tag|chip)\b/i;
+const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u2728\u2B50\u26A1\u2705\u274C\u274E\u26A0\u2764\uFE0F]/u;
+const normGrp = g => (!g || g === 'all') ? 'all' : g === 'ornamentation' ? 'style-pack' : g;
+
+export function isAntiSlopDisabled(opts = {}, env = process.env) {
+  if (opts.disableAntiSlop === true || opts.profile?.anti_slop === false) return true;
+  return /^(?:0|false|off|no)$/i.test(String(env?.HIVE_ANTI_SLOP ?? '').trim());
+}
+export function resolveProfile(opts = {}, env = process.env) {
+  let raw = opts.profile;
+  if (typeof raw === 'string' && raw.trim()) raw = raw.trim().startsWith('{') ? JSON.parse(raw) : JSON.parse(fs.readFileSync(path.resolve(raw), 'utf8'));
+  const pack = opts.stylePack || raw?.style_pack || raw?.base || 'none';
+  if (!STYLE_PACKS[pack]) throw new Error(`Unknown style pack "${pack}". Expected: ${Object.keys(STYLE_PACKS).join(', ')}`);
+  const merged = { ...STYLE_PACKS[pack], ...(raw && typeof raw === 'object' ? raw : {}), ...(opts.profileOverrides || {}) };
+  const bands = Array.isArray(merged.banned_hue_bands) ? [...merged.banned_hue_bands] : [];
+  if (merged.ban_yellow && !bands.some(b => b?.name === 'yellow')) bands.push(YELLOW_HUE_BAND);
+  merged.banned_hue_bands = bands;
+  merged.anti_slop = !isAntiSlopDisabled({ disableAntiSlop: opts.disableAntiSlop, profile: merged }, env);
+  return merged;
+}
+export const hasActiveStyleKnobs = p => Boolean(p.max_bg_luminance != null || p.banned_hue_bands?.length || p.ban_middle_dot || p.ban_native_select || p.ban_uppercase_eyebrows || p.ban_gradients || p.ban_glows || p.ban_emoji_sparkles || p.ban_curved_charts || p.ban_button_arrows || p.ban_zero_padded_markers || p.max_primary_buttons != null || p.max_font_sizes != null || p.ban_mono_nav || p.ban_unstyled_scrollbars);
+function parseHexRgb(hex) {
+  const h = String(hex || '').replace(/^#|^0x/i, '');
+  if (!/^[0-9a-f]+$/i.test(h)) return null;
+  if (h.length === 3) return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)];
+  return (h.length === 6 || h.length === 8) ? [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)] : null;
+}
+const rgbLum = ([r, g, b]) => { const f = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+function rgbInBand([r, g, b], band) {
+  const rn = r / 255, gn = g / 255, bn = b / 255, mx = Math.max(rn, gn, bn), mn = Math.min(rn, gn, bn), d = mx - mn;
+  if (d < 1e-6) return false;
+  const l = (mx + mn) / 2, s = d / (1 - Math.abs(2 * l - 1));
+  let h = mx === rn ? ((gn - bn) / d) % 6 : mx === gn ? (bn - rn) / d + 2 : (rn - gn) / d + 4;
+  h = (h * 60 + 360) % 360;
+  const lo = band.min_hue ?? 0, hi = band.max_hue ?? 360;
+  return (lo <= hi ? (h >= lo && h <= hi) : (h >= lo || h <= hi)) && s >= (band.min_sat ?? 0.35) && l >= (band.min_lum ?? 0.25) && l <= (band.max_lum ?? 0.85);
+}
 
 export function buildDeslopDomExpression(opts = {}) {
-  const cfg = {
-    maxCardWords: opts.maxCardWords ?? 90,
-    maxSectionWords: opts.maxSectionWords ?? 140,
-    maxCardElements: opts.maxCardElements ?? 18,
-    maxViewportControls: opts.maxViewportControls ?? 45,
-    maxCardBorderedBoxes: opts.maxCardBorderedBoxes ?? 5,
-    maxFontSizes: opts.maxFontSizes ?? 5,
-    maxRowLines: opts.maxRowLines ?? 3,
-    badgeRatioThreshold: opts.badgeRatioThreshold ?? 0.5,
-  };
+  const profile = resolveProfile(opts);
+  const cfg = { maxCardWords: opts.maxCardWords ?? 90, maxSectionWords: opts.maxSectionWords ?? 140, maxCardElements: opts.maxCardElements ?? 18, maxCardPills: opts.maxCardPills ?? 4, maxViewportControls: opts.maxViewportControls ?? 45, maxCardBorderedBoxes: opts.maxCardBorderedBoxes ?? 5, maxRowLines: opts.maxRowLines ?? 3, badgeRatioThreshold: opts.badgeRatioThreshold ?? 0.5, profile };
   return `(() => {
-    const CFG = ${JSON.stringify(cfg)};
-    const parseRgb = c => {
-      const m = String(c || '').match(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/);
-      return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null;
-    };
+    const CFG = ${JSON.stringify(cfg)}, PROF = CFG.profile || {};
+    const parseRgb = c => { const m = String(c || '').match(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
+    const relLum = ([r, g, b]) => { const f = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
     const isChromatic = c => !!c && c[3] >= 0.05 && (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2])) >= 25;
-    const vis = el => {
-      if (!el || el.nodeType !== 1) return false;
-      if (el.checkVisibility && !el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false;
-      const s = getComputedStyle(el);
-      if (s.display === 'none' || s.visibility === 'hidden') return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    };
+    const matchesBand = (c, b) => { if (!c || c[3] < 0.05) return false; const rn = c[0] / 255, gn = c[1] / 255, bn = c[2] / 255, mx = Math.max(rn, gn, bn), mn = Math.min(rn, gn, bn), d = mx - mn; if (d < 1e-6) return false; const l = (mx + mn) / 2, s = d / (1 - Math.abs(2 * l - 1)); let h = mx === rn ? ((gn - bn) / d) % 6 : mx === gn ? (bn - rn) / d + 2 : (rn - gn) / d + 4; h = (h * 60 + 360) % 360; const lo = b.min_hue ?? 0, hi = b.max_hue ?? 360; return (lo <= hi ? (h >= lo && h <= hi) : (h >= lo || h <= hi)) && s >= (b.min_sat ?? 0.35) && l >= (b.min_lum ?? 0.25) && l <= (b.max_lum ?? 0.85); };
+    const vis = el => { if (!el || el.nodeType !== 1) return false; if (el.checkVisibility && !el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false; const s = getComputedStyle(el); if (s.display === 'none' || s.visibility === 'hidden') return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
     const visOpaque = el => vis(el) && parseFloat(getComputedStyle(el).opacity) > 0.01;
     const tagCls = el => el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.') : '');
-    const isVisibleBorderSide = (w, st, col) => {
-      if ((parseFloat(w) || 0) < 0.5 || !st || st === 'none' || st === 'hidden') return false;
-      const c = parseRgb(col);
-      return !c || c[3] >= 0.04;
-    };
-    const hasBoxShadowBorder = s => {
-      if (!s.boxShadow || s.boxShadow === 'none') return false;
-      for (const seg of s.boxShadow.split(/,(?![^(]*\\))/)) {
-        const nums = seg.replace(/rgba?\\([^)]*\\)/g, '').match(/-?[\\d.]+px/g) || [];
-        const spread = nums.length >= 4 ? parseFloat(nums[3]) : 0;
-        const blur = nums.length >= 3 ? parseFloat(nums[2]) : 0;
-        const col = parseRgb(seg);
-        if (spread >= 0.5 && blur <= 1 && (!col || col[3] >= 0.05)) return true;
-      }
-      return false;
-    };
-    const CONTROL_SEL = 'input,textarea,select,button,a,code,pre,kbd,hr,svg,img,video,canvas,td,th';
-    const isBorderedBox = el => {
-      if (!visOpaque(el) || el.matches(CONTROL_SEL) || el === document.body || el === document.documentElement) return false;
-      const s = getComputedStyle(el);
-      const sides = [
-        isVisibleBorderSide(s.borderTopWidth, s.borderTopStyle, s.borderTopColor),
-        isVisibleBorderSide(s.borderRightWidth, s.borderRightStyle, s.borderRightColor),
-        isVisibleBorderSide(s.borderBottomWidth, s.borderBottomStyle, s.borderBottomColor),
-        isVisibleBorderSide(s.borderLeftWidth, s.borderLeftStyle, s.borderLeftColor),
-      ].filter(Boolean).length;
-      return sides >= 3 || hasBoxShadowBorder(s);
-    };
-    const isBorderedBadgeOrPill = el => {
-      if (!visOpaque(el) || el.matches('button,input,textarea,select,a,code,pre,kbd')) return false;
-      const r = el.getBoundingClientRect();
-      if (r.height > 40 || r.width > 240) return false;
-      const s = getComputedStyle(el);
-      const sides = [
-        isVisibleBorderSide(s.borderTopWidth, s.borderTopStyle, s.borderTopColor),
-        isVisibleBorderSide(s.borderRightWidth, s.borderRightStyle, s.borderRightColor),
-        isVisibleBorderSide(s.borderBottomWidth, s.borderBottomStyle, s.borderBottomColor),
-        isVisibleBorderSide(s.borderLeftWidth, s.borderLeftStyle, s.borderLeftColor),
-      ].filter(Boolean).length;
-      return sides >= 3;
-    };
+    const visSide = (w, st, col) => (parseFloat(w) || 0) >= 0.5 && st && st !== 'none' && st !== 'hidden' && (!parseRgb(col) || parseRgb(col)[3] >= 0.04);
+    const sideCnt = s => [visSide(s.borderTopWidth, s.borderTopStyle, s.borderTopColor), visSide(s.borderRightWidth, s.borderRightStyle, s.borderRightColor), visSide(s.borderBottomWidth, s.borderBottomStyle, s.borderBottomColor), visSide(s.borderLeftWidth, s.borderLeftStyle, s.borderLeftColor)].filter(Boolean).length;
+    const shadowBorder = s => s.boxShadow && s.boxShadow !== 'none' && s.boxShadow.split(/,(?![^(]*\\))/).some(seg => { const nums = seg.replace(/rgba?\\([^)]*\\)/g, '').match(/-?[\\d.]+px/g) || [], sp = nums.length >= 4 ? parseFloat(nums[3]) : 0, bl = nums.length >= 3 ? parseFloat(nums[2]) : 0, col = parseRgb(seg); return sp >= 0.5 && bl <= 1 && (!col || col[3] >= 0.05); });
+    const isBorderedBox = el => visOpaque(el) && !el.matches('input,textarea,select,button,a,code,pre,kbd,hr,svg,img,video,canvas,td,th') && el !== document.body && el !== document.documentElement && (sideCnt(getComputedStyle(el)) >= 3 || shadowBorder(getComputedStyle(el)));
+    const isBorderedPill = el => { if (!visOpaque(el) || el.matches('button,input,textarea,select,a,code,pre,kbd')) return false; const r = el.getBoundingClientRect(); return r.height <= 40 && r.width <= 240 && sideCnt(getComputedStyle(el)) >= 3; };
+    const isPillLike = sp => { if (!visOpaque(sp) || sp.matches('button,a,input,textarea,select')) return false; if (sp.matches('.badge,.pill,.tag,.chip,[data-badge]')) return true; if (sp.tagName !== 'SPAN') return false; const st = getComputedStyle(sp), bg = parseRgb(st.backgroundColor), rc = sp.getBoundingClientRect(); return (parseFloat(st.borderTopLeftRadius) || 0) >= 6 && rc.height <= 30 && rc.width <= 160 && ((bg && bg[3] >= 0.08) || isBorderedPill(sp)); };
 
-    const allVis = [...document.querySelectorAll('*')].filter(vis);
-    const els = allVis.filter(visOpaque);
-
-    // 1. nested-borders: concentric bordered containers, border clutter density, colored left borders, concentric nested corners
-    const borderedEls = els.filter(el => isBorderedBox(el) || isBorderedBadgeOrPill(el));
-    const borderedSet = new Set(borderedEls);
-    const nestedBorders = [];
+    const allVis = [...document.querySelectorAll('*')].filter(vis), els = allVis.filter(visOpaque);
+    const borderedEls = els.filter(el => isBorderedBox(el) || isBorderedPill(el)), borderedSet = new Set(borderedEls), nestedBorders = [];
     for (const el of borderedEls) {
-      const chain = [tagCls(el)];
-      let depth = 0;
-      for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
-        if (borderedSet.has(p)) { depth++; chain.unshift(tagCls(p)); }
-      }
+      const chain = [tagCls(el)]; let depth = 0;
+      for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) if (borderedSet.has(p)) { depth++; chain.unshift(tagCls(p)); }
       if (depth >= 1) nestedBorders.push({ depth: depth + 1, chain: chain.join(' > ') });
     }
-    const borderClutterCards = [];
-    const cardContainers = els.filter(el => el.matches('article,section,dialog,[role=dialog],.card,.panel,[data-card],.approval-card,.modal') && el !== document.body);
-    for (const c of cardContainers) {
-      const innerBoxes = borderedEls.filter(b => b !== c && c.contains(b)).length;
-      if (innerBoxes > CFG.maxCardBorderedBoxes) borderClutterCards.push({ el: tagCls(c), borderedBoxes: innerBoxes });
-    }
-    const coloredLeftBorders = [];
-    const cornerMismatches = [];
+    const borderClutterCards = els.filter(el => el.matches('article,section,dialog,[role=dialog],.card,.panel,[data-card],.approval-card,.modal') && el !== document.body)
+      .map(c => ({ el: tagCls(c), borderedBoxes: borderedEls.filter(b => b !== c && c.contains(b)).length })).filter(x => x.borderedBoxes > CFG.maxCardBorderedBoxes);
+    const coloredLeftBorders = [], cornerMismatches = [];
     for (const el of els) {
-      const s = getComputedStyle(el);
-      const blw = parseFloat(s.borderLeftWidth) || 0, btw = parseFloat(s.borderTopWidth) || 0;
-      if (blw >= 2 && blw > btw && s.borderLeftStyle !== 'none' && isChromatic(parseRgb(s.borderLeftColor))) {
-        coloredLeftBorders.push(tagCls(el));
-      }
-      const outerR = parseFloat(s.borderTopLeftRadius) || 0;
-      const padL = parseFloat(s.paddingLeft) || 0, padT = parseFloat(s.paddingTop) || 0;
-      const pad = Math.min(padL, padT);
+      const s = getComputedStyle(el), blw = parseFloat(s.borderLeftWidth) || 0, btw = parseFloat(s.borderTopWidth) || 0, blRgb = parseRgb(s.borderLeftColor);
+      if (blw >= 2 && blw > btw && s.borderLeftStyle !== 'none' && (!blRgb || blRgb[3] >= 0.05)) coloredLeftBorders.push(tagCls(el));
+      const outerR = parseFloat(s.borderTopLeftRadius) || 0, padL = parseFloat(s.paddingLeft) || 0, padT = parseFloat(s.paddingTop) || 0, pad = Math.min(padL, padT);
       if (outerR >= 8 && pad >= 4 && el.children.length > 0 && el.children.length <= 8) {
         const pr = el.getBoundingClientRect();
         for (const ch of [...el.children].filter(visOpaque)) {
-          const cs = getComputedStyle(ch);
-          const innerR = parseFloat(cs.borderTopLeftRadius) || 0;
+          if (ch.matches('button,input,select,textarea,a,svg')) continue;
+          const innerR = parseFloat(getComputedStyle(ch).borderTopLeftRadius) || 0;
           if (innerR < 2) continue;
-          const cr = ch.getBoundingClientRect();
-          const flushCorner = Math.abs(cr.left - (pr.left + padL)) <= 3 && (Math.abs(cr.top - (pr.top + padT)) <= 3 || Math.abs((pr.bottom - parseFloat(s.paddingBottom)) - cr.bottom) <= 3);
-          const expected = Math.max(0, outerR - pad);
-          if (flushCorner && Math.abs(innerR - expected) > 4) {
+          const cr = ch.getBoundingClientRect(), expected = Math.max(0, outerR - pad);
+          if (Math.abs(cr.left - (pr.left + padL)) <= 3 && (Math.abs(cr.top - (pr.top + padT)) <= 3 || Math.abs((pr.bottom - parseFloat(s.paddingBottom)) - cr.bottom) <= 3) && Math.abs(innerR - expected) > 4) {
             cornerMismatches.push({ parent: tagCls(el), child: tagCls(ch), outerR: Math.round(outerR), pad: Math.round(pad), innerR: Math.round(innerR), expected: Math.round(expected) });
           }
         }
       }
     }
 
-    // 2. density: word bloat, element count per card, viewport control bloat, row line count, multi-label inputs, routine-state badge ratio
-    const visibleWords = root => {
-      let txt = '';
-      const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      for (let n; (n = tw.nextNode()); ) {
-        const p = n.parentElement;
-        if (p && visOpaque(p) && !p.closest('pre,code,script,style')) txt += ' ' + n.textContent;
-      }
-      return txt.trim().split(/\\s+/).filter(Boolean).length;
-    };
-    const denseCards = [];
-    const crowdedCards = [];
+    const visWords = root => { let t = ''; const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); for (let n; (n = w.nextNode()); ) { const p = n.parentElement; if (p && visOpaque(p) && !p.closest('pre,code,script,style')) t += ' ' + n.textContent; } return t.trim().split(/\\s+/).filter(Boolean).length; };
+    const denseCards = [], crowdedCards = [], excessivePillContainers = [];
     const checkedCards = els.filter(el => el.matches('article,.card,.panel,[data-card],.approval-card,dialog,[role=dialog],.popover,.tooltip,header,.banner') && el !== document.body);
     for (const c of checkedCards) {
-      if (checkedCards.some(other => other !== c && c.contains(other))) continue;
-      const words = visibleWords(c);
-      const limit = c.matches('section,main') ? CFG.maxSectionWords : CFG.maxCardWords;
+      if (checkedCards.some(o => o !== c && c.contains(o))) continue;
+      const words = visWords(c), limit = c.matches('section,main') ? CFG.maxSectionWords : CFG.maxCardWords;
       if (words > limit) denseCards.push({ el: tagCls(c), words, limit });
-      const leafEls = [...c.querySelectorAll('*')].filter(e => {
-        if (!visOpaque(e) || e.closest('svg')) return false;
-        if (e.matches('button,a,input,select,textarea,img,svg')) return true;
-        return [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
-      }).length;
+      const leafEls = [...c.querySelectorAll('*')].filter(e => visOpaque(e) && !e.closest('svg') && (e.matches('button,a,input,select,textarea,img,svg') || [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()))).length;
       if (leafEls > CFG.maxCardElements) crowdedCards.push({ el: tagCls(c), elements: leafEls, limit: CFG.maxCardElements });
+      const pillCount = [...c.querySelectorAll('.badge,.pill,.tag,.chip,[data-badge],span')].filter(isPillLike).length;
+      if (pillCount > CFG.maxCardPills) excessivePillContainers.push({ el: tagCls(c), pills: pillCount, limit: CFG.maxCardPills });
     }
-    const viewportControls = els.filter(el => {
-      if (!el.matches('button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=tab]')) return false;
-      const r = el.getBoundingClientRect();
-      return r.top < window.innerHeight && r.bottom > 0 && r.left < window.innerWidth && r.right > 0;
-    }).length;
+    const viewportControls = els.filter(el => el.matches('button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=tab]') && (() => { const r = el.getBoundingClientRect(); return r.top < innerHeight && r.bottom > 0 && r.left < innerWidth && r.right > 0; })()).length;
     const multiLabelInputs = [];
     for (const grp of els.filter(el => el.matches('.field,.form-field,.form-group,.input-group,fieldset,label') || (el.tagName === 'DIV' && el.querySelector(':scope > input:not([type=hidden]):not([type=checkbox]):not([type=radio]), :scope > select, :scope > textarea')))) {
       const inputs = [...grp.querySelectorAll(':scope > input:not([type=hidden]):not([type=checkbox]):not([type=radio]), :scope > select, :scope > textarea')].filter(visOpaque);
       if (inputs.length !== 1) continue;
-      const nonErrorTexts = [...grp.children].filter(ch => {
-        if (ch === inputs[0] || !visOpaque(ch) || ch.matches('button,svg,input,select,textarea')) return false;
-        if (ch.getAttribute('role') === 'alert' || ch.matches('.error,.field-error,[data-error]')) return false;
-        return (ch.innerText || '').trim().length > 0;
-      });
-      if (nonErrorTexts.length > 1) multiLabelInputs.push({ el: tagCls(grp), labels: nonErrorTexts.length });
+      const lbls = [...grp.children].filter(ch => ch !== inputs[0] && visOpaque(ch) && !ch.matches('button,svg,input,select,textarea,.error,.field-error,[data-error]') && ch.getAttribute('role') !== 'alert' && (ch.innerText || '').trim().length > 0);
+      if (lbls.length > 1) multiLabelInputs.push({ el: tagCls(grp), labels: lbls.length });
     }
-    const rowClutter = [];
-    for (const row of els.filter(el => el.matches('li,.row,.list-row,.rail-task,.agent,.session'))) {
-      const textEls = [...row.querySelectorAll('div,p,small,span,h3,h4,strong')].filter(e => visOpaque(e) && [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()));
-      const lines = new Set(textEls.map(e => Math.round(e.getBoundingClientRect().top / 6))).size;
-      if (lines > CFG.maxRowLines) rowClutter.push({ el: tagCls(row), lines });
-    }
+    const rowClutter = els.filter(el => el.matches('li,.row,.list-row,.rail-task,.agent,.session')).map(row => {
+      const lines = new Set([...row.querySelectorAll('div,p,small,span,h3,h4,strong')].filter(e => visOpaque(e) && [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())).map(e => Math.round(e.getBoundingClientRect().top / 6))).size;
+      return lines > CFG.maxRowLines ? { el: tagCls(row), lines } : null;
+    }).filter(Boolean);
     const routineBadgeLists = [];
-    const listGroups = els.filter(el => el.matches('ul,ol,tbody,.list,.rows,[role=list]'));
-    for (const lg of listGroups) {
+    for (const lg of els.filter(el => el.matches('ul,ol,tbody,.list,.rows,[role=list]'))) {
       const rows = [...lg.children].filter(visOpaque);
       if (rows.length < 3) continue;
-      let badged = 0;
-      for (const r of rows) {
-        const hasBadge = [...r.querySelectorAll('.badge,.pill,.tag,.chip,[data-badge],span')].some(sp => {
-          if (!visOpaque(sp) || sp.matches('button,a,input')) return false;
-          if (sp.matches('.badge,.pill,.tag,.chip,[data-badge]')) return true;
-          const st = getComputedStyle(sp);
-          const bg = parseRgb(st.backgroundColor);
-          const rad = parseFloat(st.borderTopLeftRadius) || 0;
-          const rc = sp.getBoundingClientRect();
-          return rad >= 6 && rc.height <= 30 && rc.width <= 160 && ((bg && bg[3] >= 0.08) || isBorderedBadgeOrPill(sp));
-        });
-        if (hasBadge) badged++;
-      }
-      if (badged / rows.length >= CFG.badgeRatioThreshold) {
-        routineBadgeLists.push({ el: tagCls(lg), badgedRows: badged, totalRows: rows.length });
+      const badged = rows.filter(r => [...r.querySelectorAll('.badge,.pill,.tag,.chip,[data-badge],span')].some(isPillLike)).length;
+      if (badged / rows.length >= CFG.badgeRatioThreshold) routineBadgeLists.push({ el: tagCls(lg), badgedRows: badged, totalRows: rows.length });
+    }
+    const duplicateAdjacent = [], normTxt = t => String(t || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    for (const parent of els.filter(el => el.children.length >= 2)) {
+      const kids = [...parent.children].filter(visOpaque);
+      for (let i = 1; i < kids.length; i++) {
+        const a = kids[i - 1], b = kids[i];
+        const okPair = (a.matches('h1,h2,h3,h4,h5,h6,.title,.heading,.section-title') && b.matches('h1,h2,h3,h4,h5,h6,.title,.heading,.section-title')) || (a.matches('.metric,.stat,.kpi,[data-metric]') && b.matches('.metric,.stat,.kpi,[data-metric]'));
+        if (okPair && normTxt(a.innerText).length >= 3 && normTxt(a.innerText) === normTxt(b.innerText)) duplicateAdjacent.push({ parent: tagCls(parent), text: (a.innerText || '').trim().slice(0, 40) });
       }
     }
 
-    // 3. ornamentation: gradients, glows, grid backgrounds, pulsing dots, emoji/sparkle icons, eyebrows, unusual glyphs, button arrows, multiple primary CTAs, font sizes, mono nav, curved charts
-    const EMOJI_RE = /[\\u{1F300}-\\u{1FAFF}\\u2728\\u2B50\\u26A1\\u2705\\u274C\\u274E\\u26A0\\u2764\\uFE0F]/u;
-    const decorativeGradients = [], chromaticGlows = [], gridBackgrounds = [], pulsingDots = [];
-    const emojiIcons = [], sparkleIcons = [], uppercaseEyebrows = [], unusualGlyphs = [], buttonArrows = [];
-    const zeroPaddedMarkers = [], fontSizeSet = new Set(), primaryButtons = [], monoControls = [], svgChartViolations = [];
+    const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+    const OVERLAY_SEL = 'dialog,[role=dialog],[role=menu],[role=tooltip],.popover,.tooltip,.modal,.lightbox,.overlay,.sheet,details > :not(summary)';
+    const visRect = el => { const r = el.getBoundingClientRect(); let l = r.left, t = r.top, ri = r.right, b = r.bottom; for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) { const s = getComputedStyle(p); if (/(?:auto|scroll|hidden|clip)/.test(s.overflowX + ' ' + s.overflowY)) { const pr = p.getBoundingClientRect(); l = Math.max(l, pr.left); t = Math.max(t, pr.top); ri = Math.min(ri, pr.right); b = Math.min(b, pr.bottom); } } return { left: l, top: t, right: ri, bottom: b, width: Math.max(0, ri - l), height: Math.max(0, b - t) }; };
+    const overlapBoxes = [...document.querySelectorAll('button,a[href],summary,input:not([type=hidden]),textarea,[role=button],[role=tab],.card,.metric,.stat')].filter(el => visOpaque(el) && !el.closest(OVERLAY_SEL)).map(el => ({ el, r: visRect(el) })).filter(x => x.r.width > 1 && x.r.height > 1);
+    const severeOverlaps = [];
+    for (let i = 0; i < overlapBoxes.length; i++) for (let j = i + 1; j < overlapBoxes.length; j++) {
+      const { el: a, r: ra } = overlapBoxes[i], { el: b, r: rb } = overlapBoxes[j];
+      if (a.contains(b) || b.contains(a)) continue;
+      const ix = Math.max(0, Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left)), iy = Math.max(0, Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top));
+      if (ix > 4 && iy > 4 && (ix * iy) / Math.min(ra.width * ra.height, rb.width * rb.height) > 0.15) severeOverlaps.push(tagCls(a) + ' <> ' + tagCls(b));
+    }
+    const clippedTexts = [];
+    for (const el of els) {
+      if (el.matches('script,style,svg,pre,code,input,textarea,select,option') || el.closest('pre,code,svg') || ![...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim().length > 0)) continue;
+      const s = getComputedStyle(el), r = el.getBoundingClientRect();
+      const offscreen = (r.left < -2 || r.right > innerWidth + 2) && !el.closest('[style*="overflow-x: auto"],[style*="overflow-x:auto"]');
+      const clipped = (s.overflowX === 'hidden' || s.overflowX === 'clip' || s.textOverflow === 'ellipsis') && el.scrollWidth > el.clientWidth + 2 && !el.closest('button,a,details,summary,[title],[onclick]');
+      if (offscreen || clipped) clippedTexts.push(tagCls(el) + ':' + (el.innerText || '').trim().slice(0, 28));
+    }
+    const raggedAlignments = [];
+    for (const form of els.filter(el => el.matches('form,.form-stack,[data-stack]'))) {
+      const items = [...form.querySelectorAll(':scope > label,:scope > input:not([type=hidden]),:scope > textarea,:scope > select,:scope > button,:scope > .field,:scope > .form-field,:scope > div')].filter(visOpaque);
+      if (items.length < 3) continue;
+      const lefts = items.map(e => Math.round(e.getBoundingClientRect().left)), baseLeft = lefts.slice().sort((a, b) => a - b)[Math.floor(lefts.length / 2)];
+      const off = items.filter((_, i) => { const d = Math.abs(lefts[i] - baseLeft); return d >= 2 && d <= 14; });
+      if (off.length) raggedAlignments.push({ form: tagCls(form), misaligned: off.map(e => tagCls(e) + '@' + Math.round(e.getBoundingClientRect().left)) });
+    }
+    const NUM_RE = /^[$€£¥+\\-]?\\s*\\d[\\d,.]*(?:\\s*(?:%|USD|EUR|GBP|kWh))?$/, unalignedNumbers = [];
+    for (const tbl of els.filter(el => el.matches('table,.num-list,[data-numeric-list]'))) {
+      const cells = [...tbl.querySelectorAll('td,.num,[data-num]')].filter(el => visOpaque(el) && NUM_RE.test((el.innerText || '').trim()));
+      if (cells.length < 2) continue;
+      const bad = cells.filter(c => { const s = getComputedStyle(c); return !(s.textAlign === 'right' || s.textAlign === 'end' || s.justifyContent === 'flex-end') || !(s.fontVariantNumeric || '').includes('tabular-nums'); });
+      if (bad.length) unalignedNumbers.push({ container: tagCls(tbl), count: bad.length });
+    }
+    const weightShifts = [];
+    for (const nav of els.filter(el => el.matches('nav,.tabs,[role=tablist],.nav'))) {
+      const kids = [...nav.querySelectorAll('button,a,[role=tab]')].filter(visOpaque), on = kids.filter(k => k.classList.contains('active') || k.classList.contains('on') || k.getAttribute('aria-selected') === 'true' || k.getAttribute('aria-pressed') === 'true'), off = kids.filter(k => !on.includes(k));
+      if (on.length && off.length && Math.abs(Math.round(parseFloat(getComputedStyle(on[0]).fontWeight)) - Math.round(parseFloat(getComputedStyle(off[0]).fontWeight))) > 1) weightShifts.push(tagCls(nav));
+    }
+    const fadeTraps = allVis.filter(el => !el.matches('script,style,meta,link,input,select,textarea,option,[hidden],[aria-hidden="true"],.sr-only,.visually-hidden,.tooltip,[role=tooltip],.popover,[role=menu]') && getComputedStyle(el).pointerEvents !== 'none' && (() => { const s = getComputedStyle(el), r = el.getBoundingClientRect(); return r.width >= 40 && r.height >= 16 && parseFloat(s.opacity) === 0 && (el.innerText || '').trim().length > 0 && /opacity/i.test(s.transitionProperty || s.transition || ''); })()).map(tagCls);
+    const visibleModals = els.filter(el => el.matches('dialog,[role=dialog],.modal')).length, stackedToasts = els.filter(el => el.matches('.toast,[role=status].toast,[data-toast]')).length, nonClickableRows = [];
+    for (const row of els.filter(el => el.matches('li,.row,.list-row'))) {
+      if (row.matches('a,button') || getComputedStyle(row).cursor === 'pointer' || row.hasAttribute('onclick')) continue;
+      const acts = [...row.querySelectorAll('a,button')].filter(visOpaque);
+      if (acts.length === 1 && row.getBoundingClientRect().width > 180 && acts[0].getBoundingClientRect().width / row.getBoundingClientRect().width < 0.3) nonClickableRows.push(tagCls(row));
+    }
+
+    // Style-pack metrics (enforced only when enabled in profile)
+    const bgLum = +relLum(parseRgb(getComputedStyle(document.body).backgroundColor) || [255, 255, 255, 1]).toFixed(4);
+    const rawSelects = els.filter(el => el.tagName === 'SELECT').length;
+    const unstyledScrollbars = els.filter(el => el !== document.body && el !== document.documentElement && !el.matches('textarea,pre,code') && /(?:auto|scroll)/.test(getComputedStyle(el).overflowY) && el.scrollHeight > el.clientHeight + 8 && getComputedStyle(el).scrollbarWidth === 'auto').map(tagCls);
+    const EMOJI_DOM_RE = /[\\u{1F300}-\\u{1FAFF}\\u2728\\u2B50\\u26A1\\u2705\\u274C\\u274E\\u26A0\\u2764\\uFE0F]/u;
+    const bannedHueHits = [], decorativeGradients = [], chromaticGlows = [], bezelChrome = [], gridBackgrounds = [], pulsingDots = [];
+    const emojiIcons = [], sparkleIcons = [], uppercaseEyebrows = [], unusualGlyphs = [], buttonArrows = [], zeroPaddedMarkers = [], fontSizeSet = new Set(), primaryButtons = [], monoControls = [], svgChartViolations = [];
     const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     for (let n; (n = tw.nextNode()); ) {
       const p = n.parentElement;
       if (!p || !visOpaque(p) || p.closest('pre,code,script,style')) continue;
       const t = n.textContent || '';
-      if (EMOJI_RE.test(t)) emojiIcons.push(tagCls(p) + ':' + t.trim().slice(0, 32));
+      if (EMOJI_DOM_RE.test(t)) emojiIcons.push(tagCls(p) + ':' + t.trim().slice(0, 32));
       if (/[¶§]/.test(t) || /\\s[·|]\\s/.test(t)) unusualGlyphs.push(tagCls(p) + ':' + t.trim().slice(0, 32));
     }
+    const bands = Array.isArray(PROF.banned_hue_bands) ? PROF.banned_hue_bands : [];
     for (const el of els) {
-      const s = getComputedStyle(el);
-      const bgImg = s.backgroundImage || '';
+      const s = getComputedStyle(el), cls = typeof el.className === 'string' ? el.className : '', bgImg = s.backgroundImage || '';
+      if (bands.length) for (const colStr of [s.color, s.backgroundColor, s.borderTopColor, s.borderLeftColor]) { const rgb = parseRgb(colStr), hit = rgb && bands.find(b => matchesBand(rgb, b)); if (hit) { bannedHueHits.push(tagCls(el) + ':' + (hit.name || 'hue')); break; } }
       if ((el.tagName !== 'INPUT' || el.type !== 'range') && /(?:repeating-)?(?:linear|radial|conic)-gradient\\(/i.test(bgImg)) {
-        const isGrid = /repeating-linear-gradient/i.test(bgImg) || ((bgImg.match(/linear-gradient\\(/gi) || []).length >= 2 && /\\d+px\\s+\\d+px/.test(s.backgroundSize || ''));
-        if (isGrid) gridBackgrounds.push(tagCls(el));
-        else decorativeGradients.push(tagCls(el));
+        if (/repeating-linear-gradient/i.test(bgImg) || ((bgImg.match(/linear-gradient\\(/gi) || []).length >= 2 && /\\d+px\\s+\\d+px/.test(s.backgroundSize || ''))) gridBackgrounds.push(tagCls(el)); else decorativeGradients.push(tagCls(el));
       }
-      if (el.tagName === 'SVG' && el.querySelector('pattern line, pattern path, pattern rect')) {
-        const r = el.getBoundingClientRect();
-        if (r.width >= 200 && r.height >= 120) gridBackgrounds.push(tagCls(el));
-      }
+      if (el.tagName === 'SVG' && el.querySelector('pattern line, pattern path, pattern rect') && el.getBoundingClientRect().width >= 200 && el.getBoundingClientRect().height >= 120) gridBackgrounds.push(tagCls(el));
       if (s.boxShadow && s.boxShadow !== 'none' && !el.matches(':focus,:focus-visible,:focus-within')) {
-        for (const m of s.boxShadow.matchAll(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/g)) {
-          if (isChromatic([+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]])) { chromaticGlows.push(tagCls(el)); break; }
-        }
+        if (/\\binset\\b/i.test(s.boxShadow)) bezelChrome.push(tagCls(el));
+        for (const m of s.boxShadow.matchAll(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/g)) if (isChromatic([+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]])) { chromaticGlows.push(tagCls(el)); break; }
       }
-      const cls = typeof el.className === 'string' ? el.className : '';
-      if (el.classList.contains('fx-pulse') || /\\b(?:dot|status|live|indicator)\\b/i.test(cls)) {
-        const anims = [s.animationName, getComputedStyle(el, '::before').animationName, getComputedStyle(el, '::after').animationName];
-        if (el.classList.contains('fx-pulse') || anims.some(a => a && a !== 'none' && /pulse/i.test(a))) pulsingDots.push(tagCls(el));
-      }
-      if (/sparkle|wand\\.and\\.stars/i.test(cls + ' ' + (el.getAttribute('data-icon') || '') + ' ' + (el.getAttribute('aria-label') || ''))) {
-        sparkleIcons.push(tagCls(el));
-      }
-      if (s.textTransform === 'uppercase' && !el.matches('kbd,.kbd')) {
-        const hasDirect = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
-        const txt = (el.innerText || '').trim();
-        if (hasDirect && txt.length > 3 && txt.length <= 48) uppercaseEyebrows.push(tagCls(el) + ':' + txt.slice(0, 28));
-      }
-      if (el.matches('span,div,small,h2,h3,h4') && !el.closest('ol,table,time,code,pre')) {
-        const direct = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
-        if (/^0[1-9]$/.test(direct)) zeroPaddedMarkers.push(tagCls(el) + ':' + direct);
-      }
-      if (el.tagName === 'BUTTON' && /(?:→|->|➜|➔)\\s*$/.test((el.innerText || '').trim())) {
-        buttonArrows.push(tagCls(el) + ':' + (el.innerText || '').trim().slice(0, 28));
-      }
-      if (el.matches('button,a.btn,a.button,[role=button]') && !el.closest('nav,header')) {
-        const bg = parseRgb(s.backgroundColor), fg = parseRgb(s.color);
-        const explicitPrimary = el.matches('.primary,.btn-primary,[data-primary],button[type=submit]');
-        const highContrastFill = bg && fg && bg[3] >= 0.85 && (Math.abs(bg[0] - fg[0]) + Math.abs(bg[1] - fg[1]) + Math.abs(bg[2] - fg[2]) > 350) && isChromatic(bg);
-        if (explicitPrimary || highContrastFill) primaryButtons.push(tagCls(el));
-      }
-      if (!el.closest('pre,code,kbd,svg')) {
-        const hasTxt = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || el.matches('input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea');
-        if (hasTxt) fontSizeSet.add(Math.round(parseFloat(s.fontSize) * 2) / 2);
-      }
-      if (el.matches('nav button,nav a,[role=tab],[role=menuitem],.tab,.menu-item') && /mono|courier|menlo|consolas/i.test(s.fontFamily)) {
-        monoControls.push(tagCls(el));
-      }
-      if (el.matches('svg.chart,[data-chart] svg,svg[data-chart]') && (el.querySelector('linearGradient,radialGradient') || [...el.querySelectorAll('path')].some(p => /[CSQ]/i.test(p.getAttribute('d') || '')))) {
-        svgChartViolations.push(tagCls(el));
-      }
+      if ((el.classList.contains('fx-pulse') || /\\b(?:dot|status|live|indicator)\\b/i.test(cls)) && (el.classList.contains('fx-pulse') || [s.animationName, getComputedStyle(el, '::before').animationName, getComputedStyle(el, '::after').animationName].some(a => a && a !== 'none' && /pulse/i.test(a)))) pulsingDots.push(tagCls(el));
+      if (/sparkle|wand\\.and\\.stars/i.test(cls + ' ' + (el.getAttribute('data-icon') || '') + ' ' + (el.getAttribute('aria-label') || ''))) sparkleIcons.push(tagCls(el));
+      if (s.textTransform === 'uppercase' && !el.matches('kbd,.kbd') && [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) && (el.innerText || '').trim().length > 3 && (el.innerText || '').trim().length <= 48) uppercaseEyebrows.push(tagCls(el) + ':' + (el.innerText || '').trim().slice(0, 28));
+      if (el.matches('span,div,small,h2,h3,h4') && !el.closest('ol,table,time,code,pre') && /^0[1-9]$/.test([...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim())) zeroPaddedMarkers.push(tagCls(el));
+      if (el.tagName === 'BUTTON' && /(?:→|->|➜|➔)\\s*$/.test((el.innerText || '').trim())) buttonArrows.push(tagCls(el));
+      if (el.matches('button,a.btn,a.button,[role=button]') && !el.closest('nav,header')) { const bg = parseRgb(s.backgroundColor), fg = parseRgb(s.color); if (el.matches('.primary,.btn-primary,[data-primary],button[type=submit]') || (bg && fg && bg[3] >= 0.85 && (Math.abs(bg[0] - fg[0]) + Math.abs(bg[1] - fg[1]) + Math.abs(bg[2] - fg[2]) > 350) && isChromatic(bg))) primaryButtons.push(tagCls(el)); }
+      if (!el.closest('pre,code,kbd,svg') && ([...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || el.matches('input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea'))) fontSizeSet.add(Math.round(parseFloat(s.fontSize) * 2) / 2);
+      if (el.matches('nav button,nav a,[role=tab],[role=menuitem],.tab,.menu-item') && /mono|courier|menlo|consolas/i.test(s.fontFamily)) monoControls.push(tagCls(el));
+      if (el.matches('svg.chart,[data-chart] svg,svg[data-chart]') && (el.querySelector('linearGradient,radialGradient') || [...el.querySelectorAll('path')].some(p => /[CSQ]/i.test(p.getAttribute('d') || '')))) svgChartViolations.push(tagCls(el));
     }
-    const fontSizes = [...fontSizeSet].sort((a, b) => a - b);
-
-    // 4. layout-geometry: ragged left alignment, numeric column alignment/tabular-nums, weight shift on selection, opacity:0 scroll fade traps, unstyled scrollbars, overflow
-    const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
-    const raggedAlignments = [];
-    for (const form of els.filter(el => el.matches('form,.form-stack,[data-stack]'))) {
-      const items = [...form.querySelectorAll(':scope > label,:scope > input:not([type=hidden]),:scope > textarea,:scope > select,:scope > button,:scope > .field,:scope > .form-field,:scope > div')].filter(visOpaque);
-      if (items.length < 3) continue;
-      const lefts = items.map(e => Math.round(e.getBoundingClientRect().left));
-      const baseLeft = lefts.slice().sort((a, b) => a - b)[Math.floor(lefts.length / 2)];
-      const off = items.filter((e, i) => { const d = Math.abs(lefts[i] - baseLeft); return d >= 2 && d <= 14; });
-      if (off.length) raggedAlignments.push({ form: tagCls(form), misaligned: off.map(e => tagCls(e) + '@' + Math.round(e.getBoundingClientRect().left)) });
-    }
-    const NUM_RE = /^[$€£¥+\\-]?\\s*\\d[\\d,.]*(?:\\s*(?:%|USD|EUR|GBP|kWh))?$/;
-    const unalignedNumbers = [];
-    for (const tbl of els.filter(el => el.matches('table,.num-list,[data-numeric-list]'))) {
-      const cells = [...tbl.querySelectorAll('td,.num,[data-num]')].filter(el => visOpaque(el) && NUM_RE.test((el.innerText || '').trim()));
-      if (cells.length < 2) continue;
-      const bad = cells.filter(c => {
-        const s = getComputedStyle(c);
-        const alignedRight = s.textAlign === 'right' || s.textAlign === 'end' || s.justifyContent === 'flex-end';
-        const tabular = (s.fontVariantNumeric || '').includes('tabular-nums');
-        return !alignedRight || !tabular;
-      });
-      if (bad.length) unalignedNumbers.push({ container: tagCls(tbl), count: bad.length });
-    }
-    const weightShifts = [];
-    for (const nav of els.filter(el => el.matches('nav,.tabs,[role=tablist],.nav'))) {
-      const kids = [...nav.querySelectorAll('button,a,[role=tab]')].filter(visOpaque);
-      const on = kids.filter(k => k.classList.contains('active') || k.classList.contains('on') || k.getAttribute('aria-selected') === 'true' || k.getAttribute('aria-pressed') === 'true');
-      const off = kids.filter(k => !on.includes(k));
-      if (on.length && off.length && Math.abs(Math.round(parseFloat(getComputedStyle(on[0]).fontWeight)) - Math.round(parseFloat(getComputedStyle(off[0]).fontWeight))) > 1) {
-        weightShifts.push(tagCls(nav));
-      }
-    }
-    const fadeTraps = allVis.filter(el => {
-      if (el.matches('script,style,meta,link,input,select,textarea,option,[hidden],[aria-hidden="true"],.sr-only,.visually-hidden,.tooltip,[role=tooltip],.popover,[role=menu]')) return false;
-      const s = getComputedStyle(el);
-      if (s.pointerEvents === 'none') return false;
-      const r = el.getBoundingClientRect();
-      return r.width >= 40 && r.height >= 16 && parseFloat(s.opacity) === 0 && (el.innerText || '').trim().length > 0 && /opacity/i.test(s.transitionProperty || s.transition || '');
-    }).map(tagCls);
-    const unstyledScrollbars = els.filter(el => {
-      if (el === document.body || el === document.documentElement || el.matches('textarea,pre,code')) return false;
-      const s = getComputedStyle(el);
-      const scrolls = /(?:auto|scroll)/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 8;
-      return scrolls && s.scrollbarWidth === 'auto';
-    }).map(tagCls);
-
-    // 5. interaction: nested modals, non-clickable list rows with tiny trailing links, stacked toasts, raw <select>
-    const visibleModals = els.filter(el => el.matches('dialog,[role=dialog],.modal')).length;
-    const rawSelects = els.filter(el => el.tagName === 'SELECT').length;
-    const stackedToasts = els.filter(el => el.matches('.toast,[role=status].toast,[data-toast]')).length;
-    const nonClickableRows = [];
-    for (const row of els.filter(el => el.matches('li,.row,.list-row'))) {
-      if (row.matches('a,button') || getComputedStyle(row).cursor === 'pointer' || row.hasAttribute('onclick')) continue;
-      const acts = [...row.querySelectorAll('a,button')].filter(visOpaque);
-      if (acts.length === 1) {
-        const rr = row.getBoundingClientRect(), ar = acts[0].getBoundingClientRect();
-        if (rr.width > 180 && ar.width / rr.width < 0.3) nonClickableRows.push(tagCls(row));
-      }
-    }
-
     return {
       nestedBorders, borderClutterCards, coloredLeftBorders, cornerMismatches,
-      denseCards, crowdedCards, viewportControls, multiLabelInputs, rowClutter, routineBadgeLists,
-      decorativeGradients, chromaticGlows, gridBackgrounds, pulsingDots, emojiIcons, sparkleIcons,
-      uppercaseEyebrows, unusualGlyphs, zeroPaddedMarkers, buttonArrows, primaryButtons, fontSizes, monoControls, svgChartViolations,
-      overflow, raggedAlignments, unalignedNumbers, weightShifts, fadeTraps, unstyledScrollbars,
-      nestedModals: visibleModals > 1, visibleModals, rawSelects, stackedToasts, nonClickableRows,
-      cfg: CFG,
+      denseCards, crowdedCards, excessivePillContainers, viewportControls, multiLabelInputs, rowClutter, routineBadgeLists, duplicateAdjacent,
+      overflow, severeOverlaps, clippedTexts, raggedAlignments, unalignedNumbers, weightShifts, fadeTraps,
+      nestedModals: visibleModals > 1, visibleModals, stackedToasts, nonClickableRows,
+      bgLum, bannedHueHits, rawSelects, unusualGlyphs, uppercaseEyebrows, decorativeGradients, gridBackgrounds,
+      chromaticGlows, bezelChrome, pulsingDots, emojiIcons, sparkleIcons, svgChartViolations, buttonArrows,
+      zeroPaddedMarkers, primaryButtons, fontSizes: [...fontSizeSet].sort((a, b) => a - b), monoControls, unstyledScrollbars, cfg: CFG,
     };
   })()`;
 }
 
-export function collectDomViolations(m, group = 'all') {
-  const want = g => group === 'all' || group === g;
-  const v = [];
-  const add = (grp, code, msg) => { if (want(grp)) v.push({ group: grp, code, message: msg }); };
-
-  if (m.nestedBorders?.length) add('nested-borders', 'nested-border-depth', `${m.nestedBorders.length} nested bordered container(s) (depth >= 2): ${m.nestedBorders.slice(0, 4).map(x => `depth=${x.depth} [${x.chain}]`).join('; ')}`);
-  if (m.borderClutterCards?.length) add('nested-borders', 'border-clutter-density', `excessive bordered boxes inside card(s): ${m.borderClutterCards.map(x => `${x.el}(${x.borderedBoxes} boxes)`).join(', ')}`);
-  if (m.coloredLeftBorders?.length) add('nested-borders', 'colored-left-border', `colored thick left-accent border(s): ${m.coloredLeftBorders.join(', ')}`);
-  if (m.cornerMismatches?.length) add('nested-borders', 'concentric-corners', `non-concentric nested corner radii: ${m.cornerMismatches.map(x => `${x.parent}(r=${x.outerR},pad=${x.pad})>${x.child}(r=${x.innerR},expected~${x.expected})`).join('; ')}`);
-
-  if (m.denseCards?.length) add('density', 'card-word-bloat', `card/panel text exceeds word budget: ${m.denseCards.map(x => `${x.el}(${x.words}w>${x.limit}w)`).join(', ')}`);
-  if (m.crowdedCards?.length) add('density', 'card-element-bloat', `card/panel element count exceeds budget: ${m.crowdedCards.map(x => `${x.el}(${x.elements}>${x.limit})`).join(', ')}`);
-  if (m.viewportControls > (m.cfg?.maxViewportControls ?? 45)) add('density', 'viewport-control-bloat', `${m.viewportControls} interactive controls above fold (>${m.cfg?.maxViewportControls ?? 45})`);
-  if (m.multiLabelInputs?.length) add('density', 'input-multi-label', `input group(s) with >1 non-error label/sublabel: ${m.multiLabelInputs.map(x => `${x.el}(${x.labels})`).join(', ')}`);
-  if (m.rowClutter?.length) add('density', 'row-line-clutter', `list row(s) exceed ${m.cfg?.maxRowLines ?? 3} visual text lines: ${m.rowClutter.map(x => `${x.el}(${x.lines} lines)`).join(', ')}`);
-  if (m.routineBadgeLists?.length) add('density', 'routine-badge-ratio', `badges on >=50% of sibling rows (badges are for exceptions): ${m.routineBadgeLists.map(x => `${x.el}(${x.badgedRows}/${x.totalRows})`).join(', ')}`);
-
-  if (m.decorativeGradients?.length) add('ornamentation', 'decorative-gradient', `decorative gradient(s): ${m.decorativeGradients.join(', ')}`);
-  if (m.chromaticGlows?.length) add('ornamentation', 'chromatic-glow', `chromatic box-shadow glow(s): ${m.chromaticGlows.join(', ')}`);
-  if (m.gridBackgrounds?.length) add('ornamentation', 'grid-background', `decorative grid background(s): ${m.gridBackgrounds.join(', ')}`);
-  if (m.pulsingDots?.length) add('ornamentation', 'pulsing-dot', `pulsing status dot(s): ${m.pulsingDots.join(', ')}`);
-  if (m.emojiIcons?.length) add('ornamentation', 'emoji-icon', `emoji used in UI chrome: ${m.emojiIcons.slice(0, 4).join(', ')}`);
-  if (m.sparkleIcons?.length) add('ornamentation', 'sparkle-icon', `sparkle/wand icon(s): ${m.sparkleIcons.join(', ')}`);
-  if (m.uppercaseEyebrows?.length) add('ornamentation', 'uppercase-eyebrow', `uppercase eyebrow label(s): ${m.uppercaseEyebrows.slice(0, 4).join(', ')}`);
-  if (m.unusualGlyphs?.length) add('ornamentation', 'unusual-glyph-or-separator', `decorative glyph/separator (¶/§/·/|): ${m.unusualGlyphs.slice(0, 4).join(', ')}`);
-  if (m.zeroPaddedMarkers?.length) add('ornamentation', 'zero-padded-marker', `zero-padded 01/02 marker(s) outside ordered steps: ${m.zeroPaddedMarkers.join(', ')}`);
-  if (m.buttonArrows?.length) add('ornamentation', 'button-arrow', `decorative arrow inside button label(s): ${m.buttonArrows.join(', ')}`);
-  if ((m.primaryButtons?.length || 0) > 1) add('ornamentation', 'multiple-primary-buttons', `${m.primaryButtons.length} filled primary buttons in one view (max 1): ${m.primaryButtons.join(', ')}`);
-  if ((m.fontSizes?.length || 0) > (m.cfg?.maxFontSizes ?? 5)) add('ornamentation', 'font-size-budget', `${m.fontSizes.length} distinct font sizes (${m.fontSizes.join(', ')}px > ${m.cfg?.maxFontSizes ?? 5})`);
-  if (m.monoControls?.length) add('ornamentation', 'mono-nav-control', `monospace font on UI navigation/menu control(s): ${m.monoControls.join(', ')}`);
-  if (m.svgChartViolations?.length) add('ornamentation', 'curved-or-gradient-chart', `SVG chart with Bezier curve or gradient fill: ${m.svgChartViolations.join(', ')}`);
-
-  if (m.overflow > 1) add('layout-geometry', 'horizontal-overflow', `horizontal viewport overflow ${m.overflow}px`);
-  if (m.raggedAlignments?.length) add('layout-geometry', 'ragged-alignment', `ragged left-edge alignment: ${m.raggedAlignments.map(x => `${x.form}[${x.misaligned.join(',')}]`).join('; ')}`);
-  if (m.unalignedNumbers?.length) add('layout-geometry', 'unaligned-numbers', `numeric column(s) missing right-align or tabular-nums: ${m.unalignedNumbers.map(x => `${x.container}(${x.count})`).join(', ')}`);
-  if (m.weightShifts?.length) add('layout-geometry', 'weight-shift-selection', `font-weight shift on active tab/nav: ${m.weightShifts.join(', ')}`);
-  if (m.fadeTraps?.length) add('layout-geometry', 'scroll-fade-trap', `in-viewport content hidden at opacity:0 with fade transition: ${m.fadeTraps.join(', ')}`);
-  if (m.unstyledScrollbars?.length) add('layout-geometry', 'unstyled-scrollbar', `inner scrollable container(s) with default OS scrollbar: ${m.unstyledScrollbars.join(', ')}`);
-
-  if (m.nestedModals) add('interaction', 'nested-modals', `${m.visibleModals} modal dialogs open simultaneously (max 1)`);
-  if (m.rawSelects > 0) add('interaction', 'raw-select', `${m.rawSelects} unstyled native <select> element(s)`);
-  if (m.stackedToasts >= 2) add('interaction', 'stacked-toasts', `${m.stackedToasts} simultaneous toast notifications stacked`);
-  if (m.nonClickableRows?.length) add('interaction', 'non-clickable-row', `non-clickable list row(s) with tiny trailing action link: ${m.nonClickableRows.slice(0, 4).join(', ')}`);
+export function collectDomViolations(m, group = 'all', opts = {}) {
+  const gSel = normGrp(group), p = resolveProfile({ ...opts, profile: opts.profile ?? m?.cfg?.profile }), v = [];
+  const add = (source, grp, code, msg) => { if (gSel === 'all' || gSel === grp) v.push({ source, group: grp, code, message: msg }); };
+  if (p.anti_slop) {
+    if (m.nestedBorders?.length) add('anti-slop', 'nested-borders', 'nested-border-depth', `${m.nestedBorders.length} nested bordered container(s): ${m.nestedBorders.slice(0, 4).map(x => `depth=${x.depth} [${x.chain}]`).join('; ')}`);
+    if (m.borderClutterCards?.length) add('anti-slop', 'nested-borders', 'border-clutter-density', `excessive bordered boxes: ${m.borderClutterCards.map(x => `${x.el}(${x.borderedBoxes})`).join(', ')}`);
+    if (m.coloredLeftBorders?.length) add('anti-slop', 'nested-borders', 'colored-left-border', `left-border accent bar(s): ${m.coloredLeftBorders.join(', ')}`);
+    if (m.cornerMismatches?.length) add('anti-slop', 'nested-borders', 'concentric-corners', `non-concentric nested radii: ${m.cornerMismatches.map(x => `${x.parent}>${x.child}`).join('; ')}`);
+    if (m.denseCards?.length) add('anti-slop', 'density', 'card-word-bloat', `word budget exceeded: ${m.denseCards.map(x => `${x.el}(${x.words}w>${x.limit}w)`).join(', ')}`);
+    if (m.crowdedCards?.length) add('anti-slop', 'density', 'card-element-bloat', `element count exceeded: ${m.crowdedCards.map(x => `${x.el}(${x.elements}>${x.limit})`).join(', ')}`);
+    if (m.excessivePillContainers?.length) add('anti-slop', 'density', 'excessive-pills', `excessive pills: ${m.excessivePillContainers.map(x => `${x.el}(${x.pills}>${x.limit})`).join(', ')}`);
+    if (m.viewportControls > (m.cfg?.maxViewportControls ?? 45)) add('anti-slop', 'density', 'viewport-control-bloat', `${m.viewportControls} interactive controls above fold`);
+    if (m.multiLabelInputs?.length) add('anti-slop', 'density', 'input-multi-label', `multi-label inputs: ${m.multiLabelInputs.map(x => x.el).join(', ')}`);
+    if (m.rowClutter?.length) add('anti-slop', 'density', 'row-line-clutter', `list row lines exceeded: ${m.rowClutter.map(x => `${x.el}(${x.lines})`).join(', ')}`);
+    if (m.routineBadgeLists?.length) add('anti-slop', 'density', 'routine-badge-ratio', `badges on >=50% of rows: ${m.routineBadgeLists.map(x => `${x.el}(${x.badgedRows}/${x.totalRows})`).join(', ')}`);
+    if (m.duplicateAdjacent?.length) add('anti-slop', 'density', 'duplicate-adjacent-content', `duplicate adjacent headings/metrics: ${m.duplicateAdjacent.slice(0, 4).map(x => `"${x.text}"`).join(', ')}`);
+    if (m.overflow > 1) add('anti-slop', 'layout-geometry', 'horizontal-overflow', `horizontal viewport overflow ${m.overflow}px`);
+    if (m.severeOverlaps?.length) add('anti-slop', 'layout-geometry', 'severe-overlap', `severe element overlap(s): ${m.severeOverlaps.slice(0, 4).join('; ')}`);
+    if (m.clippedTexts?.length) add('anti-slop', 'layout-geometry', 'clipped-text', `off-screen/clipped text: ${m.clippedTexts.slice(0, 4).join(', ')}`);
+    if (m.raggedAlignments?.length) add('anti-slop', 'layout-geometry', 'ragged-alignment', `ragged left-edge alignment: ${m.raggedAlignments.map(x => x.form).join(', ')}`);
+    if (m.unalignedNumbers?.length) add('anti-slop', 'layout-geometry', 'unaligned-numbers', `numeric column missing right-align/tabular-nums: ${m.unalignedNumbers.map(x => x.container).join(', ')}`);
+    if (m.weightShifts?.length) add('anti-slop', 'layout-geometry', 'weight-shift-selection', `active tab font-weight shift: ${m.weightShifts.join(', ')}`);
+    if (m.fadeTraps?.length) add('anti-slop', 'layout-geometry', 'scroll-fade-trap', `in-viewport opacity:0 fade trap: ${m.fadeTraps.join(', ')}`);
+    if (m.nestedModals) add('anti-slop', 'interaction', 'nested-modals', `${m.visibleModals} modal dialogs open simultaneously`);
+    if (m.stackedToasts >= 2) add('anti-slop', 'interaction', 'stacked-toasts', `${m.stackedToasts} simultaneous toast notifications stacked`);
+    if (m.nonClickableRows?.length) add('anti-slop', 'interaction', 'non-clickable-row', `non-clickable list row(s): ${m.nonClickableRows.slice(0, 4).join(', ')}`);
+  }
+  if (p.max_bg_luminance != null && m.bgLum > p.max_bg_luminance) add('style-pack', 'style-pack', 'bg-luminance-cap', `bg luminance ${m.bgLum} > ${p.max_bg_luminance}`);
+  if (p.banned_hue_bands?.length && m.bannedHueHits?.length) add('style-pack', 'style-pack', 'banned-color-hue', `banned hue color(s): ${m.bannedHueHits.slice(0, 5).join(', ')}`);
+  if (p.ban_middle_dot && m.unusualGlyphs?.length) add('style-pack', 'style-pack', 'middle-dot-separator', `banned separator glyph: ${m.unusualGlyphs.slice(0, 4).join(', ')}`);
+  if (p.ban_native_select && m.rawSelects > 0) add('style-pack', 'style-pack', 'raw-select', `${m.rawSelects} native <select> element(s)`);
+  if (p.ban_uppercase_eyebrows && m.uppercaseEyebrows?.length) add('style-pack', 'style-pack', 'uppercase-eyebrow', `uppercase eyebrow(s): ${m.uppercaseEyebrows.slice(0, 4).join(', ')}`);
+  if (p.ban_gradients && m.decorativeGradients?.length) add('style-pack', 'style-pack', 'decorative-gradient', `decorative gradient(s): ${m.decorativeGradients.join(', ')}`);
+  if (p.ban_gradients && m.gridBackgrounds?.length) add('style-pack', 'style-pack', 'grid-background', `grid background(s): ${m.gridBackgrounds.join(', ')}`);
+  if (p.ban_glows && m.chromaticGlows?.length) add('style-pack', 'style-pack', 'chromatic-glow', `chromatic glow(s): ${m.chromaticGlows.join(', ')}`);
+  if (p.ban_glows && m.bezelChrome?.length) add('style-pack', 'style-pack', 'bezel-chrome', `inset bezel shadow(s): ${m.bezelChrome.join(', ')}`);
+  if (p.ban_glows && m.pulsingDots?.length) add('style-pack', 'style-pack', 'pulsing-dot', `pulsing status dot(s): ${m.pulsingDots.join(', ')}`);
+  if (p.ban_emoji_sparkles && m.emojiIcons?.length) add('style-pack', 'style-pack', 'emoji-icon', `emoji in UI chrome: ${m.emojiIcons.slice(0, 4).join(', ')}`);
+  if (p.ban_emoji_sparkles && m.sparkleIcons?.length) add('style-pack', 'style-pack', 'sparkle-icon', `sparkle/wand icon(s): ${m.sparkleIcons.join(', ')}`);
+  if (p.ban_curved_charts && m.svgChartViolations?.length) add('style-pack', 'style-pack', 'curved-or-gradient-chart', `curved/gradient chart: ${m.svgChartViolations.join(', ')}`);
+  if (p.ban_button_arrows && m.buttonArrows?.length) add('style-pack', 'style-pack', 'button-arrow', `button arrow(s): ${m.buttonArrows.join(', ')}`);
+  if (p.ban_zero_padded_markers && m.zeroPaddedMarkers?.length) add('style-pack', 'style-pack', 'zero-padded-marker', `zero-padded marker(s): ${m.zeroPaddedMarkers.join(', ')}`);
+  if (p.max_primary_buttons != null && (m.primaryButtons?.length || 0) > p.max_primary_buttons) add('style-pack', 'style-pack', 'multiple-primary-buttons', `${m.primaryButtons.length} primary buttons (max ${p.max_primary_buttons})`);
+  if (p.max_font_sizes != null && (m.fontSizes?.length || 0) > p.max_font_sizes) add('style-pack', 'style-pack', 'font-size-budget', `${m.fontSizes.length} font sizes (>${p.max_font_sizes})`);
+  if (p.ban_mono_nav && m.monoControls?.length) add('style-pack', 'style-pack', 'mono-nav-control', `monospace nav control(s): ${m.monoControls.join(', ')}`);
+  if (p.ban_unstyled_scrollbars && m.unstyledScrollbars?.length) add('style-pack', 'style-pack', 'unstyled-scrollbar', `default OS scrollbar(s): ${m.unstyledScrollbars.join(', ')}`);
   return v;
 }
 
 export async function auditDeslopUrl(target, opts = {}) {
+  const profile = resolveProfile(opts);
+  if (!profile.anti_slop && !hasActiveStyleKnobs(profile)) return { target, mode: 'dom', skipped: true, reason: 'anti-slop disabled', metrics: null, violations: [] };
   const chromePath = opts.chromePath || findChrome();
   if (!chromePath) throw new Error('headless Chromium not found');
   const isUrl = /^https?:\/\//i.test(target);
@@ -435,9 +344,8 @@ export async function auditDeslopUrl(target, opts = {}) {
     await cdp('Emulation.setDeviceMetricsOverride', { width: opts.width || 1280, height: opts.height || 800, deviceScaleFactor: 2, mobile: Boolean(opts.mobile) });
     await cdp('Page.navigate', { url });
     await new Promise(r => setTimeout(r, opts.waitMs ?? 250));
-    const metrics = (await cdp('Runtime.evaluate', { returnByValue: true, expression: buildDeslopDomExpression(opts) })).result?.value;
-    const violations = collectDomViolations(metrics, opts.check || 'all');
-    return { target, mode: 'dom', metrics, violations };
+    const metrics = (await cdp('Runtime.evaluate', { returnByValue: true, expression: buildDeslopDomExpression({ ...opts, profile }) })).result?.value;
+    return { target, mode: 'dom', metrics, violations: collectDomViolations(metrics, opts.check || 'all', { ...opts, profile }) };
   } finally {
     if (browser) await browser.close({ ws });
     else { try { ws?.close(); } catch {} }
@@ -518,114 +426,164 @@ function isStaticScrollFadeTrap(tag, attrs, sourceLines, lineNo) {
   return true;
 }
 
-export function auditStaticSource(source, filename = 'input.html', opts = {}) {
-  const group = opts.check || 'all';
-  const want = g => group === 'all' || group === g;
-  const violations = [];
-  const add = (grp, code, line, msg) => { if (want(grp)) violations.push({ group: grp, code, file: filename, line, message: msg }); };
+function auditSwiftStatic(source, filename, opts, p) {
+  const gSel = normGrp(opts.check || 'all'), violations = [], srcLines = source.split('\n');
   const lineAt = idx => source.slice(0, idx).split('\n').length;
-  const sourceLines = source.split('\n');
-
-  const cssSegments = /\.css$/i.test(filename)
-    ? [{ text: source, baseOffset: 0 }]
-    : [...source.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(m => ({
-        text: m[1],
-        baseOffset: m.index + m[0].indexOf('>') + 1,
-      }));
-  const borderedClasses = extractBorderedCssClasses(cssSegments.map(s => s.text).join('\n'));
-
-  // CSS-level structural checks (colored left borders, decorative gradients/grids)
-  for (const seg of cssSegments) {
-    const cssClean = seg.text.replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '));
-    for (const m of cssClean.matchAll(/border-left\s*:\s*([2-9]|\d{2,})px\s+solid\s+([^;}\n]+)/gi)) {
-      const col = m[2].trim();
-      if (!/^(?:transparent|inherit|currentcolor|var\(--(?:border|hairline|line|divider))/i.test(col)) {
-        add('nested-borders', 'colored-left-border', lineAt(seg.baseOffset + m.index), `thick border-left stripe (${m[0].trim()})`);
+  const add = (srcKind, grp, code, line, msg) => { if ((gSel === 'all' || gSel === grp) && !hasRuleExemptComment(srcLines, line)) violations.push({ source: srcKind, group: grp, code, file: filename, line, message: msg }); };
+  // Strip comments while preserving newlines, then parse SwiftUI brace tree + chained trailing modifiers
+  let clean = '', inStr = false, inLn = false, inBlk = 0;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i], nx = source[i + 1] || '';
+    if (inLn) { if (c === '\n') { inLn = false; clean += '\n'; } else clean += ' '; continue; }
+    if (inBlk) { if (c === '/' && nx === '*') { inBlk++; clean += '  '; i++; } else if (c === '*' && nx === '/') { inBlk--; clean += '  '; i++; } else clean += c === '\n' ? '\n' : ' '; continue; }
+    if (!inStr && c === '/' && nx === '/') { inLn = true; clean += '  '; i++; continue; }
+    if (!inStr && c === '/' && nx === '*') { inBlk = 1; clean += '  '; i++; continue; }
+    if (c === '"' && source[i - 1] !== '\\') inStr = !inStr;
+    clean += c;
+  }
+  const root = { start: 0, end: clean.length, line: 1, head: '', tail: '', children: [] }, stack = [root];
+  let sStr = false, ln = 1;
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (c === '\n') { ln++; continue; }
+    if (c === '"' && clean[i - 1] !== '\\') { sStr = !sStr; continue; }
+    if (sStr) continue;
+    if (c === '{') {
+      const node = { start: i, end: clean.length, line: ln, head: clean.slice(clean.lastIndexOf('\n', i) + 1, i).trim(), tail: '', children: [] };
+      stack[stack.length - 1].children.push(node); stack.push(node);
+    } else if (c === '}' && stack.length > 1) {
+      const node = stack.pop(); node.end = i;
+      let j = i + 1;
+      while (j < clean.length) {
+        const wd = clean.slice(j).match(/^\s*\.[A-Za-z_]/);
+        if (!wd) break;
+        j += wd[0].length - 1;
+        let dp = 0, db = 0, qs = false;
+        while (j < clean.length) {
+          const ch = clean[j];
+          if (ch === '"' && clean[j - 1] !== '\\') qs = !qs;
+          else if (!qs) {
+            if (ch === '(') dp++; else if (ch === ')') { dp = Math.max(0, dp - 1); if (!dp && !db) { j++; break; } }
+            else if (ch === '{') db++; else if (ch === '}') { if (!db && !dp) break; db = Math.max(0, db - 1); if (!db && !dp) { j++; break; } }
+            else if (ch === '\n' && !dp && !db) break;
+          }
+          j++;
+        }
       }
+      node.tail = clean.slice(i + 1, j);
     }
-    for (const m of cssClean.matchAll(/repeating-linear-gradient\s*\(/gi)) {
-      add('ornamentation', 'grid-background', lineAt(seg.baseOffset + m.index), 'decorative repeating-linear-gradient grid background');
-    }
-    for (const m of cssClean.matchAll(/(?:^|[;\s{])background(?:-image)?\s*:\s*[^;{}\n]*(?:linear|radial|conic)-gradient\(/gi)) {
-      if (!/repeating-linear-gradient/i.test(m[0])) {
-        add('ornamentation', 'decorative-gradient', lineAt(seg.baseOffset + m.index), `decorative CSS gradient (${m[0].trim().slice(0, 64)})`);
+  }
+  if (p.anti_slop) {
+    const maxPills = opts.maxCardPills ?? 4, maxWords = opts.maxStaticCardWords ?? 110;
+    const walk = (n, bAnc, mAnc) => {
+      const bordered = /\.(?:stroke|strokeBorder)\s*\(/.test(n.tail) || /\.border\s*\(\s*(?!Color\.clear\b)/.test(n.tail);
+      const modal = /\.(?:sheet|fullScreenCover|popover)\s*\(/.test(n.tail + ' ' + n.head);
+      if (bordered && bAnc.length) add('anti-slop', 'nested-borders', 'nested-border-depth', n.line, `nested bordered SwiftUI container depth=${bAnc.length + 1}`);
+      if (modal && mAnc.length) add('anti-slop', 'interaction', 'nested-modals', n.line, 'nested SwiftUI modal inside open modal');
+      const slice = clean.slice(n.start, n.end);
+      if (/\b(?:VStack|HStack|ZStack|GroupBox)\b/.test(n.head) && n.children.length <= 2) {
+        const pills = (slice.match(/\.clipShape\s*\(\s*Capsule\s*\(\s*\)\s*\)|Capsule\s*\(\s*\)\s*\.fill/g) || []).length;
+        if (pills > maxPills) add('anti-slop', 'density', 'excessive-pills', n.line, `SwiftUI container has ${pills} capsule pills (>${maxPills})`);
       }
+      let own = slice.slice(1);
+      for (let i = n.children.length - 1; i >= 0; i--) { const ch = n.children[i]; own = own.slice(0, ch.start - n.start - 1) + ' '.repeat(ch.end - ch.start + 1) + own.slice(ch.end - n.start); }
+      const texts = [...own.matchAll(/\bText\s*\(\s*"([^"\n]{3,80})"\s*\)/g)];
+      for (let i = 1; i < texts.length; i++) if (texts[i][1].trim().toLowerCase() === texts[i - 1][1].trim().toLowerCase() && !/\b(?:if|else|switch|case|ForEach|struct|func)\b/.test(own.slice(texts[i - 1].index + texts[i - 1][0].length, texts[i].index))) add('anti-slop', 'density', 'duplicate-adjacent-content', lineAt(n.start + 1 + texts[i].index), `duplicate adjacent SwiftUI Text("${texts[i][1]}")`);
+      for (const ch of n.children) walk(ch, bordered ? [...bAnc, n] : bAnc, modal ? [...mAnc, n] : mAnc);
+    };
+    walk(root, [], []);
+    for (const m of clean.matchAll(/\.overlay\s*\(\s*alignment\s*:\s*\.leading\s*\)\s*\{\s*Rectangle\s*\(\s*\)/g)) add('anti-slop', 'nested-borders', 'colored-left-border', lineAt(m.index), 'leading vertical Rectangle left-border accent bar');
+    for (const m of clean.matchAll(/\.opacity\s*\(\s*0(?:\.0+)?\s*\)(?:[\s\S]{0,80}?\.animation\s*\()/g)) add('anti-slop', 'layout-geometry', 'scroll-fade-trap', lineAt(m.index), 'static .opacity(0) paired with .animation(...) fade trap');
+    for (const m of clean.matchAll(/\bText\s*\(\s*"([^"]{240,})"\s*\)/g)) { const w = m[1].trim().split(/\s+/).filter(Boolean).length; if (w > maxWords) add('anti-slop', 'density', 'card-word-bloat', lineAt(m.index), `SwiftUI Text literal has ${w} words (>${maxWords})`); }
+  }
+  if (p.max_bg_luminance != null) for (const m of clean.matchAll(/\.preferredColorScheme\s*\(\s*\.light\s*\)/g)) add('style-pack', 'style-pack', 'bg-luminance-cap', lineAt(m.index), 'light color scheme banned by profile');
+  if (p.banned_hue_bands?.length) {
+    for (const m of clean.matchAll(/(?:0x([0-9a-fA-F]{6})\b|"#([0-9a-fA-F]{6})")/g)) { const rgb = parseHexRgb(m[1] || m[2]), hit = rgb && p.banned_hue_bands.find(b => rgbInBand(rgb, b)); if (hit) add('style-pack', 'style-pack', 'banned-color-hue', lineAt(m.index), `banned ${hit.name || 'hue'} hex (${m[0]})`); }
+    if (p.banned_hue_bands.some(b => b?.name === 'yellow')) for (const m of clean.matchAll(/\bColor\.yellow\b/g)) add('style-pack', 'style-pack', 'banned-color-hue', lineAt(m.index), 'Color.yellow banned by profile');
+  }
+  if (p.ban_middle_dot) for (const m of clean.matchAll(/"([^"\n]*(?:\s·\s|[¶§])[^"\n]*)"/g)) { const l = lineAt(m.index); if (!/contains\(|replacingOccurrences|components\(separatedBy/.test(srcLines[l - 1] || '')) add('style-pack', 'style-pack', 'middle-dot-separator', l, `middle-dot literal (${m[1].slice(0, 32)})`); }
+  if (p.ban_gradients) for (const m of clean.matchAll(/\b(?:LinearGradient|RadialGradient|AngularGradient)\s*\(/g)) add('style-pack', 'style-pack', 'decorative-gradient', lineAt(m.index), `SwiftUI ${m[0].slice(0, -1)} banned by profile`);
+  if (p.ban_glows) for (const m of clean.matchAll(/\.shadow\s*\(\s*color\s*:\s*(?!Color\.black\b|Color\.clear\b|\.black\b|\.clear\b)[^)]+/g)) add('style-pack', 'style-pack', 'chromatic-glow', lineAt(m.index), `chromatic SwiftUI shadow (${m[0].slice(0, 40)})`);
+  if (p.ban_emoji_sparkles) {
+    for (const m of clean.matchAll(/systemName\s*:\s*"(?:sparkles|wand\.and\.stars)"/g)) add('style-pack', 'style-pack', 'sparkle-icon', lineAt(m.index), `sparkle SF Symbol (${m[0]})`);
+    for (const m of clean.matchAll(/\b(?:Text|Label)\s*\(\s*"([^"\n]+)"/g)) if (EMOJI_RE.test(m[1])) add('style-pack', 'style-pack', 'emoji-icon', lineAt(m.index), `emoji in SwiftUI (${m[1].slice(0, 32)})`);
+  }
+  return { file: filename, mode: 'static', violations };
+}
+
+export function auditStaticSource(source, filename = 'input.html', opts = {}) {
+  const p = resolveProfile(opts);
+  if (!p.anti_slop && !hasActiveStyleKnobs(p)) return { file: filename, mode: 'static', skipped: true, reason: 'anti-slop disabled', violations: [] };
+  if (/\.swift$/i.test(filename)) return auditSwiftStatic(source, filename, opts, p);
+  const gSel = normGrp(opts.check || 'all'), violations = [], lineAt = idx => source.slice(0, idx).split('\n').length, sourceLines = source.split('\n');
+  const add = (srcKind, grp, code, line, msg) => { if ((gSel === 'all' || gSel === grp) && !hasRuleExemptComment(sourceLines, line)) violations.push({ source: srcKind, group: grp, code, file: filename, line, message: msg }); };
+
+  const cssSegs = /\.css$/i.test(filename) ? [{ text: source, baseOffset: 0 }] : [...source.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(m => ({ text: m[1], baseOffset: m.index + m[0].indexOf('>') + 1 }));
+  const borderedClasses = extractBorderedCssClasses(cssSegs.map(s => s.text).join('\n'));
+  for (const seg of cssSegs) {
+    const css = seg.text.replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, ' '));
+    if (p.anti_slop) for (const m of css.matchAll(/border-left\s*:\s*([2-9]|\d{2,})px\s+solid\s+([^;}\n]+)/gi)) if (!/^(?:transparent|inherit|currentcolor|var\(--(?:border|hairline|line|divider))/i.test(m[2].trim())) add('anti-slop', 'nested-borders', 'colored-left-border', lineAt(seg.baseOffset + m.index), `thick left-border accent bar (${m[0].trim()})`);
+    if (p.max_bg_luminance != null) {
+      for (const m of css.matchAll(/prefers-color-scheme\s*:\s*light/gi)) add('style-pack', 'style-pack', 'bg-luminance-cap', lineAt(seg.baseOffset + m.index), 'prefers-color-scheme: light banned by profile');
+      for (const m of css.matchAll(/(?:^|[}\s])(?:body|html|:root)\s*\{([^}]+)\}/gi)) { const bgM = m[1].match(/background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,8})\b/i), rgb = bgM && parseHexRgb(bgM[1]); if (rgb && rgbLum(rgb) > p.max_bg_luminance) add('style-pack', 'style-pack', 'bg-luminance-cap', lineAt(seg.baseOffset + m.index), `light root background ${bgM[1]} > ${p.max_bg_luminance}`); }
+    }
+    if (p.banned_hue_bands?.length) for (const m of css.matchAll(/#[0-9a-fA-F]{3,8}\b/g)) { const rgb = parseHexRgb(m[0]), hit = rgb && p.banned_hue_bands.find(b => rgbInBand(rgb, b)); if (hit) add('style-pack', 'style-pack', 'banned-color-hue', lineAt(seg.baseOffset + m.index), `banned ${hit.name || 'hue'} color ${m[0]}`); }
+    if (p.ban_uppercase_eyebrows) for (const m of css.matchAll(/text-transform\s*:\s*uppercase\b/gi)) add('style-pack', 'style-pack', 'uppercase-eyebrow', lineAt(seg.baseOffset + m.index), 'text-transform: uppercase banned by profile');
+    if (p.ban_gradients) {
+      for (const m of css.matchAll(/repeating-linear-gradient\s*\(/gi)) add('style-pack', 'style-pack', 'grid-background', lineAt(seg.baseOffset + m.index), 'decorative repeating-linear-gradient grid background');
+      for (const m of css.matchAll(/(?:^|[;\s{])background(?:-image)?\s*:\s*[^;{}\n]*(?:linear|radial|conic)-gradient\(/gi)) if (!/repeating-linear-gradient/i.test(m[0])) add('style-pack', 'style-pack', 'decorative-gradient', lineAt(seg.baseOffset + m.index), `decorative gradient (${m[0].trim().slice(0, 64)})`);
+    }
+    if (p.ban_glows) for (const m of css.matchAll(/box-shadow\s*:\s*([^;}\n]+)/gi)) {
+      if (/\binset\b/i.test(m[1])) add('style-pack', 'style-pack', 'bezel-chrome', lineAt(seg.baseOffset + m.index), `inset bezel box-shadow`);
+      const rgba = m[1].match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+      if (rgba && Math.max(+rgba[1], +rgba[2], +rgba[3]) - Math.min(+rgba[1], +rgba[2], +rgba[3]) >= 25) add('style-pack', 'style-pack', 'chromatic-glow', lineAt(seg.baseOffset + m.index), `chromatic box-shadow glow`);
     }
   }
 
-  // Markup-level structural checks (skip pure .css files)
-  if (!/\.css$/i.test(filename)) {
-    const markup = source
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, m => m.replace(/[^\n]/g, ' '))
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, m => m.replace(/[^\n]/g, ' '))
-      .replace(/<!--[\s\S]*?-->/g, m => m.replace(/[^\n]/g, ' '));
-
-    // Nested borders & nested modals & card element/word density via tag stack
-    const stack = [];
-    const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*?)(\/?)>/g;
-    for (const m of markup.matchAll(tagRe)) {
+  if (!/\.css$/i.test(filename) && (!/\.(?:js|mjs|ts)$/i.test(filename) || /<[a-zA-Z][a-zA-Z0-9-]*[\s>]/.test(source))) {
+    const markup = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, m => m.replace(/[^\n]/g, ' ')).replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, m => m.replace(/[^\n]/g, ' ')).replace(/<!--[\s\S]*?-->/g, m => m.replace(/[^\n]/g, ' '));
+    const stack = [], maxCardPills = opts.maxCardPills ?? 4;
+    for (const m of markup.matchAll(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*?)(\/?)>/g)) {
       const isClose = m[1] === '/', tag = m[2].toLowerCase(), attrs = m[3] || '', selfClose = m[4] === '/' || VOID_TAGS.has(tag);
       if (isClose) {
-        for (let i = stack.length - 1; i >= 0; i--) {
-          if (stack[i].tag === tag) {
-            const popped = stack.splice(i)[0];
-            if (popped.isCard) {
-              const inner = markup.slice(popped.startIdx, m.index);
-              const textOnly = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-              const words = textOnly ? textOnly.split(' ').length : 0;
-              if (words > (opts.maxStaticCardWords ?? 110)) {
-                add('density', 'card-word-bloat', popped.line, `<${popped.label}> has ${words} words (>${opts.maxStaticCardWords ?? 110})`);
-              }
-              if (popped.leafCount > (opts.maxCardElements ?? 18)) {
-                add('density', 'card-element-bloat', popped.line, `<${popped.label}> has ${popped.leafCount} child elements (>${opts.maxCardElements ?? 18})`);
-              }
-            }
-            break;
+        for (let i = stack.length - 1; i >= 0; i--) if (stack[i].tag === tag) {
+          const popped = stack.splice(i)[0];
+          if (p.anti_slop && popped.isCard) {
+            const textOnly = markup.slice(popped.startIdx, m.index).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            const words = textOnly ? textOnly.split(' ').length : 0;
+            if (words > (opts.maxStaticCardWords ?? 110)) add('anti-slop', 'density', 'card-word-bloat', popped.line, `<${popped.label}> has ${words} words`);
+            if (popped.leafCount > (opts.maxCardElements ?? 18)) add('anti-slop', 'density', 'card-element-bloat', popped.line, `<${popped.label}> has ${popped.leafCount} child elements`);
+            if (popped.pillCount > maxCardPills) add('anti-slop', 'density', 'excessive-pills', popped.line, `<${popped.label}> has ${popped.pillCount} pill/badge elements (>${maxCardPills})`);
           }
+          break;
         }
         continue;
       }
-      const tagLine = lineAt(m.index);
-      if (tag === 'select' && !isHiddenFormOrUtilityControl(attrs, sourceLines, tagLine)) {
-        add('interaction', 'raw-select', tagLine, 'raw native <select> element');
-      }
-      if (isStaticScrollFadeTrap(tag, attrs, sourceLines, tagLine)) {
-        add('layout-geometry', 'scroll-fade-trap', tagLine, `inline opacity:0 content element (<${tag}>)`);
-      }
-      for (const anc of stack) if (anc.isCard && !CONTAINER_TAGS.has(tag)) anc.leafCount++;
-
+      const tagLine = lineAt(m.index), cls = getAttr(attrs, 'class') || getAttr(attrs, 'className'), label = tag + (cls ? '.' + cls.trim().split(/\s+/)[0] : '');
+      if (p.ban_native_select && tag === 'select' && !isHiddenFormOrUtilityControl(attrs, sourceLines, tagLine)) add('style-pack', 'style-pack', 'raw-select', tagLine, 'native <select> element banned by profile');
+      if (p.anti_slop && isStaticScrollFadeTrap(tag, attrs, sourceLines, tagLine)) add('anti-slop', 'layout-geometry', 'scroll-fade-trap', tagLine, `inline opacity:0 content (<${tag}>)`);
+      for (const anc of stack) { if (anc.isCard && !CONTAINER_TAGS.has(tag)) anc.leafCount++; if (anc.isCard && PILL_CLASS_RE.test(cls)) anc.pillCount++; }
       const isBordered = (CONTAINER_TAGS.has(tag) || tag === 'span' || tag === 'p') && elementHasInlineFullBorder(attrs, borderedClasses);
       const isModal = tag === 'dialog' || /\brole\s*=\s*["']dialog["']/i.test(attrs);
-      const clsM = attrs.match(/\bclass(?:Name)?\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-      const cls = clsM ? (clsM[1] || clsM[2] || '') : '';
-      const label = tag + (cls ? '.' + cls.trim().split(/\s+/)[0] : '');
-
-      if (isBordered) {
-        const borderedAncestors = stack.filter(x => x.isBordered);
-        if (borderedAncestors.length >= 1) {
-          const chain = [...borderedAncestors.map(x => x.label), label].join(' > ');
-          add('nested-borders', 'nested-border-depth', tagLine, `nested bordered container depth=${borderedAncestors.length + 1}: ${chain}`);
-        }
-      }
-      if (isModal && stack.some(x => x.isModal)) {
-        add('interaction', 'nested-modals', tagLine, `nested modal <${label}> inside open modal`);
-      }
-      if (!selfClose) {
-        const isCard = (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard);
-        stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, isCard, leafCount: 0 });
+      if (p.anti_slop && isBordered) { const bAnc = stack.filter(x => x.isBordered); if (bAnc.length) add('anti-slop', 'nested-borders', 'nested-border-depth', tagLine, `nested bordered container depth=${bAnc.length + 1}: ${[...bAnc.map(x => x.label), label].join(' > ')}`); }
+      if (p.anti_slop && isModal && stack.some(x => x.isModal)) add('anti-slop', 'interaction', 'nested-modals', tagLine, `nested modal <${label}> inside open modal`);
+      if (!selfClose) stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, isCard: (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard), leafCount: 0, pillCount: 0 });
+    }
+    if (p.anti_slop) {
+      let prevH = null;
+      for (const m of markup.matchAll(/<(h[1-6])\b[^>]*>([\s\S]*?)<\/\1>/gi)) {
+        const txt = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), norm = txt.toLowerCase();
+        if (prevH && norm.length >= 3 && prevH.norm === norm && !markup.slice(prevH.end, m.index).replace(/<[^>]+>/g, '').trim()) add('anti-slop', 'density', 'duplicate-adjacent-content', lineAt(m.index), `duplicate adjacent heading "${txt.slice(0, 40)}"`);
+        prevH = { norm, end: m.index + m[0].length };
       }
     }
-
-    for (const m of markup.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/gi)) {
-      const txt = m[1].replace(/<[^>]+>/g, '').trim();
-      if (/(?:→|->|➜|➔)\s*$/.test(txt)) add('ornamentation', 'button-arrow', lineAt(m.index), `decorative arrow in <button>: "${txt.slice(0, 32)}"`);
+    if (p.ban_button_arrows) for (const m of markup.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/gi)) { const txt = m[1].replace(/<[^>]+>/g, '').trim(); if (/(?:→|->|➜|➔)\s*$/.test(txt)) add('style-pack', 'style-pack', 'button-arrow', lineAt(m.index), `decorative arrow in <button>: "${txt.slice(0, 32)}"`); }
+    if (p.ban_emoji_sparkles) {
+      for (const m of markup.matchAll(/\b(?:IconSparkles|wand\.and\.stars)\b|✨/g)) add('style-pack', 'style-pack', 'sparkle-icon', lineAt(m.index), `sparkle/wand icon (${m[0]})`);
+      for (const m of markup.matchAll(new RegExp(EMOJI_RE.source, 'gu'))) if (m[0] !== '✨') add('style-pack', 'style-pack', 'emoji-icon', lineAt(m.index), `emoji in UI markup (${m[0]})`);
     }
-    for (const m of markup.matchAll(/\b(?:IconSparkles|wand\.and\.stars)\b|✨/g)) {
-      add('ornamentation', 'sparkle-icon', lineAt(m.index), `sparkle/wand icon (${m[0]})`);
-    }
-    for (const m of markup.matchAll(/[¶§]|\s·\s/g)) {
-      add('ornamentation', 'unusual-glyph-or-separator', lineAt(m.index), `decorative glyph/separator (${JSON.stringify(m[0])})`);
-    }
+    if (p.ban_middle_dot) for (const m of markup.matchAll(/[¶§]|\s·\s/g)) add('style-pack', 'style-pack', 'middle-dot-separator', lineAt(m.index), `middle-dot/separator glyph (${JSON.stringify(m[0])})`);
+    if (p.ban_curved_charts) for (const m of markup.matchAll(/<svg\b[^>]*class\s*=\s*["'][^"']*\bchart\b[^"']*["'][^>]*>([\s\S]*?)<\/svg>/gi)) if (/<(?:linearGradient|radialGradient)\b/i.test(m[1]) || /\bd\s*=\s*["'][^"']*[CSQ][^"']*["']/i.test(m[1])) add('style-pack', 'style-pack', 'curved-or-gradient-chart', lineAt(m.index), 'curved Bezier or gradient SVG chart');
   }
   return { file: filename, mode: 'static', violations };
 }
@@ -648,12 +606,10 @@ function walkUiFiles(targetPath) {
 }
 
 export function auditStaticFiles(paths, opts = {}) {
-  const files = [...new Set(paths.flatMap(walkUiFiles))];
-  const violations = [];
-  for (const f of files) {
-    const res = auditStaticSource(fs.readFileSync(f, 'utf8'), f, opts);
-    violations.push(...res.violations);
-  }
+  const profile = resolveProfile(opts);
+  if (!profile.anti_slop && !hasActiveStyleKnobs(profile)) return { mode: 'static', skipped: true, reason: 'anti-slop disabled', filesChecked: 0, violations: [] };
+  const files = [...new Set(paths.flatMap(walkUiFiles))], violations = [];
+  for (const f of files) violations.push(...auditStaticSource(fs.readFileSync(f, 'utf8'), f, { ...opts, profile }).violations);
   return { mode: 'static', filesChecked: files.length, violations };
 }
 
@@ -748,58 +704,40 @@ function getGitDiffTargets(baseRef, cwd = process.cwd()) {
 }
 
 export function auditGitDiff(baseRef = '', opts = {}) {
+  const profile = resolveProfile(opts);
+  if (!profile.anti_slop && !hasActiveStyleKnobs(profile)) return { mode: 'diff', skipped: true, reason: 'anti-slop disabled', filesChecked: 0, violations: [] };
   const targets = getGitDiffTargets(baseRef, opts.cwd || process.cwd());
   if (!targets.length) return { mode: 'diff', filesChecked: 0, violations: [] };
   const violations = [];
   for (const { file, addedLines } of targets) {
-    const res = auditStaticSource(fs.readFileSync(file, 'utf8'), file, opts);
-    for (const v of res.violations) {
-      if (addedLines === null || addedLines.has(v.line)) violations.push(v);
-    }
+    const res = auditStaticSource(fs.readFileSync(file, 'utf8'), file, { ...opts, profile });
+    for (const v of res.violations) if (addedLines === null || addedLines.has(v.line)) violations.push(v);
   }
   return { mode: 'diff', filesChecked: targets.length, violations };
 }
 
+function parseCliOpts(argv) {
+  const argVal = f => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; }, overrides = {};
+  if (argVal('--max-bg-luminance') !== undefined) overrides.max_bg_luminance = Number(argVal('--max-bg-luminance'));
+  for (const [f, k] of [['--ban-yellow', 'ban_yellow'], ['--ban-middle-dot', 'ban_middle_dot'], ['--ban-native-select', 'ban_native_select'], ['--ban-uppercase-eyebrows', 'ban_uppercase_eyebrows'], ['--ban-gradients', 'ban_gradients'], ['--ban-glows', 'ban_glows'], ['--ban-emoji-sparkles', 'ban_emoji_sparkles'], ['--ban-curved-charts', 'ban_curved_charts']]) if (argv.includes(f)) overrides[k] = true;
+  return { jsonOut: argv.includes('--json'), check: normGrp(argVal('--check') || 'all'), profile: argVal('--profile'), stylePack: argVal('--style-pack'), disableAntiSlop: argv.includes('--disable-anti-slop'), profileOverrides: overrides };
+}
+
 async function main() {
-  const argv = process.argv.slice(2);
-  const jsonOut = argv.includes('--json');
-  const checkIdx = argv.indexOf('--check');
-  const check = checkIdx >= 0 ? (argv[checkIdx + 1] || 'all') : 'all';
-  if (check !== 'all' && !CHECK_GROUPS.includes(check)) {
-    console.error(`Unknown --check group "${check}". Expected one of: all, ${CHECK_GROUPS.join(', ')}`);
-    process.exit(2);
-  }
-  const domIdx = argv.indexOf('--dom');
-  const staticIdx = argv.indexOf('--static');
-  const diffIdx = argv.indexOf('--diff');
+  const argv = process.argv.slice(2), cli = parseCliOpts(argv);
+  if (cli.check !== 'all' && !CHECK_GROUPS.includes(cli.check)) { console.error(`Unknown --check group "${cli.check}". Expected one of: all, ${CHECK_GROUPS.join(', ')}`); process.exit(2); }
+  const domIdx = argv.indexOf('--dom'), staticIdx = argv.indexOf('--static'), diffIdx = argv.indexOf('--diff');
   let result;
-  if (domIdx >= 0) {
-    const target = argv[domIdx + 1];
-    if (!target) { console.error('--dom requires a file path or URL'); process.exit(2); }
-    result = await auditDeslopUrl(target, { check });
-  } else if (staticIdx >= 0) {
-    const targets = [];
-    for (let i = staticIdx + 1; i < argv.length && !argv[i].startsWith('--'); i++) targets.push(argv[i]);
-    if (!targets.length) { console.error('--static requires at least one file or directory'); process.exit(2); }
-    result = auditStaticFiles(targets, { check });
-  } else if (diffIdx >= 0) {
-    const next = argv[diffIdx + 1];
-    const baseRef = next && !next.startsWith('--') ? next : '';
-    result = auditGitDiff(baseRef, { check });
-  } else {
-    console.error('Usage: deslop-verify.mjs [--dom <file|url> | --static <paths...> | --diff [baseRef]] [--check all|nested-borders|density|ornamentation|layout-geometry|interaction] [--json]');
-    process.exit(2);
-  }
-  if (jsonOut) console.log(JSON.stringify(result, null, 2));
+  if (domIdx >= 0) { if (!argv[domIdx + 1]) { console.error('--dom requires a file path or URL'); process.exit(2); } result = await auditDeslopUrl(argv[domIdx + 1], cli); }
+  else if (staticIdx >= 0) { const targets = []; for (let i = staticIdx + 1; i < argv.length && !argv[i].startsWith('--'); i++) targets.push(argv[i]); if (!targets.length) { console.error('--static requires at least one file or directory'); process.exit(2); } result = auditStaticFiles(targets, cli); }
+  else if (diffIdx >= 0) { const next = argv[diffIdx + 1]; result = auditGitDiff(next && !next.startsWith('--') ? next : '', cli); }
+  else { console.error('Usage: deslop-verify.mjs [--dom <file|url> | --static <paths...> | --diff [baseRef]] [--check all|nested-borders|density|layout-geometry|interaction|style-pack] [--profile <json>] [--style-pack <name>] [--disable-anti-slop] [--json]'); process.exit(2); }
+  if (cli.jsonOut) console.log(JSON.stringify(result, null, 2));
+  else if (result.skipped) console.log(`deslop-verify SKIPPED (${result.reason})`);
   else if (result.violations.length) {
-    console.error(`deslop-verify FAILED (${result.violations.length} violation(s), check=${check}):`);
-    for (const v of result.violations) {
-      const loc = v.file ? `${v.file}:${v.line} ` : '';
-      console.error(`  - [${v.group}/${v.code}] ${loc}${v.message}`);
-    }
-  } else {
-    console.log(`deslop-verify PASSED (mode=${result.mode}, check=${check}, files=${result.filesChecked ?? 1}, 0 violations)`);
-  }
+    console.error(`deslop-verify FAILED (${result.violations.length} violation(s), check=${cli.check}):`);
+    for (const v of result.violations) console.error(`  - [${v.group}/${v.code}] ${v.file ? `${v.file}:${v.line} ` : ''}${v.message}`);
+  } else console.log(`deslop-verify PASSED (mode=${result.mode}, check=${cli.check}, files=${result.filesChecked ?? 1}, 0 violations)`);
   process.exit(result.violations.length ? 1 : 0);
 }
 

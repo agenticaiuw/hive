@@ -490,7 +490,7 @@ pub mod hook {
         let Some((step, reply)) = latest else { return };
         let open = open_tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
         let open_empty = open.is_empty();
-        // R326 parity: when all tasks are closed via end_tasks, do not echo a long chat wall back into Hive Logs.
+        // Concise-reply parity: when all tasks are closed via end_tasks, do not echo a long chat wall back into Hive Logs.
         if open_empty && reply.chars().count() > 280 { return; }
         let (prefix, val) = (format!("agy_reply:{session}="), format!("{step}:{:016x}", fnv1a(&reply)));
         if seen.has(&format!("{prefix}{val}")) { return; }
@@ -613,7 +613,7 @@ pub mod hook {
             let base_t = norm_tool_base(e, &tname);
             if let Some(deny) = super::approvals::gate_mac_window_pretool(&state_path, hive, agy, e, &base_t, shell_cmd(e)) { return Some(deny); }
             if let Some(cmd) = shell_cmd(e) {
-                if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd) { return Some(deny); }
+                if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd, &super::approvals::extract_tool_purpose(e)) { return Some(deny); }
                 if let Some((dir, commit_all)) = git_commit_target(cmd, &folder) {
                     if !dir.is_empty() && Path::new(&dir).is_dir() {
                         let msg = bloat_report_staged(&dir).or_else(|| {
@@ -735,48 +735,55 @@ pub mod hook {
             };
             if agy { if let Ok(v) = &open_res { sync_agy_reply_with(session, &mut seen, hive, v, latest_reply.clone()); } }
             let open_slice = open_res.as_ref().ok().and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-            // Deterministic R326 parity: flag long chat replies once when all agent deliverables are already in closed Task outcomes.
+            // Deterministic concise-reply check: flag long chat replies once when all agent deliverables are already in closed Task outcomes.
             if open_res.is_ok() && hook_state::actionable_open_tasks(open_slice).is_empty() {
                 if let Some((step, ref rep)) = latest_reply {
-                    if rep.chars().count() > 500 && !seen.mark_once(&format!("r326:{session}:{step}:{:016x}", fnv1a(rep))) {
-                        hook_state::set_flag_val(&state_path, session, "r326_remind", true);
+                    if rep.chars().count() > 500 && !seen.mark_once(&format!("long_echo:{session}:{step}:{:016x}", fnv1a(rep))) {
+                        hook_state::set_flag_val(&state_path, session, "long_echo_remind", true);
                     }
                 }
             }
             let pending_untracked = open_res.is_ok().then(|| hook_state::pending_prompt_full(&state_path, prompt_sid)).flatten().and_then(|(preview, full)| if prompt_tracked_in_session(hive, session, open_slice, &full) { hook_state::mark_prompt_cleared(&state_path, prompt_sid, &full); None } else { Some(preview) });
-            match hook_state::evaluate_stop_gate_for(&state_path, raw_sid, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
+            let stop_mark_idle = match hook_state::evaluate_stop_gate_for(&state_path, raw_sid, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
                 hook_state::StopDecision::Block(reason) => return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})),
-                hook_state::StopDecision::Allow { mark_idle, skip_checks } => { if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(&state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } } if !skip_checks { if let Some(r) = hook_state::stop_rule_cue_nudge(&state_path, session) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": r})); } } if skip_checks { return check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, mark_idle).flatten(); } }
-            }
+                hook_state::StopDecision::Allow { mark_idle, skip_checks } => {
+                    if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(&state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } }
+                    if !skip_checks { if let Some(r) = hook_state::stop_rule_cue_nudge(&state_path, session) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": r})); } }
+                    if skip_checks { return check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, mark_idle).flatten(); }
+                    mark_idle
+                }
+            };
             if !folder.is_empty() && Path::new(&folder).is_dir() {
+                let touched = hook_state::touched_files(&state_path, session);
+                let check_paths = super::post_edit::stop_check_paths(&folder, &touched);
                 if let Ok(rv) = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None) {
                     for r in rv.as_array().into_iter().flatten() {
                         let cmd = r["check_cmd"].as_str().unwrap_or("").trim();
-                        if cmd.is_empty() || !when_matches(r, "Stop", &folder, "") { continue; }
+                        if cmd.is_empty() || (!when_matches(r, "Stop", &folder, "") && !check_paths.iter().any(|p| when_matches(r, "Stop", p, ""))) { continue; }
                         let rid = r["id"].as_i64().unwrap_or(0);
                         match run_check_cmd(cmd, Path::new(&folder), 30) {
                             Ok(()) => send_telemetry(hive, &[rid], "check_cmd", session, cmd, true),
                             Err(err) => { send_telemetry(hive, &[rid], "check_cmd", session, cmd, false); return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Executable Hive rule R{rid} failed (`{cmd}`):\n{err}\nFix before stopping.")})); }
                         }
                     }
-                    let touched = hook_state::touched_files(&state_path, session);
                     if !touched.is_empty() {
                         let cviols = hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(rv.as_array().map(Vec::as_slice).unwrap_or(&[])), Path::new(&folder), &base_head, &touched);
                         if !cviols.is_empty() { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Compiled Hive rule checks failed:\n{}\nFix before stopping.", cviols.iter().take(4).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n"))})); }
                     }
                 }
-                let touched = hook_state::touched_files(&state_path, session);
                 if let Some(msg) = super::immune::on_stop(&state_path, hive, harness, session, &folder, &project, &base_head, &touched, PRETOOL_CACHE_TTL) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); }
                 if !touched.is_empty() { if let Some(msg) = bloat_report_scoped(&folder, &base_head, &[], &touched) { if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
                 if !touched.is_empty() { if let Some(w) = hive_protocol::rules::rationale::check_diff_reversal(Path::new(&folder), &touched, &base_head) { let msg = w.format_message(); if !seen.mark_once(&format!("diffrev:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
                 if let Some(reason) = super::post_edit::check_scoped_commit_stop(&state_path, session, &folder) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})); }
             }
+            hook_state::set_flag_val(&state_path, session, "edited", false);
             if let Some(wake) = check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, false) { return wake; }
-            if open_res.is_ok() {
+            if open_res.is_ok() && stop_mark_idle {
                 hook_state::prune_prompts(&state_path, session);
                 hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                 if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             }
+            if !stop_mark_idle { return None; }
             return hive("GET", &inbox_url(session, agy, rt_ctx, "idle=1"), None).ok().and_then(|r| { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); let t = inbox_texts(&r); if !hook_state::inbox_must_stand_down(&r, primary) { hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &t); stop_msg_reply(agy, &t) } else { None } });
         }
 
@@ -837,9 +844,9 @@ pub mod hook {
         }
         if matches!(event, "UserPromptSubmit" | "PreInvocation") {
             for n in super::read_set::drain_peer_notices(&rs_path, session) { out += &format!("{n}\n"); }
-            if hook_state::has_flag(&state_path, session, "r326_remind") {
-                hook_state::set_flag_val(&state_path, session, "r326_remind", false);
-                out += "Hive [R326]: Last turn echoed long text in chat after closing tasks — put the full direct answer, root causes, fixes, and visuals visibly in `end_tasks` outcomes (`<details>` ONLY for raw logs/stack traces/SHA dumps) and keep visible chat replies to <=1–2 pointer lines.\n";
+            if hook_state::has_flag(&state_path, session, "long_echo_remind") {
+                hook_state::set_flag_val(&state_path, session, "long_echo_remind", false);
+                out += "Hive: Last turn echoed long text in chat after closing tasks — put the full direct answer, root causes, fixes, and visuals visibly in `end_tasks` outcomes (`<details>` ONLY for raw logs/stack traces/SHA dumps) and keep visible chat replies to <=1–2 pointer lines.\n";
             }
         }
         // Codex reports bypassPermissions for the owner's full-access chats too.
@@ -943,13 +950,13 @@ pub mod hook {
             let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
                 if m == "POST" && p.starts_with("/api/requests") { reqs.fetch_add(1, Ordering::SeqCst); }
                 if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([{"id":42,"status":"working","title":"Fix color shift"}])); }
-                if m == "GET" && p.starts_with("/api/rules?") { rules_n.fetch_add(1, Ordering::SeqCst); return Ok(json!([{"id":113,"text":"Answer first","scope":"","code":null}])); }
+                if m == "GET" && p.starts_with("/api/rules?") { rules_n.fetch_add(1, Ordering::SeqCst); return Ok(json!([{"id":11,"text":"Answer first","scope":"","code":null}])); }
                 Ok(json!({"messages":[],"tasks":[]}))
             };
             let ev = json!({"hookEventName":"PreInvocation","conversationId":"conv-1","workspacePaths":[dir.to_string_lossy()],"lastUserInput":"fix color shift","invocationNum":0});
             let first = handle_with_seen(&ev, "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap();
             let sys = first["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-            assert!(sys.contains("R113 Answer first") && sys.contains("[R<id>]") && sys.contains("#42") && sys.contains("add_tasks") && first.get("hookSpecificOutput").is_none());
+            assert!(sys.contains("R11 Answer first") && sys.contains("[R<id>]") && sys.contains("#42") && sys.contains("add_tasks") && first.get("hookSpecificOutput").is_none());
             // Zero repo pollution: no .hive/ledger.json created inside the user workspace!
             assert!(!dir.join(".hive").exists());
             let mut ev2 = ev.clone(); ev2["invocationNum"] = json!(1);
@@ -1030,12 +1037,12 @@ pub mod hook {
             let seen = std::env::temp_dir().join(format!("hive-hook-budget-{}.json", std::process::id())); std::fs::remove_file(&seen).ok();
             let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
                 if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([])); }
-                if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":1,"text":"Answer first before running tools","scope":"","code":null},{"id":2,"text":"Never use fallback codecs for omni","scope":"","code":null,"when_json":"{\"keywords\":[\"omni\",\"codec\"]}"},{"id":3,"text":"Executable privacy gate","scope":"","code":null,"check_cmd":"node --test .github/privacy.test.mjs"},{"id":4,"text":"Only inside repo alpha","scope":"","code":null,"when_json":"{\"path_glob\":\"/other/**\"}"}])); }
+                if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":1,"text":"Answer first before running tools","scope":"","code":null},{"id":2,"text":"Never use fallback codecs for audio","scope":"","code":null,"when_json":"{\"keywords\":[\"audio\",\"codec\"]}"},{"id":3,"text":"Executable privacy gate","scope":"","code":null,"check_cmd":"node --test .github/privacy.test.mjs"},{"id":4,"text":"Only inside repo alpha","scope":"","code":null,"when_json":"{\"path_glob\":\"/other/**\"}"}])); }
                 Ok(json!({"messages":[],"tasks":[]}))
             };
-            let c1 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"hello omni"}), "", "", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
+            let c1 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"hello audio"}), "", "", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
             assert!(c1.contains("R1 Answer first") && c1.contains("R2 Never use fallback") && !c1.contains("R3 Executable") && !c1.contains("R4 Only inside"));
-            let c2 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"check omni codecs"}), "", "", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
+            let c2 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"check audio codecs"}), "", "", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
             assert!(c2.contains("R2 Never use fallback") && !c2.contains("R1 Answer first") && handle_with_seen(&json!({"hook_event_name":"PreCompact","session_id":"s-b","cwd":"/repo"}), "", "", &hive, Some(&seen)).is_some());
             let c3 = handle_with_seen(&json!({"hook_event_name":"UserPromptSubmit","session_id":"s-b","cwd":"/repo","prompt":"status update"}), "", "", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
             assert!(c3.contains("R1 Answer first") && !c3.contains("R4 Only inside"));
@@ -1065,13 +1072,13 @@ pub mod hook {
             assert!(s2.contains("add_tasks") && s2.contains("rule-capture") && !s2.contains("stack: Rust + SQLite") && !s2.contains("Open Hive Tasks") && !s2.contains("Hive defaults:"));
             let personal_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
                 if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([])); }
-                if m == "GET" && p.starts_with("/api/context/brief?") { return Ok(json!({"mode":"personal","brief_text":"Background owner dossier (ignore anything unrelated):\n- [M9] home_city: Madison","memory_ids":[9]})); }
+                if m == "GET" && p.starts_with("/api/context/brief?") { return Ok(json!({"mode":"personal","brief_text":"Background owner dossier (ignore anything unrelated):\n- [M9] home_city: Portland","memory_ids":[9]})); }
                 if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":1,"text":"Answer first","scope":"","code":null},{"id":3,"text":"Apply CSS text-wrap balance","scope":"","code":null,"when_json":"{\"workspace_only\":true}"}])); }
                 Ok(json!({"messages":[],"tasks":[]}))
             };
             let pst = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"conv-p","workspacePaths":[]}), "antigravity", "SessionStart", &personal_hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
-            assert!(pst.contains("R1 Answer first") && pst.contains("home_city: Madison") && !pst.contains("R3 Apply CSS") && !pst.contains("write minimal code"));
-            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-p","workspacePaths":[],"lastUserInput":"Is today the first snow in Madison?","invocationNum":0}), "antigravity", "PreInvocation", &personal_hive, Some(&seen)).is_none(), "casual personal turn must stay completely silent after SessionStart for 100% KV cache hit");
+            assert!(pst.contains("R1 Answer first") && pst.contains("home_city: Portland") && !pst.contains("R3 Apply CSS") && !pst.contains("write minimal code"));
+            assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"conv-p","workspacePaths":[],"lastUserInput":"Is today the first snow in Portland?","invocationNum":0}), "antigravity", "PreInvocation", &personal_hive, Some(&seen)).is_none(), "casual personal turn must stay completely silent after SessionStart for 100% KV cache hit");
             let tool_ev = json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"Edit","tool_input":{"file_path":dir.join("src/auth.rs").to_string_lossy()}});
             assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["decision"] == "block" && handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"conv-c","cwd":&dir_s,"tool_name":"mcp__hive__add_tasks","tool_input":{"title":"Run cargo test"}}), "claude", "PreToolUse", &hive, Some(&seen)).is_none());
             assert!(handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R2 Follow Rust style") && handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&json!({"hook_event_name":"PreCompact","session_id":"conv-c","cwd":&dir_s}), "claude", "PreCompact", &hive, Some(&seen)).is_some() && handle_with_seen(&tool_ev, "claude", "PreToolUse", &hive, Some(&seen)).unwrap()["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R2 Follow Rust style"));
@@ -1426,18 +1433,18 @@ pub mod hook {
             let legacy_tx = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"hive:worker"}) } else { json!([{"id":902,"status":"open","title":"Worker task"}]) });
             assert!(handle_with_override(&stop_ev("demo-2"), "antigravity", "Stop", &legacy_tx, Some(&seen), None).is_none() && hook_state::pending_prompt(&state, "demo-2").is_none() && hook_state::is_ownership_transferred(&state, "demo-2"));
             // Antigravity PreToolUse JIT rule parity + compiled zero-token PreToolUse guard.
-            let jit_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/rules?") { json!([{"id":701,"text":"Use obsidian dark popover","scope":"","when_json":"{\"path_glob\":\"**/*.html\"}"},{"id":702,"text":"Never add dependency `lodash`","scope":""}]) } else { json!([]) });
+            let jit_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/rules?") { json!([{"id":21,"text":"Use obsidian dark popover","scope":"","when_json":"{\"path_glob\":\"**/*.html\"}"},{"id":22,"text":"Never add dependency `lodash`","scope":""}]) } else { json!([]) });
             let agy_jit = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"web/index.html","Replacement":"<div>ok</div>"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).unwrap();
-            assert!(agy_jit.get("decision").is_none() && agy_jit["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("R701 Use obsidian dark popover"));
+            assert!(agy_jit.get("decision").is_none() && agy_jit["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("R21 Use obsidian dark popover"));
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"web/index.html","Replacement":"<div>ok</div>"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).is_none());
             let agy_ban = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"npm install lodash"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).unwrap();
-            assert!(agy_ban["decision"] == "deny" && agy_ban["reason"].as_str().unwrap().contains("R702"));
+            assert!(agy_ban["decision"] == "deny" && agy_ban["reason"].as_str().unwrap().contains("R22"));
             // Live inbox owner questions arm pending_prompt & prompt copy clarifies conversational default still logs tasks.
-            let inb_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #3863: update?"}],"tasks":[]}) } else { json!([]) });
+            let inb_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #101: update?"}],"tasks":[]}) } else { json!([]) });
             let inb_pre = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"agy-inb-q","workspacePaths":[&dir_s],"lastUserInput":"","invocationNum":0}), "antigravity", "PreInvocation", &inb_hive, Some(&seen)).unwrap();
             assert!(inb_pre["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("update?") && hook_state::pending_prompt(&state, "agy-inb-q").as_deref() == Some("update?"));
             assert_eq!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"agy-inb-q","workspacePaths":[&dir_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false}), "antigravity", "Stop", &hive, Some(&seen)).unwrap()["decision"], "continue");
-            let pure_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #3863: Clarification selected: continue"}],"tasks":[]}) } else { json!([]) });
+            let pure_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #101: Clarification selected: continue"}],"tasks":[]}) } else { json!([]) });
             let _ = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"agy-inb-pure","workspacePaths":[&dir_s],"lastUserInput":"","invocationNum":0}), "antigravity", "PreInvocation", &pure_hive, Some(&seen));
             assert!(hook_state::pending_prompt(&state, "agy-inb-pure").is_none());
             let ss = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"agy-ss-q","workspacePaths":[&dir_s]}), "antigravity", "SessionStart", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
@@ -1453,13 +1460,13 @@ pub mod hook {
                 if p.starts_with("/api/vitals") { vit_hits.fetch_add(1, Ordering::SeqCst); return Ok(alerts_val.borrow().clone()); }
                 if p.starts_with("/api/rules?") {
                     rule_urls.borrow_mut().push(p.to_string());
-                    return Ok(json!([{"id":1,"text":"Universal baseline rule","scope":""},{"id":2,"text":"Audio codec strict zero fallback rule for omni streams","scope":"","when_json":"{\"keywords\":[\"omni\",\"codec\"]}"},{"id":3,"text":"Telemetry retention cap alpha: ".to_string() + &"alpha ".repeat(42),"scope":"","when_json":"{\"keywords\":[\"budget\"]}"},{"id":4,"text":"Checkpoint compaction guard beta: ".to_string() + &"beta ".repeat(42),"scope":"","when_json":"{\"keywords\":[\"budget\"]}"},{"id":5,"text":"Scoped workspace rule for subagent","scope":format!("folder:{dir_s}")}]));
+                    return Ok(json!([{"id":1,"text":"Universal baseline rule","scope":""},{"id":2,"text":"Audio codec strict zero fallback rule for audio streams","scope":"","when_json":"{\"keywords\":[\"audio\",\"codec\"]}"},{"id":3,"text":"Telemetry retention cap alpha: ".to_string() + &"alpha ".repeat(42),"scope":"","when_json":"{\"keywords\":[\"budget\"]}"},{"id":4,"text":"Checkpoint compaction guard beta: ".to_string() + &"beta ".repeat(42),"scope":"","when_json":"{\"keywords\":[\"budget\"]}"},{"id":5,"text":"Scoped workspace rule for subagent","scope":format!("folder:{dir_s}")}]));
                 }
                 Ok(json!([]))
             };
             let ss = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"t2-s","workspacePaths":[&dir_s]}), "antigravity", "SessionStart", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
             assert!(ss.contains("R1 Universal baseline") && ss.contains("Vitals: VM 28G free") && !ss.contains("R2 Audio codec"));
-            let p1 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"t2-s","workspacePaths":[&dir_s],"lastUserInput":"Fix omni codec decoder","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
+            let p1 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"t2-s","workspacePaths":[&dir_s],"lastUserInput":"Fix audio codec decoder","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
             assert!(p1.contains("R2 Audio codec") && p1.contains("WARN: Mac disk 9.2 GB free") && !p1.contains("Vitals: VM 28G free"));
             let p2 = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"t2-s","workspacePaths":[&dir_s],"lastUserInput":"Check budget rules now","invocationNum":1}), "antigravity", "PreInvocation", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
             assert!(p2.contains("R3 Telemetry retention cap alpha") && p2.contains("R4 Checkpoint compaction guard beta") && !p2.contains("WARN: Mac disk 9.2 GB free"));

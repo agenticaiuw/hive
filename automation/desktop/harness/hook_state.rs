@@ -429,6 +429,28 @@ pub fn record_touched(p: &Path, session: &str, files: &[(String, isize)]) {
     if !ps.is_empty() { mutate(p, session, |s, _| { let mut cur = str_list(s.get("touched").unwrap_or(&Value::Null)); for f in ps { if !cur.contains(&f) { cur.push(f); } } if cur.len() > 128 { cur.drain(0..cur.len() - 128); } s.insert("touched".into(), json!(cur)); }); }
 }
 pub fn touched_files(p: &Path, session: &str) -> Vec<String> { if session.trim().is_empty() { vec![] } else { str_list(&read_doc(p)["sessions"][sid_key(session)]["touched"]) } }
+pub fn touched_files_for_task(p: &Path, session: &str, tid: i64) -> (Vec<String>, bool) {
+    if session.trim().is_empty() { return (Vec::new(), false); }
+    let doc = read_doc(p);
+    let sessions = &doc["sessions"];
+    if tid > 0 {
+        let mut sub_touched = Vec::new();
+        let sess_obj = &sessions[sid_key(session)];
+        for map_key in ["subagent_tasks", "subagents"] {
+            if let Some(subs) = sess_obj[map_key].as_object() {
+                for (sub_sid, entry) in subs {
+                    if entry["tid"].as_i64() == Some(tid) {
+                        for f in str_list(&sessions[sid_key(sub_sid)]["touched"]) {
+                            if !sub_touched.contains(&f) { sub_touched.push(f); }
+                        }
+                    }
+                }
+            }
+        }
+        if !sub_touched.is_empty() { return (sub_touched, true); }
+    }
+    (str_list(&sessions[sid_key(session)]["touched"]), false)
+}
 pub(super) fn normalize_path_prefix(raw: &str) -> String {
     let clean = super::canonical_folder(raw);
     if clean.is_empty() { return String::new(); }
@@ -502,7 +524,7 @@ pub fn advance_base_head_if_clean(p: &Path, folder: &str, session: &str) {
     let clean = std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok().is_some_and(|st| st.status.success() && String::from_utf8_lossy(&st.stdout).trim().is_empty());
     let Some(head) = clean.then(|| std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())).flatten().filter(|h| !h.is_empty()) else { return };
     let key = format!("bh:{}", super::canonical_folder(folder));
-    if read_doc(p)["sessions"][sid_key(session)][&key].as_str().map(str::trim) != Some(head.as_str()) { mutate(p, session, |s, _| { s.insert(key, json!(head)); s.remove("touched"); s.remove("created"); }); }
+    if read_doc(p)["sessions"][sid_key(session)][&key].as_str().map(str::trim) != Some(head.as_str()) { mutate(p, session, |s, _| { s.insert(key, json!(head)); s.remove("touched"); s.remove("created"); s.remove("edited"); }); }
 }
 pub fn check_growth(folder: &str, session: &str) -> Result<(), String> {
     let path = default_path(); let touched = touched_files(&path, session);
@@ -786,10 +808,11 @@ pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: b
     let agent_open = if open_ok { actionable_open_tasks(tasks) } else { Vec::new() };
     let (indep, workstreams, list) = (independent_open_tasks(&agent_open), independent_workstream_count(&agent_open), if open_ok { open_task_lines(&agent_open) } else { offline_open(p, session) });
     if list.is_empty() && pending_untracked.is_none() { clear_stop_blocks(p, session); return StopDecision::Allow { mark_idle: true, skip_checks: false }; }
+    let edited = has_flag(p, session, "edited") || !touched_files(p, session).is_empty();
     if pending_untracked.is_none() {
         let active_bg = active_subagent_count(p, session);
         if active_bg > 0 || has_waiting_bg_timer(p, session) {
-            if has_waiting_bg_timer(p, session) { return StopDecision::Allow { mark_idle: false, skip_checks: true }; }
+            if has_waiting_bg_timer(p, session) { return StopDecision::Allow { mark_idle: false, skip_checks: !edited }; }
             if open_ok && workstreams >= 2 && active_bg < workstreams.min(3) {
                 let bg_sig = tasks_sig(&indep);
                 if read_doc(p)["sessions"][sid_key(session)]["bg_parallel_sig"].as_str() != Some(bg_sig.as_str()) {
@@ -802,7 +825,7 @@ pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: b
                 let cmd = format_wait_inbox_cmd(&resolved_hive_bin(), raw_sid, session);
                 return StopDecision::Block(format!("Before parking to wait on {active_bg} background subagent(s), start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{cmd}\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so any new owner message wakes you in <1s to delegate immediately."));
             }
-            return StopDecision::Allow { mark_idle: false, skip_checks: true };
+            return StopDecision::Allow { mark_idle: false, skip_checks: !edited };
         }
     }
     let (sig, mut attempt) = (format!("{:016x}", fnv1a(&format!("{list}|{}", pending_untracked.unwrap_or("")))), 0u64);
@@ -812,7 +835,7 @@ pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: b
         attempt = if same { cur.and_then(|v| v["count"].as_u64()).unwrap_or(0).saturating_add(1) } else { 1 };
         s.insert("stop_blocks".into(), json!({"sig": sig, "count": attempt, "at": now}));
     });
-    if attempt > 2 { return StopDecision::Allow { mark_idle: true, skip_checks: true }; }
+    if attempt > 2 { return StopDecision::Allow { mark_idle: true, skip_checks: !edited }; }
     let mut parts: Vec<String> = Vec::new();
     if attempt >= 2 { parts.push("SECOND STOP ATTEMPT BLOCKED — actionable unfinished tasks are STILL open with zero active subagents running. Do NOT output a text-only reply; immediately call `invoke_subagent` / work tools / `end_tasks` in this turn.".into()); }
     if let Some(preview) = pending_untracked { parts.push(format!("Hive task tracker: you haven't recorded the owner's latest prompt via `add_tasks` yet (\"{preview}\"). Record it with `add_tasks` immediately.")); }
@@ -1138,7 +1161,17 @@ mod tests {
         assert_eq!((wait_inbox_bin_for(Some(&fake_mac), None), wait_inbox_bin_for(None, Some(Path::new("/usr/local/bin/hive"))), wait_inbox_bin_for(None, Some(Path::new("/tmp/deps/hive-abc123"))), wait_inbox_bin_for(None, Some(Path::new("/opt/My Hive/hive")))), (fake_mac.to_string_lossy().into_owned(), "/usr/local/bin/hive".into(), "hive".into(), "'/opt/My Hive/hive'".into()));
         let _ = std::fs::remove_file(&fake_mac);
         let wpid = clr.parent().unwrap().join("wait-inbox-s-wait-ok.pid"); std::fs::write(&wpid, std::process::id().to_string()).unwrap(); track_subagent_start(&clr, "s-wait-ok", "call_w2");
-        assert!(matches!(evaluate_stop_gate(&clr, "s-wait-ok", true, &one_open, None, "INV"), StopDecision::Allow { mark_idle: false, skip_checks: true })); let _ = std::fs::remove_file(&wpid);
+        assert!(matches!(evaluate_stop_gate(&clr, "s-wait-ok", true, &one_open, None, "INV"), StopDecision::Allow { mark_idle: false, skip_checks: true }));
+        // Edited turns NEVER return skip_checks: true even with bg subagents, wait timer, or attempt > 2.
+        set_flag(&clr, "s-wait-ok", "edited");
+        assert!(matches!(evaluate_stop_gate(&clr, "s-wait-ok", true, &one_open, None, "INV"), StopDecision::Allow { mark_idle: false, skip_checks: false }));
+        mark_waiting_bg(&clr, "s-wait-ok");
+        assert!(matches!(evaluate_stop_gate(&clr, "s-wait-ok", true, &one_open, None, "INV"), StopDecision::Allow { mark_idle: false, skip_checks: false }));
+        let _ = std::fs::remove_file(&wpid);
+        record_touched(&clr, "s-open-ed", &[("/tmp/a.swift".into(), 5)]);
+        assert!(matches!(evaluate_stop_gate(&clr, "s-open-ed", true, &open_only, None, "INV"), StopDecision::Block(_)));
+        assert!(matches!(evaluate_stop_gate(&clr, "s-open-ed", true, &open_only, None, "INV"), StopDecision::Block(_)));
+        assert!(matches!(evaluate_stop_gate(&clr, "s-open-ed", true, &open_only, None, "INV"), StopDecision::Allow { mark_idle: true, skip_checks: false }));
         let par_tasks = vec![json!({"id":301,"status":"working","title":"Install downloaded Alpha Sans (.ttf) font on MacBook and select it in active app/document","quote":"Install font and select in Pages"}), json!({"id":302,"status":"working","title":"Design & implement instant pre-generated AlphaSans-Regular.ttf download","quote":"Make font download instant"}), json!({"id":303,"status":"working","title":"Deploy owner-approved @demo X link, post-round coffee copy, and V7 updates","quote":"Deploy V7 and coffee copy"}), json!({"id":304,"status":"working","title":"Complete Stage 2 Svelte 5 + SvelteKit 2 + TypeScript SSR migration (direct D1 + parity, verify on demo-svelte.pages.dev)","quote":"Finish stage 2 sveltekit migration"})];
         assert_eq!((best_matching_task_id(&par_tasks, "Approved Live Deploy Engineer (V7 + @demo + Coffee Copy)", "Deploy V7 updates and coffee copy"), best_matching_task_id(&par_tasks, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer", "Complete Svelte 5 SSR migration"), best_matching_task_id(&par_tasks, "Pages Font Installer", "Open Pages and select installed font on MacBook"), best_matching_task_id(&par_tasks, "Instant Download Worker", "Pre-generate AlphaSans-Regular.ttf instant download"), best_matching_task_id(&par_tasks, "Worker", "Finish #302 cleanly"), best_matching_task_id(&par_tasks, "Pages", "")), (Some(303), Some(304), Some(301), Some(302), Some(302), Some(301)));
         assert_eq!(resolve_subagent_task(&clr, "match-s", &json!({"id":"call_svelte","call_id":"call_svelte","name":"SvelteKit Stage 2 Direct-D1 & Full Parity Engineer","prompt":"Migrate to SvelteKit 2 SSR"}), &par_tasks), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into())));
@@ -1178,7 +1211,7 @@ mod tests {
         assert!(rw2 == rw1 && s2 == s1 && fhits.load(Ordering::SeqCst) == 1);
         assert!(intercept_remote_file_read_at("read_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_some_and(|m| m.contains(&exp_local.to_string_lossy().into_owned())));
         assert!(intercept_remote_file_read_at("edit_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_none());
-        assert!(browser_autonomy_hint("Enable Kakao Pay in Stripe Dashboard").is_some_and(|h| h.contains("hive_hive:device") && h.contains("SSO")));
+        assert!(browser_autonomy_hint("Enable SEPA Debit in Stripe Dashboard").is_some_and(|h| h.contains("hive_hive:device") && h.contains("SSO")));
         assert!(browser_autonomy_hint("Sign in to the grant portal and apply for credits").is_some_and(|h| h.contains("Google/GitHub/Apple SSO")));
         assert!(browser_autonomy_hint("Refactor the sort helper in utils.rs").is_none() && browser_autonomy_hint("Apply this diff to parser.rs").is_none());
         assert!(is_hive_wait_inbox_cmd(Some("exec /Applications/Hive.app/Contents/MacOS/hive wait-inbox sess-1 --timeout 1200")) && !is_hive_wait_inbox_cmd(Some("cargo test")) && !is_hive_wait_inbox_cmd(None));
@@ -1220,12 +1253,12 @@ mod tests {
         assert!(wait_inbox_watcher_alive(&clr, "sess-c307")); let _ = std::fs::remove_file(&wpid_al);
         assert_eq!((detect_runtime_kind(true, "desk-nudge", true, Some(desk_brain.parent().unwrap().parent().unwrap())), detect_runtime_kind(true, "cli-only", true, Some(&desk_brain)), detect_runtime_kind(true, "desk-only", false, Some(&desk_brain))), ("cli", "cli", "desktop"));
         for (inp, exp) in [
-            ("From owner about task #3863: update on training???", Some("update on training???")), ("From owner about task #3863: update?", Some("update?")), ("From owner: why?", Some("why?")),
+            ("From owner about task #101: update on training???", Some("update on training???")), ("From owner about task #101: update?", Some("update?")), ("From owner: why?", Some("why?")),
             ("From owner about task #9: > Follow up on “Train”\n\nstatus?", Some("status?")), ("From owner about task #9: Clarification selected: continue, wtf? what's the progress???", Some("continue, wtf? what's the progress???")),
             ("From owner about task #9: Clarification selected: Option 2\nAdditional owner note: why did it fail?", Some("why did it fail?")),
             ("From owner: ok", None), ("From owner: continue", None), ("From owner: ?", None), ("From owner: Clarification selected: Approve & build", None), ("From worker #1 about task #5: status?", None), ("Ambient Manager advisory: check perf", None),
         ] { assert_eq!(extract_substantive_inbox_prompt(inp).as_deref(), exp, "{inp}"); }
-        track_inbox_owner_prompts(&clr, "inb-s", &["From owner about task #3863: update?"]); assert_eq!(pending_prompt(&clr, "inb-s").as_deref(), Some("update?"));
+        track_inbox_owner_prompts(&clr, "inb-s", &["From owner about task #101: update?"]); assert_eq!(pending_prompt(&clr, "inb-s").as_deref(), Some("update?"));
         let _ = std::fs::remove_dir_all(&desk_brain);
         let _ = fsrv.join(); let _ = std::fs::remove_dir_all(&cdir);
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }

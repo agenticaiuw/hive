@@ -255,7 +255,10 @@ extension IdeStore {
         DurableOutboxStore.shared.endInFlight(clientMsgId, keepPersistedOutbox: false); restoreFailedDraft(raw, forKey: k); restoreFailedFiles(batch, forKey: k); persistDraftsToDefaultsNow()
     }
 
-    // MARK: - Optimistic Waiting / Approval Guard (#3958)
+    // MARK: - Optimistic Waiting / Approval Guard
+    static func shouldOptimisticallyClearWaitingOnFreeText(_ t: TaskItem) -> Bool {
+        t.status == "needs" && t.clarifyOptions.isEmpty && t.clarifyFields.isEmpty && t.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     private static func clearWaitingFields(_ t: inout TaskItem) {
         t.status = "working"; t.why = ""; t.need = ""; t.needsKind = ""; t.needsIsError = false
         t.question = ""; t.clarifyOptions = []; t.clarifyFields = []; t.workspaceDecision = false; t.hasPendingApproval = false

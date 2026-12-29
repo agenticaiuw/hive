@@ -355,6 +355,49 @@ extension CalmRailModel {
         task.mode == "external" && !(task.status == "needs" && task.effectiveNeedsIsError)
     }
 
+    static func isLocalExternalProjectTask(_ task: TaskItem) -> Bool {
+        guard isHealthyExternalProjectTask(task) else { return false }
+        let et = task.executionTarget.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return et != "vm" && et != "cloud"
+    }
+
+    static func selectPrimaryProjectLead(from agents: [CalmRailAgentSession], storedLeadAgentId: Int) -> CalmRailAgentSession? {
+        guard !agents.isEmpty else { return nil }
+        @MainActor func tier(_ ag: CalmRailAgentSession) -> Int {
+            let active = ag.workingCount > 0 || ag.waitingCount > 0
+            let localExt = ag.tasks.contains { isLocalExternalProjectTask($0) }
+            let stored = storedLeadAgentId > 0 && ag.tasks.contains { $0.agentId == storedLeadAgentId }
+            if active && localExt { return 0 }
+            if active && stored { return 1 }
+            if stored { return 2 }
+            if active { return 3 }
+            if localExt { return 4 }
+            return 5
+        }
+        return agents.min { a, b in
+            let ta = tier(a), tb = tier(b)
+            if ta != tb { return ta < tb }
+            if a.workingCount != b.workingCount { return a.workingCount > b.workingCount }
+            if a.waitingCount != b.waitingCount { return a.waitingCount > b.waitingCount }
+            if a.latestUpdated != b.latestUpdated { return a.latestUpdated > b.latestUpdated }
+            if a.lastOutcomeAt != b.lastOutcomeAt { return a.lastOutcomeAt > b.lastOutcomeAt }
+            return a.id < b.id
+        }
+    }
+
+    static func alignedProjectUnreadDoneCount(
+        visibleDone: Int,
+        visibleUnread: Int,
+        hiddenSiblingDone: Int,
+        hiddenSiblingUnread: Int,
+        serverDoneCount: Int,
+        serverUnreadDoneCount: Int
+    ) -> Int {
+        let unloadedDone = max(0, serverDoneCount - (visibleDone + hiddenSiblingDone))
+        let adjustedServerUnread = max(0, serverUnreadDoneCount - hiddenSiblingUnread)
+        return visibleUnread + min(max(0, adjustedServerUnread - visibleUnread), unloadedDone)
+    }
+
     static func isSecondaryProjectSubagent(_ task: TaskItem, lookup: ProjectLookup) -> Bool {
         guard !task.isOwnerTask, !isHealthyExternalProjectTask(task) else { return false }
         let canon = canonicalProjectSlug(task.project, lookup: lookup)
@@ -388,12 +431,7 @@ extension CalmRailModel {
             return CalmRailProjectLead(slug: canon, label: label, leadAgent: nil, secondarySubagents: SubagentItem.sorted(liveSubagents), ownerTasks: ownerTasks)
         }
         let storedLeadAid = pl.byLowSlug[canon.lowercased()]?.leadAgentId ?? 0
-        let chosen: CalmRailAgentSession = {
-            if storedLeadAid > 0, let hit = agents.first(where: { ag in ag.tasks.contains { $0.agentId == storedLeadAid } }) {
-                return hit
-            }
-            return agents[0]
-        }()
+        let chosen = selectPrimaryProjectLead(from: agents, storedLeadAgentId: storedLeadAid) ?? agents[0]
         let leadTitle = isNamedProject(canon) ? label : chosen.title
         var seenLeadIds = Set(chosen.tasks.filter { !$0.isOwnerTask }.map(\.id))
         var mergedLeadTasks = chosen.tasks.filter { !$0.isOwnerTask }
@@ -796,6 +834,8 @@ extension CalmRailModel {
         var grouped: [String: [TaskItem]] = [:]
         var canonByLow: [String: String] = [:]
         var activeChildSubsBySlug: [String: Int] = [:]
+        var hiddenSiblingDoneBySlug: [String: Int] = [:]
+        var hiddenSiblingUnreadBySlug: [String: Int] = [:]
         var taskById: [Int: TaskItem] = [:]
         taskById.reserveCapacity(tasks.count)
         let keyFor: (String) -> String = { slug in
@@ -817,10 +857,14 @@ extension CalmRailModel {
             let canon = keyFor(resolveSlug(t.project))
             if !t.isOwnerTask && !isHealthyExternalProjectTask(t) && isNamedProject(canon),
                let proj = projBySlug[canon.lowercased()] {
-                if proj.leadAgentId > 0, t.agentId > 0 {
-                    if t.agentId != proj.leadAgentId { continue }
-                } else if proj.leadTaskId > 0, t.agentId <= 0 {
-                    if t.id != proj.leadTaskId { continue }
+                let isHiddenSibling = (proj.leadAgentId > 0 && t.agentId > 0 && t.agentId != proj.leadAgentId)
+                    || (proj.leadAgentId <= 0 && proj.leadTaskId > 0 && t.agentId <= 0 && t.id != proj.leadTaskId)
+                if isHiddenSibling {
+                    if t.status == "done" {
+                        hiddenSiblingDoneBySlug[canon, default: 0] += 1
+                        if IdeStore.isPanelTaskUnread(t) { hiddenSiblingUnreadBySlug[canon, default: 0] += 1 }
+                    }
+                    continue
                 }
             }
             grouped[canon, default: []].append(t)
@@ -850,40 +894,55 @@ extension CalmRailModel {
             let visibleActive = inProgressTaskIds(from: visibleAgent, allTasks: tasks, subagents: projSubs, projects: projects, backedMap: projBacked).count
             let activeChildSubs = activeChildSubsBySlug[slug] ?? 0
             let a = max(visibleActive, activeChildSubs)
-            let d = agentOnly.filter { $0.status == "done" }.count
-            let ud = agentOnly.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
             let leadAid = projItem?.leadAgentId ?? 0
-            let primaryLead = leadAid > 0 ? IdeStore.sortPanelTasks(agentOnly.filter { $0.agentId == leadAid }) : []
-            let focusTask: TaskItem?
-            let repPool: [TaskItem]
-            if !primaryLead.isEmpty {
-                focusTask = primaryLead.first { $0.countsAsWaiting }
-                    ?? primaryLead.first { $0.status == "working" }
-                    ?? primaryLead.first
-                var seen = Set(primaryLead.map(\.id))
-                var merged = primaryLead
+            let groupsByKey = Dictionary(grouping: agentOnly, by: \.groupKey)
+            let chosenGroup: [TaskItem] = {
+                guard !groupsByKey.isEmpty else { return [] }
+                @MainActor func groupRank(_ k: String, _ g: [TaskItem]) -> (Int, Int, Int, Int64, Int64, String) {
+                    let wk = g.filter { $0.status == "working" }.count
+                    let wt = g.filter { $0.countsAsWaiting }.count
+                    let active = wk > 0 || wt > 0
+                    let localExt = g.contains { isLocalExternalProjectTask($0) }
+                    let stored = leadAid > 0 && g.contains { $0.agentId == leadAid }
+                    let tier = (active && localExt) ? 0 : (active && stored) ? 1 : stored ? 2 : active ? 3 : localExt ? 4 : 5
+                    let latest = g.reduce(Int64(0)) { max($0, $1.updated) }
+                    let lastOut = g.reduce(Int64(0)) { max($0, $1.effectiveOutcomeAt) }
+                    return (tier, -wk, -wt, -latest, -lastOut, k)
+                }
+                let best = groupsByKey.min { groupRank($0.key, $0.value) < groupRank($1.key, $1.value) }?.value ?? []
+                return IdeStore.sortPanelTasks(best)
+            }()
+            let repPool: [TaskItem] = {
+                guard !chosenGroup.isEmpty else { return IdeStore.sortPanelTasks(agentOnly) }
+                var seen = Set(chosenGroup.map(\.id))
+                var merged = chosenGroup
                 for t in agentOnly where isHealthyExternalProjectTask(t) && seen.insert(t.id).inserted {
                     merged.append(t)
                 }
-                repPool = IdeStore.sortPanelTasks(merged)
-            } else {
-                let sortedAgents = IdeStore.sortPanelTasks(agentOnly)
-                focusTask = sortedAgents.first { $0.countsAsWaiting }
-                    ?? sortedAgents.first { $0.status == "working" }
-                    ?? sortedAgents.first
-                    ?? list.first
-                if let ft = focusTask, !ft.isOwnerTask {
-                    let chosenGroup = sortedAgents.filter { $0.groupKey == ft.groupKey }
-                    var seen = Set(chosenGroup.map(\.id))
-                    var merged = chosenGroup
-                    for t in sortedAgents where isHealthyExternalProjectTask(t) && seen.insert(t.id).inserted {
-                        merged.append(t)
-                    }
-                    repPool = IdeStore.sortPanelTasks(merged)
-                } else {
-                    repPool = sortedAgents
-                }
-            }
+                return IdeStore.sortPanelTasks(merged)
+            }()
+            let focusTask = chosenGroup.first { $0.countsAsWaiting }
+                ?? chosenGroup.first { $0.status == "working" }
+                ?? chosenGroup.first
+                ?? repPool.first { $0.countsAsWaiting }
+                ?? repPool.first { $0.status == "working" }
+                ?? repPool.first
+                ?? list.first
+            let displayedIds = Set(repPool.map(\.id))
+            let extraHidden = agentOnly.filter { !displayedIds.contains($0.id) }
+            let d = repPool.filter { $0.status == "done" }.count
+            let ud = repPool.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
+            let hiddenDone = (hiddenSiblingDoneBySlug[slug] ?? 0) + extraHidden.filter { $0.status == "done" }.count
+            let hiddenUnread = (hiddenSiblingUnreadBySlug[slug] ?? 0) + extraHidden.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
+            let resolvedDone = max(d, max(0, (projItem?.doneCount ?? 0) - hiddenDone))
+            let resolvedUnread = alignedProjectUnreadDoneCount(
+                visibleDone: d,
+                visibleUnread: ud,
+                hiddenSiblingDone: hiddenDone,
+                hiddenSiblingUnread: hiddenUnread,
+                serverDoneCount: projItem?.doneCount ?? 0,
+                serverUnreadDoneCount: projItem?.unreadDoneCount ?? 0
+            )
             let isCloud = rowIsCloud(project: projItem, focusTask: focusTask, tasks: repPool, vmConnected: vmConnected)
             let label = projectDisplayLabel(slug: slug, project: projItem)
             let projPath: String = {
@@ -899,8 +958,8 @@ extension CalmRailModel {
                 totalCount: agentOnly.count,
                 waitingCount: w,
                 activeCount: a,
-                doneCount: max(d, projItem?.doneCount ?? 0),
-                unreadDoneCount: max(ud, projItem?.unreadDoneCount ?? 0),
+                doneCount: resolvedDone,
+                unreadDoneCount: resolvedUnread,
                 latestUpdated: list.first?.updated ?? 0,
                 focusTaskId: focusTask?.id,
                 focusTask: focusTask,
@@ -1042,7 +1101,7 @@ extension CalmRailModel {
         let backed = backedMap ?? activeSubagentTaskMap(allTasks: ctxAll, subagents: subagents, projects: projects)
         let byId = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         // Strict direct 1-hop grouping: attach `t` to visible root `r` only when `t.followsUpId == r.id`,
-        // `r` is present in `tasks`, and `r` is not itself attached as a child (#4845).
+        // `r` is present in `tasks`, and `r` is not itself attached as a child.
         var attachedParent: [Int: Int] = [:], hasChildren: Set<Int> = []
         for t in tasks.sorted(by: { $0.id < $1.id }) {
             let pid = t.followsUpId

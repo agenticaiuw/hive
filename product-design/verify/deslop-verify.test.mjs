@@ -5,7 +5,14 @@ import path from 'node:path';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { auditDeslopUrl, auditGitDiff, auditStaticSource, CHECK_GROUPS, parseGitDiffAddedLines } from './deslop-verify.mjs';
+import {
+  auditDeslopUrl,
+  auditGitDiff,
+  auditStaticSource,
+  CHECK_GROUPS,
+  parseGitDiffAddedLines,
+  STYLE_PACKS,
+} from './deslop-verify.mjs';
 import { findChrome } from './headless-browser.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -23,7 +30,8 @@ const SLOP_HTML = `<!doctype html>
   .row-box { border: 1px solid #445066; padding: 8px; margin: 6px 0; display: flex; justify-content: space-between; }
   .value-box { border: 1px solid #445066; padding: 2px 8px; border-radius: 6px; }
   .accent-stripe { border-left: 4px solid #3b82f6; padding: 8px; margin: 8px 0; }
-  .grad-box { background: linear-gradient(135deg, #6366f1, #ec4899); box-shadow: 0 8px 24px rgba(99,102,241,0.5); padding: 12px; border-radius: 10px; }
+  .grad-box { background: linear-gradient(135deg, #6366f1, #ec4899); box-shadow: 0 8px 24px rgba(99,102,241,0.5), inset 0 1px 0 rgba(255,255,255,0.2); padding: 12px; border-radius: 10px; }
+  .yellow-accent { color: #facc15; }
   @keyframes pulseRing { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
   .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; display: inline-block; animation: pulseRing 1.5s infinite; }
   .eyebrow { text-transform: uppercase; font-size: 11px; letter-spacing: 0.08em; }
@@ -38,6 +46,11 @@ const SLOP_HTML = `<!doctype html>
   .modal { position: fixed; top: 10px; right: 10px; width: 160px; background: #1e2430; padding: 8px; }
   .toast { padding: 6px 10px; background: #163020; margin: 4px; }
   .list-row { display: flex; justify-content: space-between; width: 420px; padding: 6px 0; }
+  .overlap-wrap { position: relative; height: 48px; }
+  .overlap-a { position: absolute; left: 10px; top: 4px; width: 120px; height: 32px; }
+  .overlap-b { position: absolute; left: 40px; top: 8px; width: 120px; height: 32px; }
+  .clipped-box { width: 60px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wide-overflow { width: 1800px; height: 4px; }
   .s1 { font-size: 10px; } .s2 { font-size: 13px; } .s3 { font-size: 16px; }
   .s4 { font-size: 19px; } .s5 { font-size: 23px; } .s6 { font-size: 29px; }
 </style>
@@ -45,7 +58,9 @@ const SLOP_HTML = `<!doctype html>
 <body>
   <nav><a class="active" href="#a">Tab A</a><a href="#b">Tab B</a></nav>
   <div class="hero-grid">
-    <div class="eyebrow">Feature Overview</div>
+    <div class="eyebrow yellow-accent">Feature Overview</div>
+    <h2>Quarterly Summary</h2>
+    <h2>Quarterly Summary</h2>
     <span class="s1">01</span>
     <p class="s2">¶ Section · Item</p>
     <p class="s3">🚀 Launch metric</p>
@@ -63,6 +78,9 @@ const SLOP_HTML = `<!doctype html>
     </div>
     <div class="accent-stripe">Accent row</div>
     <div class="grad-box">Gradient card</div>
+    <div class="pill-bar">
+      <span class="pill">Alpha</span><span class="pill">Beta</span><span class="pill">Gamma</span><span class="pill">Delta</span><span class="pill">Epsilon</span>
+    </div>
     <p>
       This card intentionally contains far too many explanatory words repeating obvious information over and over
       so the deterministic text density check reliably catches prose bloat inside a compact interface container.
@@ -79,6 +97,12 @@ const SLOP_HTML = `<!doctype html>
     <button class="btn-primary">Create item →</button>
     <button class="btn-primary">Export data</button>
   </div>
+  <div class="overlap-wrap">
+    <button class="overlap-a" type="button">Primary</button>
+    <button class="overlap-b" type="button">Colliding</button>
+  </div>
+  <div class="clipped-box">This label is clipped horizontally without any affordance</div>
+  <div class="wide-overflow"></div>
   <ul class="list">
     <li class="list-row"><span>Alpha</span><span class="badge">Active</span><a href="#1">View</a></li>
     <li class="list-row"><span>Beta</span><span class="badge">Active</span><a href="#2">View</a></li>
@@ -107,7 +131,7 @@ const SLOP_HTML = `<!doctype html>
 </body>
 </html>`;
 
-const CLEAN_HTML = `<!doctype html>
+const CLEAN_DARK_HTML = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -163,155 +187,245 @@ const CLEAN_HTML = `<!doctype html>
 </body>
 </html>`;
 
-test('static audit catches nested borders, card bloat, and ornamentation slop', () => {
-  const res = auditStaticSource(SLOP_HTML, 'slop.html');
-  const codes = new Set(res.violations.map(v => v.code));
-  for (const expected of [
-    'nested-border-depth',
-    'colored-left-border',
-    'card-word-bloat',
-    'card-element-bloat',
-    'grid-background',
-    'decorative-gradient',
-    'button-arrow',
-    'sparkle-icon',
-    'unusual-glyph-or-separator',
-    'raw-select',
-    'nested-modals',
-  ]) {
-    assert.ok(codes.has(expected), `expected static violation "${expected}", got: ${[...codes].join(', ')}`);
+// Clean light-mode UI using personal-taste features (light bg, yellow brand accent, native <select>,
+// gradient hero, uppercase eyebrow, middle dot, emoji, curved chart) — MUST PASS universal anti-slop defaults!
+const CLEAN_LIGHT_BRANDED_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  @media (prefers-color-scheme: light) { body { background: #f8fafc; color: #0f172a; } }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #ffffff; color: #0f172a; font-size: 14px; }
+  main { max-width: 680px; margin: 24px auto; padding: 0 20px; }
+  .hero { background: linear-gradient(135deg, #fef08a, #fde047); padding: 16px; border-radius: 12px; margin-bottom: 16px; }
+  .eyebrow { text-transform: uppercase; font-size: 11px; letter-spacing: 0.08em; }
+  .card { border: 1px solid #cbd5e1; border-radius: 12px; padding: 14px; background: #ffffff; }
+  select { padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 6px; }
+</style>
+</head>
+<body>
+  <main>
+    <section class="hero">
+      <div class="eyebrow">☀️ Spring Release · v2.0</div>
+      <h1>Sunlight Studio</h1>
+    </section>
+    <article class="card">
+      <p>Choose your region:</p>
+      <select><option>Pacific</option><option>Atlantic</option></select>
+      <svg class="chart" width="120" height="40"><defs><linearGradient id="lg"></linearGradient></defs><path d="M0 30 C 40 5, 80 35, 120 10" stroke="#0f172a" fill="none"/></svg>
+    </article>
+  </main>
+</body>
+</html>`;
+
+const SLOP_SWIFT = `import SwiftUI
+struct SlopPanel: View {
+    @State var open = false
+    var body: some View {
+        VStack {
+            Text("Summary")
+            Text("Summary")
+            HStack {
+                Text("Metric")
+            }
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray, lineWidth: 1))
+            .overlay(alignment: .leading) { Rectangle().fill(Color.blue).frame(width: 3) }
+            HStack {
+                Text("A").clipShape(Capsule())
+                Text("B").clipShape(Capsule())
+                Text("C").clipShape(Capsule())
+                Text("D").clipShape(Capsule())
+                Text("E").clipShape(Capsule())
+            }
+            Text("Hidden").opacity(0).animation(.easeIn, value: open)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray, lineWidth: 1))
+        .sheet(isPresented: $open) {
+            VStack { Text("Inner") }.sheet(isPresented: $open) { Text("Nested") }
+        }
+        .background(LinearGradient(colors: [.blue, .purple], startPoint: .top, endPoint: .bottom))
+        .shadow(color: .blue, radius: 12)
+        .preferredColorScheme(.light)
+    }
+    var badge: some View {
+        HStack {
+            Image(systemName: "sparkles")
+            Text("🚀 Fast · Clean").foregroundColor(Color.yellow)
+        }
+    }
+}`;
+
+const CLEAN_LIGHT_SWIFT = `import SwiftUI
+struct CleanLightCard: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Orders")
+            Text("12 active")
+            Image(systemName: "sparkles")
+            Text("☀️ Ready · Today").foregroundColor(Color.yellow)
+        }
+        .padding(12)
+        .background(LinearGradient(colors: [.white, .gray.opacity(0.1)], startPoint: .top, endPoint: .bottom))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.2), lineWidth: 1))
+        .preferredColorScheme(.light)
+    }
+}`;
+
+test('universal anti-slop static audit runs ON BY DEFAULT on light & dark UIs without enforcing maintainer tastes', () => {
+  // Clean light branded UI with gradients, yellow hex, <select>, middle dot, uppercase eyebrow, emoji, curved chart MUST pass by default!
+  const lightDefault = auditStaticSource(CLEAN_LIGHT_BRANDED_HTML, 'light-app.html');
+  assert.deepEqual(lightDefault.violations, [], `clean light branded app must pass universal defaults, got: ${JSON.stringify(lightDefault.violations)}`);
+
+  const darkDefault = auditStaticSource(CLEAN_DARK_HTML, 'dark-app.html');
+  assert.deepEqual(darkDefault.violations, []);
+
+  // Real structural AI slop is caught ON BY DEFAULT
+  const slopDefault = auditStaticSource(SLOP_HTML, 'slop.html');
+  const defaultCodes = new Set(slopDefault.violations.map(v => v.code));
+  for (const expected of ['nested-border-depth', 'colored-left-border', 'card-word-bloat', 'card-element-bloat', 'excessive-pills', 'duplicate-adjacent-content', 'nested-modals']) {
+    assert.ok(defaultCodes.has(expected), `expected universal anti-slop violation "${expected}", got: ${[...defaultCodes].join(', ')}`);
   }
-  const nested = res.violations.filter(v => v.code === 'nested-border-depth');
-  assert.ok(nested.some(v => v.message.includes('depth=4')), `expected depth=4 nested border chain, got: ${nested.map(x => x.message).join(' | ')}`);
+  // Style-pack taste checks MUST stay OFF by default!
+  for (const styleOnly of ['bg-luminance-cap', 'banned-color-hue', 'raw-select', 'middle-dot-separator', 'decorative-gradient', 'grid-background', 'sparkle-icon', 'emoji-icon', 'uppercase-eyebrow', 'curved-or-gradient-chart']) {
+    assert.ok(!defaultCodes.has(styleOnly), `style-pack check "${styleOnly}" must be OFF by default`);
+  }
 });
 
-test('static audit passes clean flat hairline fixture with zero violations', () => {
-  const res = auditStaticSource(CLEAN_HTML, 'clean.html');
-  assert.deepEqual(res.violations, []);
+test('configurable style-pack profile cleanly activates maintainer aesthetic knobs on light & slop UIs', () => {
+  const lightStrict = auditStaticSource(CLEAN_LIGHT_BRANDED_HTML, 'light-app.html', { stylePack: 'obsidian-minimal' });
+  const lightCodes = new Set(lightStrict.violations.map(v => v.code));
+  for (const expected of ['bg-luminance-cap', 'banned-color-hue', 'raw-select', 'uppercase-eyebrow', 'decorative-gradient', 'emoji-icon', 'middle-dot-separator', 'curved-or-gradient-chart']) {
+    assert.ok(lightCodes.has(expected), `expected style-pack violation "${expected}" on light app, got: ${[...lightCodes].join(', ')}`);
+  }
+  // Custom partial JSON profile enables ONLY the requested knobs
+  const partial = auditStaticSource(CLEAN_LIGHT_BRANDED_HTML, 'light-app.html', { profile: { ban_native_select: true } });
+  assert.deepEqual(partial.violations.map(v => v.code), ['raw-select']);
 });
 
-test('CLI static mode exits 1 on slop fixture and 0 on clean fixture across check groups', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-test-'));
+test('Swift static checks catch universal SwiftUI slop by default and style-pack knobs only via profile', () => {
+  const cleanSwift = auditStaticSource(CLEAN_LIGHT_SWIFT, 'CleanCard.swift');
+  assert.deepEqual(cleanSwift.violations, [], `clean light SwiftUI view must pass default anti-slop, got: ${JSON.stringify(cleanSwift.violations)}`);
+
+  const slopSwift = auditStaticSource(SLOP_SWIFT, 'SlopPanel.swift');
+  const codes = new Set(slopSwift.violations.map(v => v.code));
+  for (const expected of ['nested-border-depth', 'colored-left-border', 'excessive-pills', 'duplicate-adjacent-content', 'scroll-fade-trap', 'nested-modals']) {
+    assert.ok(codes.has(expected), `expected universal Swift violation "${expected}", got: ${[...codes].join(', ')}`);
+  }
+  for (const styleOnly of ['bg-luminance-cap', 'banned-color-hue', 'middle-dot-separator', 'decorative-gradient', 'chromatic-glow', 'sparkle-icon', 'emoji-icon']) {
+    assert.ok(!codes.has(styleOnly), `Swift style-pack check "${styleOnly}" must be OFF by default`);
+  }
+
+  const strictSwift = auditStaticSource(SLOP_SWIFT, 'SlopPanel.swift', { stylePack: 'obsidian-minimal' });
+  const strictCodes = new Set(strictSwift.violations.map(v => v.code));
+  for (const expected of ['bg-luminance-cap', 'banned-color-hue', 'middle-dot-separator', 'decorative-gradient', 'chromatic-glow', 'sparkle-icon', 'emoji-icon']) {
+    assert.ok(strictCodes.has(expected), `expected Swift style-pack violation "${expected}", got: ${[...strictCodes].join(', ')}`);
+  }
+});
+
+test('opt-out via --disable-anti-slop and HIVE_ANTI_SLOP=0 skips universal checks cleanly', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-optout-'));
   try {
     const slopPath = path.join(tmp, 'slop.html');
-    const cleanPath = path.join(tmp, 'clean.html');
+    const profilePath = path.join(tmp, 'profile.json');
     fs.writeFileSync(slopPath, SLOP_HTML);
-    fs.writeFileSync(cleanPath, CLEAN_HTML);
+    fs.writeFileSync(profilePath, JSON.stringify({ ban_middle_dot: true, ban_native_select: true }));
 
-    const okOut = execFileSync(process.execPath, [CLI, '--static', cleanPath], { encoding: 'utf8' });
-    assert.match(okOut, /PASSED/);
+    const flagOut = execFileSync(process.execPath, [CLI, '--static', slopPath, '--disable-anti-slop'], { encoding: 'utf8' });
+    assert.match(flagOut, /SKIPPED/);
 
-    for (const grp of ['nested-borders', 'density', 'ornamentation', 'interaction']) {
-      let failed = false;
-      try {
-        execFileSync(process.execPath, [CLI, '--static', slopPath, '--check', grp], { encoding: 'utf8', stdio: 'pipe' });
-      } catch (err) {
-        failed = err.status === 1 && String(err.stderr || '').includes(`[${grp}/`);
-      }
-      assert.ok(failed, `expected CLI --check ${grp} to fail on slop.html`);
+    const envOut = execFileSync(process.execPath, [CLI, '--static', slopPath], { encoding: 'utf8', env: { ...process.env, HIVE_ANTI_SLOP: '0' } });
+    assert.match(envOut, /SKIPPED/);
+
+    // CLI --profile JSON file activates exact configured knobs
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [CLI, '--static', slopPath, '--profile', profilePath, '--check', 'style-pack'], { encoding: 'utf8', stdio: 'pipe' });
+    } catch (err) {
+      failed = err.status === 1 && String(err.stderr).includes('middle-dot-separator') && String(err.stderr).includes('raw-select');
     }
+    assert.ok(failed, 'expected CLI --profile JSON to enforce configured style-pack checks');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('DOM/CSS geometry audit catches full deslop-ui catalog on slop fixture and passes clean fixture', async t => {
+test('DOM/CSS geometry audit verifies universal checks on light & dark UIs and opt-in style packs', async t => {
   const chrome = findChrome();
   if (!chrome) return t.skip('headless Chromium not installed');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-dom-test-'));
   try {
     const slopPath = path.join(tmp, 'slop.html');
-    const cleanPath = path.join(tmp, 'clean.html');
+    const cleanDarkPath = path.join(tmp, 'clean-dark.html');
+    const cleanLightPath = path.join(tmp, 'clean-light.html');
     fs.writeFileSync(slopPath, SLOP_HTML);
-    fs.writeFileSync(cleanPath, CLEAN_HTML);
+    fs.writeFileSync(cleanDarkPath, CLEAN_DARK_HTML);
+    fs.writeFileSync(cleanLightPath, CLEAN_LIGHT_BRANDED_HTML);
 
-    const slopRes = await auditDeslopUrl(slopPath, { chromePath: chrome });
-    const codes = new Set(slopRes.violations.map(v => v.code));
+    // 1. Default universal DOM checks: clean light & dark BOTH pass!
+    assert.deepEqual((await auditDeslopUrl(cleanDarkPath, { chromePath: chrome })).violations, []);
+    assert.deepEqual((await auditDeslopUrl(cleanLightPath, { chromePath: chrome })).violations, []);
+
+    // 2. Default universal DOM checks catch structural slop (including overflow, overlap, clipped text, duplicates, pills)
+    const slopDefault = await auditDeslopUrl(slopPath, { chromePath: chrome });
+    const defCodes = new Set(slopDefault.violations.map(v => v.code));
     for (const expected of [
-      'nested-border-depth',
-      'colored-left-border',
-      'concentric-corners',
-      'card-word-bloat',
-      'card-element-bloat',
-      'input-multi-label',
-      'routine-badge-ratio',
-      'decorative-gradient',
-      'chromatic-glow',
-      'grid-background',
-      'pulsing-dot',
-      'emoji-icon',
-      'sparkle-icon',
-      'uppercase-eyebrow',
-      'unusual-glyph-or-separator',
-      'zero-padded-marker',
-      'button-arrow',
-      'multiple-primary-buttons',
-      'font-size-budget',
-      'mono-nav-control',
-      'curved-or-gradient-chart',
-      'ragged-alignment',
-      'unaligned-numbers',
-      'weight-shift-selection',
-      'scroll-fade-trap',
-      'unstyled-scrollbar',
-      'nested-modals',
-      'raw-select',
-      'stacked-toasts',
-      'non-clickable-row',
+      'nested-border-depth', 'colored-left-border', 'concentric-corners',
+      'card-word-bloat', 'card-element-bloat', 'excessive-pills', 'input-multi-label', 'routine-badge-ratio', 'duplicate-adjacent-content',
+      'horizontal-overflow', 'severe-overlap', 'clipped-text', 'ragged-alignment', 'unaligned-numbers', 'weight-shift-selection', 'scroll-fade-trap',
+      'nested-modals', 'stacked-toasts', 'non-clickable-row',
     ]) {
-      assert.ok(codes.has(expected), `expected DOM violation "${expected}", got: ${[...codes].join(', ')}`);
+      assert.ok(defCodes.has(expected), `expected universal DOM violation "${expected}", got: ${[...defCodes].join(', ')}`);
     }
-    assert.ok(slopRes.metrics.nestedBorders.some(x => x.depth >= 4), `expected depth>=4 nested border, got ${JSON.stringify(slopRes.metrics.nestedBorders)}`);
+    assert.ok(!defCodes.has('raw-select') && !defCodes.has('decorative-gradient') && !defCodes.has('banned-color-hue'), 'style-pack checks must not fire by default');
 
-    const cleanRes = await auditDeslopUrl(cleanPath, { chromePath: chrome });
-    assert.deepEqual(cleanRes.violations, [], `expected 0 violations on clean fixture, got: ${JSON.stringify(cleanRes.violations)}`);
+    // 3. Opt-in obsidian-minimal style pack activates taste checks on both slop and light UIs
+    const slopStrict = await auditDeslopUrl(slopPath, { chromePath: chrome, stylePack: 'obsidian-minimal' });
+    const strictCodes = new Set(slopStrict.violations.map(v => v.code));
+    for (const expected of [
+      'banned-color-hue', 'middle-dot-separator', 'raw-select', 'uppercase-eyebrow',
+      'decorative-gradient', 'grid-background', 'chromatic-glow', 'bezel-chrome', 'pulsing-dot',
+      'emoji-icon', 'sparkle-icon', 'curved-or-gradient-chart', 'button-arrow',
+      'zero-padded-marker', 'multiple-primary-buttons', 'font-size-budget', 'mono-nav-control', 'unstyled-scrollbar',
+    ]) {
+      assert.ok(strictCodes.has(expected), `expected style-pack DOM violation "${expected}", got: ${[...strictCodes].join(', ')}`);
+    }
+    const lightStrict = await auditDeslopUrl(cleanLightPath, { chromePath: chrome, profile: { max_bg_luminance: 0.05 } });
+    assert.deepEqual(lightStrict.violations.map(v => v.code), ['bg-luminance-cap']);
     assert.equal(CHECK_GROUPS.length, 5);
+    assert.ok(STYLE_PACKS['obsidian-minimal']);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('static audit excludes visually-hidden file inputs, sr-only/aria-hidden controls, and hidden backing selects while catching real traps', () => {
-  const html = `<!doctype html>
-<html><body>
-  <input id="files" type="file" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none">
-  <textarea class="sr-only" style="opacity:0"></textarea>
-  <div aria-hidden="true" style="opacity:0">Decorative spacer</div>
-  <div class="tooltip" role="tooltip" style="opacity:0">Hint</div>
-  <!-- @rule-exempt:hive.no-native-dropdowns-or-sheets reason="hidden backing controls" --><select id="provider" hidden><option>a</option></select>
-  <select id="effort" style="display:none"><option>b</option></select>
-  <div style="opacity:0;transition:opacity 0.3s">Real scroll fade trap</div>
-  <select id="visible-raw"><option>c</option></select>
-</body></html>`;
-  const res = auditStaticSource(html, 'mixed.html');
-  const fade = res.violations.filter(v => v.code === 'scroll-fade-trap');
-  const rawSel = res.violations.filter(v => v.code === 'raw-select');
-  assert.equal(fade.length, 1, `expected exactly 1 real scroll-fade-trap, got: ${JSON.stringify(fade)}`);
-  assert.equal(fade[0].line, 9);
-  assert.equal(rawSel.length, 1, `expected exactly 1 visible raw-select, got: ${JSON.stringify(rawSel)}`);
-  assert.equal(rawSel[0].line, 10);
-});
-
-test('static audit reports accurate line numbers for CSS violations inside HTML <style> blocks', () => {
+test('static audit excludes visually-hidden controls and reports accurate CSS line numbers', () => {
   const html = [
     '<!doctype html>',
-    '<html>',
-    '<head>',
-    '<style>',
+    '<html><head><style>',
     '  .ok { color: #fff; }',
     '  .bad-stripe { border-left: 4px solid #3b82f6; }',
-    '</style>',
-    '</head>',
-    '<body><div class="bad-stripe">Hi</div></body>',
-    '</html>',
+    '</style></head><body>',
+    '  <input id="files" type="file" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none">',
+    '  <textarea class="sr-only" style="opacity:0"></textarea>',
+    '  <div aria-hidden="true" style="opacity:0">Decorative spacer</div>',
+    '  <select id="hidden-sel" hidden><option>a</option></select>',
+    '  <div style="opacity:0;transition:opacity 0.3s">Real scroll fade trap</div>',
+    '  <select id="visible-raw"><option>c</option></select>',
+    '</body></html>',
   ].join('\n');
-  const res = auditStaticSource(html, 'style-lines.html');
+  const res = auditStaticSource(html, 'mixed.html', { profile: { ban_native_select: true } });
   const stripe = res.violations.find(v => v.code === 'colored-left-border');
-  assert.ok(stripe, 'expected colored-left-border violation');
-  assert.equal(stripe.line, 6);
+  const fade = res.violations.filter(v => v.code === 'scroll-fade-trap');
+  const rawSel = res.violations.filter(v => v.code === 'raw-select');
+  assert.equal(stripe?.line, 4);
+  assert.equal(fade.length, 1);
+  assert.equal(fade[0].line, 10);
+  assert.equal(rawSel.length, 1);
+  assert.equal(rawSel[0].line, 11);
 });
 
-test('diff mode flags only newly added (+) lines, ignores pre-existing lines, and exits 0 outside git or with non-UI changes', () => {
+test('diff mode flags only newly added (+) lines across HTML and Swift and exits 0 outside git or on non-UI edits', () => {
   const parsed = parseGitDiffAddedLines([
     'diff --git a/app.html b/app.html',
     '--- a/app.html',
@@ -319,13 +433,9 @@ test('diff mode flags only newly added (+) lines, ignores pre-existing lines, an
     '@@ -10,0 +11,2 @@',
     '+<div style="opacity:0">New trap</div>',
     '+<p>ok</p>',
-    '@@ -20,2 +22,0 @@',
-    '-<p>deleted</p>',
-    '-<p>deleted 2</p>',
   ].join('\n'));
   assert.deepEqual([...parsed.get('app.html')], [11, 12]);
 
-  // Outside a git repo: exits 0 gracefully with 0 violations
   const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-nongit-'));
   try {
     const res = auditGitDiff('', { cwd: nonGitDir });
@@ -335,7 +445,6 @@ test('diff mode flags only newly added (+) lines, ignores pre-existing lines, an
     fs.rmSync(nonGitDir, { recursive: true, force: true });
   }
 
-  // Inside a real git repo with pre-existing violation on line 3, editing unrelated line 5 must pass
   const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-gitdiff-'));
   try {
     const git = (...args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', stdio: 'pipe' });
@@ -343,43 +452,27 @@ test('diff mode flags only newly added (+) lines, ignores pre-existing lines, an
     git('config', 'user.name', 'Test');
     git('config', 'user.email', 'test@example.com');
     const htmlPath = path.join(repoDir, 'page.html');
-    const baseLines = [
-      '<!doctype html>',
-      '<html><body>',
-      '<div style="opacity:0">Pre-existing line</div>',
-      '<select><option>Pre-existing select</option></select>',
-      '<p>Clean content</p>',
-      '</body></html>',
-    ];
+    const baseLines = ['<!doctype html>', '<html><body>', '<div style="opacity:0">Pre-existing line</div>', '<p>Clean content</p>', '</body></html>'];
     fs.writeFileSync(htmlPath, baseLines.join('\n') + '\n');
     git('add', 'page.html');
     git('commit', '-q', '-m', 'init');
 
-    // Edit only unrelated non-UI file -> exits 0
     fs.writeFileSync(path.join(repoDir, 'server.rs'), 'fn main() {}\n');
-    const nonUiRes = auditGitDiff('', { cwd: repoDir });
-    assert.deepEqual(nonUiRes.violations, []);
-    assert.equal(nonUiRes.filesChecked, 0);
+    assert.equal(auditGitDiff('', { cwd: repoDir }).filesChecked, 0);
 
-    // Edit unrelated clean line 5 in page.html -> pre-existing lines 3 & 4 must NOT be flagged
     const editedClean = [...baseLines];
-    editedClean[4] = '<p>Updated clean content</p>';
+    editedClean[3] = '<p>Updated clean content</p>';
     fs.writeFileSync(htmlPath, editedClean.join('\n') + '\n');
-    const cleanDiffRes = auditGitDiff('', { cwd: repoDir });
-    assert.deepEqual(cleanDiffRes.violations, []);
+    assert.deepEqual(auditGitDiff('', { cwd: repoDir }).violations, []);
+    assert.match(execFileSync(process.execPath, [CLI, '--diff'], { cwd: repoDir, encoding: 'utf8' }), /PASSED/);
 
-    // CLI --diff must exit 0 here too
-    const cliOk = execFileSync(process.execPath, [CLI, '--diff'], { cwd: repoDir, encoding: 'utf8' });
-    assert.match(cliOk, /PASSED/);
-
-    // Now add a NEW violation on line 6 -> MUST be flagged on line 6 only (not lines 3 or 4)
     const editedBad = [...editedClean];
-    editedBad.splice(5, 0, '<div style="opacity:0">Newly introduced fade trap</div>');
+    editedBad.splice(4, 0, '<div style="opacity:0">Newly introduced fade trap</div>');
     fs.writeFileSync(htmlPath, editedBad.join('\n') + '\n');
     const badDiffRes = auditGitDiff('', { cwd: repoDir, check: 'layout-geometry' });
-    assert.equal(badDiffRes.violations.length, 1, `expected only newly added violation, got: ${JSON.stringify(badDiffRes.violations)}`);
+    assert.equal(badDiffRes.violations.length, 1);
     assert.equal(badDiffRes.violations[0].code, 'scroll-fade-trap');
-    assert.equal(badDiffRes.violations[0].line, 6);
+    assert.equal(badDiffRes.violations[0].line, 5);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }

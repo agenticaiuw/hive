@@ -288,7 +288,7 @@ private final class WarmParakeetWorker: @unchecked Sendable {
 @MainActor
 final class VoiceEngine: ObservableObject {
     static let shared = VoiceEngine()
-    enum Target: String { case quickBar, composer, idea, superwhisper }
+    enum Target: String { case quickBar, composer, idea, dictate }
     enum Phase: Equatable {
         case idle, starting, listening(Date), transcribing, installing, micDenied, relaunchNeeded
         case notice(String), done(String), manual(String), retry(URL, Target)
@@ -315,10 +315,10 @@ final class VoiceEngine: ObservableObject {
         didSet {
             syncEscapeState()
             scheduleTransientPhaseAutoReset()
-            if target == .superwhisper { pill?.updateLayout(for: phase) }
+            if target == .dictate { pill?.updateLayout(for: phase) }
         }
     }
-    @Published private(set) var lastTranscript: String = "" { didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } } }
+    @Published private(set) var lastTranscript: String = "" { didSet { if target == .dictate { pill?.updateLayout(for: phase) } } }
     @Published private(set) var escArmedUntil: Date? = nil
     @Published private(set) var micLevel: Float = 0
     private(set) var sessionGeneration: UInt64 = 0
@@ -491,10 +491,10 @@ final class VoiceEngine: ObservableObject {
             guard let self else { return }
             let words = (await self.runTranscription(wav: wav, stats: stats)).text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !words.isEmpty else { return }
-            self.lastTranscript = words; self.saveTranscript(words, target: .superwhisper)
+            self.lastTranscript = words; self.saveTranscript(words, target: .dictate)
             let ok = self.copy(words), msg = ok ? "Recovered dictation (copied)" : "Recovered dictation (saved)"
             if self.target == nil {
-                self.target = .superwhisper; if self.pill == nil { self.pill = VoicePillPanel() }
+                self.target = .dictate; if self.pill == nil { self.pill = VoicePillPanel() }
                 self.pill?.show(for: .done(msg)); self.finish(msg)
             }
         }
@@ -518,7 +518,7 @@ final class VoiceEngine: ObservableObject {
         cancelAll(); sessionGeneration &+= 1; let gen = sessionGeneration
         target = destination; phase = .starting; installEscMonitors()
         composerDraftKey = (destination == .composer) ? IdeStore.shared.activeDraftKey : nil
-        if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .starting) }
+        if destination == .dictate { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .starting) }
         work = Task { await start(generation: gen) }
     }
     func finishQuickBarAndSubmit() { guard target == .quickBar, isListening, !stopping else { return }; autoSubmitQuickBar = true; stopListeningAndTranscribe(.quickBar) }
@@ -565,7 +565,7 @@ final class VoiceEngine: ObservableObject {
     func retry(_ wav: URL, destination: Target) {
         work?.cancel(); work = nil; cancelTranscriptionWork(); sessionGeneration &+= 1; let gen = sessionGeneration
         meterTask?.cancel(); meterTask = nil; stopping = false; target = destination; activeWavURL = wav; setDictatingLock(true); phase = .transcribing; installEscMonitors()
-        if destination == .superwhisper { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .transcribing) }
+        if destination == .dictate { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .transcribing) }
         work = Task { await transcribe(destination, wav: wav, generation: gen) }
     }
     private func cancelTranscriptionWork() { cancelActiveSpeechTask(); warm.cancelInFlight(rewarm: localReady); WarmParakeetWorker.killProcess(process); process = nil }
@@ -925,7 +925,7 @@ final class VoiceEngine: ObservableObject {
         case .composer: IdeStore.shared.appendDictatedText(words, forKey: destDraftKey); resetToIdle()
         case .idea: Self.append(words, to: &IdeStore.shared.idea); resetToIdle()
         case .quickBar: Self.append(words, to: &QuickBar.shared.text); resetToIdle(); if submitQB { QuickBar.shared.send() }
-        case .superwhisper: deliver(words)
+        case .dictate: deliver(words)
         }
         return true
     }
@@ -1079,7 +1079,7 @@ final class VoiceEngine: ObservableObject {
 
     func copyManually(_ words: String) {
         if copy(words) {
-            if target == nil { target = .superwhisper; if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .done("Copied to clipboard")) }
+            if target == nil { target = .dictate; if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .done("Copied to clipboard")) }
             finish("Copied to clipboard")
         }
     }
@@ -1116,7 +1116,7 @@ struct VoiceStatus: View {
     var docked = false
     @ObservedObject private var voice = VoiceEngine.shared
     @State private var dismissedLocalBanner = false
-    private var pill: Bool { target == .superwhisper }
+    private var pill: Bool { target == .dictate }
 
     var body: some View {
         if target == .composer && voice.target != target && !voice.localReady && !dismissedLocalBanner {
@@ -1219,7 +1219,7 @@ private final class VoicePillPanel: QuickBarPanel, VoiceOverlayExemptPanel {
         level = .floating; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isFloatingPanel = true; becomesKeyOnlyIfNeeded = true; hidesOnDeactivate = false; isMovable = true; isMovableByWindowBackground = false
         isOpaque = false; backgroundColor = .clear; hasShadow = true
-        contentView = FirstClickHostingView(rootView: VoiceStatus(target: .superwhisper).frame(maxWidth: .infinity, maxHeight: .infinity)
+        contentView = FirstClickHostingView(rootView: VoiceStatus(target: .dictate).frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.strong)).preferredColorScheme(.dark))
     }
 

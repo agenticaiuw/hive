@@ -1136,7 +1136,7 @@ struct FileViewerContentView: View {
         return HStack(spacing: embedded ? 6 : 8) {
             if !embedded { Spacer().frame(width: 58) }
             if !model.history.isEmpty {
-                Button { model.goBack() } label: { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Back")
+                Button { model.goBack() } label: { Image(systemName: "chevron.left").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 30, height: 30).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Back")
             }
             HStack(spacing: 4) {
                 if !dirPrefix.isEmpty { Text(dirPrefix).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.head) }
@@ -1164,8 +1164,8 @@ struct FileViewerContentView: View {
                 if model.localURL != nil || model.remoteRawURL != nil { DarkPopoverRow(title: "Open in Default App", icon: "arrow.up.right.square", disabled: model.openingExternal) { model.openInExternalApp(); close() } }
             }
             if !embedded {
-                Button("Esc", action: onClose).buttonStyle(HandPlain()).handCursor().font(mono(12)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24)
-                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line)).help("Close file viewer (Esc)")
+                Button("Esc", action: onClose).buttonStyle(HandPlain()).handCursor().font(mono(12)).foregroundStyle(Ink.muted).padding(.horizontal, 9).frame(height: 30)
+                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line)).help("Close file viewer (Esc)")
             }
         }.padding(.horizontal, embedded ? 12 : 16).padding(.vertical, embedded ? 7 : 9).background(Ink.card)
     }

@@ -1,20 +1,14 @@
 #!/usr/bin/env bash
-# Mechanical local CI verification gate (R588 / #4226 / #4456).
+# Mechanical local CI verification gate.
 # Mirrors .github/workflows/check.yml + phone.yml standalone Rust crate & Apple-cfg guards so broken commits cannot be pushed to main.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
-# Systemic git hygiene guard: prevent worktree-induced core.bare=true corruption and stray linked worktrees.
+# Systemic git hygiene guard: prevent core.bare=true repository corruption.
 if [ "$(git config --bool core.bare 2>/dev/null || echo false)" != "false" ]; then
-  echo "FAIL: git config core.bare is not false in $ROOT (likely git worktree corruption). Run: git config core.bare false" >&2
-  exit 1
-fi
-WT_COUNT="$(git worktree list --porcelain 2>/dev/null | grep -c '^worktree ' || true)"
-if [ "${WT_COUNT:-1}" -gt 1 ]; then
-  echo "FAIL: $WT_COUNT git worktrees attached to $ROOT (linked git worktrees are forbidden; remove stale worktrees and run git worktree prune)." >&2
-  git worktree list >&2 || true
+  echo "FAIL: git config core.bare is not false in $ROOT (corrupted bare-repo flag). Run: git config core.bare false" >&2
   exit 1
 fi
 
