@@ -73,26 +73,47 @@ pub(super) fn check_edited_files(folder: &str, files: &[String]) -> Vec<String> 
     out
 }
 
+fn norm_slashes(s: &str) -> String {
+    let mut out = s.replace('\\', "/");
+    if let Some(rest) = out.strip_prefix("//?/") { out = rest.to_string(); }
+    out.trim_end_matches('/').to_string()
+}
+
+fn rel_from_bases(p: &str, bases: &[&str]) -> String {
+    let (pc, pn) = (norm_slashes(&canonical_folder(p)), norm_slashes(p));
+    for cand in [&pc, &pn] {
+        for base in bases {
+            if base.is_empty() { continue; }
+            if let Some(r) = cand.strip_prefix(base).filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+                return r.trim_start_matches('/').to_string();
+            }
+            if cand.len() > base.len() && cand.is_char_boundary(base.len()) && cand[..base.len()].eq_ignore_ascii_case(base) && cand.as_bytes()[base.len()] == b'/' {
+                return cand[base.len() + 1..].to_string();
+            }
+        }
+    }
+    pn.trim_start_matches("./").to_string()
+}
+
 pub(super) fn scoped_dirty_stats(folder: &str, touched: &[String]) -> Option<(usize, usize)> {
     if folder.is_empty() || touched.is_empty() || !Path::new(folder).is_dir() { return None; }
     let top_o = std::process::Command::new("git").args(["-C", folder, "rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success())?;
-    let top = canonical_folder(String::from_utf8_lossy(&top_o.stdout).trim());
-    let f_canon = canonical_folder(folder);
-    let to_rel = |p: &str| -> String {
-        for base in [top.as_str(), f_canon.as_str(), folder] { if !base.is_empty() { if let Some(r) = canonical_folder(p).strip_prefix(base).or_else(|| p.strip_prefix(base)) { return r.trim_start_matches(['/', '\\']).to_string(); } } }
-        p.trim_start_matches("./").to_string()
-    };
-    let rels: Vec<String> = touched.iter().map(|p| to_rel(p)).filter(|s| !s.is_empty()).collect();
+    let top = norm_slashes(&canonical_folder(String::from_utf8_lossy(&top_o.stdout).trim()));
+    let top_raw = norm_slashes(String::from_utf8_lossy(&top_o.stdout).trim());
+    let f_canon = norm_slashes(&canonical_folder(folder));
+    let f_raw = norm_slashes(folder);
+    let bases = [top.as_str(), top_raw.as_str(), f_canon.as_str(), f_raw.as_str()];
+    let rels: Vec<String> = touched.iter().map(|p| rel_from_bases(p, &bases)).filter(|s| !s.is_empty()).collect();
     let st_o = std::process::Command::new("git").args(["-C", &top, "status", "--porcelain", "-uall"]).output().ok().filter(|o| o.status.success())?;
     let (mut dirty, mut net, mut tracked) = (0usize, 0usize, Vec::new());
     for line in String::from_utf8_lossy(&st_o.stdout).lines() {
         if line.len() < 4 { continue; }
         let (st, mut rp) = (&line[..2], line[3..].trim());
         if let Some((_, rhs)) = rp.split_once(" -> ") { rp = rhs.trim(); }
-        let rp = rp.trim_matches('"');
-        if !rels.iter().any(|r| r == rp) { continue; }
+        let rp = rp.trim_matches('"').replace('\\', "/");
+        if !rels.iter().any(|r| r == &rp || r.eq_ignore_ascii_case(&rp)) { continue; }
         dirty += 1;
-        if st == "??" { net += read_text_file(&Path::new(&top).join(rp)).map_or(0, |t| t.lines().count()); } else { tracked.push(rp.to_string()); }
+        if st == "??" { net += read_text_file(&Path::new(&top).join(&rp)).map_or(0, |t| t.lines().count()); } else { tracked.push(rp); }
     }
     if dirty == 0 { return Some((0, 0)); }
     for cmd in [&["diff", "--numstat", "HEAD", "--"][..], &["diff", "--cached", "--numstat", "--"][..]] {
@@ -151,6 +172,8 @@ mod tests {
         assert!(pretool_scoped_commit_gate(&st, "s1", &dir_s).is_none());
         let big = dir.join("src/big.rs"); std::fs::write(&big, "pub fn b() {}\n".repeat(255)).unwrap(); hook_state::record_touched(&st, "s1", &[(big.to_string_lossy().into(), 255)]);
         assert!(check_scoped_commit_stop(&st, "s1", &dir_s).unwrap().contains("255 net"));
+        // Windows backslash / \\?\ verbatim prefix normalization matches git porcelain forward slashes.
+        assert_eq!(rel_from_bases(r"\\?\C:\Temp\repo\src\f0.rs", &["c:/temp/repo"]), "src/f0.rs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

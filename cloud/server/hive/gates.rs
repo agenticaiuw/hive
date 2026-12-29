@@ -737,7 +737,8 @@ impl Hive {
         let task_row = self.db.get("select * from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let req = self.db.get("select context from requests where id=?", args!(task_row["request_id"].clone())).unwrap_or(json!({}));
         let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
-        let ctx_folder = s(&ctx["folder"]);
+        let end_folder = s(&end["folder"]);
+        let ctx_folder = if !end_folder.trim().is_empty() { end_folder } else { s(&ctx["folder"]) };
         let is_external = s(&task_row["mode"]) == "external";
         let remote_external_folder = is_external && !ctx_folder.trim().is_empty() && !Path::new(ctx_folder.trim()).is_dir();
         let cwd = if remote_external_folder || (!ctx_folder.trim().is_empty() && Path::new(ctx_folder.trim()).is_dir()) { Path::new(ctx_folder.trim()).to_path_buf() } else { self.cwd(&task_row) };

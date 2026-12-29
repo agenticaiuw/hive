@@ -1407,5 +1407,9 @@ fn say_it_once_guards_subagent_death_drop_preservation_and_research_gates() {
     assert!(hive.check_completion_gates(lead_aid, rt, &json!({"done": true, "outcome": "Audited token expiry paths across workers and found three unguarded background refresh loops."})).is_ok());
     hive.db.run("update tasks set status='open', agent_id=0 where id=?", args!(fu_tid));
     assert!(hive.tool_inner("end_tasks", &json!({"task": rt, "done": true, "outcome": "Audited token expiry paths across workers and found three unguarded background refresh loops."}), lead_aid, lead_root).is_ok());
+    // Remote external session passing its own non-local folder in end_tasks bypasses server-side checkout bloat checks.
+    let ext_req = hive.db.run("insert into requests(text,node,context,status,at) values('Fix UI','mac','{}','done',?)", args!(ts));
+    let ext_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'acme','Ship UI','Fix UI','[\"mac\"]','normal','open',0,'external',?,?)", args!(ext_req, ts, ts));
+    assert!(hive.check_completion_gates(0, ext_tid, &json!({"done": true, "folder": "/nonexistent/remote-mac-checkout/acme", "outcome": "Verified UI updates cleanly across desktop and mobile."})).is_ok());
     let _ = std::fs::remove_dir_all(&state);
 }
