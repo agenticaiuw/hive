@@ -328,14 +328,90 @@ pub fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
     custom
 }
 
+pub(crate) fn backing_target_has_unmet_deps(hive: &Hive, sub_tid: i64) -> bool {
+    hive.raw_assigned_target_tasks(sub_tid).into_iter().any(|ttid| {
+        hive.db.get("select status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(ttid))
+            .is_some_and(|tr| s(&tr["status"]) == "waiting_on" && !hive.unresolved_deps(&hive.task_deps(&tr).into_iter().filter(|&d| d != sub_tid).collect::<Vec<_>>()).is_empty())
+    })
+}
+
+fn clean_self_target_deps(hive: &Hive, sub_tid: i64, row: &Value) -> Vec<i64> {
+    let (deps, targets) = (hive.task_deps(row), hive.raw_assigned_target_tasks(sub_tid));
+    if deps.is_empty() || (!deps.contains(&sub_tid) && !deps.iter().any(|d| targets.contains(d))) { return deps; }
+    let kept: Vec<i64> = deps.into_iter().filter(|d| *d != sub_tid && !targets.contains(d)).collect();
+    let (dep, dj) = (kept.first().copied().unwrap_or(0), if kept.is_empty() { String::new() } else { json!(kept).to_string() });
+    hive.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(dep, dj, sub_tid));
+    kept
+}
+
+fn resolve_sub_parent_tid(hive: &Hive, sub_tid: i64, sub_aid: i64, raw_pid: i64) -> i64 {
+    if raw_pid > 0 && raw_pid != sub_tid { return raw_pid; }
+    if let Some(pid) = hive.owning_lead_task_for(sub_tid, sub_aid).filter(|&p| p > 0 && p != sub_tid) { return pid; }
+    hive.raw_assigned_target_tasks(sub_tid).into_iter().find_map(|ttid| {
+        let taid = hive.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(ttid)).and_then(|r| r["aid"].as_i64()).unwrap_or(0);
+        (taid > 0).then(|| hive.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(taid)).and_then(|a| a["tid"].as_i64()).filter(|&p| p > 0 && p != sub_tid)).flatten().or_else(|| (ttid != sub_tid).then_some(ttid))
+    }).unwrap_or(0)
+}
+
+pub(crate) fn heal_demoted_waiting_subagents(hive: &Arc<Hive>, live: &HashSet<i64>, ts: i64, healed_ids: &mut Vec<i64>) {
+    let mut drain_parents = Vec::new();
+    for t in hive.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.outcome,'') as outcome, coalesce(t.depends_on,0) as depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_tid from tasks t left join requests r on r.id=t.request_id where t.status='waiting_on' and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and (lower(coalesce(t.progress,'')) like 'deliverable saved%' or (coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!=''))", &[]) {
+        let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
+        if tid <= 0 || live.contains(&aid) || !hive.is_subagent_task(aid, tid) { continue; }
+        let done_deps: Vec<i64> = hive.task_deps(&t).into_iter().filter(|&d| hive.db.get("select status from tasks where id=?", args!(d)).is_some_and(|r| s(&r["status"]) == "done")).collect();
+        let (dep, dj, out) = (done_deps.first().copied().unwrap_or(0), if done_deps.is_empty() { String::new() } else { json!(done_deps).to_string() }, s(&t["outcome"]));
+        let prog = if !out.trim().is_empty() { format!("[done] {}", short(out.trim(), 240)) } else { "[done]".into() };
+        hive.db.run("update tasks set status='done', depends_on=?, depends_on_json=?, needs_kind='', why=null, need=null, progress=?, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=? where id=?", args!(dep, dj, prog, ts, ts, tid));
+        hive.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
+        if aid > 0 { hive.db.run("update agents set status='done', updated=? where id=? and status!='working'", args!(ts, aid)); }
+        healed_ids.push(tid);
+        let pid = resolve_sub_parent_tid(hive, tid, aid, t["parent_tid"].as_i64().unwrap_or(0));
+        if pid > 0 && !drain_parents.contains(&pid) { drain_parents.push(pid); }
+    }
+    for pid in drain_parents { let _ = drain_ready_subagent_slots(hive, pid); }
+}
+
+pub(crate) fn drain_ready_subagent_slots(hive: &Arc<Hive>, parent_task_id: i64) -> usize {
+    let (ts, paid) = (now(), if parent_task_id > 0 { hive.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_task_id)).and_then(|r| r["aid"].as_i64()).unwrap_or(0) } else { 0 });
+    let rows = hive.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.project,'') as project, t.status, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(t.resume_at,0) as resume_at, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_tid, cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer) as backing_tid from tasks t left join requests r on r.id=t.request_id left join agents a on a.id=t.agent_id where t.status in ('waiting_on','queued') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.progress,'')!='Paused by owner.' and ((?1>0 and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1 or cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer)=?1 or (?2>0 and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where agent_id=?2) or cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer) in (select id from tasks where agent_id=?2))))) or (?1<=0 and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)>0 or cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer)>0 or coalesce(a.role,'')='subagent' or coalesce(t.mode,'')='subagent'))) order by t.id asc", args!(parent_task_id, paid));
+    let mut parents: Vec<i64> = if parent_task_id > 0 { vec![parent_task_id] } else { Vec::new() };
+    let mut orphans = Vec::new();
+    for r in rows {
+        let (cid, aid, st) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["status"]));
+        if cid <= 0 || r["run_at"].as_i64().unwrap_or(0) > ts || r["resume_at"].as_i64().unwrap_or(0) > ts { continue; }
+        let deps = clean_self_target_deps(hive, cid, &r);
+        if !hive.unresolved_deps(&deps).is_empty() || backing_target_has_unmet_deps(hive, cid) { continue; }
+        let pid = resolve_sub_parent_tid(hive, cid, aid, r["parent_tid"].as_i64().unwrap_or(0));
+        if pid > 0 && hive.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(pid)).and_then(|p| p["aid"].as_i64()).is_some_and(|pa| pa > 0 && hive.is_retired_project_agent(pa, &s(&r["project"]), false)) { continue; }
+        if st == "waiting_on" || aid == 0 {
+            hive.db.run("update tasks set status='queued', agent_id=case when coalesce(agent_id,0)<=0 then null else agent_id end, progress=case when lower(coalesce(progress,'')) like 'waiting%' or lower(coalesce(progress,'')) like 'queued%' then '' else progress end, updated=? where id=? and status in ('waiting_on','queued')", args!(ts, cid));
+        }
+        if pid > 0 { if !parents.contains(&pid) { parents.push(pid); } } else { orphans.push((cid, aid, s(&r["project"]))); }
+    }
+    let mut promoted: usize = parents.into_iter().map(|pid| hive.promote_queued_subagents(pid)).sum();
+    for (cid, aid, proj) in orphans {
+        if hive.backpressure_deferred_for_project(&proj) { continue; }
+        if aid > 0 { if hive.resume_task(cid).is_ok() { promoted += 1; } }
+        else {
+            hive.db.run("update tasks set status='open', agent_id=null, progress='', updated=? where id=? and status='queued'", args!(ts, cid));
+            if hive.is_stub() { hive.start_agent(cid); } else { let me = hive.clone(); std::thread::spawn(move || me.start_agent(cid)); }
+            promoted += 1;
+        }
+    }
+    promoted
+}
+
 pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
-    let done = hive.db.get("select title, coalesce(project,'') as project, coalesce(outcome,'') as outcome, coalesce(agent_id,0) as agent_id from tasks where id=?", args!(completed_tid));
-    let (done_title, done_proj, outcome, done_aid) = done.map(|r| (s(&r["title"]), s(&r["project"]), s(&r["outcome"]), r["agent_id"].as_i64().unwrap_or(0))).unwrap_or_default();
-    let (ts, mut unblocked) = (now(), Vec::new());
-    for row in hive.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('waiting_on','open','queued','idle','working') and (coalesce(t.depends_on,0)>0 or coalesce(t.depends_on_json,'')!='')", &[]) {
-        let (dep_tid, deps) = (row["id"].as_i64().unwrap_or(0), hive.task_deps(&row));
+    let done = hive.db.get("select t.title, coalesce(t.project,'') as project, coalesce(t.outcome,'') as outcome, coalesce(t.agent_id,0) as agent_id, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_tid from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(completed_tid));
+    let (done_title, done_proj, outcome, done_aid, done_pid) = done.map(|r| (s(&r["title"]), s(&r["project"]), s(&r["outcome"]), r["agent_id"].as_i64().unwrap_or(0), r["parent_tid"].as_i64().unwrap_or(0))).unwrap_or_default();
+    let (ts, mut unblocked, mut drain_parents) = (now(), Vec::new(), Vec::new());
+    let mut push_parent = |pid: i64| { if pid > 0 && !drain_parents.contains(&pid) { drain_parents.push(pid); } };
+    if done_pid > 0 && done_pid != completed_tid { push_parent(done_pid); }
+    for row in hive.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, coalesce(t.progress,'') as progress, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('waiting_on','open','queued','idle','working') and (coalesce(t.depends_on,0)>0 or coalesce(t.depends_on_json,'')!='')", &[]) {
+        let (dep_tid, mode) = (row["id"].as_i64().unwrap_or(0), s(&row["mode"]));
+        let deps = if mode == "checklist" { hive.task_deps(&row) } else { clean_self_target_deps(hive, dep_tid, &row) };
         if dep_tid <= 0 || dep_tid == completed_tid || !deps.contains(&completed_tid) || !hive.unresolved_deps(&deps).is_empty() { continue; }
-        let (st, aid, mode, dep_proj) = (s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0), s(&row["mode"]), s(&row["project"]));
+        let (st, aid, dep_proj) = (s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0), s(&row["project"]));
         let done_lbl = if !done_proj.trim().is_empty() && !done_proj.trim().eq_ignore_ascii_case(dep_proj.trim()) {
             format!("[{}] {}", short(done_proj.trim(), 24), short(&done_title, 90))
         } else {
@@ -364,6 +440,10 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
                 args!(next_st, next_st, format!("[ready] #{completed_tid} done"), next_st, ts, next_st, ts, ts, dep_tid),
             );
             if wake_other { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); }
+            if dep_has_sub {
+                let ck_root = if aid > 0 { hive.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(aid)).and_then(|a| a["tid"].as_i64()).filter(|&p| p > 0).unwrap_or(dep_tid) } else { dep_tid };
+                push_parent(ck_root);
+            }
             unblocked.push(dep_tid);
             hive.bump();
         } else if is_external {
@@ -371,27 +451,27 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
             let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency");
             unblocked.push(dep_tid);
         } else {
-            let (run_at, parent_tid) = (row["run_at"].as_i64().unwrap_or(0), row["parent_task_id"].as_i64().unwrap_or(0));
+            let (run_at, resume_at, parent_tid) = (row["run_at"].as_i64().unwrap_or(0), row["resume_at"].as_i64().unwrap_or(0), row["parent_task_id"].as_i64().unwrap_or(0));
+            let eff_pid = if parent_tid > 0 || hive.is_subagent_task(aid, dep_tid) { resolve_sub_parent_tid(hive, dep_tid, aid, parent_tid) } else { 0 };
+            let due_now = (run_at <= 0 || run_at <= ts) && resume_at <= ts;
+            if eff_pid > 0 && due_now && matches!(st.as_str(), "waiting_on" | "open" | "queued") && s(&row["progress"]) != "Paused by owner." && !backing_target_has_unmet_deps(hive, dep_tid) {
+                hive.db.run("update tasks set status='queued', agent_id=case when coalesce(agent_id,0)<=0 then null else agent_id end, progress='', updated=? where id=? and status in ('waiting_on','open','queued')", args!(ts, dep_tid));
+                hive.log(aid, dep_tid, 0, "hive", &note);
+                unblocked.push(dep_tid);
+                push_parent(eff_pid);
+                hive.bump();
+                continue;
+            }
             let wake_native = aid > 0 && run_at <= ts && st == "waiting_on"
                 && (aid != done_aid || hive.db.get("select task_id from agents where id=?", args!(aid)).is_some_and(|a| a["task_id"].as_i64() == Some(dep_tid)));
             if wake_native { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); unblocked.push(dep_tid); continue; }
             if !matches!(st.as_str(), "waiting_on" | "open" | "queued") { continue; }
-            let due_now = run_at <= 0 || run_at <= ts;
-            let unlaunched_sub = aid == 0 && (parent_tid > 0 || matches!(mode.as_str(), "direct" | "subagent"));
-            if unlaunched_sub && due_now {
-                hive.db.run(
-                    "update tasks set status='queued', agent_id=null, progress=?, updated=? where id=? and status in ('waiting_on','open','queued')",
-                    args!(format!("[unblocked] #{completed_tid} done"), ts, dep_tid),
-                );
+            if aid == 0 && matches!(mode.as_str(), "direct" | "subagent") && due_now {
+                hive.db.run("update tasks set status='queued', agent_id=null, progress='', updated=? where id=? and status in ('waiting_on','open','queued')", args!(ts, dep_tid));
                 hive.log(0, dep_tid, 0, "hive", &note);
                 unblocked.push(dep_tid);
                 hive.bump();
-                if parent_tid > 0 {
-                    let _ = hive.drain_ready_subagent_slots(parent_tid);
-                } else if mode == "direct" {
-                    if hive.is_stub() { hive.start_agent(dep_tid); }
-                    else { let me = hive.clone(); std::thread::spawn(move || me.start_agent(dep_tid)); }
-                }
+                if mode == "direct" { if hive.is_stub() { hive.start_agent(dep_tid); } else { let me = hive.clone(); std::thread::spawn(move || me.start_agent(dep_tid)); } }
                 continue;
             }
             let next_st = if aid > 0 || run_at > ts { "queued" } else { "open" };
@@ -401,6 +481,10 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
             hive.bump();
         }
     }
+    if done_aid > 0 {
+        if let Some(rt) = hive.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(done_aid)).and_then(|a| a["tid"].as_i64()).filter(|&p| p > 0) { push_parent(rt); }
+    }
+    for pid in drain_parents { let _ = drain_ready_subagent_slots(hive, pid); }
     unblocked
 }
 

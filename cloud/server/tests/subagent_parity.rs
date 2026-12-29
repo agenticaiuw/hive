@@ -135,3 +135,84 @@ fn multi_target_and_duplicate_subagent_bindings_collapse_to_strict_1_to_1_parity
     assert_eq!(cks.iter().copied().filter(|&id| st(&h, id) == "working").count(), 2);
     assert_eq!(h.refresh_vitals()["subagent_parity"]["drift_agents"].as_i64(), Some(0));
 }
+
+fn mk_wait_sub(h: &Hive, (proj, title): (&str, &str), ctx: Value, aid: Value, dep: i64, (out, prog): (&str, &str)) -> i64 {
+    let ts = db::now();
+    let r = h.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','',?,?,'direct','')", &[json!(ts), json!(title), json!(ctx.to_string())]);
+    h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,outcome,progress,at,updated) values(?,?,?,?,'[\"vm\"]','normal','waiting_on',?,'direct',?,?,?,?,?)", &[json!(r), json!(proj), json!(title), json!(title), aid, json!(dep), json!(out), json!(prog), json!(ts), json!(ts)])
+}
+
+#[test]
+fn finished_subagent_never_demotes_to_waiting_on_releases_write_lock_and_wakes_peer() {
+    let (h, _, _t) = setup("no-demote");
+    let (aid, root, ck1, ck2, stale_dep) = seed(&h, "demo-pool");
+    let ts = db::now();
+    let (ok1, raw1, _) = h.run_tool("spawn_subagent", &json!({"title":"Deploy Worker 1","prompt":"Ship staging","provider":"codex","model":"gpt-6.1-sol","effort":"low","target_tasks":[ck1],"writes":["deploy:demo-staging"]}), aid, root);
+    let sub1 = serde_json::from_str::<Value>(&raw1).unwrap()["task_id"].as_i64().unwrap();
+    let sub1_aid = h.db.get("select agent_id from tasks where id=?", &[json!(sub1)]).unwrap()["agent_id"].as_i64().unwrap();
+    let (ok2, raw2, _) = h.run_tool("spawn_subagent", &json!({"title":"Deploy Worker 2","prompt":"Followup deploy","provider":"codex","model":"gpt-6.1-sol","effort":"low","target_tasks":[ck2],"writes":["deploy:demo-staging"],"depends_on":[sub1]}), aid, root);
+    let sub2 = serde_json::from_str::<Value>(&raw2).unwrap()["task_id"].as_i64().unwrap();
+    assert!(ok1 && ok2 && st(&h, sub2) == "waiting_on" && h.db.get("select 1 from objects where kind='hive_config' and scope=?", &[json!(format!("task_footprint:{sub1}"))]).is_some());
+
+    h.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", &[json!(stale_dep), json!(format!("[{stale_dep}]")), json!(sub1)]);
+    assert!(h.run_tool("end_tasks", &json!({"task":ck1,"done":true,"outcome":"Verified staging deployment with zero errors."}), sub1_aid, sub1).0);
+    h.end_task(sub1, &json!({"done":true,"outcome":"Staging deployed and target task closed."})).unwrap();
+    let s1 = h.db.get("select status, coalesce(completed_at,0) as ca, coalesce(depends_on,0) as dep, coalesce(progress,'') as p from tasks where id=?", &[json!(sub1)]).unwrap();
+    let s2 = h.db.get("select status, coalesce(agent_id,0) as aid from tasks where id=?", &[json!(sub2)]).unwrap();
+    assert_eq!((s1["status"].as_str(), s1["dep"].as_i64(), st(&h, ck1).as_str(), s2["status"].as_str(), st(&h, ck2).as_str()), (Some("done"), Some(0), "done", Some("working"), "working"));
+    assert!(s1["ca"].as_i64().unwrap_or(0) > 0 && s2["aid"].as_i64().unwrap_or(0) > 0 && !s1["p"].as_str().unwrap_or("").to_ascii_lowercase().contains("waiting on prerequisites"));
+    assert!(h.db.get("select 1 from objects where kind='hive_config' and scope=?", &[json!(format!("task_footprint:{sub1}"))]).is_none());
+
+    // Pre-existing legacy demoted subagent self-heals on tick(), releases lock, and wakes waiting peer.
+    let leg_aid = h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Legacy Sub','idle',?,?)", &[json!(ts), json!(ts)]);
+    let leg_sub = mk_wait_sub(&h, ("demo-pool", "Legacy Sub"), json!({"parent_task_id":root}), json!(leg_aid), stale_dep, ("Shipped release", "Deliverable saved — waiting on prerequisites"));
+    h.db.run("update agents set task_id=? where id=?", &[json!(leg_sub), json!(leg_aid)]);
+    h.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('hive_config',?,'open','fp',?,?,?)", &[json!(format!("task_footprint:{leg_sub}")), json!(json!({"task_id":leg_sub,"writes":["deploy:demo-legacy"]}).to_string()), json!(ts), json!(ts)]);
+    let peer_sub = mk_wait_sub(&h, ("demo-pool", "Peer Sub"), json!({"parent_task_id":root}), Value::Null, leg_sub, ("", "Waiting on Legacy Sub"));
+    h.tick();
+    assert_eq!((st(&h, leg_sub).as_str(), st(&h, peer_sub).as_str()), ("done", "working"));
+    assert!(h.db.get("select 1 from objects where kind='hive_config' and scope=?", &[json!(format!("task_footprint:{leg_sub}"))]).is_none());
+}
+
+#[test]
+fn prereq_completion_auto_promotes_prespawned_waiting_subagents_without_manual_resume() {
+    let (h, _, _t) = setup("auto-promote");
+    let (aid, root, prereq, ck_a, ck_b) = seed(&h, "demo-wave");
+    let (ts, rid) = (db::now(), h.db.get("select request_id from tasks where id=?", &[json!(root)]).unwrap()["request_id"].as_i64().unwrap());
+    let ck_c = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,progress,at,updated) values(?,'demo-wave','Task C','c','[\"vm\"]','normal','waiting_on',?,'checklist',?,'Waiting on prereq',?,?)", &[json!(rid), json!(aid), json!(prereq), json!(ts), json!(ts)]);
+    h.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=?, progress='Waiting on prereq' where id in (?,?)", &[json!(prereq), json!(format!("[{prereq}]")), json!(ck_a), json!(ck_b)]);
+    for &ck in &[ck_a, ck_b] { h.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('hive_config',?,'open','fp',?,?,?)", &[json!(format!("task_footprint:{ck}")), json!(json!({"task_id":ck,"writes":["deploy:demo-wave-staging"]}).to_string()), json!(ts), json!(ts)]); }
+
+    let (oka, rawa, _) = h.run_tool("spawn_subagent", &json!({"title":"Wave Worker A","prompt":"Ship A","provider":"codex","model":"gpt-6.1-sol","effort":"low","target_tasks":[ck_a],"depends_on":[prereq],"writes":["deploy:demo-wave-staging"]}), aid, root);
+    let sub_a = serde_json::from_str::<Value>(&rawa).unwrap()["task_id"].as_i64().unwrap();
+    assert!(oka && !h.db.get("select coalesce(depends_on_json,'') as dj from tasks where id=?", &[json!(sub_a)]).unwrap()["dj"].as_str().unwrap_or("").contains(&ck_b.to_string()));
+    let sub_b = mk_wait_sub(&h, ("demo-wave", "Wave Worker B"), json!({"parent_task_id":root,"target_tasks":[ck_b],"backing_task_id":ck_b}), json!(0), 0, ("", "Waiting on prereq"));
+    let sub_c = mk_wait_sub(&h, ("demo-wave", "Wave Worker C"), json!({"parent_task_id":root,"target_tasks":[ck_c],"backing_task_id":ck_c}), Value::Null, ck_c, ("", "Waiting on Task C"));
+    h.tick();
+    assert_eq!((st(&h, sub_a).as_str(), st(&h, sub_b).as_str(), st(&h, sub_c).as_str()), ("waiting_on", "waiting_on", "waiting_on"));
+    assert!(h.run_tool("end_tasks", &json!({"task":prereq,"done":true,"outcome":"Base prerequisite complete and verified."}), aid, root).0);
+    for (sid, ck) in [(sub_a, ck_a), (sub_b, ck_b), (sub_c, ck_c)] {
+        let r = h.db.get("select status, coalesce(agent_id,0) as aid, coalesce(progress,'') as p from tasks where id=?", &[json!(sid)]).unwrap();
+        assert_eq!((r["status"].as_str(), r["aid"].as_i64().unwrap_or(0) > 0, st(&h, ck).as_str()), (Some("working"), true, "working"), "{r}");
+        assert!(!r["p"].as_str().unwrap_or("").to_ascii_lowercase().starts_with("waiting"), "{r}");
+    }
+}
+
+#[test]
+fn cycle_guard_and_running_subagent_dep_guard_prevent_deadlocks() {
+    let (h, _, _t) = setup("cycle-guard");
+    let (aid, root, a, b, c) = seed(&h, "demo-dag");
+    assert!(h.update_task_depends_on(b, &json!([a])).is_ok() && h.update_task_depends_on(c, &json!([b])).is_ok());
+    assert!(h.update_task_depends_on(a, &json!([b])).is_err() && h.update_task_depends_on(a, &json!([c])).is_err() && h.update_task_depends_on(a, &json!([a])).is_err());
+    let (ok, raw, _) = h.run_tool("spawn_subagent", &json!({"title":"Active Worker","prompt":"Execute task A","provider":"codex","model":"gpt-6.1-sol","effort":"low","target_tasks":[a]}), aid, root);
+    let sub = serde_json::from_str::<Value>(&raw).unwrap()["task_id"].as_i64().unwrap();
+    let sub_aid = h.db.get("select agent_id from tasks where id=?", &[json!(sub)]).unwrap()["agent_id"].as_i64().unwrap();
+    assert!(ok && h.update_task_depends_on(sub, &json!([b])).is_err() && h.update_task_depends_on(sub, &json!([a])).is_err() && h.run_tool("end_tasks", &json!({"task":a,"done":true,"outcome":"Verified task A deliverable."}), sub_aid, sub).0);
+    h.end_task(sub, &json!({"done":true,"outcome":"Completed cleanly."})).unwrap();
+    assert!(st(&h, sub) == "done" && h.update_task_depends_on(sub, &json!([b])).is_err());
+    let (ts, rid) = (db::now(), h.db.get("select request_id from tasks where id=?", &[json!(root)]).unwrap()["request_id"].as_i64().unwrap());
+    let x = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-dag','Cycle X','x','[\"vm\"]','normal','waiting_on',?,'checklist',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    let y = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'demo-dag','Cycle Y','y','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", &[json!(rid), json!(aid), json!(x), json!(format!("[{x}]")), json!(ts), json!(ts)]);
+    h.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", &[json!(y), json!(format!("[{y}]")), json!(x)]);
+    h.tick(); assert_eq!(st(&h, y), "open");
+}

@@ -1039,11 +1039,20 @@ impl Hive {
                     if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
                 }
             }
-            let unresolved = if e["manual"] != true { self.unresolved_deps(&self.task_deps(&info)) } else { Vec::new() };
+            let is_sub = self.is_subagent_task(agent, task);
+            let raw_deps = self.task_deps(&info);
+            let unresolved = if e["manual"] != true && !is_sub { self.unresolved_deps(&raw_deps) } else { Vec::new() };
+            if is_sub && !raw_deps.is_empty() {
+                let done_deps: Vec<i64> = raw_deps.iter().copied().filter(|&d| self.db.get("select status from tasks where id=?", args!(d)).is_some_and(|r| s(&r["status"]) == "done")).collect();
+                if done_deps.len() != raw_deps.len() {
+                    let (dep, dep_json) = (done_deps.first().copied().unwrap_or(0), if done_deps.is_empty() { String::new() } else { json!(done_deps).to_string() });
+                    self.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(dep, dep_json, task));
+                }
+            }
             let already_completed = s(&info["status"]) == "done" || info["completed_at"].as_i64().unwrap_or(0) > 0;
             let has_any_sib_ck = (is_session_anchor || (is_root && delivered_in_checklist))
                 && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and coalesce(mode,'worker')='checklist' and status!='dropped' limit 1", args!(agent, task)).is_some();
-            let keep_open_anchor = (is_session_anchor || (is_root && delivered_in_checklist)) && !already_completed && !self.is_subagent_task(agent, task);
+            let keep_open_anchor = (is_session_anchor || (is_root && delivered_in_checklist)) && !already_completed && !is_sub;
             let has_active_subs = keep_open_anchor && (self.session_subagent_counts(task).0 > 0 || !self.non_done_child_subagents(task, agent, false).is_empty());
             let defer_anchor = keep_open_anchor && (has_active_subs
                 || self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle','waiting_on','needs') and coalesce(progress,'')!='Paused by owner.' limit 1", args!(agent, task)).is_some()
@@ -1138,7 +1147,8 @@ impl Hive {
                 }
             }
             let open_targets: Vec<String> = self.demote_assigned_target_tasks(task, ts).into_iter().map(|id| format!("#{id}")).collect();
-            if let Some(pid) = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task) {
+            let parent_pid = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task).or_else(|| is_sub.then(|| self.owning_lead_task_for(task, agent)).flatten().filter(|&p| p > 0 && p != task));
+            if let Some(pid) = parent_pid {
                 let handoff_out = if delivered_in_checklist && !out.trim().is_empty() { out.as_str() } else { eff_out.as_str() };
                 self.drain_ready_subagent_slots(pid);
                 self.notify_parent_subagent_finished(pid, task, &title, handoff_out, &open_targets);
@@ -1263,7 +1273,7 @@ impl Hive {
         } else {
             let mut passed_deps = Self::parse_depends_on(&e["depends_on"]);
             for d in Self::parse_depends_on(&e["depends_on_json"]) { if d > 0 && !passed_deps.contains(&d) { passed_deps.push(d); } }
-            if !passed_deps.is_empty() { self.update_task_depends_on(task, &json!(passed_deps))?; }
+            if !passed_deps.is_empty() { self.update_task_depends_on_inner(task, &json!(passed_deps), true)?; }
             if e["is_error"] != true && !s(&e["need"]).trim().is_empty() { self.check_browser_autonomy_before_punt(agent, task, &format!("{} {}", s(&e["why"]), s(&e["need"])))?; }
         }
         let mut explicit_e;
@@ -1400,24 +1410,7 @@ impl Hive {
     }
 
     pub(crate) fn drain_ready_subagent_slots(self: &Arc<Self>, parent_task_id: i64) -> usize {
-        let ts = now();
-        let rows = if parent_task_id > 0 {
-            let paid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_task_id)).and_then(|r| r["aid"].as_i64()).unwrap_or(0);
-            if paid > 0 { self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, t.status, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(t.resume_at,0) as resume_at, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_tid from tasks t join requests r on r.id=t.request_id where t.status in ('waiting_on','queued') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.progress,'')!='Paused by owner.' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where id=?1 or agent_id=?2) order by t.id asc", args!(parent_task_id, paid)) }
-            else { self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, t.status, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(t.resume_at,0) as resume_at, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_tid from tasks t join requests r on r.id=t.request_id where t.status in ('waiting_on','queued') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.progress,'')!='Paused by owner.' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=? order by t.id asc", args!(parent_task_id)) }
-        } else {
-            self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, t.status, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(t.resume_at,0) as resume_at, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_tid from tasks t join requests r on r.id=t.request_id where t.status in ('waiting_on','queued') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.progress,'')!='Paused by owner.' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)>0 order by t.id asc", &[])
-        };
-        let mut parents: Vec<i64> = if parent_task_id > 0 { vec![parent_task_id] } else { Vec::new() };
-        for r in rows {
-            let (cid, st, pid) = (r["id"].as_i64().unwrap_or(0), s(&r["status"]), r["parent_tid"].as_i64().unwrap_or(0));
-            if cid <= 0 || pid <= 0 || r["run_at"].as_i64().unwrap_or(0) > ts || r["resume_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&r)).is_empty() { continue; }
-            if st == "waiting_on" || r["agent_id"].as_i64() == Some(0) {
-                self.db.run("update tasks set status='queued', agent_id=case when coalesce(agent_id,0)<=0 then null else agent_id end, progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=? and status in ('waiting_on','queued')", args!(ts, cid));
-            }
-            if !parents.contains(&pid) { parents.push(pid); }
-        }
-        parents.into_iter().map(|pid| self.promote_queued_subagents(pid)).sum()
+        crate::db::catchup_view::drain_ready_subagent_slots(self, parent_task_id)
     }
 
     pub(crate) fn session_subagent_counts(&self, parent_task_id: i64) -> (i64, i64) {

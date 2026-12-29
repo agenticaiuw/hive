@@ -66,21 +66,14 @@ impl Hive {
         let mut pools = self.session_subagent_pool_counts(parent_task_id);
         if pools.running_writers >= MAX_CONCURRENT_WRITERS && pools.running_readers >= MAX_CONCURRENT_READERS { return 0; }
         let ts = now();
-        let queued = if parent_aid > 0 {
-            self.db.all(
-                "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where id=?1 or agent_id=?2) order by t.id asc",
-                args!(parent_task_id, parent_aid),
-            )
-        } else {
-            self.db.all(
-                "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=? order by t.id asc",
-                args!(parent_task_id),
-            )
-        };
+        let queued = self.db.all(
+            "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.mode,'worker')!='checklist' and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1 or cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer)=?1 or (?2>0 and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where agent_id=?2) or cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer) in (select id from tasks where agent_id=?2)))) order by t.id asc",
+            args!(parent_task_id, parent_aid),
+        );
         let mut promoted = 0usize;
         for row in queued {
             let cid = row["id"].as_i64().unwrap_or(0);
-            if cid <= 0 || row["run_at"].as_i64().unwrap_or(0) > ts || row["resume_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&row)).is_empty() {
+            if cid <= 0 || row["run_at"].as_i64().unwrap_or(0) > ts || row["resume_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&row)).is_empty() || crate::db::catchup_view::backing_target_has_unmet_deps(self, cid) {
                 continue;
             }
             let ro = self.is_readonly_subagent_task(cid);
@@ -92,7 +85,7 @@ impl Hive {
                 }
                 continue;
             }
-            self.db.run("update tasks set status='open', progress='', updated=? where id=? and status='queued'", args!(ts, cid));
+            self.db.run("update tasks set status='open', agent_id=null, progress='', updated=? where id=? and status='queued'", args!(ts, cid));
             self.log(0, cid, 0, "hive", "Subagent slot opened — starting queued subagent now.");
             if ro { pools.running_readers += 1; } else { pools.running_writers += 1; }
             promoted += 1;
@@ -310,8 +303,9 @@ impl Hive {
                 self.task_deps(&row),
             );
             if tid <= 0 || deps.is_empty() { continue; }
+            let self_targets = self.raw_assigned_target_tasks(tid);
             let kept: Vec<i64> = deps.iter().copied().filter(|&d| {
-                if d <= 0 || d == tid { return false; }
+                if d <= 0 || d == tid || self_targets.contains(&d) { return false; }
                 let Some(dr) = self.db.get("select coalesce(agent_id,0) as agent_id, coalesce(mode,'worker') as mode, coalesce(assignee,'agent') as assignee from tasks where id=?", args!(d)) else { return false };
                 let same_agent = aid > 0 && dr["agent_id"].as_i64().unwrap_or(0) == aid;
                 let dr_mode = s(&dr["mode"]);
@@ -327,7 +321,8 @@ impl Hive {
             if kept.len() != deps.len() {
                 let (dep, dep_json) = (kept.first().copied().unwrap_or(0), if kept.is_empty() { String::new() } else { json!(kept).to_string() });
                 if kept.is_empty() && !matches!(mode.as_str(), "checklist" | "external") {
-                    self.db.run("update tasks set depends_on=0, depends_on_json='', status=case when status='waiting_on' then 'open' else status end, progress=case when status='waiting_on' and lower(coalesce(progress,'')) like 'waiting%' then '' else progress end where id=?", args!(tid));
+                    let next_st = if self.is_subagent_task(aid, tid) { if crate::db::catchup_view::backing_target_has_unmet_deps(self, tid) { "waiting_on" } else { "queued" } } else { "open" };
+                    self.db.run("update tasks set depends_on=0, depends_on_json='', agent_id=case when coalesce(agent_id,0)<=0 then null else agent_id end, status=case when status='waiting_on' then ? else status end, progress=case when status='waiting_on' and ?!='waiting_on' and lower(coalesce(progress,'')) like 'waiting%' then '' else progress end where id=?", args!(next_st, next_st, tid));
                 } else {
                     self.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(dep, dep_json, tid));
                 }
@@ -363,6 +358,7 @@ impl Hive {
         let (mut healed_ids, ts) = (Vec::<i64>::new(), now());
         let deps_pruned = self.prune_deadlocked_deps();
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
+        crate::db::catchup_view::heal_demoted_waiting_subagents(self, &live, ts, &mut healed_ids);
         // Self-heal already-completed tasks stuck in 'working' before any idle demotion pass.
         for row in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as a_task_id, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t left join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!=''", &[]) {
             let (tid, aid, mode, a_status, a_task_id) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0), s(&row["mode"]), s(&row["a_status"]), row["a_task_id"].as_i64().unwrap_or(0));
@@ -758,12 +754,16 @@ impl Hive {
             let run_at = t["run_at"].as_i64().unwrap_or(0);
             let resume_at = t["resume_at"].as_i64().unwrap_or(0);
             let aid = t["agent_id"].as_i64().unwrap_or(0);
-            let can_start_queued = st_now == "queued" && run_at <= now() && resume_at <= now() && (parent_tid > 0 || run_at > 0);
+            let can_start_queued = matches!(st_now.as_str(), "queued" | "waiting_on") && run_at <= now() && resume_at <= now() && (parent_tid > 0 || (st_now == "queued" && run_at > 0)) && s(&t["progress"]) != "Paused by owner.";
             if can_start_queued && parent_tid > 0 && aid > 0 {
                 if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
+                if crate::db::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
                 let ro = self.is_readonly_subagent_task(id);
                 if self.session_subagent_pool_counts(parent_tid).running_for(ro) < SubagentPoolCounts::cap_for(ro) {
                     let _ = self.resume_task(id);
+                } else if st_now == "waiting_on" {
+                    self.db.run("update tasks set status='queued', progress='', updated=? where id=? and status='waiting_on'", args!(now(), id));
+                    self.bump();
                 }
                 continue;
             }
@@ -795,24 +795,24 @@ impl Hive {
                 self.bump();
                 continue;
             }
-            if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && t["agent_id"].is_null() {
-                if run_at > now() { self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), id)); continue; }
+            if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && aid <= 0 && s(&t["mode"]) != "checklist" && s(&t["progress"]) != "Paused by owner." {
+                if run_at > now() { self.db.run("update tasks set status='queued', agent_id=null, updated=? where id=?", args!(now(), id)); continue; }
                 if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
                 if parent_tid > 0 {
+                    if crate::db::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
                     let ro = self.is_readonly_subagent_task(id);
                     let cap = SubagentPoolCounts::cap_for(ro);
                     if self.session_subagent_pool_counts(parent_tid).running_for(ro) >= cap {
                         if st_now != "queued" {
                             let lane = if ro { "reader" } else { "writer" };
-                            self.db.run("update tasks set status='queued', progress=?, updated=? where id=?", args!(format!("Queued for balanced concurrency ({cap}/{cap} active {lane} subagent slots in use) — starts automatically when a slot opens."), now(), id));
+                            self.db.run("update tasks set status='queued', agent_id=null, progress=?, updated=? where id=?", args!(format!("Queued for balanced concurrency ({cap}/{cap} active {lane} subagent slots in use) — starts automatically when a slot opens."), now(), id));
                             self.bump();
                         }
                         continue;
                     }
                 }
-                self.db.run("update tasks set status='working', progress='', updated=? where id=?", args!(now(), id));
-                let me = self.clone();
-                std::thread::spawn(move || me.start_agent(id));
+                self.db.run("update tasks set status='working', agent_id=null, progress='', updated=? where id=?", args!(now(), id));
+                if self.is_stub() { self.start_agent(id); } else { let me = self.clone(); std::thread::spawn(move || me.start_agent(id)); }
             }
         }
         let wake_ts = now();
@@ -1038,10 +1038,23 @@ impl Hive {
     }
 
     pub fn update_task_depends_on(&self, task_id: i64, depends_on: &Value) -> Result<Vec<i64>, String> {
-        if task_id <= 0 || self.db.get("select 1 from tasks where id=?", args!(task_id)).is_none() {
+        self.update_task_depends_on_inner(task_id, depends_on, false)
+    }
+
+    pub(crate) fn update_task_depends_on_inner(&self, task_id: i64, depends_on: &Value, allow_working_subagent: bool) -> Result<Vec<i64>, String> {
+        let Some(row) = self.db.get("select status, coalesce(agent_id,0) as aid from tasks where id=?", args!(task_id)) else {
             return Err(format!("No task #{task_id}."));
-        }
+        };
         let deps = Self::parse_depends_on(depends_on);
+        if !deps.is_empty() {
+            let (st, aid) = (s(&row["status"]), row["aid"].as_i64().unwrap_or(0));
+            if self.is_subagent_task(aid, task_id) && (matches!(st.as_str(), "done" | "dropped") || (!allow_working_subagent && st == "working")) {
+                return Err(format!("Cannot wire dependencies onto {st} subagent #{task_id}."));
+            }
+            if deps.iter().any(|d| self.raw_assigned_target_tasks(task_id).contains(d)) {
+                return Err(format!("Subagent #{task_id} cannot depend on its own target task."));
+            }
+        }
         if self.has_dep_cycle(task_id, &deps) {
             return Err(format!("Dependency cycle rejected for task #{task_id}."));
         }
@@ -1117,11 +1130,17 @@ impl Hive {
         let (folder_norm, writes, reads) = (crate::db::canonical_folder(&s(&req_ctx["folder"])), Self::parse_footprints(&t["writes"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))), Self::parse_footprints(&t["reads"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))));
         let parent_tid_ctx = req_ctx["parent_task_id"].as_i64().unwrap_or(0).max(req_ctx["monitor_task"].as_i64().unwrap_or(0));
         let mut exclude_fp = Self::parse_depends_on(&req_ctx["target_tasks"]);
+        if let Some(bt) = req_ctx["backing_task_id"].as_i64().filter(|&n| n > 0 && !exclude_fp.contains(&n)) { exclude_fp.push(bt); }
+        if !exclude_fp.is_empty() { dep_ids.retain(|d| !exclude_fp.contains(d)); }
+        let mut parent_ck_ids = std::collections::HashSet::new();
         if parent_tid_ctx > 0 {
             if !exclude_fp.contains(&parent_tid_ctx) { exclude_fp.push(parent_tid_ctx); }
             if let Some(paid) = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_tid_ctx)).and_then(|r| r["aid"].as_i64()).filter(|&a| a > 0) {
-                for r in self.db.all("select id from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status in ('open','working')", args!(paid)) {
-                    if let Some(cid) = r["id"].as_i64().filter(|&n| n > 0 && !exclude_fp.contains(&n)) { exclude_fp.push(cid); }
+                for r in self.db.all("select id, status from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status not in ('done','dropped')", args!(paid)) {
+                    if let Some(cid) = r["id"].as_i64().filter(|&n| n > 0) {
+                        parent_ck_ids.insert(cid);
+                        if matches!(s(&r["status"]).as_str(), "open" | "working") && !exclude_fp.contains(&cid) { exclude_fp.push(cid); }
+                    }
                 }
             }
         }
@@ -1130,8 +1149,8 @@ impl Hive {
             let aid_hint = ext_agent.as_deref().map(|a| self.agent_for_session(a, 0)).unwrap_or(0);
             let active_fps = self.active_footprints_detailed(aid_hint, &proj, &folder_norm);
             let fp_plan = self.resolve_footprint_auto_deps(next_tid, &exclude_fp, &dep_ids, &writes, &reads, &active_fps);
-            auto_deps = fp_plan.auto_deps;
-            defer_after_new = fp_plan.defer_after_new;
+            auto_deps = fp_plan.auto_deps.into_iter().filter(|&ad| ad != next_tid && !parent_ck_ids.contains(&ad) && !self.has_dep_cycle(next_tid, &[ad])).collect();
+            defer_after_new = fp_plan.defer_after_new.into_iter().filter(|&dt| dt != next_tid && !dep_ids.contains(&dt) && !auto_deps.contains(&dt)).collect();
             for &ad in &auto_deps { if !dep_ids.contains(&ad) { dep_ids.push(ad); } }
         }
         let (dep, dep_json) = (dep_ids.first().copied().unwrap_or(0), if dep_ids.is_empty() { String::new() } else { json!(dep_ids).to_string() });
@@ -1172,7 +1191,8 @@ impl Hive {
         let (sub_mode, verify_cmd) = (s(&t["subagent_mode"]).trim().to_ascii_lowercase(), s(&t["verify_cmd"]).trim().to_string());
         let is_sub = parent_tid_ctx > 0;
         self.save_task_footprint_with_meta((tid, init_agent.unwrap_or(0), ts), (&proj, &folder_norm), (&writes, &reads), &auto_deps, &sub_mode, &verify_cmd, is_sub);
-        self.serialize_deferred_waiting_after(tid, &defer_after_new);
+        let safe_defer: Vec<i64> = defer_after_new.into_iter().filter(|&dt| dt > 0 && dt != tid && !dep_ids.contains(&dt) && !self.has_dep_cycle(dt, &[tid]) && self.db.get("select status from tasks where id=?", args!(dt)).is_some_and(|r| s(&r["status"]) == "waiting_on")).collect();
+        self.serialize_deferred_waiting_after(tid, &safe_defer);
         if let Some(aid) = init_agent {
             let replace_head = init_status == "working" && assignee != "owner";
             self.db.run("update agents set task_id=?1 where id=?2 and (?3=1 or not exists (select 1 from tasks where id=agents.task_id and status='working' and coalesce(assignee,'agent')!='owner'))", args!(tid, aid, i64::from(replace_head)));
