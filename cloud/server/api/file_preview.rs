@@ -820,8 +820,12 @@ fn resolve_file(hive: &Hive, clean_path: &str) -> Result<ResolvedFile, Res> {
 }
 
 pub fn handle(hive: &Hive, req: &Req) -> Res {
-    let project = req.q("project").trim();
-    let base_dir = req.q("base_dir").trim();
+    let task_id = req.q("task_id").trim().parse::<i64>().unwrap_or(0);
+    let commit = req.q("commit").trim();
+    let task_folder = (task_id > 0).then(|| hive.task_folder(task_id)).unwrap_or_default();
+    let task_proj = (task_id > 0 && req.q("project").trim().is_empty()).then(|| hive.db.get("select coalesce(project,'') as p from tasks where id=?", args!(task_id)).map(|r| s(&r["p"]))).flatten().unwrap_or_default();
+    let project = if !req.q("project").trim().is_empty() { req.q("project").trim() } else { task_proj.trim() };
+    let base_dir = if !req.q("base_dir").trim().is_empty() { req.q("base_dir").trim() } else { task_folder.trim() };
     let allow_relative = !project.is_empty() || !base_dir.is_empty();
     let parsed = match parse_target_with_opts(req.q("path"), allow_relative) {
         Ok(p) => p,
@@ -838,7 +842,7 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
             Ok(r) => (r, parsed.path.clone()),
             Err(res) => {
                 if want_diff && !parsed.path.starts_with("/api/files/") {
-                    if let Some((diff, added, removed)) = crate::db::catchup_view::git_diff_for_file(None, &parsed.path, None) {
+                    if let Some((diff, added, removed)) = super::inspector::resolve_historical_diff(hive, None, &parsed.path, commit, task_id) {
                         let name = file_name_of(&parsed.path);
                         let ext = ext_of(&name);
                         let (_, lang) = classify_ext(&ext).or_else(|| classify_ext(&name)).unwrap_or(("text", "text"));
@@ -856,7 +860,7 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
                     let bd = (!base_dir.is_empty()).then(|| expand_local_path(base_dir)).filter(|d| d.is_dir())
                         .or_else(|| (!project.is_empty()).then(|| hive.project_dir(project).ok()).flatten().filter(|d| d.is_dir()))
                         .or_else(|| project.eq_ignore_ascii_case("hive").then(|| hive.repo.clone()).flatten());
-                    if let Some((diff, added, removed)) = crate::db::catchup_view::git_diff_for_file(bd.as_deref(), &parsed.path, None) {
+                    if let Some((diff, added, removed)) = super::inspector::resolve_historical_diff(hive, bd.as_deref(), &parsed.path, commit, task_id) {
                         let name = file_name_of(&parsed.path);
                         let ext = ext_of(&name);
                         let (_, lang) = classify_ext(&ext).or_else(|| classify_ext(&name)).unwrap_or(("text", "text"));
@@ -983,9 +987,10 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         "raw_url": raw_url,
     });
     if want_diff {
-        let (diff, added, removed) = disk_for_diff.as_deref()
-            .and_then(|dp| crate::db::catchup_view::git_diff_for_file(dp.parent(), &dp.to_string_lossy(), None))
-            .unwrap_or_default();
+        let dp_str = disk_for_diff.as_ref().map(|dp| dp.to_string_lossy().into_owned());
+        let diff_target = dp_str.as_deref().unwrap_or(&parsed.path);
+        let diff_base = disk_for_diff.as_deref().and_then(|dp| dp.parent());
+        let (diff, added, removed) = super::inspector::resolve_historical_diff(hive, diff_base, diff_target, commit, task_id).unwrap_or_default();
         payload["diff"] = json!(diff);
         payload["added"] = json!(added);
         payload["removed"] = json!(removed);

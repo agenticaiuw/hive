@@ -15,14 +15,15 @@ mod assets;
 mod devices;
 mod done_tasks;
 mod file_preview;
+mod inspector;
 mod project_browser;
 pub(crate) mod session_sync;
 mod state;
 mod timeline;
 pub(crate) use devices::task_device_label;
 pub(crate) use state::provider_quotas;
-#[cfg(test)] use state::subagent_tail_activity;
-use state::{handle_autonomy, handle_complete_task, handle_dismiss_paused_subagents, handle_post_tasks, handle_resume_paused_subagents, handle_start_task, handle_state, handle_state_popup, handle_task_progress, subagent_history, task_subagents};
+#[cfg(test)] use state::{subagent_history, subagent_tail_activity};
+use state::{handle_autonomy, handle_complete_task, handle_dismiss_paused_subagents, handle_post_tasks, handle_resume_paused_subagents, handle_start_task, handle_state, handle_state_popup, handle_task_progress, subagent_history_since, task_subagents};
 
 const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
 
@@ -750,7 +751,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 None => Res::err(404, "Input not found for this task."),
             }
         }
-        ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history(hive, id(2), sub_id),
+        ("GET", ["api", "tasks", _, "inspector"]) => inspector::handle_task_inspector(hive, id(2)),
+        ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history_since(hive, id(2), sub_id, id_q(&req, "after")),
         ("POST", ["api", "tasks", _, "subagents", "resume-paused"]) => handle_resume_paused_subagents(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "subagents", "dismiss-paused"]) => handle_dismiss_paused_subagents(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "config"]) => match hive.update_task_config(id(2), &b) {

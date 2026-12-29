@@ -1103,28 +1103,38 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
     list
 }
 
-pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
+fn slice_cursor(rows: &mut Vec<Value>, after: i64) -> (i64, bool) {
+    if after > 0 { rows.retain(|r| r["id"].as_i64().unwrap_or(0) > after); }
+    let more = rows.len() > 4000; if more { rows.truncate(4000); }
+    (rows.iter().filter_map(|r| r["id"].as_i64()).max().unwrap_or(after).max(after), more)
+}
+#[cfg(test)] pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res { subagent_history_since(hive, tid, sub_id, 0) }
+pub(super) fn subagent_history_since(hive: &Hive, tid: i64, sub_id: &str, raw_after: i64) -> Res {
+    let after = raw_after.max(0);
     if sub_id.is_empty() || sub_id.contains(['/', '\\']) || sub_id.contains("..") { return Res::err(400, "Invalid subagent ID."); }
     let Some(task) = hive.db.get("select t.*, coalesce(a.kind,'') as agent_kind, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid)) else { return Res::err(404, "No such task."); };
     if let Some(said) = sub_id.strip_prefix("agent-").and_then(|n| n.parse::<i64>().ok()) {
         let name = hive.db.get("select coalesce(nullif(trim(session_title),''), coalesce((select title from tasks where agent_id=?1 and status!='dropped' order by id asc limit 1),'')) as name from agents where id=?1", args!(said)).map(|r| s(&r["name"])).unwrap_or_default();
-        return Res::json(&json!({"id":sub_id,"agent_id":said,"subagent":{"id":sub_id,"kind":"project_subagent","agent_id":said,"name":name},"log":crate::hive::project_lead::agent_subagent_logs(hive, said)}));
+        let mut rows = crate::hive::project_lead::agent_subagent_logs(hive, said);
+        let (cursor, has_more) = slice_cursor(&mut rows, after);
+        return Res::json(&json!({"id":sub_id,"agent_id":said,"subagent":{"id":sub_id,"kind":"project_subagent","agent_id":said,"name":name},"log":rows,"cursor":cursor,"has_more":has_more}));
     }
     if let Some(cid) = sub_id.strip_prefix("task-").or_else(|| sub_id.strip_prefix("task:")).and_then(|n| n.parse::<i64>().ok()) {
         let parent_aid = task["agent_id"].as_i64().unwrap_or(0);
         let ct = hive.db.get("select t.id, t.agent_id, t.title, t.quote, t.at, t.updated, t.status, coalesce(t.needs_is_error,0) as needs_is_error, coalesce(t.needs_kind,'') as needs_kind, coalesce(t.why,'') as why, coalesce(t.need,'') as need, coalesce(t.outcome,'') as outcome, coalesce(a.status,'') as agent_status, coalesce(r.text,'') as req_text from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(cid));
         let caid = ct.as_ref().and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
         let mut rows = if caid > 0 && caid != parent_aid {
-            hive.db.all("select * from log where (task_id=?1 or agent_id=?2 or task_id in (select id from tasks where agent_id=?2 and coalesce(assignee,'agent')!='owner')) and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid, caid))
+            hive.db.all("select * from log where (task_id=?1 or agent_id=?2 or task_id in (select id from tasks where agent_id=?2 and coalesce(assignee,'agent')!='owner')) and id>?3 and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4001", args!(cid, caid, after))
         } else {
-            hive.db.all("select * from log where task_id=? and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid))
+            hive.db.all("select * from log where task_id=?1 and id>?2 and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4001", args!(cid, after))
         };
+        let (cursor, has_more) = slice_cursor(&mut rows, after);
         for r in &mut rows { hive_protocol::compact_log_row(r); }
         let mut sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid});
         if let Some(ct) = ct {
             let p = if s(&ct["req_text"]).len() > s(&ct["quote"]).len() { s(&ct["req_text"]) } else { s(&ct["quote"]) };
-            if !rows.iter().any(|r| s(&r["who"]) == "owner") && !p.trim().is_empty() { rows.insert(0, json!({"id": 0, "at": ct["at"], "task_id": cid, "who": "owner", "text": p})); }
-            if !rows.iter().any(|r| matches!(s(&r["who"]).as_str(), "agent" | "done" | "needs you" | "hive")) {
+            if after == 0 && !rows.iter().any(|r| s(&r["who"]) == "owner") && !p.trim().is_empty() { rows.insert(0, json!({"id": 0, "at": ct["at"], "task_id": cid, "who": "owner", "text": p})); }
+            if after == 0 && !rows.iter().any(|r| matches!(s(&r["who"]).as_str(), "agent" | "done" | "needs you" | "hive")) {
                 let (w, n, o) = (s(&ct["why"]), s(&ct["need"]), s(&ct["outcome"]));
                 let msg = if !w.trim().is_empty() && !n.trim().is_empty() { format!("{} Needs: {}", w.trim(), n.trim()) } else if !o.trim().is_empty() { o } else if !w.trim().is_empty() { w } else { n };
                 if !msg.trim().is_empty() { let nid = rows.last().and_then(|r| r["id"].as_i64()).unwrap_or(0) + 1; rows.push(json!({"id": nid, "at": ct["updated"].as_i64().or_else(|| ct["at"].as_i64()).unwrap_or_else(now), "task_id": cid, "who": if !s(&ct["why"]).trim().is_empty() { "needs you" } else { "agent" }, "text": msg.trim()})); }
@@ -1136,7 +1146,7 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
             let human_req = raw_st == "needs" && (has_apr || nk == "owner");
             sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid,"name":s(&ct["title"]),"status":if is_err { "error".into() } else { raw_st },"needs_is_error":is_err,"needs_kind":nk,"has_pending_approval":has_apr,"human_required":human_req,"why":s(&ct["why"]),"need":s(&ct["need"]),"prompt":p,"summary":ops::summary_text(&s(&ct["outcome"]))});
         }
-        return Res::json(&json!({"id":sub_id,"task_id":cid,"agent_id":caid,"subagent":sub_meta,"log":rows}));
+        return Res::json(&json!({"id":sub_id,"task_id":cid,"agent_id":caid,"subagent":sub_meta,"log":rows,"cursor":cursor,"has_more":has_more}));
     }
     let ((kind, thread), working, aid) = (task_session_kind_thread(&task), s(&task["status"]) == "working", task["agent_id"].as_i64().unwrap_or(0));
     let sub_logs = hive.db.all("select * from log where who='subagent' and (task_id=?1 or (?2>0 and task_id in (select id from tasks where agent_id=?2))) order by id limit 500", args!(tid, aid));
@@ -1161,18 +1171,19 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
         }
     }
     let hint_np = norm_sub_prompt(&hint_prompt);
-    let parse_rows = |k: &str, rp: &std::path::Path, prompt: &str| -> Vec<Value> {
-        let mut rows = hive_protocol::parse_transcript_file(k, rp, tid, 0);
+    let parse_rows = |k: &str, rp: &std::path::Path, prompt: &str| -> (Vec<Value>, i64, bool) {
+        let mut rows = hive_protocol::parse_transcript_file(k, rp, tid, after);
+        let (cursor, has_more) = slice_cursor(&mut rows, after);
         for r in &mut rows { hive_protocol::compact_log_row(r); }
-        if !rows.iter().any(|r| s(&r["who"]) == "owner") && !prompt.trim().is_empty() { rows.insert(0, json!({"id": 0, "task_id": tid, "who": "owner", "text": prompt})); }
-        if !rows.iter().any(|r| matches!(s(&r["who"]).as_str(), "worker" | "agent")) { if let Some(last) = db_summaries.last() { let nid = rows.last().and_then(|r| r["id"].as_i64()).unwrap_or(0) + 1; rows.push(json!({"id": nid, "task_id": tid, "who": "agent", "text": last})); } }
-        rows
+        if after == 0 && !rows.iter().any(|r| s(&r["who"]) == "owner") && !prompt.trim().is_empty() { rows.insert(0, json!({"id": 0, "task_id": tid, "who": "owner", "text": prompt})); }
+        if after == 0 && !rows.iter().any(|r| matches!(s(&r["who"]).as_str(), "worker" | "agent")) { if let Some(last) = db_summaries.last() { let nid = rows.last().and_then(|r| r["id"].as_i64()).unwrap_or(0) + 1; rows.push(json!({"id": nid, "task_id": tid, "who": "agent", "text": last})); } }
+        (rows, cursor, has_more)
     };
     let parse_match = |k: &str, items: Vec<(Value, std::path::PathBuf)>| -> Option<Res> {
         let found = items.iter().find(|(sub, rp)| aliases.contains(&s(&sub["id"])) && rp.is_file())
             .or_else(|| (hint_np.len() >= 16).then(|| items.iter().find(|(sub, rp)| rp.is_file() && norm_sub_prompt(&s(&sub["prompt"])) == hint_np)).flatten())
             .or_else(|| (!hint_name.is_empty()).then(|| { let m: Vec<_> = items.iter().filter(|(sub, rp)| rp.is_file() && s(&sub["name"]) == hint_name).collect(); (m.len() == 1).then(|| m[0]) }).flatten());
-        found.map(|(sub, rp)| { let bp = if should_replace_prompt(&hint_prompt, &s(&sub["prompt"])) { s(&sub["prompt"]) } else { hint_prompt.clone() }; Res::json(&json!({"id":sub_id,"resolved_id":s(&sub["id"]),"subagent":sub,"log":parse_rows(k, rp, &bp)})) })
+        found.map(|(sub, rp)| { let bp = if should_replace_prompt(&hint_prompt, &s(&sub["prompt"])) { s(&sub["prompt"]) } else { hint_prompt.clone() }; let (rows, cursor, has_more) = parse_rows(k, rp, &bp); Res::json(&json!({"id":sub_id,"resolved_id":s(&sub["id"]),"subagent":sub,"log":rows,"cursor":cursor,"has_more":has_more})) })
     };
     if !thread.is_empty() {
         for d in codex_homes(hive) { if let Some(res) = parse_match("codex", codex_subagents_in(&d, &thread, "", working)) { return res; } }
@@ -1187,14 +1198,15 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
     let pref = if kind == "claude" { ["claude", "antigravity", "codex"] } else if kind == "codex" { ["codex", "antigravity", "claude"] } else { ["antigravity", "claude", "codex"] };
     for cid in aliases.iter().filter(|id| !is_temp_sub_id(id) && !id.starts_with("s-")) {
         for k in pref {
-            if k == "antigravity" { if let Some(rp) = agy_dirs.iter().map(|d| agy_transcript_file(d, cid)).find(|p| p.is_file()) { return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":parse_rows("antigravity", &rp, &hint_prompt)})); } }
-            else { for h in if k == "claude" { &claude_homes } else { &codex_homes_fb } { if let Some((tk, rp)) = hive_protocol::find_local_transcript(h, &format!("{k}:{cid}")) { return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":parse_rows(tk, &rp, &hint_prompt)})); } } }
+            if k == "antigravity" { if let Some(rp) = agy_dirs.iter().map(|d| agy_transcript_file(d, cid)).find(|p| p.is_file()) { let (rows, cursor, has_more) = parse_rows("antigravity", &rp, &hint_prompt); return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more})); } }
+            else { for h in if k == "claude" { &claude_homes } else { &codex_homes_fb } { if let Some((tk, rp)) = hive_protocol::find_local_transcript(h, &format!("{k}:{cid}")) { let (rows, cursor, has_more) = parse_rows(tk, &rp, &hint_prompt); return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more})); } } }
         }
     }
     let mut rows = vec![];
     if !hint_prompt.trim().is_empty() { rows.push(json!({"id": 1, "who": "owner", "text": hint_prompt})); }
     for sum in db_summaries { rows.push(json!({"id": rows.len() + 1, "who": "agent", "text": sum})); }
-    Res::json(&json!({"id":sub_id,"subagent":{"id":sub_id,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows}))
+    let (cursor, has_more) = slice_cursor(&mut rows, after);
+    Res::json(&json!({"id":sub_id,"subagent":{"id":sub_id,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more}))
 }
 
 fn paused_child_subagents(hive: &Hive, parent_tid: i64, b: &Value) -> Result<Vec<(i64, i64)>, Res> {

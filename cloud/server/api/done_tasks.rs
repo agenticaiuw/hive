@@ -181,7 +181,7 @@ pub(super) fn coalesce_outcome_steps(steps: Vec<Value>) -> Vec<Value> {
 }
 
 pub(super) fn enrich_outcome_payload(hive: &Hive, tid: i64, row: &mut Value) {
-    if let Some(steps_arr) = row.get("steps").and_then(Value::as_array).cloned() { row["steps"] = json!(coalesce_outcome_steps(steps_arr)); }
+    if let Some(steps_arr) = row.get("steps").and_then(Value::as_array).cloned() { let c = coalesce_outcome_steps(steps_arr); row["normalized_steps"] = json!(super::inspector::normalize_outcome_steps(&c)); row["steps"] = json!(c); }
     if s(&row["assignee"]).eq_ignore_ascii_case("owner") {
         row["blocked_tasks"] = json!(find_owner_blocked_tasks(hive, tid));
         if s(&row["need"]).trim().is_empty() && s(&row["why"]).trim().is_empty() && s(&row["outcome"]).trim().is_empty() {

@@ -64,9 +64,13 @@ fn run_git_text(dir: &Path, args: &[&str]) -> Option<String> {
     hive_protocol::run_timed_cmd(c, 4).ok().filter(|(ok, _, _)| *ok).map(|(_, o, _)| o)
 }
 pub(crate) fn git_diff_for_file(base_dir: Option<&Path>, raw_path: &str, cache: Option<&mut HashMap<String, Option<(String, usize, usize)>>>) -> Option<(String, usize, usize)> {
+    git_diff_for_file_at(base_dir, raw_path, None, cache)
+}
+pub(crate) fn git_diff_for_file_at(base_dir: Option<&Path>, raw_path: &str, commit: Option<&str>, cache: Option<&mut HashMap<String, Option<(String, usize, usize)>>>) -> Option<(String, usize, usize)> {
     let clean = raw_path.trim();
     if clean.is_empty() || clean.starts_with("/api/files/") || clean.contains('\0') { return None; }
-    let ckey = format!("{}::{clean}", base_dir.map(|p| p.to_string_lossy()).unwrap_or_default());
+    let sha_opt = commit.map(str::trim).filter(|c| (6..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()));
+    let ckey = format!("{}::{}::{clean}", base_dir.map(|p| p.to_string_lossy()).unwrap_or_default(), sha_opt.unwrap_or(""));
     if let Some(hit) = cache.as_ref().and_then(|c| c.get(&ckey)) { return hit.clone(); }
     let res = (|| -> Option<(String, usize, usize)> {
         let p = Path::new(clean);
@@ -80,7 +84,9 @@ pub(crate) fn git_diff_for_file(base_dir: Option<&Path>, raw_path: &str, cache: 
             if let Some(sub) = base_dir.and_then(|d| std::fs::canonicalize(d).ok()).and_then(|bd| (!root.join(&rc).exists() && bd.join(&rc).exists()).then(|| bd.strip_prefix(&root).ok().map(|s| s.to_string_lossy().replace('\\', "/"))).flatten()).filter(|s| !s.is_empty() && !rc.starts_with(&format!("{s}/"))) { format!("{sub}/{rc}") } else { rc }
         };
         if rel.is_empty() || rel.contains("..") { return None; }
-        let mut diff = if run_git_text(&root, &["status", "--porcelain=v1", "--", &rel]).unwrap_or_default().lines().any(|l| l.starts_with("?? ")) {
+        let mut diff = if let Some(sha) = sha_opt {
+            run_git_text(&root, &["show", "--format=", "--unified=3", sha, "--", &rel]).unwrap_or_default()
+        } else if run_git_text(&root, &["status", "--porcelain=v1", "--", &rel]).unwrap_or_default().lines().any(|l| l.starts_with("?? ")) {
             let bytes = std::fs::read(root.join(&rel)).ok()?;
             if bytes.contains(&0) { format!("Binary file {rel} (untracked)\n") } else {
                 let text = String::from_utf8_lossy(&bytes); let ls: Vec<&str> = text.lines().collect();
@@ -662,20 +668,25 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
                 let kind = if s(&it["kind"]).eq_ignore_ascii_case("memory") { "memory" } else { "rule" };
                 let rid = it["id"].as_i64().unwrap_or(0);
                 if rid > 0 && seen_rec.insert((kind.into(), rid)) {
-                    let (full_title, quote, created) = if kind == "rule" {
-                        hive.db.get("select text, quote, at from rules where id=?", args!(rid))
-                            .map(|rr| (s(&rr["text"]), s(&rr["quote"]), rr["at"].as_i64().unwrap_or(0)))
-                            .unwrap_or_default()
+                    let (full_title, quote, created, scope, namespace, active, tier) = if kind == "rule" {
+                        hive.db.get("select text, quote, coalesce(scope,'') as scope, coalesce(active,1) as active, coalesce(namespace,'') as namespace, coalesce(when_json,'') as when_json, at from rules where id=?", args!(rid))
+                            .map(|rr| {
+                                let ns = { let c = s(&rr["namespace"]); if !c.is_empty() { c } else { serde_json::from_str::<Value>(&s(&rr["when_json"])).ok().and_then(|w| w["namespace"].as_str().map(String::from)).unwrap_or_default() } };
+                                (s(&rr["text"]), s(&rr["quote"]), rr["at"].as_i64().unwrap_or(0), s(&rr["scope"]), ns, rr["active"].as_i64().unwrap_or(1) != 0, String::new())
+                            }).unwrap_or_else(|| (String::new(), String::new(), 0, String::new(), String::new(), false, String::new()))
                     } else {
-                        hive.db.get("select key, title, value, updated from memory where id=?", args!(rid))
+                        hive.db.get("select key, title, value, coalesce(tier,'') as tier, coalesce(meta,'{}') as meta, coalesce(archived_at,0) as archived_at, updated from memory where id=?", args!(rid))
                             .map(|mr| {
                                 let t = if !s(&mr["title"]).is_empty() { s(&mr["title"]) } else { s(&mr["key"]) };
-                                (t, s(&mr["value"]), mr["updated"].as_i64().unwrap_or(0))
-                            })
-                            .unwrap_or_default()
+                                let m: Value = serde_json::from_str(&s(&mr["meta"])).unwrap_or(Value::Null);
+                                let (tier, msc) = (s(&mr["tier"]), s(&m["scope"]));
+                                (t, s(&mr["value"]), mr["updated"].as_i64().unwrap_or(0), if !msc.is_empty() { msc } else { tier.clone() }, s(&m["category"]), mr["archived_at"].as_i64().unwrap_or(0) == 0, tier)
+                            }).unwrap_or_else(|| (String::new(), String::new(), 0, String::new(), String::new(), false, String::new()))
                     };
                     let title_out = if !s(&it["title"]).trim().is_empty() { s(&it["title"]) } else { full_title };
-                    recalled.push(json!({"kind":kind,"id":rid,"title":title_out,"default_action":s(&it["default_action"]),"changed_to":s(&it["changed_to"]),"quote":quote,"created_at":created,"source":"influence"}));
+                    let mut entry = json!({"kind":kind,"id":rid,"title":title_out,"scope":scope,"namespace":namespace,"active":active,"default_action":s(&it["default_action"]),"changed_to":s(&it["changed_to"]),"quote":quote,"created_at":created,"source":"influence"});
+                    if !tier.is_empty() { entry["tier"] = json!(tier); }
+                    recalled.push(entry);
                 }
             }
         }
@@ -784,6 +795,7 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     }
     let outcome_history = crate::db::outcome_diff::deduplicate_outcome_history(outcome_history);
     row["recalled"] = json!(recalled);
+    row["influences"] = json!(recalled);
     row["steps"] = json!(steps);
     row["outcome_rev_count"] = json!(outcome_history.len() as i64);
     row["outcome_history"] = json!(outcome_history);
