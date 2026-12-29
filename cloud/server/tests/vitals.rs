@@ -1,7 +1,7 @@
 //! Deterministic integration tests for System Vitals, backpressure, spin breaker, `/api/vitals`, and Mac compute offload gates.
 use hive_server::{
     api, db::{self, Db}, hive::{Engine, Hive}, http::Req,
-    vitals::{backpressure_for_snapshot, evaluate_alerts_and_pressure, evaluate_mac_compute_eligibility, is_compute_heavy_hint, mac_compute_failover_reason, parse_sleep_window_policy, record_spin_attempt, BackpressureDecision, MacNodeInfo, PressureLevel},
+    vitals::{backpressure_for_snapshot, backpressure_for_snapshot_with_project, evaluate_alerts_and_pressure, evaluate_mac_compute_eligibility, is_compute_heavy_hint, mac_compute_failover_reason, parse_sleep_window_policy, record_spin_attempt, BackpressureDecision, MacNodeInfo, PressureLevel},
 };
 use serde_json::{json, Value};
 use std::{collections::{HashMap, VecDeque}, path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, Arc}};
@@ -52,6 +52,14 @@ fn backpressure_gates_heavy_dispatch_on_crit_scopes_and_allows_owner_interactive
     }
     let stale_db_spike = json!({"db": {"slow_sql": {"max_ms_15m": 12_000.0, "count_2m": 0, "count_crit_2m": 0, "max_ms_2m": 0.0}}});
     assert_eq!((evaluate_alerts_and_pressure(&stale_db_spike).1, backpressure_for_snapshot(&stale_db_spike, false)), (PressureLevel::Crit, BackpressureDecision::Allow));
+    // Transient vm_cpu spikes allow quiet 0-active-subagent projects while still deferring busy/global scopes; hard stops defer all.
+    let cpu_crit = json!({"vm": {"cpu": {"load_per_cpu": 3.8}}});
+    assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(0)), BackpressureDecision::Allow);
+    assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(1)), BackpressureDecision::Defer { .. }));
+    assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, None), BackpressureDecision::Defer { .. }));
+    for hard in [json!({"vm": {"ram": {"avail_mb": 768.0, "used_pct": 94.0}}}), json!({"vm": {"disk": {"free_gb": 10.0, "used_pct": 91.0}}}), json!({"db": {"wal_mb": 120.0}})] {
+        assert!(matches!(backpressure_for_snapshot_with_project(&hard, false, Some(0)), BackpressureDecision::Defer { .. }), "{hard}");
+    }
     let policy = r#"{"better_sleep_enabled":true,"sleep_start_hour":23,"sleep_end_hour":7,"tz_offset_mins":0}"#;
     assert_eq!((&parse_sleep_window_policy(policy, 23 * 3600 + 60)["in_sleep_window"], &parse_sleep_window_policy(policy, 2 * 3600)["in_sleep_window"], &parse_sleep_window_policy(policy, 12 * 3600)["in_sleep_window"]), (&json!(true), &json!(true), &json!(false)));
 }

@@ -85,7 +85,7 @@ impl Hive {
                 }
                 continue;
             }
-            self.db.run("update tasks set status='open', agent_id=null, progress='', updated=? where id=? and status='queued'", args!(ts, cid));
+            self.db.run("update tasks set status='open', agent_id=null, resume_at=0, progress='', updated=? where id=? and status='queued'", args!(ts, cid));
             self.log(0, cid, 0, "hive", "Subagent slot opened — starting queued subagent now.");
             if ro { pools.running_readers += 1; } else { pools.running_writers += 1; }
             promoted += 1;
@@ -529,13 +529,15 @@ impl Hive {
         let cap = self.checklist_working_cap(aid);
         let (rows, mut out) = (self.agent_checklist_rows(aid, 0, false), Vec::new());
         let mut working_cnt = rows.len();
-        for r in rows {
-            if working_cnt <= cap { break; }
-            let stid = r["id"].as_i64().unwrap_or(0);
-            if stid <= 0 || exclude.contains(&stid) || self.has_active_checklist_subagent(stid, ts) { continue; }
-            self.demote_working_row_to_open(&r, ts);
-            out.push(stid);
-            working_cnt -= 1;
+        for pass in 0..2 {
+            for r in &rows {
+                if working_cnt <= cap { break; }
+                let stid = r["id"].as_i64().unwrap_or(0);
+                if stid <= 0 || out.contains(&stid) || (pass == 0 && exclude.contains(&stid)) || self.has_active_checklist_subagent(stid, ts) { continue; }
+                self.demote_working_row_to_open(r, ts);
+                out.push(stid);
+                working_cnt -= 1;
+            }
         }
         out
     }
@@ -735,15 +737,15 @@ impl Hive {
                     let ro = self.is_readonly_subagent_task(id);
                     let cap = SubagentPoolCounts::cap_for(ro);
                     if self.session_subagent_pool_counts(parent_tid).running_for(ro) >= cap {
-                        if st_now != "queued" {
+                        if st_now != "queued" || resume_at > 0 {
                             let lane = if ro { "reader" } else { "writer" };
-                            self.db.run("update tasks set status='queued', agent_id=null, progress=?, updated=? where id=?", args!(format!("Queued for balanced concurrency ({cap}/{cap} active {lane} subagent slots in use) — starts automatically when a slot opens."), now(), id));
+                            self.db.run("update tasks set status='queued', agent_id=null, resume_at=0, progress=?, updated=? where id=?", args!(format!("Queued for balanced concurrency ({cap}/{cap} active {lane} subagent slots in use) — starts automatically when a slot opens."), now(), id));
                             self.bump();
                         }
                         continue;
                     }
                 }
-                self.db.run("update tasks set status='working', agent_id=null, progress='', updated=? where id=?", args!(now(), id));
+                self.db.run("update tasks set status='working', agent_id=null, resume_at=0, progress='', updated=? where id=?", args!(now(), id));
                 if self.is_stub() { self.start_agent(id); } else { let me = self.clone(); std::thread::spawn(move || me.start_agent(id)); }
             }
         }
@@ -1239,6 +1241,9 @@ impl Hive {
         for d in Self::parse_depends_on(&b["depends_on_json"]) { if d > 0 && !req_deps.contains(&d) { req_deps.push(d); } }
         let blocked_by = self.unresolved_deps(&req_deps);
         let concurrency_queued = b["concurrency_queued"].as_bool().unwrap_or(false);
+        let bp_reason = s(&b["backpressure_reason"]);
+        let bp_retry_ms = b["backpressure_retry_ms"].as_i64().unwrap_or(60_000).max(1_000);
+        let bp_queued = !concurrency_queued && !bp_reason.trim().is_empty();
         let delay_msg = if run_at > now_ms {
             Some(format!("[scheduled] Queued on always-on server (in {wait_mins}m{}{})", if repeat_mins > 0 { format!(", repeats every {repeat_mins}m") } else { String::new() }, if approved_draft { " · draft approved upfront" } else { "" }))
         } else if !blocked_by.is_empty() {
@@ -1248,8 +1253,10 @@ impl Hive {
             let ro = Self::is_readonly_subagent_ctx(&ctx, writes_empty);
             let (lane, cap) = if ro { ("reader", MAX_CONCURRENT_READERS) } else { ("writer", MAX_CONCURRENT_WRITERS) };
             Some(format!("Queued for balanced concurrency ({cap}/{cap} active {lane} subagent slots in use) — starts automatically when a slot opens."))
+        } else if bp_queued {
+            Some(format!("[backpressure] {}", short(bp_reason.trim(), 200)))
         } else { None };
-        let init_st = if !blocked_by.is_empty() { "waiting_on" } else if run_at > now_ms || concurrency_queued { "queued" } else { "open" };
+        let init_st = if !blocked_by.is_empty() { "waiting_on" } else if run_at > now_ms || concurrency_queued || bp_queued { "queued" } else { "open" };
         let mut tspec = json!({"title": title, "title_refined": i64::from(has_explicit_title), "quote": prompt.trim(), "project": proj, "nodes": nodes, "provider": provider, "model": model, "effort": effort, "estimated_mins": b["estimated_mins"], "every": if repeat_mins > 0 { 0 } else { b["every"].as_i64().unwrap_or(0).max(0) }, "mode": "direct", "status": init_st, "progress": delay_msg.clone().unwrap_or_default()});
         if !sub_mode.is_empty() { tspec["subagent_mode"] = json!(sub_mode); }
         if !verify_cmd.is_empty() { tspec["verify_cmd"] = json!(verify_cmd); }
@@ -1258,6 +1265,9 @@ impl Hive {
         if !b["reads"].is_null() { tspec["reads"] = b["reads"].clone(); }
         if !req_deps.is_empty() { tspec["depends_on"] = json!(req_deps); }
         let tid = self.add_task(rid, &tspec);
+        if bp_queued && blocked_by.is_empty() && run_at <= now_ms {
+            self.db.run("update tasks set resume_at=? where id=?", args!(now_ms + bp_retry_ms, tid));
+        }
         self.log(0, tid, 0, "owner", prompt.trim());
         if let Some(mac) = mac_offload { self.log(0, tid, 0, "hive", &format!("Vitals-gated Mac compute offload: routed to {} ({}).", mac.name, mac.id)); }
         if let Some(msg) = delay_msg {

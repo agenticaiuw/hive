@@ -25,7 +25,7 @@ pub struct VitalsCache {
     snapshot: Value, refreshed_at: i64, slow_http: VecDeque<(i64, u64, String)>, spin_history: HashMap<i64, VecDeque<i64>>, tripped_spins: HashMap<i64, String>,
     repo_cache: Value, repo_refreshed_at: i64, crit_since: HashMap<String, i64>, last_remediation_at: HashMap<String, i64>, last_db_prune_at: i64, last_state_clean_at: i64, last_disk_hygiene_at: i64,
 }
-const BP_SCOPES: &[&str] = &["vm_disk", "vm_ram", "vm_cpu", "db_wal"];
+const BP_HARD_SCOPES: &[&str] = &["vm_disk", "vm_ram", "db_wal"];
 const DB_BP_WINDOW_MS: i64 = 120_000;
 fn r1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
 fn r2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
@@ -165,10 +165,11 @@ pub fn backpressure_for_snapshot_with_project(snap: &Value, is_owner_interactive
     if is_owner_interactive { return BackpressureDecision::Allow; }
     let owned;
     let alerts = match snap["alerts"].as_array() { Some(a) => a.as_slice(), None => { owned = evaluate_alerts_and_pressure(snap).0; owned.as_slice() } };
-    let mut hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_SCOPES.contains(&sc))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
-    // Hard resource stops (disk/RAM/CPU/WAL) always defer; recent DB latency contention defers busy projects
-    // without starving a quiet project that currently has 0 running subagents.
-    if project_active_subagents != Some(0) {
+    let defer_soft = project_active_subagents != Some(0);
+    let mut hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_HARD_SCOPES.contains(&sc) || (defer_soft && sc == "vm_cpu"))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
+    // Hard resource stops (disk/RAM/WAL) always defer; transient CPU spikes and recent DB latency contention
+    // defer busy projects without starving a quiet project that currently has 0 running subagents.
+    if defer_soft {
         if let Some(db_hit) = recent_db_contention_summary(snap) { hits.push(db_hit); }
     }
     if hits.is_empty() { BackpressureDecision::Allow } else { BackpressureDecision::Defer { reason: format!("System backpressure (crit): {}", short(&hits.join("; "), 200)), retry_ms: 60_000 } }
@@ -577,15 +578,19 @@ mod tests {
         });
         assert!(matches!(backpressure_for_snapshot(&sustained_burst, false), BackpressureDecision::Defer { .. }));
 
-        // Hard stops (OOM / disk-full / sustained CPU saturation / WAL bloat) ALWAYS defer even when project has 0 active subagents.
+        // Hard stops (OOM / disk-full / WAL bloat) ALWAYS defer even when project has 0 active subagents.
         for hard in [
             json!({"vm": {"ram": {"avail_mb": 512.0, "used_pct": 95.0}}}),
             json!({"vm": {"disk": {"free_gb": 8.0, "used_pct": 92.0}}}),
-            json!({"vm": {"cpu": {"load_per_cpu": 3.0}}}),
             json!({"db": {"wal_mb": 120.0}}),
         ] {
             assert!(matches!(backpressure_for_snapshot_with_project(&hard, false, Some(0)), BackpressureDecision::Defer { .. }), "hard stop must defer 0-active project: {hard}");
         }
+        // Transient vm_cpu spikes defer global/busy projects (None / Some(1+)) without starving quiet 0-active projects.
+        let cpu_crit = json!({"vm": {"cpu": {"load_per_cpu": 3.6}}});
+        assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(0)), BackpressureDecision::Allow);
+        assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(1)), BackpressureDecision::Defer { .. }));
+        assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, None), BackpressureDecision::Defer { .. }));
 
         // (c) Immediate recovery as soon as the 2-minute window clears (even while 15m max is still critical!).
         let recovered = json!({
@@ -624,5 +629,53 @@ mod tests {
         assert_eq!(backpressure_for_snapshot_with_project(&db_contention, false, hive.project_active_subagents("beta")), BackpressureDecision::Allow);
         let oom = json!({"vm": {"ram": {"avail_mb": 512.0, "used_pct": 95.0}}});
         assert!(matches!(backpressure_for_snapshot_with_project(&oom, false, hive.project_active_subagents("beta")), BackpressureDecision::Defer { .. }));
+        let cpu_crit = json!({"vm": {"cpu": {"load_per_cpu": 3.8}}});
+        assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, hive.project_active_subagents("alpha")), BackpressureDecision::Defer { .. }));
+        assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, hive.project_active_subagents("beta")), BackpressureDecision::Allow);
+    }
+
+    #[test]
+    fn spawn_subagent_backpressure_sets_resume_at_and_never_fakes_slot_saturation() {
+        let dir = std::env::temp_dir().join(format!("hive-bp-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: "/usr/bin/true".into(), env: vec![] }, "dev".into(), String::new());
+        let ts = now();
+        let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','lead','Quiet Lead','working',?,?)", args!(ts, ts));
+        let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Quiet Lead','vm','{\"project\":\"quiet-app\"}','direct',?)", args!(ts));
+        let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'quiet-app','Quiet Lead','Lead','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+        let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'quiet-app','Ship independent track','Ship independent track','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(lead_req, lead_aid, ts, ts));
+        // Inject a critical vm_ram snapshot into the fresh vitals cache so backpressure triggers with 0/3 active writers.
+        let mut oom_snap = json!({"collected_at": ts, "vm": {"ram": {"avail_mb": 512.0, "used_pct": 95.0}}});
+        let (alerts, pressure) = evaluate_alerts_and_pressure(&oom_snap);
+        oom_snap["alerts"] = json!(alerts);
+        oom_snap["pressure"] = json!(pressure.as_str());
+        {
+            let mut g = hive.vitals.lock().unwrap();
+            g.snapshot = oom_snap;
+            g.refreshed_at = ts;
+        }
+        let (ok, raw, _) = hive.run_tool("spawn_subagent", &json!({
+            "title": "Independent Worker",
+            "prompt": "Execute independent feature cleanly.",
+            "provider": "codex",
+            "model": "gpt-6.1-sol",
+            "effort": "low",
+            "target_tasks": [ck],
+            "writes": ["src/feature.rs"]
+        }), lead_aid, lead_root);
+        assert!(ok, "spawn_subagent failed: {raw}");
+        let resp: Value = serde_json::from_str(&raw).unwrap();
+        let sub_id = resp["task_id"].as_i64().unwrap();
+        let note = s(&resp["note"]);
+        assert_eq!(s(&resp["status"]), "queued");
+        assert!(note.contains("backpressure") && note.contains("0/3") && !note.contains("3/3 active writer"), "note={note}");
+        let row = hive.db.get("select status, progress, coalesce(resume_at,0) as resume_at from tasks where id=?", args!(sub_id)).unwrap();
+        let (st_db, prog_db, resume_at) = (s(&row["status"]), s(&row["progress"]), row["resume_at"].as_i64().unwrap_or(0));
+        assert_eq!(st_db, "queued");
+        assert!(prog_db.starts_with("[backpressure]") && !prog_db.contains("3/3 active writer"), "progress={prog_db}");
+        assert!(resume_at > ts, "backpressure deferral must set future resume_at (ts={ts}, resume_at={resume_at})");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

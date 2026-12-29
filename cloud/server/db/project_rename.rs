@@ -1,5 +1,5 @@
 //! Atomic project rename and workspace-attachment migration across all project-scoped tables.
-use crate::{args, db::{now, ops::{resolve_project, upsert_project_full, Actor}}, hive::{project_lead::is_named_project, Hive}};
+use crate::{db::{now, ops::{resolve_project, upsert_project_full, Actor}}, hive::{project_lead::is_named_project, Hive}};
 use hive_protocol::{short, str_val as s};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};

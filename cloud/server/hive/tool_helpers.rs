@@ -1206,11 +1206,12 @@ impl Hive {
         let fp_plan = self.resolve_footprint_auto_deps(0, &exclude_fp, &dep_ids, &writes, &reads, &active_fps);
         let (auto_deps, overlap_paths, defer_after_new) = (fp_plan.auto_deps, fp_plan.overlap_paths, fp_plan.defer_after_new);
         for &ad in &auto_deps { if !dep_ids.contains(&ad) { dep_ids.push(ad); } }
-        let bp_defer = matches!(self.backpressure_decision_for_project(false, &parent_proj), crate::vitals::BackpressureDecision::Defer { .. });
-        let pools = self.session_subagent_pool_counts(task);
-        let is_ro = sub_mode == "readonly";
+        let bp_decision = self.backpressure_decision_for_project(false, &parent_proj);
+        let (pools, is_ro) = (self.session_subagent_pool_counts(task), sub_mode == "readonly");
         let pool_cap = super::scheduler_lifecycle::SubagentPoolCounts::cap_for(is_ro);
-        let queue_for_balance = (pools.running_for(is_ro) >= pool_cap || bp_defer) && dep_ids.is_empty();
+        let slot_full = pools.running_for(is_ro) >= pool_cap;
+        let queue_for_balance = slot_full && dep_ids.is_empty();
+        let bp_defer = match &bp_decision { crate::vitals::BackpressureDecision::Defer { reason, retry_ms } if !slot_full && dep_ids.is_empty() => Some((reason.as_str(), *retry_ms)), _ => None };
         let dep_warning = (!Self::parse_depends_on(&a["depends_on"]).is_empty() && writes.is_empty() && reads.is_empty()).then_some("Warning: `depends_on` was passed without `writes` — only serialize subagents that modify overlapping files/resources; launch disjoint subagents in parallel.");
         let sub_rats = self.spawn_subagent_rationale(agent, task, target_tasks, prompt.trim());
         let mut sub_paths: Vec<String> = writes.iter().chain(reads.iter()).cloned().collect();
@@ -1239,6 +1240,7 @@ impl Hive {
         }
         let verify_cmd = s(&a["verify_cmd"]).trim().to_string();
         let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": eff_prompt, "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance, "subagent_mode": sub_mode});
+        if let Some((reason, retry_ms)) = bp_defer { req["backpressure_reason"] = json!(reason); req["backpressure_retry_ms"] = json!(retry_ms); }
         for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
         for k in ["execution_target", "verify_cmd"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
         if !writes.is_empty() { req["writes"] = json!(writes); }
@@ -1251,7 +1253,7 @@ impl Hive {
         let mut started = self.start_direct_session(&req)?;
         let sub_id = started["id"].as_i64().unwrap_or(0);
         if sub_id > 0 {
-            if queue_for_balance && dep_ids.is_empty() {
+            if (queue_for_balance || bp_defer.is_some()) && dep_ids.is_empty() {
                 let db_st = self.db.get("select status from tasks where id=?", args!(sub_id)).map(|r| s(&r["status"])).unwrap_or_default();
                 if db_st == "waiting_on" || s(&started["status"]) == "waiting_on" {
                     self.db.run(
@@ -1277,6 +1279,8 @@ impl Hive {
         let (lane_lbl, lane_active) = (if is_ro { "reader" } else { "writer" }, pools_after.running_for(is_ro));
         let note = if !auto_deps.is_empty() && st_str == "waiting_on" {
             format!("Subagent auto-chained into waiting_on after {} due to overlapping footprint ({}).", auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", "), short(&overlap_paths.join(", "), 120))
+        } else if let Some((reason, retry_ms)) = bp_defer.filter(|_| st_str == "queued") {
+            format!("Subagent deferred by system backpressure ({}; auto-retrying in {}s) — {lane_active}/{pool_cap} active {lane_lbl} slots in use, {new_queued} queued.", short(reason, 120), (retry_ms / 1000).max(1))
         } else if queue_for_balance && st_str == "queued" {
             format!("Subagent queued in {lane_lbl} swimlane ({lane_active}/{pool_cap} active {lane_lbl} slots in use, {new_queued} queued) — starts automatically when a {lane_lbl} slot opens.")
         } else {

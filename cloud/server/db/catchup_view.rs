@@ -519,7 +519,7 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
     let mut kept_ids: HashSet<i64> = HashSet::new();
     let mut started_per_agent: HashMap<i64, usize> = HashMap::new();
     let mut touched_checklist_agents: Vec<i64> = Vec::new();
-    let mut max_cap_hint: Option<(usize, i64)> = None;
+    let mut max_cap_hint: Option<(usize, i64, bool)> = None;
     for (tid, est) in targets {
         let Some(row) = hive.db.get("select id, title, status, coalesce(mode,'worker') as mode, coalesce(assignee,'agent') as assignee, coalesce(agent_id,0) as agent_id, coalesce(started_at,0) as started_at, coalesce(active_ms,0) as active_ms, coalesce(estimated_mins,0) as estimated_mins, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else {
             return Err(format!("No such task #{tid}."));
@@ -538,10 +538,18 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
             let active_subs = hive.active_subagents_for_agent(aid);
             let cap = hive.checklist_working_cap(aid);
             let used = started_per_agent.get(&aid).copied().unwrap_or(0);
-            if used >= cap {
+            let tid_has_sub = hive.has_active_checklist_subagent(tid, ts);
+            let backed_other = if active_subs > 0 && !tid_has_sub {
+                hive.agent_checklist_rows(aid, tid, false).into_iter().filter(|r| {
+                    let oid = r["id"].as_i64().unwrap_or(0);
+                    oid > 0 && !kept_ids.contains(&oid) && hive.has_active_checklist_subagent(oid, ts)
+                }).count()
+            } else { 0 };
+            let occupied_by_subs = active_subs > 0 && !tid_has_sub && (backed_other + used >= cap || hive.is_pure_lead_agent(aid));
+            if used >= cap || occupied_by_subs {
                 hive.db.run("update tasks set status='open', updated=? where id=? and status='working'", args!(ts, tid));
                 deferred_to_open.push(json!({"id": tid, "title": title, "status": "open"}));
-                max_cap_hint = Some((cap, active_subs));
+                max_cap_hint = Some((cap, active_subs, occupied_by_subs));
                 continue;
             }
             *started_per_agent.entry(aid).or_insert(0) += 1;
@@ -570,14 +578,38 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
         let eff_st = if matches!(cur_st.as_str(), "done" | "dropped") { cur_st } else { "working".into() };
         started.push(json!({"id": tid, "title": title, "status": eff_st, "started_at": eff_started, "estimated_mins": eff_est, "elapsed_mins": elapsed_mins}));
     }
-    let demoted_to_open: Vec<i64> = touched_checklist_agents.into_iter().flat_map(|aid| hive.demote_excess_working_checklists(aid, &kept_ids, ts)).collect();
+    let mut demoted_to_open: Vec<i64> = touched_checklist_agents.into_iter().flat_map(|aid| hive.demote_excess_working_checklists(aid, &kept_ids, ts)).collect();
+    if !demoted_to_open.is_empty() && !started.is_empty() {
+        let demoted_set: HashSet<i64> = demoted_to_open.iter().copied().collect();
+        let mut kept_started = Vec::with_capacity(started.len());
+        let mut moved_ids: HashSet<i64> = HashSet::new();
+        for item in started {
+            let sid = item["id"].as_i64().unwrap_or(0);
+            if sid > 0 && demoted_set.contains(&sid) {
+                moved_ids.insert(sid);
+                deferred_to_open.push(json!({"id": sid, "title": s(&item["title"]), "status": "open"}));
+                if max_cap_hint.is_none() {
+                    if let Some(aid) = hive.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(sid)).and_then(|r| r["aid"].as_i64()).filter(|&a| a > 0) {
+                        let subs = hive.active_subagents_for_agent(aid);
+                        max_cap_hint = Some((hive.checklist_working_cap(aid), subs, subs > 0));
+                    }
+                }
+            } else {
+                kept_started.push(item);
+            }
+        }
+        started = kept_started;
+        if !moved_ids.is_empty() { demoted_to_open.retain(|id| !moved_ids.contains(id)); }
+    }
     hive.bump();
     if started.is_empty() && !deferred_to_open.is_empty() {
+        let first_id = deferred_to_open.first().and_then(|x| x["id"].as_i64()).unwrap_or(0);
         let ids = deferred_to_open.iter().filter_map(|x| x["id"].as_i64()).map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
         let err = match max_cap_hint {
-            Some((0, _)) => format!("Cannot start {ids}: active concurrency cap is 0 (0 running subagents on this lead). Delegate via `spawn_subagent(..., target_tasks=[task_id])` so the task moves atomically to `working`, or chain prerequisites via `depends_on=[<task_id>]`."),
-            Some((cap, subs)) if subs > 0 => format!("Cannot start {ids}: active concurrency cap reached ({cap} active slot(s) for {subs} running subagent(s) — strict 1:1 parity). Spawn another subagent with `target_tasks=[task_id]` or chain sequential follow-ups via `depends_on=[<current_task_id>]`."),
-            _ => format!("Cannot start {ids}: active concurrency cap reached (1 solo worker slot, 0 running subagents). Finish or pause the current task first, delegate via `spawn_subagent(..., target_tasks=[task_id])`, or chain via `depends_on=[<current_task_id>]`."),
+            Some((0, _, _)) => format!("Cannot start {ids}: active concurrency cap is 0 (0 running subagents on this lead). Delegate via `spawn_subagent(..., target_tasks=[{first_id}])` so the task moves atomically to `working`, or chain prerequisites via `depends_on=[<task_id>]`."),
+            Some((cap, subs, true)) if subs > 0 => format!("Cannot start {ids} directly on the Lead thread while active subagent(s) occupy all {cap} working slot(s) (strict 1:1 parity). Immediately call spawn_subagent(..., target_tasks=[{first_id}]) to run {ids} in parallel so it moves atomically to In progress."),
+            Some((cap, subs, _)) if subs > 0 => format!("Cannot start {ids}: active concurrency cap reached ({cap} active slot(s) for {subs} running subagent(s) — strict 1:1 parity). Spawn another subagent with `target_tasks=[{first_id}]` or chain sequential follow-ups via `depends_on=[<current_task_id>]`."),
+            _ => format!("Cannot start {ids}: active concurrency cap reached (1 solo worker slot, 0 running subagents). Finish or pause the current task first, delegate via `spawn_subagent(..., target_tasks=[{first_id}])`, or chain via `depends_on=[<current_task_id>]`."),
         };
         return Err(err);
     }
@@ -586,8 +618,8 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
     if !deferred_to_open.is_empty() {
         out["deferred_to_open"] = json!(deferred_to_open);
         out["queued_overflow"] = json!(deferred_to_open);
-        if let Some((cap, subs)) = max_cap_hint {
-            out["warning"] = json!(if cap == 0 { "Active concurrency cap is 0 (0 running subagents on this lead). Delegate via spawn_subagent(..., target_tasks=[task_id]), or link prerequisites via depends_on=[<task_id>] so follow-ups stay in waiting_on.".to_string() } else if subs > 0 { format!("Active concurrency cap reached ({cap} active slot(s) for {subs} running subagent(s) — strict 1:1 parity). Spawn another subagent or link sequential follow-ups via depends_on=[<current_task_id>] so they stay in waiting_on.") } else { "Active concurrency cap reached (1 solo worker slot, 0 running subagents). Only mark tasks In progress when actively worked on right now; link sequential follow-up tasks via depends_on=[<current_task_id>] so they stay in waiting_on.".to_string() });
+        if let Some((cap, subs, occupied)) = max_cap_hint {
+            out["warning"] = json!(if cap == 0 { "Active concurrency cap is 0 (0 running subagents on this lead). Delegate via spawn_subagent(..., target_tasks=[task_id]), or link prerequisites via depends_on=[<task_id>] so follow-ups stay in waiting_on.".to_string() } else if subs > 0 && occupied { format!("Active subagent(s) occupy all {cap} working slot(s) (strict 1:1 parity). Call spawn_subagent(..., target_tasks=[<id>]) to run additional tasks in parallel.") } else if subs > 0 { format!("Active concurrency cap reached ({cap} active slot(s) for {subs} running subagent(s) — strict 1:1 parity). Spawn another subagent or link sequential follow-ups via depends_on=[<current_task_id>] so they stay in waiting_on.") } else { "Active concurrency cap reached (1 solo worker slot, 0 running subagents). Only mark tasks In progress when actively worked on right now; link sequential follow-up tasks via depends_on=[<current_task_id>] so they stay in waiting_on.".to_string() });
         }
     }
     Ok(out)
@@ -1104,5 +1136,49 @@ mod tests {
         assert_eq!(api::handle(&hive, sub_req).status, 200);
         let sub_row = hive.db.get("select status, started_at, active_ms from tasks where id=?", args!(t_sub)).unwrap();
         assert!(s(&sub_row["status"]) == "working" && sub_row["started_at"].as_i64().unwrap() >= ts && sub_row["active_ms"].as_i64() == Some(0), "subagent claim must refresh stale open started_at: {sub_row}");
+    }
+
+    #[test]
+    fn start_tasks_batch_rejects_unbound_task_when_subagent_occupies_slot_and_never_lies() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "p".into(), String::new());
+        let ts = now();
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Parallel work','{}','direct','')", args!(ts));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
+        let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-lead','Lead','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(rid, aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+        hive.db.run("insert into projects(slug,title,lead_agent_id,lead_task_id,updated) values('demo-lead','Demo Lead',?,?,?)", args!(aid, root, ts));
+        let ck1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-lead','Active track','q1','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(rid, aid, ts, ts));
+        let ck2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-lead','Independent track','q2','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(rid, aid, ts, ts));
+        // Spawn a live working subagent backing ck1 (occupying the 1/1 active slot).
+        let sub_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Sub 1',?,'direct','')", args!(ts, json!({"parent_task_id": root, "backing_task_id": ck1, "target_tasks": [ck1]}).to_string()));
+        let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Sub 1','working',?,?)", args!(ts, ts));
+        let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-lead','Sub 1','q1','[\"vm\"]','normal','working',?,'direct',?,?)", args!(sub_req, sub_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+
+        // 1. Single unbound start_tasks(ck2) MUST error (NEVER return ok:true / status:"working") and instruct spawn_subagent(..., target_tasks=[ck2]).
+        let err = start_tasks_batch(&hive, &json!({"task": ck2})).unwrap_err();
+        assert!(err.contains(&format!("#{ck2}")) && err.contains(&format!("spawn_subagent(..., target_tasks=[{ck2}])")) && err.contains("strict 1:1 parity"), "got: {err}");
+        assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(ck1)).unwrap()["status"]).as_str(), s(&hive.db.get("select status from tasks where id=?", args!(ck2)).unwrap()["status"]).as_str()), ("working", "open"));
+
+        // 2. Batch starting [ck2, ck1] starts only subagent-backed ck1 and defers unbound ck2 (never claims ck2 is working).
+        let mixed = start_tasks_batch(&hive, &json!({"tasks": [ck2, ck1]})).unwrap();
+        let started_ids: Vec<i64> = mixed["started"].as_array().unwrap().iter().filter_map(|x| x["id"].as_i64()).collect();
+        let deferred_ids: Vec<i64> = mixed["deferred_to_open"].as_array().unwrap().iter().filter_map(|x| x["id"].as_i64()).collect();
+        assert_eq!((started_ids, deferred_ids), (vec![ck1], vec![ck2]));
+        assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(ck1)).unwrap()["status"]).as_str(), s(&hive.db.get("select status from tasks where id=?", args!(ck2)).unwrap()["status"]).as_str()), ("working", "open"));
+
+        // 3. Even on a non-lead worker with 1 live subagent backing w1, starting unbound w2 is rejected instead of falsely returning working.
+        let waid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Worker','working',?,?)", args!(ts, ts));
+        let wroot = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'other','WRoot','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(waid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(wroot, waid));
+        let w1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'other','W1','q1','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(waid, ts, ts));
+        let w2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'other','W2','q2','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(waid, ts, ts));
+        let wsub_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','WSub',?,'direct','')", args!(ts, json!({"parent_task_id": wroot, "backing_task_id": w1, "target_tasks": [w1]}).to_string()));
+        let wsub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','WSub','working',?,?)", args!(ts, ts));
+        let wsub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'other','WSub','q1','[\"vm\"]','normal','working',?,'direct',?,?)", args!(wsub_req, wsub_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(wsub_tid, wsub_aid));
+        let werr = start_tasks_batch(&hive, &json!({"task": w2})).unwrap_err();
+        assert!(werr.contains(&format!("spawn_subagent(..., target_tasks=[{w2}])")), "got: {werr}");
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(w2)).unwrap()["status"]), "open");
     }
 }
