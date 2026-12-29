@@ -483,17 +483,25 @@ fn pinned_utility_ranking_demotion_and_compiled_rule_retirement() {
     assert!(verifiers::compile_verifier_for_rule("Never restart Hive.app while active; only reinstall when closed (`package.sh mac-install --if-closed`).").is_none());
     assert!(verifiers::compile_verifier_for_rule("NEVER run heavy Metal GPU benchmarks locally; strictly enforce CPU-only (`device=cpu`, `nice -n 19`).").is_none());
 
-    // Newly compiled #4227 rules catch violations and pass clean code.
-    let r585 = json!({"id": 585, "scope": "", "text": "Never render primitive browser default <details>/<summary> triangle markers or unstyled Show details links; strip ::-webkit-details-marker."});
+    // Newly compiled rules catch violations and pass clean code, while avoiding false positives on light+dark or domain mentions.
+    let r585 = json!({"id": 585, "scope": "", "text": "Never render primitive browser default <details>/<summary> triangle markers (▸/▶); strip ::-webkit-details-marker."});
     let r604 = json!({"id": 604, "scope": "", "text": "Calm Rail UI uses 3 tabs only; never add View unread button or Unread tab."});
     let r352 = json!({"id": 352, "scope": "", "text": "Never call raw JSONSerialization.data(withJSONObject: in Swift outside safeJSONData."});
-    let chk = compile_rule_checks(&[r585, r604, r352]);
-    assert_eq!(chk.len(), 3);
-    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<button>Show details</button>").is_some());
-    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<button>Expand</button>").is_none());
+    let r289 = json!({"id": 289, "scope": "", "text": "Never create or use Git worktrees in any project."});
+    let chk = compile_rule_checks(&[r585, r604, r352, r289]);
+    assert_eq!(chk.len(), 4);
+    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<summary>▸ Details</summary>").is_some());
+    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<button>Show details</button>").is_none());
     assert!(evaluate_pretool_checks(&chk, "product-design/web/calm-rail-v5.js", "edit_file", "", "View unread").is_some());
     assert!(evaluate_pretool_checks(&chk, "automation/desktop/mac/Models.swift", "edit_file", "", "JSONSerialization.data(withJSONObject: obj)").is_some());
     assert!(evaluate_pretool_checks(&chk, "automation/desktop/mac/Models.swift", "edit_file", "", "safeJSONData(obj)").is_none());
+    assert!(evaluate_pretool_checks(&chk, "", "run_command", "git -C /tmp/repo worktree add ../wt main", "").is_some());
+    assert!(evaluate_pretool_checks(&chk, "", "run_command", "git worktree list", "").is_none());
+    assert!(verifiers::compile_verifier_for_rule("Support light and dark mode defaulting to system prefers-color-scheme.").is_none());
+    assert_eq!(verifiers::compile_verifier_for_rule("Keep demo videos strictly dark mode across every scene.").unwrap().0, "css_dark_mode");
+    let org_site = format!("agenticaiuw.{}", "com");
+    assert!(verifiers::compile_verifier_for_rule(&format!("Never add unapproved copy to any publicly facing website (e.g. {org_site}).")).is_none());
+    assert_eq!(verifiers::compile_verifier_for_rule("Do not use the agenticaiuw domain for Hive.").unwrap().0, "diff_ban");
 
     // macOS attached Screenshot filename wrapper must not falsely trigger visual deliverable rejection.
     assert!(verifiers::check_task_outcome_alignment(

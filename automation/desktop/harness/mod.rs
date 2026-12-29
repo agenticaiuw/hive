@@ -608,7 +608,6 @@ pub mod hook {
             let base_t = norm_tool_base(e, &tname);
             if let Some(deny) = super::approvals::gate_mac_window_pretool(&state_path, hive, agy, e, &base_t, shell_cmd(e)) { return Some(deny); }
             if let Some(cmd) = shell_cmd(e) {
-                if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(cmd) { return Some(deny_pretool(agy, format!("Blocked shell command: {why}."))); }
                 if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd) { return Some(deny); }
                 if let Some((dir, commit_all)) = git_commit_target(cmd, &folder) {
                     if !dir.is_empty() && Path::new(&dir).is_dir() {

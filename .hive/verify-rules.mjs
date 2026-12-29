@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { findChrome, runManagedCommand } from '../product-design/verify/headless-browser.mjs';
 import { checkStructureAddedLines } from './check-structure.mjs';
 
@@ -446,17 +447,80 @@ function checkEvalSuiteInvariants() {
   return errs;
 }
 
-function checkVisualClutterInvariants() {
+export function checkVisualClutterInvariants() {
   return [
-    [['product-design/web/calm-rail-v5-right-panel.js', 'product-design/web/calm-rail-v5.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot [R690]'],
-    [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-reply-form/, 'forbidden Reply to subagent composer [R686]'],
-    [['product-design/web/calm-rail-v5-timeline.js', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button [R689]'],
+    [['product-design/web/calm-rail-v5-right-panel.js', 'product-design/web/calm-rail-v5.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
+    [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-reply-form/, 'forbidden Reply to subagent composer'],
+    [['product-design/web/calm-rail-v5-timeline.js', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
   ].flatMap(([rels, rx, msg]) => rels.filter(r => rx.test(readRel(r))).map(r => `[hive.visual-clutter] ${r}: ${msg}`));
+}
+
+const CORE_RULE_ALLOWED_KINDS = new Set(['path_guard', 'cmd_guard', 'tool_guard', 'diff_ban', 'file_budget', 'command', 'ui_dom', 'ast_structure', 'rubric']);
+const PERSONAL_RULE_IDS = new Set([
+  'hive.no-git-worktrees',
+  'hive.no-paid-api-keys',
+  'hive.no-middle-dot-ui',
+  'hive.no-sparkle-slop-icons',
+  'hive.mockup-pixel-hygiene',
+  'hive.no-native-dropdowns-or-sheets',
+]);
+
+export function checkCorePurity(doc = loadRules()) {
+  const errs = [];
+  if (!doc || !Array.isArray(doc.rules) || !doc.rules.length) return ['[hive.core-tier-purity] rules.json must contain a non-empty rules array'];
+  const seen = new Set();
+  for (const r of doc.rules) {
+    const id = String(r?.id || '').trim();
+    if (!id) { errs.push('[hive.core-tier-purity] rule missing id'); continue; }
+    if (seen.has(id)) errs.push(`[hive.core-tier-purity] duplicate rule id: ${id}`);
+    seen.add(id);
+    if (PERSONAL_RULE_IDS.has(id)) errs.push(`[hive.core-tier-purity] personal owner rule "${id}" must live in personal scripts/rules, not core rules.json`);
+    const kind = String(r?.check?.kind || '').trim();
+    if (!CORE_RULE_ALLOWED_KINDS.has(kind)) errs.push(`[hive.core-tier-purity] ${id}: invalid check.kind "${kind}"`);
+    const summary = String(r?.summary || '');
+    if (/\bR\d{2,}\b/.test(summary)) errs.push(`[hive.core-tier-purity] ${id}: summary leaks raw personal rule ID (${summary.match(/\bR\d{2,}\b/)[0]})`);
+    if (/\b(?:worktree|paid\s+anthropic|paid\s+openai|mockup-verify|deslop-verify)\b/i.test(`${id} ${summary} ${r?.check?.cmd || ''} ${r?.check?.script || ''}`)) {
+      errs.push(`[hive.core-tier-purity] ${id}: personal workflow/design verifier reference does not belong in core rules.json`);
+    }
+    if (id === 'hive.no-primitive-disclosure-triangles') {
+      const lits = (r?.check?.added_literals || []).map(x => String(x).toLowerCase());
+      if (lits.includes('show details') || lits.includes('technical details')) {
+        errs.push(`[hive.core-tier-purity] ${id}: must cover primitive triangle markers only (not conflated Show/Technical details strings)`);
+      }
+    }
+  }
+  return errs;
+}
+
+export function checkCoreGates() {
+  const errs = [];
+  const helpers = readRel('cloud/server/hive/tool_helpers.rs');
+  const tools = readRel('cloud/server/hive/tools.rs');
+  const harness = readRel('automation/desktop/harness/mod.rs');
+  for (const fn of ['check_buried_decision_prose', 'check_unexplained_internal_ids', 'check_task_outcome_alignment']) {
+    if (!helpers.includes(fn)) errs.push(`[hive.core-gates] cloud/server/hive/tool_helpers.rs: missing universal core gate ${fn}`);
+  }
+  if (!/has_active_verifier_kind\("no_n_layer_prose"\)/.test(helpers)) {
+    errs.push('[hive.core-gates] cloud/server/hive/tool_helpers.rs: personal check_n_layer_framing must be gated by active user rule, not hardcoded for all users');
+  }
+  if (/\bis_worktree_cmd\s*\(/.test(tools)) {
+    errs.push('[hive.core-gates] cloud/server/hive/tools.rs: personal is_worktree_cmd must not be hardcoded unconditionally; evaluate compiled user rules instead');
+  }
+  if (/\bis_worktree_cmd\s*\(/.test(harness)) {
+    errs.push('[hive.core-gates] automation/desktop/harness/mod.rs: personal is_worktree_cmd must not be hardcoded unconditionally; rely on compiled user cmd_guard rules');
+  }
+  return errs;
 }
 
 async function main() {
   const args = process.argv.slice(2);
-  for (const [flag, fn, lbl] of [['--check-eval-suite', checkEvalSuiteInvariants, 'Harness eval suite'], ['--check-visual-clutter', checkVisualClutterInvariants, 'Visual clutter static'], ['--check-tangible-outcomes', checkTangibleOutcomeInvariants, 'Tangible task outcomes']]) {
+  for (const [flag, fn, lbl] of [
+    ['--check-eval-suite', checkEvalSuiteInvariants, 'Harness eval suite'],
+    ['--check-visual-clutter', checkVisualClutterInvariants, 'Visual clutter static'],
+    ['--check-tangible-outcomes', checkTangibleOutcomeInvariants, 'Tangible task outcomes'],
+    ['--check-core-purity', () => checkCorePurity(), 'Core rule-tier purity'],
+    ['--check-core-gates', checkCoreGates, 'Core vs personal server gates'],
+  ]) {
     if (args.includes(flag)) {
       const errs = fn();
       if (errs.length) { console.error(`FAIL (${errs.length}):\n  - ${errs.join('\n  - ')}`); process.exit(1); }
@@ -525,4 +589,6 @@ async function main() {
   console.log(`PASS: rules.json verified (${eventName}, ${diffData.files.length} changed file(s), ${doc.rules.length} rules loaded).`);
 }
 
-await main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
+}

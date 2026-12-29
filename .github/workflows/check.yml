@@ -26,8 +26,12 @@ jobs:
           printf 'base=%s\nrust=%s\nmac=%s\nwindows=%s\n' "$base" "$rust" "$mac" "$windows" >> "$GITHUB_OUTPUT"
       - run: |
           node -e 'const html = require("fs").readFileSync("product-design/web/index.html", "utf8"), m = html.match(/<script>([\s\S]*?)<\/script>/); if (!m) throw new Error("missing inline script"); new Function(m[1]);'
-          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs product-design/web/*.test.mjs
+          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs .hive/*.test.mjs product-design/web/*.test.mjs
           node .hive/verify-rules.mjs --ci --base "${{ steps.s.outputs.base }}"
+          node .hive/verify-rules.mjs --check-core-gates
+          node .hive/verify-rules.mjs --check-core-purity
+          node .hive/verify-rules.mjs --check-visual-clutter
+          node .hive/verify-rules.mjs --check-eval-suite
           bash automation/desktop/chat_static.test.sh
           bash -n automation/desktop/package.sh
           bash scripts/verify-ci.test.sh

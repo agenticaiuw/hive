@@ -737,7 +737,7 @@ pub fn check_manual_browser_punt(text: &str) -> bool { check_manual_browser_punt
 pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     let low = text.to_ascii_lowercase();
     if low.contains("git worktree") || (low.contains("worktree") && low.contains("never")) { return Some(("cmd_guard", json!({"deny": "git worktree"}))); }
-    if (low.contains("dark mode") && low.contains("light")) || low.contains("dark-mode only") { return Some(("css_dark_mode", json!({"max_bg_luminance": 0.055}))); }
+    if low.contains("dark-mode only") || low.contains("strictly dark mode") || (low.contains("dark mode") && (low.contains("no light") || low.contains("ban light") || low.contains("never shift between dark mode and light"))) { return Some(("css_dark_mode", json!({"max_bg_luminance": 0.055}))); }
     if low.contains("yellow") && (low.contains("no ") || low.contains("never") || low.contains("ban") || low.contains("replace")) { return Some(("no_yellow_accent", json!({"h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25}))); }
     if low.contains("middle-dot") || low.contains("middle dot") { return Some(("no_middle_dot", json!({"separator": "·"}))); }
     if low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os")) { return Some(("no_native_dropdown", json!({"patterns": ["<select", "NSPopUpButton", ".sheet("]}))); }

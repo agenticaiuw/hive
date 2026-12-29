@@ -349,7 +349,9 @@ impl Hive {
         } else {
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if self.has_active_verifier_kind("no_n_layer_prose") {
+                if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            }
             if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if parsed_follow_up.is_none() {
                 if let Some(err) = hive_protocol::rules::verifiers::check_buried_decision_prose(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
@@ -748,8 +750,13 @@ impl Hive {
         }
         (rules, mems)
     }
+    pub(super) fn has_active_verifier_kind(&self, kind: &str) -> bool {
+        self.db.get("select 1 from rules where active=1 and lower(coalesce(verifier_kind,''))=lower(?) limit 1", args!(kind)).is_some()
+    }
     pub(super) fn check_end_turn_copy_gates(&self, task: i64, outcome_txt: &str, reply_txt: &str) -> Result<(), (&'static str, String)> {
-        if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(outcome_txt) { return Err(("n-layer taxonomy framing", err)); }
+        if self.has_active_verifier_kind("no_n_layer_prose") {
+            if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(outcome_txt) { return Err(("n-layer taxonomy framing", err)); }
+        }
         if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(outcome_txt) { return Err(("raw internal id", err)); }
         if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(reply_txt) { return Err(("raw internal id", err)); }
         if ops::open_clarify_for(self, task).is_null() {

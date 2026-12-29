@@ -46,7 +46,7 @@
             "properties": {
               "kind": {
                 "type": "string",
-                "enum": ["path_guard", "cmd_guard", "tool_guard", "diff_ban", "file_budget", "command", "ui_dom", "rubric"]
+                "enum": ["path_guard", "cmd_guard", "tool_guard", "diff_ban", "file_budget", "command", "ui_dom", "ast_structure", "rubric"]
               },
               "deny_write_globs": { "type": "array", "items": { "type": "string" } },
               "deny_regex": { "type": "string" },

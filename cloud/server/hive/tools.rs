@@ -372,8 +372,15 @@ impl Hive {
         self.check_loop_breaker(agent, &loop_sig)?;
         if matches!(name, "mac_shell" | "windows_shell" | "shell" | "run_command" | "bash") {
             let cmd = ["command", "cmd"].iter().map(|k| s(&a[*k])).find(|v| !v.is_empty()).unwrap_or_default();
-            if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(&cmd) {
-                return Err(format!("Blocked command: {why}."));
+            if !cmd.trim().is_empty() {
+                let task_row = (task > 0).then(|| self.db.get("select * from tasks where id=?", args!(task))).flatten().unwrap_or(json!({}));
+                let nodes = self.task_kinds(&task_row);
+                let proj = s(&task_row["project"]);
+                let folder = self.cwd(&task_row).to_string_lossy().into_owned();
+                let scoped = ops::rules_for(self, &nodes, "", "", &folder, &proj);
+                if let Some(v) = hive_protocol::rules::evaluate_pretool_checks(&hive_protocol::rules::compile_rule_checks(&scoped), "", name, &cmd, "") {
+                    return Err(format!("Blocked command by compiled rule [{}]: {}.", v.rule_id, v.message));
+                }
             }
         }
         if let Some(err) = self.check_mac_background_window_guard(name, a, agent) {

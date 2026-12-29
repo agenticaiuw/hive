@@ -68,6 +68,11 @@ echo "==> [3/8] rules.json verifier (base=$BASE)"
 node .hive/verify-rules.mjs --ci --base "$BASE"
 node .hive/verify-rules.mjs --check-subagent-parity
 node .hive/verify-rules.mjs --check-tangible-outcomes
+node .hive/verify-rules.mjs --check-say-it-once
+node .hive/verify-rules.mjs --check-visual-clutter
+node .hive/verify-rules.mjs --check-eval-suite
+node .hive/verify-rules.mjs --check-core-gates
+node .hive/verify-rules.mjs --check-core-purity
 
 echo "==> [4/8] Mac static guards, workflow/CI tests & package.sh syntax check"
 bash automation/desktop/chat_static.test.sh

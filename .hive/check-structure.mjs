@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Zero-dependency AST/structural checker for R609 (no hardcoded English phrase lists in verifiers/gates)
-// and R311 (no rigid numbered taxonomies like layer_1/tier_2).
+// Zero-dependency AST/structural checker banning hardcoded English phrase lists in verifiers/gates
+// and rigid numbered taxonomies like layer_1/tier_2.
 import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 
@@ -24,12 +24,12 @@ export function checkStructureAddedLines(file, addedLines) {
     if (inTestMod || t.startsWith('//')) continue;
     if (t.includes('@rule-exempt:hive.no-hardcoded-phrase-lists')) exempt = true;
 
-    // R311: rigid numbered taxonomy identifiers (layer_1 / tier_2 / pillar_3)
+    // Rigid numbered taxonomy identifiers (layer_1 / tier_2 / pillar_3)
     if (/\b(?:layer|tier|pillar)_?[1-9]\b/i.test(t) && !t.includes('@rule-exempt:hive.no-numbered-taxonomies')) {
       errs.push(`[hive.no-numbered-taxonomies] ${file}:${line} — avoid numbered taxonomy identifier (${t.slice(0, 72)})`);
     }
 
-    // R609: newly added const &[&str] word/phrase tables (>= 8 plain English word/phrase literals)
+    // Newly added const &[&str] word/phrase tables (>= 8 plain English word/phrase literals)
     if (!inConstArray && /^(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z0-9_]+)\s*:\s*&\[&str\]\s*=\s*&\[/.test(t)) {
       inConstArray = true;
       arrayName = t.match(/const\s+([A-Z0-9_]+)/)?.[1] || 'LIST';

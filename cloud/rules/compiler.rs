@@ -193,12 +193,12 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     if low.contains("jsonserialization.data(withjsonobject:") {
         return Some(("diff_ban", json!({"literals": ["JSONSerialization.data(withJSONObject:"], "path_glob": "**/*.swift"})));
     }
-    if low.contains("agenticaiuw") && (low.contains("domain") || low.contains("endpoint") || low.contains("web")) {
+    if (low.contains("do not use") || low.contains("never use") || low.contains("ban ")) && low.contains("agenticaiuw") && (low.contains("domain") || low.contains("endpoint") || low.contains("web")) {
         let domains: Vec<String> = ["org", "com", "edu", "io"].into_iter().map(|t| format!("agenticaiuw.{t}")).collect();
         return Some(("diff_ban", json!({"literals": domains, "path_glob": "{cloud,product-design,automation}/**"})));
     }
-    if low.contains("details-marker") || low.contains("disclosure triangle") || (low.contains("show details") && (low.contains("<details") || low.contains("triangle"))) {
-        return Some(("diff_ban", json!({"literals": ["▸", "▶", "Show details", "Technical details"], "path_glob": "product-design/web/*.{html,css,js}|product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"})));
+    if low.contains("details-marker") || low.contains("disclosure triangle") || (low.contains("triangle") && low.contains("<details")) {
+        return Some(("diff_ban", json!({"literals": ["▸", "▶"], "path_glob": "product-design/web/*.{html,css,js}|product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"})));
     }
     if low.contains("view unread") || (low.contains("unread tab") && low.contains("calm rail")) {
         return Some(("diff_ban", json!({"literals": ["View unread", "Unread ("], "path_glob": "product-design/web/calm-rail*.{html,js}|automation/desktop/mac/CalmRail*.swift"})));
@@ -333,7 +333,20 @@ pub fn evaluate_pretool_checks(checks: &[CompiledCheck], target_path: &str, _too
     for chk in checks {
         let rid = format!("R{}", chk.rule_id);
         match &chk.kind {
-            CompiledCheckKind::CmdGuard { deny_patterns } if !cmd_low.is_empty() => if let Some(p) = deny_patterns.iter().find(|p| cmd_hit(&cmd_low, p)) { return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled cmd_guard blocked `{p}` ({})", chk.summary) }); }
+            CompiledCheckKind::CmdGuard { deny_patterns } if !cmd_low.is_empty() => {
+                for p in deny_patterns {
+                    let norm_p = p.trim().to_ascii_lowercase();
+                    if norm_p == "git worktree" {
+                        if let Some(why) = super::verifiers::is_worktree_cmd(cmd) {
+                            return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled cmd_guard blocked `{p}` ({why})") });
+                        }
+                        continue;
+                    }
+                    if cmd_hit(&cmd_low, p) {
+                        return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled cmd_guard blocked `{p}` ({})", chk.summary) });
+                    }
+                }
+            }
             CompiledCheckKind::DependencyBan { packages } if !cmd_low.is_empty() => if let Some(p) = packages.iter().find(|p| cmd_installs(&cmd_low, p)) { return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled dependency_ban blocked installing `{p}` ({})", chk.summary) }); }
             _ => {}
         }
