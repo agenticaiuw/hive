@@ -485,16 +485,9 @@ pub fn request_help_with_preview(hive: &Hive, actor: Actor, kind: &str, text: &s
     }
     if kind == "approval" {
         let (app, url) = node.split_once('|').unwrap_or((node, ""));
-        let detail = if !preview.is_empty() {
-            short(preview, 6000)
-        } else {
-            [url.trim(), app.trim()].into_iter().find(|x| !x.is_empty()).unwrap_or("").to_string()
-        };
+        let detail = if !preview.is_empty() { short(preview, 6000) } else { [url.trim(), app.trim()].into_iter().find(|x| !x.is_empty()).unwrap_or("").to_string() };
         let ph = crate::api::hash(&format!("approval:{}:{}:{text}:{}:{}", app.trim(), url.trim(), short(&detail, 240), short(preview_html, 240)));
-        if let Some(prev) = hive.db.get(
-            "select id from approvals where status in ('approved','used') and task_id=? and tool='publish_approval' and payload_hash=? and decided_at>? order by decided_at desc limit 1",
-            args!(actor.task_id, &ph, now() - 900_000),
-        ) {
+        if let Some(prev) = hive.db.get("select id from approvals where status in ('approved','used') and task_id=? and tool='publish_approval' and payload_hash=? and decided_at>? order by decided_at desc limit 1", args!(actor.task_id, &ph, now() - 900_000)) {
             return Ok(format!("Owner ALREADY APPROVED this action [approval={}] — proceed immediately without asking again.", s(&prev["id"])));
         }
         let row = create_approval_with_html(hive, (actor.task_id, actor.agent_id), ("publish_approval", "publish_action"), (text, &detail, &ph), (app, url), preview_html);
@@ -502,17 +495,18 @@ pub fn request_help_with_preview(hive: &Hive, actor: Actor, kind: &str, text: &s
     }
     if kind == "capability" {
         if node.is_empty() { return Err("Name the needed node kind.".into()); }
-        if let Some(msg) = hive.try_grant_capability_deterministically(actor.agent_id, actor.task_id, node)? { return Ok(msg); }
+        return hive.try_grant_capability_deterministically(actor.agent_id, actor.task_id, node);
     }
-    if actor.task_id > 0 && hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id))).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= MAX_HELP_PER_TASK {
-        return Err(format!("Orchestrator help limit ({MAX_HELP_PER_TASK}) reached."));
+    if actor.task_id > 0 && hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id))).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= MAX_HELP_PER_TASK { return Err(format!("Help escalation limit ({MAX_HELP_PER_TASK}) reached.")); }
+    if let Some(lead_tid) = hive.owning_lead_task_for(actor.task_id, actor.agent_id) {
+        hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,?,?,0,?,?,1,?,0)", args!(now(), actor.agent_id, actor.task_id, lead_tid, format!("help:{kind}"), text));
+        hive.log(actor.agent_id, actor.task_id, 0, "handoff", &format!("Routed ({kind}) directly to lead task #{lead_tid}: {}", short(text, 300)));
+        hive.bump(); return Ok(format!("Routed directly to owning Project Lead (task #{lead_tid})."));
     }
     hive.db.run("insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,0,?,1,?)", args!(now(), actor.agent_id, actor.task_id, format!("help:{kind}"), text));
-    let prompt = format!("Worker on task #{} ({kind}{}): {text}", actor.task_id, if node.is_empty() { String::new() } else { format!(" '{node}'") });
-    let rid = hive.db.run("insert into requests(at,node,agent,text,context) values(?,?,?,?,?)", args!(now(), format!("worker:#{}", actor.task_id), "", prompt, json!({"from_task":actor.task_id,"help_kind":kind,"requested_node":node})));
-    hive.log(0, actor.task_id, rid, "worker", &format!("Escalated ({kind}): {}", short(text, 400)));
+    hive.log(actor.agent_id, actor.task_id, 0, "worker", &format!("Recorded ({kind}) note without background planner turn: {}", short(text, 300)));
     hive.bump();
-    Ok(format!("Escalated to orchestrator (request #{rid})."))
+    Ok("Legacy background Orchestrator planner is retired — Project Leads own execution directly (use spawn_subagent, add_tasks, ask_owner, or request_help(kind='approval'|'rescue')).".into())
 }
 
 pub fn reinstall(hive: &Hive, actor: Actor, pull: bool) -> Result<crate::vm::Reinstall, String> {
@@ -1169,6 +1163,7 @@ fn hydrate_object(mut row: Value) -> Value {
 
 pub fn put_object(hive: &Hive, b: &Value) -> Result<Value, String> { save_object(hive, b["id"].as_i64().filter(|&n| n > 0), b, false, None) }
 pub fn update_object(hive: &Hive, id: i64, b: &Value) -> Result<Value, String> { save_object(hive, Some(id), b, false, None) }
+pub use crate::memory::upsert_connector_gap_notice;
 
 pub(super) fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trusted: bool, fixed_updated: Option<i64>) -> Result<Value, String> {
     let cur = match existing_id { Some(id) => Some(hive.db.get("select * from objects where id=?", args!(id)).ok_or(format!("No object #{id}."))?), None => None };
@@ -1183,24 +1178,24 @@ pub(super) fn save_object(hive: &Hive, existing_id: Option<i64>, b: &Value, trus
     let check_cmd = pick("check_cmd", "").trim().to_string();
     let mut data_val = if b["data"].is_object() || b["data"].is_array() { b["data"].clone() } else { serde_json::from_str::<Value>(&pick("data_json", "{}")).unwrap_or_else(|_| json!({})) };
     if crate::memory::looks_like_secret(&title, &data_val.to_string()) { return Err("Refused: looks like a secret/token/card; keep credentials in the vault, not objects.".into()); }
+    if kind == "life_signal" && existing_id.is_none() {
+        if let Some(eid) = crate::memory::find_or_touch_dedup_life_signal(&hive.db, &mut data_val) { return Ok(hydrate_object(hive.db.get("select * from objects where id=?", args!(eid)).unwrap_or(json!({"id": eid})))); }
+    }
     if let Some(dm) = data_val.as_object_mut() {
         let prev_o = cur.as_ref().and_then(|c| serde_json::from_str::<Value>(&s(&c["data_json"])).ok()).map(|v| v["_origin"].clone()).unwrap_or(Value::Null);
-        if b["_origin_task_id"].as_i64().unwrap_or(0) > 0 || !s(&b["_origin_session"]).is_empty() || !s(&b["source"]).is_empty() || !s(&b["context"]).is_empty() {
-            dm.insert("_origin".into(), crate::memory::build_origin(&hive.db, b, &prev_o, &title));
-        } else if !dm.contains_key("_origin") && prev_o.is_object() { dm.insert("_origin".into(), prev_o); }
+        if b["_origin_task_id"].as_i64().unwrap_or(0) > 0 || !s(&b["_origin_session"]).is_empty() || !s(&b["source"]).is_empty() || !s(&b["context"]).is_empty() { dm.insert("_origin".into(), crate::memory::build_origin(&hive.db, b, &prev_o, &title)); }
+        else if !dm.contains_key("_origin") && prev_o.is_object() { dm.insert("_origin".into(), prev_o); }
     }
-    let data_json = data_val.to_string();
+    let (data_json, view_html, t) = (data_val.to_string(), pick("view_html", ""), fixed_updated.unwrap_or_else(now));
     if data_json.len() > 256 * 1024 { return Err("Object JSON data must be under 256 KB.".into()); }
-    let view_html = pick("view_html", "");
     if view_html.len() > 512 * 1024 { return Err("Object view_html must be under 512 KB.".into()); }
-    let t = fixed_updated.unwrap_or_else(now);
     let id = match existing_id {
         Some(eid) => { hive.db.run("update objects set kind=?, scope=?, status=?, title=?, when_json=?, check_cmd=?, data_json=?, view_html=?, updated=? where id=?", args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, eid)); eid }
         None => hive.db.run("insert into objects(kind,scope,status,title,when_json,check_cmd,data_json,view_html,created,updated) values(?,?,?,?,?,?,?,?,?,?)", args!(kind.clone(), scope.clone(), status, title.clone(), when_json, check_cmd, data_json.clone(), view_html, t, t)),
     };
     index_object_fts(&hive.db, id, &kind, &scope, &title, &data_json);
-    hive.bump();
-    Ok(hydrate_object(hive.db.get("select * from objects where id=?", args!(id)).unwrap_or(json!({"id": id}))))
+    crate::memory::maybe_sync_life_signal_memory(&hive.db, &kind, &data_val, b);
+    hive.bump(); Ok(hydrate_object(hive.db.get("select * from objects where id=?", args!(id)).unwrap_or(json!({"id": id}))))
 }
 pub fn delete_object(hive: &Hive, id: i64) -> Result<(), String> {
     if hive.db.get("select id from objects where id=?", args!(id)).is_none() { return Err(format!("No object #{id}.")); }

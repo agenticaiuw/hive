@@ -1,6 +1,6 @@
 //! Orchestrator planner loop, context builder, prompt management, and plan application.
 
-use super::{chat_selection_with_models, gates, list, node_online, runner, Hive};
+use super::{chat_selection_with_models, gates, node_online, runner, Hive};
 use crate::{args, db::now, ops::{self, Actor}};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
@@ -43,7 +43,6 @@ impl Hive {
         }
         let _guard = Guard(self);
         let Some(req) = self.db.get("select * from requests where id=?", args!(id)) else { return };
-        let is_monitor = s(&req["node"]).starts_with("monitor:#");
         let input = self.planner_input(&req);
         self.log(0, 0, id, "orchestrator input", &input);
         match self.plan_inner(&req, &input) {
@@ -53,9 +52,9 @@ impl Hive {
                 if !reply.trim().is_empty() { self.log(0, 0, id, "hive", &reply); }
             }
             Err(e) => {
-                self.db.run("update requests set status='failed', reply=? where id=?", args!(format!("Hive couldn't plan this: {e}"), id));
+                self.db.run("update requests set status='failed', reply=? where id=?", args!(format!("Hive couldn't route this: {e}"), id));
                 self.settle_burst(id, false);
-                self.log(0, 0, id, if is_monitor { "monitor" } else { "hive" }, &format!("Couldn't plan this request: {e}"));
+                self.log(0, 0, id, "hive", &format!("Couldn't route this request: {e}"));
             }
         }
     }
@@ -101,34 +100,6 @@ impl Hive {
     pub(crate) fn planner_input(&self, req: &Value) -> String {
         let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
         let rn = s(&req["node"]);
-        if let Some(mon_tid) = rn.strip_prefix("monitor:#").and_then(|x| x.parse::<i64>().ok()).or_else(|| rn.starts_with("monitor:#").then(|| ctx["monitor_task"].as_i64()).flatten()) {
-            let t_now = now();
-            let row = self.db.get("select t.id,t.title,t.status,t.nodes,t.project,t.agent_id,t.progress,t.why,t.need,t.at,t.updated,coalesce(r.context,'{}') as rctx from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(mon_tid));
-            let (proj, folder, tnodes) = row.as_ref().map(|r| {
-                let rc: Value = serde_json::from_str(&s(&r["rctx"])).unwrap_or(json!({}));
-                (s(&r["project"]), s(&rc["folder"]), list(&r["nodes"]))
-            }).unwrap_or_default();
-            let matching = ops::rules_for(self, &tnodes, "", "", &folder, &proj);
-            let (fmt, _) = hive_protocol::rules::select_context_rules(&matching, "session_start", &folder, &s(&req["text"]), true, 2400);
-            let mut t = if fmt.is_empty() { String::new() } else { format!("Active rules for #{mon_tid}:\n{fmt}\n\n") };
-            if let Some(r) = &row {
-                let (age_m, idle_m) = ((t_now - r["at"].as_i64().unwrap_or(t_now)).max(0) / 60_000, (t_now - r["updated"].as_i64().unwrap_or(t_now)).max(0) / 60_000);
-                t += &format!("Target task #{mon_tid} [{} | {age_m}m, idle {idle_m}m] {} (nodes {}, project {}, worker {})\n", s(&r["status"]), s(&r["title"]), s(&r["nodes"]), proj, r["agent_id"].as_i64().unwrap_or(0));
-                for (lbl, val) in [("Progress", s(&r["progress"])), ("Why", s(&r["why"])), ("Needs", s(&r["need"]))] { if !val.trim().is_empty() { t += &format!("{lbl}: {}\n", short(val.trim(), 200)); } }
-            }
-            if let Some(arr) = self.locks().as_array().filter(|a| !a.is_empty()) {
-                t += &format!("Active locks: {}\n", arr.iter().map(|l| format!("{} (agent {})", s(&l["lock"]), l["agent"])).collect::<Vec<_>>().join(", "));
-            }
-            let logs = self.db.all("select who, substr(text,1,240) as text from log where task_id=? and who not in ('orchestrator input','session input','model input') order by id desc limit 20", args!(mon_tid));
-            if !logs.is_empty() {
-                t += "\nLast task logs (oldest to newest):\n";
-                for l in logs.iter().rev() { t += &format!("- [{}] {}\n", s(&l["who"]), short(ops::summary_text(&s(&l["text"])), 220)); }
-            }
-            t += &format!("\nMonitor request #{} ({rn}):\n{}\n", req["id"], s(&req["text"]));
-            let raw = s(&req["context"]);
-            if !raw.is_empty() && raw != "null" && raw != "{}" { t += &format!("Context: {raw}\n"); }
-            return t;
-        }
         let rns = if rn.is_empty() { vec![] } else { vec![rn.clone()] };
         let total = self.db.get("select count(*) as n from rules where active=1 and (code is null or code='')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0) as usize;
         let site_ctx = crate::db::memory::normalize_host(&if !s(&ctx["site"]).is_empty() { s(&ctx["site"]) } else { s(&ctx["url"]) });
@@ -285,8 +256,8 @@ impl Hive {
                 input,
                 mcp_url: mcp_url.as_deref(),
                 selection: (&selection.0, &selection.1),
-                timeout_secs: 900,
-                read_only: false,
+                timeout_secs: 180,
+                read_only: true,
             },
         );
         self.mcp.lock().unwrap().remove(&tok);
@@ -321,44 +292,37 @@ impl Hive {
                 self.log(0, 0, id, "hive", &format!("Couldn't save rule: {e}"));
             }
         }
-        let messaged: HashSet<i64> =
-            plan["messages"].as_array().into_iter().flatten().filter_map(|m| m["task"].as_i64()).collect();
-        let mut granted = Vec::new();
-        for g in plan["grant"].as_array().into_iter().flatten() {
-            let tid = g["task"].as_i64().unwrap_or(0);
-            if ops::grant_nodes(self, Actor::orchestrator(), tid, &list(&g["nodes"])).is_ok() && tid > 0 {
-                granted.push(tid);
-            }
-        }
+        let req_ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or_else(|_| json!({}));
         for t in plan["tasks"].as_array().into_iter().flatten() {
-            self.add_task(id, t);
-        }
-        for t in plan["start"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
-            self.start_now(t).ok();
-        }
-        for t in plan["drop"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
-            self.drop_task(t);
+            let proj = s(&t["project"]).trim().to_string();
+            let prompt = { let q = s(&t["quote"]); if !q.trim().is_empty() { q } else { s(&t["title"]) } };
+            if super::project_lead::is_named_project(&proj) {
+                if let Some((lead_aid, lead_tid)) = super::project_lead::resolve_project_lead(self, &proj) {
+                    let target_tid = self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(lead_aid))
+                        .and_then(|r| r["tid"].as_i64()).filter(|&n| n > 0).unwrap_or(lead_tid);
+                    if target_tid > 0 && self.message_task(target_tid, id, prompt.trim(), "owner").is_ok() {
+                        continue;
+                    }
+                }
+            }
+            let mut body = json!({
+                "title": s(&t["title"]),
+                "prompt": prompt,
+                "project": proj,
+                "folder": s(&req_ctx["folder"]),
+                "provider": s(&t["provider"]),
+                "model": s(&t["model"]),
+                "effort": s(&t["effort"]),
+            });
+            if t["nodes"].is_array() { body["nodes"] = t["nodes"].clone(); }
+            if let Err(e) = self.start_direct_session(&body) {
+                self.log(0, 0, id, "hive", &format!("Couldn't route direct session: {e}"));
+            }
         }
         for m in plan["messages"].as_array().into_iter().flatten() {
             let tid = m["task"].as_i64().unwrap_or(0);
             if let Err(e) = self.message_task(tid, id, &s(&m["text"]), "orchestrator") {
                 self.log(0, tid, id, "hive", &format!("Couldn't pass the message to task #{tid}: {e}"));
-            }
-        }
-        for tid in granted {
-            if !messaged.contains(&tid)
-                && self
-                    .db
-                    .get("select agent_id from tasks where id=? and agent_id is not null", args!(tid))
-                    .is_some()
-            {
-                self.message_task(
-                    tid,
-                    id,
-                    "Additional device nodes were granted to your task; your updated tools are now active.",
-                    "hive",
-                )
-                .ok();
             }
         }
         self.bump();
@@ -441,17 +405,14 @@ pub(crate) fn plan_schema(kinds: &[String]) -> Value {
     let arr = |item: Value| json!({"type":"array","items":item});
     let ns = arr(json!({"type":"string","enum":kinds}));
     obj(
-        &["reply", "tasks", "messages", "grant", "rules", "projects", "start", "drop"],
+        &["reply", "tasks", "messages", "rules", "projects"],
         json!({
             "reply": st,
-            "tasks": arr(obj(&["title","quote","nodes","project","provider","model","effort","depends_on","continue_worker","every"],
-                json!({"title":st,"quote":st,"project":st,"provider":st,"model":st,"effort":st,"nodes":ns,"depends_on":int,"continue_worker":int,"every":int}))),
+            "tasks": arr(obj(&["title","quote","nodes","project","provider","model","effort"],
+                json!({"title":st,"quote":st,"project":st,"provider":st,"model":st,"effort":st,"nodes":ns}))),
             "messages": arr(obj(&["task","text"], json!({"task":int,"text":st}))),
-            "grant": arr(obj(&["task","nodes"], json!({"task":int,"nodes":ns}))),
             "rules": arr(obj(&["text","quote","scope"], json!({"text":st,"quote":st,"scope":st}))),
             "projects": arr(obj(&["slug","title","summary"], json!({"slug":st,"title":st,"summary":st}))),
-            "start": arr(int.clone()),
-            "drop": arr(int),
         }),
     )
 }

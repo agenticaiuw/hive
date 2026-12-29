@@ -743,8 +743,6 @@ fn active_orchestrator_supervision_telemetry_and_provider_strictness() {
     assert!(hive.run_orchestrator_tool("lock", &json!({"files":["cloud/server/hive.rs"]})).0);
     assert!(hive.run_orchestrator_tool("manage_worker", &json!({"action":"drop","task":tid})).0);
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]), "dropped");
-    assert!(hive.maybe_schedule_monitor(tid, "stall", "check"));
-    assert!(!hive.maybe_schedule_monitor(tid, "stall", "dup"));
     assert!(hive.resolve_engine("bogus").is_err());
 }
 
@@ -841,10 +839,9 @@ fn a_burst_to_one_chat_takes_one_turn_and_nothing_is_dropped() {
     hive.db.run("update requests set status='planned' where id=?", args!(one));
     assert_eq!(hive.start_turn(), Some(other));
     hive.db.run("update requests set status='planned' where id=?", args!(other));
-    // Worker and monitor requests are never bundled.
-    assert_eq!(hive.start_turn(), Some(help));
+    // Legacy worker:# and monitor:# background requests are retired and never picked up by start_turn.
+    assert_eq!(hive.start_turn(), None);
     let (three, four) = (add("third ask", "{}"), add("fourth ask", "{}"));
-    hive.db.run("update requests set status='planned' where id=?", args!(help));
     assert_eq!(hive.start_turn(), Some(four));
     hive.settle_burst(four, true);
     let closed = hive.db.get("select status,reply from requests where id=?", args!(three)).unwrap();
@@ -866,10 +863,11 @@ fn orchestrator_queue_prioritizes_owner_and_agy_mcp_uses_server_url() {
         args!(now()),
     );
     assert!(!hive.is_planning());
-    assert_eq!(hive.next_request_to_plan(), Some(m));
+    // Legacy monitor:# and worker:# background turns are retired; only genuine Layer-1 owner requests queue.
+    assert_eq!(hive.next_request_to_plan(), None);
     let p_in = hive.planner_input(&json!({"id": ext + 1, "node": "mac", "text": "real", "context": "{}"}));
     assert!(!p_in.contains("bare prompt"));
-    let w =
+    let _w =
         hive.db.run("insert into requests(at,node,text,status) values(?,'worker:#1','help','new')", args!(now()));
     assert!(!hive.is_planning());
     assert!(hive.planning_folders().is_empty());
@@ -882,10 +880,8 @@ fn orchestrator_queue_prioritizes_owner_and_agy_mcp_uses_server_url() {
     assert_eq!(hive.next_request_to_plan(), Some(o));
     hive.db.run("update requests set status='planned' where id=?", args!(o));
     assert!(!hive.is_planning());
-    assert_eq!(hive.next_request_to_plan(), Some(w));
-    hive.db.run("update requests set status='planned' where id=?", args!(w));
-    assert!(!hive.is_planning());
-    assert_eq!(hive.next_request_to_plan(), Some(m));
+    assert_eq!(hive.next_request_to_plan(), None);
+    let _ = m;
 
     let tmp = std::env::temp_dir().join(format!("hive-agy-mcp-{}", std::process::id()));
     let fake_home = tmp.join("home");

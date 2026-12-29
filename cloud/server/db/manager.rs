@@ -86,9 +86,9 @@ fn always_on_agents_inner(hive: &Hive, summary_only: bool) -> Value {
         e
     }).collect();
     let cm_sum = { let t = format_pass_summary(&ms["last_summary"]); if t.is_empty() { "Consolidates knowledge, reconciles rules, and runs offline sleep-time log reflection".into() } else { t } };
-    let orch_last = hive.db.get("select at, who, text from log where agent_id=0 and who in ('monitor','worker','orchestrator','hive','handoff') order by id desc limit 1", &[]);
+    let orch_last = hive.db.get("select at, who, text from log where agent_id=0 and who in ('hive','handoff') order by id desc limit 1", &[]);
     let orch_at = orch_last.as_ref().and_then(|r| r["at"].as_i64()).unwrap_or(0);
-    let (orch_active, orch_sum) = (orch_at > 0 && now().saturating_sub(orch_at) < 20_000, orch_last.as_ref().map(|r| short(&s(&r["text"]), 100)).unwrap_or_else(|| "Routes ambient requests and monitors running workers".into()));
+    let (orch_active, orch_sum) = (orch_at > 0 && now().saturating_sub(orch_at) < 20_000, orch_last.as_ref().map(|r| short(&s(&r["text"]), 100)).unwrap_or_else(|| "Routes direct requests to Project Leads and answers cross-project Q&A".into()));
     let open_dec = if summary_only { cnt("select count(*) as n from objects where kind='manager_decision' and status='open'") as usize } else { open_decisions(hive, "").len() };
     let mut last_sum = ms["last_summary"].clone();
     if summary_only { if let Some(m) = last_sum.as_object_mut() { m.remove("changes"); } }

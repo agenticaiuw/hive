@@ -65,22 +65,6 @@ fn conditional_prompt_composer_and_always_on_roi_guards() {
     let (win, mac, vm) = (hive.prompt_for("worker", &["windows".into()]), hive.prompt_for("worker", &["mac".into()]), hive.prompt_for("worker", &["vm".into()]));
     assert!(win.contains("windows_shell") && win.contains("windows_input") && ["mac_shell", "mac_input", "macOS", "Touch ID", "mac_take_over"].iter().all(|t| !win.contains(t)) && mac.contains("mac_shell") && mac.contains("list_apps") && !mac.contains("windows_shell") && ["mac_shell", "windows_shell", "phone_*", "browser_*", "list_apps"].iter().all(|t| !vm.contains(t)));
     assert!(!hive.prompt_for("orchestrator", &["vm".into()]).contains("life_coach(") && planner::WORKER.len() < 4500 && planner::PLANNER.len() < 3000 && STALL_MS == 25 * 60_000);
-    let (t_wrk, ext_a) = (hive.add_task(0, &json!({"title":"Long build","project":"demo","nodes":["vm"]})), hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','claude:s1','working',1,1)", &[]));
-    let t_ext = hive.add_task(0, &json!({"title":"Ext session","mode":"external","agent":"claude:s1"})); hive.db.run("update tasks set agent_id=? where id=?", args!(ext_a, t_ext));
-    let (mnode, mark_done) = (format!("monitor:#{t_wrk}"), |n: &str| { hive.db.run("update requests set status='planned' where node=?", args!(n)); });
-    assert!(hive.maybe_schedule_monitor(t_wrk, "stall", "s1") && !hive.maybe_schedule_monitor(t_wrk, "stall", "dup"));
-    mark_done(&mnode); hive.db.run("update tasks set updated=? where id=?", args!(now() + 5000, t_wrk)); assert!(!hive.maybe_schedule_monitor(t_wrk, "stall", "within 25m"));
-    hive.monitors.lock().unwrap().get_mut(&t_wrk).unwrap().0 = now() - STALL_MS - 1000; assert!(hive.maybe_schedule_monitor(t_wrk, "stall", "s2"));
-    mark_done(&mnode); hive.db.run("update tasks set updated=? where id=?", args!(now() + 9000, t_wrk)); hive.monitors.lock().unwrap().get_mut(&t_wrk).unwrap().0 = now() - STALL_MS - 1000;
-    assert!(!hive.maybe_schedule_monitor(t_wrk, "stall", "cap2") && !hive.maybe_schedule_monitor(t_ext, "needs", "ext") && hive.maybe_schedule_monitor(t_wrk, "needs", "Needs API token"));
-    mark_done(&mnode); assert!(!hive.maybe_schedule_monitor(t_wrk, "needs", "Needs API token") && !hive.maybe_schedule_monitor(t_wrk, "needs", "Other within 60m"));
-    hive.db.run("update requests set at=? where node=?", args!(now() - 65 * 60_000, &mnode));
-    assert!(!hive.maybe_schedule_monitor(t_wrk, "needs", "Needs API token") && hive.maybe_schedule_monitor(t_wrk, "needs", "New blocker after 60m"));
-    hive.db.run("insert into projects(slug,title,summary,status,updated) values('other-proj','Other','Unrelated secret summary','active',1)", &[]);
-    hive.db.run("insert into requests(at,node,agent,text,reply,status) values(1,'mac','','Unrelated owner chat','Unrelated reply','planned')", &[]);
-    for i in 0..25 { hive.log(1, t_wrk, 0, "progress", &format!("step-{i}")); }
-    let mon_in = hive.planner_input(&json!({"id":999,"node":&mnode,"text":"Check task","context":"{}"}));
-    assert!(mon_in.contains("Long build") && mon_in.contains("step-24") && !mon_in.contains("step-0\n") && !mon_in.contains("Unrelated secret summary") && !mon_in.contains("Unrelated owner chat"));
     hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('m1','mac','Mac','','[]',?,'1')", args!(now()));
     crate::db::manager::save_index_life_config(&hive, &json!({"enabled":true,"effort":"xhigh","model":"heavy-xhigh","cooldown_mins":360,"last_run_at":now() - 400 * 60_000})).unwrap();
     let _ = crate::ops::put_object(&hive, &json!({"kind":"calendar_sync","scope":"apple","title":"Cal","data":{}})); assert!(hive.maybe_run_continuous_index().is_none());
@@ -1482,24 +1466,6 @@ fn mac_background_window_guard_blocks_popups_and_allows_safe_or_takeover() {
     assert!(hive.holds_mac_takeover_lock(aid) && !hive.holds_mac_takeover_lock(aid + 1));
     assert!(hive.check_mac_background_window_guard("mac_shell", &json!({"command": "open -a Safari"}), aid).is_none());
     assert!(hive.check_mac_background_window_guard("mac_shell", &json!({"command": "open -a Safari"}), aid + 1).is_some());
-}
-
-#[test]
-fn mac_background_window_guard_blocks_popups_and_allows_safe_or_takeover() {
-    let hive = make_test_hive();
-    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('mac-g','mac','Mac','',?,?,'1')", args!(json!([{"name":"mac_shell","inputSchema":{"type":"object","properties":{}}},{"name":"mac_apple","inputSchema":{"type":"object","properties":{}}}]).to_string(), now()));
-    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','w','working',1,1)", &[]);
-    let tid = hive.add_task(0, &json!({"title":"T","quote":"q","nodes":["mac"],"status":"working"}));
-    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
-    let repro = "cat << 'EOF' > /tmp/wk_repro2.swift\nimport AppKit\nimport WebKit\nlet app = NSApplication.shared\nlet win = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 640, height: 480), styleMask: [.titled], backing: .buffered, defer: false)\nwin.orderBack(nil)\napp.run()\nEOF\nswiftc /tmp/wk_repro2.swift -o /tmp/wk_repro2 && /tmp/wk_repro2";
-    for bad in [repro, "swift -e 'import AppKit; let w = NSWindow(); w.makeKeyAndOrderFront(nil); NSApplication.shared.run()'", "osascript -e 'tell application \"Safari\" to activate'", "open -a Safari", "npx playwright test --headed"] {
-        let err = hive.tool_inner("mac_shell", &json!({"command": bad, "timeout": 10}), aid, tid).unwrap_err();
-        assert!(err.starts_with("Blocked background macOS window launch") && Hive::is_policy_gate_error(&err));
-    }
-    assert!(hive.tool_inner("mac_apple", &json!({"action":"osascript","script":"tell application \"Safari\" to activate"}), aid, tid).unwrap_err().starts_with("Blocked background macOS window launch") && hive.db.get("select id from calls where node='mac-g'", &[]).is_none());
-    for safe in ["swiftc -parse-as-library -typecheck automation/desktop/mac/*.swift", "bash automation/desktop/chat.test.sh", "osascript -e 'tell application \"Mail\" to get sender of every message of inbox'", "rg \"NSWindow\" automation/desktop/mac/"] { assert!(hive.check_mac_background_window_guard("mac_shell", &json!({"command": safe}), aid).is_none()); }
-    hive.locks.lock().unwrap().insert("mac-g input".into(), (aid, now()));
-    assert!(hive.check_mac_background_window_guard("mac_apple", &json!({"action":"list_reminders"}), aid).is_none() && hive.holds_mac_takeover_lock(aid) && !hive.holds_mac_takeover_lock(aid + 1) && hive.check_mac_background_window_guard("mac_shell", &json!({"command": "open -a Safari"}), aid).is_none() && hive.check_mac_background_window_guard("mac_shell", &json!({"command": "open -a Safari"}), aid + 1).is_some());
 }
 
 #[path = "tests_recovery_hygiene.rs"]

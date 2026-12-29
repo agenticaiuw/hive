@@ -106,7 +106,7 @@ impl Hive {
 
     pub fn run(self: &Arc<Self>) {
         self.db.run(
-            "update requests set status='dropped', reply='Skipped stale check-in from before restart.' where status in ('new','planning') and node like 'monitor:#%'",
+            "update requests set status='dropped', reply='Retired legacy Orchestrator background turn.' where status in ('new','planning') and (node like 'monitor:#%' or node like 'worker:#%')",
             &[],
         );
         self.db.run(
@@ -448,7 +448,7 @@ impl Hive {
     pub(crate) fn next_request_to_plan(&self) -> Option<i64> {
         self.db
             .get(
-                "select id from requests where status='new' and coalesce(agent,'')='' order by case when node like 'monitor:#%' then 2 when node like 'worker:#%' then 1 else 0 end, id limit 1",
+                "select id from requests where status='new' and coalesce(agent,'')='' and node not like 'monitor:#%' and node not like 'worker:#%' order by id limit 1",
                 &[],
             )
             .and_then(|r| r["id"].as_i64())
@@ -908,9 +908,7 @@ impl Hive {
             if self.running.lock().unwrap().contains_key(&aid) {
                 if t_now - last_act >= STALL_MS {
                     let (title, mins) = (s(&t["title"]), ((t_now - last_act).max(0) / 60_000).max(1));
-                    if !self.notify_parent_subagent_stall(id, aid, mins, &title) {
-                        self.maybe_schedule_monitor(id, "stall", &format!("Watchdog: task #{id} ({title}) silent for ~{mins}m. Inspect live logs via inspect(kind=\"task\", id={id}), steer/unblock with manage_worker, or update the owner."));
-                    }
+                    if !self.notify_parent_subagent_stall(id, aid, mins, &title) { self.note_stalled_worker_without_planner(id, aid, mins, &title, t_now); }
                 }
                 continue;
             }
@@ -1245,6 +1243,7 @@ impl Hive {
             if b["personal_audit"]["allow_screen"].as_bool() == Some(true) { p["allow_screen"] = json!(true); }
             if let Some(f) = b["personal_audit"]["focus"].as_str() { p["focus"] = json!(f); }
             if let Some(ms) = b["personal_audit"]["since_ms"].as_i64().filter(|&x| x > 0) { p["since_ms"] = json!(ms); }
+            if b["personal_audit"]["known_gaps"].is_array() { p["known_gaps"] = b["personal_audit"]["known_gaps"].clone(); }
             p["mode"] = json!(mode);
             Some(p)
         } else if b["personal_audit"].as_bool() == Some(true) {
@@ -1433,7 +1432,7 @@ impl Hive {
         let started = self.start_direct_session(&json!({
             "title": "Index My Life (Incremental Sync)", "node": "continuous",
             "provider": prov, "model": sync_model, "effort": sync_effort,
-            "personal_audit": {"mode": "sync", "since_ms": last, "exclude": cfg["exclude"], "focus": focus}
+            "personal_audit": {"mode": "sync", "since_ms": last, "exclude": cfg["exclude"], "focus": focus, "known_gaps": self.surfaced_connector_gaps()}
         })).ok()?;
         for g in &gaps { self.db.run("update objects set status='done', updated=? where id=?", args!(ts, g["id"].clone())); }
         started["id"].as_i64()

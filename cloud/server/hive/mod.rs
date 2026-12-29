@@ -716,31 +716,10 @@ impl Hive {
         if max_runs_24h <= 0 { return false; }
         let since = now().saturating_sub(86_400_000);
         let n = match kind {
-            "monitor" => self.db.get("select count(*) as n from requests where node like 'monitor:#%' and at>=?", args!(since)),
             "continuous" => self.db.get("select count(*) as n from requests where node='continuous' and at>=?", args!(since)),
             other => self.db.get("select count(*) as n from log where who=? and at>=?", args!(other, since)),
         }.and_then(|r| r["n"].as_i64()).unwrap_or(0);
         n < max_runs_24h
-    }
-
-    pub(crate) fn maybe_schedule_monitor(&self, task: i64, reason: &str, prompt: &str) -> bool {
-        if task <= 0 || !self.bg_budget_ok("monitor", 24) || self.db.get("select coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as role, coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer),0) as pid from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(task)).is_some_and(|r| r["pid"].as_i64().unwrap_or(0) > 0 || s(&r["role"]) == "subagent" || s(&r["mode"]) == "subagent") { return false; }
-        let node = format!("monitor:#{task}");
-        if self.db.get("select 1 from requests where node=? and status in ('new','planning')", args!(node.clone())).is_some() { return false; }
-        let (t_now, rhash) = (now(), Self::norm_hash(prompt));
-        if reason == "stall" {
-            let mut m = self.monitors.lock().unwrap();
-            let e = m.entry(task).or_insert((0, 0));
-            if e.1 >= MAX_STALL_CHECKS || (e.0 > 0 && t_now - e.0 < STALL_MS) { return false; }
-            *e = (t_now, e.1 + 1);
-        } else if reason == "needs" {
-            let ext = self.db.get("select t.mode, coalesce(a.role,'') as role, coalesce(a.kind,'') as kind from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task))
-                .is_some_and(|r| s(&r["mode"]) == "external" || s(&r["role"]) == "external" || s(&r["kind"]) == "claude");
-            if ext || self.db.get("select 1 from requests where node=?1 and json_extract(context,'$.reason')='needs' and (at>=?2 or (json_extract(context,'$.reason_hash')=?3 and at>=?4)) limit 1", args!(node.clone(), t_now - 3_600_000, rhash.clone(), t_now - 86_400_000)).is_some() { return false; }
-        }
-        let rid = self.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(t_now, node, prompt, json!({"monitor_task":task,"reason":reason,"reason_hash":rhash}).to_string()));
-        self.log(0, task, rid, "monitor", &format!("Orchestrator check-in ({reason}) scheduled for task #{task}."));
-        true
     }
 
     pub fn project_dir(&self, slug: &str) -> Result<PathBuf, String> {
