@@ -664,9 +664,10 @@ pub fn is_needs_error_row(row: &Value) -> bool {
 pub fn infer_needs_kind(raw_kind: &str, needs_is_error: bool, why: &str, need: &str, is_subagent: bool) -> &'static str {
     let rk = raw_kind.trim().to_ascii_lowercase();
     if needs_is_error || rk == "error" { return "error"; }
-    if rk == "harness" { return "harness"; }
     let why_l = why.trim().to_ascii_lowercase();
     let need_l = need.trim().to_ascii_lowercase();
+    if why_l.starts_with("hive couldn't run worker:") { return "error"; }
+    if rk == "harness" { return "harness"; }
     let is_harness = why_l.starts_with("paused because ")
         || why_l.contains("anti-bloat guard")
         || why_l.contains("verification failed")
@@ -675,12 +676,15 @@ pub fn infer_needs_kind(raw_kind: &str, needs_is_error: bool, why: &str, need: &
         || why_l.contains("verifier")
         || need_l.contains("verifier")
         || why_l.contains("usage limit")
-        || need_l.contains("usage limit");
+        || need_l.contains("usage limit")
+        || need_l.contains("prerequisite was dropped without completing")
+        || (why_l.starts_with("prerequisite ") && why_l.contains("was dropped"));
     if is_harness { return "harness"; }
     // Child subagents report strictly to their parent lead agent — never directly to the human owner.
     // Live floating approvals/rescues override explicitly via ops::has_pending_approval.
     if is_subagent { return "parent"; }
     if rk == "parent" { return "parent"; }
+    if rk == "blocked" || (why_l.is_empty() && need_l.is_empty()) { return "harness"; }
     "owner"
 }
 

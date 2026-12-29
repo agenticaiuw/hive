@@ -984,8 +984,10 @@ impl Hive {
         if is_sub {
             ops::resolve_open_clarifications(self, tid, agent, "routed_to_parent");
             self.notify_parent_subagent_paused(tid, "parent", why.trim(), need.trim());
-        } else {
+        } else if pause_kind == "owner" {
             ops::save_clarification_with_fields(self, tid, why.trim(), need.trim(), &json!(opts), &json!(fields));
+        } else {
+            ops::resolve_open_clarifications(self, tid, agent, "non_owner_pause");
         }
         Ok(json!({"id": tid, "status": "needs", "needs_kind": pause_kind}))
     }
@@ -1142,6 +1144,7 @@ impl Hive {
         self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id));
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{old_id}")));
         active_fps.retain(|(id, _, _)| *id != old_id);
+        self.rewire_replaced_dependents(old_id, new_tid, ts);
     }
 
     pub(crate) fn run_subagent_verify_cmd(&self, agent: i64, task: i64, ctx: &Value, cwd: &std::path::Path, remote_external_folder: bool, ctx_folder: &str) -> Result<(), (&'static str, String)> {

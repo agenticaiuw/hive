@@ -40,12 +40,12 @@ fn dropped_prereq_never_auto_runs_downstream_and_retired_lead_never_wakes() {
     let repoint_t = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,at,updated) values(0,'demo-proj','Send v2','q','waiting_on',?,'checklist',?,?,?)", &[json!(active_aid), json!(sup_dep), json!(ts), json!(ts)]);
     let done_dep = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'demo-proj','Completed dep','q','done',?,'checklist','Finished',?,?,?)", &[json!(retired_aid), json!(ts), json!(ts), json!(ts)]);
     let retired_wait = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,progress,at,updated) values(0,'demo-proj','Legacy task','q','waiting_on',?,'checklist',?,'Waiting',?,?)", &[json!(retired_aid), json!(done_dep), json!(ts), json!(ts)]);
-    let w0 = hive.db.get("select count(*) as n from log where who in ('scheduler','hive-dependency')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let w0 = hive.db.get("select count(*) as n from log where agent_id=? and who in ('scheduler','hive-dependency','model input')", &[json!(retired_aid)]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
     hive.tick(); hive.tick();
-    let w1 = hive.db.get("select count(*) as n from log where who in ('scheduler','hive-dependency')", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-    let sr = hive.db.get("select status, needs_kind, need, depends_on from tasks where id=?", &[json!(send_t)]).unwrap();
-    assert_eq!((s(&sr["status"]).as_str(), s(&sr["needs_kind"]).as_str(), sr["depends_on"].as_i64()), ("needs", "owner", Some(draft_t)));
-    assert!(s(&sr["need"]).contains("Prerequisite was dropped without completing — confirm whether to drop or run anyway"));
+    let w1 = hive.db.get("select count(*) as n from log where agent_id=? and who in ('scheduler','hive-dependency','model input')", &[json!(retired_aid)]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let sr = hive.db.get("select status, needs_kind, coalesce(need,'') as need, progress, depends_on from tasks where id=?", &[json!(send_t)]).unwrap();
+    assert_eq!((s(&sr["status"]).as_str(), s(&sr["needs_kind"]).as_str(), s(&sr["need"]).as_str(), sr["depends_on"].as_i64()), ("open", "", "", Some(0)));
+    assert!(s(&sr["progress"]).contains("Unblocked after dropped prerequisite"));
     let rr = hive.db.get("select status, depends_on from tasks where id=?", &[json!(repoint_t)]).unwrap();
     assert_eq!((st_of(cascade_t).as_str(), s(&rr["status"]).as_str(), rr["depends_on"].as_i64(), st_of(retired_wait).as_str(), w0), ("dropped", "waiting_on", Some(repl_t), "waiting_on", w1));
     std::fs::remove_dir_all(dir).ok();

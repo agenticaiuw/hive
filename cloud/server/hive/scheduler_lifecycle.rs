@@ -267,7 +267,7 @@ impl Hive {
         Ok(())
     }
 
-    fn halt_task_locked(self: &Arc<Self>, task_id: i64, drop_it: bool, unblock_ids: &mut Vec<i64>) -> Result<(), String> {
+    fn halt_task_locked(self: &Arc<Self>, task_id: i64, drop_it: bool, unblock_ids: &mut Vec<i64>, dropped_ids: &mut Vec<i64>) -> Result<(), String> {
         let task = self.db.get("select status, agent_id, request_id from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
         let st = s(&task["status"]);
         let aid_row = task["agent_id"].as_i64().unwrap_or(0);
@@ -294,12 +294,14 @@ impl Hive {
         }
         self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task_id));
         if drop_it && !preserve_done {
+            if !dropped_ids.contains(&task_id) { dropped_ids.push(task_id); }
             self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{task_id}")));
             let sib_ids: Vec<i64> = if aid_row > 0 { self.db.all("select id from tasks where id!=? and agent_id=? and status!='dropped'", args!(task_id, aid_row)) }
                 else if req_row > 0 { self.db.all("select id from tasks where id!=? and request_id=? and status!='dropped'", args!(task_id, req_row)) }
                 else { vec![] }.into_iter().filter_map(|r| r["id"].as_i64()).collect();
             for sid in sib_ids {
                 self.db.run("update tasks set status='dropped', updated=? where id=?", args!(ts, sid));
+                if !dropped_ids.contains(&sid) { dropped_ids.push(sid); }
                 self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{sid}")));
                 self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, sid));
                 ops::resolve_open_clarifications(self, sid, aid_row, "task_dropped");
@@ -308,7 +310,7 @@ impl Hive {
             ops::resolve_open_clarifications(self, task_id, aid_row, "task_dropped");
         }
         self.close_agent_tabs(task_id, if drop_it { "drop_task" } else { "pause_task" });
-        for cid in self.db.all(child_sql, args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) { let _ = self.halt_task_locked(cid, drop_it, unblock_ids); }
+        for cid in self.db.all(child_sql, args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) { let _ = self.halt_task_locked(cid, drop_it, unblock_ids, dropped_ids); }
         for &aid in &aids {
             self.kill_running(aid);
             self.bump_runner_epoch(aid);
@@ -334,7 +336,7 @@ impl Hive {
     pub fn pause_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
         let pid = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id)).and_then(|r| r["pid"].as_i64()).unwrap_or(0);
         let mut to_unblock = Vec::new();
-        let res = { let _lock = self.assignments.lock().unwrap(); self.halt_task_locked(task_id, false, &mut to_unblock) };
+        let res = { let _lock = self.assignments.lock().unwrap(); self.halt_task_locked(task_id, false, &mut to_unblock, &mut Vec::new()) };
         for uid in to_unblock { self.unblock_dependents(uid); }
         if res.is_ok() && pid > 0 && pid != task_id { self.drain_ready_subagent_slots(pid); }
         res
@@ -462,8 +464,10 @@ impl Hive {
     pub fn drop_task(self: &Arc<Self>, task_id: i64) {
         let pid = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id)).and_then(|r| r["pid"].as_i64()).unwrap_or(0);
         let mut to_unblock = Vec::new();
-        { let _lock = self.assignments.lock().unwrap(); let _ = self.halt_task_locked(task_id, true, &mut to_unblock); }
+        let mut dropped_ids = Vec::new();
+        { let _lock = self.assignments.lock().unwrap(); let _ = self.halt_task_locked(task_id, true, &mut to_unblock, &mut dropped_ids); }
         for uid in to_unblock { self.unblock_dependents(uid); }
+        if !dropped_ids.is_empty() { self.reconcile_dependents_of_dropped(&dropped_ids); }
         if pid > 0 && pid != task_id { self.drain_ready_subagent_slots(pid); }
     }
 
@@ -731,7 +735,7 @@ impl Hive {
                 let dep_done_at = deps.iter().filter_map(|&d| self.db.get("select coalesce(completed_at,0) as at from tasks where id=? and status='done'", args!(d)).and_then(|r| r["at"].as_i64())).max().unwrap_or(0);
                 let change_at = t["updated"].as_i64().unwrap_or(0).max(dep_done_at).max(agent_change_at);
                 let tag = format!("#{tid} (");
-                let last_task_wake = self.db.get("select coalesce(max(at),0) as at from log where who='hive-dependency' and (task_id=?1 or (agent_id=?2 and instr(text,?3)>0))", args!(tid, aid, tag)).and_then(|r| r["at"].as_i64()).unwrap_or(0);
+                let last_task_wake = self.db.get("select coalesce(max(at),0) as at from log where who in ('hive-dependency','scheduler') and (task_id=?1 or (agent_id=?2 and instr(text,?3)>0))", args!(tid, aid, tag)).and_then(|r| r["at"].as_i64()).unwrap_or(0);
                 if last_task_wake > 0 && change_at <= last_task_wake { continue; }
                 to_wake.push((tid, short(s(&t["title"]).trim(), 80)));
             }
@@ -947,7 +951,7 @@ impl Hive {
         Ok(format!("Granted '{req}' capability to task #{task_id}. {}", if online { "Your updated tools are now active." } else { "Granted, though no matching device is currently online." }))
     }
 
-    pub(super) fn notify_parent_subagent_paused(self: &Arc<Self>, task: i64, kind: &str, why: &str, need: &str) {
+    pub(crate) fn notify_parent_subagent_paused(self: &Arc<Self>, task: i64, kind: &str, why: &str, need: &str) {
         self.demote_assigned_target_tasks(task, now());
         let Some(row) = self.db.get(
             "select t.title, coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer), 0) as pid from tasks t left join requests r on r.id=t.request_id where t.id=?",
@@ -1180,9 +1184,10 @@ impl Hive {
                 let (why, need) = (s(&e["why"]), s(&e["need"]));
                 let is_sub = self.is_subagent_task(agent, task);
                 let explicit_owner = has_apr || (!is_sub && (s(&e["status"]) == "waiting_for_owner" || e["human_required"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty()) || e["fields"].as_array().is_some_and(|a| !a.is_empty())));
+                let raw_nk = { let r = s(&e["needs_kind"]); if r.trim().is_empty() && s(&e["status"]) == "blocked" { "blocked".into() } else { r } };
                 let needs_kind = if e["is_error"] == true { "error" }
                     else if explicit_owner { "owner" }
-                    else { ops::infer_needs_kind(&s(&e["needs_kind"]), false, &why, &need, is_sub) };
+                    else { ops::infer_needs_kind(&raw_nk, false, &why, &need, is_sub) };
                 let prog = if has_apr { "Waiting for approval in floating window".into() } else { format!("[blocked] {}", short(&need, 240)) };
                 let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
                 let no_new_rich = (nh.is_empty() || nh == s(&info["outcome_html"]).trim()) && (nd.is_empty() || nd == s(&info["outcome_diff"]).trim()) && !has_new_refs(&format!("{} {} {}", s(&info["why"]), s(&info["need"]), s(&info["outcome"])), &format!("{nw} {nn} {no}"));
@@ -1191,8 +1196,8 @@ impl Hive {
                 } else {
                     let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.is_empty() && s(&info["outcome"]).trim() != no.as_str()) || (!nh.is_empty() && s(&info["outcome_html"]).trim() != nh.as_str()) || (!nd.is_empty() && s(&info["outcome_diff"]).trim() != nd.as_str()));
                     self.db.run("update tasks set status='needs', completed_at=0, needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and status!='dropped'", args!(i64::from(e["is_error"] == true), needs_kind, nw, nn, no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog, chg, chg, now(), task));
-                    if !has_apr && !is_sub { ops::save_clarification_with_fields(self, task, &why, &need, &e["options"], &e["fields"]); }
-                    else if is_sub && !has_apr { ops::resolve_open_clarifications(self, task, agent, "routed_to_parent"); }
+                    if !has_apr && !is_sub && needs_kind == "owner" { ops::save_clarification_with_fields(self, task, &why, &need, &e["options"], &e["fields"]); }
+                    else if !has_apr { ops::resolve_open_clarifications(self, task, agent, if is_sub { "routed_to_parent" } else { "non_owner_pause" }); }
                     self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));
                 }
                 ops::expire_takeover_approvals(self, agent);

@@ -1005,8 +1005,8 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     let user_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,assignee,at,updated) values(0,'demo','Provision prod bucket','q','[\"vm\"]','normal','dropped','owner',?,?)", args!(ts, ts));
     let user_wait = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Upload release assets','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(user_dep, ts, ts));
     hive.tick();
-    assert_eq!((st_of(downstream_sub).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(downstream_sub)).unwrap()["depends_on"].as_i64()), ("needs", Some(sub_dep)));
-    assert_eq!((st_of(wl_child).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(wl_child)).unwrap()["depends_on"].as_i64()), ("needs", Some(wl_dep)));
+    assert_eq!((st_of(downstream_sub).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(downstream_sub)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
+    assert_eq!((st_of(wl_child).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(wl_child)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
     assert_eq!(st_of(user_wait).as_str(), "dropped");
     let lead_handoffs = hive.db.all("select text from log where task_id=? and who='handoff' order by id desc", args!(lead_root));
     assert!(lead_handoffs.is_empty(), "dropped prerequisite must not emit user-visible handoff spam: {lead_handoffs:?}");
@@ -1080,8 +1080,8 @@ fn dropped_prerequisites_all_auto_reconcile_to_lead_without_owner_needs() {
 
     hive.tick();
     let mixed_row = hive.db.get("select status, needs_kind, depends_on, depends_on_json from tasks where id=?", args!(mixed_wait)).unwrap();
-    assert_eq!((s(&mixed_row["status"]).as_str(), s(&mixed_row["needs_kind"]).as_str(), mixed_row["depends_on"].as_i64()), ("needs", "owner", Some(dropped_explicit)));
-    assert_eq!((st_of(legacy_needs).as_str(), hive.db.get("select depends_on, coalesce(needs_kind,'') as nk from tasks where id=?", args!(legacy_needs)).map(|r| (r["depends_on"].as_i64(), s(&r["nk"]))).unwrap()), ("needs", (Some(dropped_explicit), "owner".to_string())));
+    assert_eq!((s(&mixed_row["status"]).as_str(), s(&mixed_row["needs_kind"]).as_str(), mixed_row["depends_on"].as_i64(), s(&mixed_row["depends_on_json"]).as_str()), ("waiting_on", "", Some(active_dep), format!("[{active_dep}]").as_str()));
+    assert_eq!((st_of(legacy_needs).as_str(), hive.db.get("select depends_on, coalesce(needs_kind,'') as nk from tasks where id=?", args!(legacy_needs)).map(|r| (r["depends_on"].as_i64(), s(&r["nk"]))).unwrap(), ops::open_clarify_for(&hive, legacy_needs).is_null()), ("open", (Some(0), String::new()), true));
     let handoffs: Vec<String> = hive.db.all("select text from log where task_id=? and who='handoff' order by id asc", args!(lead_root)).into_iter().map(|r| s(&r["text"])).collect();
     assert!(handoffs.is_empty(), "dropped prerequisites must never emit user-visible handoff cards: {handoffs:?}");
     let notice = s(&hive.db.get("select text from log where task_id=? and who='scheduler_notice' order by id desc limit 1", args!(mixed_wait)).unwrap()["text"]);

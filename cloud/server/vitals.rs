@@ -455,6 +455,16 @@ impl Hive {
         let (ts, why) = (now(), if reason.trim().is_empty() { "Paused automatically: too many rapid automated turns within 10 minutes." } else { reason.trim() });
         if task_id > 0 { self.vitals.lock().unwrap().tripped_spins.insert(task_id, why.into()); self.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need='Inspect spin loop or reply to reset circuit breaker.', progress=?, updated=? where id=? and status not in ('done','dropped')", args!(why, format!("Paused by spin breaker: {}", short(why, 120)), ts, task_id)); }
         if agent > 0 { self.bump_runner_epoch(agent); self.kill_running(agent); self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent)); }
+        if task_id > 0 && self.is_subagent_task(agent, task_id) {
+            self.demote_assigned_target_tasks(task_id, ts);
+            let need = "Inspect spin loop, reconfigure, or drop subagent.";
+            if self.assignments.try_lock().is_ok() {
+                self.notify_parent_subagent_paused(task_id, "error", why, need);
+            } else {
+                let (me, why_s) = (self.clone(), why.to_string());
+                std::thread::spawn(move || me.notify_parent_subagent_paused(task_id, "error", &why_s, need));
+            }
+        }
         self.log(agent, task_id, 0, "hive", &format!("Spin breaker tripped: {why}")); self.bump();
     }
     pub fn maybe_run_closed_loop_remediation(self: &Arc<Self>) {

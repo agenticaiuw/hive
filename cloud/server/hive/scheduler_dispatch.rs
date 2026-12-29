@@ -75,12 +75,15 @@ impl Hive {
         let (eng, resolved_m, effort) = match selection {
             Ok(selection) => selection,
             Err(e) => {
+                let (ts, need) = (now(), "Sign in on Accounts or choose another AI provider.");
                 self.db.run(
-                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
-                    args!(e.clone(), now(), task_id),
+                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, updated=? where id=? and status!='dropped'",
+                    args!(e.clone(), need, ts, task_id),
                 );
                 self.log(0, task_id, 0, "hive", &e);
-                self.demote_assigned_target_tasks(task_id, now());
+                self.demote_assigned_target_tasks(task_id, ts);
+                drop(_lock);
+                if self.is_subagent_task(0, task_id) { self.notify_parent_subagent_paused(task_id, "error", &e, need); }
                 self.bump();
                 return;
             }

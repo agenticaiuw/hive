@@ -1430,8 +1430,8 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     let dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,at,updated) values(0,'demo','Set up staging database','q','[\"vm\"]','normal','dropped',?,?)", args!(ts, ts));
     let (w1, w2) = (hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Run migrations','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)), hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Seed fixtures','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)));
     hive.tick();
-    assert_eq!((st_of(w1).as_str(), st_of(w2).as_str()), ("needs", "needs"));
-    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), crate::ops::open_clarify_for(&hive, w1).is_null()), (Some(dep), true));
+    assert_eq!((st_of(w1).as_str(), st_of(w2).as_str()), ("open", "open"));
+    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), crate::ops::open_clarify_for(&hive, w1).is_null()), (Some(0), true));
     let hlog = s(&hive.db.get("select text from log where task_id=? and who='scheduler_notice' order by id desc limit 1", args!(w1)).unwrap()["text"]);
     assert!(hlog.contains("Set up staging database") && hlog.contains("Run migrations"));
     assert_eq!(hive.db.all("select id from log where who='handoff' and task_id in (?,?)", args!(w1, w2)).len(), 0);

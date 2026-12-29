@@ -333,3 +333,83 @@ fn spawn_subagent_autobinds_single_fails_fast_on_multiple_and_keeps_shared_pipel
     h.end_task(p3, &json!({"done":true,"outcome":"Final stage complete."})).unwrap();
     assert_eq!((st(&h, ck1).as_str(), st(&h, p3).as_str()), ("done", "done"));
 }
+
+#[test]
+fn dropped_prerequisite_never_enters_needs_replaces_rewires_and_sibling_guards_hold() {
+    let (h, tok, _t) = setup("no-false-waiting");
+    let (aid, root, _ck_unused, p_live, ck_solo) = seed(&h, "demo-wait");
+    let ts = db::now();
+    let rid = h.db.get("select request_id from tasks where id=?", &[json!(root)]).unwrap()["request_id"].as_i64().unwrap();
+    h.db.run("update agents set status='idle' where id=?", &[json!(aid)]);
+    h.db.run("update tasks set status='idle' where id=?", &[json!(root)]);
+    h.db.run("update tasks set status='working' where id=?", &[json!(p_live)]);
+    let p_drop_req = h.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Dropped prereq',?,'direct','')", &[json!(ts), json!(json!({"parent_task_id": root, "project": "demo-wait"}).to_string())]);
+    let p_drop_aid = h.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Dropped Sub','working',?,?)", &[json!(ts), json!(ts)]);
+    let p_drop = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-wait','Fix planner border','Fix parity','[\"vm\"]','normal','working',?,'direct',?,?)", &[json!(p_drop_req), json!(p_drop_aid), json!(ts), json!(ts)]);
+    h.db.run("update agents set task_id=? where id=?", &[json!(p_drop), json!(p_drop_aid)]);
+    h.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=?, progress='Waiting on p_drop' where id=?", &[json!(p_drop), json!(format!("[{p_drop}]")), json!(ck_solo)]);
+    let ck_mixed = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,progress,at,updated) values(?,'demo-wait','Mixed dep task','Fix parity','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,'Waiting',?,?)", &[json!(rid), json!(aid), json!(p_drop), json!(format!("[{p_drop},{p_live}]")), json!(ts), json!(ts)]);
+    let sub_req = h.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Sub wait',?,'direct','')", &[json!(ts), json!(json!({"parent_task_id": root, "project": "demo-wait"}).to_string())]);
+    let sub_dep = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,depends_on,depends_on_json,progress,at,updated) values(?,'demo-wait','Direct sub dep','q','[\"vm\"]','normal','waiting_on','direct',?,?,'Waiting',?,?)", &[json!(sub_req), json!(p_drop), json!(format!("[{p_drop}]")), json!(ts), json!(ts)]);
+
+    // 1. drop_task immediately strips dropped prereq and moves dependents to open/queued/waiting_on (NEVER needs/"Waiting on you") and notifies Lead.
+    h.drop_task(p_drop);
+    let r_solo = h.db.get("select status, needs_kind, depends_on, progress from tasks where id=?", &[json!(ck_solo)]).unwrap();
+    let r_mixed = h.db.get("select status, needs_kind, depends_on, depends_on_json from tasks where id=?", &[json!(ck_mixed)]).unwrap();
+    let r_sub = h.db.get("select status, needs_kind, depends_on from tasks where id=?", &[json!(sub_dep)]).unwrap();
+    assert_eq!((r_solo["status"].as_str(), r_solo["needs_kind"].as_str(), r_solo["depends_on"].as_i64()), (Some("open"), Some(""), Some(0)));
+    assert!(r_solo["progress"].as_str().unwrap_or("").contains("Unblocked after dropped prerequisite"));
+    assert_eq!((r_mixed["status"].as_str(), r_mixed["needs_kind"].as_str(), r_mixed["depends_on"].as_i64(), r_mixed["depends_on_json"].as_str()), (Some("waiting_on"), Some(""), Some(p_live), Some(format!("[{p_live}]").as_str())));
+    assert!(matches!(r_sub["status"].as_str(), Some("queued" | "working")) && r_sub["needs_kind"].as_str() == Some("") && r_sub["depends_on"].as_i64() == Some(0));
+    assert!(h.db.get("select 1 from log where task_id=? and who='scheduler'", &[json!(root)]).is_some());
+    assert_eq!(h.db.all("select id from log where task_id=? and who='handoff'", &[json!(root)]).len(), 0);
+    let st0 = get(&h, &tok, "/api/state");
+    assert_eq!((st0["home_waiting_count"].as_i64(), st0["waiting_counts"]["demo-wait"].as_i64()), (Some(0), Some(0)));
+
+    // 2. add_tasks(replaces=...) immediately rewires dependent tasks to the replacement task ID cleanly without ever hitting status='needs'.
+    let v1 = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-wait','Stream logs v1','logs','[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    let after_v1 = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,progress,at,updated) values(?,'demo-wait','Verify logs','tests','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,'Waiting on v1',?,?)", &[json!(rid), json!(aid), json!(v1), json!(format!("[{v1}]")), json!(ts), json!(ts)]);
+    let (ok_rep, raw_rep, _) = h.run_tool("add_tasks", &json!({"title":"Stream logs v2","quote":"logs","replaces":v1,"estimated_mins":5}), aid, root);
+    assert!(ok_rep, "{raw_rep}");
+    let v2 = serde_json::from_str::<Value>(&raw_rep).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+    let av1 = h.db.get("select status, depends_on, depends_on_json, progress from tasks where id=?", &[json!(after_v1)]).unwrap();
+    assert_eq!((st(&h, v1).as_str(), av1["status"].as_str(), av1["depends_on"].as_i64(), av1["depends_on_json"].as_str()), ("dropped", Some("waiting_on"), Some(v2), Some(format!("[{v2}]").as_str())));
+    assert!(av1["progress"].as_str().unwrap_or("").contains("Stream logs v2"));
+    h.tick();
+    assert_eq!((st(&h, after_v1).as_str(), h.db.get("select depends_on from tasks where id=?", &[json!(after_v1)]).unwrap()["depends_on"].as_i64()), ("waiting_on", Some(v2)));
+
+    // 3. Pre-existing poisoned "Prerequisite was dropped without completing" row never counts as Waiting on you and self-heals on tick().
+    let poisoned = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,needs_is_error,needs_kind,why,need,depends_on,at,updated) values(?,'demo-wait','Poisoned downstream','Add tests','[\"vm\"]','normal','needs',?,'checklist',0,'owner','Prerequisite (Fix parity) was dropped without completing.','Prerequisite was dropped without completing — confirm whether to drop or run anyway',?,?,?)", &[json!(rid), json!(aid), json!(p_drop), json!(ts), json!(ts)]);
+    h.bump();
+    let st_pre = get(&h, &tok, "/api/state");
+    let p_pre = st_pre["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(poisoned)).unwrap();
+    assert_eq!((p_pre["human_required"].as_bool(), st_pre["waiting_counts"]["demo-wait"].as_i64()), (Some(false), Some(0)));
+    h.tick();
+    let p_post = h.db.get("select status, needs_kind, coalesce(why,'') as why, coalesce(need,'') as need, depends_on from tasks where id=?", &[json!(poisoned)]).unwrap();
+    assert_eq!((p_post["status"].as_str(), p_post["needs_kind"].as_str(), p_post["why"].as_str(), p_post["need"].as_str(), p_post["depends_on"].as_i64()), (Some("open"), Some(""), Some(""), Some(""), Some(0)));
+
+    // 4. Sibling false Waiting-on-you guards: blocked w/o options, empty why/need, worker launch crash, and genuine owner ask / pending approval.
+    let ck_blk = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-wait','External API cooldown','Add tests','[\"vm\"]','normal','working',?,'checklist',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    assert!(h.run_tool("end_tasks", &json!({"task":ck_blk,"status":"blocked","why":"Rate limited upstream","need":"Retry once window clears"}), aid, root).0);
+    let ck_own = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-wait','Choose rollout window','Add tests','[\"vm\"]','normal','working',?,'checklist',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    assert!(h.run_tool("end_tasks", &json!({"task":ck_own,"status":"waiting_for_owner","why":"Need timing pick","need":"Pick window","options":[{"label":"Now","recommended":true}]}), aid, root).0);
+    let ck_empty = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,needs_is_error,needs_kind,why,need,at,updated) values(?,'demo-wait','Blank stale pause','Add tests','[\"vm\"]','normal','needs',?,'checklist',0,'owner','','',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    let ck_crash = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,needs_is_error,needs_kind,why,need,at,updated) values(?,'demo-wait','Worker spawn fail','Add tests','[\"vm\"]','normal','needs',?,'checklist',0,'','Hive couldn''t run worker: binary missing','Send a message to retry.',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    h.tick(); h.bump();
+    let st_sib = get(&h, &tok, "/api/state");
+    let task_of = |id: i64| st_sib["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(id)).unwrap();
+    assert_eq!((task_of(ck_blk)["needs_kind"].as_str(), task_of(ck_blk)["human_required"].as_bool()), (Some("harness"), Some(false)));
+    assert_eq!((task_of(ck_empty)["needs_kind"].as_str(), task_of(ck_empty)["human_required"].as_bool()), (Some("harness"), Some(false)));
+    assert_eq!((task_of(ck_crash)["needs_kind"].as_str(), task_of(ck_crash)["needs_is_error"].as_bool(), task_of(ck_crash)["human_required"].as_bool()), (Some("error"), Some(true), Some(false)));
+    assert_eq!((task_of(ck_own)["needs_kind"].as_str(), task_of(ck_own)["human_required"].as_bool(), st_sib["waiting_counts"]["demo-wait"].as_i64()), (Some("owner"), Some(true), Some(1)));
+
+    // 5. Subagent spin circuit breaker wakes its owning Project Lead and demotes its target checklist task.
+    let ck_spin = h.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-wait','Spin target','Add tests','[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+    let (ok_sp, raw_sp, _) = h.run_tool("spawn_subagent", &json!({"title":"Spinning Sub","prompt":"Run loop","provider":"codex","model":"gpt-6.1-sol","effort":"low","target_tasks":[ck_spin]}), aid, root);
+    assert!(ok_sp, "{raw_sp}");
+    let sp_tid = serde_json::from_str::<Value>(&raw_sp).unwrap()["task_id"].as_i64().unwrap();
+    let sp_aid = h.db.get("select agent_id from tasks where id=?", &[json!(sp_tid)]).unwrap()["agent_id"].as_i64().unwrap();
+    h.trip_spin_breaker(sp_aid, sp_tid, "Too many rapid automated turns");
+    assert_eq!((st(&h, sp_tid).as_str(), st(&h, ck_spin).as_str()), ("needs", "open"));
+    assert!(h.db.get("select 1 from log where task_id=? and who='handoff' and text like '%Spinning Sub%'", &[json!(root)]).is_some());
+}

@@ -998,13 +998,16 @@ impl Hive {
                     .get("select task_id from agents where id=?", args!(agent))
                     .and_then(|r| r["task_id"].as_i64())
                     .unwrap_or(0);
+                let (ts, why, need) = (now(), format!("Hive couldn't run worker: {e}"), "Send a message to retry.");
                 me.db.run(
-                    "update tasks set status='needs', why=?, need='Send a message to retry.', updated=? where id=?",
-                    args!(format!("Hive couldn't run worker: {e}"), now(), tid),
+                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+                    args!(why.clone(), need, format!("[needs] {}", short(&why, 220)), ts, tid),
                 );
-                me.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                me.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));
                 me.close_agent_tabs(tid, "worker_crash");
                 me.close_agent_tabs_for_agent(agent, "worker_crash", false);
+                me.demote_assigned_target_tasks(tid, ts);
+                if me.is_subagent_task(agent, tid) { me.notify_parent_subagent_paused(tid, "error", &why, need); }
                 me.log(agent, tid, 0, "hive", &format!("Couldn't run the worker: {e}"));
                 me.bump();
             }
