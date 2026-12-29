@@ -466,8 +466,9 @@ async function runMarkAgentTab(tabId, label, opts = {}) {
   const extIconUrl = skipFavicon ? '' : agentIconUrl();
   if (chrome.scripting?.insertCSS) raceTimeout(chrome.scripting.insertCSS({ target: { tabId }, css: '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}' }), MARK_TIMEOUT_MS).catch(() => {});
   if (!chrome.scripting?.executeScript) return true;
+  const tabMeta = { taskId: meta?.taskId || 0, agentId: meta?.agentId || 0, keepOpen: Boolean(meta?.keepOpen), openedAt: meta?.createdAt || Date.now() };
   try {
-    const res = await raceTimeout(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped, extIconUrl, skipFavicon] }), MARK_TIMEOUT_MS);
+    const res = await raceTimeout(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped, extIconUrl, skipFavicon, tabMeta] }), MARK_TIMEOUT_MS);
     const ok = !res?.[0]?.error;
     if (ok) clearMarkRetry(tabId);
     else if (opts.retry !== false) scheduleMarkRetry(tabId, lbl, { windowId: opts.windowId, grouped, skipGroup: true });
@@ -569,21 +570,58 @@ async function rebadgeActiveAgentTabs() {
   }
   return Promise.all(tasks);
 }
+async function readTabHiveMarker(tabId) {
+  if (!tabId || !chrome.scripting?.executeScript) return null;
+  try {
+    const res = await raceTimeout(chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        if (window.__hiveAgentTakenOver) return { takenOver: true };
+        const r = document.documentElement;
+        let p = null; try { const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('__hive_agent_tab') : null; if (raw) p = JSON.parse(raw); } catch {}
+        const owned = r?.dataset?.hiveAgentOwned === '1' || r?.getAttribute?.('data-hive-agent-owned') === '1' || Boolean(document.getElementById?.('__hive_agent_tab_badge')) || Boolean(p);
+        if (!owned) return null;
+        return { owned: true, takenOver: false, taskId: Number(p?.taskId) || Number(r?.dataset?.hiveAgentTask || r?.getAttribute?.('data-hive-agent-task') || 0) || 0, agentId: Number(p?.agentId) || 0, label: typeof p?.label === 'string' ? p.label : '', keepOpen: Boolean(p?.keepOpen), openedAt: Number(p?.openedAt) || 0 };
+      },
+    }), 1500);
+    const v = res?.[0]?.result;
+    return v && typeof v === 'object' ? v : null;
+  } catch { return null; }
+}
 async function detectOrphanedAgentTabs() {
   if (typeof chrome.tabs?.query !== 'function') return [];
   await loadAgentTabs();
   const all = (await chrome.tabs.query({}).catch(() => null)) || [];
-  const found = [];
-  let dirty = false;
+  const liveIds = new Set(all.map((t) => t?.id).filter(Boolean));
+  const staleEntries = [...agentTabs.entries()].filter(([id, m]) => !liveIds.has(id) && !m.takenOver);
+  const matchStale = (url, tidHint) => {
+    const nu = normalizeDedupUrl(url);
+    return (tidHint > 0 && staleEntries.find(([, m]) => m.taskId === tidHint && (!nu || !m.url || normalizeDedupUrl(m.url) === nu)))
+      || (nu && staleEntries.find(([, m]) => normalizeDedupUrl(m.url) === nu)) || null;
+  };
+  const found = []; let dirty = false;
   for (const t of all) {
-    if (!t?.id || agentTabs.has(t.id) || takenOverTabs.has(t.id) || t.active) continue;
-    const title = String(t.title || '');
+    if (!t?.id || agentTabs.has(t.id) || takenOverTabs.has(t.id)) continue;
+    const title = String(t.title || ''), tabUrl = t.url || t.pendingUrl || '', nu = normalizeDedupUrl(tabUrl);
     const isLegacyOrphan = title.startsWith('[Hive] ');
     const isAgentWinOrphan = hiveAgentWindowId != null && t.windowId === hiveAgentWindowId && title.startsWith('● ');
-    if (!isLegacyOrphan && !isAgentWinOrphan) continue;
-    agentTabs.set(t.id, normAgentTab({ label: 'Orphaned', windowId: t.windowId, url: t.url || '', createdAt: 0, lastUsedAt: 0 }, 0));
-    found.push(t.id);
-    dirty = true;
+    const urlStaleHit = Boolean(nu && staleEntries.some(([, m]) => normalizeDedupUrl(m.url) === nu));
+    if (!isLegacyOrphan && !isAgentWinOrphan && !title.startsWith('● ') && !urlStaleHit) continue;
+    const marker = (!isLegacyOrphan && !isAgentWinOrphan) || t.active ? await readTabHiveMarker(t.id) : null;
+    if (marker?.takenOver) { takenOverTabs.add(t.id); continue; }
+    const isOwned = Boolean(marker?.owned) || (!t.active && (isLegacyOrphan || isAgentWinOrphan)) || (title.startsWith('● ') && urlStaleHit);
+    if (!isOwned) continue;
+    const matched = matchStale(tabUrl, marker?.taskId || 0);
+    if (matched) {
+      const idx = staleEntries.indexOf(matched); if (idx >= 0) staleEntries.splice(idx, 1);
+      dropAgentTab(matched[0]);
+      agentTabs.set(t.id, normAgentTab({ label: marker?.label || matched[1].label || 'Orphaned', taskId: marker?.taskId || matched[1].taskId || 0, agentId: marker?.agentId || matched[1].agentId || 0, windowId: t.windowId, url: tabUrl || matched[1].url || '', createdAt: marker?.openedAt || matched[1].createdAt || 0, lastUsedAt: matched[1].lastUsedAt || marker?.openedAt || 0, keepOpen: Boolean(marker?.keepOpen || matched[1].keepOpen) }, 0));
+    } else if (marker?.owned) {
+      agentTabs.set(t.id, normAgentTab({ label: marker.label || 'Orphaned', taskId: marker.taskId || 0, agentId: marker.agentId || 0, windowId: t.windowId, url: tabUrl, createdAt: marker.openedAt || 0, lastUsedAt: marker.openedAt || 0, keepOpen: Boolean(marker.keepOpen) }, 0));
+    } else {
+      agentTabs.set(t.id, normAgentTab({ label: 'Orphaned', windowId: t.windowId, url: tabUrl, createdAt: 0, lastUsedAt: 0 }, 0));
+    }
+    found.push(t.id); dirty = true;
   }
   if (dirty) syncAgentTabs();
   return found;
@@ -649,14 +687,14 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
 }
 const RUN = {
   browser_tabs: async () => {
-    await loadAgentTabs();
+    await detectOrphanedAgentTabs();
     return (await chrome.tabs.query({})).map((t) => {
       const tag = isActiveAgentTab(t.id) ? ` [Hive agent: ${agentTabs.get(t.id).label}]` : ' [owner tab — open a new tab with browser_open(tab=0)]';
       return `${t.id}${t.active ? ' (front)' : ''}${tag}: ${t.title} — ${t.url}`;
     }).join('\n');
   },
   browser_open: async ({ url, tab, keep_open, _owner_label, _task_id, task_id, taskId, _agent_id, agent_id, agentId }) => {
-    await loadAgentTabs();
+    await detectOrphanedAgentTabs();
     const label = cleanLabel(_owner_label), tid = Number(_task_id || task_id || taskId || 0) || 0, aid = Number(_agent_id || agent_id || agentId || 0) || 0, keepOpen = Boolean(keep_open), reqTab = Number(tab) || 0;
     let openWinId, openGrouped = false;
     const bgCreate = async () => {
@@ -804,12 +842,37 @@ const RUN = {
     const summary = { url: page.url || t.url || '', title: page.title || t.title || '', console_errors: page.console_errors || [], failed_requests: page.failed_requests || [], dom_checks: page.dom_checks || [], screenshot: screenshot ? 'attached' : null };
     return { ...summary, screenshot, text: JSON.stringify(summary), ...(screenshot ? { images: [screenshot] } : {}) };
   },
-  browser_close: async ({ tab }) => {
-    const id = await requireAgentTab(tab, 'browser_close', { ensureGroup: false });
-    const cur = await chrome.tabs?.get?.(id)?.catch?.(() => null);
-    if (cur && await isOwnerActiveTab(cur)) throw new Error(`Refused to close active tab ${id}: the owner is currently viewing it.`);
-    await chrome.tabs.remove(id); if (dropAgentTab(id)) syncAgentTabs();
-    return 'Closed.';
+  browser_close: async ({ tab, task_id, taskId, _task_id, _close_task_id, url, _url, _close_url, _auto_close } = {}) => {
+    await loadAgentTabs();
+    const id = Number(tab) || 0, wantTask = Number(_close_task_id || _task_id || task_id || taskId || 0) || 0, wantUrl = normalizeDedupUrl(_close_url || _url || url || '');
+    if (id > 0 && isActiveAgentTab(id)) {
+      const cur = await chrome.tabs?.get?.(id)?.catch?.(() => null);
+      if (cur) {
+        if (!_auto_close && await isOwnerActiveTab(cur)) throw new Error(`Refused to close active tab ${id}: the owner is currently viewing it.`);
+        await chrome.tabs.remove(id); if (dropAgentTab(id)) syncAgentTabs();
+        return 'Closed.';
+      }
+    }
+    if (wantTask > 0 || wantUrl) {
+      await detectOrphanedAgentTabs();
+      const all = (await chrome.tabs?.query?.({})?.catch?.(() => null)) || [], hits = [];
+      for (const t of all) {
+        if (!t?.id || takenOverTabs.has(t.id)) continue;
+        const m = agentTabs.get(t.id), marker = m && !m.takenOver ? null : await readTabHiveMarker(t.id);
+        if (marker?.takenOver) { takenOverTabs.add(t.id); continue; }
+        if (!((m && !m.takenOver) || marker?.owned || String(t.title || '').startsWith('[Hive] ')) || m?.keepOpen || marker?.keepOpen) continue;
+        const effTask = m?.taskId || marker?.taskId || 0, tabNorm = normalizeDedupUrl(t.url || m?.url || '');
+        const taskHit = wantTask > 0 && effTask === wantTask, urlHit = Boolean(wantUrl && tabNorm && tabNorm === wantUrl);
+        if (wantUrl ? urlHit && (!wantTask || !effTask || taskHit) : taskHit) hits.push({ id: t.id, score: (urlHit ? 2 : 0) + (taskHit ? 1 : 0) });
+      }
+      if (hits.length) {
+        hits.sort((a, b) => b.score - a.score);
+        const tid = hits[0].id;
+        await chrome.tabs.remove(tid); if (id > 0) dropAgentTab(id); dropAgentTab(tid); syncAgentTabs();
+        return { closed: true, tab: tid, text: `Closed tab ${tid}.` };
+      }
+    }
+    throw new Error(`Refused to run browser_close on tab ${Number.isFinite(id) && id ? id : tab}: that tab was opened by the owner, not by an agent. Call browser_open(url, tab=0) to open a new background tab, or reuse a [Hive agent] tab you already opened.`);
   },
 };
 
@@ -826,7 +889,7 @@ async function run(c, call) {
   await api(c, '/api/node/result', { id: call.id, result }).catch(() => {});
   reapAgentTabs(c).catch(() => {});
 }
-const KEEPALIVE_ALARM = 'hive-keepalive', POLL_TIMEOUT_MS = 55_000, POLL_STALE_MS = POLL_TIMEOUT_MS + 5_000;
+const KEEPALIVE_ALARM = 'hive-keepalive', RETRY_ALARM = 'hive-retry', POLL_TIMEOUT_MS = 55_000, POLL_STALE_MS = POLL_TIMEOUT_MS + 5_000;
 const HELLO_TIMEOUT_MS = 15_000, HELLO_INTERVAL_MS = 45_000, FAST_RETRY_MS = 1_000, MAX_RETRY_MS = 15_000;
 let running = false, offline = false, lastHelloAt = 0, pollStartedAt = 0, loopGen = 0, retryDelay = 0;
 let activePoll = null, retryTimer = null, helloInFlight = null, joinInFlight = null, alarmReady = false;
@@ -835,7 +898,7 @@ const isTransientError = (e) => !e || e.timedOut || e.pollTimeout || e.aborted |
 const tryAutoPair = () => (joinInFlight ||= joinLocal().catch(() => null).finally(() => { joinInFlight = null; }));
 const ensureKeepaliveAlarm = () => {
   try {
-    const p = chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+    const p = chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 1 });
     alarmReady = Boolean(chrome.alarms?.create);
     if (p && typeof p.catch === 'function') p.catch(() => { alarmReady = false; });
   } catch { alarmReady = false; }
@@ -867,11 +930,15 @@ async function pollNext(c, timeoutMs = POLL_TIMEOUT_MS) {
     if (activePoll === ac) { activePoll = null; pollStartedAt = 0; }
   }
 }
-const scheduleRetry = (ms) => { if (retryTimer) clearTimeout(retryTimer); retryTimer = setTimeout(() => { retryTimer = null; loop(); }, Math.max(0, ms)); };
+const scheduleRetry = (ms) => {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => { retryTimer = null; loop(); }, Math.max(0, ms));
+  try { chrome.alarms?.create?.(RETRY_ALARM, { when: Date.now() + Math.max(60_000, ms) })?.catch?.(() => {}); } catch {}
+};
 async function loop() {
   if (running) return;
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-  running = true; const myGen = ++loopGen; let nextDelay = -1;
+  running = true; const myGen = ++loopGen; let nextDelay = -1, firstPoll = true;
   try {
     let c = await conf();
     if (!c && loopGen === myGen) {
@@ -879,8 +946,11 @@ async function loop() {
       if (c && loopGen === myGen) { offline = false; lastHelloAt = 0; }
     }
     for (; c && loopGen === myGen; c = await conf()) {
+      const wasOffline = offline || lastHelloAt === 0;
       await sendHello(c); if (loopGen !== myGen) break;
       offline = false;
+      try { chrome.alarms?.clear?.(RETRY_ALARM)?.catch?.(() => {}); } catch {}
+      if (firstPoll || wasOffline) { firstPoll = false; reapAgentTabs(c, { force: true }).catch(() => {}); }
       const call = await pollNext(c); if (loopGen !== myGen) break;
       retryDelay = 0;
       if (call) run(c, call);
@@ -922,7 +992,7 @@ function wakeLoop({ heartbeat = false, restart = false } = {}) {
 const reapNow = (force = false) => conf().then((c) => reapAgentTabs(c, { force })).catch(() => {});
 const wakeAll = (forceHello = false) => { if (forceHello) { lastHelloAt = 0; if (typeof rebadgeActiveAgentTabs === 'function') rebadgeActiveAgentTabs().catch(() => {}); } here(); wakeLoop({ heartbeat: true }); pending(); flushIdeaQueue(); reapNow(true); };
 ensureKeepaliveAlarm();
-chrome.alarms?.onAlarm?.addListener?.((a) => { if (!a?.name || a.name === KEEPALIVE_ALARM || a.name === 'hive') wakeAll(); });
+chrome.alarms?.onAlarm?.addListener?.((a) => { if (!a?.name || a.name === KEEPALIVE_ALARM || a.name === RETRY_ALARM || a.name === 'hive') wakeAll(); });
 chrome.runtime?.onStartup?.addListener?.(() => { ensureKeepaliveAlarm(); wakeAll(true); });
 chrome.runtime?.onInstalled?.addListener?.(() => { chrome.alarms?.clear?.('hive'); ensureKeepaliveAlarm(); wakeAll(true); });
 if (typeof globalThis.addEventListener === 'function') globalThis.addEventListener('online', () => wakeAll());
@@ -944,6 +1014,19 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (m.hiveAgentTab === 'takeover') { takeoverAgentTab(sender?.tab?.id || m.tabId).then(reply); return true; }
   if (m.hiveAgentTab === 'close') { closeAgentTabByUser(sender?.tab?.id || m.tabId).then(reply); return true; }
   if (m.hiveAgentTab === 'closeAll') { closeAllAgentTabs({ taskId: Number(m.taskId) || 0, includeKeepOpen: Boolean(m.includeKeepOpen) }).then(reply); return true; }
+  if (m.hiveAgentTab === 'heartbeat') {
+    (async () => {
+      const tid = sender?.tab?.id || Number(m.tabId) || 0;
+      await loadAgentTabs(); wakeLoop({ heartbeat: true });
+      if (tid && (takenOverTabs.has(tid) || agentTabs.get(tid)?.takenOver)) return { alive: false, reason: 'taken_over' };
+      const c = await conf().catch(() => null);
+      const closed = await reapAgentTabs(c, { force: true }).catch(() => []);
+      if (tid && closed.includes(tid)) return { alive: false, reason: 'done' };
+      if (tid && !agentTabs.has(tid)) { await detectOrphanedAgentTabs(); if (!agentTabs.has(tid)) return { alive: false, reason: 'unknown' }; }
+      return { alive: true };
+    })().then(reply, () => reply({ alive: true }));
+    return true;
+  }
   if (m.hiveJoin) { pending().then(() => reply(true)); return true; }
   if (m.saveIdea) { saveIdeaClip(m.tabId, m.linkUrl).then(reply, (e) => reply({ error: String(e?.message || e) })); return true; }
 });

@@ -30,6 +30,8 @@ create table if not exists mdm_commands(id integer primary key, uuid text unique
 create table if not exists santa_rules(id integer primary key, identifier text not null, rule_type text not null, policy text not null, cel_expr text default '', custom_msg text default '', expires_at integer default 0, created integer default 0, unique(identifier, rule_type));
 create table if not exists santa_events(id integer primary key, machine_id text default '', kind text default '', detail text default '', at integer default 0);
 create table if not exists project_links(id integer primary key autoincrement, project_slug text not null, url text not null, title text not null default '', pinned integer not null default 1, created_at integer not null, updated_at integer not null, unique(project_slug, url));
+create table if not exists agent_tabs(task_id integer not null, node_id text not null default '', tab_id integer not null, url text not null default '', keep_open integer not null default 0, opened_at integer not null, primary key(task_id, node_id, tab_id));
+create index if not exists agent_tabs_node_tab on agent_tabs(node_id, tab_id);
 create index if not exists project_links_slug on project_links(project_slug, updated_at desc);
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);

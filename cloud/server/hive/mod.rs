@@ -249,6 +249,7 @@ impl Hive {
             warm_pool,
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
+        hive.hydrate_agent_tabs();
         project_lead::dedupe_projects(&hive);
         project_lead::merge_duplicate_session_agents(&hive);
         let weak = Arc::downgrade(&hive);

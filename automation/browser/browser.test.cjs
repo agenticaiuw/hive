@@ -1029,7 +1029,8 @@ test('chrome.alarms keepalive registers hive-keepalive & wake listeners, restart
   });
   try {
     await new Promise((r) => setTimeout(r, 15));
-    assert.deepEqual(plain(h.alarmsCreated), [['hive-keepalive', { periodInMinutes: 0.5 }]]);
+    assert.deepEqual(plain(h.alarmsCreated), [['hive-keepalive', { periodInMinutes: 1 }]]);
+    assert.ok(h.alarmsCreated[0][1].periodInMinutes >= 1, 'Safari MV3 clamps/drops sub-1m alarms');
     assert.ok(h.listeners.onAlarm && h.listeners.onStartup && h.listeners.onInstalled && h.listeners.tabsActivated && h.listeners.tabsUpdated && h.listeners.winFocusChanged);
     assert.equal(h.ctx.getState().running, false);
     h.setConf({ id: 'browser-test', name: 'Safari', server: 'https://edge.example.workers.dev', token: 'tok' });
@@ -1388,4 +1389,85 @@ test('#4238 browser_open deduplicates live [Hive agent] tabs on the same normali
   const diffPath = await h.ctx.RUN.browser_open({ url: 'https://example.com/docs/other', tab: 0, _owner_label: 'Docs B', _task_id: 502, _agent_id: 12 });
   assert.match(diffPath, /^Tab 201:/, 'different URL path on same origin for another agent must still get its own tab');
   assert.equal(h.tabCreated.length, 2);
+});
+
+test('#4717 Safari tab.id renumbering, shared-window active orphan adoption, durable identity & Take over cleanup, and keepalive retry alarm/reconnect force-reap', async () => {
+  // 1. badgeAgentPage stamps dataset + sessionStorage identity, pings heartbeat every 60s, and Take over / unbadgeAgentPage clear both.
+  const { ctx } = makeAgentTabHarness({ runtimeOrigin: 'safari-web-extension://4717' });
+  const attrs = {}, sess = new Map(), intervals = [], cleared = [];
+  const doc = {
+    readyState: 'complete', title: 'Data Access', head: { append() {} },
+    documentElement: { dataset: {}, setAttribute(k, v) { attrs[k] = v; }, getAttribute(k) { return attrs[k] ?? null; }, removeAttribute(k) { delete attrs[k]; }, append() {} },
+    createElement: (t) => ({ tagName: t.toUpperCase(), style: {}, setAttribute() {}, querySelector() { return null; }, append() {}, remove() {} }),
+    getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  };
+  const win = {}; const hbMsgs = [];
+  vm.runInNewContext(`(${ctx.badgeAgentPage.toString()})('Token Task', 1245553, false, '', true, { taskId: 4660, agentId: 961, keepOpen: false, openedAt: 5000 })`, {
+    window: win, document: doc, location: { href: 'https://console.cloud.google.com/auth/scopes' },
+    sessionStorage: { getItem: (k) => sess.get(k) ?? null, setItem: (k, v) => sess.set(k, v), removeItem: (k) => sess.delete(k) },
+    setInterval: (fn, ms) => { intervals.push([fn, ms]); return intervals.length; }, clearInterval: (id) => cleared.push(id),
+    chrome: { runtime: { id: 'ext-1', sendMessage: async (m) => { hbMsgs.push(m); return { alive: true }; } } },
+  });
+  assert.equal(doc.documentElement.dataset.hiveAgentOwned, '1');
+  assert.equal(doc.documentElement.dataset.hiveAgentTask, '4660');
+  assert.equal(JSON.parse(sess.get('__hive_agent_tab')).taskId, 4660);
+  assert.equal(intervals[0][1], 60_000);
+  await intervals[0][0]();
+  assert.equal(hbMsgs[0]?.hiveAgentTab, 'heartbeat');
+  win.__hiveAgentCleanup();
+  assert.equal(doc.documentElement.dataset.hiveAgentOwned, undefined);
+  assert.equal(sess.has('__hive_agent_tab'), false);
+  assert.ok(cleared.length >= 1, 'cleanup must stop heartbeat timer');
+
+  // 2. Shared-window Safari renumbering: 1245553 -> 1259576 (active!) & 1223261 -> 1259575; owner tab 1259573 & takenOver tab 1259577 stay safe.
+  const markers = new Map([
+    [1259575, { owned: true, takenOver: false, taskId: 4660, agentId: 961, label: 'Token Task', keepOpen: false, openedAt: 4000 }],
+    [1259576, { owned: true, takenOver: false, taskId: 4660, agentId: 961, label: 'Token Task', keepOpen: false, openedAt: 4500 }],
+    [1259577, { takenOver: true }],
+  ]);
+  const hs = makeAgentTabHarness({
+    hasSession: false, runtimeOrigin: 'safari-web-extension://4717',
+    initialLocal: { hiveAgentTabs: [[1245553, { label: 'Token Task', taskId: 4660, agentId: 961, windowId: 1, url: 'https://console.cloud.google.com/auth/scopes', createdAt: 4500, lastUsedAt: 4500, keepOpen: false, takenOver: false }]] },
+    executeScriptImpl: async (opts) => [{ result: markers.get(opts?.target?.tabId) ?? null }],
+  });
+  hs.tabs.clear();
+  hs.tabs.set(1259573, { id: 1259573, windowId: 1, active: false, status: 'complete', title: 'Member List', url: 'https://groups.google.com/g/buckymatch/members' });
+  hs.tabs.set(1259574, { id: 1259574, windowId: 1, active: false, status: 'complete', title: '● Owner Unread', url: 'https://mail.example' });
+  hs.tabs.set(1259575, { id: 1259575, windowId: 1, active: false, status: 'complete', title: '● Project configuration', url: 'https://console.cloud.google.com/auth/overview/create' });
+  hs.tabs.set(1259576, { id: 1259576, windowId: 1, active: true, status: 'complete', title: '● Data Access', url: 'https://console.cloud.google.com/auth/scopes' });
+  hs.tabs.set(1259577, { id: 1259577, windowId: 1, active: false, status: 'complete', title: '● Kept Tab', url: 'https://keep.example' });
+  const tabList = await hs.ctx.RUN.browser_tabs();
+  assert.match(tabList, /1259575 \[Hive agent: Token Task\]/);
+  assert.match(tabList, /1259576 \(front\) \[Hive agent: Token Task\]/);
+  assert.match(tabList, /1259573 \[owner tab/); assert.match(tabList, /1259574 \[owner tab/); assert.match(tabList, /1259577 \[owner tab/);
+  assert.equal(hs.ctx.agentTabs.has(1245553), false, 'stale renumbered ID must be replaced');
+  // browser_open reuses renumbered tab instead of duplicating; browser_close fallback closes stale tab by {task_id, url} and refuses owner tab.
+  const reused = await hs.ctx.RUN.browser_open({ url: 'https://console.cloud.google.com/auth/overview/create', tab: 0, _owner_label: 'Token Task', _task_id: 4660 });
+  assert.match(reused, /^Tab 1259575:/); assert.equal(hs.tabCreated.length, 0);
+  const fbClose = await hs.ctx.RUN.browser_close({ tab: 1245553, task_id: 4660, url: 'https://console.cloud.google.com/auth/scopes', _auto_close: true });
+  assert.deepEqual(plain(fbClose), { closed: true, tab: 1259576, text: 'Closed tab 1259576.' });
+  await assert.rejects(() => hs.ctx.RUN.browser_close({ tab: 0, task_id: 4660, url: 'https://groups.google.com/g/buckymatch/members' }), /Refused to run browser_close/);
+  assert.ok(hs.tabs.has(1259573) && hs.tabs.has(1259574) && hs.tabs.has(1259577));
+  // Reap closes remaining finished non-keepOpen orphan 1259575 while preserving owner & takenOver tabs.
+  const reaped = await hs.ctx.reapAgentTabs({}, { now: Date.now() + 10_000, force: true, fetchWorking: async () => [{ id: 4660, status: 'done' }] });
+  assert.deepEqual(plain(reaped), [1259575]);
+
+  // 3. Reconnect & transient error retry schedule backup alarm + trigger force reap.
+  let pollN = 0, reapForced = 0, release = null;
+  const hk = makeKeepaliveHarness({
+    initialConf: { id: 'browser-safari', name: 'Safari', server: 'https://edge.example', token: 'tok' },
+    pollTimeoutMs: 500, helloIntervalMs: 500, fastRetryMs: 10,
+    api: async (_c, path) => {
+      if (path === '/api/node/hello') return { ok: true };
+      if (path.startsWith('/api/node/next')) { pollN++; if (pollN === 1) throw Object.assign(new Error('503'), { status: 503 }); return new Promise((r) => { release = () => r(null); }); }
+      return null;
+    },
+  });
+  // Verify RETRY_ALARM + force-reap wiring in worker.js directly & transient retry alarm creation.
+  try {
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(hk.alarmsCreated.some(([n]) => n === 'hive-retry'), 'transient error retry must schedule hive-retry alarm');
+    assert.ok(code('worker.js').includes('reapAgentTabs(c, { force: true })'), 'loop reconnect must force-reap tabs');
+    void reapForced;
+  } finally { if (release) release(); hk.dispose(); }
 });
