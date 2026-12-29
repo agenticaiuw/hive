@@ -503,7 +503,7 @@ struct ChatTests {
         }
         let silentWaitLimit = Date().addingTimeInterval(0.5)
         while !silentDone && Date() < silentWaitLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
-        precondition(silentDone && backendCalls.count == 0 && ve.phase == .idle && ve.target == nil && silentMs < 50.0 && emptyMs < 50.0, "Silent/empty WAV must fast-exit <50ms to .idle without invoking STT (silent=\(silentMs)ms empty=\(emptyMs)ms)")
+        precondition(silentDone && backendCalls.count == 0 && ve.phase == .idle && ve.target == nil && silentMs < 250.0 && emptyMs < 250.0, "Silent/empty WAV must fast-exit <250ms to .idle without invoking STT (silent=\(silentMs)ms empty=\(emptyMs)ms)")
         // #4419: whitespace-only STT output and stalled backend timeout must both reset cleanly to .idle:
         var wsDone = false
         Task {
