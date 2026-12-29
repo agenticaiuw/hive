@@ -1033,3 +1033,67 @@ test('#4159/#3001 createImageLightboxController navigates multi-image galleries 
   assert.ok(kitSrc.includes('primeMedia') && kitSrc.includes("preload', 'auto'"), 'hive-kit.html must upgrade deferred media preload before first play');
 });
 
+test('#4614 universal Task Outcome selection and commenting across HTML widgets, images, diffs, and arbitrary elements', async () => {
+  const { renderRichOutcomeHtml, renderDiffOutcomeHtml, createImageLightboxController } = await import('./chat.js');
+  const { taskOutcomeWorkspaceHtml } = await import('./panels.js');
+  const { formatPickedElementChip, formatPickedElementPrompt } = await import('./calm-rail-v5-right-panel.js');
+
+  // 1. Images keep click-to-lightbox .ev-shot while exposing hover-only Comment affordance
+  const richHtml = renderRichOutcomeHtml('![System diagram](/api/files/123-diagram.png)\n\nProse line.', esc);
+  assert.ok(richHtml.includes('class="ev-shot-wrap" data-outcome-el="image" data-outcome-src="/api/files/123-diagram.png" data-outcome-label="System diagram"'));
+  assert.ok(richHtml.includes('<button type="button" class="ev-shot"') && richHtml.includes('onclick="openLightbox(\'/api/files/123-diagram.png\',\'System diagram\')"'));
+  assert.ok(richHtml.includes('data-comment-el="1"') && richHtml.includes('commentOutcomeElement(this)'));
+
+  // 2. Diff cards expose data-outcome-el="diff" and hover-only Comment affordance
+  const diffHtml = renderDiffOutcomeHtml('diff --git a/app.js b/app.js\n@@ -1 +1 @@\n-old\n+new', esc);
+  assert.ok(diffHtml.includes('class="diff-card" open data-outcome-el="diff" data-outcome-label="app.js"'));
+  assert.ok(diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)'));
+
+  // 3. Task Outcome wraps outcome_html iframe with widget comment affordance and renders quiet Select toggle
+  const wsHtml = taskOutcomeWorkspaceHtml({
+    inspected: { id: 4614, title: 'Audit widget', status: 'done', outcome: 'Done', updated: 100 },
+    det: { id: 4614, outcome: 'Done', outcome_html: '<section>Widget text</section>', updated: 100 },
+    pTasks: [], now: 200, ago: () => 'now', esc,
+  });
+  assert.ok(wsHtml.includes('data-outcome-select-toggle="1"') && wsHtml.includes('toggleOutcomeSelect()'));
+  assert.ok(wsHtml.includes('class="outcome-frame-wrap" data-outcome-el="widget"') && wsHtml.includes('class="outcome-frame"'));
+
+  // 4. Lightbox Comment button invokes onComment with active image item and closes dialog
+  const mkEl = () => {
+    const ls = {};
+    return {
+      open: false, hidden: false, src: '', alt: '', textContent: '', style: {}, naturalWidth: 0, naturalHeight: 0, offsetWidth: 0, offsetHeight: 0, complete: false,
+      classList: { toggle() {}, remove() {} },
+      addEventListener(t, fn) { (ls[t] ||= []).push(fn); },
+      dispatch(t, e = {}) { for (const fn of ls[t] || []) fn({ preventDefault() {}, stopPropagation() {}, target: { closest: () => null }, ...e }); },
+      showModal() { this.open = true; },
+      close() { this.open = false; this.dispatch('close'); },
+    };
+  };
+  const oldDoc = globalThis.document;
+  globalThis.document = { addEventListener() {} };
+  try {
+    const dlg = mkEl(), stage = mkEl(), img = mkEl(), commentBtn = mkEl();
+    let commented = null;
+    const lb = createImageLightboxController({ dlg, stage, img, commentBtn, onComment: item => { commented = item; } });
+    lb.open('/api/files/123-diagram.png', 'System diagram', [{ src: '/api/files/123-diagram.png', title: 'System diagram' }], 0);
+    assert.equal(dlg.open, true);
+    commentBtn.dispatch('click');
+    assert.equal(dlg.open, false);
+    assert.deepEqual(commented, { src: '/api/files/123-diagram.png', title: 'System diagram' });
+  } finally {
+    globalThis.document = oldDoc;
+  }
+
+  // 5. Image and structured element formatting into composer chips & prompts
+  assert.equal(formatPickedElementChip({ kind: 'image', label: 'Hero screenshot' }), 'Image: Hero screenshot');
+  assert.equal(formatPickedElementChip({ kind: 'widget', label: 'Rules matrix' }), 'Widget: Rules matrix');
+  assert.equal(formatPickedElementPrompt({ kind: 'image', label: 'Hero screenshot', src: '/api/files/hero.png' }), '> Selected image: `Hero screenshot` (/api/files/hero.png)');
+
+  // 6. hive-kit.html + index.html bridge text selection, ⌘E, and element picking out of .outcome-frame iframes
+  const kitSrc = fs.readFileSync(new URL('./hive-kit.html', import.meta.url), 'utf8');
+  assert.ok(kitSrc.includes("send('selection',") && kitSrc.includes("send('quote',") && kitSrc.includes('hive:clearSelection') && kitSrc.includes('user-select:text'));
+  const idxSrc = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  assert.ok(idxSrc.includes("document.querySelectorAll('iframe.outcome-frame, #dash')") && idxSrc.includes("type === 'selection'") && idxSrc.includes('id="lb-comment"') && idxSrc.includes('toggleOutcomeSelect') && idxSrc.includes('#v5-root .task-ws'));
+});
+

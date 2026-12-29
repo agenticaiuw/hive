@@ -133,6 +133,7 @@ struct TaskDetailOverlayCard: View {
     let onStepUnread: (Int) -> Void
     let onClose: () -> Void
     let onQuote: (String) -> Void
+    var onPickElement: ((WorkspaceElementRef) -> Void)? = nil
     let onSelectTask: (Int) -> Void
     let onToggleKeepUnread: (TaskItem) -> Void
 
@@ -178,6 +179,7 @@ struct TaskDetailOverlayCard: View {
                     showInlineDecisionSubmit: true,
                     s: s,
                     onQuote: onQuote,
+                    onPickElement: onPickElement,
                     onSelectTask: onSelectTask,
                     onToggleKeepUnread: { onToggleKeepUnread(item) }
                 ).id(item.id)

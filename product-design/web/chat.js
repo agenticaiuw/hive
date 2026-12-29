@@ -638,7 +638,7 @@ export function renderDiffOutcomeHtml(raw, esc) {
       const cls = l.startsWith('+') && !l.startsWith('+++') ? 'diff-add' : (l.startsWith('-') && !l.startsWith('---') ? 'diff-del' : (l.startsWith('@@') ? 'diff-hunk' : 'diff-ctx'));
       return `<div class="${cls}">${esc(l || ' ')}</div>`;
     }).join('');
-    return `<details class="diff-card" open><summary><span class="diff-path">${esc(f.path)}</span><span class="diff-stat">${add ? `<b class="add">+${add}</b>` : ''}${del ? `<b class="del">-${del}</b>` : ''}</span></summary><div class="diff-body">${rows}</div></details>`;
+    return `<details class="diff-card" open data-outcome-el="diff" data-outcome-label="${esc(f.path)}"><summary><span class="diff-path">${esc(f.path)}</span><span class="diff-stat">${add ? `<b class="add">+${add}</b>` : ''}${del ? `<b class="del">-${del}</b>` : ''}</span><button type="button" class="el-comment-btn diff-comment-btn" data-comment-el="1" onclick="event.preventDefault();event.stopPropagation();commentOutcomeElement(this)" title="Comment on diff" aria-label="Comment on diff">Comment</button></summary><div class="diff-body">${rows}</div></details>`;
   }).join('');
 }
 
@@ -978,7 +978,7 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
     const alt = capEsc || 'Evidence screenshot';
     const st = compact ? ' style="margin:0;max-width:240px;text-align:left;color:var(--fg)"' : '';
     const imgSt = compact ? ' style="width:100%;max-height:165px;object-fit:contain;background:var(--bg)"' : '';
-    return `<button type="button" class="ev-shot"${st} onclick="openLightbox('${jsAttr(srcEsc)}','${jsAttr(alt)}')"><img src="${srcEsc}" alt="${alt}" loading="lazy"${imgSt}>${capEsc ? `<span>${capEsc}</span>` : ''}</button>`;
+    return `<span class="ev-shot-wrap" data-outcome-el="image" data-outcome-src="${srcEsc}" data-outcome-label="${alt}"><button type="button" class="ev-shot"${st} onclick="openLightbox('${jsAttr(srcEsc)}','${jsAttr(alt)}')"><img src="${srcEsc}" alt="${alt}" loading="lazy"${imgSt}>${capEsc ? `<span>${capEsc}</span>` : ''}</button><button type="button" class="el-comment-btn" data-comment-el="1" onclick="event.stopPropagation();commentOutcomeElement(this)" title="Comment on image" aria-label="Comment on image">Comment</button></span>`;
   };
   let gallery = [], gallerySeen = new Set();
   const inline = s => {
@@ -1394,7 +1394,7 @@ export function renderOwnerMessagePartsHtml(text, esc, opts = {}) {
   }).join('');
 }
 
-export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn, inBtn, nativeBtn, prevBtn, nextBtn, countEl, delegateRoot = '#v5-root, #view' } = {}) {
+export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn, inBtn, nativeBtn, prevBtn, nextBtn, countEl, commentBtn, onComment, delegateRoot = '#v5-root, #view' } = {}) {
   const lb = { zoom: 1, panX: 0, panY: 0, fitW: 0, fitH: 0, nativeZoom: 2, maxZoom: 6, dragging: false, moved: false, justDragged: false, startX: 0, startY: 0, basePanX: 0, basePanY: 0, pointers: new Map(), pinchDist: 0, pinchZoom: 1, items: [], index: 0 };
   let lastTrigger = null;
   const vp = () => [globalThis.innerWidth || 1280, globalThis.innerHeight || 800], isIcon = s => /(?:^|\/)icon\.png(?:$|\?)/i.test(String(s || ''));
@@ -1440,6 +1440,7 @@ export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn,
     outBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom / 1.35); }); inBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom * 1.35); });
     pctBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); lb.zoom > 1.01 ? reset() : zoomTo(lb.nativeZoom); }); nativeBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); (lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08) ? reset() : zoomTo(lb.nativeZoom); });
     prevBtn?.addEventListener('click', e => { e.stopPropagation(); step(-1); }); nextBtn?.addEventListener('click', e => { e.stopPropagation(); step(1); });
+    commentBtn?.addEventListener('click', e => { e.stopPropagation(); const cur = lb.items[lb.index]; if (!cur || !onComment) return; dlg.close(); onComment(cur); });
     dlg.addEventListener('close', () => { lb.pointers.clear(); reset(); });
     globalThis.addEventListener?.('resize', () => { if (dlg.open) { measure(); apply(true); } });
     globalThis.document?.addEventListener('keydown', e => {

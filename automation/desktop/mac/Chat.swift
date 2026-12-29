@@ -589,8 +589,9 @@ final class ReplyTextView: NSTextView {
 /// or ScrollView boundary anywhere in Mac can ever cross over or clip it.
 @MainActor final class QuoteFloatingPanel {
     static let shared = QuoteFloatingPanel()
-    private var panel: FloatingPanel?; private var panelSize = NSSize(width: 124, height: 34)
-    private weak var ownerView: ReplyTextView?
+    private var panel: FloatingPanel?; private var panelSize = NSSize(width: 132, height: 34)
+    private weak var ownerView: NSView?
+    private var customRectInView: NSRect?
     private var scrollObs: NSObjectProtocol?; private var resignObs: NSObjectProtocol?; private var closeObs: NSObjectProtocol?; private var resizeObs: NSObjectProtocol?
     private final class FloatingPanel: NSPanel, VoiceOverlayExemptPanel { override var canBecomeKey: Bool { false }; override var canBecomeMain: Bool { false } }
     private final class PointerHostingView<Content: View>: NSHostingView<Content> {
@@ -605,15 +606,28 @@ final class ReplyTextView: NSTextView {
     }
 
     func show(for view: ReplyTextView, snippet: String) {
-        guard !snippet.isEmpty, let parent = view.window, parent.isVisible else { hide(); return }
-        let selRect = view.selectionRect()
-        guard !selRect.isEmpty else { hide(); return }
-        ownerView = view
-        let pill = Button { [weak view] in
+        guard !snippet.isEmpty else { hide(ifOwner: view); return }
+        present(for: view, rectInView: nil, snippet: snippet) { [weak view] in
             guard let view else { return }
             let text = view.selectedSnippet.isEmpty ? snippet : view.selectedSnippet
             view.onQuote(text)
             view.clearSelection()
+        }
+    }
+
+    func show(for view: NSView, rectInView: NSRect, snippet: String, onCommit: @escaping () -> Void) {
+        guard !snippet.isEmpty, !rectInView.isEmpty else { hide(ifOwner: view); return }
+        present(for: view, rectInView: rectInView, snippet: snippet, onCommit: onCommit)
+    }
+
+    private func present(for view: NSView, rectInView: NSRect?, snippet: String, onCommit: @escaping () -> Void) {
+        guard !snippet.isEmpty, let parent = view.window, parent.isVisible else { hide(); return }
+        let selRect = rectInView ?? (view as? ReplyTextView)?.selectionRect() ?? .zero
+        guard !selRect.isEmpty else { hide(); return }
+        ownerView = view; customRectInView = rectInView
+        let pill = Button { [weak self] in
+            onCommit()
+            self?.hide(ifOwner: view)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "quote.opening").font(.system(size: 10.5, weight: .bold))
@@ -627,11 +641,11 @@ final class ReplyTextView: NSTextView {
             .background(Ink.honey, in: Capsule()).contentShape(Capsule())
         }
         .buttonStyle(HandPlain()).fixedSize().handCursor()
-        .help("Quote selected text (⌘E)").padding(4).fixedSize().preferredColorScheme(.dark)
+        .help("Comment on selection (⌘E)").padding(4).fixedSize().preferredColorScheme(.dark)
 
         let host = PointerHostingView(rootView: pill); host.sizingOptions = [.intrinsicContentSize]; host.layoutSubtreeIfNeeded()
         let fit = host.fittingSize, intr = host.intrinsicContentSize
-        let sz = NSSize(width: max(124, ceil(max(fit.width, intr.width.isFinite ? intr.width : 0)) + 6), height: max(34, ceil(max(fit.height, intr.height.isFinite ? intr.height : 0))))
+        let sz = NSSize(width: max(132, ceil(max(fit.width, intr.width.isFinite ? intr.width : 0)) + 6), height: max(34, ceil(max(fit.height, intr.height.isFinite ? intr.height : 0))))
         host.frame = NSRect(origin: .zero, size: sz); panelSize = sz
         let p = panel ?? {
             let w = FloatingPanel(contentRect: NSRect(origin: .zero, size: sz),
@@ -648,7 +662,7 @@ final class ReplyTextView: NSTextView {
 
     func reposition() {
         guard let view = ownerView, let p = panel, let parent = view.window, parent.isVisible else { hide(); return }
-        let sel = view.selectionRect(), vis = view.visibleRect
+        let sel = customRectInView ?? (view as? ReplyTextView)?.selectionRect() ?? .zero, vis = view.visibleRect
         guard !sel.isEmpty, !vis.isEmpty, vis.intersects(sel) else { p.orderOut(nil); return }
         let clipped = sel.intersection(vis)
         let winRect = view.convert(clipped, to: nil), scrRect = parent.convertToScreen(winRect)
@@ -662,17 +676,17 @@ final class ReplyTextView: NSTextView {
         p.orderFront(nil)
     }
 
-    func hide(ifOwner view: ReplyTextView? = nil) {
+    func hide(ifOwner view: NSView? = nil) {
         if let view, ownerView !== view { return }
         removeObservers()
-        ownerView = nil
+        ownerView = nil; customRectInView = nil
         if let p = panel {
             p.parent?.removeChildWindow(p)
             p.orderOut(nil)
         }
     }
 
-    private func installObservers(for view: ReplyTextView, parent: NSWindow) {
+    private func installObservers(for view: NSView, parent: NSWindow) {
         removeObservers()
         let nc = NotificationCenter.default
         if let clip = view.enclosingScrollView?.contentView {

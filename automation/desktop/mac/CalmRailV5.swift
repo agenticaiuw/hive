@@ -1011,6 +1011,7 @@ struct CalmRailV5RootView: View {
                 onStepUnread: { stepUnread($0) },
                 onClose: { closeTaskOverlay() },
                 onQuote: addQuote,
+                onPickElement: addElement,
                 onSelectTask: { openTask($0) },
                 onToggleKeepUnread: { item in
                     if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }
@@ -1067,6 +1068,7 @@ struct CalmRailV5RootView: View {
                     showInlineDecisionSubmit: true,
                     s: s,
                     onQuote: addQuote,
+                    onPickElement: addElement,
                     onSelectTask: { openTask($0) },
                     onToggleKeepUnread: {
                         if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }

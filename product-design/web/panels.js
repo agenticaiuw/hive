@@ -443,7 +443,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     : '';
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
   const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc, mdOpts)}</div>` : '';
-  const frameSec = (h, r, ttl) => h ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="autoplay; fullscreen" allowfullscreen src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe>` : '';
+  const frameSec = (h, r, ttl) => h ? `<div class="outcome-frame-wrap" data-outcome-el="widget" data-outcome-label="${esc(ttl || 'HTML widget')}"><iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="autoplay; fullscreen" allowfullscreen src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe><button type="button" class="el-comment-btn" data-comment-el="1" onclick="event.stopPropagation();commentOutcomeElement(this)" title="Comment on this widget" aria-label="Comment on this widget">Comment</button></div>` : '';
   const diffSec = d => d ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(d, esc)}</div>` : '';
   const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
   const earlierRevs = revState.history.filter(r => r.rev < (revState.displayed?.rev || 0));
@@ -469,6 +469,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     agoTxt ? `<span>${esc(agoTxt)}</span>` : '',
   ].filter(Boolean).join('');
   const metaRight = `<span class="task-ws-meta-r">${jumpDecisionHtml}`
+    + `<button type="button" class="task-ws-ghost" data-outcome-select-toggle="1" onclick="toggleOutcomeSelect()" title="Select any image, chart, widget, or element to comment on (or ⌥Click any element)">Select</button>`
     + `<button type="button" class="task-ws-ghost${ttsSpeaking ? ' is-stop' : ''}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${ttsSpeaking ? '■ Stop' : 'Listen'}</button>`
     + ((isDone || isNeeds)
       ? `<button type="button" class="task-ws-ghost${kept && unread ? ' is-on' : ''}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`

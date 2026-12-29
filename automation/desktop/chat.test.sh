@@ -1413,6 +1413,11 @@ struct ChatTests {
         let pyHighlighted = SyntaxHighlighter.highlightLine("def run(x): # ok", ext: "py")
         precondition(pyHighlighted.runs.contains { $0.foregroundColor == Color(hex: 0xC4A7F7) } && pyHighlighted.runs.contains { $0.foregroundColor == Ink.faint }, "SyntaxHighlighter must highlight Python keywords and comments")
         precondition(SubagentHistoryBody.cleanTranscriptText("The following is a <SYSTEM_MESSAGE>...\n• R290 rule\n<USER_REQUEST>Real task</USER_REQUEST>", who: "owner") == "Real task" && SubagentHistoryBody.compactFailoverNote("Auto-switched provider from codex to Antigravity (gemini-4-neon). Upgrade to Plus...") == "Switched to Antigravity (gemini-4-neon)", "SubagentHistoryBody must strip system/rules and collapse failover notes")
+        // #4614 universal Task Outcome selection & commenting (outcome_html WKWebView bridge, image refs, selectable diffs)
+        let imgRef = WorkspaceElementRef(label: "Rules screenshot", selector: "img", tag: "img", text: "Rules screenshot", frameHref: "/api/files/18353.png", cropPath: "")
+        precondition(imgRef.markdownQuote == "> [Selected image: `Rules screenshot` (/api/files/18353.png)]", "Image WorkspaceElementRef must serialize cleanly with source: \(imgRef.markdownQuote)")
+        precondition(TaskDashboard.outcomeSelectionScript.contains("hiveOutcomeSelect") && TaskDashboard.outcomeSelectionScript.contains("selectionchange") && TaskDashboard.pointScript.contains("el.currentSrc"), "TaskDashboard must bridge text selection and image/element picking from outcome_html")
+        let _ = SelectableDiffTextView(lines: ["@@ -1 +1 @@", "-old", "+new"], onQuote: { _ in })
         let _ = LazyCard { EmptyView() }; let _ = FlatHairlineList { EmptyView() }; let _ = Spinner()
         print("PASS: all Mac HiveIDE unit tests (including Hive v2 dynamic tabs, flat hairline lists, R645 clean core nav, Files scope/tree/deliverables, #4321 node online, #4419/#4420 VoiceEngine, and all prior regression suites)")
     }

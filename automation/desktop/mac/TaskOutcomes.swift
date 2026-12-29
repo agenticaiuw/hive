@@ -615,7 +615,14 @@ enum DiffParser {
 
 struct DiffOutcomeView: View {
     let diff: String; var onOpenFile: ((String) -> Void)? = nil; var hideSingleFileHeader: Bool = false
-    @State private var collapsed: Set<Int> = []
+    var onQuote: ((String) -> Void)? = nil; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false
+    @State private var collapsed: Set<Int> = []; @State private var hoveredId: Int? = nil
+    private func commentDiff(_ sec: DiffFileSection) {
+        let excerpt = sec.lines.prefix(6).joined(separator: "\n")
+        if let onPickElement {
+            onPickElement(WorkspaceElementRef(label: "Diff: \(sec.path)", selector: "diff:\(sec.path)", tag: "diff", text: excerpt, frameHref: "", cropPath: ""))
+        } else { onQuote?(excerpt) }
+    }
     var body: some View {
         let sections = DiffParser.split(diff), suppressHeader = hideSingleFileHeader && sections.count <= 1
         VStack(alignment: .leading, spacing: 10) {
@@ -624,7 +631,7 @@ struct DiffOutcomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if !suppressHeader {
                         HStack(spacing: 8) {
-                            Button { if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) } } label: {
+                            Button { if selectMode { commentDiff(sec) } else if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) } } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: isClosed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                     FileTypeIcon(path: sec.path, size: 13)
@@ -634,6 +641,9 @@ struct DiffOutcomeView: View {
                                     if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor()
+                            if (hoveredId == sec.id || selectMode), (onPickElement != nil || onQuote != nil) {
+                                Button("Comment") { commentDiff(sec) }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).handCursor().help("Comment on \(sec.path) diff")
+                            }
                             if let onOpenFile, sec.path != "Changes" {
                                 Button { onOpenFile(sec.path) } label: { Image(systemName: "arrow.up.right.square").font(.system(size: 11)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path)")
                             }
@@ -642,25 +652,17 @@ struct DiffOutcomeView: View {
                     }
                     if !isClosed {
                         ScrollView(.horizontal) {
-                            VStack(alignment: .leading, spacing: 0) {
-                                ForEach(Array(sec.lines.enumerated()), id: \.offset) { _, line in
-                                    let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
-                                    let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
-                                    let isHunk = line.hasPrefix("@@")
-                                    Text(line.isEmpty ? " " : line)
-                                        .font(mono(12))
-                                        .foregroundStyle(isAdd ? Ink.good : (isDel ? Ink.alert : (isHunk ? Ink.honey : Ink.muted)))
-                                        .textSelection(.enabled)
-                                        .padding(.horizontal, 12).padding(.vertical, 1.5)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(isAdd ? Ink.goodBg.opacity(0.45) : (isDel ? Ink.alertBg.opacity(0.55) : Color.clear))
-                                }
-                            }.padding(.vertical, 6)
+                            SelectableDiffTextView(lines: sec.lines, onQuote: onQuote ?? { _ in })
                         }.scrollIndicators(.never)
                     }
                 }
                 .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selectMode && hoveredId == sec.id ? Ink.honey : Ink.line))
+                .onHover { hoveredId = $0 ? sec.id : (hoveredId == sec.id ? nil : hoveredId) }
+                .contextMenu {
+                    if onPickElement != nil || onQuote != nil { Button("Comment on diff") { commentDiff(sec) } }
+                    if let onOpenFile, sec.path != "Changes" { Button("Open \(sec.path)") { onOpenFile(sec.path) } }
+                }
             }
         }
     }
@@ -668,7 +670,7 @@ struct DiffOutcomeView: View {
 
 private struct CollapsibleOutcomeSection: View {
     let summary: String; let bodyMarkdown: String; var baseDir: String? = nil; var projectSlug: String? = nil; var gallery: [OutcomeImageItem] = []
-    let onQuote: (String) -> Void; let onOpenLink: (String) -> Void
+    let onQuote: (String) -> Void; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false; let onOpenLink: (String) -> Void
     @State private var open = false
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -681,7 +683,7 @@ private struct CollapsibleOutcomeSection: View {
             }.buttonStyle(HandPlain()).handCursor()
             if open {
                 Hair()
-                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, projectSlug: projectSlug, sharedGallery: gallery, onQuote: onQuote, onOpenLink: onOpenLink)
+                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, projectSlug: projectSlug, sharedGallery: gallery, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -692,16 +694,22 @@ private struct CollapsibleOutcomeSection: View {
 
 private struct OutcomeImageCard: View {
     private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 64 * 1024 * 1024; return c }()
-    let caption, source: String; var compact = false; var gallery: [OutcomeImageItem] = []; let onOpenLink: (String) -> Void
-    @State private var picture: NSImage?; @State private var loadDone = false; @State private var reloadToken = 0
-    init(caption: String, source: String, compact: Bool = false, gallery: [OutcomeImageItem] = [], onOpenLink: @escaping (String) -> Void) {
-        self.caption = caption; self.source = source; self.compact = compact; self.gallery = gallery; self.onOpenLink = onOpenLink
+    let caption, source: String; var compact = false; var gallery: [OutcomeImageItem] = []; var onQuote: ((String) -> Void)? = nil; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false; let onOpenLink: (String) -> Void
+    @State private var picture: NSImage?; @State private var loadDone = false; @State private var reloadToken = 0; @State private var hovering = false
+    init(caption: String, source: String, compact: Bool = false, gallery: [OutcomeImageItem] = [], onQuote: ((String) -> Void)? = nil, onPickElement: ((WorkspaceElementRef) -> Void)? = nil, selectMode: Bool = false, onOpenLink: @escaping (String) -> Void) {
+        self.caption = caption; self.source = source; self.compact = compact; self.gallery = gallery; self.onQuote = onQuote; self.onPickElement = onPickElement; self.selectMode = selectMode; self.onOpenLink = onOpenLink
         let cached = Self.cache.object(forKey: source as NSString); _picture = State(initialValue: cached); _loadDone = State(initialValue: cached != nil)
+    }
+    private func commentImage(title: String, src: String, localURL: URL?) {
+        let ref = WorkspaceElementRef(label: title, selector: "img", tag: "img", text: title, frameHref: src, cropPath: localURL?.path ?? "")
+        if let onPickElement { onPickElement(ref) } else { onQuote?(ref.markdownQuote) }
     }
     private func openLightbox(picture: NSImage, title: String, localURL: URL?) {
         let items = gallery.map { LightboxItem(source: $0.source, title: $0.caption, image: Self.cache.object(forKey: $0.source as NSString), localURL: OutcomeImageSource.resolve($0.source).localURL) }
         let idx = items.firstIndex(where: { $0.source == source }) ?? 0
-        ImageLightboxPanel.shared.show(image: picture, title: title, localURL: localURL, items: items, startIndex: idx)
+        ImageLightboxPanel.shared.show(image: picture, title: title, localURL: localURL, items: items, startIndex: idx, onComment: (onPickElement != nil || onQuote != nil) ? { it in
+            commentImage(title: it.title.isEmpty ? OutcomeImageSource.resolve(it.source).displayName : it.title, src: it.source, localURL: it.localURL)
+        } : nil)
     }
     private func store(_ img: NSImage) { Self.cache.setObject(img, forKey: source as NSString, cost: max(1, Int(img.size.width * img.size.height * 4))); picture = img; loadDone = true }
     private func fetchAPI(_ api: String) async -> Data? {
@@ -732,15 +740,31 @@ private struct OutcomeImageCard: View {
         let existingLocal = resolved.localURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         Group {
             if let picture {
-                Button { openLightbox(picture: picture, title: title, localURL: existingLocal) } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Image(nsImage: picture).resizable().scaledToFit().frame(maxWidth: compact ? .infinity : 520, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
-                            .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 8)).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.8)))
-                        if compact || !caption.isEmpty {
-                            HStack(spacing: 6) { Text(title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
-                        }
-                    }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
-                }.buttonStyle(HandPlain()).handCursor().help("Click to view full size").contextMenu {
+                ZStack(alignment: .topTrailing) {
+                    Button {
+                        if selectMode || NSEvent.modifierFlags.contains(.option) { commentImage(title: title, src: source, localURL: existingLocal) }
+                        else { openLightbox(picture: picture, title: title, localURL: existingLocal) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(nsImage: picture).resizable().scaledToFit().frame(maxWidth: compact ? .infinity : 520, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
+                                .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 8)).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.8)))
+                            if compact || !caption.isEmpty {
+                                HStack(spacing: 6) { Text(title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
+                            }
+                        }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selectMode && hovering ? Ink.honey : Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
+                    }.buttonStyle(HandPlain()).handCursor().help(selectMode ? "Click to comment on image" : "Click to view full size (⌥Click to comment)")
+                    if (hovering || selectMode), (onPickElement != nil || onQuote != nil) {
+                        Button("Comment") { commentImage(title: title, src: source, localURL: existingLocal) }
+                            .buttonStyle(HandPlain()).handCursor()
+                            .font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
+                            .padding(.horizontal, 9).frame(height: 24)
+                            .background(Ink.bg.opacity(0.88), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Ink.strong))
+                            .padding(14)
+                            .help("Comment on this image")
+                    }
+                }.onHover { hovering = $0 }.contextMenu {
+                    if onPickElement != nil || onQuote != nil { Button("Comment on image") { commentImage(title: title, src: source, localURL: existingLocal) } }
                     Button("View Full Size") { openLightbox(picture: picture, title: title, localURL: existingLocal) }
                     Button("Open in Preview") {
                         if let loc = existingLocal { NSWorkspace.shared.open(loc) }
@@ -782,6 +806,8 @@ struct RichOutcomeView: View {
     var projectSlug: String? = nil
     var sharedGallery: [OutcomeImageItem]? = nil
     let onQuote: (String) -> Void
+    var onPickElement: ((WorkspaceElementRef) -> Void)? = nil
+    var selectMode: Bool = false
     let onOpenLink: (String) -> Void
     private let galleryCols = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 10, alignment: .top)]
     var body: some View {
@@ -794,19 +820,19 @@ struct RichOutcomeView: View {
                     UnifiedMarkdownView(markdown: doc, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case let .diff(patch):
-                    DiffOutcomeView(diff: patch)
+                    DiffOutcomeView(diff: patch, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode)
                 case let .image(caption, path):
-                    OutcomeImageCard(caption: caption, source: path, compact: false, gallery: allImages, onOpenLink: onOpenLink)
+                    OutcomeImageCard(caption: caption, source: path, compact: false, gallery: allImages, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink)
                 case let .imageGallery(items):
                     if items.count == 1, let only = items.first {
-                        OutcomeImageCard(caption: only.caption, source: only.source, compact: false, gallery: allImages, onOpenLink: onOpenLink)
+                        OutcomeImageCard(caption: only.caption, source: only.source, compact: false, gallery: allImages, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink)
                     } else {
                         LazyVGrid(columns: galleryCols, alignment: .leading, spacing: 10) {
-                            ForEach(items) { item in OutcomeImageCard(caption: item.caption, source: item.source, compact: true, gallery: allImages, onOpenLink: onOpenLink) }
+                            ForEach(items) { item in OutcomeImageCard(caption: item.caption, source: item.source, compact: true, gallery: allImages, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink) }
                         }
                     }
                 case let .collapsible(summary, body):
-                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, projectSlug: projectSlug, gallery: allImages, onQuote: onQuote, onOpenLink: onOpenLink)
+                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, projectSlug: projectSlug, gallery: allImages, onQuote: onQuote, onPickElement: onPickElement, selectMode: selectMode, onOpenLink: onOpenLink)
                 }
             }
         }
@@ -876,13 +902,13 @@ struct TaskOutcomeWorkspaceView: View {
     let item: TaskItem; var sessionTasks: [TaskItem] = []; let keptUnread: Bool; var centeredMaxWidth: CGFloat? = nil
     var showInlineDecisionSubmit = false
     @ObservedObject var s: IdeStore
-    let onQuote: (String) -> Void; var onSelectTask: ((Int) -> Void)? = nil
+    let onQuote: (String) -> Void; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var onSelectTask: ((Int) -> Void)? = nil
     let onToggleKeepUnread: () -> Void
     @State private var showOriginalQuote = false; @State private var showRecalled = false
     @State private var expandedRecalledIds: Set<String> = []; @State private var openRecalledMenuId: String? = nil
     @State private var showEarlierRevisions = false; @State private var showSteps = false
     @State private var expandedStepIds: Set<Int> = []; @State private var htmlLoading = false; @State private var loadTimedOut = false
-    @State private var pinnedRev: Int? = nil
+    @State private var pinnedRev: Int? = nil; @State private var outcomeSelectMode = false; @State private var hoveringWidget = false
 
     struct OutcomeRevisionViewState: Equatable {
         let history: [TaskOutcomeRevision]; let displayed, latest: TaskOutcomeRevision?; let selectedRev: Int?; let showAll, hasNewerUpdate: Bool
@@ -909,18 +935,35 @@ struct TaskOutcomeWorkspaceView: View {
         return slug.isEmpty ? nil : slug
     }
     private var taskBaseDir: String? { s.resolvedProjectBaseDir(slug: taskProjectSlug ?? "") }
+    private func commitPickedElement(_ ref: WorkspaceElementRef) {
+        outcomeSelectMode = false
+        if let onPickElement { onPickElement(ref) } else { onQuote(ref.markdownQuote) }
+    }
     @ViewBuilder private func outcomeLabeled(_ label: String, markdown: String) -> some View {
-        if !markdown.isEmpty { VStack(alignment: .leading, spacing: 5) { Text(label).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: markdown, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) } }
+        if !markdown.isEmpty { VStack(alignment: .leading, spacing: 5) { Text(label).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: markdown, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) } }
     }
     @ViewBuilder private func outcomeEmbed(html: String, path: String, version: Int64, loading: Binding<Bool>) -> some View {
         if !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            TaskDashboard(id: item.id, version: version, customPath: path, loading: loading)
-                .frame(minHeight: 380, idealHeight: 500).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+            let widgetLabel = CalmRailModel.cleanTitle(item.title.isEmpty ? "HTML widget" : item.title)
+            ZStack(alignment: .topTrailing) {
+                TaskDashboard(id: item.id, version: version, customPath: path, loading: loading, selectMode: outcomeSelectMode, onQuote: onQuote, onPickElement: commitPickedElement, onExitSelectMode: { outcomeSelectMode = false })
+                    .frame(minHeight: 380, idealHeight: 500).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(outcomeSelectMode ? Ink.honey : Ink.line))
+                if hoveringWidget && !outcomeSelectMode {
+                    Button("Comment") { commitPickedElement(WorkspaceElementRef(label: widgetLabel, selector: "widget", tag: "widget", text: widgetLabel, frameHref: path, cropPath: "")) }
+                        .buttonStyle(HandPlain()).handCursor()
+                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
+                        .padding(.horizontal, 9).frame(height: 24)
+                        .background(Ink.bg.opacity(0.88), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Ink.strong))
+                        .padding(10)
+                        .help("Comment on this HTML widget (or select any text / click Select to pick an element inside)")
+                }
+            }.onHover { hoveringWidget = $0 }
         }
     }
     @ViewBuilder private func outcomeDiffBlock(_ diff: String) -> some View {
         if !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            VStack(alignment: .leading, spacing: 6) { Text("Code Diff").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted); DiffOutcomeView(diff: diff, onOpenFile: { _ = s.openFileTab(path: $0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }.padding(.top, 4)
+            VStack(alignment: .leading, spacing: 6) { Text("Code Diff").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted); DiffOutcomeView(diff: diff, onOpenFile: { _ = s.openFileTab(path: $0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode) }.padding(.top, 4)
         }
     }
 
@@ -1054,6 +1097,10 @@ struct TaskOutcomeWorkspaceView: View {
                                 }.buttonStyle(HandPlain()).handCursor().help("Jump to pending decision below")
                             }
                             Spacer(minLength: 8)
+                            Button { outcomeSelectMode.toggle() } label: {
+                                Text(outcomeSelectMode ? "Cancel select" : "Select").font(Ink.metaFont(.medium))
+                                    .foregroundStyle(outcomeSelectMode ? Ink.honey : Ink.muted).contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor().help("Select any image, chart, widget, or element to comment on (or ⌥Click any element)")
                             Button { s.speakTaskOutcome(item) } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: s.ttsSpeaking ? "stop.fill" : "speaker.wave.2").font(.system(size: 11))
@@ -1165,7 +1212,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 }.buttonStyle(HandPlain()).handCursor().help("Open live subagent transcript in right panel")
                             }.padding(.vertical, 2)
                         }
-                        if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
+                        if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                         if isFetching && stale && !timedOut {
                             HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }
                         } else if (s.taskOutcomeErrors.contains(item.id) || timedOut) && stale {
@@ -1199,7 +1246,7 @@ struct TaskOutcomeWorkspaceView: View {
                                             outcomeLabeled("Context", markdown: (!rWhy.isEmpty && !Self.isDuplicateWaitingCopy(rWhy, of: [rev.outcome])) ? rWhy : "")
                                             outcomeLabeled("Waiting on", markdown: (!rNeed.isEmpty && !Self.isDuplicateWaitingCopy(rNeed, of: [rWhy, rev.outcome])) ? rNeed : "")
                                             outcomeEmbed(html: rev.outcomeHtml, path: rev.id > 0 ? "/api/tasks/\(item.id)/outcome/view?rev=\(rev.id)" : "/api/tasks/\(item.id)/outcome/view", version: rev.id > 0 ? Int64(rev.id) : max(rev.at, item.updated, 1), loading: .constant(false))
-                                            if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
+                                            if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onPickElement: commitPickedElement, selectMode: outcomeSelectMode, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                                             outcomeDiffBlock(rev.outcomeDiff)
                                         }
                                     }

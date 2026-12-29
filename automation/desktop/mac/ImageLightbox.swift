@@ -82,6 +82,7 @@ struct LightboxItem: Equatable {
     private var activeNavHosts: [NSView] = []
     private var gallery: [LightboxItem] = []
     private var galleryIndex = 0
+    private var onCommentItem: ((LightboxItem) -> Void)?
     private var loadTask: Task<Void, Never>?
     private var localClickMon: Any?
     private var globalClickMon: Any?
@@ -375,6 +376,7 @@ struct LightboxItem: Equatable {
         let onZoomIn: () -> Void
         let onResetFit: () -> Void
         let onToggleNative: () -> Void
+        var onComment: (() -> Void)? = nil
 
         var body: some View {
             let atFit = zoom <= 1.02
@@ -413,6 +415,15 @@ struct LightboxItem: Equatable {
                         .background(atNative ? Ink.honeyBg : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(RoundedRectangle(cornerRadius: 6))
                 }.buttonStyle(HandPlain()).handCursor().help(isScaledDown ? "Toggle 1:1 native detail (1)" : "Toggle 2× zoom (1)")
+                if let onComment {
+                    Rectangle().fill(Ink.line).frame(width: 1, height: 14).padding(.horizontal, 4)
+                    Button(action: onComment) {
+                        Text("Comment").font(Ink.metaFont(.medium))
+                            .foregroundStyle(Ink.honey)
+                            .padding(.horizontal, 9).frame(height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 6))
+                    }.buttonStyle(HandPlain()).handCursor().help("Comment on this image")
+                }
             }
             .padding(.horizontal, 6).frame(height: 36)
             .background(Ink.card.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -431,7 +442,13 @@ struct LightboxItem: Equatable {
             onZoomOut: { [weak canvas] in canvas?.zoomBy(factor: 1.0 / 1.35, animated: true) },
             onZoomIn: { [weak canvas] in canvas?.zoomBy(factor: 1.35, animated: true) },
             onResetFit: { [weak canvas] in canvas?.resetFit(animated: true) },
-            onToggleNative: { [weak canvas] in canvas?.toggleNativeDetail() }
+            onToggleNative: { [weak canvas] in canvas?.toggleNativeDetail() },
+            onComment: onCommentItem == nil ? nil : { [weak self] in
+                guard let self, self.gallery.indices.contains(self.galleryIndex) else { return }
+                let item = self.gallery[self.galleryIndex], cb = self.onCommentItem
+                self.close()
+                cb?(item)
+            }
         )
     }
 
@@ -451,8 +468,9 @@ struct LightboxItem: Equatable {
         }
     }
 
-    func show(image: NSImage, title: String, localURL: URL?, items: [LightboxItem] = [], startIndex: Int = 0) {
+    func show(image: NSImage, title: String, localURL: URL?, items: [LightboxItem] = [], startIndex: Int = 0, onComment: ((LightboxItem) -> Void)? = nil) {
         close()
+        onCommentItem = onComment
         let seed = LightboxItem(source: localURL?.path ?? title, title: title, image: image, localURL: localURL)
         if items.count > 1 {
             gallery = items
@@ -552,6 +570,6 @@ struct LightboxItem: Equatable {
         if let m = localClickMon { NSEvent.removeMonitor(m); localClickMon = nil }
         if let m = globalClickMon { NSEvent.removeMonitor(m); globalClickMon = nil }
         panel?.onClose = {}; panel?.onKeyAction = { _ in false }; panel?.orderOut(nil)
-        panel = nil; activeCanvas = nil; activePillHost = nil; activeNavHosts.removeAll(); gallery.removeAll(); galleryIndex = 0
+        panel = nil; activeCanvas = nil; activePillHost = nil; activeNavHosts.removeAll(); gallery.removeAll(); galleryIndex = 0; onCommentItem = nil
     }
 }

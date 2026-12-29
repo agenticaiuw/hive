@@ -31,6 +31,11 @@ struct WorkspaceElementRef: Codable, Equatable {
     }
 
     var markdownQuote: String {
+        if tag.lowercased() == "img" || selector.lowercased() == "img" {
+            let title = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Image" : label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let src = frameHref.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "> [Selected image: `\(title)`\(src.isEmpty ? "" : " (\(src))")]"
+        }
         var header = "[Workspace element: `\(selector.isEmpty ? tag : selector)`"
         if !tag.isEmpty && !selector.lowercased().hasPrefix(tag.lowercased()) { header += " (\(tag))" }
         header += "]"
@@ -212,8 +217,71 @@ private final class DropForwardingWebView: WKWebView {
     }
 }
 
+struct SelectableDiffTextView: NSViewRepresentable {
+    let lines: [String]
+    let onQuote: (String) -> Void
+    private static let monoFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> ReplyTextView {
+        let view = ReplyTextView(frame: .zero)
+        view.isEditable = false; view.isSelectable = true; view.drawsBackground = false
+        view.textContainerInset = NSSize(width: 12, height: 6); view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = false
+        view.isVerticallyResizable = false; view.isHorizontallyResizable = false
+        view.delegate = context.coordinator; apply(view); return view
+    }
+    func updateNSView(_ view: ReplyTextView, context: Context) {
+        view.onQuote = onQuote; view.wraps = false
+        let joined = lines.joined(separator: "\n")
+        if view.sourceText != joined { apply(view) }
+    }
+    private func apply(_ view: ReplyTextView) {
+        let joined = lines.joined(separator: "\n")
+        view.sourceText = joined; view.isCode = true; view.wraps = false
+        let doc = NSMutableAttributedString()
+        let ps = NSMutableParagraphStyle(); ps.lineSpacing = 3
+        for (idx, line) in lines.enumerated() {
+            let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
+            let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
+            let isHunk = line.hasPrefix("@@")
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: Self.monoFont,
+                .foregroundColor: NSColor(isAdd ? Ink.good : (isDel ? Ink.alert : (isHunk ? Ink.honey : Ink.muted))),
+                .paragraphStyle: ps,
+            ]
+            if isAdd { attrs[.backgroundColor] = NSColor(Ink.goodBg.opacity(0.45)) }
+            else if isDel { attrs[.backgroundColor] = NSColor(Ink.alertBg.opacity(0.55)) }
+            let txt = (line.isEmpty ? " " : line) + (idx + 1 < lines.count ? "\n" : "")
+            doc.append(NSAttributedString(string: txt, attributes: attrs))
+        }
+        view.textStorage?.setAttributedString(doc)
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
+        guard let lm = nsView.layoutManager, let tc = nsView.textContainer else { return nil }
+        tc.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        lm.ensureLayout(for: tc)
+        let used = lm.usedRect(for: tc)
+        let minW = (proposal.width?.isFinite == true) ? max(240, proposal.width!) : 240
+        return CGSize(width: max(minW, ceil(used.width) + 28), height: max(22, ceil(used.height) + 14))
+    }
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? ReplyTextView else { return }
+            let snippet = view.selectedSnippet
+            if snippet.isEmpty {
+                QuoteFloatingPanel.shared.hide(ifOwner: view)
+                if ReplyTextView.active === view { ReplyTextView.active = nil }
+            } else {
+                if ReplyTextView.active !== view { ReplyTextView.active?.clearSelection() }
+                ReplyTextView.active = view
+                QuoteFloatingPanel.shared.show(for: view, snippet: snippet)
+            }
+        }
+    }
+}
+
 struct TaskDashboard: NSViewRepresentable {
-    let id: Int; let version: Int64; var customPath: String? = nil; @Binding var loading: Bool; var bridge: WorkspaceBridge? = nil; var onDropFile: ((URL) -> Void)? = nil; var onEmpty: (() -> Void)? = nil; var onFailed: ((String) -> Void)? = nil
+    let id: Int; let version: Int64; var customPath: String? = nil; @Binding var loading: Bool; var bridge: WorkspaceBridge? = nil; var selectMode: Bool = false; var onQuote: ((String) -> Void)? = nil; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var onExitSelectMode: (() -> Void)? = nil; var onDropFile: ((URL) -> Void)? = nil; var onEmpty: (() -> Void)? = nil; var onFailed: ((String) -> Void)? = nil
     static let base = URL(string: "hive-view://task/")!
     static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
     static let appLock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
@@ -305,9 +373,13 @@ struct TaskDashboard: NSViewRepresentable {
     static let diagScript = #"""
     (()=>{const h=location.hostname,ok=location.protocol==='hive-view:'||h==='127.0.0.1'||h==='localhost'||h==='[::1]';if(!ok||window.__hiveDiagOn)return;window.__hiveDiagOn=1;const buf=window.__hiveDiag=[];const fmt=a=>{if(a instanceof Error)return a.stack||a.message;if(a&&typeof a==='object'){try{return JSON.stringify(a);}catch{}}return String(a);};const push=(kind,msg)=>{const m=String(msg||'').replace(/\s+/g,' ').trim().slice(0,280);if(!m)return;const ev={kind,msg:m,href:location.href,at:Date.now()};buf.push(ev);if(buf.length>50)buf.shift();try{window.webkit?.messageHandlers?.hiveDiag?.postMessage({count:buf.length,event:ev});}catch{}};const ce=console.error;if(typeof ce==='function')console.error=function(...a){try{push('console.error',a.map(fmt).join(' '));}catch{}return ce.apply(this,a);};addEventListener('error',e=>{const m=e.message||(e.target&&(e.target.src||e.target.href)?'Failed to load '+(e.target.src||e.target.href):'');if(m)push('error',m+(e.filename?' ('+e.filename.split('/').pop()+':'+e.lineno+')':''));},true);addEventListener('unhandledrejection',e=>push('unhandledrejection',fmt(e.reason)));const of=window.fetch;if(typeof of==='function')window.fetch=function(inp,init){const u=typeof inp==='string'?inp:(inp&&inp.url)||'',m=(init&&init.method)||(inp&&inp.method)||'GET';return of.apply(this,arguments).then(r=>{if(r&&r.status>=400)push('fetch',m+' '+u+' -> '+r.status);return r;},err=>{push('fetch',m+' '+u+' -> '+fmt(err));throw err;});};const OW=window.WebSocket;if(typeof OW==='function'){class HWS extends OW{constructor(u,p){super(...arguments);this.addEventListener('error',()=>push('websocket','WebSocket error: '+u));}}window.WebSocket=HWS;}})();
     """#
+    // .defaultClient world (.atDocumentEnd, all frames): bridge text selection + ⌘E inside WKWebView (outcome_html / dashboards) to QuoteFloatingPanel.
+    static let outcomeSelectionScript = #"""
+    (()=>{if(window.__hiveOutSelOn)return;window.__hiveOutSelOn=1;const post=m=>{try{window.webkit?.messageHandlers?.hiveOutcomeSelect?.postMessage(m);}catch{}};let lastSig='';const emit=()=>{const sel=window.getSelection();if(!sel||sel.isCollapsed||!sel.rangeCount){if(lastSig){lastSig='';post({kind:'clear'});}return;}const anc=sel.anchorNode&&sel.anchorNode.nodeType===1?sel.anchorNode:sel.anchorNode?.parentElement;if(anc?.closest?.('input,textarea,[contenteditable="true"],#hive-pt-host')){if(lastSig){lastSig='';post({kind:'clear'});}return;}const text=sel.toString().trim().slice(0,4000);const r=sel.getRangeAt(0).getBoundingClientRect();if(!text||!r||(!r.width&&!r.height)){if(lastSig){lastSig='';post({kind:'clear'});}return;}const rect={x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),h:Math.round(r.height)};const sig=text.length+':'+rect.x+','+rect.y+','+rect.w+','+rect.h+':'+text.slice(0,32);if(sig===lastSig)return;lastSig=sig;post({kind:'selection',text,rect,frameHref:location.href});};document.addEventListener('selectionchange',emit);addEventListener('mouseup',()=>setTimeout(emit,0),true);addEventListener('keyup',emit,true);addEventListener('scroll',()=>{if(lastSig)emit();},true);addEventListener('blur',()=>{if(lastSig){lastSig='';post({kind:'clear'});}});addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&!e.shiftKey&&e.key.toLowerCase()==='e'){const sel=window.getSelection(),text=sel&&!sel.isCollapsed?sel.toString().trim().slice(0,4000):'';if(text){e.preventDefault();post({kind:'quote',text});try{sel.removeAllRanges();}catch{}lastSig='';}}},true);})();
+    """#
     // .defaultClient world (.atDocumentEnd, all frames): isolated Shadow DOM ⌖ Point-to-Edit element highlighter that embeds the clicked element inline into the main composer textbox (like @Quote).
     static let pointScript = #"""
-    (()=>{if(window.__hivePtOn)return;window.__hivePtOn=1;let on=false,root=null,box=null,tag=null;const post=m=>{try{window.webkit?.messageHandlers?.hivePoint?.postMessage(m);}catch{}};window.__hiveFrameOffset=href=>{const fs=[...document.querySelectorAll('iframe')];const f=fs.find(x=>href&&x.src&&(x.src===href||href.startsWith(x.src)))||fs.find(x=>x.getBoundingClientRect().width>40);if(!f)return[0,0];const r=f.getBoundingClientRect();return[Math.round(r.left),Math.round(r.top)];};const sel=el=>{if(!el||el.nodeType!==1)return'';if(el.id&&/^[A-Za-z_][\w-]*$/.test(el.id))return'#'+el.id;const out=[];for(let c=el;c&&c.nodeType===1&&c!==document.body&&c!==document.documentElement&&out.length<4;c=c.parentElement){if(c.id&&/^[A-Za-z_][\w-]*$/.test(c.id)){out.unshift('#'+c.id);break;}let s=c.tagName.toLowerCase();const cl=typeof c.className==='string'?c.className.trim().split(/\s+/).find(x=>/^[a-z][\w-]{1,22}$/i.test(x)):'';if(cl)s+='.'+cl;const sibs=c.parentElement?[...c.parentElement.children].filter(x=>x.tagName===c.tagName):[];if(sibs.length>1)s+=':nth-of-type('+(sibs.indexOf(c)+1)+')';out.unshift(s);}return out.join(' > ')||el.tagName.toLowerCase();};const lbl=el=>{const t=(el.getAttribute('aria-label')||el.innerText||el.value||el.getAttribute('placeholder')||'').replace(/\s+/g,' ').trim();const tg=el.tagName.toLowerCase();if(t)return(t.length>26?t.slice(0,25)+'…':t);return el.id?'#'+el.id:tg;};const mount=()=>{if(root)return root;const host=document.createElement('div');host.id='hive-pt-host';host.style.cssText='position:fixed;inset:0;pointer-events:none;z-index:2147483647';root=host.attachShadow({mode:'closed'});root.innerHTML='<style>.b{position:fixed;pointer-events:none;border:2px solid #5b9bf8;background:rgba(91,155,248,.13);border-radius:6px;display:none}.t{position:fixed;pointer-events:none;background:#15171c;color:#f3f4f6;border:1px solid #353a47;border-radius:6px;padding:2px 7px;font:11px/1.4 ui-monospace,Menlo,monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none}</style><div class="b"></div><div class="t"></div>';box=root.querySelector('.b');tag=root.querySelector('.t');(document.documentElement||document.body).append(host);return root;};const hideAll=()=>{if(box)box.style.display='none';if(tag)tag.style.display='none';};const setMode=v=>{on=!!v;if(!on)hideAll();for(const f of document.querySelectorAll('iframe')){try{f.contentWindow?.postMessage({__hivePointMode:on},'*');}catch{}}};window.__hiveSetPoint=setMode;addEventListener('message',e=>{if(e.data&&typeof e.data.__hivePointMode==='boolean')setMode(e.data.__hivePointMode);});addEventListener('pointermove',e=>{if(!on)return;const el=document.elementFromPoint(e.clientX,e.clientY);if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME')return;mount();const r=el.getBoundingClientRect();Object.assign(box.style,{display:'block',left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});tag.textContent=lbl(el)+'  '+sel(el);Object.assign(tag.style,{display:'block',left:Math.max(6,Math.min(innerWidth-266,r.left))+'px',top:Math.max(6,r.top-24)+'px'});},true);addEventListener('click',e=>{const el=e.target&&e.target.nodeType===1?e.target:e.target?.parentElement;if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME'||(!on&&!e.altKey))return;e.preventDefault();e.stopImmediatePropagation();const r=el.getBoundingClientRect(),s=sel(el),tg=el.tagName.toLowerCase(),text=(el.innerText||el.getAttribute('aria-label')||el.value||'').trim().slice(0,200),label=lbl(el);const rect={x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),h:Math.round(r.height)};setMode(false);requestAnimationFrame(()=>requestAnimationFrame(()=>post({kind:'pick',selector:s,tag:tg,text,label,rect,frameHref:location.href})));},true);addEventListener('keydown',e=>{if(e.key==='Escape'&&on){e.preventDefault();setMode(false);post({kind:'mode',active:false});}},true);})();
+    (()=>{if(window.__hivePtOn)return;window.__hivePtOn=1;let on=false,root=null,box=null,tag=null;const post=m=>{try{window.webkit?.messageHandlers?.hivePoint?.postMessage(m);}catch{}};window.__hiveFrameOffset=href=>{const fs=[...document.querySelectorAll('iframe')];const f=fs.find(x=>href&&x.src&&(x.src===href||href.startsWith(x.src)))||fs.find(x=>x.getBoundingClientRect().width>40);if(!f)return[0,0];const r=f.getBoundingClientRect();return[Math.round(r.left),Math.round(r.top)];};const sel=el=>{if(!el||el.nodeType!==1)return'';if(el.id&&/^[A-Za-z_][\w-]*$/.test(el.id))return'#'+el.id;const out=[];for(let c=el;c&&c.nodeType===1&&c!==document.body&&c!==document.documentElement&&out.length<4;c=c.parentElement){if(c.id&&/^[A-Za-z_][\w-]*$/.test(c.id)){out.unshift('#'+c.id);break;}let s=c.tagName.toLowerCase();const cl=typeof c.className==='string'?c.className.trim().split(/\s+/).find(x=>/^[a-z][\w-]{1,22}$/i.test(x)):'';if(cl)s+='.'+cl;const sibs=c.parentElement?[...c.parentElement.children].filter(x=>x.tagName===c.tagName):[];if(sibs.length>1)s+=':nth-of-type('+(sibs.indexOf(c)+1)+')';out.unshift(s);}return out.join(' > ')||el.tagName.toLowerCase();};const lbl=el=>{const tg=el.tagName.toLowerCase();if(tg==='img'){const a=(el.getAttribute('alt')||el.getAttribute('aria-label')||'').trim();const s=el.currentSrc||el.getAttribute('src')||'';const nm=s?decodeURIComponent(s.split('?')[0].split('/').pop()||''):'';const raw=a||nm||'Image';return raw.length>26?raw.slice(0,25)+'…':raw;}if(tg==='svg')return(el.getAttribute('aria-label')||el.querySelector('title')?.textContent||'Chart').trim().slice(0,26);if(tg==='table')return'Table';if(tg==='pre')return'Code block';const t=(el.getAttribute('aria-label')||el.innerText||el.value||el.getAttribute('placeholder')||'').replace(/\s+/g,' ').trim();if(t)return(t.length>26?t.slice(0,25)+'…':t);return el.id?'#'+el.id:tg;};const mount=()=>{if(root)return root;const host=document.createElement('div');host.id='hive-pt-host';host.style.cssText='position:fixed;inset:0;pointer-events:none;z-index:2147483647';root=host.attachShadow({mode:'closed'});root.innerHTML='<style>.b{position:fixed;pointer-events:none;border:2px solid #5b9bf8;background:rgba(91,155,248,.13);border-radius:6px;display:none}.t{position:fixed;pointer-events:none;background:#15171c;color:#f3f4f6;border:1px solid #353a47;border-radius:6px;padding:2px 7px;font:11px/1.4 ui-monospace,Menlo,monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none}</style><div class="b"></div><div class="t"></div>';box=root.querySelector('.b');tag=root.querySelector('.t');(document.documentElement||document.body).append(host);return root;};const hideAll=()=>{if(box)box.style.display='none';if(tag)tag.style.display='none';};const setMode=v=>{on=!!v;if(!on)hideAll();for(const f of document.querySelectorAll('iframe')){try{f.contentWindow?.postMessage({__hivePointMode:on},'*');}catch{}}};window.__hiveSetPoint=setMode;addEventListener('message',e=>{if(e.data&&typeof e.data.__hivePointMode==='boolean')setMode(e.data.__hivePointMode);});addEventListener('pointermove',e=>{if(!on)return;const el=document.elementFromPoint(e.clientX,e.clientY);if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME')return;mount();const r=el.getBoundingClientRect();Object.assign(box.style,{display:'block',left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});tag.textContent=lbl(el)+'  '+sel(el);Object.assign(tag.style,{display:'block',left:Math.max(6,Math.min(innerWidth-266,r.left))+'px',top:Math.max(6,r.top-24)+'px'});},true);addEventListener('click',e=>{const el=e.target&&e.target.nodeType===1?e.target:e.target?.parentElement;if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME'||(!on&&!e.altKey))return;e.preventDefault();e.stopImmediatePropagation();const r=el.getBoundingClientRect(),s=sel(el),tg=el.tagName.toLowerCase(),src=tg==='img'?(el.currentSrc||el.getAttribute('src')||''):'',text=(el.getAttribute('alt')||el.innerText||el.getAttribute('aria-label')||el.value||'').trim().slice(0,200),label=lbl(el);const rect={x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),h:Math.round(r.height)};setMode(false);requestAnimationFrame(()=>requestAnimationFrame(()=>post({kind:'pick',selector:s,tag:tg,text,label,src,rect,frameHref:location.href})));},true);addEventListener('keydown',e=>{if(e.key==='Escape'&&on){e.preventDefault();setMode(false);post({kind:'mode',active:false});}},true);})();
     """#
     private static let mediaCache: NSCache<NSString, CachedSchemePayload> = { let c = NSCache<NSString, CachedSchemePayload>(); c.totalCostLimit = 64 * 1024 * 1024; return c }()
     private static let htmlCache: NSCache<NSString, NSData> = { let c = NSCache<NSString, NSData>(); c.totalCostLimit = 24 * 1024 * 1024; return c }()
@@ -338,11 +410,18 @@ struct TaskDashboard: NSViewRepresentable {
         config.userContentController.addUserScript(WKUserScript(source: Self.mediaScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .page))
         if bridge != nil {
             config.userContentController.add(context.coordinator, contentWorld: .page, name: "hiveDiag")
-            config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "hivePoint")
             config.userContentController.addUserScript(WKUserScript(source: Self.diagScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        if bridge != nil || onPickElement != nil {
+            config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "hivePoint")
             config.userContentController.addUserScript(WKUserScript(source: Self.pointScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .defaultClient))
         }
+        if onQuote != nil {
+            config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "hiveOutcomeSelect")
+            config.userContentController.addUserScript(WKUserScript(source: Self.outcomeSelectionScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .defaultClient))
+        }
         let view = DropForwardingWebView(frame: .zero, configuration: config); view.navigationDelegate = context.coordinator; view.uiDelegate = context.coordinator
+        context.coordinator.webView = view
         view.onDropFile = onDropFile
         if onDropFile != nil {
             view.registerForDraggedTypes([.fileURL, .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
@@ -353,27 +432,44 @@ struct TaskDashboard: NSViewRepresentable {
         view.alphaValue = 0; view.wantsLayer = true; view.layer?.cornerRadius = 16; view.layer?.masksToBounds = true
         return view
     }
-    func updateNSView(_ view: WKWebView, context: Context) { (view as? DropForwardingWebView)?.onDropFile = onDropFile; context.coordinator.onEmpty = onEmpty; context.coordinator.onFailed = onFailed; context.coordinator.bridge = bridge; bridge?.webView = view; context.coordinator.show(id, version, customPath: customPath, in: view, inViewUpdate: true) }
+    func updateNSView(_ view: WKWebView, context: Context) {
+        (view as? DropForwardingWebView)?.onDropFile = onDropFile
+        context.coordinator.webView = view; context.coordinator.onEmpty = onEmpty; context.coordinator.onFailed = onFailed; context.coordinator.bridge = bridge
+        context.coordinator.onQuote = onQuote; context.coordinator.onPickElement = onPickElement; context.coordinator.onExitSelectMode = onExitSelectMode
+        context.coordinator.syncSelectMode(selectMode, in: view)
+        bridge?.webView = view; context.coordinator.show(id, version, customPath: customPath, in: view, inViewUpdate: true)
+    }
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        QuoteFloatingPanel.shared.hide(ifOwner: view)
         coordinator.cancel()
         view.stopLoading()
         view.navigationDelegate = nil; view.uiDelegate = nil
         let ucc = view.configuration.userContentController; ucc.removeAllUserScripts(); ucc.removeScriptMessageHandler(forName: "hive")
         ucc.removeScriptMessageHandler(forName: "hiveDiag", contentWorld: .page); ucc.removeScriptMessageHandler(forName: "hivePoint", contentWorld: .defaultClient)
+        ucc.removeScriptMessageHandler(forName: "hiveOutcomeSelect", contentWorld: .defaultClient)
     }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, WKURLSchemeHandler {
         private var shown = "", html = Data(), task = 0, loadedTask = Int.min, loadedPath = "", loadedServer = ""
-        private var pendingDoc = Data(), docSeq = 0, fetchSeq = 0
+        private var pendingDoc = Data(), docSeq = 0, fetchSeq = 0, lastSelectMode = false
         private var navigation: WKNavigation?, fetchTask: Task<Void, Never>?, revealTask: Task<Void, Never>?, fetching = Set<ObjectIdentifier>()
         private var downloads: [WKDownload: URL] = [:]
         private let loading: Binding<Bool>
         private var wantLoading = false
+        weak var webView: WKWebView?
         var bridge: WorkspaceBridge?
+        var onQuote: ((String) -> Void)?
+        var onPickElement: ((WorkspaceElementRef) -> Void)?
+        var onExitSelectMode: (() -> Void)?
         var onEmpty: (() -> Void)?
         var onFailed: ((String) -> Void)?
         private var docLoading = false
         init(loading: Binding<Bool>, bridge: WorkspaceBridge?) { self.loading = loading; self.bridge = bridge }
+        func syncSelectMode(_ on: Bool, in view: WKWebView) {
+            guard bridge == nil, on != lastSelectMode else { return }
+            lastSelectMode = on
+            view.evaluateJavaScript("window.__hiveSetPoint?.(\(on ? "true" : "false"))", in: nil, in: .defaultClient) { _ in }
+        }
         func cancel() {
             shown = ""; navigation = nil; docLoading = false; fetchSeq += 1
             fetchTask?.cancel(); fetchTask = nil; revealTask?.cancel(); revealTask = nil
@@ -462,10 +558,61 @@ struct TaskDashboard: NSViewRepresentable {
                 if let ev = m["event"] as? [String: Any] { bridge?.recordDiag(ev) }
                 return
             }
+            if message.name == "hiveOutcomeSelect" {
+                let kind = m["kind"] as? String ?? ""
+                guard let wv = webView else { return }
+                if kind == "clear" { QuoteFloatingPanel.shared.hide(ifOwner: wv); return }
+                let text = (m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { QuoteFloatingPanel.shared.hide(ifOwner: wv); return }
+                if kind == "quote" { QuoteFloatingPanel.shared.hide(ifOwner: wv); onQuote?(text); return }
+                if kind == "selection", let rectDict = m["rect"] as? [String: Any] {
+                    let rx = CGFloat((rectDict["x"] as? NSNumber)?.doubleValue ?? 0)
+                    let ry = CGFloat((rectDict["y"] as? NSNumber)?.doubleValue ?? 0)
+                    let rw = max(4, CGFloat((rectDict["w"] as? NSNumber)?.doubleValue ?? 0))
+                    let rh = max(14, CGFloat((rectDict["h"] as? NSNumber)?.doubleValue ?? 0))
+                    let viewY = wv.isFlipped ? ry : (wv.bounds.height - ry - rh)
+                    let rectInView = NSRect(x: rx, y: viewY, width: rw, height: rh)
+                    if ReplyTextView.active != nil { ReplyTextView.active?.clearSelection(); ReplyTextView.active = nil }
+                    QuoteFloatingPanel.shared.show(for: wv, rectInView: rectInView, snippet: text) { [weak self, weak wv] in
+                        self?.onQuote?(text)
+                        wv?.evaluateJavaScript("try{window.getSelection()?.removeAllRanges()}catch{}", in: nil, in: .page) { _ in }
+                    }
+                }
+                return
+            }
             if message.name == "hivePoint" {
                 let kind = m["kind"] as? String ?? ""
-                if kind == "mode" { bridge?.togglePoint(m["active"] as? Bool ?? false) }
-                else if kind == "pick" { bridge?.handlePointPick(payload: m, isMainFrame: message.frameInfo.isMainFrame) }
+                if let bridge {
+                    if kind == "mode" { bridge.togglePoint(m["active"] as? Bool ?? false) }
+                    else if kind == "pick" { bridge.handlePointPick(payload: m, isMainFrame: message.frameInfo.isMainFrame) }
+                    return
+                }
+                if kind == "mode" {
+                    if (m["active"] as? Bool) == false { lastSelectMode = false; onExitSelectMode?() }
+                } else if kind == "pick", let onPickElement {
+                    lastSelectMode = false; onExitSelectMode?()
+                    let selector = m["selector"] as? String ?? "", tag = m["tag"] as? String ?? ""
+                    let text = m["text"] as? String ?? "", label = m["label"] as? String ?? ""
+                    let imgSrc = m["src"] as? String ?? "", frameHref = m["frameHref"] as? String ?? ""
+                    let rectDict = m["rect"] as? [String: Any] ?? [:]
+                    let wv = webView
+                    Task {
+                        var localCropPath = ""
+                        if let wv, wv.bounds.width > 16, wv.bounds.height > 16 {
+                            let rx = CGFloat((rectDict["x"] as? NSNumber)?.doubleValue ?? 0)
+                            let ry = CGFloat((rectDict["y"] as? NSNumber)?.doubleValue ?? 0)
+                            let rw = CGFloat((rectDict["w"] as? NSNumber)?.doubleValue ?? 0)
+                            let rh = CGFloat((rectDict["h"] as? NSNumber)?.doubleValue ?? 0)
+                            let raw = rw > 2 && rh > 2 ? CGRect(x: rx, y: ry, width: rw, height: rh).insetBy(dx: -12, dy: -12) : wv.bounds
+                            let clamped = raw.intersection(wv.bounds)
+                            let cfg = WKSnapshotConfiguration(); cfg.rect = clamped.width >= 16 && clamped.height >= 16 ? clamped : wv.bounds
+                            let img: NSImage? = await withCheckedContinuation { cont in wv.takeSnapshot(with: cfg) { img, _ in cont.resume(returning: img) } }
+                            if let img, let tiff = img.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]),
+                               let saved = try? ChatAttachments.save(png, extension: "png") { localCropPath = saved.path }
+                        }
+                        onPickElement(WorkspaceElementRef(label: label, selector: selector, tag: tag, text: text, frameHref: imgSrc.isEmpty ? frameHref : imgSrc, cropPath: localCropPath))
+                    }
+                }
                 return
             }
             guard let type = m["type"] as? String else { return }

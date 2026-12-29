@@ -295,7 +295,20 @@ export function normalizeProjectLinks(raw) {
 
 export function formatPickedElementChip(raw = {}) {
   const el = raw?.element && typeof raw.element === 'object' ? raw.element : raw;
+  const kind = String(el?.kind || '').trim().toLowerCase();
+  const label = String(el?.label || '').replace(/\s+/g, ' ').trim();
   const tag = String(el?.tag || el?.tagName || '').trim().toLowerCase();
+  if (kind === 'image' || tag === 'img') {
+    const nm = label || 'Image';
+    return `Image: ${nm.length > 26 ? `${nm.slice(0, 25)}…` : nm}`;
+  }
+  if (kind === 'widget' || kind === 'diff' || kind === 'table' || kind === 'code' || kind === 'chart') {
+    const prefix = { widget: 'Widget', diff: 'Diff', table: 'Table', code: 'Code', chart: 'Chart' }[kind];
+    if (label && label.toLowerCase() !== prefix.toLowerCase()) {
+      return `${prefix}: ${label.length > 24 ? `${label.slice(0, 23)}…` : label}`;
+    }
+    return prefix;
+  }
   const id = String(el?.id || '').trim().replace(/^#/, '');
   const clsArr = Array.isArray(el?.classes)
     ? el.classes
@@ -307,10 +320,17 @@ export function formatPickedElementChip(raw = {}) {
 }
 
 export function formatPickedElementPrompt(el = {}) {
+  const kind = String(el.kind || '').trim().toLowerCase();
+  const src = String(el.src || '').trim();
+  const label = String(el.label || '').replace(/\s+/g, ' ').trim();
+  const text = String(el.text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (kind === 'image' || src) {
+    const title = label || 'Image';
+    return `> Selected image: \`${title}\`${src ? ` (${src})` : ''}${text && text !== title ? ` — “${text}”` : ''}`;
+  }
   const chip = el.chip || formatPickedElementChip(el);
   const selector = String(el.selector || '').trim();
   const url = String(el.url || '').trim();
-  const text = String(el.text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   const meta = [selector ? `selector: \`${selector}\`` : '', url ? `url: ${url}` : ''].filter(Boolean).join(', ');
   return `> Selected element: \`${chip}\`${meta ? ` (${meta})` : ''}${text ? ` — “${text}”` : ''}`;
 }

@@ -25,6 +25,7 @@
       <button type="button" id="lb-pct" aria-label="Reset zoom" title="Reset to Fit (0)">Fit</button>
       <button type="button" id="lb-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
       <button type="button" id="lb-native" aria-label="Actual size" title="Toggle 1:1 native detail (1)">1:1</button>
+      <button type="button" id="lb-comment" aria-label="Comment on image" title="Comment on this image">Comment</button>
     </div>
   </div>
 </dialog>
@@ -94,6 +95,7 @@
   </form></div></div>
 </main>
 <button type="button" id="sel-reply">Quote<span class="kbd">⌘E</span></button>
+<div id="outcome-pick-box" aria-hidden="true"></div><div id="outcome-pick-tag" aria-hidden="true"></div>
 <script>
 'use strict';
 Promise.all([import('./chat.js'), import('./panels.js'), import('./calm-rail-v5.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, createImageLightboxController, foldLogBlocks, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, reconcileLogDelivery, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, findProjectMeta, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget, createFileViewerController }, { createCalmRailV5Controller, activeBackingSubagent, bindStructuredReviewHandlers, hasStructuredReviewFields, createOptimisticWaitingGuard, createWebDraftStore, renderThoughtDisclosureHtml }]) => {
@@ -823,20 +825,104 @@ function quoteIntoPrompt(snippet) {
   hideSelReply();
 }
 function hideSelReply() { const b = $('#sel-reply'); if (b) b.style.display = 'none'; }
+function showSelReplyAt(rect, onCommit) {
+  const b = $('#sel-reply'); if (!b || !rect) return;
+  b.style.left = `${Math.max(8, Math.min(innerWidth - 132, rect.left + rect.width / 2 - 58))}px`;
+  b.style.top = `${Math.max(8, rect.top >= 44 ? rect.top - 38 : rect.bottom + 8)}px`;
+  b.style.display = 'inline-flex';
+  b.onmousedown = e => e.preventDefault();
+  b.onclick = () => { onCommit?.(); hideSelReply(); };
+}
+function pickElementIntoPrompt(picked) {
+  if (!picked || typeof picked !== 'object') return;
+  if (v5?.isActive() && v5.pickElement?.(picked)) { hideSelReply(); return; }
+  const label = String(picked.label || picked.chip || picked.tag || 'element').trim();
+  const src = String(picked.src || '').trim();
+  const txt = String(picked.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const ref = (picked.kind === 'image' || src)
+    ? `[Selected image: \`${label}\`${src ? ` (${src})` : ''}]${txt && txt !== label ? ` "${txt}"` : ''}`
+    : `[Selected element: \`${picked.selector || picked.tag || label}\`]${txt ? ` "${txt}"` : ''}`;
+  quoteIntoPrompt(ref);
+}
+function describeOutcomeElement(el) {
+  if (!el || el.nodeType !== 1) return null;
+  const host = el.closest?.('[data-outcome-el]') || el;
+  const explicitKind = host.getAttribute?.('data-outcome-el') || '';
+  const target = explicitKind ? host : el;
+  const tag = String(target.tagName || '').toLowerCase();
+  const imgEl = tag === 'img' ? target : (explicitKind === 'image' ? target.querySelector?.('img') : null);
+  const kind = explicitKind || (tag === 'img' ? 'image' : (tag === 'svg' || tag === 'canvas' ? 'chart' : (tag === 'table' ? 'table' : (tag === 'pre' || tag === 'code' ? 'code' : (tag === 'iframe' ? 'widget' : 'element')))));
+  const src = target.getAttribute?.('data-outcome-src') || imgEl?.getAttribute?.('src') || imgEl?.currentSrc || '';
+  const rawLabel = target.getAttribute?.('data-outcome-label') || imgEl?.getAttribute?.('alt') || target.getAttribute?.('aria-label') || (kind === 'table' ? 'Table' : kind === 'code' ? 'Code block' : kind === 'chart' ? 'Chart' : '');
+  const text = String(target.innerText || imgEl?.alt || rawLabel || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+  const label = (rawLabel || (src ? decodeURIComponent(src.split('?')[0].split('/').pop() || '') : '') || text || tag || 'Element').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const selParts = [];
+  for (let cur = target; cur && cur.nodeType === 1 && !cur.classList?.contains?.('task-ws') && selParts.length < 3; cur = cur.parentElement) {
+    let seg = cur.tagName.toLowerCase();
+    const cls = typeof cur.className === 'string' ? cur.className.trim().split(/\s+/).find(c => /^[a-z][\w-]{1,22}$/i.test(c)) : '';
+    if (cls) seg += '.' + cls;
+    selParts.unshift(seg);
+  }
+  const selector = selParts.join(' > ') || tag || 'element';
+  const chip = kind === 'image' ? `Image: ${label.slice(0, 26)}` : (kind === 'diff' ? `Diff: ${label.slice(0, 24)}` : (kind === 'widget' ? `Widget: ${label.slice(0, 22)}` : (kind === 'table' ? 'Table' : (kind === 'code' ? 'Code block' : (kind === 'chart' ? 'Chart' : `<${tag || 'element'}>`)))));
+  return { kind, tag: imgEl ? 'img' : tag, label, chip, selector, text, ...(src ? { src } : {}) };
+}
+function commentOutcomeElement(btnOrEl) {
+  const host = btnOrEl?.closest?.('[data-outcome-el]') || btnOrEl;
+  const info = describeOutcomeElement(host);
+  if (info) pickElementIntoPrompt(info);
+}
+let outcomeSelectOn = false;
+function setOutcomeSelect(on) {
+  outcomeSelectOn = !!on;
+  document.querySelectorAll('[data-outcome-select-toggle]').forEach(btn => {
+    btn.classList.toggle('is-selecting', outcomeSelectOn);
+    btn.textContent = outcomeSelectOn ? 'Cancel select' : 'Select';
+  });
+  const box = $('#outcome-pick-box'), tag = $('#outcome-pick-tag');
+  if (!outcomeSelectOn && box && tag) { box.style.display = tag.style.display = 'none'; }
+  document.querySelectorAll('iframe.outcome-frame').forEach(f => {
+    try { f.contentWindow?.postMessage({ type: 'hive:point', on: outcomeSelectOn }, '*'); } catch {}
+  });
+}
+function toggleOutcomeSelect(force) { setOutcomeSelect(typeof force === 'boolean' ? force : !outcomeSelectOn); }
+document.addEventListener('pointermove', e => {
+  if (!outcomeSelectOn) return;
+  const box = $('#outcome-pick-box'), tag = $('#outcome-pick-tag'); if (!box || !tag) return;
+  const raw = document.elementFromPoint(e.clientX, e.clientY);
+  const ws = raw?.closest?.('.task-ws');
+  if (!raw || !ws || raw.closest?.('.task-ws-meta, [data-comment-el], #sel-reply') || raw.tagName === 'IFRAME') {
+    box.style.display = tag.style.display = 'none'; return;
+  }
+  const target = raw.closest?.('[data-outcome-el], .ev-shot-wrap, pre, table, svg, .md-math-block, .ctrl-card, .diff-card, p, li, h1, h2, h3, blockquote') || raw;
+  const r = target.getBoundingClientRect();
+  if (!r || r.width < 4 || r.height < 4) { box.style.display = tag.style.display = 'none'; return; }
+  Object.assign(box.style, { display: 'block', left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+  const info = describeOutcomeElement(target);
+  tag.textContent = info ? `${info.chip}${info.label && !info.chip.includes(info.label) ? ` — ${info.label}` : ''}` : target.tagName.toLowerCase();
+  Object.assign(tag.style, { display: 'block', left: `${Math.max(6, Math.min(innerWidth - 268, r.left))}px`, top: `${Math.max(6, r.top - 24)}px` });
+}, true);
+document.addEventListener('click', e => {
+  if (!outcomeSelectOn && !e.altKey) return;
+  const raw = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+  if (!raw || raw.closest?.('.task-ws-meta, [data-comment-el], #sel-reply, #v5-session-composer, .v5-composer-dock, #bar, #ask') || raw.tagName === 'IFRAME') return;
+  if (!raw.closest?.('.task-ws')) return;
+  const target = raw.closest?.('[data-outcome-el], .ev-shot-wrap, pre, table, svg, .md-math-block, .ctrl-card, .diff-card, p, li, h1, h2, h3, blockquote') || raw;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const info = describeOutcomeElement(target);
+  setOutcomeSelect(false);
+  if (info) pickElementIntoPrompt(info);
+}, true);
 document.addEventListener('selectionchange', () => {
   const b = $('#sel-reply'); if (!b) return;
   const sel = getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) { b.style.display = 'none'; return; }
   const text = sel.toString().trim();
   const anchor = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
-  if (!text || !anchor?.closest?.('#view .msg, #view .md-rich, #view .live-progress, #view .reply-preview, #v5-root .msg, #v5-root .md-rich, #v5-root .task-ws-body, #v5-root .live-progress, #v5-root .reply-preview')) { b.style.display = 'none'; return; }
+  if (!text || anchor?.closest?.('input, textarea, [contenteditable="true"], .v5-comp-editor, .task-ws-meta, button.el-comment-btn') || !anchor?.closest?.('#view .msg, #view .md-rich, #view .task-ws, #view .live-progress, #view .reply-preview, #v5-root .msg, #v5-root .md-rich, #v5-root .task-ws, #v5-root .task-ws-body, #v5-root .live-progress, #v5-root .reply-preview')) { b.style.display = 'none'; return; }
   const rect = sel.getRangeAt(0).getBoundingClientRect();
   if (!rect || (!rect.width && !rect.height)) { b.style.display = 'none'; return; }
-  b.style.left = `${Math.max(8, Math.min(innerWidth - 116, rect.left + rect.width / 2 - 54))}px`;
-  b.style.top = `${Math.max(8, rect.top >= 40 ? rect.top - 36 : rect.bottom + 8)}px`;
-  b.style.display = 'inline-flex';
-  b.onmousedown = e => e.preventDefault();
-  b.onclick = () => { quoteIntoPrompt(text); sel.removeAllRanges(); };
+  showSelReplyAt(rect, () => { quoteIntoPrompt(text); sel.removeAllRanges(); });
 });
 let webPointOn = false;
 function setWebPointBtn(on) {
@@ -948,14 +1034,41 @@ function loadDash() {
 }
 addEventListener('message', e => {
   const type = String(e.data?.type || '').replace(/^hive:/, ''), body = e.data?.body;
-  if (!['action', 'state', 'openNative', 'draft', 'pointPick', 'applySetting'].includes(type)) return;
+  if (!['action', 'state', 'openNative', 'draft', 'pointPick', 'pointMode', 'selection', 'quote', 'applySetting'].includes(type)) return;
+  const srcFrame = [...document.querySelectorAll('iframe.outcome-frame, #dash')].find(f => f.contentWindow === e.source) || null;
+  if (type === 'selection' && srcFrame) {
+    const txt = String(body?.text || '').trim(), r = body?.rect;
+    if (!txt || !r || (!r.width && !r.height)) { hideSelReply(); return; }
+    const fr = srcFrame.getBoundingClientRect();
+    const mapped = { left: fr.left + Number(r.left || 0), top: fr.top + Number(r.top || 0), width: Number(r.width || 0), height: Number(r.height || 0), bottom: fr.top + Number(r.top || 0) + Number(r.height || 0) };
+    if (mapped.bottom < fr.top || mapped.top > fr.bottom) { hideSelReply(); return; }
+    showSelReplyAt(mapped, () => {
+      quoteIntoPrompt(txt);
+      try { srcFrame.contentWindow?.postMessage({ type: 'hive:clearSelection' }, '*'); } catch {}
+    });
+    return;
+  }
+  if (type === 'quote' && srcFrame) {
+    const txt = String(body?.text || '').trim();
+    if (txt) quoteIntoPrompt(txt);
+    return;
+  }
+  if (type === 'pointMode' && srcFrame) {
+    if (!body?.active && outcomeSelectOn) setOutcomeSelect(false);
+    return;
+  }
   if (type === 'applySetting' && body?.key) return void applyTaskSetting(body.key, body.value, body.extra || null, openPanelTaskId || chat);
-  if (type === 'pointPick' && e.source === $('#dash')?.contentWindow) {
-    setWebPointBtn(false);
-    const s = String(body?.selector || body?.tag || 'element'), tg = String(body?.tag || '');
-    const txt = String(body?.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-    const ref = `[Workspace element: \`${s}\`${tg && !s.toLowerCase().startsWith(tg.toLowerCase()) ? ` (${tg})` : ''}]${txt ? ` "${txt}"` : ''}`;
-    return void quoteIntoPrompt(ref);
+  if (type === 'pointPick' && srcFrame) {
+    if (srcFrame.id === 'dash') setWebPointBtn(false);
+    if (outcomeSelectOn) setOutcomeSelect(false);
+    const kind = String(body?.kind || (body?.src ? 'image' : 'element'));
+    const label = String(body?.label || body?.selector || body?.tag || 'Element').trim();
+    const tag = String(body?.tag || '').toLowerCase();
+    const src = String(body?.src || '').trim();
+    const selector = String(body?.selector || tag || 'element');
+    const text = String(body?.text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const chip = kind === 'image' ? `Image: ${label.slice(0, 26)}` : (kind === 'chart' ? 'Chart' : (kind === 'table' ? 'Table' : (kind === 'code' ? 'Code block' : (label ? label.slice(0, 28) : `<${tag || 'element'}>`))));
+    return void pickElementIntoPrompt({ kind, tag, label, chip, selector, text, ...(src ? { src } : {}) });
   }
   if (type === 'draft' && body?.key) return void saveDraft(body.key, body.text || '');
   if (type === 'openNative' && body?.target) return void openHiveTarget(body.target);
@@ -1168,7 +1281,11 @@ document.addEventListener('visibilitychange', () => accounts());
 const note = t => { const el = $('#note'); if (el) el.textContent = t; };
 const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '36px'; b.style.height = `${Math.min(Math.max(b.scrollHeight, 36), 200)}px`; if (end) c.scrollTop = c.scrollHeight; const blank = !b.value.trim() && !files.count && !currentChoice(); $('#send').disabled = blank; if ($('#queue-btn')) $('#queue-btn').disabled = blank; syncComposer(); };
 let sendQueue = Promise.resolve();
-const lightbox = createImageLightboxController({ dlg: $('#img-lightbox'), stage: $('#lb-stage'), img: $('#lb-img'), outBtn: $('#lb-out'), pctBtn: $('#lb-pct'), inBtn: $('#lb-in'), nativeBtn: $('#lb-native'), prevBtn: $('#lb-prev'), nextBtn: $('#lb-next'), countEl: $('#lb-count') });
+const lightbox = createImageLightboxController({ dlg: $('#img-lightbox'), stage: $('#lb-stage'), img: $('#lb-img'), outBtn: $('#lb-out'), pctBtn: $('#lb-pct'), inBtn: $('#lb-in'), nativeBtn: $('#lb-native'), prevBtn: $('#lb-prev'), nextBtn: $('#lb-next'), countEl: $('#lb-count'), commentBtn: $('#lb-comment'), onComment: item => {
+  if (!item?.src) return;
+  const label = String(item.title || decodeURIComponent(String(item.src).split('?')[0].split('/').pop() || '') || 'Image').trim();
+  pickElementIntoPrompt({ kind: 'image', tag: 'img', label, chip: `Image: ${label.slice(0, 26)}`, selector: 'img', src: item.src, text: label });
+} });
 const openLightbox = (src, title = 'Photo', items = null, startIndex = -1) => lightbox.open(src, title, items, startIndex);
 const projectContextFor = (projRaw = '') => {
   const slug = String(projRaw || '').trim();
@@ -1312,14 +1429,18 @@ bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid
 const openAlwaysOnRoute = () => { v5?.closeSettings?.(); v5?.openRoute?.('alwayson'); };
 Object.assign(window, { openAlwaysOnRoute, openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
   openAgentView: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id),
-  openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, setApprovalPolicy, retry });
+  openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, commentOutcomeElement, toggleOutcomeSelect, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, setApprovalPolicy, retry });
 document.addEventListener('click', e => {
   if (!e.target.closest('#more summary')) $('#more').open = false;
   document.querySelectorAll('.ov-menu[open]').forEach(el => { if (!el.contains(e.target)) el.open = false; });
   if (openPop && !e.target.closest('.pop-wrap')) { openPop = ''; renderAiPicks(); }
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { if (ttsSpeaking) { e.preventDefault(); readAloud.stop(); note('Stopped reading.'); } $('#more').open = false; if (openPop) { openPop = ''; renderAiPicks(); } if (replyTargets.length) clearReplyTarget(); }
+  if (e.key === 'Escape') {
+    if (outcomeSelectOn) { e.preventDefault(); e.stopImmediatePropagation(); setOutcomeSelect(false); return; }
+    if (ttsSpeaking) { e.preventDefault(); readAloud.stop(); note('Stopped reading.'); }
+    $('#more').open = false; if (openPop) { openPop = ''; renderAiPicks(); } if (replyTargets.length) clearReplyTarget();
+  }
   if ($('main').inert || $('#spot')?.open || $('#img-lightbox')?.open || $('#file-viewer')?.open) return;
   const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
   if (mod && !e.shiftKey && e.key.toLowerCase() === 'e') { const b = $('#sel-reply'); if (b && b.style.display && b.style.display !== 'none') { e.preventDefault(); b.click(); return; } }

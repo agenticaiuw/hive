@@ -82,11 +82,7 @@ export function createCalmRailV5Controller(deps) {
     onActivateSubagent: sid => { ui.openSubId = sid || ''; const a = findAgent(); if (a && sid) loadSubTranscript(a.key, a.rep.id, sid, getMergedSubs(a).find(x => matchSub(x, sid))); },
     onFilesLoaded: () => { const st = mentionMenu.getState(); if (st.editor && /@\S*$/.test(readInlineComposerText(st.editor))) mentionMenu.update(st.editor); },
     onQuote: snippet => quoteText(snippet),
-    onElementPicked: picked => {
-      const dk = composerDraftKey(); if (!dk) return;
-      const list = sessElements.get(dk) || []; list.push(picked); sessElements.set(dk, list);
-      setTimeout(() => root?.querySelector('#v5-session-inp')?.focus?.(), 0);
-    },
+    onElementPicked: picked => pickElement(picked),
     onRender: force => render(force),
     onToast: t => { ui.toast = t; render(true); },
   });
@@ -469,6 +465,18 @@ export function createCalmRailV5Controller(deps) {
     if (!clean || (ui.route !== 'task' && ui.route !== 'agent' && !ui.overlayTaskId)) return false;
     const dk = composerDraftKey(); if (!dk) return false;
     const list = sessQuotes.get(dk) || []; list.push(clean); sessQuotes.set(dk, list);
+    invalidateComposerCache();
+    render(true);
+    setTimeout(() => root?.querySelector('#v5-session-inp')?.focus?.(), 0);
+    return true;
+  };
+
+  const pickElement = picked => {
+    if (!picked || typeof picked !== 'object') return false;
+    if (ui.route !== 'task' && ui.route !== 'agent' && !ui.overlayTaskId) return false;
+    const dk = composerDraftKey(); if (!dk) return false;
+    const list = sessElements.get(dk) || []; list.push(picked); sessElements.set(dk, list);
+    invalidateComposerCache();
     render(true);
     setTimeout(() => root?.querySelector('#v5-session-inp')?.focus?.(), 0);
     return true;
@@ -1307,7 +1315,7 @@ export function createCalmRailV5Controller(deps) {
   });
   parseHash(); applyBody();
   return {
-    isActive: () => true, render, openTask, openTaskOverlay, closeTaskOverlay, stepUnread, reviewUnread, focusComposer, openQuickOpen, getMentionMenu: () => mentionMenu, openProject, openAgent, openAgentForTask, openSubagent, followUpTask, quoteText, getActiveProject,
+    isActive: () => true, render, openTask, openTaskOverlay, closeTaskOverlay, stepUnread, reviewUnread, focusComposer, openQuickOpen, getMentionMenu: () => mentionMenu, openProject, openAgent, openAgentForTask, openSubagent, followUpTask, quoteText, pickElement, getActiveProject,
     openFile: (path, opts) => { if (ui.overlayTaskId) closeTaskOverlay(); rightPanel.openFile(path, opts); },
     openDiffTab: (path, opts) => { if (ui.overlayTaskId) closeTaskOverlay(); rightPanel.openDiffTab(path, opts); },
     openBrowser: url => { if (ui.overlayTaskId) closeTaskOverlay(); rightPanel.setOpen(true, 'browser'); if (url) rightPanel.navigateBrowser(url); },
