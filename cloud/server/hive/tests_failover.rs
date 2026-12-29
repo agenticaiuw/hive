@@ -752,6 +752,16 @@ fn restart_skips_delegated_owner_message_and_lead_yields_cleanly_to_running_suba
     assert!(hive.can_lead_yield_to_subagents(aid, head), "Lead with queued subagents under backpressure must be allowed to yield");
     let ans_q = hive.mcp(tok, &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"end_turn","arguments":{"status":"waiting_for_subagents","reply":"Queued subagent under backpressure."}}})).unwrap().unwrap();
     assert_eq!(ans_q["result"]["isError"], json!(false), "queued subagent yield failed: {ans_q}");
+
+    // 5. When agents.task_id points to a working checklist task backed by a subagent, Lead yielding MUST NOT overwrite that checklist task's outcome, progress, or updated timestamp!
+    let ck_upd = ts - 600_000;
+    hive.db.run("update tasks set status='working', agent_id=?, started_at=?, updated=? where id=?", args!(s_aid, ck_upd, ts, s_tid));
+    hive.db.run("update agents set status='working' where id=?", args!(s_aid));
+    hive.db.run("update tasks set status='working', outcome='', progress='Subagent editing CSS', updated=? where id=?", args!(ck_upd, ck));
+    hive.db.run("update agents set task_id=?, status='working' where id=?", args!(ck, aid));
+    hive.yield_lead_for_subagents(aid, ck, "Queued unrelated sibling task.", "Queued unrelated sibling task.");
+    let ck_after = hive.db.get("select outcome, progress, updated from tasks where id=?", args!(ck)).unwrap();
+    assert_eq!((s(&ck_after["outcome"]), s(&ck_after["progress"]), ck_after["updated"].as_i64()), (String::new(), "Subagent editing CSS".into(), Some(ck_upd)));
 }
 
 #[test]

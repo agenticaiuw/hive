@@ -656,16 +656,26 @@ impl Hive {
 
     pub(crate) fn yield_lead_for_subagents(self: &Arc<Self>, agent: i64, task: i64, reply: &str, outcome: &str) {
         let ts = now();
+        let is_ck_or_backed = self.db.get("select coalesce(mode,'worker') as mode from tasks where id=?", args!(task)).is_some_and(|r| s(&r["mode"]) == "checklist")
+            || self.live_subagent_for_target_task(task, 0, false).is_some();
+        let log_tid = if is_ck_or_backed { 0 } else { task };
         if !reply.trim().is_empty() {
-            let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
-            if prev.trim() != reply.trim() { self.log(agent, task, 0, "agent", reply.trim()); }
+            let prev = self.db.get("select text from log where agent_id=? and task_id=? and who='agent' order by id desc limit 1", args!(agent, log_tid)).map(|r| s(&r["text"])).unwrap_or_default();
+            if prev.trim() != reply.trim() { self.log(agent, log_tid, 0, "agent", reply.trim()); }
         }
-        let prog = if !reply.trim().is_empty() { format!("Waiting on subagents — {}", short(reply.trim(), 180)) } else { "Waiting on running subagents".into() };
-        let out_s = outcome.trim();
-        self.db.run(
-            "update tasks set needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, outcome=case when ?!='' then ? else outcome end, updated=? where id=? and status='working'",
-            args!(prog, out_s, out_s, ts, task),
-        );
+        if is_ck_or_backed {
+            self.db.run(
+                "update tasks set needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null where id=? and status='working'",
+                args!(task),
+            );
+        } else {
+            let prog = if !reply.trim().is_empty() { format!("Waiting on subagents — {}", short(reply.trim(), 180)) } else { "Waiting on running subagents".into() };
+            let out_s = outcome.trim();
+            self.db.run(
+                "update tasks set needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, outcome=case when ?!='' then ? else outcome end, updated=? where id=? and status='working'",
+                args!(prog, out_s, out_s, ts, task),
+            );
+        }
         ops::expire_takeover_approvals(self, agent);
         self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));
         self.close_agent_tabs(task, "lead_yield_subagents");

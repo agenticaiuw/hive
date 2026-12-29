@@ -847,6 +847,8 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             "summary": crate::db::ops::summary_text(sr),
             "activity": crate::db::ops::summary_text(sr),
             "device": dev,
+            "started_at": rep["started_at"].as_i64().unwrap_or(0),
+            "at": rep["at"].as_i64().unwrap_or(0),
             "updated": r["latest"].as_i64().unwrap_or_else(now),
         }));
     }

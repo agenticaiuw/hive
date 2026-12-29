@@ -1225,7 +1225,11 @@ export function renderCalmRailShellHtml({
   const taskCtxFor = (subs = []) => ({ allTasks: tasks, subagents: subs, projects: regProjs });
   const taskRightMeta = (t, ctx) => {
     if (t.status === 'needs') return `<span class="v5-exc${isNeedsError(t) ? ' alert' : ''}">${isNeedsError(t) ? 'Attention' : 'Waiting'}</span>`;
-    if (isTaskInProgress(t, ctx)) return isSubagentBackedWorking(t, ctx) ? `<span class="v5-meta">${esc(waitingBlockerLabel(t, ctx))}</span>` : (formatTaskDurationCompact(t, now, ctx) ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(formatTaskDurationCompact(t, now, ctx))}</span>` : '<span class="v5-tl-run-lbl">Running</span>');
+    if (isTaskInProgress(t, ctx)) {
+      const rawDur = formatTaskDurationCompact(t, now, ctx), cleanDur = /^[0-4]s$/i.test(rawDur) ? '' : rawDur;
+      if (isSubagentBackedWorking(t, ctx)) return `<span class="v5-meta">${esc(waitingBlockerLabel(t, ctx))}</span>${cleanDur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(cleanDur)}</span>` : ''}`;
+      return cleanDur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(cleanDur)}</span>` : '<span class="v5-tl-run-lbl">Running</span>';
+    }
     if (t.status === 'waiting_on') return `<span class="v5-meta">${esc(waitingBlockerLabel(t, ctx))}</span>`;
     if (t.status === 'open' || t.status === 'queued' || t.status === 'working') { const d = formatTaskDurationCompact(t, now, ctx); return d ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(d)}</span>` : '<span class="v5-meta">Queued</span>'; }
     return (t.status === 'idle' && !isTaskDone(t)) ? '<span class="v5-meta">Paused</span>' : `<span class="v5-meta">${esc(agoShort(now, t.updated))}</span>`;

@@ -744,34 +744,39 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let ts = now();
     enrich_tasks_timing_cached(hive, &mut tasks, ts, cacheable);
     {
-        let mut live_sub_act: HashMap<i64, i64> = HashMap::new();
-        let mut live_sub_by_target: HashMap<i64, i64> = HashMap::new();
+        let (mut live_sub_act, mut live_sub_by_target, mut live_sub_start, mut live_sub_start_by_target): (HashMap<i64, i64>, HashMap<i64, i64>, HashMap<i64, i64>, HashMap<i64, i64>) = Default::default();
         for task in &tasks {
             let is_sub = task["is_subagent"] == true || task["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&task["agent_role"]) == "subagent" || s(&task["mode"]) == "subagent";
             if !is_sub || s(&task["status"]) != "working" { continue; }
-            let sid = task["id"].as_i64().unwrap_or(0);
-            let act = task["active_ms"].as_i64().unwrap_or(0).max(0);
-            if sid > 0 { live_sub_act.insert(sid, act); }
-            if let Some(tgts) = task["target_task_ids"].as_array() {
-                for t in tgts { if let Some(ttid) = t.as_i64().filter(|&n| n > 0) { live_sub_by_target.entry(ttid).and_modify(|e| *e = (*e).max(act)).or_insert(act); } }
+            let (sid, act) = (task["id"].as_i64().unwrap_or(0), task["active_ms"].as_i64().unwrap_or(0).max(0));
+            let s_start = task["started_at"].as_i64().filter(|&v| v > 0).or_else(|| task["at"].as_i64().filter(|&v| v > 0)).unwrap_or(0);
+            if sid > 0 { live_sub_act.insert(sid, act); if s_start > 0 { live_sub_start.insert(sid, s_start); } }
+            for t in task["target_task_ids"].as_array().into_iter().flatten() {
+                if let Some(ttid) = t.as_i64().filter(|&n| n > 0) {
+                    live_sub_by_target.entry(ttid).and_modify(|e| *e = (*e).max(act)).or_insert(act);
+                    if s_start > 0 { live_sub_start_by_target.entry(ttid).and_modify(|e| *e = (*e).min(s_start)).or_insert(s_start); }
+                }
             }
         }
         if !live_sub_act.is_empty() {
             for task in &mut tasks {
-                if s(&task["status"]) != "waiting_on" { continue; }
+                let st_cur = s(&task["status"]);
+                if !matches!(st_cur.as_str(), "waiting_on" | "working") { continue; }
                 let tid = task["id"].as_i64().unwrap_or(0);
-                let mut sub_act = live_sub_by_target.get(&tid).copied();
-                if sub_act.is_none() {
-                    if let Some(deps) = task["depends_on_ids"].as_array() {
-                        for d in deps { if let Some(did) = d.as_i64() { if let Some(&a) = live_sub_act.get(&did) { sub_act = Some(sub_act.map_or(a, |p| p.max(a))); } } }
+                let (mut sub_act, mut sub_s) = (live_sub_by_target.get(&tid).copied(), live_sub_start_by_target.get(&tid).copied());
+                if sub_act.is_none() || sub_s.is_none() {
+                    for d in task["depends_on_ids"].as_array().into_iter().flatten() {
+                        if let Some(did) = d.as_i64() {
+                            if let Some(&a) = live_sub_act.get(&did) { sub_act = Some(sub_act.map_or(a, |p| p.max(a))); }
+                            if let Some(&ss) = live_sub_start.get(&did) { sub_s = Some(sub_s.map_or(ss, |p| p.min(ss))); }
+                        }
                     }
                 }
-                if let Some(sa) = sub_act {
-                    task["timing_paused"] = json!(false);
-                    if sa > 0 {
-                        let total_act = task["active_ms"].as_i64().unwrap_or(0).max(0) + sa;
-                        task["active_ms"] = json!(total_act);
-                        task["active_mins"] = json!(((total_act as f64 / 60_000.0) * 100.0).round() / 100.0);
+                if let Some(ss) = sub_s.filter(|&v| v > 0) { let cur_s = task["started_at"].as_i64().unwrap_or(0); if cur_s <= 0 || ss < cur_s { task["started_at"] = json!(ss); } }
+                if st_cur == "waiting_on" {
+                    if let Some(sa) = sub_act {
+                        task["timing_paused"] = json!(false);
+                        if sa > 0 { let total_act = task["active_ms"].as_i64().unwrap_or(0).max(0) + sa; task["active_ms"] = json!(total_act); task["active_mins"] = json!(((total_act as f64 / 60_000.0) * 100.0).round() / 100.0); }
                     }
                 }
             }
@@ -1059,6 +1064,7 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
             if should_replace_prompt(&s(&list[i]["prompt"]), &s(&e["prompt"])) { list[i]["prompt"] = e["prompt"].clone(); }
             if e["has_history"] == true { list[i]["has_history"] = json!(true); }
             if let Some(tids) = e["target_task_ids"].as_array().filter(|a| !a.is_empty()) { if list[i]["target_task_ids"].as_array().is_none_or(Vec::is_empty) { if let Some(first) = tids.iter().find(|v| v.as_i64().is_some_and(|n| n > 0)) { list[i]["target_task_ids"] = json!([first]); } } }
+            for tk in ["started_at", "at"] { let (nv, cv) = (e[tk].as_i64().unwrap_or(0), list[i][tk].as_i64().unwrap_or(0)); if nv > 0 && (cv <= 0 || nv < cv) { list[i][tk] = json!(nv); } }
             if new_up > cur_up { list[i]["updated"] = e["updated"].clone(); }
         } else { let i = list.len(); idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); } list.push(e); }
     };
@@ -1074,7 +1080,7 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
         for n in Hive::parse_depends_on(&v["target_tasks"]).into_iter().chain(v["backing_task_id"].as_i64().filter(|&n| n > 0)) { if !t_ids.contains(&n) { t_ids.push(n); } }
         if t_ids.is_empty() && src_tid > 0 && src_tid != tid { t_ids.push(src_tid); }
         t_ids.truncate(1);
-        upsert(json!({"id":k,"kind":"inner","task_id":0,"source_task_id":src_tid,"target_task_ids":t_ids,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":st,"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"updated":at}), &s(&v["call_id"]));
+        upsert(json!({"id":k,"kind":"inner","task_id":0,"source_task_id":src_tid,"target_task_ids":t_ids,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":st,"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"started_at":at,"at":at,"updated":at}), &s(&v["call_id"]));
     }
     if let Some(t) = task {
         let ((kind, thread), working) = (task_session_kind_thread(t), s(&t["status"]) == "working");
@@ -1084,7 +1090,7 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
             else if kind == "antigravity" || kind == "agy" || s(&t["provider"]) == "antigravity" { for (sub, _) in agy_subagents_in(hive, &thread, &device, working) { upsert(sub, ""); } }
         }
         let (aname, t_aid) = (s(&t["agent_name"]), t["agent_id"].as_i64().unwrap_or(0));
-        for ch in hive.db.all("select t.id,t.agent_id,t.title,t.quote,t.nodes,t.project,coalesce(t.mode,'worker') as mode,case when t.status='working' and coalesce(t.agent_id,0)>0 and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and coalesce(t.agent_id,0)>0 and coalesce(a.status,'')!='working' then 'idle' else t.status end as status,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,coalesce(t.why,'') as why,coalesce(t.need,'') as need,t.progress,t.outcome,t.updated,t.request_id,coalesce(r.context,'') as req_ctx,coalesce(a.role,'') as agent_role,coalesce(a.name,'') as agent_name,coalesce(nullif(a.model,''),nullif(t.model,''),'') as model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as effort from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' and (coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0)=?1 or (?3>0 and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in (select pt.id from tasks pt where pt.agent_id=?3)) or (?2!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=?2)) order by t.updated desc limit 40", args!(tid, aname, t_aid)) {
+        for ch in hive.db.all("select t.id,t.agent_id,t.title,t.quote,t.nodes,t.project,coalesce(t.mode,'worker') as mode,case when t.status='working' and coalesce(t.agent_id,0)>0 and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and coalesce(t.agent_id,0)>0 and coalesce(a.status,'')!='working' then 'idle' else t.status end as status,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,coalesce(t.why,'') as why,coalesce(t.need,'') as need,t.progress,t.outcome,coalesce(t.at,0) as at,coalesce(t.started_at,0) as started_at,t.updated,t.request_id,coalesce(r.context,'') as req_ctx,coalesce(a.role,'') as agent_role,coalesce(a.name,'') as agent_name,coalesce(nullif(a.model,''),nullif(t.model,''),'') as model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as effort from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' and (coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0)=?1 or (?3>0 and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in (select pt.id from tasks pt where pt.agent_id=?3)) or (?2!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=?2)) order by t.updated desc limit 40", args!(tid, aname, t_aid)) {
             let cid = ch["id"].as_i64().unwrap_or(0);
             let caid = ch["agent_id"].as_i64().unwrap_or(0);
             let is_err = ops::is_needs_error_row(&ch);
@@ -1102,7 +1108,7 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
             target_task_ids.truncate(1);
             let sr = hive.db.get("select text from log where task_id=? and who in ('agent','done','needs you','hive') and text not like '%{\"%' order by id desc limit 1", args!(cid)).map(|r| s(&r["text"])).filter(|x| !x.trim().is_empty())
                 .unwrap_or_else(|| { for k in ["outcome", "why", "progress", "need"] { let v = s(&ch[k]); if !v.trim().is_empty() { return v; } } String::new() });
-            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"agent_id":caid,"target_task_ids":target_task_ids,"name":s(&ch["title"]),"status":if is_err { "error".into() } else { s(&ch["status"]) },"needs_is_error":is_err,"needs_kind":nk,"has_pending_approval":has_apr,"human_required":human_req,"why":why_txt,"need":need_txt,"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":s(&ch["quote"]),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}), "");
+            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"agent_id":caid,"target_task_ids":target_task_ids,"name":s(&ch["title"]),"status":if is_err { "error".into() } else { s(&ch["status"]) },"needs_is_error":is_err,"needs_kind":nk,"has_pending_approval":has_apr,"human_required":human_req,"why":why_txt,"need":need_txt,"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":s(&ch["quote"]),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"started_at":ch["started_at"].as_i64().unwrap_or(0),"at":ch["at"].as_i64().unwrap_or(0),"updated":ch["updated"].as_i64().unwrap_or(0)}), "");
         }
         for sec in crate::hive::project_lead::project_secondary_subagents(hive, t, nodes) { upsert(sec, ""); }
     }

@@ -720,8 +720,8 @@ export function parseSubagentTargetTaskIds(s) {
   return out;
 }
 const toBacking = (x, isTask) => isTask
-  ? { id: Number(x?.id || 0), subId: Number(x?.agent_id) > 0 ? `agent-${x.agent_id}` : `task-${x.id}`, name: cleanLabel(x?.session_title || x?.title || ''), status: String(x?.status || 'working'), activity: String(x?.progress || x?.outcome || '').trim(), model: String(x?.agent_model || '').trim(), effort: String(x?.agent_effort || '').trim(), updated: Number(x?.updated || x?.at || 0) }
-  : { id: Number(x?.task_id || 0), subId: String(x?.id || (Number(x?.task_id) > 0 ? `task-${x.task_id}` : '')), name: cleanLabel(x?.name || x?.prompt || ''), status: String(x?.status || 'working'), activity: String(x?.activity || x?.summary || '').trim(), model: String(x?.model || '').trim(), effort: String(x?.effort || '').trim(), updated: Number(x?.updated || 0) };
+  ? { id: Number(x?.id || 0), subId: Number(x?.agent_id) > 0 ? `agent-${x.agent_id}` : `task-${x.id}`, name: cleanLabel(x?.session_title || x?.title || ''), status: String(x?.status || 'working'), activity: String(x?.progress || x?.outcome || '').trim(), model: String(x?.agent_model || '').trim(), effort: String(x?.agent_effort || '').trim(), started_at: Number(x?.started_at || 0), at: Number(x?.at || 0), updated: Number(x?.updated || x?.at || 0) }
+  : { id: Number(x?.task_id || 0), subId: String(x?.id || (Number(x?.task_id) > 0 ? `task-${x.task_id}` : '')), name: cleanLabel(x?.name || x?.prompt || ''), status: String(x?.status || 'working'), activity: String(x?.activity || x?.summary || '').trim(), model: String(x?.model || '').trim(), effort: String(x?.effort || '').trim(), started_at: Number(x?.started_at || 0), at: Number(x?.at || 0), updated: Number(x?.updated || 0) };
 const subKeyOf = (x, isTask) => { const tid = Number(isTask ? x?.id : x?.task_id) || 0; return tid > 0 ? `t:${tid}` : `s:${String(x?.id || '').trim()}`; };
 const backingCacheByTasks = new WeakMap();
 function getBackingCache(allTasks, subagents, projects) {
@@ -835,28 +835,43 @@ export function waitingBlockerLabel(t, ctx = null) {
 export const taskStatusIconHtml = (t, ctx = null) => statusIconHtml(isTaskInProgress(t, ctx) ? 'running' : t?.status === 'needs' ? (isNeedsError(t) ? 'error' : 'waiting') : isTaskDone(t) ? (isTaskUnreadDone(t) ? 'unreadDone' : 'readDone') : t?.status === 'waiting_on' ? 'dependency' : 'idle');
 const fmtCompactMins = m => { const n = Math.max(0, Math.round(Number(m) || 0)); if (n < 60) return `${n}m`; const h = Math.floor(n / 60), rm = n % 60; return rm > 0 ? `${h}h ${rm}m` : `${h}h`; };
 const fmtCompactSecs = s => { const n = Math.max(0, Math.round(Number(s) || 0)); if (n < 60) return `${n}s`; return fmtCompactMins(Math.floor(n / 60)); };
+export function effectiveTaskStartMs(t, ctx = null, backingSub = null, det = null) {
+  const cands = [];
+  const push = v => { const n = Number(v || 0); if (n > 0) cands.push(n); };
+  push(t?.started_at);
+  push(det?.started_at);
+  const sub = backingSub || (t ? activeBackingSubagent(t, ctx) : null);
+  if (sub) {
+    push(sub.started_at || sub.at);
+    const { allTasks } = normalizeTaskCtx(ctx);
+    if (sub.id > 0 && allTasks.length) {
+      const subT = allTasks.find(x => Number(x?.id) === Number(sub.id));
+      if (subT) push(subT.started_at || subT.at);
+    }
+  }
+  if (det?.active_subagent) push(det.active_subagent.started_at || det.active_subagent.at);
+  return cands.length ? Math.min(...cands) : 0;
+}
 export function formatTaskDurationCompact(t, now = Date.now(), ctx = null) {
   if (!t) return '';
   const estMins = Math.max(0, Math.round(Number(t.estimated_mins || 0)));
-  const isWork = isTaskInProgress(t, ctx);
+  const backing = activeBackingSubagent(t, ctx);
+  const isWork = isTaskInProgress(t, ctx) || Boolean(backing);
   const done = isTaskDone(t);
-  const sAt = Number(t.started_at || 0), cAt = Number(t.completed_at || 0), uAt = Number(t.updated || 0);
-  const actSecs = Number(t.active_mins) > 0
+  const effStart = effectiveTaskStartMs(t, ctx, backing);
+  const cAt = Number(t.completed_at || 0), uAt = Number(t.updated || 0);
+  const fallbackActSecs = Number(t.active_mins) > 0
     ? Math.round(Number(t.active_mins) * 60)
-    : (Number(t.active_ms) > 0
-      ? Math.round(Number(t.active_ms) / 1000)
-      : (done && sAt > 0 && Math.max(cAt, uAt) >= sAt
-        ? Math.round((Math.max(cAt, uAt) - sAt) / 1000)
-        : (isWork && sAt > 0 ? Math.max(0, Math.round((now - sAt) / 1000)) : 0)));
-  if (isWork) {
-    if (actSecs > 0 && estMins > 0) return `${fmtCompactSecs(actSecs)} / ~${fmtCompactMins(estMins)}`;
-    if (actSecs > 0) return fmtCompactSecs(actSecs);
-    return estMins > 0 ? `~${fmtCompactMins(estMins)}` : '';
-  }
+    : (Number(t.active_ms) > 0 ? Math.round(Number(t.active_ms) / 1000) : 0);
+  let elapsedSecs = fallbackActSecs;
   if (done) {
-    if (actSecs > 0) return `Took ${fmtCompactSecs(actSecs)}`;
-    return estMins > 0 ? `~${fmtCompactMins(estMins)}` : '';
+    const end = cAt >= effStart ? cAt : (uAt >= effStart ? uAt : 0);
+    elapsedSecs = (effStart > 0 && end >= effStart) ? Math.round((end - effStart) / 1000) : fallbackActSecs;
+  } else if (isWork) {
+    elapsedSecs = effStart > 0 ? Math.max(0, Math.round((now - effStart) / 1000)) : fallbackActSecs;
   }
+  if (isWork) return elapsedSecs > 0 ? fmtCompactSecs(elapsedSecs) : '';
+  if (done) return elapsedSecs > 0 ? `Took ${fmtCompactSecs(elapsedSecs)}` : '';
   return estMins > 0 ? `~${fmtCompactMins(estMins)}` : '';
 }
 export const agentStatusIconHtml = a => statusIconHtml(a?.hasError ? 'error' : (a?.waiting || 0) > 0 ? 'waiting' : (a?.working || 0) > 0 ? 'running' : (a?.unreadDone || 0) > 0 ? 'unreadDone' : (a?.done || 0) > 0 ? 'readDone' : 'idle');

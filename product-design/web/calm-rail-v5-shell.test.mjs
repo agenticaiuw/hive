@@ -971,9 +971,10 @@ test('Unified Done, single Send composer, full-canvas detail, threads, right sid
   const hDurDone = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'done' }, projects: deriveProjects(stDur), views: [], market: [], esc });
   const hDurDetail = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 902 }, projects: deriveProjects(stDur), views: [], market: [], overlayOutcomeHtml: taskOutcomeWorkspaceHtml({ inspected: durWork, det: null, pTasks: [durWork], hasCanvas: false, kept: false, now, ago: () => 'now', stepInfo: () => ({ label: '' }), esc }), esc });
   assert.ok(hDurOpen.includes('~22m') && hDurOpen.includes('data-v5-duration="1"'), 'Not started row must show ~22m duration estimate');
-  assert.ok(hDurWork.includes('4m / ~22m'), 'In progress row must show elapsed / ~est');
+  assert.ok(hDurWork.includes('>4m<') && !hDurWork.includes('~22m'), 'In progress row must show continuous elapsed time without generic / ~est');
   assert.ok(!hDurDone.includes('Took 6m') && !hDurDone.includes('v5-chev'), 'Done row must show single timestamp without Took Xm or trailing chevron');
-  assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('Est 22m / Elapsed 4m') && !hDurDetail.slice(hDurDetail.indexOf('v5-task-ov-head'), hDurDetail.indexOf('</header>')).includes('Working estimate'), 'Task Detail renders quiet duration in single metadata row under H1 without repeating title in top nav');
+  const hDurDetailMeta = hDurDetail.slice(hDurDetail.indexOf('task-ws-meta-l'), hDurDetail.indexOf('</div>', hDurDetail.indexOf('task-ws-meta-l')));
+  assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetailMeta.includes('>4m<') && !hDurDetailMeta.includes('Est 22m') && !hDurDetailMeta.includes('>now<') && !hDurDetail.slice(hDurDetail.indexOf('v5-task-ov-head'), hDurDetail.indexOf('</header>')).includes('Working estimate'), 'Task Detail renders clean continuous elapsed time without generic Est or conflicting updated-ago');
 });
 
 test('Composer: purged #alwayson hash falls back cleanly, client_msg_id dedups posts, and in-flight refresh queues (no standalone Logs tab)', async () => {

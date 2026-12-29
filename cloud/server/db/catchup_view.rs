@@ -726,7 +726,7 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
             sr["subagent_task_id"] = json!(sub_tid); sr["subagent_name"] = json!(sub_name.clone()); sr["source"] = json!("subagent");
             if sr["id"].as_i64().is_none_or(|id| id == 0 || seen_step_ids.insert(id)) { steps.push(sr); merged_sub_steps = true; }
         }
-        row["active_subagent"] = json!({"id": format!("task-{sub_tid}"), "task_id": sub_tid, "name": sub_name, "status": s(&sub["status"]), "progress": sub_prog, "model": s(&sub["model"]), "effort": s(&sub["effort"]), "started_at": sub["started_at"].as_i64().unwrap_or(0), "active_ms": backing_sub_act_ms, "updated": sub_upd});
+        row["active_subagent"] = json!({"id": format!("task-{sub_tid}"), "task_id": sub_tid, "name": sub_name, "status": s(&sub["status"]), "progress": sub_prog, "model": s(&sub["model"]), "effort": s(&sub["effort"]), "started_at": sub["started_at"].as_i64().unwrap_or(0), "at": sub["at"].as_i64().unwrap_or(0), "active_ms": backing_sub_act_ms, "updated": sub_upd});
     } else if steps.is_empty() && mode == "checklist" && aid > 0 && created_at > 0 {
         let end_ts = if updated_at > created_at { updated_at + 15_000 } else { ts_now };
         steps = hive.db.all("select id, at, who, text from log where agent_id=? and at>=? and at<=? and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite') order by id desc limit 120", args!(aid, created_at.saturating_sub(10_000), end_ts));
@@ -758,8 +758,11 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     }
     ops::enrich_task_deps(hive, &mut row);
     crate::db::manager_autopsy::enrich_task_timing(hive, &mut row, ts_now);
-    if backing_sub.is_some() {
+    if let Some(ref sub) = backing_sub {
         row["timing_paused"] = json!(false);
+        let sub_start = sub["started_at"].as_i64().filter(|&v| v > 0).or_else(|| sub["at"].as_i64().filter(|&v| v > 0)).unwrap_or(0);
+        let row_start = row["started_at"].as_i64().unwrap_or(0);
+        if sub_start > 0 && (row_start <= 0 || sub_start < row_start) { row["started_at"] = json!(sub_start); }
         if st == "waiting_on" && backing_sub_act_ms > 0 {
             let total_act = row["active_ms"].as_i64().unwrap_or(0).max(0) + backing_sub_act_ms;
             row["active_ms"] = json!(total_act);

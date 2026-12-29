@@ -109,6 +109,8 @@ extension IdeStore {
                 controls: controlRows, recalled: recalledRows,
                 steps: stepRows, outcomeHistory: TaskOutcomeRevision.parseList(r["outcome_history"]),
                 activeSubagent: (r["active_subagent"] as? [String: Any]).map(SubagentItem.init),
+                startedAt: (r["started_at"] as? NSNumber)?.int64Value ?? 0,
+                completedAt: (r["completed_at"] as? NSNumber)?.int64Value ?? 0,
                 activeMs: (r["active_ms"] as? NSNumber)?.int64Value ?? 0,
                 timingPaused: (r["timing_paused"] as? Bool) ?? (((r["timing_paused"] as? NSNumber)?.intValue ?? 0) != 0)
             )

@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   deriveProjects, deriveProjectLead, renderCalmRailShellHtml, createCalmRailV5Controller,
   createDynamicTabsState, renderDynamicRpTabBarHtml, scopeStorageKey, defaultRpTabs,
-  activeBackingSubagent, waitingBlockerLabel, filterVisibleSessionTasks, isTaskInProgress, countTaskFilterBuckets, fileTypeIconSvg, groupFollowUpThreads,
+  activeBackingSubagent, waitingBlockerLabel, filterVisibleSessionTasks, isTaskInProgress, countTaskFilterBuckets, fileTypeIconSvg, groupFollowUpThreads, formatTaskDurationCompact,
   renderPromptTimelineHtml, normalizePromptTrace, buildProjectFileTree, extractSessionMentionedFiles, renderThoughtDisclosureHtml, renderRightPanelHtml, sanitizeSubagentText, sanitizeSubagentLogRows,
   isTouchMobileDevice, syncVisualViewport, bindVisualViewport, uploadAttachmentWithProgress, prefetchTaskOutcomes, renderUnreadStepperHtml,
 } from './calm-rail-v5.js';
@@ -949,6 +949,21 @@ test('Web & Mobile Design Overhaul invariants', async () => {
   assert.ok(v5Css.includes('.v5-tl-list { display:flex; flex-direction:column; gap:36px; }') && v5Css.includes('.v5-tl-step { border-bottom:0;'));
   assert.equal(formatHonestTiming({ status: 'done', estimated_mins: 21, active_ms: 800 }).activeText, '');
   assert.equal(formatHonestTiming({ status: 'done', estimated_mins: 21, active_ms: 22_000 }).activeText, 'Took 22s');
+  // Continuous wall-clock elapsed time (prioritized over fragmented active_ms, no generic / ~10m estimate, no conflicting updated-ago) & strict subagent progress isolation
+  const fragWork = { id: 602, agent_id: 10, project: 'hive', title: 'Widen Requirements panel', status: 'working', mode: 'checklist', estimated_mins: 10, started_at: now - 21 * 60_000, updated: now - 9 * 60_000, active_ms: 6 * 60_000, active_mins: 6, outcome: 'Queued moving unrelated panel.', progress: 'Waiting on subagents — Queued moving unrelated panel.' };
+  const fragSub = { id: 'task-699', task_id: 699, name: 'Widen Planner Requirements Rail', status: 'working', activity: 'Editing plannerPageLayout.css', model: 'gemini-4-neon', started_at: now - 24 * 60_000, updated: now - 30_000, target_task_ids: [602] };
+  assert.equal(formatTaskDurationCompact(fragWork, now), '21m');
+  assert.equal(formatTaskDurationCompact(fragWork, now, { allTasks: [fragWork], subagents: [fragSub] }), '24m');
+  assert.equal(formatTaskDurationCompact({ ...doneT, active_ms: 60_000, active_mins: 1 }, now), 'Took 22s');
+  assert.equal(formatHonestTiming(fragWork, { active_subagent: fragSub }, now, { delegatedWorking: true, backingSub: fragSub }).activeText, '24m');
+  const wsFrag = taskOutcomeWorkspaceHtml({
+    inspected: fragWork,
+    det: { outcome: fragWork.outcome, active_ms: 6 * 60_000, started_at: now - 21 * 60_000, active_subagent: fragSub },
+    pTasks: [fragWork], subagents: [fragSub], hasCanvas: false, kept: false, now, ago: () => '9m ago', esc,
+  });
+  const wsFragMeta = wsFrag.slice(wsFrag.indexOf('task-ws-meta-l'), wsFrag.indexOf('</div>', wsFrag.indexOf('task-ws-meta-l')));
+  assert.ok(wsFragMeta.includes('>24m<') && !wsFragMeta.includes('6m') && !wsFragMeta.includes('10m') && !wsFragMeta.includes('9m ago'), 'active header must show continuous wall-clock elapsed time only');
+  assert.ok(wsFrag.includes('Editing plannerPageLayout.css') && !wsFrag.includes('Queued moving unrelated panel'), 'subagent detail must show own live progress and suppress unrelated Lead yield text');
   const wsDetail = taskOutcomeWorkspaceHtml({
     inspected: { ...doneT, status: 'working', completed_at: 0 },
     det: { outcome: 'Summary.', active_subagent: { id: 'sub-1', name: 'UI Auditor', status: 'working', model: 'Gemini', effort: 'high' }, recalled: [{ kind: 'rule', id: 1, title: 'Obsidian', changed_to: 'Flat rows', source: 'influence' }] },

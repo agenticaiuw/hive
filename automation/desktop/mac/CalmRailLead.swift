@@ -470,7 +470,9 @@ extension CalmRailModel {
                 needsIsError: rep.effectiveNeedsIsError,
                 why: rep.why,
                 need: rep.need,
-                humanRequired: rep.isOwnerWaitingTask && !isEmptyPausedNeeds
+                humanRequired: rep.isOwnerWaitingTask && !isEmptyPausedNeeds,
+                startedAt: rep.startedAt,
+                at: rep.at
             )
         }
         let mergedSubs = mergeProjectSubagents(live: liveSubagents, secondary: secondary)
@@ -630,7 +632,7 @@ extension CalmRailModel {
                         guard !claimedSubs.contains(depKey), let dep = allById[did], dep.status == "working",
                               (dep.isSubagentTask || isSecondaryProjectSubagent(dep, lookup: pl)) else { continue }
                         let nm = cleanTitle(dep.sessionTitle.isEmpty ? dep.title : dep.sessionTitle), liveText = dep.progress.isEmpty ? dep.homeDetail : dep.progress
-                        built[t.id] = SubagentItem(id: "task:\(dep.id)", kind: "child_task", name: nm.isEmpty ? "Subagent" : nm, status: dep.status, prompt: dep.quote.isEmpty ? dep.title : dep.quote, summary: liveText, activity: liveText, device: dep.device, model: dep.agentModel, effort: dep.agentEffort, taskId: dep.id, updated: dep.updated, hasHistory: true, targetTaskIds: [t.id])
+                        built[t.id] = SubagentItem(id: "task:\(dep.id)", kind: "child_task", name: nm.isEmpty ? "Subagent" : nm, status: dep.status, prompt: dep.quote.isEmpty ? dep.title : dep.quote, summary: liveText, activity: liveText, device: dep.device, model: dep.agentModel, effort: dep.agentEffort, taskId: dep.id, updated: dep.updated, hasHistory: true, targetTaskIds: [t.id], startedAt: dep.startedAt, at: dep.at)
                         claimedSubs.insert(depKey)
                         break
                     }
@@ -728,27 +730,46 @@ extension CalmRailModel {
         return compactMins(Int(s / 60))
     }
 
-    static func compactDurationSummary(for t: TaskItem, now: Int64, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = [], backedMap: [Int: SubagentItem]? = nil) -> String {
-        let est = max(0, t.estimatedMins)
-        let isWork = t.status == "working" || (backedMap.map { isSubagentBackedWorking(t, backedMap: $0) } ?? isSubagentBackedWorking(t, allTasks: allTasks, subagents: subagents, projects: projects))
-        let done = isTaskDone(t)
-        let activeSecs: Int64 = {
-            if t.activeMins > 0 { return Int64((t.activeMins * 60.0).rounded()) }
-            if done, t.startedAt > 0 {
-                let end = max(t.completedAt, t.updated)
-                if end >= t.startedAt { return (end - t.startedAt) / 1000 }
+    static func effectiveStartMs(for t: TaskItem, backingSub: SubagentItem? = nil, detailStartedAt: Int64 = 0, allTasks: [TaskItem] = []) -> Int64 {
+        var cands: [Int64] = []
+        if t.startedAt > 0 { cands.append(t.startedAt) }
+        if detailStartedAt > 0 { cands.append(detailStartedAt) }
+        if let sub = backingSub {
+            let s0 = sub.startedAt > 0 ? sub.startedAt : sub.at
+            if s0 > 0 { cands.append(s0) }
+            if sub.taskId > 0, let st = allTasks.first(where: { $0.id == sub.taskId }) {
+                let s1 = st.startedAt > 0 ? st.startedAt : st.at
+                if s1 > 0 { cands.append(s1) }
             }
-            if isWork, t.startedAt > 0 { return max(0, (now - t.startedAt) / 1000) }
-            return 0
+        }
+        return cands.min() ?? 0
+    }
+
+    static func compactDurationSummary(for t: TaskItem, now: Int64, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = [], backedMap: [Int: SubagentItem]? = nil, backingSub: SubagentItem? = nil, detailStartedAt: Int64 = 0, detailCompletedAt: Int64 = 0) -> String {
+        let est = max(0, t.estimatedMins)
+        let resolvedSub = backingSub ?? (backedMap.map { activeBackingSubagentItem(for: t, backedMap: $0) } ?? activeBackingSubagentItem(for: t, allTasks: allTasks, subagents: subagents, projects: projects))
+        let isWork = t.status == "working" || resolvedSub != nil
+        let done = isTaskDone(t)
+        let effStart = effectiveStartMs(for: t, backingSub: resolvedSub, detailStartedAt: detailStartedAt, allTasks: allTasks)
+        let fallbackSecs: Int64 = t.activeMins > 0 ? Int64((t.activeMins * 60.0).rounded()) : 0
+        let elapsedSecs: Int64 = {
+            if done {
+                let cAt = max(detailCompletedAt, t.completedAt)
+                let end = cAt >= effStart ? cAt : (t.updated >= effStart ? t.updated : 0)
+                if effStart > 0 && end >= effStart { return (end - effStart) / 1000 }
+                return fallbackSecs
+            }
+            if isWork {
+                if effStart > 0 { return max(0, (now - effStart) / 1000) }
+                return fallbackSecs
+            }
+            return fallbackSecs
         }()
         if isWork {
-            if activeSecs > 0 && est > 0 { return "\(compactSecs(activeSecs)) / ~\(compactMins(est))" }
-            if activeSecs > 0 { return compactSecs(activeSecs) }
-            return est > 0 ? "~\(compactMins(est))" : ""
+            return elapsedSecs > 0 ? compactSecs(elapsedSecs) : ""
         }
         if done {
-            if activeSecs > 0 { return "Took \(compactSecs(activeSecs))" }
-            return est > 0 ? "~\(compactMins(est))" : ""
+            return elapsedSecs > 0 ? "Took \(compactSecs(elapsedSecs))" : ""
         }
         return est > 0 ? "~\(compactMins(est))" : ""
     }

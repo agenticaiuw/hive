@@ -1019,9 +1019,24 @@ struct TaskOutcomeWorkspaceView: View {
             return c.count <= r.count + 24 && (c.hasPrefix(r) || (r.count >= 20 && c.contains(r)))
         }
     }
+    static func isLeadYieldProgress(_ raw: String) -> Bool {
+        let low = stripBlockedPrefix(raw).lowercased()
+        return low == "waiting on running subagents" || low.hasPrefix("waiting on subagents")
+    }
+    static func strictSubagentLiveLine(_ sub: SubagentItem, taskTitle: String = "") -> String {
+        let generic: Set<String> = ["", "completed", "inprogress", "in_progress", "running", "working", "done", "pending", "closed", "stopped"]
+        for raw in [sub.activity, sub.summary] {
+            let trimmed = stripBlockedPrefix(raw)
+            let clean = (SubagentHistoryBody.compactFailoverNote(trimmed) ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !generic.contains(clean.lowercased()) && !isLeadYieldProgress(clean) && !isDuplicateWaitingCopy(clean, of: [sub.name, taskTitle]) { return clean }
+        }
+        return ""
+    }
     static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?, isLoading: Bool = false, hasInlineErrorCard: Bool = false) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool, liveProgress: String) {
-        let detailOutcome = detail?.outcome ?? "", fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome), cleanProg = stripBlockedPrefix(item.progress)
-        guard item.status == "needs" else { return ("", "", fullOutcome, false, (item.status != "done" && !cleanProg.isEmpty && !isDuplicateWaitingCopy(cleanProg, of: [fullOutcome, item.title])) ? cleanProg : "") }
+        let detailOutcome = detail?.outcome ?? "", rawOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome), cleanProg = stripBlockedPrefix(item.progress)
+        let pollutedYield = item.status != "done" && item.status != "needs" && item.completedAt <= 0 && isLeadYieldProgress(cleanProg)
+        let fullOutcome = pollutedYield ? "" : rawOutcome
+        guard item.status == "needs" else { return ("", "", fullOutcome, false, (item.status != "done" && !cleanProg.isEmpty && !isLeadYieldProgress(cleanProg) && !isDuplicateWaitingCopy(cleanProg, of: [fullOutcome, item.title])) ? cleanProg : "") }
         if item.hasPendingApproval { return ("", "", stripBlockedPrefix(fullOutcome), false, "") }
         let hasOwnClarify = item.clarifyTaskId == 0 || item.clarifyTaskId == item.id
         let prompt = item.decisionPrompt, hasClarify = hasOwnClarify && !item.effectiveNeedsIsError && (!item.clarifyFields.isEmpty || (item.workspaceDecision && (!item.clarifyOptions.isEmpty || !item.question.isEmpty || !prompt.isEmpty)))
@@ -1098,10 +1113,10 @@ struct TaskOutcomeWorkspaceView: View {
         let inlineDecision = Self.inlineDecision(for: item, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
         let statusLabel = Self.resolvedStatusLabel(for: item, detail: detail, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
         let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : ((isNeeds || isWorking || isSubBackedWorking) ? Ink.honey : Ink.muted))
-        let durText = Self.cleanDisplayDuration(CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects))
+        let durText = Self.cleanDisplayDuration(CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects, backingSub: backingSub, detailStartedAt: detail?.startedAt ?? 0, detailCompletedAt: detail?.completedAt ?? 0))
         let latestActivityAt = max(item.updated, backingSub?.updated ?? 0, stepRows.last?.step.at ?? 0)
         let agoRaw = latestActivityAt > 0 ? IdeStore.ago(s.now, latestActivityAt) : ""
-        let agoText = agoRaw.isEmpty ? "" : ((agoRaw == "now" || agoRaw.hasSuffix("ago") || agoRaw.contains(" ")) ? agoRaw : "\(agoRaw) ago")
+        let agoText = (isWorking || isSubBackedWorking || agoRaw.isEmpty) ? "" : ((agoRaw == "now" || agoRaw.hasSuffix("ago") || agoRaw.contains(" ")) ? agoRaw : "\(agoRaw) ago")
         let depIds = !(detail?.dependsOn ?? []).isEmpty ? (detail?.dependsOn ?? []) : item.dependsOn
         let depTitles = !(detail?.dependsOnTitles ?? []).isEmpty ? (detail?.dependsOnTitles ?? []) : item.dependsOnTitles
         let lookupDep: (Int) -> TaskItem? = { did in sessionTasks.first(where: { $0.id == did }) ?? s.allTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }
@@ -1118,7 +1133,7 @@ struct TaskOutcomeWorkspaceView: View {
         let hasPinnedContent = pinnedRev != nil && revState.displayed != nil && (!bodyText.isEmpty || !fullHtml.isEmpty || !fullDiff.isEmpty)
         let stale = !hasPinnedContent && archivedRev == nil && (!item.outcomeComplete || (isNeeds && (detail?.outcome.isEmpty != false) && item.outcome.isEmpty)) && detailMissing
         let timedOut = loadTimedOut && stale
-        let showQuietProgress = bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent"))
+        let showQuietProgress = activeSubs.isEmpty && !isSubBackedWorking && bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && !w.liveProgress.isEmpty
         let primarySubNames: Set<String> = Set(activeSubs.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty } + [detail?.activeSubagent?.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""].filter { !$0.isEmpty })
         let hasOutcomeAbove = !bodyText.isEmpty || !fullHtml.isEmpty || !fullDiff.isEmpty || !showWhy.isEmpty || !showNeed.isEmpty
         let showSecondaryHair = !earlierRevs.isEmpty || !deltaRecalled.isEmpty || !stepRows.isEmpty || (!fullQuote.isEmpty && fullQuote.trimmingCharacters(in: .whitespacesAndNewlines) != item.title.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1299,12 +1314,18 @@ struct TaskOutcomeWorkspaceView: View {
             }
             ForEach(activeSubs) { sub in
                 let subId = sub.id.isEmpty ? "task:\(sub.taskId)" : sub.id, subTitle = sub.name.isEmpty ? "Delegated subagent" : sub.name
+                let subStatus = Self.strictSubagentLiveLine(sub, taskTitle: item.title)
                 Button { _ = s.openSubagentTab(subId: subId, title: subTitle, taskId: item.id, projectSlug: taskProjectSlug ?? "") } label: {
-                    HStack(spacing: 8) {
-                        Spinner(accent: true)
-                        Text(subTitle).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                        if !sub.model.isEmpty { Text(sub.model).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1) }
-                        Spacer(minLength: 0)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Spinner(accent: true)
+                            Text(subTitle).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            if !sub.model.isEmpty { Text(sub.model).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1) }
+                            Spacer(minLength: 0)
+                        }
+                        if !subStatus.isEmpty {
+                            Text(subStatus).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading).padding(.leading, 20)
+                        }
                     }.padding(.vertical, 3).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor().help("Open live subagent transcript in right panel")
             }

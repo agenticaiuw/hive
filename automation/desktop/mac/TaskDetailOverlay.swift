@@ -278,10 +278,14 @@ struct CalmRailTaskRowView: View {
     let onOpen: () -> Void
     @State private var hovering = false
 
-    static func restingDisplayLabel(right: String, glyph: TaskStatusGlyph) -> String {
+    static func restingDisplayLabel(right: String, glyph: TaskStatusGlyph, duration: String = "") -> String {
         let trimmed = right.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        return glyph == .running ? "Running" : ""
+        if glyph == .running {
+            let cleanDur = TaskOutcomeWorkspaceView.cleanDisplayDuration(duration)
+            return cleanDur.isEmpty ? "Running" : cleanDur
+        }
+        return ""
     }
 
     private func copyTitle() {
@@ -292,7 +296,7 @@ struct CalmRailTaskRowView: View {
     var body: some View {
         let rowH: CGFloat = isChild ? 36 : 42
         let hPad: CGFloat = isChild ? 10 : 14
-        let restingRight: String = Self.restingDisplayLabel(right: right, glyph: glyph)
+        let restingRight: String = Self.restingDisplayLabel(right: right, glyph: glyph, duration: duration)
         let isRunningText: Bool = !exception && glyph == .running
         let hoverBg: Color = Ink.card
 

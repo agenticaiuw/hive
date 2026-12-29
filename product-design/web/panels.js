@@ -6,31 +6,34 @@ import { renderAnsiAndFileLinksHtml } from './trace-craft.js';
 
 const fmtMins = m => { const n = Math.max(0, Number(m) || 0); if (n > 0 && n < 1) return `${Math.max(1, Math.round(n * 60))}s`; const r = Math.round(n); return r < 60 ? `${r}m` : (r % 60 ? `${Math.floor(r / 60)}h ${r % 60}m` : `${Math.floor(r / 60)}h`); };
 const fmtDurMs = ms => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60), r = s % 60; return m < 1 ? `${s}s` : m < 60 ? (r ? `${m}m ${r}s` : `${m}m`) : (m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`); };
-export function formatHonestTiming(task, det, now = Date.now(), { delegatedWorking = false } = {}) {
+const fmtCompactMs = ms => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60); if (m < 1) return `${s}s`; if (m < 60) return `${m}m`; const h = Math.floor(m / 60), rm = m % 60; return rm ? `${h}h ${rm}m` : `${h}h`; };
+export function formatHonestTiming(task, det, now = Date.now(), { delegatedWorking = false, backingSub = null } = {}) {
   const src = (det && (det.active_mins != null || det.active_ms != null)) ? det : (task || {});
   const est = Number(det?.estimated_mins || task?.estimated_mins || 0), st = delegatedWorking ? 'working' : String(task?.status || src.status || '');
-  const rawActMs = src.active_ms > 0 ? Number(src.active_ms) : (src.active_mins != null ? Number(src.active_mins) * 60000 : null);
+  const rawActMs = src.active_ms > 0 ? Number(src.active_ms) : (src.active_mins != null ? Number(src.active_mins) * 60000 : 0);
   const wait = src.human_wait_mins != null ? Number(src.human_wait_mins) : (src.human_wait_ms > 0 ? src.human_wait_ms / 60000 : 0);
   const paused = !delegatedWorking && Boolean(src.timing_paused || st === 'needs' || st === 'waiting_on');
-  const sAt = Number(det?.started_at || task?.started_at || 0), cAt = Number(det?.completed_at || task?.completed_at || 0);
-  const actMs = rawActMs != null && rawActMs > 0 ? rawActMs : (st === 'done' && sAt > 0 && cAt >= sAt ? cAt - sAt : (st === 'working' && sAt > 0 && !paused ? Math.max(0, now - sAt) : 0));
-  const meaningfulActMs = actMs >= 5000 ? actMs : 0;
-  let activeText = '';
+  const startCands = [det?.started_at, task?.started_at, backingSub?.started_at || backingSub?.at, det?.active_subagent?.started_at || det?.active_subagent?.at].map(v => Number(v || 0)).filter(n => n > 0);
+  const effStart = startCands.length ? Math.min(...startCands) : 0;
+  const cAt = Math.max(Number(det?.completed_at || 0), Number(task?.completed_at || 0)), uAt = Math.max(Number(det?.updated || 0), Number(task?.updated || 0));
+  if (st === 'working') {
+    const wallMs = effStart > 0 ? Math.max(0, now - effStart) : rawActMs;
+    const meaningfulMs = wallMs >= 5000 ? wallMs : 0;
+    return { activeText: meaningfulMs > 0 ? fmtCompactMs(meaningfulMs) : '', waitText: '', paused: false };
+  }
   if (st === 'done') {
-    if (meaningfulActMs > 0 && !paused && wait < 1) return { activeText: `Took ${fmtDurMs(meaningfulActMs)}`, waitText: '', paused: false };
-    return { activeText: meaningfulActMs > 0 ? `${fmtMins(meaningfulActMs / 60000)} active` : '', waitText: wait >= 1 ? `${fmtMins(wait)} wait excluded` : '', paused };
+    const endAt = cAt >= effStart ? cAt : (uAt >= effStart ? uAt : 0);
+    const wallMs = (effStart > 0 && endAt >= effStart) ? (endAt - effStart) : rawActMs;
+    const meaningfulMs = wallMs >= 5000 ? wallMs : 0;
+    return { activeText: meaningfulMs > 0 ? `Took ${fmtDurMs(meaningfulMs)}` : '', waitText: '', paused: false };
   }
-  if (!paused && wait < 1 && (est > 0 || meaningfulActMs > 0)) {
-    const parts = [];
-    if (est > 0) parts.push(`Est ${fmtMins(est)}`);
-    if (meaningfulActMs > 0) parts.push(`Elapsed ${fmtDurMs(meaningfulActMs)}`);
-    return { activeText: parts.join(' / '), waitText: '', paused: false };
-  }
+  const meaningfulActMs = rawActMs >= 5000 ? rawActMs : 0;
+  let activeText = '';
   if (meaningfulActMs > 0) activeText = `${fmtMins(meaningfulActMs / 60000)} active`;
   else if (est > 0) activeText = `Est ${fmtMins(est)}`;
   const waitText = paused && st === 'needs' ? (wait >= 1 ? `waiting on you (${fmtMins(wait)})` : 'waiting on you')
     : paused && st === 'waiting_on' ? 'waiting'
-    : (st === 'working' ? 'running now' : '');
+    : '';
   return { activeText, waitText, paused };
 }
 
@@ -456,9 +459,11 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
   const detSub = (!isDone && det?.active_subagent && (!det.active_subagent.status || isSubWorking(det.active_subagent))) ? det.active_subagent : null;
   const modelSub = !isDone ? activeBackingSubagent(inspected, { allTasks: pTasks, subagents }) : null;
-  const backingSub = detSub
-    ? { id: Number(detSub.task_id || detSub.id || modelSub?.id || 0), subId: String(detSub.id || (Number(detSub.task_id) > 0 ? `task-${detSub.task_id}` : '') || modelSub?.subId || ''), name: String(detSub.name || modelSub?.name || 'Subagent').trim() || 'Subagent', status: String(detSub.status || 'working'), activity: String(detSub.activity || detSub.progress || detSub.summary || modelSub?.activity || '').trim(), model: String(detSub.model || modelSub?.model || '').trim(), effort: String(detSub.effort || modelSub?.effort || '').trim(), updated: Number(detSub.updated || modelSub?.updated || 0) }
+  const backingSubRaw = detSub
+    ? { id: Number(detSub.task_id || detSub.id || modelSub?.id || 0), subId: String(detSub.id || (Number(detSub.task_id) > 0 ? `task-${detSub.task_id}` : '') || modelSub?.subId || ''), name: String(detSub.name || modelSub?.name || 'Subagent').trim() || 'Subagent', status: String(detSub.status || 'working'), activity: String(detSub.activity || detSub.progress || detSub.summary || modelSub?.activity || '').trim(), model: String(detSub.model || modelSub?.model || '').trim(), effort: String(detSub.effort || modelSub?.effort || '').trim(), started_at: Number(detSub.started_at || modelSub?.started_at || 0), at: Number(detSub.at || modelSub?.at || 0), updated: Number(detSub.updated || modelSub?.updated || 0) }
     : modelSub;
+  const backingSubTask = backingSubRaw?.id > 0 ? pTasks.find(x => Number(x?.id) === Number(backingSubRaw.id)) : null;
+  const backingSub = backingSubRaw ? { ...backingSubRaw, started_at: Number(backingSubRaw.started_at || backingSubTask?.started_at || 0), at: Number(backingSubRaw.at || backingSubTask?.at || 0) } : null;
   const isDelegatedWorking = Boolean(backingSub && !isDone);
   const stLbl = isDelegatedWorking ? 'In progress' : (isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Up next' : (inspected.status === 'idle' ? 'Paused' : 'Queued')))));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
@@ -482,7 +487,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const showWhy = archivedRev ? (cWhy && !isDupW(cWhy, [fullOutcome]) ? cWhy : '') : (isNeeds && !hasPendingApr && !isErrNeeds && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '');
   const showNeed = archivedRev ? (cNeed && !isDupW(cNeed, [showWhy, fullOutcome]) ? cNeed : '') : (isNeeds && !hasPendingApr && !isErrNeeds && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '');
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
-  const bodyText = archivedRev ? fullOutcome : (isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome));
+  const isLeadYieldProg = s => /^waiting on (?:running )?subagents\b/i.test(stripB(s));
+  const pollutedYield = !archivedRev && !isDone && !isNeeds && Number(inspected.completed_at || det?.completed_at || 0) <= 0 && isLeadYieldProg(cleanProg);
+  const bodyText = archivedRev ? fullOutcome : (isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : (pollutedYield ? '' : fullOutcome)));
   const depIds = parseDependsOn(det || inspected), depTitles = Array.isArray(det?.depends_on_titles) && det.depends_on_titles.length ? det.depends_on_titles : (Array.isArray(inspected?.depends_on_titles) ? inspected.depends_on_titles : []);
   const blockingDeps = !isDone ? depIds.map((did, idx) => {
     if (isDelegatedWorking && backingSub.id > 0 && did === backingSub.id) return null;
@@ -491,7 +498,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     const dTitle = String(dt?.title || depTitles[idx] || '').trim() || 'Prerequisite task';
     return { did, dTitle, dropped: dt?.status === 'dropped' };
   }).filter(Boolean) : [];
-  const liveProgress = (!isDone && !isNeeds && !bodyText && cleanProg && !isDupW(cleanProg, [fullOutcome, inspected.title || '']) && !(blockingDeps.length && /^(?:waiting on|up next)/i.test(cleanProg))) ? cleanProg : '';
+  const liveProgress = (!isDone && !isNeeds && !bodyText && cleanProg && !isLeadYieldProg(cleanProg) && !isDupW(cleanProg, [fullOutcome, inspected.title || '']) && !(blockingDeps.length && /^(?:waiting on|up next)/i.test(cleanProg))) ? cleanProg : '';
   const depHtml = blockingDeps.length
     ? `<div class="task-ws-deps"><span>Waiting on </span>${blockingDeps.map(({ did, dTitle, dropped }) => `<button type="button" class="task-ws-dep-link${dropped ? ' is-dropped' : ''}" onclick="openPanelTask(${did})">${esc(dTitle)}</button>`).join('<span>, </span>')}</div>`
     : '';
@@ -538,7 +545,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
       activeSubs.unshift({ id: bSubId || 'sub-backing', subId: bSubId, name: backingSub.name || 'Subagent', status: backingSub.status || 'working', summary: backingSub.activity || '', model: backingSub.model || '', effort: backingSub.effort || '', at: backingSub.updated || 0 });
     }
   }
-  const liveProgHtml = (liveProgress && !(activeSubs.length && (isDelegatedWorking || liveProgress.startsWith('Subagent'))))
+  const liveProgHtml = (liveProgress && !activeSubs.length && !isDelegatedWorking)
     ? ((inspected.status === 'working' || isDelegatedWorking)
       ? `<div class="live-prog" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:var(--t-meta);color:var(--muted)"><i class="spin"></i><span>${esc(liveProgress)}</span></div>`
       : `<div class="task-ws-note">${esc(liveProgress)}</div>`)
@@ -547,7 +554,8 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     const subRef = e.subId || e.id || e.name;
     const subMeta = [e.model, e.effort].filter(Boolean).join(', ');
     const whenTxt = e.at ? String(ago(now, e.at) || '').trim() : '';
-    return `<div class="sub-live-card" data-v5-sub-card="${esc(subRef)}"${subRef ? ` data-v5-open-sub="${esc(subRef)}"` : ''} style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin" aria-hidden="true"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:var(--t-body);font-weight:500">${esc(e.name)}</strong>${subMeta ? `<span class="v5-meta">${esc(subMeta)}</span>` : ''}${whenTxt ? `<span class="v5-meta">${esc(whenTxt)}</span>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div></div>`;
+    const subSum = (!isGenSub(e.summary) && !isLeadYieldProg(e.summary)) ? String(e.summary || '').trim() : '';
+    return `<div class="sub-live-card" data-v5-sub-card="${esc(subRef)}"${subRef ? ` data-v5-open-sub="${esc(subRef)}"` : ''} style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin" aria-hidden="true"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:var(--t-body);font-weight:500">${esc(e.name)}</strong>${subMeta ? `<span class="v5-meta">${esc(subMeta)}</span>` : ''}${whenTxt ? `<span class="v5-meta">${esc(whenTxt)}</span>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(subSum || 'Working in background…')}</small></div></div>`;
   }).join('');
   const stepFilePath = (st, info) => {
     if (!st) return '';
@@ -609,13 +617,14 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const loadNote = showSkel ? skelHtml
     : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
       : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed && !isErrNeeds ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : (inspected.status === 'waiting_on' && blockingDeps.length ? '' : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Up next — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`))) : '');
-  const timing = formatHonestTiming(inspected, det, now || Date.now(), { delegatedWorking: isDelegatedWorking });
-  const timingTxt = [timing.activeText, (!isNeeds && !isDelegatedWorking && inspected.status !== 'waiting_on' && inspected.status !== 'working') ? timing.waitText : ''].filter(Boolean).join(' — ');
+  const isActiveWork = isDelegatedWorking || inspected.status === 'working';
+  const timing = formatHonestTiming(inspected, det, now || Date.now(), { delegatedWorking: isDelegatedWorking, backingSub });
+  const timingTxt = [timing.activeText, (!isNeeds && !isActiveWork && inspected.status !== 'waiting_on') ? timing.waitText : ''].filter(Boolean).join(' — ');
   const latestStepAt = steps.length ? Number(steps[steps.length - 1]?.st?.at || 0) : 0;
   const latestActivityAt = Math.max(Number(inspected.updated || 0), Number(backingSub?.updated || 0), latestStepAt);
-  const agoTxt = latestActivityAt ? String(ago(now, latestActivityAt) || '').trim() : '';
+  const agoTxt = (!isActiveWork && latestActivityAt) ? String(ago(now, latestActivityAt) || '').trim() : '';
   const metaLeft = [
-    `<span class="task-ws-st${isDone ? ' is-done' : (isDelegatedWorking || inspected.status === 'working' ? ' is-work' : (isNeeds ? ' is-wait' : ''))}">${esc(stLbl)}</span>`,
+    `<span class="task-ws-st${isDone ? ' is-done' : (isActiveWork ? ' is-work' : (isNeeds ? ' is-wait' : ''))}">${esc(stLbl)}</span>`,
     timingTxt ? `<span>${esc(timingTxt)}</span>` : '',
     agoTxt ? `<span>${esc(agoTxt)}</span>` : '',
   ].filter(Boolean).join('');

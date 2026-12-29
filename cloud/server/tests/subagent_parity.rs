@@ -79,12 +79,18 @@ fn subagent_parity_binding_exit_demotion_vitals_and_live_outcome_logs() {
     assert_eq!((out["active_subagent"]["task_id"].as_i64(), out["active_subagent"]["name"].as_str(), out["active_subagent"]["status"].as_str(), out["timing_paused"].as_bool()), (Some(s1), Some("Logs Specialist"), Some("working"), Some(false)));
     assert!(out["active_ms"].as_i64().unwrap_or(0) > 174_856, "subagent-backed waiting_on task must include active subagent time");
     assert!(out["active_subagent"]["active_ms"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(out["active_subagent"]["started_at"].as_i64(), Some(ts - 90_000));
+    assert!(out["started_at"].as_i64().unwrap_or(0) > 0 && out["started_at"].as_i64().unwrap_or(i64::MAX) <= ts - 90_000, "outcome started_at must reflect earliest backing subagent start");
+    let root_subs = get(&h, &tok, &format!("/api/tasks/{root}"))["subagents"].as_array().unwrap().clone();
+    let s1_sub = root_subs.iter().find(|s| s["task_id"].as_i64() == Some(s1)).unwrap();
+    assert_eq!(s1_sub["started_at"].as_i64(), Some(ts - 90_000), "/api/tasks subagents must expose started_at");
     assert!(steps.iter().any(|s| s["text"].as_str().unwrap_or("").contains("cargo test --test subagent_parity") && s["subagent_name"] == "Logs Specialist" && s["source"] == "subagent"));
     assert!(steps.iter().any(|s| s["text"].as_str().unwrap_or("").contains("npm run lint") && s["subagent_name"] == "Prior Specialist" && s["source"] == "subagent"));
     assert!(steps.iter().all(|s| s["who"] != "orchestrator" && !s["text"].as_str().unwrap_or("").contains("1-hour-old Lead")));
     let st_ck2 = get(&h, &tok, "/api/state")["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(ck2)).unwrap().clone();
     assert_eq!(st_ck2["timing_paused"].as_bool(), Some(false), "/api/state must not mark subagent-backed waiting_on task as timing_paused");
     assert!(st_ck2["active_ms"].as_i64().unwrap_or(0) > 174_856, "/api/state active_ms must include live subagent time");
+    assert!(st_ck2["started_at"].as_i64().unwrap_or(0) > 0 && st_ck2["started_at"].as_i64().unwrap_or(i64::MAX) <= ts - 90_000, "/api/state started_at must reflect earliest backing subagent start");
 
     h.pause_task(s1).unwrap(); assert_eq!(st(&h, ck1).as_str(), "open");
     h.resume_task(s1).unwrap(); assert_eq!(st(&h, ck1).as_str(), "working");

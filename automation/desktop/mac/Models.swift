@@ -246,27 +246,31 @@ struct TaskItem: Identifiable, Equatable {
         return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
     }
     func honestTiming(nowMs: Int64) -> (active: String, state: String) {
-        let activeSecs: Int64 = activeMins > 0 ? Int64((activeMins * 60.0).rounded()) : (startedAt > 0 && !timingPaused && status != "needs" && status != "waiting_on" ? max(0, ((status == "done" ? max(completedAt, updated) : nowMs) - startedAt) / 1000) : 0)
-        let activeStr = activeSecs > 0 ? "\(Self.formatDuration(activeSecs)) active" : (estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : "")
+        let fallbackSecs: Int64 = activeMins > 0 ? Int64((activeMins * 60.0).rounded()) : 0
+        let activeSecs: Int64 = {
+            if status == "working" { return startedAt > 0 ? max(0, (nowMs - startedAt) / 1000) : fallbackSecs }
+            if status == "done" {
+                let end = completedAt >= startedAt ? completedAt : (updated >= startedAt ? updated : 0)
+                return (startedAt > 0 && end >= startedAt) ? (end - startedAt) / 1000 : fallbackSecs
+            }
+            return fallbackSecs
+        }()
+        let activeStr = activeSecs > 0 ? "\(Self.formatDuration(activeSecs)) active" : (status != "working" && estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : "")
         let stateStr = isOwnerWaitingTask ? "Waiting on you" : (status == "needs" ? needsStatusLabel : (status == "waiting_on" ? "Up next" : (status == "working" ? "Running" : "")))
         return (activeStr, stateStr)
     }
     func timingBadge(nowMs: Int64) -> String {
+        if status == "working" {
+            let secs: Int64 = startedAt > 0 ? max(0, (nowMs - startedAt) / 1000) : (activeMins > 0 ? Int64((activeMins * 60.0).rounded()) : 0)
+            return secs > 0 ? "Elapsed \(Self.formatDuration(secs))" : ""
+        }
+        if status == "done" {
+            let end = completedAt >= startedAt ? completedAt : (updated >= startedAt ? updated : 0)
+            let secs: Int64 = (startedAt > 0 && end >= startedAt) ? (end - startedAt) / 1000 : (activeMins > 0 ? Int64((activeMins * 60.0).rounded()) : 0)
+            return secs > 0 ? "Took \(Self.formatDuration(secs))" : ""
+        }
         if activeMins > 0 || timingPaused { let h = honestTiming(nowMs: nowMs); return [h.active, h.state].filter { !$0.isEmpty }.joined(separator: " — ") }
-        let est = estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : ""
-        let actual: String = {
-            if status == "done", startedAt > 0 {
-                let end = completedAt >= startedAt ? completedAt : (updated >= startedAt ? updated : 0)
-                if end >= startedAt { return "Took \(Self.formatDuration((end - startedAt) / 1000))" }
-            }
-            if status != "done" && status != "dropped", startedAt > 0 {
-                let elapsed = max(0, nowMs - startedAt) / 1000
-                return "Elapsed \(Self.formatDuration(elapsed))"
-            }
-            return ""
-        }()
-        if !est.isEmpty && !actual.isEmpty { return "\(est) / \(actual)" }
-        return !actual.isEmpty ? actual : est
+        return estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : ""
     }
     var isExternalSession: Bool {
         if ["worker", "subagent", "orchestrator"].contains(agentRole) { return false }
@@ -704,14 +708,14 @@ struct SubagentItem: Identifiable, Equatable {
     let id, kind, name, status, prompt, summary, activity, device, model, effort: String
     let taskId: Int; let updated: Int64; let hasHistory: Bool
     let needsKind: String; let needsIsError: Bool; let why: String; let need: String; let humanRequired: Bool; let hasPendingApproval: Bool
-    let targetTaskIds: [Int]
-    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool, needsKind: String = "", needsIsError: Bool = false, why: String = "", need: String = "", humanRequired: Bool = false, hasPendingApproval: Bool = false, targetTaskIds: [Int] = []) {
+    let targetTaskIds: [Int]; let startedAt: Int64; let at: Int64
+    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool, needsKind: String = "", needsIsError: Bool = false, why: String = "", need: String = "", humanRequired: Bool = false, hasPendingApproval: Bool = false, targetTaskIds: [Int] = [], startedAt: Int64 = 0, at: Int64 = 0) {
         self.id = id; self.kind = kind; self.name = name; self.status = status; self.prompt = prompt
         self.summary = summary; self.activity = activity; self.device = device; self.model = model
         self.effort = effort; self.taskId = taskId; self.updated = updated; self.hasHistory = hasHistory
         self.needsKind = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.needsIsError = needsIsError; self.why = why; self.need = need; self.humanRequired = humanRequired; self.hasPendingApproval = hasPendingApproval
-        self.targetTaskIds = targetTaskIds
+        self.targetTaskIds = targetTaskIds; self.startedAt = startedAt; self.at = at
     }
     init(_ r: [String: Any]) {
         let s = { (k: String) in r[k] as? String ?? "" }
@@ -726,6 +730,8 @@ struct SubagentItem: Identifiable, Equatable {
         device = s("device")
         model = s("model"); effort = s("effort")
         updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
+        startedAt = (r["started_at"] as? NSNumber)?.int64Value ?? 0
+        at = (r["at"] as? NSNumber)?.int64Value ?? 0
         hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
         needsKind = s("needs_kind").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         needsIsError = (r["needs_is_error"] as? Bool) ?? ((r["needs_is_error"] as? NSNumber)?.intValue == 1)
@@ -1347,6 +1353,8 @@ struct TaskOutcomeDetail: Equatable {
     var steps: [TaskLogStep] = []
     var outcomeHistory: [TaskOutcomeRevision] = []
     var activeSubagent: SubagentItem? = nil
+    var startedAt: Int64 = 0
+    var completedAt: Int64 = 0
     var activeMs: Int64 = 0
     var timingPaused: Bool = false
 }
