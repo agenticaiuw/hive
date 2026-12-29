@@ -413,13 +413,13 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
          - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted buckets such as Antigravity third-party Claude quota to healthy Gemini models).\n\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and latency needs instead of inheriting blindly. Phone-control (`phone_*`, iPhone/screen recording/tapping loops) and interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`) subagents MUST use healthy fast models (e.g. `gemini-helium` / `flash` / `haiku` / `mini`) with `low` or `medium` effort (or `\"auto\"`) rather than inheriting flagship `neon`/`opus`/`high`. Also use faster/lighter models (`gemini-helium`/`flash`/`haiku`/`mini`) and `medium` effort for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes` (honoring R357); preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and latency needs instead of inheriting blindly. Phone-control (`phone_*`, iPhone/screen recording/tapping loops) and interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`) subagents MUST use healthy fast models (e.g. `gemini-helium` / `flash` / `haiku` / `mini`) with `low` or `medium` effort (or `\"auto\"`) rather than inheriting flagship `neon`/`opus`/`high`. Also use faster/lighter models (`gemini-helium`/`flash`/`haiku`/`mini`) and `medium` effort for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes`; preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
          - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
     )
 }
 
 
-/// Principled routing tier under R357: `FullRigor` by default; `FastReadOnlyScan` ONLY for bounded read-only/lookup/research/triage subagent scans with empty `writes`; `FastDeviceControl` for interactive phone/GUI/browser control loops.
+/// Principled routing tier: `FullRigor` by default; `FastReadOnlyScan` ONLY for bounded read-only/lookup/research/triage subagent scans with empty `writes`; `FastDeviceControl` for interactive phone/GUI/browser control loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingTier { FullRigor, FastReadOnlyScan, FastDeviceControl }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,7 +478,7 @@ fn has_non_empty_writes(val: &Value) -> bool {
     }
 }
 fn classify_routing_tier_with_reason(spec: &Value, is_subagent: bool) -> (RoutingTier, &'static str) {
-    if !is_subagent { return (RoutingTier::FullRigor, "top-level owner task -> full rigor (R357)"); }
+    if !is_subagent { return (RoutingTier::FullRigor, "top-level owner task -> full rigor"); }
     if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true {
         return (RoutingTier::FullRigor, "explicit rigor override preserved");
     }
@@ -496,13 +496,13 @@ fn classify_routing_tier_with_reason(spec: &Value, is_subagent: bool) -> (Routin
     if !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) {
         return (RoutingTier::FullRigor, "explicit model/effort override preserved");
     }
-    if mode == "write" || spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor (R357)"); }
+    if mode == "write" || spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor"); }
     if HIGH_RIGOR_ROLES.contains(&role.as_str()) || HIGH_RIGOR_ROLES.contains(&kind.as_str()) || HIGH_RIGOR_PHRASES.iter().any(|p| combined.contains(p))
-        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && HIGH_RIGOR_TOKENS.contains(&t)) { return (RoutingTier::FullRigor, "coding/architecture/verification/review intent -> full rigor (R357)"); }
+        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && HIGH_RIGOR_TOKENS.contains(&t)) { return (RoutingTier::FullRigor, "coding/architecture/verification/review intent -> full rigor"); }
     if is_ro_mode || spec["read_only"] == true || spec["readonly"] == true || FAST_SCAN_ROLES.contains(&role.as_str()) || FAST_SCAN_KINDS.contains(&kind.as_str()) {
         return (RoutingTier::FastReadOnlyScan, "strictly bounded read-only/research/triage scan");
     }
-    (RoutingTier::FullRigor, "default full rigor (R357)")
+    (RoutingTier::FullRigor, "default full rigor")
 }
 pub fn classify_routing_tier(spec: &Value, is_subagent: bool) -> RoutingTier { classify_routing_tier_with_reason(spec, is_subagent).0 }
 fn fast_tier_rank(provider: &str, model: &str) -> Option<u8> {

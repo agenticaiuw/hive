@@ -449,7 +449,9 @@ final class ChatTextView: NSTextView {
         ts.endEditing()
     }
     override func didChangeText() {
-        sanitizeUnexpectedAttachments(); renumberInlineImages(); enforceDarkModeTextStyle(); invalidateAndEnsureLayout(); recalcHeight(); super.didChangeText(); reportMarkedState()
+        sanitizeUnexpectedAttachments(); renumberInlineImages(); enforceDarkModeTextStyle()
+        if Self.containsAttachmentChar(textStorage?.string ?? "") { invalidateAndEnsureLayout() }
+        recalcHeight(); super.didChangeText(); reportMarkedState()
         if isEditable, let sv = enclosingScrollView, sv.documentVisibleRect.height > 0 { scrollRangeToVisible(selectedRange()) }
     }
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
@@ -935,6 +937,7 @@ struct Composer: View {
     @State private var editorRef = EditorRef()
     @State private var showModelPopover = false; @State private var showEffortPopover = false
     @State private var sentPulse = false; @State private var imeMarked = false; @State private var dismissedMention = ""; @State private var composerHeight: CGFloat = 28
+    @State private var localText = ""; @State private var syncedDraftKey = ""; @State private var syncedExternalSeq = -1; @State private var localTextReady = false
     @StateObject private var mentionController = ComposerMentionController()
     @FocusState private var focus: Bool
 
@@ -973,8 +976,9 @@ struct Composer: View {
     private var attachedClarifyChip: (label: String, hint: String, isStructured: Bool)? { s.activeClarifyChip(for: clarifyTargetTask) }
     private var isTaskDraft: Bool { associatedTask.map { $0.id > 0 && !$0.isOwnerTask } ?? false }
     private var draftKey: String { isTaskDraft ? IdeStore.taskDetailDraftKey(for: associatedTask!.id) : s.sessionDraftKey }
-    private var currentText: String { isTaskDraft ? s.draft(for: draftKey) : s.input }
-    private var textBinding: Binding<String> { isTaskDraft ? s.draftBinding(for: draftKey) : $s.input }
+    private var storedText: String { isTaskDraft ? s.draft(for: draftKey) : s.input }
+    private var currentText: String { (localTextReady && syncedDraftKey == draftKey && syncedExternalSeq == s.draftExternalSeq) ? localText : storedText }
+    private var textBinding: Binding<String> { Binding(get: { currentText }, set: { next in guard currentText != next else { return }; localText = next; syncedDraftKey = draftKey; syncedExternalSeq = s.draftExternalSeq; localTextReady = true; if isTaskDraft { s.saveDraftSilently(draftKey, next) } else { s.setSessionDraftSilently(draftKey, next) } }) }
     private var blank: Bool { currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil && attachedClarifyChip == nil }
     private var prompt: String {
         if attachedClarifyChip != nil { return "Add an optional note or question…" }
@@ -1088,7 +1092,7 @@ struct Composer: View {
         if !queue, let cTask = clarifyTargetTask, attachedClarifyChip != nil {
             let noteText = composed.trimmingCharacters(in: .whitespacesAndNewlines)
             let sendId = s.beginOptimisticSend(draftKey: dk, raw: raw, draftFiles: [], text: noteText, uploadFiles: [], taskId: cTask.id, projectSlug: cTask.project, persistOutbox: false)
-            editorRef.view?.clearLiveText(); imeMarked = false
+            localText = ""; syncedDraftKey = dk; syncedExternalSeq = s.draftExternalSeq; localTextReady = true; editorRef.view?.clearLiveText(); imeMarked = false
             Task {
                 let ok = await s.submitAttachedClarify(for: cTask, note: noteText)
                 s.finishOptimisticSend(clientMsgId: sendId, draftKey: dk, raw: raw, draftFiles: [], ok: ok)
@@ -1106,7 +1110,7 @@ struct Composer: View {
         let outboxText = option.map { opt in sendText.isEmpty ? opt.label : "\(opt.label)\n\n\(sendText)" } ?? sendText
         let outboxTaskId = targetTaskId ?? s.selectedChat
         let sendId = s.beginOptimisticSend(draftKey: dk, raw: raw, draftFiles: batch, text: outboxText, uploadFiles: uploadFiles, taskId: outboxTaskId, projectSlug: s.task?.project ?? s.selectedProject, folder: s.chatFolder, forceNewSession: outboxTaskId == nil && (s.direct || !s.chatFolder.isEmpty), queue: queue)
-        editorRef.view?.clearLiveText()
+        localText = ""; syncedDraftKey = dk; syncedExternalSeq = s.draftExternalSeq; localTextReady = true; editorRef.view?.clearLiveText()
         s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }; pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil
         Task {
             let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId, draftKeyOverride: dk, deduplicatedByUI: true)
@@ -1313,24 +1317,24 @@ struct Composer: View {
                         }
                     }
                 }
-                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, minHeight: 28, maxHeight: 160, onHeightChange: { composerHeight = $0 }, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: composerHeight).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
-                HStack(spacing: 10) {
-                    Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
-                    VoiceMic(target: .composer)
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, minHeight: 28, maxHeight: 160, onHeightChange: { composerHeight = $0 }, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: composerHeight).clipped().overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                HStack(spacing: 8) {
+                    Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).fixedSize().layoutPriority(2).help("Attach images, files, or a folder inline")
+                    VoiceMic(target: .composer).fixedSize().layoutPriority(2)
                     folderPill
                     if s.developerMode { modelMenu; effortMenu }
-                    Spacer()
-                    if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).transition(.opacity) }
-                    else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)) }.foregroundStyle(Ink.faint).help("Saved locally — safe across app restarts and updates") }
+                    Spacer(minLength: 4)
+                    if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).fixedSize().layoutPriority(1).transition(.opacity) }
+                    else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)).lineLimit(1) }.foregroundStyle(Ink.faint).layoutPriority(0).help("Saved locally — safe across app restarts and updates") }
                     if canQueueMessage {
                         Button { _ = send(queue: true) } label: {
                             HStack(spacing: 4) { Text("Queue").font(inter(12, .medium)); Text("⌥↵").font(mono(9.5)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.vertical, 1).background(Ink.hover, in: RoundedRectangle(cornerRadius: 4)) }
                                 .foregroundStyle(blank ? Ink.faint : Ink.text).padding(.horizontal, 10).frame(height: 30).background(Ink.hover.opacity(0.6), in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-                        }.buttonStyle(HandPlain()).handCursor().disabled(blank).help("Queue for after this turn finishes (⌥↵)")
+                        }.buttonStyle(HandPlain()).handCursor().fixedSize().layoutPriority(1.5).disabled(blank).help("Queue for after this turn finishes (⌥↵)")
                     }
                     Button { _ = send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
-                    }.buttonStyle(HandPlain()).disabled(blank).help(canQueueMessage ? "Send now (steers active run)" : "Send")
+                    }.buttonStyle(HandPlain()).fixedSize().layoutPriority(2).disabled(blank).help(canQueueMessage ? "Send now (steers active run)" : "Send")
                 }
             }
             .padding(.leading, docked ? 18 : 16).padding(.trailing, docked ? 16 : 9).padding(.top, docked ? 10 : 13).padding(.bottom, docked ? 12 : 9)
@@ -1340,9 +1344,11 @@ struct Composer: View {
         }
         .frame(maxWidth: (fullWidth || docked) ? .infinity : 760).padding(.horizontal, docked ? 0 : (fullWidth ? 24 : 28)).padding(.top, docked ? 0 : 8).padding(.bottom, docked ? 0 : 16).frame(maxWidth: .infinity)
         .background(docked ? Ink.card : Color.clear)
-        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; dismissedMention = ""; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
-        .onChange(of: draftKey) { _, _ in dismissedMention = ""; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
-        .onDisappear { if isTaskDraft, let live = editorRef.view?.encodedText, (!live.isEmpty || !DurableOutboxStore.shared.hasInFlightDraft(forKey: draftKey)) { s.saveDraft(draftKey, live) } }
+        .onAppear { focus = true; localText = storedText; syncedDraftKey = draftKey; syncedExternalSeq = s.draftExternalSeq; localTextReady = true }
+        .onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; dismissedMention = ""; localText = storedText; syncedDraftKey = draftKey; syncedExternalSeq = s.draftExternalSeq; localTextReady = true; imeMarked = editorRef.view?.hasVisualText ?? !localText.isEmpty }
+        .onChange(of: draftKey) { _, _ in dismissedMention = ""; localText = storedText; syncedDraftKey = draftKey; syncedExternalSeq = s.draftExternalSeq; localTextReady = true; imeMarked = editorRef.view?.hasVisualText ?? !localText.isEmpty }
+        .onChange(of: s.draftSyncRev) { _, _ in let ext = storedText; if ext != localText || syncedExternalSeq != s.draftExternalSeq { localText = ext; syncedDraftKey = draftKey; syncedExternalSeq = s.draftExternalSeq; localTextReady = true } }
+        .onDisappear { if let live = editorRef.view?.encodedText, (!live.isEmpty || !DurableOutboxStore.shared.hasInFlightDraft(forKey: draftKey)) { if isTaskDraft { s.saveDraftSilently(draftKey, live) } else { s.setSessionDraftSilently(draftKey, live) } } }
         .onChange(of: focusedTask?.id) { _, _ in s.selectedClarifyOption = nil; expandDecisionOverCanvas = false }
         .onChange(of: focusedTask?.status) { _, st in if st != "needs" { s.answeredClarifyKey = nil } }
         .onChange(of: focusedTask?.decisionPrompt) { _, _ in s.selectedClarifyOption = nil }
@@ -1359,23 +1365,23 @@ struct Composer: View {
             HStack(spacing: 6) {
                 Button { if starting { s.addProjectFolder() } else if let t = s.task, t.id > 0 { s.rebindSessionFolder(t) } } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: shown.isEmpty ? "plus" : "folder").font(.system(size: 11, weight: .semibold))
-                        Text(shown.isEmpty ? "Folder" : shown.count > 38 ? "\(shown.prefix(12))…\(shown.suffix(24))" : shown).font(inter(12.5)).lineLimit(1)
+                        Image(systemName: shown.isEmpty ? "plus" : "folder").font(.system(size: 11, weight: .semibold)).fixedSize()
+                        Text(shown.isEmpty ? "Folder" : shown).font(inter(12.5)).lineLimit(1).truncationMode(.middle)
                     }.contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).disabled(!starting && !canRebind).handCursor()
                 .help(starting ? "Attach a folder for direct coding" : "Change session folder (\(folder.isEmpty ? slug : folder))")
                 if starting && !folder.isEmpty {
-                    Button { s.newAgent() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Detach folder")
+                    Button { s.newAgent() } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).fixedSize().contentShape(Rectangle()) }.buttonStyle(HandPlain()).help("Detach folder")
                 }
             }
-            .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 26).background(Ink.hover, in: Capsule())
+            .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 26).frame(maxWidth: 165).background(Ink.hover, in: Capsule()).layoutPriority(-1)
         }
     }
 
     private var modelMenu: some View {
         Button { showModelPopover.toggle() } label: {
-            HStack(spacing: 5) { Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium)); if !modelSummary.isEmpty { Text(modelSummary).font(inter(12.5)) } }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(HandPlain()).fixedSize().handCursor().help("AI and model")
+            HStack(spacing: 5) { Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .medium)).fixedSize(); if !modelSummary.isEmpty { Text(modelSummary).font(inter(12.5)).lineLimit(1).truncationMode(.tail) } }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).layoutPriority(0).handCursor().help("AI and model\(modelSummary.isEmpty ? "" : " (\(modelSummary))")")
         .popover(isPresented: $showModelPopover, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("AI").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
@@ -1402,7 +1408,7 @@ struct Composer: View {
         let opts = s.efforts(for: shownProviderId, model: shownModel), cur = shownEffort.isEmpty ? "default" : shownEffort
         return Button { showEffortPopover.toggle() } label: {
             HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 12, weight: .medium)); Text(effortSummary).font(inter(12.5)) }.foregroundStyle(Ink.muted).frame(height: 28).contentShape(Rectangle())
-        }.buttonStyle(HandPlain()).fixedSize().handCursor().help("Reasoning effort")
+        }.buttonStyle(HandPlain()).fixedSize().layoutPriority(2).handCursor().help("Reasoning effort")
         .popover(isPresented: $showEffortPopover, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Effort").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)

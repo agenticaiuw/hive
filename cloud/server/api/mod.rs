@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub use crate::tools;
 mod assets;
 mod devices;
+mod done_tasks;
 mod file_preview;
 mod project_browser;
 pub(crate) mod session_sync;
@@ -497,6 +498,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             ok_or(ops::archive_project(hive, &target), 400)
         }
         ("GET", ["api", "projects", slug, "timeline"]) => timeline::handle_project_timeline(hive, &crate::http::decode(slug), &req),
+        ("GET", ["api", "projects", slug, "done"]) => done_tasks::handle_project_done(hive, &crate::http::decode(slug), &req),
         ("POST", ["api", "projects", slug, "terminal"]) => timeline::handle_project_terminal(hive, &crate::http::decode(slug), &b),
         ("GET", ["api", "projects", slug, "files"]) => project_browser::handle_project_files(hive, slug),
         ("GET", ["api", "projects", slug, "changes"]) => project_browser::handle_project_changes(hive, slug, &req),
@@ -669,7 +671,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "tasks", _, "timeline"]) => timeline::handle_task_timeline(hive, id(2), &req),
         ("GET", ["api", "prompts", pid, "trace"]) => timeline::handle_prompt_trace(hive, &crate::http::decode(pid), &req),
         ("GET", ["api", "tasks", _, "outcome"]) => match crate::db::catchup_view::task_outcome_payload(hive, id(2)) {
-            Some(row) => {
+            Some(mut row) => {
+                done_tasks::enrich_outcome_payload(hive, id(2), &mut row);
                 let bytes = serde_json::to_vec(&row).unwrap_or_default();
                 let digest = Sha256::digest(&bytes);
                 let mut hex = String::with_capacity(16);

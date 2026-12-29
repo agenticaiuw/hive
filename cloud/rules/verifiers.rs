@@ -169,32 +169,8 @@ pub fn check_html_surface(html: &str) -> Vec<String> {
     errs
 }
 
-/// Blocks arbitrary "N-layer / N-tier / N-pillar" framing outside fenced/inline code blocks.
-pub fn check_n_layer_framing(text: &str) -> Option<String> {
-    for line in strip_markdown_code(text).lines() {
-        let low = line.to_ascii_lowercase();
-        let bytes = low.as_bytes();
-        for noun in ["layer", "tier", "pillar"] {
-            let mut pos = 0;
-            while let Some(idx) = low[pos..].find(noun) {
-                let abs = pos + idx;
-                if bytes.get(abs + noun.len()).is_none_or(|b| !b.is_ascii_alphanumeric() || *b == b's') && abs >= 2 {
-                    let prev = &low[..abs];
-                    let ptrim = prev.trim_end_matches(['-', ' ']);
-                    if prev.len() - ptrim.len() <= 1 {
-                        let digit_hit = ptrim.chars().last().is_some_and(|c| ('2'..='9').contains(&c)) && ptrim[..ptrim.len().saturating_sub(1)].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric());
-                        let word_hit = ["two", "three", "four", "five", "six", "seven"].iter().any(|w| ptrim.ends_with(w) && ptrim[..ptrim.len() - w.len()].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric()));
-                        if digit_hit || word_hit {
-                            return Some("Avoid framing designs as arbitrary N-layer / N-tier / N-pillar taxonomies; describe concrete mechanisms and data flows directly.".into());
-                        }
-                    }
-                }
-                pos = abs + noun.len();
-            }
-        }
-    }
-    None
-}
+/// Blocks arbitrary "N-layer / N-tier / N-pillar" framing and numbered taxonomy labels outside code/URLs.
+pub fn check_n_layer_framing(text: &str) -> Option<String> { check_no_n_layer_prose(text) }
 
 fn has_causal_explanation(visible_low: &str) -> bool {
     const CAUSAL: &[&str] = &[
@@ -741,8 +717,7 @@ pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     if low.contains("yellow") && (low.contains("no ") || low.contains("never") || low.contains("ban") || low.contains("replace")) { return Some(("no_yellow_accent", json!({"h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25}))); }
     if low.contains("middle-dot") || low.contains("middle dot") { return Some(("no_middle_dot", json!({"separator": "·"}))); }
     if low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os")) { return Some(("no_native_dropdown", json!({"patterns": ["<select", "NSPopUpButton", ".sheet("]}))); }
-    if low.contains("n-layer") || (low.contains("3-layer") && low.contains("4-layer")) { return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))); }
-    if low.contains("screenshot") && (low.contains("390") || low.contains("visual proof")) { return Some(("require_ui_screenshot", json!({"viewports": [[390, 844], [768, 1024], [1440, 900]]}))); }
+    if low.contains("n-layer") || low.contains("n-tier") || (low.contains("3-layer") && low.contains("4-layer")) || (low.contains("3-tier") && low.contains("4-tier")) { return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))); }
     super::compiler::compile_verifier_metadata(text)
 }
 
@@ -1245,7 +1220,7 @@ pub fn extract_workflow_directive_stem(prompt: &str) -> Option<String> {
     (out.len() >= 2).then(|| out.join(" "))
 }
 
-pub use super::copy_verifiers::{check_buried_decision_prose, check_unexplained_internal_ids};
+pub use super::copy_verifiers::{check_buried_decision_prose, check_no_n_layer_prose, check_raw_utc_timestamps, check_unexplained_internal_ids, eval_schema_check};
 
 /// Runs all pure-Rust repo verifiers (`rules.json` + anti-bloat guard) for `hive verify`.
 pub fn run_cli_verify(repo_dir: &Path, base_ref: &str) -> Result<String, String> {
@@ -1473,13 +1448,5 @@ mod tests {
         for neg in ["broken image on the dashboard", "why does preview fail to load?", "error when rendering thumbnail", "failed to load wireframe asset", "doesn't load mockup properly", "bug where screenshot hangs", "<system_message>show mockups before building</system_message>", "Check snippet:\n```\nshow mockups before building\n```", "short msg", "never mind, skip the preview"] { assert_eq!(detect_implicit_workflow_preference(neg), None, "false positive on {neg:?}"); }
         assert_eq!(extract_workflow_directive_stem("show me some color palettes first"), extract_workflow_directive_stem("give me color palettes first"));
         for (p, exp) in [("prefer compact tables over wide cards", Some("compact tables wide cards")), ("use parquet instead of csv for exports", Some("parquet csv exports")), ("keep summaries minimal and clean", Some("summaries minimal clean")), ("run benchmarks before rendering final animations", Some("benchmarks rendering final animations")), ("show me typography samples from /tmp/fonts/demo.ttf 123 first", Some("typography samples")), ("broken image on dashboard", None), ("<system_message>show me palettes first</system_message>", None)] { assert_eq!(extract_workflow_directive_stem(p).as_deref(), exp, "{p:?}"); }
-    }
-
-    #[test]
-    fn buried_decision_prose_catches_inline_forks_and_passes_answers() {
-        assert!(check_buried_decision_prose("Root cause fixed. Which layout would you prefer?\n- Option A: Compact\n- Option B: Detailed").is_some());
-        assert!(check_buried_decision_prose("How should we scope this rule?\n1. Project-only\n2. Global").is_some());
-        assert!(check_buried_decision_prose("Root cause: stale cache key.\n\nFix:\n- Updated key\n- Added test").is_none());
-        assert!(check_buried_decision_prose("```md\nWhich option?\n- A\n- B\n```").is_none());
     }
 }

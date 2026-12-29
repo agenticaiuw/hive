@@ -536,6 +536,50 @@ struct FileViewerTarget: Equatable {
         }
     }
 
+    func resolvedLocalFilePath(baseDir: String? = nil, projectSlug: String? = nil) -> String? {
+        let isFile: (String) -> Bool = { p in
+            guard !p.isEmpty else { return false }
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && !isDir.boolValue
+        }
+        if let lp = localURL?.path, isFile(lp) { return lp }
+        let rawPaths = [resolvedPath, target?.path ?? ""].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        for p in rawPaths {
+            let exp = p.hasPrefix("~") ? (p as NSString).expandingTildeInPath : p
+            if exp.hasPrefix("/"), isFile(exp) { return exp }
+        }
+        let slug = (projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target?.projectSlug ?? ""
+        let dirs = [baseDir, target?.baseDir, slug.isEmpty ? nil : IdeStore.shared.resolvedProjectBaseDir(slug: slug)]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        for p in rawPaths where !p.hasPrefix("/") {
+            let clean = p.hasPrefix("./") ? String(p.dropFirst(2)) : p
+            for dir in dirs {
+                let joined = URL(fileURLWithPath: dir).appendingPathComponent(clean).standardized.path
+                if isFile(joined) { return joined }
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func computeLocalGitDiff(localPath: String) -> String {
+        let trimmed = localPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let dir = (trimmed as NSString).deletingLastPathComponent, nm = (trimmed as NSString).lastPathComponent
+        guard !dir.isEmpty, !nm.isEmpty, FileManager.default.fileExists(atPath: dir) else { return "" }
+        let (okHead, headOut) = IdeStore.runSync("/usr/bin/git", ["diff", "HEAD", "--", nm], cwd: dir, pathEnv: "", mergeStderr: false)
+        if okHead && !headOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return headOut }
+        let (okWt, wtOut) = IdeStore.runSync("/usr/bin/git", ["diff", "--", nm], cwd: dir, pathEnv: "", mergeStderr: false)
+        if okWt && !wtOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return wtOut }
+        let (okSt, stOut) = IdeStore.runSync("/usr/bin/git", ["diff", "--cached", "--", nm], cwd: dir, pathEnv: "", mergeStderr: false)
+        if okSt && !stOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return stOut }
+        let (okPorc, porcOut) = IdeStore.runSync("/usr/bin/git", ["status", "--porcelain", "--", nm], cwd: dir, pathEnv: "", mergeStderr: false)
+        if okPorc && porcOut.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("??") {
+            let (_, noIdxOut) = IdeStore.runSync("/usr/bin/git", ["diff", "--no-index", "--", "/dev/null", nm], cwd: dir, pathEnv: "", mergeStderr: false)
+            if !noIdxOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return noIdxOut }
+        }
+        return ""
+    }
+
     func loadDiffIfNeeded(projectSlug: String? = nil, baseDir: String? = nil) {
         guard let target else { return }
         let slug = (projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target.projectSlug ?? "", key = "\(slug)|\(target.path)"
@@ -544,32 +588,28 @@ struct FileViewerTarget: Equatable {
         let bd = (baseDir?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? target.baseDir ?? ""
         var rel = resolvedPath.isEmpty ? target.path : resolvedPath
         if !bd.isEmpty { let pfx = bd.hasSuffix("/") ? bd : "\(bd)/"; if rel.hasPrefix(pfx) { rel = String(rel.dropFirst(pfx.count)) } }
-        let localPath = localURL?.path
+        let localPath = resolvedLocalFilePath(baseDir: bd.isEmpty ? nil : bd, projectSlug: slug.isEmpty ? nil : slug)
         Task {
             defer { if self.diffSeq == seq { self.loadingDiff = false } }
             var found = ""
-            var qItems = [URLQueryItem(name: "path", value: target.path), URLQueryItem(name: "diff", value: "1")]
-            if !slug.isEmpty { qItems.append(URLQueryItem(name: "project", value: slug)) }
-            if !bd.isEmpty { qItems.append(URLQueryItem(name: "base_dir", value: bd)) }
-            var fpComps = URLComponents(); fpComps.queryItems = qItems
-            if let res = await IdeStore.shared.api("GET", "/api/file-preview?\(fpComps.percentEncodedQuery ?? "")", timeout: 12, idempotent: true, silent: true) as? [String: Any] {
-                if let d = res["diff"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { found = d }
-                if self.content.isEmpty, let c = (res["file_content"] as? String ?? res["content"] as? String), !c.isEmpty { self.content = c }
+            if let lp = localPath {
+                found = await Task.detached(priority: .userInitiated) { Self.computeLocalGitDiff(localPath: lp) }.value
             }
-            if found.isEmpty, !slug.isEmpty {
+            if found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var qItems = [URLQueryItem(name: "path", value: target.path), URLQueryItem(name: "diff", value: "1")]
+                if !slug.isEmpty { qItems.append(URLQueryItem(name: "project", value: slug)) }
+                if !bd.isEmpty { qItems.append(URLQueryItem(name: "base_dir", value: bd)) }
+                var fpComps = URLComponents(); fpComps.queryItems = qItems
+                if let res = await IdeStore.shared.api("GET", "/api/file-preview?\(fpComps.percentEncodedQuery ?? "")", timeout: 12, idempotent: true, silent: true) as? [String: Any] {
+                    if let d = res["diff"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { found = d }
+                    if self.content.isEmpty, let c = (res["file_content"] as? String ?? res["content"] as? String), !c.isEmpty { self.content = c }
+                }
+            }
+            if found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !slug.isEmpty {
                 let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
                 var comps = URLComponents(); comps.queryItems = [URLQueryItem(name: "file", value: rel)]
                 if let res = await IdeStore.shared.api("GET", "/api/projects/\(enc)/changes?\(comps.percentEncodedQuery ?? "")", timeout: 12, idempotent: true, silent: true) as? [String: Any],
                    let d = res["diff"] as? String, !d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { found = d }
-            }
-            if found.isEmpty, let lp = localPath {
-                found = await Task.detached(priority: .userInitiated) {
-                    let dir = (lp as NSString).deletingLastPathComponent, nm = (lp as NSString).lastPathComponent
-                    let (ok, out) = IdeStore.runSync("/usr/bin/git", ["diff", "HEAD", "--", nm], cwd: dir, pathEnv: "")
-                    if ok && !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return out }
-                    let (ok2, out2) = IdeStore.runSync("/usr/bin/git", ["diff", "--", nm], cwd: dir, pathEnv: "")
-                    return ok2 ? out2 : ""
-                }.value
             }
             guard self.diffSeq == seq else { return }
             if self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !found.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { self.diffText = found }
@@ -596,10 +636,8 @@ struct FileViewerTarget: Equatable {
             if !next.isServerApiFile {
                 let candidatePaths: [String] = {
                     if next.path.hasPrefix("/") { return [next.path] }
-                    if let d = effBaseDir, !d.isEmpty {
-                        return [URL(fileURLWithPath: d).appendingPathComponent(next.path).standardized.path]
-                    }
-                    return []
+                    let dirs = [effBaseDir, effSlug.flatMap { IdeStore.shared.resolvedProjectBaseDir(slug: $0) }].compactMap { $0 }.filter { !$0.isEmpty }
+                    return dirs.map { URL(fileURLWithPath: $0).appendingPathComponent(next.path).standardized.path }
                 }()
                 if let locPath = candidatePaths.first(where: { p in
                     var isDir: ObjCBool = false
@@ -614,6 +652,7 @@ struct FileViewerTarget: Equatable {
                         self.fileSize = size
                         self.kind = extKind
                         self.loading = false
+                        if self.showDiff && self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !self.loadingDiff { self.diffFetchedKey = ""; self.loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
                         return
                     }
                     let result: (Data?, Int, String?) = await Task.detached(priority: .userInitiated) {
@@ -642,6 +681,7 @@ struct FileViewerTarget: Equatable {
                             self.content = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
                         }
                         self.loading = false
+                        if self.showDiff && self.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !self.loadingDiff { self.diffFetchedKey = ""; self.loadDiffIfNeeded(projectSlug: effSlug, baseDir: effBaseDir) }
                         return
                     } else if let err = result.2 {
                         self.error = "Couldn’t read local file: \(err)"
@@ -1091,7 +1131,8 @@ struct FileViewerContentView: View {
 
     private var headerBar: some View {
         let crumbs = breadcrumbSegments, dirPrefix = crumbs.count > 1 ? crumbs.dropLast().joined(separator: "/") + "/" : ""
-        let dc = model.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (0, 0) : ChatEntry.diffCounts(fromDiff: model.diffText)
+        let trimmedDiff = model.diffText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dc = (trimmedDiff.isEmpty || (model.showDiff && DiffParser.split(trimmedDiff).count > 1)) ? (0, 0) : ChatEntry.diffCounts(fromDiff: trimmedDiff)
         return HStack(spacing: embedded ? 6 : 8) {
             if !embedded { Spacer().frame(width: 58) }
             if !model.history.isEmpty {
@@ -1135,7 +1176,7 @@ struct FileViewerContentView: View {
                 VStack(spacing: 10) { Spinner(); Text("Loading diff…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !model.diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let raw = model.diffText.trimmingCharacters(in: .whitespacesAndNewlines), norm = (raw.contains("diff --git ") || raw.contains("+++ ")) ? raw : "--- a/\(model.displayName)\n+++ b/\(model.displayName)\n\(raw)"
-                ScrollView { DiffOutcomeView(diff: norm, hideSingleFileHeader: true).padding(12) }.scrollIndicators(.never)
+                ScrollView { DiffOutcomeView(diff: norm, hideSingleFileHeader: true, onQuote: { sendQuote($0) }).padding(12) }.scrollIndicators(.never)
             } else {
                 VStack(spacing: 10) { Text("No git diff available for \(model.displayName).").font(Ink.bodyFont).foregroundStyle(Ink.faint); Button("View full file") { model.showDiff = false }.buttonStyle(Pill()) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }

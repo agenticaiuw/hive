@@ -610,11 +610,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const listenIco = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
   const listenLbl = ttsSpeaking ? 'Stop' : 'Listen', statusActLbl = (isDone || isNeeds) ? keepLbl : 'Mark done';
   const statusActAttr = (isDone || isNeeds) ? `onclick="toggleKeepUnreadTask(${inspected.id})"` : `onclick="markDone(this,${inspected.id})"`;
-  const inlineActs = `<button type="button" class="task-ws-ghost" data-outcome-select-toggle="1" onclick="toggleOutcomeSelect()" title="Select any image, chart, widget, or element to comment on (or ⌥Click any element)">Select</button>`
-    + `<button type="button" class="task-ws-ghost${ttsSpeaking ? ' is-stop' : ''}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${listenIco}<span>${listenLbl}</span></button>`
+  const inlineActs = `<button type="button" class="task-ws-ghost${ttsSpeaking ? ' is-stop' : ''}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${listenIco}<span>${listenLbl}</span><span class="v5-kbd-hint">${listenKey}</span></button>`
     + `<button type="button" class="task-ws-ghost${(isDone || isNeeds) && kept && unread ? ' is-on' : ''}" ${statusActAttr}>${statusActLbl}</button>`;
-  const menuActs = `<button type="button" data-outcome-select-toggle="1" onclick="toggleOutcomeSelect();this.closest('details').open=false">Select element</button>`
-    + `<button type="button" onclick="speakTaskOutcome(${inspected.id});this.closest('details').open=false">${listenLbl}</button>`
+  const menuActs = `<button type="button" onclick="speakTaskOutcome(${inspected.id});this.closest('details').open=false">${listenLbl}</button>`
     + `<button type="button" onclick="${(isDone || isNeeds) ? `toggleKeepUnreadTask(${inspected.id})` : `markDone(this,${inspected.id})`};this.closest('details').open=false">${statusActLbl}</button>`;
   const headActs = `<div class="task-ws-acts"><span class="task-ws-acts-inline">${inlineActs}</span><details class="ov-menu task-ws-acts-menu"><summary aria-label="Task actions">•••</summary><div class="ov-pop">${menuActs}</div></details></div>`;
   const metaRight = jumpDecisionHtml ? `<span class="task-ws-meta-r">${jumpDecisionHtml}</span>` : '';

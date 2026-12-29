@@ -1059,3 +1059,48 @@ test('#4807/#4813 Memoized backing subagent lookup performance + Older completed
   assert.equal(od.getTaskById(501)?.title, 'Older Done A');
   assert.equal(od.getFooterMeta('hive', merged, 4), null, 'button must hide once server reports has_more=false');
 });
+
+test('#4852/#4874 Web right-panel diff strips git plumbing headers + hunks, Select absent, and mobile CSS hides all keyboard shortcut hints', () => {
+  const sampleDiff = [
+    'diff --git a/src/app.js b/src/app.js',
+    'old mode 100644',
+    'new mode 100755',
+    'similarity index 92%',
+    'index 1111111..2222222 100644',
+    '--- a/src/app.js',
+    '+++ b/src/app.js',
+    '@@ -10,3 +10,4 @@ function boot() {',
+    ' const a = 1;',
+    '-const b = 2;',
+    '+const b = 3;',
+    '+const c = 4;',
+    '@@ -40,2 +41,2 @@ function done() {',
+    '-return false;',
+    '+return true;',
+  ].join('\n');
+  const rpDiff = renderRightPanelHtml({
+    open: true, tab: 'file', projectSlug: 'hive',
+    fileState: { path: 'src/app.js', viewMode: 'diff', diff: sampleDiff, data: { path: 'src/app.js', name: 'app.js', kind: 'code', content: 'const a = 1;\n' } },
+    esc,
+  });
+  assert.ok(!rpDiff.includes('diff --git') && !rpDiff.includes('index 1111111') && !rpDiff.includes('--- a/src/app.js') && !rpDiff.includes('+++ b/src/app.js') && !rpDiff.includes('old mode') && !rpDiff.includes('similarity index'), 'right-panel diff must strip git plumbing headers');
+  assert.ok(!rpDiff.includes('@@ -10,3') && !rpDiff.includes('@@ -40,2'), 'right-panel diff must omit raw @@ hunk headers');
+  assert.equal((rpDiff.match(/class="diff-sep"/g) || []).length, 1, '2nd+ hunk must render clean hairline .diff-sep divider');
+  assert.ok(rpDiff.includes('class="v5-diff-ln">10</span>') && rpDiff.includes('class="v5-diff-ln">41</span>'), 'line numbers must still track hunk offsets accurately');
+
+  const rpFiles = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'hive', projectFiles: [{ path: 'src/app.js', relPath: 'src/app.js', name: 'app.js' }], esc });
+  assert.ok(rpFiles.includes('data-v5-qopen-open="1"') && rpFiles.includes('<span class="v5-kbd-hint">⌘P</span>'), '⌘P button must wrap hint in .v5-kbd-hint');
+
+  const shellHtml = renderCalmRailShellHtml({
+    state: { now: Date.now(), tasks: [], approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [] },
+    ui: { route: 'home', railTab: 'projects', settingsOpen: true },
+    projects: [], views: [], market: [], esc,
+  });
+  assert.ok(shellHtml.includes('<span class="v5-meta v5-kbd-hint">⌘,</span>'), 'Settings ⌘, hint must be wrapped in .v5-kbd-hint');
+  assert.ok(shellHtml.includes('<span class="v5-kbd-hint">Esc</span><span class="v5-mob-only"'), 'Settings close button must show Close on mobile instead of Esc');
+
+  const v5Css = fs.readFileSync(new URL('./calm-rail-v5.css', import.meta.url), 'utf8');
+  const appCss = fs.readFileSync(new URL('./app.css', import.meta.url), 'utf8');
+  assert.match(v5Css, /@media \(max-width:900px\), \(hover:none\) and \(pointer:coarse\)[^{]*\{[^}]*\.v5-kbd, \.v5-kbd-hint[^}]*\[data-v5-qopen-open\][^}]*display:none !important/);
+  assert.match(appCss, /@media \(max-width:900px\), \(hover:none\) and \(pointer:coarse\)[^{]*\{[^}]*kbd, \.kbd, \.v5-kbd, \.v5-kbd-hint[^}]*display:none !important/);
+});

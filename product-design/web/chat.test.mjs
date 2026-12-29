@@ -1044,25 +1044,29 @@ test('#4614 universal Task Outcome selection and commenting across HTML widgets,
   assert.ok(richHtml.includes('<button type="button" class="ev-shot"') && richHtml.includes('onclick="openLightbox(\'/api/files/123-diagram.png\',\'System diagram\')"'));
   assert.ok(richHtml.includes('data-comment-el="1"') && richHtml.includes('commentOutcomeElement(this)'));
 
-  // 2. Diff cards expose data-outcome-el="diff" and hover-only Comment affordance
-  const diffHtml = renderDiffOutcomeHtml('diff --git a/app.js b/app.js\n@@ -1 +1 @@\n-old\n+new', esc);
-  assert.ok(diffHtml.includes('class="diff-card" open data-outcome-el="diff" data-outcome-label="app.js"') && diffHtml.includes('diff-file-card') && diffHtml.includes('diff-file-head') && diffHtml.includes('data-v5-open-file="app.js"') && diffHtml.includes('Changes') && diffHtml.includes('1 file') && diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)'));
-  const fileIdDup = deduplicateOutcomeHistory([{ id: 601, rev: 1, at: 100, status: 'done', outcome: 'Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R468].', is_current: false }, { id: 0, rev: 2, at: 200, status: 'done', outcome: 'Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R469].', is_current: true }]);
+  // 2. Diff cards default to collapsed (both Changes section and per-file rows), strip raw git plumbing headers, replace 2nd+ hunks with clean dividers, and suppress duplicate +N/-M when single-file Changes opens
+  const diffHtml = renderDiffOutcomeHtml('diff --git a/app.js b/app.js\nindex 111..222 100644\n--- a/app.js\n+++ b/app.js\n@@ -1,3 +1,3 @@ fn a()\n ctx1\n-old1\n+new1\n@@ -20,3 +20,3 @@ fn b()\n ctx2\n-old2\n+new2', esc);
+  assert.ok(diffHtml.startsWith('<details class="diff-wrap"><summary class="diff-sum-bar">') && !diffHtml.includes('<details class="diff-wrap" open'), 'Changes disclosure must default to collapsed');
+  assert.ok(diffHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="app.js"') && !diffHtml.includes('class="diff-card" open') && diffHtml.includes('diff-file-card') && diffHtml.includes('diff-file-head') && diffHtml.includes('data-v5-open-file="app.js"') && diffHtml.includes('Changes') && diffHtml.includes('1 file') && diffHtml.includes('class="diff-stat is-single"') && diffHtml.includes('diff-comment-btn') && diffHtml.includes('commentOutcomeElement(this)'));
+  assert.ok(!diffHtml.includes('diff --git') && !diffHtml.includes('index 111') && !diffHtml.includes('--- a/app.js') && !diffHtml.includes('+++ b/app.js') && !diffHtml.includes('@@ -1,3') && !diffHtml.includes('@@ -20,3'), 'must strip raw git plumbing & hunk headers');
+  assert.equal((diffHtml.match(/class="diff-sep"/g) || []).length, 1, 'must render one clean divider between hunk 1 and hunk 2');
+  const fileIdDup = deduplicateOutcomeHistory([{ id: 601, rev: 1, at: 100, status: 'done', outcome: 'Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R12].', is_current: false }, { id: 0, rev: 2, at: 200, status: 'done', outcome: 'Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R13].', is_current: true }]);
   assert.ok(fileIdDup.length === 1 && fileIdDup[0].rev === 1 && fileIdDup[0].outcome.includes('18877'));
   const nearDupHist = [{ id: 701, rev: 1, at: 100, status: 'done', outcome: 'Initial draft summary of completely separate billing migration', outcome_html: '<div>billing</div>', is_current: false }, { id: 702, rev: 2, at: 200, status: 'done', outcome: 'Fixed header alignment and spacing across sidebar prompt rows', is_current: false }, { id: 0, rev: 3, at: 300, status: 'done', outcome: 'Fixed the header alignment and spacing cleanly across all sidebar prompt rows', is_current: true }];
   const nearDedup = deduplicateOutcomeHistory(nearDupHist), resolvedNear = resolveOutcomeRevisionView({ outcome_history: nearDupHist });
   assert.deepEqual([nearDedup.map(r => r.rev), nearDedup.map(r => r.id), resolvedNear.history.length], [[1, 2], [701, 0], 2]);
   assert.equal(deduplicateOutcomeHistory([{ id: 801, rev: 1, status: 'done', outcome: 'Same summary', outcome_diff: 'diff --git a/x.js b/x.js\n@@ -1 +1 @@\n-a\n+b' }, { id: 0, rev: 2, status: 'done', outcome: 'Same summary', outcome_diff: 'diff --git a/x.js b/x.js\n@@ -1 +1 @@\n-b\n+c', is_current: true }]).length, 2);
   const multiHtml = renderDiffOutcomeHtml('diff --git a/a.swift b/a.swift\n@@ -1 +1,2 @@\n-oldA\n+newA1\n+newA2\ndiff --git a/b.py b/b.py\n@@ -1,2 +1 @@\n-oldB1\n-oldB2\n+newB\ndiff --git a/c.ts b/c.ts\n@@ -1 +1 @@\n-oldC\n+newC\ndiff --git a/d.rs b/d.rs\n@@ -1 +1 @@\n-oldD\n+newD', esc);
-  assert.ok(multiHtml.includes('diff-sum-bar') && multiHtml.includes('4 files') && multiHtml.includes('+5') && multiHtml.includes('-5') && multiHtml.includes('data-v5-open-file="a.swift"') && multiHtml.includes('data-v5-open-file="d.rs"') && multiHtml.includes('class="diff-card" open data-outcome-el="diff" data-outcome-label="b.py"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="c.ts"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="d.rs"'));
+  assert.ok(multiHtml.startsWith('<details class="diff-wrap"><summary class="diff-sum-bar">') && !multiHtml.includes('class="diff-card" open') && multiHtml.includes('4 files') && multiHtml.includes('+5') && multiHtml.includes('-5') && !multiHtml.includes('is-single') && multiHtml.includes('data-v5-open-file="a.swift"') && multiHtml.includes('data-v5-open-file="d.rs"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="b.py"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="c.ts"') && multiHtml.includes('class="diff-card" data-outcome-el="diff" data-outcome-label="d.rs"'));
 
-  // 3. Task Outcome wraps outcome_html iframe with widget comment affordance and renders quiet Select toggle
+  // 3. Task Outcome wraps outcome_html iframe with widget comment affordance, omits retired Select button, and wraps Listen shortcut in .v5-kbd-hint
   const wsHtml = taskOutcomeWorkspaceHtml({
     inspected: { id: 4614, title: 'Audit widget', status: 'done', outcome: 'Done', updated: 100 },
     det: { id: 4614, outcome: 'Done', outcome_html: '<section>Widget text</section>', updated: 100 },
     pTasks: [], now: 200, ago: () => 'now', esc,
   });
-  assert.ok(wsHtml.includes('data-outcome-select-toggle="1"') && wsHtml.includes('toggleOutcomeSelect()'));
+  assert.ok(!wsHtml.includes('data-outcome-select-toggle') && !wsHtml.includes('toggleOutcomeSelect(') && !wsHtml.includes('>Select<') && !wsHtml.includes('Select element'), '#4874 Select button must be absent from Task Detail');
+  assert.ok(wsHtml.includes('<span class="v5-kbd-hint">⌘L</span>') || wsHtml.includes('<span class="v5-kbd-hint">Ctrl+L</span>'), '#4874 Listen shortcut must be wrapped in .v5-kbd-hint');
   assert.ok(wsHtml.includes('class="outcome-frame-wrap" data-outcome-el="widget"') && wsHtml.includes('class="outcome-frame"'));
 
   // 4. Lightbox Comment button invokes onComment with active image item and closes dialog
@@ -1093,5 +1097,63 @@ test('renderRichOutcomeHtml renders single-asterisk *italic* safely alongside **
   assert.ok(html.includes('<strong>bold</strong>'), 'double-asterisk bold must render as <strong>');
   assert.ok(html.includes('<em>italic</em>') && html.includes('<em>two words</em>'), 'single-asterisk italic must render as <em>');
   assert.ok(html.includes('foo*bar*baz') && html.includes('2 * 3 * 4') && html.includes('lone *star.'), 'mid-word, spaced, and unmatched asterisks must not become <em>');
+});
+
+test('#4810 owner task detail renders Your turn, What’s needed fallback, Blocking N tasks, and inline reply bar', async () => {
+  const { taskOutcomeWorkspaceHtml } = await import('./panels.js');
+  const pTasks = [
+    { id: 3615, title: 'Review staging fixes and approve production deploy', status: 'open', assignee: 'owner', updated: 500 },
+    { id: 3616, title: 'Fix GET /api/font-pack Worker memory OOM', status: 'waiting_on', assignee: 'agent', depends_on: 3615 },
+    { id: 3617, title: 'Investigate prod Worker scriptThrowException', status: 'waiting_on', assignee: 'agent', depends_on_json: '[3615]' },
+    { id: 3618, title: 'Already finished', status: 'done', assignee: 'agent', depends_on: 3615 },
+  ];
+  const blankHtml = taskOutcomeWorkspaceHtml({ inspected: pTasks[0], det: null, pTasks, now: 1000, ago: () => '1m', esc });
+  assert.ok(blankHtml.includes('class="task-ws-st is-wait">Your turn<'), 'owner task must show Your turn waiting badge');
+  assert.ok(!blankHtml.includes('Queued — updates will appear once work starts.') && !blankHtml.includes('>Queued<'), 'never show Queued copy on owner tasks');
+  assert.ok(blankHtml.includes('What’s needed') && blankHtml.includes('Waiting on your review or go-ahead to unblock the tasks below'), 'blank legacy owner task gets crisp actionable explanation');
+  assert.ok(blankHtml.includes('Blocking 2 tasks') && blankHtml.includes('openPanelTask(3616)') && blankHtml.includes('openPanelTask(3617)') && !blankHtml.includes('openPanelTask(3618)'), '0ms Blocking N tasks links exclude done tasks');
+  assert.ok(blankHtml.includes('class="owner-reply-box"') && blankHtml.includes('__hiveSubmitOwnerTask') && blankHtml.includes('Mark done &amp; unblock'), 'renders inline reply and Mark done & unblock controls');
+
+  const ctxHtml = taskOutcomeWorkspaceHtml({
+    inspected: pTasks[0],
+    det: { id: 3615, updated: 500, latest_context: 'Staging Worker build is ready at staging.example.com — verify glyph weights.', blocked_tasks: [{ id: 3619, title: 'Server-reported downstream task', status: 'waiting_on' }] },
+    pTasks, now: 1000, ago: () => '1m', esc,
+  });
+  assert.ok(ctxHtml.includes('staging.example.com') && ctxHtml.includes('Blocking 3 tasks') && ctxHtml.includes('openPanelTask(3619)'), 'merges server latest_context and blocked_tasks');
+});
+
+test('#4820 Activity & logs coalesces duplicate running+done tool steps and omits repeated subagent names', async () => {
+  const { taskOutcomeWorkspaceHtml, coalesceOutcomeSteps } = await import('./panels.js');
+  const { stepInfo } = await import('./chat.js');
+  const subName = "Diagnose Evan's 30 staging chars & /my-font prediction quality";
+  const steps = [
+    { id: 1, at: 100, who: 'tool-item', text: JSON.stringify({ id: 'c1', type: 'mcpToolCall', tool: 'inspect', arguments: { topic: 'vitals' }, status: 'inProgress', output: '' }) },
+    { id: 2, at: 101, who: 'tool-item', text: JSON.stringify({ id: 'c1', type: 'mcpToolCall', tool: 'inspect', arguments: { topic: 'vitals' }, status: 'completed', output: 'ok' }) },
+    { id: 3, at: 102, who: 'tool-item', text: JSON.stringify({ id: 'c2', type: 'mcpToolCall', tool: 'spawn_subagent', arguments: { title: subName }, status: 'inProgress', output: '' }) },
+    { id: 4, at: 103, who: 'tool-item', text: JSON.stringify({ id: 'c2', type: 'mcpToolCall', tool: 'spawn_subagent', arguments: { title: subName }, status: 'completed', output: 'launched' }) },
+    { id: 5, at: 104, who: 'tool-item', source: 'subagent', subagent_name: subName, text: JSON.stringify({ id: 'r1', tool: 'read_file', arguments: { path: 'a.ts' }, status: 'completed', output: 'a' }) },
+    { id: 6, at: 105, who: 'tool-item', source: 'subagent', subagent_name: subName, text: JSON.stringify({ id: 'r2', tool: 'read_file', arguments: { path: 'b.ts' }, status: 'completed', output: 'b' }) },
+  ];
+  assert.equal(coalesceOutcomeSteps(steps, stepInfo).length, 4, '2 running+done pairs coalesce into 2 rows + 2 distinct reads = 4');
+  const html = taskOutcomeWorkspaceHtml({
+    inspected: { id: 4820, title: 'Audit staging chars', status: 'working', updated: 200 },
+    det: { id: 4820, updated: 200, steps, active_subagent: { id: 'task-99', name: subName, status: 'working' } },
+    pTasks: [], now: 300, ago: () => 'now', stepInfo, esc,
+  });
+  assert.equal((html.match(/<span>inspect<\/span>/g) || []).length, 1, 'inspect step appears once');
+  assert.equal((html.match(/Launched subagent:/g) || []).length, 1, 'Launched subagent appears once');
+  assert.ok(!html.includes(`class="v5-meta" style="margin-left:6px;flex:none">${esc(subName)}`), 'repeated single/primary subagent label is omitted on consecutive Read rows');
+
+  const multiHtml = taskOutcomeWorkspaceHtml({
+    inspected: { id: 4821, title: 'Multi subagent task', status: 'done', updated: 200 },
+    det: { id: 4821, updated: 200, steps: [
+      { id: 10, at: 10, who: 'tool-item', source: 'subagent', subagent_name: 'Alpha Worker', text: JSON.stringify({ id: 'a1', tool: 'read_file', arguments: { path: '1.ts' }, status: 'completed' }) },
+      { id: 11, at: 11, who: 'tool-item', source: 'subagent', subagent_name: 'Alpha Worker', text: JSON.stringify({ id: 'a2', tool: 'read_file', arguments: { path: '2.ts' }, status: 'completed' }) },
+      { id: 12, at: 12, who: 'tool-item', source: 'subagent', subagent_name: 'Beta Worker', text: JSON.stringify({ id: 'b1', tool: 'read_file', arguments: { path: '3.ts' }, status: 'completed' }) },
+    ] },
+    pTasks: [], now: 300, ago: () => 'now', stepInfo, esc,
+  });
+  assert.equal((multiHtml.match(/Alpha Worker/g) || []).length, 1, 'Alpha Worker shown only on first row of contiguous run');
+  assert.equal((multiHtml.match(/Beta Worker/g) || []).length, 1, 'Beta Worker shown when speaker changes');
 });
 

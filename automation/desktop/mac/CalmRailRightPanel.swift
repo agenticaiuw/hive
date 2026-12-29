@@ -691,16 +691,70 @@ struct CalmRailRightPanel: View {
     @State private var hoveredTabId: String? = nil
     @FocusState private var terminalFocused: Bool
 
-    private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
-    private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
+    static func dedupeSubagents(_ list: [SubagentItem]) -> [SubagentItem] {
+        var out: [SubagentItem] = []
+        let canonId = { (sub: SubagentItem) -> String in
+            if sub.taskId > 0 { return "task:\(sub.taskId)" }
+            let t = sub.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let n = Int(t), n > 0 { return "task:\(n)" }
+            for p in ["task:", "task-"] where t.lowercased().hasPrefix(p) { if let n = Int(t.dropFirst(p.count)), n > 0 { return "task:\(n)" } }
+            return t.lowercased()
+        }
+        let cleanName = { (raw: String) -> String in
+            let c = CalmRailModel.cleanTitle(raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["", "subagent", "worker", "agent"].contains(c) ? "" : c
+        }
+        let normSt = { (raw: String) -> String in
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "", "working", "running", "active", "in_progress", "inprogress": return "working"
+            case "done", "completed", "complete": return "done"
+            case "error", "failed": return "error"
+            case "needs", "paused": return "needs"
+            default: return raw.lowercased()
+            }
+        }
+        for sub in list {
+            let cid = canonId(sub), nm = cleanName(sub.name), st = normSt(sub.status)
+            let hit = out.firstIndex { ex in
+                let xcid = canonId(ex), xnm = cleanName(ex.name)
+                return (!cid.isEmpty && cid == xcid) || (sub.taskId > 0 && ex.taskId == sub.taskId)
+                    || (!nm.isEmpty && !xnm.isEmpty && nm == xnm && (normSt(ex.status) == st || ex.taskId == 0 || sub.taskId == 0))
+            }
+            guard let idx = hit else { out.append(sub); continue }
+            let ex = out[idx]
+            let preferNew = (sub.taskId > 0 && ex.taskId == 0) || (sub.updated > ex.updated) || (sub.updated == ex.updated && normSt(ex.status) == "working" && st != "working")
+            let w = preferNew ? sub : ex, o = preferNew ? ex : sub
+            out[idx] = SubagentItem(
+                id: (w.taskId > 0 || o.taskId == 0) ? (w.id.isEmpty ? o.id : w.id) : o.id,
+                kind: w.kind.isEmpty ? o.kind : w.kind,
+                name: !cleanName(w.name).isEmpty ? w.name : (!cleanName(o.name).isEmpty ? o.name : w.name),
+                status: w.status.isEmpty ? o.status : w.status,
+                prompt: w.prompt.isEmpty ? o.prompt : w.prompt,
+                summary: w.summary.count >= o.summary.count ? w.summary : o.summary,
+                activity: w.activity.isEmpty ? o.activity : w.activity,
+                device: w.device.isEmpty ? o.device : w.device,
+                model: w.model.isEmpty ? o.model : w.model,
+                effort: w.effort.isEmpty ? o.effort : w.effort,
+                taskId: max(w.taskId, o.taskId), updated: max(w.updated, o.updated), hasHistory: w.hasHistory || o.hasHistory,
+                needsKind: w.needsKind.isEmpty ? o.needsKind : w.needsKind, needsIsError: w.needsIsError || o.needsIsError,
+                why: w.why.isEmpty ? o.why : w.why, need: w.need.isEmpty ? o.need : w.need,
+                humanRequired: w.humanRequired || o.humanRequired, hasPendingApproval: w.hasPendingApproval || o.hasPendingApproval,
+                targetTaskIds: Array(Set(w.targetTaskIds + o.targetTaskIds)).sorted()
+            )
+        }
+        return out
+    }
+    private var dedupedSubs: [SubagentItem] { Self.dedupeSubagents(sortedSubs) }
+    private var ownerWaitingSubs: [SubagentItem] { dedupedSubs.filter(\.isOwnerWaiting) }
+    private var activeSubs: [SubagentItem] { dedupedSubs.filter(\.isWorking) }
     private var pausedSubs: [SubagentItem] {
-        sortedSubs.filter { ($0.isPausedOrError || $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "needs") && $0.taskId > 0 }
+        dedupedSubs.filter { ($0.isPausedOrError || $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "needs") && $0.taskId > 0 }
     }
 
     private var subagentsTabLabel: String {
         if !ownerWaitingSubs.isEmpty { return "Waiting (\(ownerWaitingSubs.count))" }
         if !activeSubs.isEmpty { return "Subagents (\(activeSubs.count))" }
-        if !sortedSubs.isEmpty { return "Subagents (\(sortedSubs.count))" }
+        if !dedupedSubs.isEmpty { return "Subagents (\(dedupedSubs.count))" }
         return "Subagents"
     }
 
@@ -711,7 +765,7 @@ struct CalmRailRightPanel: View {
 
     private var mentionedFiles: [ProjectFileEntry] {
         let localMentioned = ProjectFileTreeBuilder.collectMentionedFiles(
-            sessionTasks: sessionTasks, allTasks: s.allTasks, subagents: sortedSubs,
+            sessionTasks: sessionTasks, allTasks: s.allTasks, subagents: dedupedSubs,
             taskOutcomes: s.taskOutcomes, projectSlug: projectSlug, projects: s.projects
         )
         return ProjectFileTreeBuilder.mergeArtifactsAndMentioned(serverArtifacts: scopedServerArtifacts, mentionedFiles: localMentioned)
@@ -812,14 +866,6 @@ struct CalmRailRightPanel: View {
             }
             .buttonStyle(HandPlain()).handCursor()
             .help(s.rightPanelFullscreen ? "Exit full screen" : "Expand panel to full screen")
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Ink.muted)
-                    .frame(width: 26, height: 26)
-                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-            }.buttonStyle(HandPlain()).handCursor().help("Close right panel")
         }
         .padding(.horizontal, 10)
         .frame(height: 48)
@@ -911,9 +957,9 @@ struct CalmRailRightPanel: View {
                                 }.buttonStyle(HandPlain()).handCursor()
                             }
                         }
-                        if !sortedSubs.isEmpty {
+                        if !dedupedSubs.isEmpty {
                             Hair()
-                            let extra = max(0, sortedSubs.count - liveSubs.count)
+                            let extra = max(0, dedupedSubs.count - liveSubs.count)
                             Button {
                                 _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:subagents", kind: .subagents, title: "Subagents", projectSlug: projectSlug))
                             } label: {
@@ -1002,7 +1048,7 @@ struct CalmRailRightPanel: View {
     private func resolveSubagent(for tab: RightPanelTabItem) -> SubagentItem {
         let clean = tab.subId.trimmingCharacters(in: .whitespacesAndNewlines)
         let tid: Int? = Int(clean) ?? ((clean.hasPrefix("task:") || clean.hasPrefix("task-")) ? Int(clean.dropFirst(5)) : nil)
-        return sortedSubs.first(where: { $0.id == clean || (tid != nil && tid! > 0 && $0.taskId == tid!) })
+        return dedupedSubs.first(where: { $0.id == clean || (tid != nil && tid! > 0 && $0.taskId == tid!) })
             ?? (s.inspectedSubagent.flatMap { ($0.id == clean || (tid != nil && tid! > 0 && $0.taskId == tid!)) ? $0 : nil })
             ?? SubagentItem(["id": tab.subId, "name": tab.title, "task_id": tid ?? tab.taskId, "status": "done"])
     }
@@ -1045,7 +1091,7 @@ struct CalmRailRightPanel: View {
     }
     @ViewBuilder private var subagentsBody: some View {
         if let rawSub = s.inspectedSubagent {
-            let sub = sortedSubs.first(where: { $0.id == rawSub.id }) ?? rawSub
+            let sub = dedupedSubs.first(where: { $0.id == rawSub.id || (rawSub.taskId > 0 && $0.taskId == rawSub.taskId) }) ?? rawSub
             let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused, isPaused = isEmptyPausedSub(sub)
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
@@ -1076,7 +1122,7 @@ struct CalmRailRightPanel: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("Subagents").font(Ink.subheadFont).foregroundStyle(Ink.text); Spacer()
-                        Text(activeSubs.isEmpty ? "\(sortedSubs.count) total" : "\(activeSubs.count) running, \(sortedSubs.count) total").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                        Text(activeSubs.isEmpty ? "\(dedupedSubs.count) total" : "\(activeSubs.count) running, \(dedupedSubs.count) total").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                     }
                     if !pausedSubs.isEmpty {
                         let fallbackIds = pausedSubs.map(\.taskId)
@@ -1092,10 +1138,10 @@ struct CalmRailRightPanel: View {
                             Spacer()
                         }
                     }
-                    if sortedSubs.isEmpty {
+                    if dedupedSubs.isEmpty {
                         Text("No subagents in this session yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 8)
                     } else {
-                        VStack(spacing: 0) { ForEach(Array(sortedSubs.enumerated()), id: \.element.id) { idx, sub in if idx > 0 { Hair() }; rightPanelSubagentRow(sub) } }
+                        VStack(spacing: 0) { ForEach(Array(dedupedSubs.enumerated()), id: \.element.id) { idx, sub in if idx > 0 { Hair() }; rightPanelSubagentRow(sub) } }
                     }
                 }.padding(14)
             }.scrollIndicators(.never)

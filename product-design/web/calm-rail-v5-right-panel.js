@@ -512,21 +512,22 @@ function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts =
   const listBody = filesLoading && !sorted.length && !mentHtml
     ? '<div class="v5-rp-empty">Loading project files…</div>'
     : (filesError && !sorted.length && !mentHtml ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : ((mentHtml || rows) ? `${mentHtml}${treeHead}${rows ? `<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : ''}` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
-  return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-qopen-open="1" title="Quick open file (⌘P)">⌘P</button><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
+  return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-qopen-open="1" title="Quick open file (⌘P)"><span class="v5-kbd-hint">⌘P</span></button><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
 }
 
+const RP_DIFF_PLUMBING_RE = /^(?:diff --git |diff |index |--- |\+\+\+ |---$|\+\+\+$|old mode |new mode |new file mode |deleted file mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to )/;
 function renderDiffLinesHtml(diffText, filePath, esc) {
-  const lines = String(diffText || '').split('\n');
-  let curLine = 0;
+  const lines = String(diffText || '').replace(/\r\n/g, '\n').split('\n');
+  let curLine = 0, seenHunk = false;
   const rows = lines.map(raw => {
-    const hunk = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
-    if (hunk) {
-      curLine = Number(hunk[1]) || 1;
-      return `<div class="v5-diff-line v5-diff-hunk"><span class="v5-diff-ln"></span><code class="v5-code-txt">${esc(raw)}</code></div>`;
+    if (raw === '@@' || raw.startsWith('@@ ')) {
+      const hunk = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
+      if (hunk) curLine = Number(hunk[1]) || 1;
+      const sep = seenHunk ? '<div class="diff-sep" aria-hidden="true"></div>' : '';
+      seenHunk = true;
+      return sep;
     }
-    if (raw.startsWith('diff ') || raw.startsWith('index ') || raw.startsWith('---') || raw.startsWith('+++')) {
-      return `<div class="v5-diff-line v5-diff-meta"><span class="v5-diff-ln"></span><code class="v5-code-txt">${esc(raw)}</code></div>`;
-    }
+    if (!seenHunk && RP_DIFF_PLUMBING_RE.test(raw)) return '';
     const isAdd = raw.startsWith('+'), isDel = raw.startsWith('-');
     const ln = isDel ? '' : (curLine > 0 ? curLine : '');
     if (!isDel && curLine > 0) curLine += 1;
@@ -1068,7 +1069,7 @@ export function renderCalmRailShellHtml({
     ? (fProjects.length ? `${primP.map(pBtn).join('')}${quietP.length ? `<button type="button" class="v5-rbtn" data-v5-quiet="1"><span class="v5-meta" style="margin:0">${ui.showQuiet ? 'Hide quieter projects' : `Show ${quietP.length} more`}</span></button>${ui.showQuiet ? quietP.map(pBtn).join('') : ''}` : ''}` : '<div class="v5-rgrp-hd">No folder projects yet</div>')
     : (sSessions.length ? `${primS.map(sBtn).join('')}${quietS.length ? `<button type="button" class="v5-rbtn" data-v5-quiet="1"><span class="v5-meta" style="margin:0">${ui.showQuiet ? 'Hide older sessions' : `Show ${quietS.length} more`}</span></button>${ui.showQuiet ? quietS.map(sBtn).join('') : ''}` : ''}` : '<div class="v5-rgrp-hd">No standalone sessions yet</div>');
   const railCtxHtml = `<div class="v5-rail-groups"><div class="v5-tabs v5-rail-seg" role="tablist" aria-label="Sidebar list"><button type="button" class="v5-tbtn${railTab === 'projects' ? ' on' : ''}" data-v5-railtab="projects">Projects</button><button type="button" class="v5-tbtn${railTab === 'sessions' ? ' on' : ''}" data-v5-railtab="sessions">Sessions</button></div><div class="v5-col">${listHtml}</div></div>`;
-  const rail = `<aside id="v5-rail" class="v5-rail" aria-label="Workspace navigation"><div class="v5-flex-sb" style="padding:2px 6px"><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" data-v5-cmd="1" title="Search Hive">⌘K</button></div><nav class="v5-col" aria-label="Primary views"><button type="button" class="v5-rbtn${ui.route === 'home' ? ' on' : ''}" data-v5-route="home">${IC.home}<span>Home</span>${waitCnt ? `<span class="v5-meta">${waitCnt}</span>` : ''}</button><button type="button" class="v5-rbtn${ui.route === 'addons' ? ' on' : ''}" data-v5-route="addons">${IC.addons}<span>Add-ons</span>${apps.length ? `<span class="v5-meta">${apps.length}</span>` : ''}</button></nav>${railCtxHtml}<div class="v5-foot v5-col"><button type="button" class="v5-rbtn" data-v5-settings="1">${IC.gear}<span>Settings</span><span class="v5-meta">⌘,</span></button></div></aside>`;
+  const rail = `<aside id="v5-rail" class="v5-rail" aria-label="Workspace navigation"><div class="v5-flex-sb" style="padding:2px 6px"><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" data-v5-cmd="1" title="Search Hive"><span class="v5-kbd-hint">⌘K</span></button></div><nav class="v5-col" aria-label="Primary views"><button type="button" class="v5-rbtn${ui.route === 'home' ? ' on' : ''}" data-v5-route="home">${IC.home}<span>Home</span>${waitCnt ? `<span class="v5-meta">${waitCnt}</span>` : ''}</button><button type="button" class="v5-rbtn${ui.route === 'addons' ? ' on' : ''}" data-v5-route="addons">${IC.addons}<span>Add-ons</span>${apps.length ? `<span class="v5-meta">${apps.length}</span>` : ''}</button></nav>${railCtxHtml}<div class="v5-foot v5-col"><button type="button" class="v5-rbtn" data-v5-settings="1">${IC.gear}<span>Settings</span><span class="v5-meta v5-kbd-hint">⌘,</span></button></div></aside>`;
 
   const taskCtxFor = (subs = []) => ({ allTasks: tasks, subagents: subs, projects: regProjs });
   const taskRightMeta = (t, ctx) => {
@@ -1236,7 +1237,7 @@ export function renderCalmRailShellHtml({
   const ctxMenuHtml = renderContextMenuHtml(ui.ctxMenu);
   const isKnowledgeSettings = ui.settingsTab ? ui.settingsTab === 'knowledge' : v5KnowledgeSettingsActive;
   const resolvedSettingsBody = ui.settingsOpen ? decorateSettingsBodyWithKnowledge(settingsBodyHtml, { isKnowledge: isKnowledgeSettings, knowledgeHtml: isKnowledgeSettings ? renderKnowledgeViewHtml({ views, ui, now, esc }) : '' }) : '';
-  const modal = ui.settingsOpen ? `<div class="v5-backdrop" data-v5-close-modal="backdrop" role="dialog" aria-modal="true" aria-label="Settings"><div class="v5-modal"><div class="v5-modal-head v5-flex-sb"><span class="v5-h2">Settings</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-close-modal="btn">Esc</button></div></div><div class="v5-modal-body">${resolvedSettingsBody}</div></div></div>` : '';
+  const modal = ui.settingsOpen ? `<div class="v5-backdrop" data-v5-close-modal="backdrop" role="dialog" aria-modal="true" aria-label="Settings"><div class="v5-modal"><div class="v5-modal-head v5-flex-sb"><span class="v5-h2">Settings</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-close-modal="btn" aria-label="Close settings"><span class="v5-kbd-hint">Esc</span><span class="v5-mob-only" aria-hidden="true">Close</span></button></div></div><div class="v5-modal-body">${resolvedSettingsBody}</div></div></div>` : '';
   const toast = ui.toast ? `<div class="v5-toast" role="status"><div class="v5-flex-sb"><span class="v5-h2">${esc(ui.toast.title)}</span><button type="button" class="v5-qbtn" data-v5-toast-close="1">Dismiss</button></div>${ui.toast.detail ? `<div class="v5-muted">${esc(ui.toast.detail)}</div>` : ''}${ui.toast.cmd ? `<div class="v5-cmd">${esc(ui.toast.cmd)}</div>` : ''}<div class="v5-acts">${ui.toast.cmd ? '<button type="button" class="v5-pbtn" data-v5-copy-toast="1">Copy command</button>' : ''}${ui.toast.taskId ? `<button type="button" class="v5-qbtn" data-v5-agent-task="${ui.toast.taskId}">Open session</button>` : ''}</div></div>` : '';
   const rpFull = Boolean(rightPanel?.open && rightPanel?.fullscreen), rpStyle = rightPanel?.width ? ` style="--v5-rp-w:${Math.round(Number(rightPanel.width))}px"` : '';
   const mobProjMeta = activeProjSlug ? (regProjs.find(p => String(p?.slug || '').toLowerCase() === activeProjSlug.toLowerCase()) || projects.find(p => p.slug === activeProjSlug)) : null;

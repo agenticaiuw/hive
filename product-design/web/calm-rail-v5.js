@@ -7,85 +7,11 @@ import { normalizePromptTrace, synthesizePromptTimeline, normalizeTimelineData, 
 import { renderQuickOpenHtml, isQuickOpenShortcut, splitQuickOpenQuery, fuzzyFilterFiles } from './trace-craft.js';
 export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isSubWorking, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, taskOutcomeAt, filterVisibleSessionTasks, isTaskNotStarted, isTaskInProgress, isTaskUnreadDone, isTaskDone, isSubagentBackedWorking, activeBackingSubagent, parseSubagentTargetTaskIds, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, matchesTaskFilter, countTaskFilterBuckets, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload, createOptimisticWaitingGuard, isUnreadQueueTask, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, firstUnreadTaskId, renderUnreadStepperHtml, fileTypeIconSvg } from './calm-rail-v5-model.js';
 export { renderRightPanelHtml, buildProjectFileTree, isNonRepoArtifactPath, extractSessionMentionedFiles, sanitizeSubagentText, sanitizeSubagentLogRows, renderContextMenuHtml, getStructuredDraft, getStructuredSelectionSummary, isStructuredDetached, setStructuredDetached, structuredReviewHtml, bindStructuredReviewHandlers, renderCalmRailShellHtml } from './calm-rail-v5-right-panel.js';
-export { createDynamicTabsState, renderDynamicRpTabBarHtml, scopeStorageKey, defaultRpTabs, RP_TABS_KEY_PREFIX, RP_VALID_KINDS, prefetchTaskOutcomes, collectPrefetchTaskIds, adjacentPrefetchIds, patchTimelineListInPlace, createLocalOutbox, isTransientOutboxError } from './calm-rail-v5-tabs.js';
-import { prefetchTaskOutcomes, collectPrefetchTaskIds, adjacentPrefetchIds, patchTimelineListInPlace, isTransientOutboxError, createOutboxController } from './calm-rail-v5-tabs.js';
+export { createDynamicTabsState, renderDynamicRpTabBarHtml, scopeStorageKey, defaultRpTabs, RP_TABS_KEY_PREFIX, RP_VALID_KINDS, prefetchTaskOutcomes, collectPrefetchTaskIds, adjacentPrefetchIds, patchTimelineListInPlace, createLocalOutbox, isTransientOutboxError, createOlderDoneController, decorateOlderDoneHtml, isTouchMobileDevice, syncMobileComposerAttrs, syncVisualViewport, bindVisualViewport, uploadAttachmentWithProgress } from './calm-rail-v5-tabs.js';
+import { prefetchTaskOutcomes, collectPrefetchTaskIds, adjacentPrefetchIds, patchTimelineListInPlace, isTransientOutboxError, createOutboxController, createOlderDoneController, decorateOlderDoneHtml, isTouchMobileDevice, isComposerInputEl, syncMobileComposerAttrs, syncVisualViewport, bindVisualViewport, uploadAttachmentWithProgress, decorateAttChipHtml } from './calm-rail-v5-tabs.js';
 export { normalizePromptTrace, synthesizePromptTimeline, normalizeTimelineData, renderPromptTimelineHtml, extractStepFileInfo } from './calm-rail-v5-timeline.js';
 export { renderThoughtDisclosureHtml } from './trace-craft.js';
 export { createWebDraftStore } from './composer-inline.js';
-
-export function isTouchMobileDevice(win = globalThis) {
-  if (!win) return false;
-  if (win.matchMedia?.('(pointer: coarse)')?.matches) return true;
-  return Boolean((('ontouchstart' in win) || (win.navigator?.maxTouchPoints || 0) > 0) && (Number(win.innerWidth) || 0) <= 900);
-}
-const isComposerInputEl = el => Boolean(el && (el.tagName === 'TEXTAREA' || el.classList?.contains?.('v5-comp-editor') || el.isContentEditable || el.getAttribute?.('contenteditable') === 'true'));
-export function syncMobileComposerAttrs(doc = globalThis.document, win = globalThis) {
-  if (!doc?.querySelectorAll) return;
-  const hint = isTouchMobileDevice(win) ? 'enter' : 'send';
-  for (const el of doc.querySelectorAll('.v5-comp-editor, #prompt, #v5-root textarea, .sr-textarea')) if (el.getAttribute?.('enterkeyhint') !== hint) el.setAttribute?.('enterkeyhint', hint);
-}
-export function syncVisualViewport({ win = globalThis, doc = globalThis.document, resetScroll = false, revealFocused = false } = {}) {
-  const rootEl = doc?.documentElement; if (!win || !rootEl) return null;
-  const vv = win.visualViewport, innerH = Number(win.innerHeight) || Number(rootEl.clientHeight) || 0, h = vv && Number(vv.height) > 0 ? Math.round(vv.height) : innerH, top = vv ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0, kbInset = innerH > 0 && h > 0 ? Math.max(0, Math.round(innerH - h - top)) : 0, kbOpen = kbInset > 60, prev = rootEl._v5Vv || (rootEl._v5Vv = {});
-  if (rootEl.style?.setProperty) {
-    for (const [k, v] of [...(h > 0 ? [['--vv-h', `${h}px`]] : []), ['--vv-top', `${top}px`], ['--kb-inset', `${kbInset}px`]]) if (prev[k] !== v) { rootEl.style.setProperty(k, v); prev[k] = v; }
-  }
-  if (prev.kb !== kbOpen) { rootEl.classList?.toggle?.('hive-kb-open', kbOpen); prev.kb = kbOpen; }
-  const ae = doc.activeElement, allowReset = resetScroll === true || (resetScroll === 'ifKeyboard' && (kbOpen || isComposerInputEl(ae)));
-  if (allowReset && ((Number(win.scrollY) || 0) > 0 || (Number(win.scrollX) || 0) > 0 || top > 0)) try { win.scrollTo?.(0, 0); } catch {}
-  if (revealFocused && isComposerInputEl(ae)) try { (ae.closest?.('.v5-composer-dock, #ask') || ae).scrollIntoView?.({ block: 'nearest', inline: 'nearest' }); } catch {}
-  return { height: h, offsetTop: top, kbInset };
-}
-let vvTimers = [];
-export function bindVisualViewport(win = globalThis, doc = globalThis.document) {
-  if (!win || !doc || doc.__hiveVvBound) return;
-  doc.__hiveVvBound = true;
-  const run = (reveal = true) => {
-    for (const t of vvTimers) clearTimeout(t);
-    vvTimers = []; syncVisualViewport({ win, doc, resetScroll: true, revealFocused: reveal });
-    if (typeof setTimeout === 'function') for (const ms of [80, 250]) vvTimers.push(setTimeout(() => syncVisualViewport({ win, doc, resetScroll: true, revealFocused: reveal }), ms));
-  };
-  win.__hiveSyncViewport = () => run(true);
-  win.visualViewport?.addEventListener?.('resize', () => syncVisualViewport({ win, doc, revealFocused: true }), { passive: true });
-  win.visualViewport?.addEventListener?.('scroll', () => syncVisualViewport({ win, doc, resetScroll: 'ifKeyboard' }), { passive: true });
-  win.addEventListener?.('resize', () => syncVisualViewport({ win, doc, revealFocused: true }), { passive: true });
-  win.addEventListener?.('pageshow', () => run(true));
-  win.addEventListener?.('focus', () => run(true));
-  doc.addEventListener?.('visibilitychange', () => { if (!doc.hidden) run(true); });
-  doc.addEventListener?.('focusin', e => { if (isComposerInputEl(e?.target)) { syncMobileComposerAttrs(doc, win); run(true); } });
-  doc.addEventListener?.('focusout', e => { if (isComposerInputEl(e?.target) && typeof setTimeout === 'function') setTimeout(() => syncVisualViewport({ win, doc }), 80); });
-  syncVisualViewport({ win, doc });
-}
-export async function uploadAttachmentWithProgress(item, { api, onProgress } = {}) {
-  if (!item) return '';
-  if (item.path) return item.path;
-  const nodeParam = isTouchMobileDevice() || (typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '')) ? '&node=mobile' : '';
-  const url = `/api/files?name=${encodeURIComponent(item.name || 'Attachment')}${nodeParam}`;
-  if (typeof XMLHttpRequest === 'function') {
-    return await new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest(); item._xhr = xhr;
-      xhr.open('POST', url, true); xhr.setRequestHeader?.('content-type', item.file?.type || 'application/octet-stream');
-      if (xhr.upload) xhr.upload.onprogress = ev => onProgress?.(ev?.lengthComputable && ev.total > 0 ? Math.min(99, Math.max(0, Math.round((ev.loaded / ev.total) * 100))) : null);
-      xhr.onload = () => { item._xhr = null; let r = {}; try { r = JSON.parse(xhr.responseText || '{}'); } catch {} (xhr.status >= 200 && xhr.status < 300 && r?.path) ? resolve(r.path) : reject(new Error(r?.error || `Could not upload ${item.name} (${xhr.status || 'error'})`)); };
-      xhr.onerror = () => { item._xhr = null; reject(new Error(`Could not upload ${item.name}`)); };
-      xhr.onabort = () => { item._xhr = null; reject(new Error('Upload cancelled')); };
-      xhr.send(item.file);
-    });
-  }
-  onProgress?.(null);
-  const data = item.file?.data || await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result || '').split(',')[1] || ''); r.onerror = () => reject(new Error(`Could not read ${item.name}`)); r.readAsDataURL(item.file); });
-  const res = await api(url, { data });
-  if (!res?.path) throw new Error(`Could not upload ${item.name}`);
-  return res.path;
-}
-const decorateAttChipHtml = (html, item, idx, target, esc) => {
-  if (!item || (!item.preview && item.uploadState !== 'uploading' && item.uploadState !== 'error')) return html;
-  const tAttr = target !== 'session' ? ` data-v5-att-target="${esc(target)}"` : '', thumb = item.preview ? `<img class="v5-att-thumb" src="${esc(item.preview)}" alt="">` : '';
-  const pctTxt = typeof item.progress === 'number' ? `Uploading ${item.progress}%` : 'Uploading…';
-  const prog = item.uploadState === 'uploading' ? `<span class="v5-att-prog" role="status"><span class="v5-att-bar"><i style="width:${typeof item.progress === 'number' ? item.progress : 35}%"></i></span><span>${esc(pctTxt)}</span></span>` : (item.uploadState === 'error' ? `<span class="v5-att-err">Failed</span><button type="button" class="v5-att-retry" data-v5-att-retry="${idx}"${tAttr}>Retry</button>` : '');
-  const cls = item.uploadState === 'uploading' ? ' v5-att-chip is-uploading' : (item.uploadState === 'error' ? ' v5-att-chip is-upload-err' : ' v5-att-chip');
-  return html.replace(/^(<span class="[^"]*)/, `$1${cls}`).replace('>', `>${thumb}`).replace('<button type="button" class="att-x"', `${prog}<button type="button" class="att-x"`);
-};
 
 export function createCalmRailV5Controller(deps) {
   let market = null, root = null, filePicker = null, activeAttachTarget = 'session', markedVisitTaskId = 0, lastShellKey = '', lastOverlayKey = '', lastTaskLimitKey = '', lastRenderedShellHtml = '', scrolledTimelineKey = '', patchCache = new Map(), unreadNav = createUnreadReviewSession();
@@ -128,10 +54,10 @@ export function createCalmRailV5Controller(deps) {
     return root.querySelector('#v5-session-inp');
   };
   const ui = { route: 'home', railTab: 'projects', projectSlug: '', projFilter: 'prompts', projQuery: '', agentKey: '', agentRepId: 0, agentTab: 'tasks', agentTaskFilter: 'prompts', taskLimit: 60, openSubId: '', taskId: 0, overlayTaskId: 0, alwaysOnId: '', viewId: 'notes', viewLens: 'list', viewQuery: '', addonsTab: 'installed', expKey: '', openAprId: '', addingObj: false, showQuiet: false, showAllReview: false, settingsOpen: false, quickOpen: false, quickOpenQuery: '', quickOpenIdx: 0, drawerOpen: false, ctxMenu: null, transferringTaskId: 0, transferStatusText: '', toast: null };
-  const getActiveProject = () => {
-    const a = findAgent();
-    return String(a?.projectSlug || ui.projectSlug || '').trim();
-  };
+  const olderDoneCtl = createOlderDoneController({ api: deps.api, onRender: force => render(force) });
+  const getState = () => olderDoneCtl.mergeState(deps.getState?.() || {});
+  const lookupTask = id => deps.byId?.().get(+id) || olderDoneCtl.getTaskById(+id) || (getState().tasks || []).find(x => +x.id === +id) || null;
+  const getActiveProject = () => String(findAgent()?.projectSlug || ui.projectSlug || '').trim();
   const getScopeKey = () => getActiveProject() || ui.agentKey || 'global';
   const getProjectBaseDir = slug => {
     const sl = String(slug || getActiveProject() || '').trim().toLowerCase();
@@ -227,7 +153,7 @@ export function createCalmRailV5Controller(deps) {
   const setHash = h => { try { history.replaceState(null, '', h); } catch {} };
   const activeTaskId = () => Number(ui.overlayTaskId || (ui.route === 'task' ? ui.taskId : 0) || 0);
   function findAgent(key = ui.agentKey, repId = ui.agentRepId) {
-    const st = deps.getState?.() || {}, list = deriveProjectAgents(st.tasks || [], st.projects || []);
+    const st = getState(), list = deriveProjectAgents(st.tasks || [], st.projects || []);
     if (ui.overlayTaskId && !key && !repId) {
       const ovT = (st.tasks || []).find(x => +x.id === +ui.overlayTaskId);
       if (ovT && ovT.assignee !== 'owner') {
@@ -245,7 +171,7 @@ export function createCalmRailV5Controller(deps) {
   }
   const leaveTaskId = (id, nextId = 0) => { const num = +id || 0; if (num && num !== +nextId) { deps.markTaskReadOnLeave?.(num); if (markedVisitTaskId === num) markedVisitTaskId = 0; } };
   const leaveCurrentTask = (nextTaskId = 0) => { if (ui.overlayTaskId) { leaveTaskId(ui.overlayTaskId, nextTaskId); ui.overlayTaskId = 0; unreadNav.reset(); } if (ui.route === 'task' && ui.taskId) leaveTaskId(ui.taskId, nextTaskId); };
-  const markVisitReadIfNeeded = id => { const num = +id || 0; if (!num || markedVisitTaskId === num || !deps.byId?.().has(num)) return; markedVisitTaskId = num; deps.markTaskRead?.(num); };
+  const markVisitReadIfNeeded = id => { const num = +id || 0; if (!num || markedVisitTaskId === num || !lookupTask(num)) return; markedVisitTaskId = num; deps.markTaskRead?.(num); };
   const buildHash = () => {
     if (ui.overlayTaskId > 0) return `#task=${ui.overlayTaskId}`;
     const p = new URLSearchParams();
@@ -465,7 +391,7 @@ export function createCalmRailV5Controller(deps) {
 
   const openTaskOverlay = (id, keepSnap = false) => {
     const num = +id || 0; if (!num) return;
-    const st = deps.getState?.() || {}, tasks = st.tasks || [], projs = st.projects || [];
+    const st = getState(), tasks = st.tasks || [], projs = st.projects || [];
     if (!keepSnap || !unreadNav.isActive()) unreadNav.open(num, tasks, projs, { preferredProjectSlug: ui.route === 'home' ? '' : (ui.projectSlug || getActiveProject()), preferredAgentKey: ui.route === 'agent' ? ui.agentKey : '' });
     else unreadNav.focus(num, tasks, projs);
     if (ui.overlayTaskId && +ui.overlayTaskId !== num) leaveTaskId(ui.overlayTaskId, num);
@@ -502,8 +428,8 @@ export function createCalmRailV5Controller(deps) {
   const openTask = id => {
     const num = +id || 0; if (!num) return;
     if (ui.route === 'task') {
-      leaveTaskId(ui.taskId, num); const t = deps.byId().get(num); ui.taskId = num; ui.drawerOpen = false;
-      if (t) { ui.projectSlug = canonicalProjectSlug(t.project, deps.getState()?.projects || []); if (t.assignee !== 'owner') { ui.agentKey = sessionGroupKey(t); ui.agentRepId = num; } }
+      leaveTaskId(ui.taskId, num); const t = lookupTask(num); ui.taskId = num; ui.drawerOpen = false;
+      if (t) { ui.projectSlug = canonicalProjectSlug(t.project, getState().projects || []); if (t.assignee !== 'owner') { ui.agentKey = sessionGroupKey(t); ui.agentRepId = num; } }
       if (markedVisitTaskId === num) markedVisitTaskId = 0;
       setHash(buildHash()); markVisitReadIfNeeded(num); loadTask(num); return render(true);
     }
@@ -770,8 +696,9 @@ export function createCalmRailV5Controller(deps) {
           return openSubagent(hit ? hit.id : (cardRef || nm), k, t.id);
         }
       }
-      const b = e.target.closest('[data-v5-qopen-open],[data-v5-qopen-close],[data-v5-qopen-pick],[data-v5-outbox-retry],[data-v5-outbox-drop],[data-v5-file-rm],[data-v5-ctx-close],[data-v5-ctx-act],[data-v5-task-menu],[data-v5-runtime-menu],[data-v5-toggle-read],[data-v5-thread-toggle],[data-v5-trace-toggle],[data-v5-step-toggle],[data-v5-reply-toggle],[data-v5-tl-more],[data-v5-tl-img],[data-v5-tl-sender-proj],[data-v5-tl-sender-task],[data-v5-choices-rm],[data-v5-railtab],[data-v5-session],[data-v5-el-rm],[data-v5-unread-prev],[data-v5-unread-next],[data-v5-review-unread],[data-v5-close-task-overlay],[data-v5-route],[data-v5-alwayson],[data-v5-run-consolidation],[data-v5-toggle-index-life],[data-v5-run-index-sync],[data-v5-orch-refresh],[data-v5-proj],[data-v5-view],[data-v5-agent],[data-v5-agent-task],[data-v5-task],[data-v5-task-row],[data-v5-apr],[data-v5-pfilt],[data-v5-atfilt],[data-v5-mark-all-read],[data-v5-more-review],[data-v5-more-tasks],[data-v5-open-sub],[data-v5-open-sub-agent],[data-v5-sub-id],[data-v5-sub-back],[data-v5-sub-refresh],[data-v5-sub-retry],[data-v5-sub-dismiss],[data-v5-sub-resume-all],[data-v5-sub-dismiss-all],[data-v5-attach],[data-v5-att-preview],[data-v5-att-retry],[data-v5-att-rm],[data-v5-fu-rm],[data-v5-q-rm],[data-v5-task-resume],[data-v5-atab],[data-v5-vlens],[data-v5-exp],[data-v5-install],[data-v5-transfer],[data-v5-owner-done],[data-v5-drawer],[data-v5-cmd],[data-v5-settings],[data-v5-close-modal],[data-v5-quiet],[data-v5-add-obj],[data-v5-toast-close],[data-v5-copy-toast]'); if (!b) { if (ui.ctxMenu) { ui.ctxMenu = null; render(true); } return; }
+      const b = e.target.closest('[data-v5-qopen-open],[data-v5-qopen-close],[data-v5-qopen-pick],[data-v5-outbox-retry],[data-v5-outbox-drop],[data-v5-load-older-done],[data-v5-file-rm],[data-v5-ctx-close],[data-v5-ctx-act],[data-v5-task-menu],[data-v5-runtime-menu],[data-v5-toggle-read],[data-v5-thread-toggle],[data-v5-trace-toggle],[data-v5-step-toggle],[data-v5-reply-toggle],[data-v5-tl-more],[data-v5-tl-img],[data-v5-tl-sender-proj],[data-v5-tl-sender-task],[data-v5-choices-rm],[data-v5-railtab],[data-v5-session],[data-v5-el-rm],[data-v5-unread-prev],[data-v5-unread-next],[data-v5-review-unread],[data-v5-close-task-overlay],[data-v5-route],[data-v5-alwayson],[data-v5-run-consolidation],[data-v5-toggle-index-life],[data-v5-run-index-sync],[data-v5-orch-refresh],[data-v5-proj],[data-v5-view],[data-v5-agent],[data-v5-agent-task],[data-v5-task],[data-v5-task-row],[data-v5-apr],[data-v5-pfilt],[data-v5-atfilt],[data-v5-mark-all-read],[data-v5-more-review],[data-v5-more-tasks],[data-v5-open-sub],[data-v5-open-sub-agent],[data-v5-sub-id],[data-v5-sub-back],[data-v5-sub-refresh],[data-v5-sub-retry],[data-v5-sub-dismiss],[data-v5-sub-resume-all],[data-v5-sub-dismiss-all],[data-v5-attach],[data-v5-att-preview],[data-v5-att-retry],[data-v5-att-rm],[data-v5-fu-rm],[data-v5-q-rm],[data-v5-task-resume],[data-v5-atab],[data-v5-vlens],[data-v5-exp],[data-v5-install],[data-v5-transfer],[data-v5-owner-done],[data-v5-drawer],[data-v5-cmd],[data-v5-settings],[data-v5-close-modal],[data-v5-quiet],[data-v5-add-obj],[data-v5-toast-close],[data-v5-copy-toast]'); if (!b) { if (ui.ctxMenu) { ui.ctxMenu = null; render(true); } return; }
       const d = b.dataset;
+      if (d.v5LoadOlderDone) { e.stopPropagation(); const a = findAgent(), doneNow = (a?.tasks || []).filter(isTaskDone); ui.taskLimit = Math.max(Number(ui.taskLimit) || 60, doneNow.length + 40); await olderDoneCtl.loadMore(d.v5LoadOlderDone, doneNow); return; }
       if (d.v5OutboxRetry) { e.stopPropagation(); return outboxCtl.flush(); }
       if (d.v5OutboxDrop) { e.stopPropagation(); outboxCtl.discard(d.v5OutboxDrop, dropOptimistic); invalidateComposerCache(); return render(true); }
       if (d.v5QopenOpen) { e.stopPropagation(); return openQuickOpen(); }
@@ -779,7 +706,7 @@ export function createCalmRailV5Controller(deps) {
       if (d.v5QopenPick !== undefined) { e.stopPropagation(); pickQuickOpen(+d.v5QopenPick); return; }
       if (d.v5TaskMenu) { e.stopPropagation(); const r = b.getBoundingClientRect?.() || { right: 240, bottom: 120 }, vw = globalThis.innerWidth || 1280, vh = globalThis.innerHeight || 800; ui.ctxMenu = { x: Math.min(Math.max(8, (r.right || 240) - 200), Math.max(8, vw - 220)), y: Math.min(Math.max(8, (r.bottom || 120) + 4), Math.max(8, vh - 120)), kind: 'task', taskId: +d.v5TaskMenu, unread: d.v5TaskUnread === '1' }; return render(true); }
       if (d.v5RuntimeMenu) { e.stopPropagation(); const r = b.getBoundingClientRect?.() || { left: 260, bottom: 52 }, vw = globalThis.innerWidth || 1280, vh = globalThis.innerHeight || 800, a = findAgent(), rep = a?.rep || deps.byId?.().get(+d.v5RuntimeTask), tx = sessionTransferMeta(rep); ui.ctxMenu = { x: Math.min(Math.max(8, r.left || 260), Math.max(8, vw - 248)), y: Math.min(Math.max(8, (r.bottom || 52) + 4), Math.max(8, vh - 160)), kind: 'runtime', taskId: Number(rep?.id || d.v5RuntimeTask || 0), transferId: Number(tx?.id || 0), runtimeLabel: b.title || b.textContent || '' }; return render(true); }
-      if (d.v5ToggleRead) { e.stopPropagation(); const tid = +d.v5ToggleRead || 0; if (tid) { if (typeof globalThis.toggleKeepUnreadTask === 'function') globalThis.toggleKeepUnreadTask(tid); else { const t = deps.byId?.().get(tid) || (deps.getState?.()?.tasks || []).find(x => +x.id === tid); if (t) { const nxt = !isTaskUnreadDone(t); t.reviewed_at = nxt ? 0 : Math.max(Number(t.updated || 1), Date.now()); if (!nxt) t.unread_updates = 0; deps.api?.(`/api/tasks/${tid}/reviewed`, { reviewed: !nxt }, 'POST')?.catch?.(() => {}); } } } return render(true); }
+      if (d.v5ToggleRead) { e.stopPropagation(); const tid = +d.v5ToggleRead || 0; if (tid) { if (typeof globalThis.toggleKeepUnreadTask === 'function') globalThis.toggleKeepUnreadTask(tid); else { const t = lookupTask(tid); if (t) { const nxt = !isTaskUnreadDone(t); t.reviewed_at = nxt ? 0 : Math.max(Number(t.updated || 1), Date.now()); if (!nxt) t.unread_updates = 0; deps.api?.(`/api/tasks/${tid}/reviewed`, { reviewed: !nxt }, 'POST')?.catch?.(() => {}); } } } return render(true); }
       if (d.v5ThreadToggle) { e.stopPropagation(); const rk = +d.v5ThreadToggle || 0; if (rk) { const isExp = b.getAttribute?.('aria-expanded') === 'true'; if (isExp) { expandedThreads.delete(rk); collapsedThreads.add(rk); } else { collapsedThreads.delete(rk); expandedThreads.add(rk); } } return render(true); }
       if (d.v5TraceToggle) { e.stopPropagation(); const pid = String(d.v5TraceToggle || '').trim(); if (pid) { if (expandedTraces.has(pid)) expandedTraces.delete(pid); else { expandedTraces.add(pid); if (!traceCache.has(pid)) return loadPromptTrace(pid); } } return render(true); }
       if (d.v5StepToggle) { e.stopPropagation(); const sk = String(d.v5StepToggle || '').trim(); if (sk) { if (expandedSteps.has(sk)) expandedSteps.delete(sk); else expandedSteps.add(sk); } return render(true); }
@@ -1137,7 +1064,7 @@ export function createCalmRailV5Controller(deps) {
     const bgTop = bgScrollEl?.scrollTop || 0;
     const ovScrollEl = root.querySelector('.v5-task-ov-body');
     const ovTop = ovScrollEl?.scrollTop || 0;
-    const st = deps.getState(), projects = deriveProjects(st), fProjects = deriveFolderProjects(st), sSessions = deriveStandaloneSessions(st), views = deriveViews(st);
+    const st = getState(), projects = deriveProjects(st), fProjects = deriveFolderProjects(st), sSessions = deriveStandaloneSessions(st), views = deriveViews(st);
     const waitCnt = computeOwnerWaitCount(st);
     if (typeof document !== 'undefined') document.title = waitCnt > 0 ? `(${waitCnt}) Hive` : 'Hive';
     let taskOutcomeHtml = '', approvalBannerHtml = '', agentSubagents = [], openSubTranscript = null, sessFollowUpsList = [], sessQuotesList = [], sessElList = [], sessAttList = [], sessMentList = [], sessDraftStr = '', taskErrorRecoveryHtml = '';
@@ -1235,6 +1162,10 @@ export function createCalmRailV5Controller(deps) {
     });
     if (isTouchMobileDevice()) nextHtml = nextHtml.replace(/enterkeyhint="send"/g, 'enterkeyhint="enter"');
     nextHtml = outboxCtl.decorate(nextHtml, tlScopeKey, deps.esc);
+    if (ui.route === 'agent' && !ui.overlayTaskId && effectiveTaskFilter(ui.agentTaskFilter) === 'done' && isNamedProject(activeA?.projectSlug || ui.projectSlug)) {
+      const slug = activeA?.projectSlug || ui.projectSlug, doneCnt = (activeA?.tasks || []).filter(t => t && t.assignee !== 'owner' && isTaskDone(t)).length;
+      nextHtml = decorateOlderDoneHtml(nextHtml, olderDoneCtl.getFooterMeta(slug, st, doneCnt), deps.esc);
+    }
     for (const [tgt, list] of [['home', sessFiles.get('__home__') || []], ['lead', sessFiles.get(`__lead__:${ui.projectSlug || ''}`) || []], ['session', (ovAtt ?? sessAttList) || []]]) list.forEach((it, idx) => {
       if (!it || (!it.preview && it.uploadState !== 'uploading' && it.uploadState !== 'error')) return;
       const tPat = tgt === 'session' ? '(?![^>]*data-v5-att-target)' : ` data-v5-att-target="${deps.esc(tgt)}"`;
