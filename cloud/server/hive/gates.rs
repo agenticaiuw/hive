@@ -841,6 +841,8 @@ impl Hive {
             all_assigned_done = !assigned.is_empty();
         }
         self.check_end_turn_copy_gates(task, &outcome_txt, &s(&end["reply"]))?;
+        let ctrl_json = end.get("setting_controls").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|a| serde_json::to_string(a).ok()).unwrap_or_else(|| s(&end["controls_json"]));
+        if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), &ctrl_json) { return Err(("tangible deliverable required", err)); }
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
         let is_ck_wrapup = agent > 0 && s(&task_row["mode"]) != "checklist" && outcome_txt.split_whitespace().count() <= 12 && (all_assigned_done || self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some());
         let hyg_err = if is_ck_wrapup { hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, self.has_registered_followup(agent, task, &outcome_txt)) };
@@ -850,7 +852,10 @@ impl Hive {
             if !has_open_owner { return Err(("unmet owner prerequisite", err)); }
         }
         if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
-        if !is_ck_wrapup { if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"])) { return Err(("task outcome alignment", err)); } }
+        if !is_ck_wrapup {
+            if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"])) { return Err(("task outcome alignment", err)); }
+            if let Err(err) = self.check_tangible_deliverable_gate(agent, task, &s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), &ctrl_json) { return Err(("tangible deliverable required", err)); }
+        }
         if !remote_external_folder && is_git { if let Some(hit) = self.check_dirty_commit_guard(agent, task, &cwd, ever_edited || edited, self.is_subagent_session(agent, &task_row, &ctx), is_external) { return Err(hit); } }
         let (cited_rules, cited_mems) = Self::collect_cited_ids_with_influences(&outcome_txt, end);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {

@@ -965,8 +965,13 @@ impl Hive {
         if e["done"] == true {
             let mut gate_e = e.clone();
             if e["manual"] != true && (e["keep_outcome"] == true || s(&e["outcome"]).trim().is_empty()) {
-                if let Some(existing) = self.db.get("select coalesce(outcome,'') as o from tasks where id=?", args!(task)).map(|r| s(&r["o"])).filter(|o| !o.trim().is_empty()) {
-                    if let Some(m) = gate_e.as_object_mut() { m.insert("outcome".into(), json!(existing)); }
+                if let Some(ex) = self.db.get("select coalesce(outcome,'') as o, coalesce(outcome_html,'') as h, coalesce(outcome_diff,'') as d, coalesce(controls_json,'') as c from tasks where id=?", args!(task)) {
+                    if let Some(m) = gate_e.as_object_mut() {
+                        if !s(&ex["o"]).trim().is_empty() { m.insert("outcome".into(), json!(s(&ex["o"]))); }
+                        if s(&e["outcome_html"]).trim().is_empty() && !s(&ex["h"]).trim().is_empty() { m.insert("outcome_html".into(), json!(s(&ex["h"]))); }
+                        if s(&e["outcome_diff"]).trim().is_empty() && !s(&ex["d"]).trim().is_empty() { m.insert("outcome_diff".into(), json!(s(&ex["d"]))); }
+                        if s(&e["controls_json"]).trim().is_empty() && !s(&ex["c"]).trim().is_empty() { m.insert("controls_json".into(), json!(s(&ex["c"]))); }
+                    }
                 }
             }
             if let Err((tag, msg)) = self.check_completion_gates(agent, task, &gate_e) { self.log(agent, task, 0, "gate", tag); return Err(msg); }

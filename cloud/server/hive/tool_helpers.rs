@@ -342,8 +342,13 @@ impl Hive {
             Some((fq, fwhy, json!(fopts), json!(ffields)))
         } else { None };
         let (preserve_existing, engaged_or_followup) = self.should_preserve_existing_outcome(agent, tid, row, item, &out, &out_html, &out_diff, &controls_json);
-        if !preserve_existing {
+        if preserve_existing {
+            if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&old_out, &old_html, &old_diff, &old_ctrl) {
+                return Err(format!("Task #{tid} existing outcome cannot be preserved: {err}"));
+            }
+        } else {
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+            if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if parsed_follow_up.is_none() {
@@ -358,6 +363,7 @@ impl Hive {
             if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = self.check_deferred_work_tracked(agent, tid, &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, if !out_diff.trim().is_empty() { &out_diff } else { &controls_json }) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Err(err) = self.check_tangible_deliverable_gate(agent, tid, &s(&row["title"]), &s(&row["quote"]), &out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
         }
         self.precheck_bug_class_for_task_done(agent, caller_aid, tid, row, item, &out, preserve_existing)?;
         if preserve_existing {

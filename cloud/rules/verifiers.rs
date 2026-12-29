@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
 
+pub use super::outcome_verifiers::*;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifierViolation {
     pub rule_id: String,

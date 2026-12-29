@@ -527,6 +527,24 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
     assert_eq!(cm.rule_ids.len(), 1);
     assert_eq!(cm.deduped_count, 1);
     assert_eq!(verifiers::compile_verifier_for_rule("Never mention unexplained raw internal task, rule, or memory numbers in owner-facing replies or outcomes.").unwrap().0, "schema_eval");
+    assert_eq!(verifiers::compile_verifier_for_rule("Never close a task with a hollow or empty outcome that gives the owner nothing concrete to view; render tangible, inspectable deliverables.").unwrap().0, "schema_eval");
+}
+
+#[test]
+fn tangible_viewable_outcomes_block_empty_hidden_and_hollow_meta_summaries() {
+    assert!(verifiers::check_visible_outcome_surface("", "", "", "").is_some());
+    assert!(verifiers::check_visible_outcome_surface("   \n<!-- hidden -->", "", "", "").is_some());
+    assert!(verifiers::check_visible_outcome_surface("<details><summary>Details</summary>Shipped abc123.</details>", "", "", "").is_some());
+    assert!(verifiers::check_visible_outcome_surface("<details><summary>Details</summary>Log</details>", "<div>Preview</div>", "", "").is_none());
+    let hollow = "Compiled active engineering and UI/design rules into executable DOM (`ui-verify.mjs`), pixel/layout (`mockup-verify.mjs`), AST/structural (`.hive/check-structure.mjs`), and schema/eval verifiers wired into `scripts/verify-ci.sh`, retired script-compiled rules from prose prompt budgets.\n\nShipped to `origin/main` and live on `hive-server` with all 8 local CI checks passing.\n\n<details><summary>Details</summary>- Commits: `731abb91`</details>";
+    assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", hollow, "", "", "").unwrap().contains("abstract engineering meta-summary"));
+    assert!(verifiers::check_tangible_outcome_structure("Verify and finish Demo Video V3.7 S04-S06 deliverables", "Verify and finish Demo Video V3.7 S04-S06 deliverables", "Done", "", "", "").is_some());
+    assert!(verifiers::check_tangible_outcome_structure("Rename sidebar label to Sessions", "rename sidebar label to Sessions", "Done", "", "", "").is_none());
+    let before_after = "Compiled 3 active rules into executable checks:\n\n| Rule | Before | After |\n|---|---|---|\n| No yellow accents | Prompt text | `ui-verify.mjs` rejects `#eab308` |\n| No phrase lists | Prompt text | `.hive/check-structure.mjs` fails CI |";
+    assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", before_after, "", "", "").is_none());
+    assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", "Before: prose only -> After: blocked automatically in CI.", "", "", "").is_none());
+    assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", "Captured live report.\n\n![Report](/api/files/42)", "", "", "").is_none());
+    assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", "Updated `ui-verify.mjs`, `mockup-verify.mjs`, and `scripts/verify-ci.sh`.", "", "--- a/x\n+++ b/x\n", "").is_none());
 }
 
 #[allow(unexpected_cfgs)]

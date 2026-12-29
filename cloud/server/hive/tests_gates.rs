@@ -1466,3 +1466,33 @@ fn write_footprint_auto_deps_never_invert_urgent_tasks_behind_deferred_waiting_o
     assert_eq!((s(&active_overlap["tasks"][0]["status"]).as_str(), &active_overlap["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([sub_id])));
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn tangible_deliverable_gate_blocks_empty_details_only_and_hollow_summaries_on_end_tasks_and_end_turn() {
+    let state = std::env::temp_dir().join(format!("hive-tangible-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(state.join("files")).unwrap();
+    std::fs::write(state.join("files").join("preview.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let req = hive.db.run("insert into requests(text, node, context, status, at) values('Compile active rules deterministically as executable verifiers and guards','mac','{}','done',?)", args!(now()));
+    let root = hive.add_task(req, &json!({"title": "Compile active rules deterministically as executable verifiers", "quote": "make more of them deterministic", "nodes": ["vm"], "mode": "direct"}));
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'codex','worker','Rules','working',?,?)", args!(root, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
+    let cid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Compile active rules deterministically as executable verifiers','make more of them deterministic','working',?,'checklist',1,1)", args!(req, aid));
+    let details_only = "<details><summary>Details</summary>Shipped abc123.</details>";
+    let hollow = "Compiled active rules into DOM (`ui-verify.mjs`), pixel (`mockup-verify.mjs`), and AST (`.hive/check-structure.mjs`) verifiers wired into `scripts/verify-ci.sh`.\n\nShipped to `origin/main` with all 8 local CI checks passing.\n\n<details><summary>Details</summary>- Commits: `731abb91`</details>";
+    assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": ""}), aid, root).is_err());
+    assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": details_only}), aid, root).unwrap_err().contains("above `<details>`"));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": hollow}), aid, root).unwrap_err().contains("abstract engineering meta-summary"));
+    hive.db.run("update tasks set outcome=? where id=?", args!(details_only, cid));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "keep_outcome": true}), aid, root).unwrap_err().contains("above `<details>`"));
+    let concrete = "Compiled active rules into executable checks:\n\n| Rule | Before | After |\n|---|---|---|\n| Yellow ban | Prompt text | `ui-verify.mjs` rejects `#eab308` |\n| Phrase lists | Prompt text | `.hive/check-structure.mjs` fails CI |";
+    assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": concrete}), aid, root).is_ok());
+    assert_eq!(hive.check_completion_gates(aid, root, &json!({"done": true, "outcome": details_only})).unwrap_err().0, "tangible deliverable required");
+    assert!(hive.check_completion_gates(aid, root, &json!({"done": true, "outcome": "Saved verified rule compilation examples."})).is_ok());
+    let single = hive.add_task(req, &json!({"title": "Compile active rules deterministically as executable verifiers", "quote": "make more of them deterministic", "nodes": ["vm"], "mode": "direct"}));
+    let said = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'codex','worker','Single','working',?,?)", args!(single, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(said, single));
+    assert_eq!(hive.check_completion_gates(said, single, &json!({"done": true, "outcome": hollow})).unwrap_err().0, "tangible deliverable required");
+    assert!(hive.check_completion_gates(said, single, &json!({"done": true, "outcome": "Rendered preview.\n\n![Preview](/api/files/preview.png)"})).is_ok());
+    let _ = std::fs::remove_dir_all(&state);
+}

@@ -242,6 +242,9 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     if (low.contains("raw internal") || low.contains("unexplained raw")) && (low.contains("task") || low.contains("rule") || low.contains("memory")) && low.contains("owner-facing") {
         return Some(("schema_eval", json!({"fn": "check_unexplained_internal_ids"})));
     }
+    if (low.contains("hollow or empty outcome") || low.contains("nothing concrete to view") || low.contains("tangible, inspectable deliverables")) && low.contains("outcome") {
+        return Some(("schema_eval", json!({"fn": "check_tangible_outcome_structure"})));
+    }
     if low.contains("personal project names") && low.contains("privacy.test.mjs") {
         return Some(("command", json!({"cmd": "node --test .github/privacy.test.mjs"})));
     }

@@ -3,6 +3,7 @@
 mod browser_tabs;
 mod bug_class;
 mod gates;
+mod outcome_gate;
 pub mod model_routing;
 pub mod planner;
 pub mod project_lead;

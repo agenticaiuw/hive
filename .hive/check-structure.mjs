@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 
-const SCOPE_FILES = /(?:^|\/)(?:cloud\/rules\/(?:compiler|mod|guards|bloat|rationale)\.rs|cloud\/server\/hive\/(?:gates|planner)\.rs|automation\/desktop\/harness\/mod\.rs)$/;
+const SCOPE_FILES = /(?:^|\/)(?:cloud\/rules\/(?:compiler|mod|guards|bloat|rationale|outcome_verifiers)\.rs|cloud\/server\/hive\/(?:gates|planner|outcome_gate)\.rs|automation\/desktop\/harness\/mod\.rs)$/;
 const TECH_CHARS = /[\/._:<>()\[\]{}#@=*+\d]/;
 
 function isEnglishWordToken(tok) {

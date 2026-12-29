@@ -391,6 +391,32 @@ function checkSubagentParityInvariants() {
   return errs;
 }
 
+function checkTangibleOutcomeInvariants() {
+  const errs = [];
+  const ov = readRel('cloud/rules/outcome_verifiers.rs');
+  if (!/pub fn check_visible_outcome_surface/.test(ov) || !/pub fn check_tangible_outcome_structure/.test(ov)) {
+    errs.push('[hive.tangible-outcomes] cloud/rules/outcome_verifiers.rs: missing check_visible_outcome_surface or check_tangible_outcome_structure');
+  }
+  const og = readRel('cloud/server/hive/outcome_gate.rs');
+  if (!/fn check_tangible_deliverable_gate/.test(og) || !/verify_outcome_deliverable_semantically/.test(og)) {
+    errs.push('[hive.tangible-outcomes] cloud/server/hive/outcome_gate.rs: missing check_tangible_deliverable_gate or semantic verifier');
+  }
+  const th = readRel('cloud/server/hive/tool_helpers.rs');
+  if (!/check_visible_outcome_surface/.test(th) || !/check_tangible_deliverable_gate/.test(th)) {
+    errs.push('[hive.tangible-outcomes] cloud/server/hive/tool_helpers.rs: close_checklist_task_done must enforce visible surface and tangible deliverable gates');
+  }
+  const gates = readRel('cloud/server/hive/gates.rs');
+  if (!/check_visible_outcome_surface/.test(gates) || !/check_tangible_deliverable_gate/.test(gates)) {
+    errs.push('[hive.tangible-outcomes] cloud/server/hive/gates.rs: check_completion_gates must enforce visible surface and tangible deliverable gates');
+  }
+  const rtests = readRel('cloud/rules/tests.rs');
+  const gtests = readRel('cloud/server/hive/tests_gates.rs');
+  if (!/tangible_viewable_outcomes/.test(rtests) || !/tangible_deliverable_gate/.test(gtests)) {
+    errs.push('[hive.tangible-outcomes] missing regression tests in cloud/rules/tests.rs or cloud/server/hive/tests_gates.rs');
+  }
+  return errs;
+}
+
 function checkSayItOnceInvariants() {
   const errs = [];
   const sched = readRel('cloud/server/hive/scheduler.rs');
@@ -430,7 +456,7 @@ function checkVisualClutterInvariants() {
 
 async function main() {
   const args = process.argv.slice(2);
-  for (const [flag, fn, lbl] of [['--check-eval-suite', checkEvalSuiteInvariants, 'Harness eval suite'], ['--check-visual-clutter', checkVisualClutterInvariants, 'Visual clutter static']]) {
+  for (const [flag, fn, lbl] of [['--check-eval-suite', checkEvalSuiteInvariants, 'Harness eval suite'], ['--check-visual-clutter', checkVisualClutterInvariants, 'Visual clutter static'], ['--check-tangible-outcomes', checkTangibleOutcomeInvariants, 'Tangible task outcomes']]) {
     if (args.includes(flag)) {
       const errs = fn();
       if (errs.length) { console.error(`FAIL (${errs.length}):\n  - ${errs.join('\n  - ')}`); process.exit(1); }
