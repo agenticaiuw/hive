@@ -44,13 +44,15 @@ fn stop_gate_blocks_zero_bg_never_refires_on_decrement_and_yields_with_timer() {
 fn send_message_resumes_subagent_overlapping_files_collapse_and_readonly_skips_gate() {
     let (seen, st, dir) = tmp("ro");
     let dir_s = dir.to_string_lossy().to_string();
-    let tasks = vec![json!({"id":201,"status":"working","title":"T1","writes":["src/api.rs"]}), json!({"id":202,"status":"open","title":"T2","writes":["src/ui.svelte"]}), json!({"id":203,"status":"open","title":"T3","writes":["src/db.rs"]})];
-    let hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/tasks?") { json!(tasks) } else { json!({"messages":[],"tasks":[]}) });
+    let tasks = std::cell::RefCell::new(vec![json!({"id":201,"status":"working","title":"T1","writes":["src/api.rs"]}), json!({"id":202,"status":"open","title":"T2","writes":["src/ui.svelte"]}), json!({"id":203,"status":"open","title":"T3","writes":["src/db.rs"]})]);
+    let hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/tasks?") { json!(*tasks.borrow()) } else { json!({"messages":[],"tasks":[]}) });
 
-    // (d) invoke_subagent -> Stop -> send_message marks active again -> schedule + Stop yields cleanly.
-    assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"lead","workspacePaths":[&dir_s],"toolCall":{"id":"call_1","name":"invoke_subagent","args":{"Role":"W","TypeName":"self","Prompt":"p"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
-    assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"lead","workspacePaths":[&dir_s],"toolCall":{"id":"call_1","name":"invoke_subagent","args":{"Role":"W","Prompt":"p"}},"result":{"conversationId":"sub-w1"}}), "antigravity", "PostToolUse", &hive, Some(&seen)).is_none());
+    // (d) invoke_subagent -> Stop blocks until #201 closed -> send_message marks active again -> schedule + Stop yields cleanly.
+    assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"lead","workspacePaths":[&dir_s],"toolCall":{"id":"call_1","name":"invoke_subagent","args":{"Role":"W","TypeName":"self","Prompt":"Fix #201"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"lead","workspacePaths":[&dir_s],"toolCall":{"id":"call_1","name":"invoke_subagent","args":{"Role":"W","Prompt":"Fix #201"}},"result":{"conversationId":"sub-w1"}}), "antigravity", "PostToolUse", &hive, Some(&seen)).is_none());
     assert_eq!(hook_state::active_subagent_count(&st, "lead"), 1);
+    assert!(handle_with_seen(&json!({"hookEventName":"Stop","rootConversationId":"lead","conversationId":"sub-w1","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("end_tasks(task=201"));
+    tasks.borrow_mut()[0]["status"] = json!("done");
     assert!(handle_with_seen(&json!({"hookEventName":"Stop","rootConversationId":"lead","conversationId":"sub-w1","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &hive, Some(&seen)).is_none());
     assert_eq!(hook_state::active_subagent_count(&st, "lead"), 0);
     assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"lead","workspacePaths":[&dir_s],"toolCall":{"name":"send_message","args":{"Recipient":"sub-w1","Message":"Next step"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
@@ -76,5 +78,22 @@ fn send_message_resumes_subagent_overlapping_files_collapse_and_readonly_skips_g
         assert!(!hook_state::is_read_only_shell_cmd(rw), "expected mutating: {rw}");
     }
     assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ro-s","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo test -p hive"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Parallel subagent gate"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prompt_hook_eliminates_boilerplate_and_cuts_steady_state_tokens_by_over_74_percent() {
+    let (seen, _st, dir) = tmp("tok");
+    let (dir_s, tasks) = (dir.to_string_lossy().to_string(), std::cell::RefCell::new(vec![json!({"id":501,"status":"working","title":"Ship hook delta cleanup","quote":"Clean up hook delta bloat"})]));
+    let hive = |m: &str, p: &str, _: Option<&Value>| Ok(if m == "GET" && p.starts_with("/api/tasks?") { json!(*tasks.borrow()) } else if m == "GET" && p.starts_with("/api/rules?") { json!([{"id":1,"text":"Answer directly first","scope":""}]) } else { json!({"messages":[],"tasks":[]}) });
+    let send = |pr: &str, inv: i64| handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"tok-1","workspacePaths":[&dir_s],"lastUserInput":pr,"invocationNum":inv}), "antigravity", "PreInvocation", &hive, Some(&seen)).map(|v| v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+    let tok_est = |s: &str| s.len().div_ceil(4);
+    let (init, clean_steady, untracked_steady) = (send("Clean up hook delta bloat", 0), send("Clean up hook delta bloat right now", 1), send("Add regression unit tests for billing", 2));
+    let (t0, t1, t2) = (tok_est(&init), tok_est(&clean_steady), tok_est(&untracked_steady));
+    eprintln!("token_metrics init={t0} clean_steady={t1} untracked_steady={t2} chars=({},{},{})", init.len(), clean_steady.len(), untracked_steady.len());
+    assert!(t0 >= 250 && t1 == 0 && t2 <= 350 && t2 * 100 <= t0 * 26, "t0={t0} t1={t1} t2={t2}");
+    tasks.borrow_mut().push(json!({"id":502,"status":"open","title":"Verify metric","quote":"Verify metric"}));
+    let changed = send("Verify metric now", 3);
+    assert!(changed.contains("#502") && !changed.contains("Hive defaults:"));
     let _ = std::fs::remove_dir_all(&dir);
 }

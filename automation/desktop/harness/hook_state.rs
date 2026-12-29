@@ -45,31 +45,10 @@ fn quote_matches(q: &str, p: &str) -> bool {
     let (min_l, max_l, hit) = (qw.len().min(pw.len()), qw.len().max(pw.len()), qw.intersection(&pw).count());
     min_l >= 2 && (hit >= 3 || (hit == 2 && min_l == 2 && max_l <= 4)) && hit * 10 >= min_l * 7 && hit * 10 >= max_l * 5
 }
-fn sync_dirty_flag(p: &Path, session: &str, val: bool) {
-    if has_flag(p, session, "dirty_commit_needed") != val { set_flag_val(p, session, "dirty_commit_needed", val); }
-}
 pub fn atomic_commit_reminder(folder: &str, dirty: usize, hard_gate: bool) -> Option<String> {
     if folder.trim().is_empty() || dirty < if hard_gate { 10 } else { 6 } { return None; }
     let act = if hard_gate { "run tests and make focused atomic local `git commit`s before stopping or accumulating more edits" } else { "stage and make a focused local `git commit` for this verified slice now before starting new work" };
     Some(format!("Checkpoint reminder: {dirty} uncommitted files in `{folder}` — {act}. Local `git commit` is safe, reversible, and needs NO owner approval; do NOT `git push` without approval."))
-}
-pub fn check_dirty_stop(p: &Path, session: &str, folder: &str, dirty: usize) -> Option<String> {
-    if folder.trim().is_empty() { return None; }
-    if (has_flag(p, session, "acted") && dirty >= 10) || dirty >= 20 { sync_dirty_flag(p, session, true); return atomic_commit_reminder(folder, dirty, true); }
-    if dirty < 10 { sync_dirty_flag(p, session, false); }
-    None
-}
-pub fn dirty_commit_notice_for_prompt(p: &Path, session: &str, folder: &str) -> Option<String> {
-    if folder.trim().is_empty() || !has_flag(p, session, "dirty_commit_needed") { return None; }
-    let dirty = super::dirty_file_count(folder);
-    if dirty < 10 { sync_dirty_flag(p, session, false); None } else { atomic_commit_reminder(folder, dirty, true) }
-}
-pub fn pretool_dirty_commit_nudge(p: &Path, session: &str, folder: &str, is_edit: bool, is_commit_cmd: bool) -> Option<(String, String)> {
-    let flagged = !is_commit_cmd && !folder.trim().is_empty() && has_flag(p, session, "dirty_commit_needed");
-    if is_commit_cmd || folder.trim().is_empty() || (!is_edit && !flagged) { return None; }
-    let dirty = super::dirty_file_count(folder);
-    if dirty < 10 { if flagged { sync_dirty_flag(p, session, false); } return None; }
-    ((flagged && dirty >= 10) || (is_edit && dirty >= 15)).then(|| atomic_commit_reminder(folder, dirty, false).map(|m| (format!("pre_ckpt:{session}:{}", now_secs() / 300), m))).flatten()
 }
 fn contains_phrase(low: &str, phrase: &str) -> bool {
     let mut from = 0;
@@ -119,44 +98,18 @@ pub fn tool_saves_rule(e: &Value, base_tool: &str) -> bool {
     })
 }
 pub fn is_system_only_prompt(prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() { return false; }
-    let low = trimmed.to_ascii_lowercase();
-    const XML_PREFIXES: &[&str] = &[
-        "<task-notification>",
-        "<side-sessions-event>",
-        "<ci-monitor-event>",
-        "<cross-session-message",
-        "<system_message",
-        "<system-message",
-        "<system-reminder",
-        "<system_reminder",
-        "<system-notice",
-        "<system_notice",
-        "<background-task-notification",
-        "<subagent-notification",
-        "<context_summary>",
-    ];
-    if XML_PREFIXES.iter().any(|p| low.starts_with(p)) { return true; }
-    for tag in ["[notice]", "[system notice]", "[system]"] {
-        if let Some(rest) = low.strip_prefix(tag) {
-            if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':') { return true; }
-        }
-    }
-    if low.starts_with("[message] timestamp=") { return true; }
-    low.starts_with("all your ") && low.contains("stopped due to server restart")
+    let low = prompt.trim().to_ascii_lowercase();
+    if low.is_empty() { return false; }
+    const XML_PREFIXES: &[&str] = &["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<system_message", "<system-message", "<system-reminder", "<system_reminder", "<system-notice", "<system_notice", "<background-task-notification", "<subagent-notification", "<context_summary>"];
+    XML_PREFIXES.iter().any(|p| low.starts_with(p))
+        || ["[notice]", "[system notice]", "[system]"].iter().any(|tag| low.strip_prefix(tag).is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == ':')))
+        || low.starts_with("[message] timestamp=")
+        || (low.starts_with("all your ") && low.contains("stopped due to server restart"))
 }
-pub fn inbox_ownership_transferred(r: &Value) -> bool {
-    r["ownership_transferred"] == true
-        || (r["coordinator_conflict"] == true && r["active_coordinator"].as_str() == Some("hive:worker"))
-}
-pub fn inbox_must_stand_down(r: &Value, primary: bool) -> bool {
-    inbox_ownership_transferred(r) || (!primary && r["coordinator_conflict"] == true)
-}
+pub fn inbox_ownership_transferred(r: &Value) -> bool { r["ownership_transferred"] == true || (r["coordinator_conflict"] == true && r["active_coordinator"].as_str() == Some("hive:worker")) }
+pub fn inbox_must_stand_down(r: &Value, primary: bool) -> bool { inbox_ownership_transferred(r) || (!primary && r["coordinator_conflict"] == true) }
 pub fn conflict_notice(r: &Value) -> Option<String> {
-    if inbox_ownership_transferred(r) {
-        return Some("Session ownership transferred to Hive (hive:worker) — do NOT edit files, spawn subagents, claim tasks, or start wait-inbox; stand down silently immediately.".into());
-    }
+    if inbox_ownership_transferred(r) { return Some("Session ownership transferred to Hive (hive:worker) — do NOT edit files, spawn subagents, claim tasks, or start wait-inbox; stand down silently immediately.".into()); }
     (r["coordinator_conflict"] == true).then(|| format!("Single-coordinator lease: active runtime {} owns this Hive session right now — do NOT edit files, spawn subagents, or claim tasks; stand down immediately.", r["active_coordinator"].as_str().filter(|s| !s.is_empty()).unwrap_or("another runtime")))
 }
 pub fn sync_transfer_flag(state_path: &Path, sessions: &[&str], r: &Value) {
@@ -302,27 +255,14 @@ pub fn pending_prompt(p: &Path, session: &str) -> Option<String> { pending_promp
 pub fn mark_ownership_transferred(p: &Path, sessions: &[&str]) {
     for sid in unique_sessions(sessions) {
         mutate(p, sid, |s, now| {
-            s.insert("ownership_transferred".into(), json!(true));
-            clear_pending_in(s, now);
-            s.insert("prompts".into(), json!([]));
-            s.remove("stop_blocks");
-            s.remove("offline_open");
-            s.remove("active_subagents");
-            s.remove("waiting_bg_at");
-            s.remove("wait_inbox_nudged_at");
-            s.remove("paused_needs");
+            s.insert("ownership_transferred".into(), json!(true)); clear_pending_in(s, now); s.insert("prompts".into(), json!([]));
+            for k in ["stop_blocks", "offline_open", "active_subagents", "waiting_bg_at", "wait_inbox_nudged_at", "paused_needs"] { s.remove(k); }
         });
     }
 }
 pub fn clear_ownership_transferred(p: &Path, sessions: &[&str]) {
-    let sids = unique_sessions(sessions);
-    if sids.is_empty() { return; }
-    let doc = read_doc(p);
-    for sid in sids {
-        if doc["sessions"][sid_key(sid)]["ownership_transferred"] == true {
-            mutate(p, sid, |s, _| { s.remove("ownership_transferred"); });
-        }
-    }
+    let (sids, doc) = (unique_sessions(sessions), read_doc(p));
+    for sid in sids { if doc["sessions"][sid_key(sid)]["ownership_transferred"] == true { mutate(p, sid, |s, _| { s.remove("ownership_transferred"); }); } }
 }
 pub fn is_ownership_transferred(p: &Path, session: &str) -> bool { has_flag(p, session, "ownership_transferred") }
 fn clear_pending_in(s: &mut serde_json::Map<String, Value>, now: u64) -> bool {
@@ -403,8 +343,7 @@ pub fn remember_subagent_task(p: &Path, session: &str, ids: &[&str], tid: i64, n
 pub fn subagent_task(p: &Path, session: &str, ids: &[&str]) -> Option<(i64, String)> { let m = (!session.trim().is_empty()).then(|| read_doc(p))?["sessions"][sid_key(session)]["subagent_tasks"].as_object()?.clone(); ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).find_map(|k| m.get(k).and_then(|v| v["tid"].as_i64().filter(|&n| n > 0).map(|tid| (tid, v["name"].as_str().unwrap_or("").into())))) }
 pub fn resolve_subagent_task(p: &Path, session: &str, payload: &Value, tasks: &[Value]) -> Option<(i64, String)> {
     let (id, cid, nm) = (payload["id"].as_str().unwrap_or("").trim(), payload["call_id"].as_str().unwrap_or("").trim(), payload["name"].as_str().unwrap_or("").trim());
-    if let Some((tid, prev)) = subagent_task(p, session, &[id, cid]) { remember_subagent_task(p, session, &[id, cid], tid, nm); return Some((tid, if !nm.is_empty() { nm.into() } else { prev })); }
-    let tid = best_matching_task_id(tasks, nm, &format!("{}\n{}", payload["prompt"].as_str().unwrap_or(""), payload["summary"].as_str().unwrap_or(""))).or_else(|| tasks.first().and_then(|t| t["id"].as_i64()).filter(|&n| n > 0))?; remember_subagent_task(p, session, &[id, cid], tid, nm); Some((tid, nm.into()))
+    super::subagent_owner::bind_subagent_task(p, session, &[id, cid], nm, &format!("{}\n{}", payload["prompt"].as_str().unwrap_or(""), payload["summary"].as_str().unwrap_or("")), tasks)
 }
 pub fn subagent_heartbeat_payload(p: &Path, parent_hint: &str, sub_id: &str, tname: &str, target: &str, cmd: &str, interval_secs: u64) -> Option<(i64, Value)> {
     touch_subagent_active(p, parent_hint, sub_id);
@@ -618,6 +557,10 @@ pub fn open_task_lines(rows: &[Value]) -> String {
         format!("- [ ] #{} [{}] {}{}", t["id"], t["status"].as_str().unwrap_or("open"), t["title"].as_str().unwrap_or("").trim().replace('\n', " ").chars().take(220).collect::<String>(), suf)
     }).collect::<Vec<_>>().join("\n")
 }
+pub fn tasks_list_sig(tasks: &[Value]) -> String {
+    let mut parts: Vec<String> = tasks.iter().map(|t| format!("{}:{}:{}", t["id"].as_i64().unwrap_or(0), t["status"].as_str().unwrap_or(""), t["title"].as_str().unwrap_or("").trim())).collect();
+    parts.sort(); format!("{:016x}", fnv1a(&parts.join("|")))
+}
 fn tasks_sig(indep: &[(i64, String)]) -> String { let mut p: Vec<String> = indep.iter().map(|(id, t)| if *id > 0 { format!("{id}") } else { t.clone() }).collect(); p.sort(); format!("{:016x}", fnv1a(&p.join(","))) }
 pub fn parallel_subagent_gate(p: &Path, session: &str, tool: &str, tasks: &[Value]) -> Option<String> {
     if session.trim().is_empty() { return None; }
@@ -636,8 +579,8 @@ pub fn parallel_subagent_gate(p: &Path, session: &str, tool: &str, tasks: &[Valu
     Some(format!("Parallel subagent gate: {scope} are queued with {bg} ({list}). Launch parallel subagents right now via `invoke_subagent` (one per independent task/workstream) instead of serializing them in one thread — or retry `{tool}` only if these tasks share files/state and must run sequentially."))
 }
 fn split_ro_shell_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
-    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
     let (mut segs, mut cur, mut tok, mut q) = (Vec::new(), Vec::new(), String::new(), None::<char>);
+    let joined = cmd.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut cs = joined.chars().peekable();
     while let Some(c) = cs.next() {
         if let Some(qc) = q {
@@ -700,25 +643,25 @@ pub fn is_read_only_shell_cmd(cmd: &str) -> bool {
         let Some(head) = clean.get(idx) else { continue };
         let (base, rest) = (head.rsplit('/').next().unwrap_or(head).to_ascii_lowercase(), &clean[idx + 1..]);
         let ok = match base.as_str() {
-            "echo" | "printf" | "true" | "false" | "pwd" | "cd" | "ls" | "ll" | "la" | "dir" | "tree" | "stat" | "file" | "readlink" | "realpath" | "basename" | "dirname" | "which" | "whereis" | "type" | "whoami" | "id" | "uname" | "hostname" | "date" | "env" | "printenv" | "cat" | "head" | "tail" | "less" | "more" | "bat" | "nl" | "tac" | "rev" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "wc" | "uniq" | "cut" | "tr" | "diff" | "cmp" | "comm" | "du" | "df" | "ps" | "pgrep" | "lsof" | "uptime" | "free" | "vm_stat" | "sw_vers" | "shasum" | "sha256sum" | "md5" | "md5sum" | "cksum" | "jq" => true,
+            "echo"|"printf"|"true"|"false"|"pwd"|"cd"|"ls"|"ll"|"la"|"dir"|"tree"|"stat"|"file"|"readlink"|"realpath"|"basename"|"dirname"|"which"|"whereis"|"type"|"whoami"|"id"|"uname"|"hostname"|"date"|"env"|"printenv"|"cat"|"head"|"tail"|"less"|"more"|"bat"|"nl"|"tac"|"rev"|"grep"|"egrep"|"fgrep"|"rg"|"ag"|"ack"|"wc"|"uniq"|"cut"|"tr"|"diff"|"cmp"|"comm"|"du"|"df"|"ps"|"pgrep"|"lsof"|"uptime"|"free"|"vm_stat"|"sw_vers"|"shasum"|"sha256sum"|"md5"|"md5sum"|"cksum"|"jq" => true,
             "sort" => !rest.iter().any(|a| a == "-o" || a.starts_with("--output")),
             "sysctl" => !rest.iter().any(|a| a.starts_with("-w")),
             "sed" => !rest.iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place")),
             "awk" => !rest.iter().any(|a| { let l = a.to_ascii_lowercase(); l.contains("system(") || l.contains('>') }),
-            "find" => !rest.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-fprint" | "-fprintf")),
-            "codesign" => rest.iter().any(|a| matches!(a.as_str(), "-d" | "-dv" | "-v" | "--verify" | "--display")) && !rest.iter().any(|a| matches!(a.as_str(), "-s" | "--sign" | "--remove-signature")),
-            "sqlite3" => rest.iter().any(|a| a == "-readonly") || rest.iter().filter(|a| !a.starts_with('-')).nth(1).is_some_and(|q| ["select", "pragma", "explain", ".schema", ".tables", ".dump"].iter().any(|p| q.trim_start().to_ascii_lowercase().starts_with(p))),
+            "find" => !rest.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "-delete"|"-exec"|"-execdir"|"-ok"|"-okdir"|"-fls"|"-fprint"|"-fprintf")),
+            "codesign" => rest.iter().any(|a| matches!(a.as_str(), "-d"|"-dv"|"-v"|"--verify"|"--display")) && !rest.iter().any(|a| matches!(a.as_str(), "-s"|"--sign"|"--remove-signature")),
+            "sqlite3" => rest.iter().any(|a| a == "-readonly") || rest.iter().filter(|a| !a.starts_with('-')).nth(1).is_some_and(|q| ["select","pragma","explain",".schema",".tables",".dump"].iter().any(|p| q.trim_start().to_ascii_lowercase().starts_with(p))),
             "git" => {
                 let mut j = 0;
-                while j < rest.len() { let a = rest[j].as_str(); if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env") { j += 2; } else if a.starts_with('-') { j += 1; } else { break; } }
+                while j < rest.len() { if matches!(rest[j].as_str(), "-C"|"-c"|"--git-dir"|"--work-tree"|"--namespace"|"--super-prefix"|"--config-env") { j += 2; } else if rest[j].starts_with('-') { j += 1; } else { break; } }
                 let (sub, args) = (rest.get(j).map(|s| s.to_ascii_lowercase()).unwrap_or_default(), rest.get(j + 1..).unwrap_or(&[]));
                 match sub.as_str() {
-                    "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "blame" | "annotate" | "describe" | "shortlog" | "grep" | "fetch" | "for-each-ref" | "show-ref" | "name-rev" | "merge-base" | "check-ignore" | "count-objects" | "verify-commit" | "verify-tag" => true,
-                    "branch" => !args.iter().any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy" | "--set-upstream-to" | "--unset-upstream" | "--edit-description") || !a.starts_with('-')),
-                    "tag" => args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-l" | "--list")),
-                    "remote" => args.first().is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "show")),
-                    "stash" => args.first().is_some_and(|a| matches!(a.as_str(), "list" | "show")),
-                    "config" => args.iter().any(|a| matches!(a.as_str(), "-l" | "--list" | "--get" | "--get-all")),
+                    "status"|"diff"|"log"|"show"|"rev-parse"|"ls-files"|"ls-tree"|"cat-file"|"blame"|"annotate"|"describe"|"shortlog"|"grep"|"fetch"|"for-each-ref"|"show-ref"|"name-rev"|"merge-base"|"check-ignore"|"count-objects"|"verify-commit"|"verify-tag" => true,
+                    "branch" => !args.iter().any(|a| matches!(a.as_str(), "-d"|"-D"|"-m"|"-M"|"-c"|"-C"|"--delete"|"--move"|"--copy"|"--set-upstream-to"|"--unset-upstream"|"--edit-description") || !a.starts_with('-')),
+                    "tag" => args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "-l"|"--list")),
+                    "remote" => args.first().is_none_or(|a| matches!(a.as_str(), "-v"|"--verbose"|"show")),
+                    "stash" => args.first().is_some_and(|a| matches!(a.as_str(), "list"|"show")),
+                    "config" => args.iter().any(|a| matches!(a.as_str(), "-l"|"--list"|"--get"|"--get-all")),
                     "reflog" => args.first().is_none_or(|a| a == "show" || a.starts_with('-')),
                     _ => false,
                 }
@@ -726,12 +669,12 @@ pub fn is_read_only_shell_cmd(cmd: &str) -> bool {
             "gh" => {
                 let subs: Vec<&str> = rest.iter().map(String::as_str).filter(|a| !a.starts_with('-')).take(2).collect();
                 match (subs.first().copied().unwrap_or(""), subs.get(1).copied().unwrap_or("")) {
-                    ("run", "list" | "view" | "watch") | ("pr", "list" | "view" | "status" | "diff" | "checks") | ("issue", "list" | "view" | "status") | ("repo", "view" | "list") | ("release", "list" | "view") | ("workflow", "list" | "view") | ("auth", "status") | ("status" | "search", _) => true,
-                    ("api", _) => !rest.iter().enumerate().any(|(k, a)| matches!(a.as_str(), "-f" | "-F" | "--field" | "--raw-field" | "--input") || (matches!(a.as_str(), "-X" | "--method") && rest.get(k + 1).is_some_and(|m| !m.eq_ignore_ascii_case("GET"))) || a.strip_prefix("--method=").is_some_and(|m| !m.eq_ignore_ascii_case("GET"))),
+                    ("run","list"|"view"|"watch")|("pr","list"|"view"|"status"|"diff"|"checks")|("issue","list"|"view"|"status")|("repo","view"|"list")|("release","list"|"view")|("workflow","list"|"view")|("auth","status")|("status"|"search",_) => true,
+                    ("api",_) => !rest.iter().enumerate().any(|(k, a)| matches!(a.as_str(), "-f"|"-F"|"--field"|"--raw-field"|"--input") || (matches!(a.as_str(), "-X"|"--method") && rest.get(k + 1).is_some_and(|m| !m.eq_ignore_ascii_case("GET"))) || a.strip_prefix("--method=").is_some_and(|m| !m.eq_ignore_ascii_case("GET"))),
                     _ => false,
                 }
             }
-            "python" | "python3" => rest == ["--version"] || rest == ["-V"] || (rest.len() >= 2 && rest[0] == "-m" && rest[1] == "json.tool") || rest.iter().position(|a| a == "-c").is_some_and(|ci| rest[..ci].iter().all(|a| a.starts_with('-')) && rest.get(ci + 1).is_some_and(|c| is_ro_python_snippet(c))),
+            "python"|"python3" => rest == ["--version"] || rest == ["-V"] || (rest.len() >= 2 && rest[0] == "-m" && rest[1] == "json.tool") || rest.iter().position(|a| a == "-c").is_some_and(|ci| rest[..ci].iter().all(|a| a.starts_with('-')) && rest.get(ci + 1).is_some_and(|c| is_ro_python_snippet(c))),
             _ => false,
         };
         if !ok { return false; }
@@ -994,13 +937,7 @@ pub fn intercept_remote_file_read(tname: &str, target: &str) -> Option<String> {
 }
 pub fn browser_autonomy_hint(prompt: &str) -> Option<&'static str> {
     let low = prompt.to_ascii_lowercase();
-    let hits = [
-        "stripe", "dashboard", "cloudflare", "safari", "browser extension", "hive extension",
-        "payment method", "app store", "play console", "vercel", "webhook", "dns",
-        "console.", "billing", "activate", "account setup", "toggle",
-        "sign in", "sign-in", "signin", "log in", "login", "register", "sso", "oauth", "portal", "grant", "apply for", "apply to",
-    ];
-    hits.iter().any(|k| low.contains(k)).then_some(
+    ["stripe", "dashboard", "cloudflare", "safari", "browser extension", "hive extension", "payment method", "app store", "play console", "vercel", "webhook", "dns", "console.", "billing", "activate", "account setup", "toggle", "sign in", "sign-in", "signin", "log in", "login", "register", "sso", "oauth", "portal", "grant", "apply for", "apply to"].iter().any(|k| low.contains(k)).then_some(
         "Hive Browser Automation: you CAN control the owner's live signed-in Safari/Chrome directly via `hive_hive:device(action=\"list\")` -> `device(action=\"call\", tool=\"browser_open\"|\"browser_read\"|\"browser_click\"|\"browser_type\"|\"type_password\")`. On login/register pages, ALWAYS try any visible Google/GitHub/Apple SSO button first via `browser_click` using Safari's signed-in session before giving up on a missing vault password or email/password CAPTCHA.\n"
     )
 }
@@ -1264,23 +1201,11 @@ mod tests {
         clear_ownership_transferred(&clr, &["desk-nudge"]);
         assert!(!is_ownership_transferred(&clr, "desk-nudge") && desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_some());
         // System-only notices (server restart wakes, <SYSTEM_MESSAGE>, etc.) must never record prompts or arm pending_prompt.
-        for sys in [
-            "[Notice] All your background tasks have been stopped due to server restart",
-            "[Notice] All your subagents and background tasks have been stopped due to server restart",
-            "<SYSTEM_MESSAGE>\n[Notice] All your background tasks have been stopped due to server restart\n</SYSTEM_MESSAGE>",
-            "<system-reminder>keep going</system-reminder>",
-            "All your background tasks have been stopped due to server restart",
-        ] {
-            assert!(is_system_only_prompt(sys), "expected system-only: {sys}");
-            record_prompt(&clr, "sys-only", sys);
-            set_pending_prompt(&clr, "sys-only", sys);
+        for sys in ["[Notice] All your background tasks have been stopped due to server restart", "[Notice] All your subagents and background tasks have been stopped due to server restart", "<SYSTEM_MESSAGE>\n[Notice] All your background tasks have been stopped due to server restart\n</SYSTEM_MESSAGE>", "<system-reminder>keep going</system-reminder>", "All your background tasks have been stopped due to server restart"] {
+            assert!(is_system_only_prompt(sys), "expected system-only: {sys}"); record_prompt(&clr, "sys-only", sys); set_pending_prompt(&clr, "sys-only", sys);
         }
         assert!(session_state(&clr, "sys-only").0.is_empty() && pending_prompt(&clr, "sys-only").is_none());
-        for real in [
-            "Fix the [Notice] server restart stop hook bug",
-            "[Hive Seamless Continuation] Continuing Hive session \"c307d1d0\".",
-            "ship it",
-        ] {
+        for real in ["Fix the [Notice] server restart stop hook bug", "[Hive Seamless Continuation] Continuing Hive session \"c307d1d0\".", "ship it"] {
             assert!(!is_system_only_prompt(real), "real owner prompt must not be filtered: {real}");
         }
         assert!(inbox_ownership_transferred(&json!({"ownership_transferred":true})) && inbox_ownership_transferred(&json!({"coordinator_conflict":true,"active_coordinator":"hive:worker"})) && !inbox_ownership_transferred(&json!({"coordinator_conflict":true,"active_coordinator":"desk-1"})));
@@ -1313,10 +1238,6 @@ mod tests {
         assert!(atomic_commit_reminder("/repo", 5, false).is_none() && atomic_commit_reminder("/repo", 9, true).is_none());
         assert!(soft.contains("6 uncommitted files") && soft.contains("local `git commit`") && soft.contains("NO owner approval") && soft.contains("do NOT `git push`") && !soft.contains("commit & push") && !soft.contains("commit/push"));
         assert!(hard.contains("10 uncommitted files") && hard.contains("atomic local `git commit`s") && hard.contains("do NOT `git push`"));
-        assert!(check_dirty_stop(&p, "ds1", "/repo", 15).is_none()); set_flag(&p, "ds1", "acted");
-        assert!(check_dirty_stop(&p, "ds1", "/repo", 10).is_some() && has_flag(&p, "ds1", "dirty_commit_needed"));
-        assert!(check_dirty_stop(&p, "ds1", "/repo", 5).is_none() && !has_flag(&p, "ds1", "dirty_commit_needed"));
-        assert!(check_dirty_stop(&p, "ds2", "/repo", 20).is_some() && has_flag(&p, "ds2", "dirty_commit_needed"));
         let old = [json!({"id":1,"status":"done","quote":"Please fix the bug in the app and check the sidebar"}), json!({"id":2,"status":"done","quote":"Can you update the homepage layout and add unit tests"}), json!({"id":3,"status":"done","quote":"run tests"}), json!({"id":4,"status":"done","quote":"Ship the sidebar animation polish and verify tests"})];
         for np in ["Please check the logs", "Can you fix the header color", "Fix the sidebar padding and also add dark mode tests", "run tests", "[Image 1: login.png] fix the login button alignment", "> Follow up on \"Old Task\"\n\nexplain the auth flow"] { assert!(!prompt_tracked_in_tasks(np, &old), "fp: {np}"); }
         assert!(prompt_tracked_in_tasks("Ship the sidebar animation polish and verify tests", &old) && prompt_tracked_in_tasks("[Image 1: shot.png] Ship the sidebar animation polish and verify tests", &old));
@@ -1340,34 +1261,21 @@ mod tests {
     #[test]
     fn external_hooks_surface_preedit_rationale_and_block_policy_reversals() {
         let dir = std::env::temp_dir().join(format!("hive-hs-rat-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("cloud/prompts")).unwrap();
-        std::fs::create_dir_all(dir.join(".hive")).unwrap();
-        let git = |a: &[&str]| {
-            let st = std::process::Command::new("git").args(["-C", &dir.to_string_lossy()]).args(a).status().unwrap();
-            assert!(st.success(), "git {a:?} failed");
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Test"]);
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("cloud/prompts")).unwrap(); std::fs::create_dir_all(dir.join(".hive")).unwrap();
+        let git = |a: &[&str]| assert!(std::process::Command::new("git").args(["-C", &dir.to_string_lossy()]).args(a).status().unwrap().success(), "git {a:?} failed");
+        git(&["init", "-q"]); git(&["config", "user.email", "test@example.com"]); git(&["config", "user.name", "Test"]);
         std::fs::write(dir.join("cloud/prompts/worker.md"), "Lead delegates coding tracks.\nLead keeps short Q&A inline.\n").unwrap();
         std::fs::write(dir.join(".hive/decisions.jsonl"), r#"{"id":"D-001","date":"2026-12-27","files":["cloud/prompts/**"],"decision":"Split lead vs subagent","failure_mode_prevented":"blocking lead interruptions"}"#.to_string() + "\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "Add lead delegation boundary"]);
-
-        let seen = dir.join("seen.json");
+        git(&["add", "."]); git(&["commit", "-q", "-m", "Add lead delegation boundary"]);
+        let (seen, target) = (dir.join("seen.json"), dir.join("cloud/prompts/worker.md").to_string_lossy().into_owned());
         let hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/objects") { json!([{"title":"Prompt drift","invariant":"Keep lead block in worker.md","detection_pattern":"worker.md"}]) } else { json!([]) });
-        let target = dir.join("cloud/prompts/worker.md").to_string_lossy().into_owned();
         let pre = super::super::hook::handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"rat-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"edit_file","args":{"Path":&target,"Replacement":"ok"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap();
         let msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
         assert!(msg.contains("Pre-edit rationale (cloud/prompts/worker.md):") && msg.contains("[D-001]") && msg.contains("Prompt drift"));
         assert!(super::super::hook::handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"rat-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"edit_file","args":{"Path":&target,"Replacement":"ok"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none(), "rationale must fire once per (session, rel_path)");
-
-        // Deleting >=2 recent policy lines triggers Stop oscillation block.
         std::fs::write(dir.join("cloud/prompts/worker.md"), "Do everything solo.\n").unwrap();
         let stop = super::super::hook::handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"rat-1","workspacePaths":[dir.to_string_lossy()],"terminationReason":"NO_TOOL_CALL","continuationActive":false}), "antigravity", "Stop", &hive, Some(&seen)).unwrap();
-        assert_eq!(stop["decision"], "continue");
-        assert!(stop["reason"].as_str().unwrap().contains("Oscillation warning on `cloud/prompts/worker.md`"));
+        assert!(stop["decision"] == "continue" && stop["reason"].as_str().unwrap().contains("Oscillation warning on `cloud/prompts/worker.md`"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

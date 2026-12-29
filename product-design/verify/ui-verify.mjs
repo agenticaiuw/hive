@@ -151,6 +151,7 @@ const server = http.createServer((req, res) => {
     },
   };
   if (p in API) return j(API[p]);
+  if (p === '/api/file-preview') return j({ path: 'product-design/web/calm-rail-v5.css', name: 'calm-rail-v5.css', kind: 'code', content: '.v5-shell { display: flex; }\n', diff: '@@ -1 +1 @@\n-.v5-shell { display: block; }\n+.v5-shell { display: flex; }\n' });
   if (p.endsWith('/timeline')) return j({ prompts: [], has_more: false, next_before_at: 0 });
   if (p.endsWith('/terminal')) return j({ ok: true, stdout: 'ok\n', stderr: '', exit_code: 0, cwd: '/tmp/demo-app' });
   if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100' || /^\/api\/tasks\/\d+$/.test(p)) return j({ log: [], subagents: [] });
@@ -312,7 +313,12 @@ try {
   const monoControls = [...document.querySelectorAll('nav button,nav a,[role=tab],[role=menuitem],.v5-tab,.v5-dd-item')].filter(vis).filter(el => /mono|courier|menlo|consolas/i.test(getComputedStyle(el).fontFamily)).map(tagCls);
   const nestedModals = [...document.querySelectorAll('.modal,[role=dialog],.v5-modal')].filter(vis).length > 1;
   const visibleSidebars = [...document.querySelectorAll('aside,#v5-rail,#sub-rail')].filter(vis).length, listRowSubtitles = [...document.querySelectorAll('.v5-row,.v5-srow')].filter(vis).reduce((n, r) => n + r.querySelectorAll('small,p,.sub,.subtitle,.preview').length, 0);
-  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter, detailsMarkers, showDetailsBtns, routineBadges, svgChartViolations, monoControls, nestedModals };
+  const sidebarProjDots = [...document.querySelectorAll('#v5-rail [data-v5-proj] .v5-proj-dot')].filter(vis).length;
+  const openAgentBtns = [...document.querySelectorAll('.v5-tl button,.v5-tl a,.v5-tl-card button')].filter(vis).filter(el => /^open agent\\b/i.test((el.innerText || '').trim())).length;
+  const subReplyForms = [...document.querySelectorAll('#v5-rpanel #v5-sub-reply-form,#v5-rpanel .v5-sub-reply-form,#v5-rpanel [aria-label*="Reply to subagent" i],#v5-rpanel [placeholder*="Reply to subagent" i]')].filter(vis).length;
+  const mobileClutter = ${mobile} ? [...document.querySelectorAll('[data-v5-cmd="1"],.v5-sub-bar .v5-hdr-sub')].filter(vis).length : 0;
+  const readToggleViolations = [...document.querySelectorAll('[data-v5-toggle-read]')].filter(vis).filter(el => !/mark (?:read|unread)/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || ''))).length;
+  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, sidebarProjDots, openAgentBtns, subReplyForms, mobileClutter, readToggleViolations, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter, detailsMarkers, showDetailsBtns, routineBadges, svgChartViolations, monoControls, nestedModals };
 })()`;
 
   const waitReady = async (selector, timeoutMs = 4000) => {
@@ -377,6 +383,11 @@ try {
         [r.svgChartViolations?.length, `R446 chart curved path/gradient fill: ${r.svgChartViolations.join(', ')}`],
         [r.monoControls?.length, `R446 monospace UI control/menu: ${r.monoControls.join(', ')}`],
         [r.nestedModals, 'R446 nested modal overlays open simultaneously'],
+        [r.sidebarProjDots > 0, `R690 sidebar project status dots (${r.sidebarProjDots})`],
+        [r.openAgentBtns > 0, `R689 redundant Open agent buttons (${r.openAgentBtns})`],
+        [r.subReplyForms > 0, `R686 direct Reply to subagent composer (${r.subReplyForms})`],
+        [r.mobileClutter > 0, `R689 mobile header leaked ⌘K pill or secondary Cloud row (${r.mobileClutter})`],
+        [r.readToggleViolations > 0, `R682 read toggle missing Mark read/unread label (${r.readToggleViolations})`],
       ];
       for (const [bad, msg] of checks) if (bad) failures.push(`${label}: ${msg}`);
     }
@@ -462,6 +473,7 @@ try {
   if (!(lbRes?.resetSt?.zoom === 1)) failures.push(`interactive: lightbox reset to Fit failed (${JSON.stringify(lbRes?.resetSt)})`);
   if (lbRes?.closed?.open) failures.push('interactive: clicking lightbox backdrop did not close #img-lightbox');
 
+  // @synthesis: extend R681/R682/R686/R689/R690 clutter & compact-header DOM invariants alongside existing prompt-timeline checks.
   await cdp('Page.navigate', { url: `${base}/#agent/${encodeURIComponent('x:claude:demo')}` });
   await waitReady('[data-v5-rpanel-toggle]');
   const agRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
@@ -471,17 +483,26 @@ try {
     const hasPromptsDefault = Boolean(document.querySelector('[data-v5-atfilt="prompts"].on'));
     document.querySelector('[data-v5-trace-toggle="p-106"]')?.click();
     await new Promise(r => setTimeout(r, 200));
-    const traceExpanded = Boolean(document.querySelector('.v5-tl-think-body') && document.querySelector('.v5-tl-step-file .v5-ft-ico'));
+    const stepFile = document.querySelector('.v5-tl-step-file');
+    const stepVerb = stepFile?.querySelector('.v5-tl-step-verb'), stepIco = stepFile?.querySelector('.v5-ft-ico');
+    const traceExpanded = Boolean(document.querySelector('.v5-tl-think-body') && stepVerb && stepIco && (stepVerb.compareDocumentPosition(stepIco) & 4));
     document.querySelector('[data-v5-rpanel-toggle]')?.click();
     await new Promise(r => setTimeout(r, 200));
     const tabCount = document.querySelectorAll('#v5-rpanel [data-v5-rp-tab-id]').length;
+    const launcherSubtitles = document.querySelectorAll('#v5-rpanel .v5-rp-launch-row small,#v5-rpanel .v5-rp-launch-row .sub,#v5-rpanel .v5-rp-launch-sub small,#v5-rpanel .v5-rp-launch-sub .sub').length;
+    const dupNewTabHeading = [...document.querySelectorAll('#v5-rpanel .v5-rp-body h1,#v5-rpanel .v5-rp-body h2,#v5-rpanel .v5-rp-body h3,#v5-rpanel .v5-rp-body .v5-rp-stitle')].some(el => /^new tab$/i.test((el.innerText || '').trim()));
     const hasEmptyLauncher = Boolean(document.querySelector('#v5-rpanel [data-v5-rptab="empty"]') && document.querySelector('#v5-rpanel [data-v5-launcher-act="terminal"]') && document.querySelector('#v5-rpanel [data-v5-launcher-sub="sub-run-1"]'));
     document.querySelector('#v5-rpanel [data-v5-launcher-sub="sub-run-1"]')?.click();
     await new Promise(r => setTimeout(r, 250));
     const subText = document.querySelector('#v5-rpanel')?.innerText || '';
-    return { noLegacyTopSub, noStandaloneLogs, noViewUnread, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') };
+    const subNoReplyForm = !document.querySelector('#v5-rpanel #v5-sub-reply-form, #v5-rpanel .v5-sub-reply-form');
+    stepFile?.click();
+    await new Promise(r => setTimeout(r, 250));
+    const fhead = document.querySelector('#v5-rpanel .v5-rp-fhead-compact');
+    const compactFileHead = Boolean(fhead && document.querySelector('#v5-rpanel .v5-rp-fmenu') && fhead.getBoundingClientRect().height <= 54);
+    return { noLegacyTopSub, noStandaloneLogs, noViewUnread, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher && launcherSubtitles === 0 && !dupNewTabHeading, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') && subNoReplyForm, compactFileHead };
   })()` })).result?.value;
-  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.noViewUnread || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
+  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.noViewUnread || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript || !agRes?.compactFileHead) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);

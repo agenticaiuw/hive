@@ -200,6 +200,8 @@ async function runDiffChecks(doc, eventName, diffData, opts = {}) {
     const rev = checkDiffReversalOscillation(diffData);
     failures.push(...rev.failures);
     warnings.push(...rev.warnings);
+    if (diffData.files.some(f => /^(?:product-design\/web\/|automation\/desktop\/mac\/)/.test(f))) failures.push(...checkVisualClutterInvariants());
+    if (diffData.files.some(f => f === '.hive/evals/harness_eval_suite.json')) failures.push(...checkEvalSuiteInvariants());
   }
   const timeoutMs = (doc.defaults?.command_timeout_secs || 30) * 1000;
   const marker = doc.defaults?.exempt_marker || '@rule-exempt:';
@@ -332,6 +334,8 @@ function handlePreToolHook(doc) {
   process.exit(0);
 }
 
+const readRel = rel => { const p = path.join(ROOT, rel); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
+
 function checkSubagentParityInvariants() {
   const errs = [];
   const serverDir = path.join(ROOT, 'cloud', 'server');
@@ -350,7 +354,6 @@ function checkSubagentParityInvariants() {
       errs.push(`[hive.subagent-parity] ${rel}: forbidden \`1 + active_subagents\` capacity inflation`);
     }
   }
-  const readRel = rel => { const p = path.join(ROOT, rel); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
   const schedSrc = readRel('cloud/server/hive/scheduler.rs');
   const stateSrc = readRel('cloud/server/api/state.rs');
   for (const [rel, src] of [['cloud/server/hive/scheduler.rs', schedSrc], ['cloud/server/api/state.rs', stateSrc]]) {
@@ -390,7 +393,6 @@ function checkSubagentParityInvariants() {
 
 function checkSayItOnceInvariants() {
   const errs = [];
-  const readRel = rel => { const p = path.join(ROOT, rel); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
   const sched = readRel('cloud/server/hive/scheduler.rs');
   if (!/fn pause_orphaned_worker[\s\S]{0,2000}notify_parent_subagent_paused/.test(sched)) errs.push('[hive.say-it-once] scheduler.rs: pause_orphaned_worker must notify_parent_subagent_paused');
   if (!/escalate_stranded_idle_subagent/.test(sched)) errs.push('[hive.say-it-once] scheduler.rs: stranded idle subagent nudge cap must call escalate_stranded_idle_subagent');
@@ -408,8 +410,34 @@ function checkSayItOnceInvariants() {
   return errs;
 }
 
+function checkEvalSuiteInvariants() {
+  const raw = readRel('.hive/evals/harness_eval_suite.json');
+  if (!raw) return ['[hive.eval-suite] missing .hive/evals/harness_eval_suite.json'];
+  const errs = /[A-Za-z0-9._%+-]+@(?:gmail|icloud|me|outlook|hotmail)\.(?:com|me)\b|\/Users\/(?!you\b|me\b|example\b|owner\b)[A-Za-z0-9._-]+/i.test(raw) ? ['[hive.eval-suite] personal detail detected'] : [];
+  let cases; try { cases = JSON.parse(raw).cases; } catch (e) { return [`[hive.eval-suite] invalid JSON: ${e.message}`]; }
+  if (!Array.isArray(cases) || cases.length < 15) errs.push(`[hive.eval-suite] expected >= 15 cases`);
+  for (const [i, c] of (cases || []).entries()) if (!c?.case_id || !['hive', 'demo-app'].includes(c.project) || !c.expected_harness_behavior || !c.deterministic_check || !(Number(c.token_budget_ceiling) > 0)) errs.push(`[hive.eval-suite] invalid case at ${i}`);
+  return errs;
+}
+
+function checkVisualClutterInvariants() {
+  return [
+    [['product-design/web/calm-rail-v5-right-panel.js', 'product-design/web/calm-rail-v5.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot [R690]'],
+    [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-reply-form/, 'forbidden Reply to subagent composer [R686]'],
+    [['product-design/web/calm-rail-v5-timeline.js', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button [R689]'],
+  ].flatMap(([rels, rx, msg]) => rels.filter(r => rx.test(readRel(r))).map(r => `[hive.visual-clutter] ${r}: ${msg}`));
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  for (const [flag, fn, lbl] of [['--check-eval-suite', checkEvalSuiteInvariants, 'Harness eval suite'], ['--check-visual-clutter', checkVisualClutterInvariants, 'Visual clutter static']]) {
+    if (args.includes(flag)) {
+      const errs = fn();
+      if (errs.length) { console.error(`FAIL (${errs.length}):\n  - ${errs.join('\n  - ')}`); process.exit(1); }
+      console.log(`PASS: ${lbl} invariants verified.`);
+      return;
+    }
+  }
   if (args.includes('--check-say-it-once')) {
     const errs = checkSayItOnceInvariants();
     if (errs.length) {

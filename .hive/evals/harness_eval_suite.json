@@ -1,0 +1,168 @@
+{
+  "version": 1,
+  "description": "Private-origin sanitized regression suite for Hive harness, hook, UI-clutter, and closed-loop reliability invariants.",
+  "cases": [
+    {
+      "case_id": "HIVE-REG-01",
+      "project": "hive",
+      "failure_class": "ui_clutter_layout_gaps",
+      "input_scenario": "Sidebar project rows show decorative status dots, multi-row action clusters, and cluttered headers.",
+      "expected_harness_behavior": "Eliminate sidebar status dots, row action clutter, and multi-row card headers across Mac and Web.",
+      "deterministic_check": "DOM and static checks assert single-row headers, <=1 secondary metadata item, and zero .v5-proj-dot sidebar dots.",
+      "token_budget_ceiling": 1500
+    },
+    {
+      "case_id": "HIVE-REG-02",
+      "project": "hive",
+      "failure_class": "browser_tabs_extension",
+      "input_scenario": "Agents opened verification tabs in the browser again and left them open after finishing the task.",
+      "expected_harness_behavior": "Close agent-opened browser tabs automatically after browser verification completes unless keep_open=true.",
+      "deterministic_check": "Verify browser tab delta == 0 after verification task finishes unless keep_open=true.",
+      "token_budget_ceiling": 1200
+    },
+    {
+      "case_id": "HIVE-REG-03",
+      "project": "hive",
+      "failure_class": "subagent_tracking_parity",
+      "input_scenario": "Clicking subagent history did not jump to the latest entry and spawned workers were not tracked 1:1 with checklist tasks.",
+      "expected_harness_behavior": "Register 1:1 subagent task entries and never silently drop or stall without reporting an outcome.",
+      "deterministic_check": "Check tasks(mode='worker'/'direct') and log(who='subagent') parity == 100% via verify-rules --check-subagent-parity.",
+      "token_budget_ceiling": 1400
+    },
+    {
+      "case_id": "HIVE-REG-04",
+      "project": "hive",
+      "failure_class": "updater_reinstall_restart",
+      "input_scenario": "AppUpdater reverted from 'Restart to Update' back to 'Install to Update' seconds after installing an update.",
+      "expected_harness_behavior": "AppUpdater state must remain monotonic after staging an update and never revert to Install to Update.",
+      "deterministic_check": "Run automation/desktop/updater.test.sh and assert state transition monotonicity.",
+      "token_budget_ceiling": 1400
+    },
+    {
+      "case_id": "HIVE-REG-05",
+      "project": "hive",
+      "failure_class": "logs_latency_spam",
+      "input_scenario": "External harness agents echoed long outcomes into owner-facing chat/Logs alongside internal gate diagnostics.",
+      "expected_harness_behavior": "Suppress internal orchestrator/gate noise from owner-facing Logs and keep visible chat replies to short pointers.",
+      "deterministic_check": "Run automation/desktop/chat_static.test.sh and assert zero internal log leakage.",
+      "token_budget_ceiling": 1200
+    },
+    {
+      "case_id": "HIVE-REG-06",
+      "project": "hive",
+      "failure_class": "context_bloat_rules",
+      "input_scenario": "After compaction or on unchanged follow-up turns, hooks re-injected full task lists, static boilerplate, and unrelated rules.",
+      "expected_harness_behavior": "Avoid re-injecting unchanged open task lists, repeated boilerplate, or unrelated rules on PreInvocation and post-compaction.",
+      "deterministic_check": "Assert PreInvocation hook output <= 350 tokens on unchanged turn and 0 tokens when clean.",
+      "token_budget_ceiling": 900
+    },
+    {
+      "case_id": "HIVE-REG-07",
+      "project": "hive",
+      "failure_class": "task_tracking_drops",
+      "input_scenario": "Agent checked task status and began work without calling add_tasks to record the owner's latest request.",
+      "expected_harness_behavior": "Record every substantive owner prompt (including investigations) 1:1 via add_tasks before mutating or spawning subagents.",
+      "deterministic_check": "PreToolUse gate blocks mutating/subagent calls when a pending owner prompt is untracked.",
+      "token_budget_ceiling": 1000
+    },
+    {
+      "case_id": "HIVE-REG-08",
+      "project": "demo-app",
+      "failure_class": "ui_clutter_layout_gaps",
+      "input_scenario": "Directory and feed cards showed excessive interior vertical voids and inconsistent row heights across viewports.",
+      "expected_harness_behavior": "Eliminate excessive interior card voids and keep row heights and column grids consistent across desktop, tablet, and mobile.",
+      "deterministic_check": "Headless DOM audit asserts zero horizontal overflow, consistent card density, and zero severe element overlaps.",
+      "token_budget_ceiling": 1500
+    },
+    {
+      "case_id": "HIVE-REG-09",
+      "project": "demo-app",
+      "failure_class": "data_sync_recommender",
+      "input_scenario": "Scheduled directory and newsletter sync pipelines dropped optional metadata fields instead of preserving existing records.",
+      "expected_harness_behavior": "Ensure background sync jobs normalize missing fields gracefully and preserve populated metadata without regressions.",
+      "deterministic_check": "Run sync pipeline unit tests and assert non-null populated record metadata counts.",
+      "token_budget_ceiling": 1400
+    },
+    {
+      "case_id": "HIVE-REG-10",
+      "project": "hive",
+      "failure_class": "iphone_phone_automation",
+      "input_scenario": "Wireless iOS developer pairing broke after app reinstalls, forcing manual USB prompts.",
+      "expected_harness_behavior": "Keep wireless iPhone developer pairing and MDM tunnel alive across reinstalls without USB-only fallback regressions.",
+      "deterministic_check": "Assert wireless OTA developer pairing tests pass in automation/phone/ios/launcher.rs.",
+      "token_budget_ceiling": 1400
+    },
+    {
+      "case_id": "HIVE-REG-11",
+      "project": "hive",
+      "failure_class": "vm_disk_cpu_infra",
+      "input_scenario": "Cloud VM hit disk pressure and CPU saturation during parallel Rust builds and log accumulation.",
+      "expected_harness_behavior": "Enforce cargo build concurrency limits, automatic disk/DB pruning guards, and vitals backpressure.",
+      "deterministic_check": "Assert cargo-locked concurrency limits and disk/vitals threshold guards pass server tests.",
+      "token_budget_ceiling": 1200
+    },
+    {
+      "case_id": "HIVE-REG-12",
+      "project": "demo-app",
+      "failure_class": "video_audio_media",
+      "input_scenario": "Demo video export rendered light-mode frames, muted audio tracks, or deprecated UI mode toggles.",
+      "expected_harness_behavior": "Keep rendered demo media dark-mode consistent with unmuted audio stream and exact storyboard parity.",
+      "deterministic_check": "Frame luminance check (dark-mode) plus ffprobe audio stream and loudness assertion.",
+      "token_budget_ceiling": 1400
+    },
+    {
+      "case_id": "HIVE-REG-13",
+      "project": "hive",
+      "failure_class": "video_audio_media",
+      "input_scenario": "First-play video playback in Mac and Web had no sound due to missing HTTP Range support on /api/files.",
+      "expected_harness_behavior": "Support HTTP 206 Range requests on /api/files and unmuted first-play audio across Mac and Web players.",
+      "deterministic_check": "HTTP 206 Range probe on /api/files media endpoints plus player audio track assertion.",
+      "token_budget_ceiling": 1300
+    },
+    {
+      "case_id": "HIVE-REG-14",
+      "project": "demo-app",
+      "failure_class": "ui_clutter_layout_gaps",
+      "input_scenario": "Floating modal and Right Side Panel launcher accumulated duplicate headings, row subtitles, and unnecessary reply composers.",
+      "expected_harness_behavior": "Keep New Tab launcher single-line without subtitles or duplicate headings and omit direct subagent reply composers.",
+      "deterministic_check": "Headless ui-verify.mjs asserts zero launcher subtitles, zero duplicate New Tab heading, and zero subagent reply forms.",
+      "token_budget_ceiling": 1300
+    },
+    {
+      "case_id": "HIVE-REG-15",
+      "project": "demo-app",
+      "failure_class": "data_sync_recommender",
+      "input_scenario": "Ordered-list numbering reset across rich-text sanitizer, live drawer rendering, and PDF export.",
+      "expected_harness_behavior": "Preserve ordered-list start offsets and numbering across sanitizer, preview drawer, and PDF export.",
+      "deterministic_check": "Run rich-text sanitizer and PDF export unit tests asserting preserved ordered-list numbering.",
+      "token_budget_ceiling": 1300
+    },
+    {
+      "case_id": "HIVE-REG-16",
+      "project": "hive",
+      "failure_class": "ui_clutter_layout_gaps",
+      "input_scenario": "Approval Cards and File/Diff Viewer headers showed redundant inline Edit, Expand preview, Open agent, and multi-row action clusters.",
+      "expected_harness_behavior": "Keep Approval Cards minimal and File/Diff Viewer headers single-row with overflow menu and verb-before-icon timeline steps.",
+      "deterministic_check": "ui-verify.mjs asserts compact .v5-rp-fhead-compact header, verb-before-icon steps, explicit Mark read/unread, and zero Open agent buttons.",
+      "token_budget_ceiling": 1200
+    },
+    {
+      "case_id": "HIVE-REG-17",
+      "project": "hive",
+      "failure_class": "context_bloat_rules",
+      "input_scenario": "Agent closed task as done=true while leaving deferred follow-up items only as prose inside the outcome.",
+      "expected_harness_behavior": "Never leave deferred work as prose inside done=true outcomes; register real follow-up tasks with depends_on.",
+      "deterministic_check": "Stop/end_tasks gate rejects done=true outcome containing deferred/roadmap prose without follow-up task IDs.",
+      "token_budget_ceiling": 1100
+    },
+    {
+      "case_id": "HIVE-REG-18",
+      "project": "hive",
+      "failure_class": "git_commit_deploy",
+      "input_scenario": "Agents accumulated dozens of uncommitted files across multiple slices because soft Checkpoint reminders were ignored.",
+      "expected_harness_behavior": "Enforce atomic local commits once a verified slice accumulates >=10 dirty files or >=250 lines instead of relying on soft prose.",
+      "deterministic_check": "Post-Edit / end_tasks gate enforces atomic commit or blocks starting an unrelated slice when dirty files exceed threshold.",
+      "token_budget_ceiling": 1100
+    }
+  ]
+}
