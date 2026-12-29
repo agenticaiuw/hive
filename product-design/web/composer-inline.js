@@ -125,10 +125,70 @@ export function buildComposerChips({ atts = [], fus = [], qs = [], els = [], men
   return out;
 }
 
+const SEND_NOW_IC = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
+const QUEUE_IC = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+
+export function getQueueShortcutLabel(nav = typeof navigator !== 'undefined' ? navigator : null) {
+  const plat = String(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || '');
+  return /Mac|iPhone|iPad|iPod/i.test(plat) ? '⌥↵' : 'Alt+↵';
+}
+
+export function wrapSendQueueButtonHtml(sendBtnHtml, shortcutLabel = getQueueShortcutLabel()) {
+  const menu = `<div class="v5-send-menu" role="menu" aria-label="Send options"><button type="button" class="v5-send-opt is-default" role="menuitem" data-v5-send-mode="now"><span class="v5-send-opt-lead"><span class="v5-send-opt-ic">${SEND_NOW_IC}</span><span class="v5-send-opt-lbl">Send now</span></span><kbd class="v5-send-kbd">↵</kbd></button><button type="button" class="v5-send-opt" role="menuitem" data-v5-send-mode="queue"><span class="v5-send-opt-lead"><span class="v5-send-opt-ic">${QUEUE_IC}</span><span class="v5-send-opt-lbl">Queue</span></span><kbd class="v5-send-kbd">${shortcutLabel}</kbd></button></div>`;
+  return `<div class="v5-send-wrap" data-v5-can-queue="1">${menu}${sendBtnHtml}</div>`;
+}
+
+export function decorateSessionComposerQueueHtml(html, canQueue = false, shortcutLabel = getQueueShortcutLabel()) {
+  if (!canQueue || !html || !html.includes('id="v5-session-composer"')) return html;
+  return html.replace(/<form\b[^>]*\bid="v5-session-composer"[^>]*>[\s\S]*?<\/form>/, formHtml => {
+    if (formHtml.includes('data-v5-can-queue="1"')) return formHtml;
+    const withAttr = formHtml.replace(/^<form\b/, '<form data-v5-can-queue="1"');
+    return withAttr.replace(/<button\b[^>]*\bclass="v5-send"[^>]*>[\s\S]*?<\/button>/, btnHtml => wrapSendQueueButtonHtml(btnHtml, shortcutLabel));
+  });
+}
+
+function setSubmitMode(form, queue) {
+  if (!form) return;
+  if (queue) {
+    form.setAttribute?.('data-v5-submit-mode', 'queue');
+    if (form.dataset) form.dataset.v5SubmitMode = 'queue';
+  } else {
+    form.removeAttribute?.('data-v5-submit-mode');
+    if (form.dataset) delete form.dataset.v5SubmitMode;
+  }
+}
+
+export function submitComposerForm(form, queue = false) {
+  if (!form) return false;
+  setSubmitMode(form, Boolean(queue));
+  if (typeof form.requestSubmit === 'function') form.requestSubmit();
+  else form.dispatchEvent?.(new Event('submit', { bubbles: true, cancelable: true }));
+  return true;
+}
+
+export function consumeComposerQueueMode(form) {
+  const isQueue = getAttr(form, 'v5SubmitMode', 'data-v5-submit-mode') === 'queue';
+  setSubmitMode(form, false);
+  return isQueue;
+}
+
+export function handleSendModeClick(e) {
+  const btn = e?.target?.closest?.('[data-v5-send-mode]');
+  const mode = getAttr(btn, 'v5SendMode', 'data-v5-send-mode');
+  if (!btn || (mode !== 'now' && mode !== 'queue')) return false;
+  e.preventDefault?.();
+  e.stopPropagation?.();
+  const form = btn.closest?.('form');
+  btn.blur?.();
+  if (form) submitComposerForm(form, mode === 'queue');
+  return true;
+}
+
 export function renderInlineComposerHtml({
   formId = '', formDataAttr = '', formClass = 'v5-sess-comp', formExtraAttrs = '',
   inputId = '', target = 'session', scopeKey = '', placeholder = '', sendLabel = 'Send message',
-  sendPrimary = true, sendIconHtml = '', showVoiceHint = false, draft = '', atts = [], fus = [], qs = [], els = [], mentions = [],
+  sendPrimary = true, sendIconHtml = '', showVoiceHint = false, canQueue = false, queueShortcut = '',
+  draft = '', atts = [], fus = [], qs = [], els = [], mentions = [],
   choicesChip = null, cleanLabel, esc,
 }) {
   const chipsHtml = buildComposerChips({ atts, fus, qs, els, mentions, target, cleanLabel, esc }).map(c => c.html).join(' ');
@@ -138,14 +198,16 @@ export function renderInlineComposerHtml({
   const fAttr = formId ? `id="${esc(formId)}"` : formDataAttr;
   const iAttr = inputId ? `id="${esc(inputId)}"` : '';
   const scAttr = scopeKey ? ` data-v5-scope="${esc(scopeKey)}"` : '';
+  const qAttr = canQueue ? ' data-v5-can-queue="1"' : '';
   const choiceBar = choicesChip?.label
     ? `<div class="v5-choices-bar"><span class="v5-fu-chip v5-choices-chip" data-v5-choices-chip="1"><span class="v5-chip-lbl">${esc(choicesChip.label)}</span><button type="button" class="att-x" data-v5-choices-rm="1" aria-label="Clear selected choices" title="Clear choices to ask a plain follow-up">×</button></span>${choicesChip.hint ? `<span class="v5-meta">${esc(choicesChip.hint)}</span>` : ''}</div>`
     : '';
   const attachBtn = `<label class="v5-att-btn" for="v5-file-picker" data-v5-attach="${esc(target)}" role="button" tabindex="0" aria-label="Attach pictures or files" title="Attach pictures or files">＋</label>`;
   const editor = `<div ${iAttr} class="v5-comp-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="${esc(placeholder)}" data-placeholder="${esc(placeholder)}" data-target="${esc(target)}"${scAttr} data-empty="${empty ? '1' : '0'}" enterkeyhint="send" spellcheck="true">${inner}</div>`;
   const voiceHint = showVoiceHint ? '<span class="v5-fn-hint" title="Hold fn on Mac to dictate"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg><kbd class="v5-fn-kbd">fn</kbd></span>' : '';
-  const sendBtn = `<button type="submit" class="v5-send"${sendPrimary ? ' data-primary="1"' : ''} aria-label="${esc(sendLabel)}">${sendIconHtml}</button>`;
-  return `<form ${fAttr} class="${esc(formClass)}"${formExtraAttrs}>${choiceBar}<div class="v5-comp-row">${attachBtn}${editor}${voiceHint}${sendBtn}</div></form>`;
+  const rawSendBtn = `<button type="submit" class="v5-send"${sendPrimary ? ' data-primary="1"' : ''} aria-label="${esc(sendLabel)}">${sendIconHtml}</button>`;
+  const sendBtn = canQueue ? wrapSendQueueButtonHtml(rawSendBtn, queueShortcut || getQueueShortcutLabel()) : rawSendBtn;
+  return `<form ${fAttr} class="${esc(formClass)}"${qAttr}${formExtraAttrs}>${choiceBar}<div class="v5-comp-row">${attachBtn}${editor}${voiceHint}${sendBtn}</div></form>`;
 }
 
 export function readInlineComposerText(el) {
@@ -273,6 +335,16 @@ export function syncComposerDockChips(curDock, nxtDock, patchCache = null, cache
   if (!curDock || !nxtDock) return;
   const curEd = curDock.querySelector?.('.v5-comp-editor'), nxtEd = nxtDock.querySelector?.('.v5-comp-editor');
   if (curEd && nxtEd) syncInlineEditorChips(curEd, nxtEd);
+  const curForm = curDock.querySelector?.('form'), nxtForm = nxtDock.querySelector?.('form');
+  if (curForm && nxtForm && curForm.getAttribute && nxtForm.getAttribute) {
+    const nxtQ = nxtForm.getAttribute('data-v5-can-queue');
+    if (curForm.getAttribute('data-v5-can-queue') !== nxtQ) {
+      if (nxtQ != null) curForm.setAttribute?.('data-v5-can-queue', nxtQ);
+      else curForm.removeAttribute?.('data-v5-can-queue');
+      const curSend = curForm.querySelector?.('.v5-send-wrap, .v5-send'), nxtSend = nxtForm.querySelector?.('.v5-send-wrap, .v5-send');
+      if (curSend && nxtSend && curSend.replaceWith && nxtSend.cloneNode) curSend.replaceWith(nxtSend.cloneNode(true));
+    }
+  }
   if (patchCache && cacheKey) patchCache.set(cacheKey, isOuter ? nxtDock.outerHTML : nxtDock.innerHTML);
 }
 
@@ -318,10 +390,16 @@ export function handleInlineComposerKeydown(e, { onRemoveChip, onRestoreMeta } =
   const keyLow = String(e.key || '').toLowerCase(), mod = Boolean(e.metaKey || e.ctrlKey) && !e.altKey;
   const historyDir = (mod && keyLow === 'z') ? (e.shiftKey ? 'redo' : 'undo') : (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLow === 'y' ? 'redo' : '');
   if (historyDir) { const handled = runEditorHistoryStep(ed, historyDir, { onRestoreMeta }); if (handled) e.preventDefault?.(); return handled; }
-  if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
-    e.preventDefault?.();
+  if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
     const form = ed.closest?.('form');
-    if (form) (typeof form.requestSubmit === 'function' ? form.requestSubmit() : form.dispatchEvent?.(new Event('submit', { bubbles: true, cancelable: true })));
+    if (e.altKey) {
+      if (getAttr(form, 'v5CanQueue', 'data-v5-can-queue') !== '1') return false;
+      e.preventDefault?.();
+      submitComposerForm(form, true);
+      return true;
+    }
+    e.preventDefault?.();
+    submitComposerForm(form, false);
     return true;
   }
   if (e.key === 'Backspace' || e.key === 'Delete') {

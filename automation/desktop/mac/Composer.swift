@@ -1365,16 +1365,9 @@ struct Composer: View {
                     Spacer(minLength: 4)
                     if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).fixedSize().layoutPriority(1).transition(.opacity) }
                     else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)).lineLimit(1) }.foregroundStyle(Ink.faint).layoutPriority(0).help("Saved locally — safe across app restarts and updates") }
-                    if canQueueMessage {
-                        Button { _ = send(queue: true) } label: {
-                            HStack(spacing: 4) { Text("Queue").font(inter(12, .medium)); Text("⌥↵").font(mono(9.5)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.vertical, 1).background(Ink.hover, in: RoundedRectangle(cornerRadius: 4)) }
-                                .foregroundStyle(blank ? Ink.faint : Ink.text).padding(.horizontal, 10).frame(height: 30).background(Ink.hover.opacity(0.6), in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-                        }.buttonStyle(HandPlain()).handCursor().fixedSize().layoutPriority(1.5).disabled(blank).help("Queue for after this turn finishes (⌥↵)")
-                    }
-                    Button { _ = send() } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
-                    }.buttonStyle(HandPlain()).fixedSize().layoutPriority(2).disabled(blank).help(canQueueMessage ? "Send now (steers active run)" : "Send")
-                }
+                    ComposerSendQueueButton(blank: blank, canQueue: canQueueMessage, onSendNow: { _ = send() }, onQueue: { _ = send(queue: true) })
+                        .fixedSize().layoutPriority(2)
+                }.zIndex(20)
             }
             .padding(.leading, docked ? 18 : 16).padding(.trailing, docked ? 16 : 9).padding(.top, docked ? 10 : 13).padding(.bottom, docked ? 12 : 9)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: docked ? 0 : 22))

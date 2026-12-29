@@ -18,6 +18,10 @@ import {
   handleInlineComposerKeydown,
   syncComposerDockChips,
   clearLiveComposer,
+  getQueueShortcutLabel,
+  decorateSessionComposerQueueHtml,
+  handleSendModeClick,
+  consumeComposerQueueMode,
 } from './composer-inline.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -373,10 +377,13 @@ test('Send button uses vivid Hive cobalt blue on Web and cobalt-tinted resting s
   assert.match(v5Css, /\.v5-send:hover\s*\{[^}]*background:var\(--honey-hover\)/);
   assert.match(v5Css, /\.v5-send:active\s*\{/);
 
-  for (const macPath of ['automation/desktop/mac/Composer.swift', 'automation/desktop/mac/CalmRailPages.swift']) {
+  for (const macPath of ['automation/desktop/mac/ComposerSendQueueButton.swift', 'automation/desktop/mac/CalmRailPages.swift']) {
     const src = readRepo(macPath);
     assert.ok(src.includes('Ink.honey.opacity(0.28)'), `${macPath} must give blank send button a clear cobalt-tinted circle`);
     assert.ok(src.includes('foregroundStyle(blank ? Ink.honey : Ink.onHoney)'), `${macPath} must use Ink.honey arrow when blank and Ink.onHoney when ready`);
+  }
+  for (const macPath of ['automation/desktop/mac/Composer.swift', 'automation/desktop/mac/CalmRailPages.swift']) {
+    const src = readRepo(macPath);
     assert.ok(!src.includes('if overrideText == nil { editorRef.view?.clearLiveText() }'), `${macPath} must clear live editor unconditionally on send`);
     assert.ok(src.includes('pendingAttachments.removeAll()'), `${macPath} must clear pendingAttachments on send`);
   }
@@ -631,4 +638,129 @@ test('Visual Polish Fixes: legacy shell & ?legacy=1 purged, no Audit codebase bu
   assert.match(v5Css, /\.v5-tl-run-lbl\s*\{[^}]*max-width:150px;[^}]*overflow:hidden;[^}]*text-overflow:ellipsis/);
   const mob640 = v5Css.slice(v5Css.indexOf('@media (max-width:640px)'));
   assert.match(mob640, /\.v5-tl-run-lbl\s*\{\s*max-width:92px;\s*\}/);
+});
+
+test('Antigravity hover selector with shortcut hints for Send now vs Queue (Web + Mac)', async () => {
+  assert.equal(getQueueShortcutLabel({ platform: 'MacIntel' }), '⌥↵');
+  assert.equal(getQueueShortcutLabel({ platform: 'Win32' }), 'Alt+↵');
+  assert.equal(getQueueShortcutLabel({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' }), 'Alt+↵');
+
+  const baseHtml = renderInlineComposerHtml({
+    formId: 'v5-session-composer', inputId: 'v5-session-inp', target: 'session',
+    placeholder: 'Message this agent…', draft: '', atts: [], fus: [], qs: [], els: [], cleanLabel: s => s, esc,
+  });
+  assert.ok(!baseHtml.includes('v5-send-menu') && !baseHtml.includes('data-v5-can-queue="1"'));
+
+  const directQueueHtml = renderInlineComposerHtml({
+    formId: 'v5-session-composer', inputId: 'v5-session-inp', target: 'session',
+    placeholder: 'Message this agent…', canQueue: true, queueShortcut: '⌥↵',
+    draft: '', atts: [], fus: [], qs: [], els: [], cleanLabel: s => s, esc,
+  });
+  assert.ok(directQueueHtml.includes('data-v5-can-queue="1"') && directQueueHtml.includes('v5-send-wrap') && directQueueHtml.includes('v5-send-menu'));
+  assert.ok(directQueueHtml.includes('data-v5-send-mode="now"') && directQueueHtml.includes('>Send now<') && directQueueHtml.includes('>↵<'));
+  assert.ok(directQueueHtml.includes('data-v5-send-mode="queue"') && directQueueHtml.includes('>Queue<') && directQueueHtml.includes('>⌥↵<'));
+
+  const decorated = decorateSessionComposerQueueHtml(baseHtml, true, '⌥↵');
+  assert.ok(decorated.includes('data-v5-can-queue="1"') && decorated.includes('data-v5-send-mode="queue"') && decorated.includes('>⌥↵<'));
+  assert.equal(decorateSessionComposerQueueHtml(decorated, true, '⌥↵'), decorated, 'decorateSessionComposerQueueHtml must be idempotent');
+
+  // Alt+Enter queues only when data-v5-can-queue="1"; plain Enter sends now
+  const submits = [];
+  const mkForm = canQueue => {
+    const f = {
+      dataset: canQueue ? { v5CanQueue: '1' } : {},
+      getAttribute: k => (k === 'data-v5-can-queue' ? (f.dataset.v5CanQueue ?? null) : (k === 'data-v5-submit-mode' ? (f.dataset.v5SubmitMode ?? null) : null)),
+      setAttribute: (k, v) => { if (k === 'data-v5-submit-mode') f.dataset.v5SubmitMode = v; },
+      removeAttribute: k => { if (k === 'data-v5-submit-mode') delete f.dataset.v5SubmitMode; },
+      requestSubmit() { submits.push({ queue: consumeComposerQueueMode(f) }); },
+    };
+    return f;
+  };
+  const qForm = mkForm(true), idleForm = mkForm(false);
+  const mkEd = form => ({ classList: { contains: c => c === 'v5-comp-editor' }, closest: s => (s === 'form' ? form : null) });
+  assert.equal(handleInlineComposerKeydown({ key: 'Enter', altKey: true, target: mkEd(idleForm), preventDefault() {} }), false);
+  assert.equal(submits.length, 0);
+  assert.equal(handleInlineComposerKeydown({ key: 'Enter', altKey: true, target: mkEd(qForm), preventDefault() {} }), true);
+  assert.equal(handleInlineComposerKeydown({ key: 'Enter', altKey: false, target: mkEd(qForm), preventDefault() {} }), true);
+  assert.deepEqual(submits, [{ queue: true }, { queue: false }]);
+
+  // Clicking Send now / Queue menu rows triggers submit with matching mode
+  let blurred = false;
+  const clickMode = mode => handleSendModeClick({
+    preventDefault() {}, stopPropagation() {},
+    target: { closest: sel => (sel === '[data-v5-send-mode]' ? { dataset: { v5SendMode: mode }, closest: s => (s === 'form' ? qForm : null), blur() { blurred = true; } } : null) },
+  });
+  assert.equal(clickMode('queue'), true);
+  assert.equal(blurred, true);
+  assert.equal(clickMode('now'), true);
+  assert.deepEqual(submits.slice(2), [{ queue: true }, { queue: false }]);
+
+  // Controller end-to-end: working agent renders hover selector and posts queue:true on Queue mode
+  let htmlNow = '';
+  const rootListeners = new Map();
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const now = 1_767_500_000_000;
+    const tasks = [{ id: 901, agent_id: 90, project: 'hive', title: 'Working task', status: 'working', mode: 'direct', agent_role: 'worker', updated: now - 50 }];
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const st = { now, projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 90, lead_task_id: 901 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+    const sentBodies = [];
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body) => {
+        if (url.endsWith('/message')) { sentBodies.push(body); return { ok: true, queued: Boolean(body?.queue) }; }
+        return { ok: true, log: [], subagents: [], prompts: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('hive');
+    assert.ok(htmlNow.includes('data-v5-can-queue="1"') && htmlNow.includes('data-v5-send-mode="queue"') && htmlNow.includes('data-v5-send-mode="now"'));
+
+    const submitWith = async (text, queue) => {
+      const ed = { isContentEditable: true, getAttribute: k => (k === 'contenteditable' ? 'true' : null), setAttribute() {}, innerHTML: text, childNodes: [{ nodeType: 3, nodeValue: text }], querySelectorAll: () => [] };
+      const form = {
+        id: 'v5-session-composer',
+        dataset: queue ? { v5SubmitMode: 'queue' } : {},
+        getAttribute: k => (k === 'data-v5-submit-mode' ? (form.dataset.v5SubmitMode ?? null) : null),
+        setAttribute: (k, v) => { if (k === 'data-v5-submit-mode') form.dataset.v5SubmitMode = v; },
+        removeAttribute: k => { if (k === 'data-v5-submit-mode') delete form.dataset.v5SubmitMode; },
+        querySelector: s => (s === '.v5-comp-editor' ? ed : null),
+        querySelectorAll: s => (s === '.v5-comp-editor' ? [ed] : []),
+      };
+      for (const fn of rootListeners.get('submit') || []) await fn({ preventDefault() {}, target: form });
+    };
+    await submitWith('Run after turn', true);
+    await submitWith('Steer right now', false);
+    assert.equal(sentBodies[0]?.queue, true);
+    assert.equal(sentBodies[0]?.text, 'Run after turn');
+    assert.equal(sentBodies[1]?.queue, undefined);
+    assert.equal(sentBodies[1]?.text, 'Steer right now');
+
+    // Idle agent omits hover queue menu
+    tasks[0].status = 'done';
+    ctl.render(true);
+    assert.ok(!htmlNow.includes('v5-send-menu') && !htmlNow.includes('data-v5-can-queue="1"'));
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+
+  // CSS hover bridge + touch-mobile hiding + Mac SwiftUI hover selector verification
+  const v5Css = readRepo('product-design/web/calm-rail-v5.css');
+  assert.match(v5Css, /\.v5-send-menu::after\s*\{[^}]*top:100%/);
+  assert.match(v5Css, /\.v5-send-wrap\[data-v5-can-queue="1"\]:hover \.v5-send-menu/);
+  assert.match(v5Css, /@media \(hover:none\), \(pointer:coarse\)\s*\{\s*\.v5-send-menu\s*\{\s*display:none !important;\s*\}\s*\}/);
+
+  const macBtn = readRepo('automation/desktop/mac/ComposerSendQueueButton.swift');
+  const macComp = readRepo('automation/desktop/mac/Composer.swift');
+  assert.ok(macBtn.includes('"Send now"') && macBtn.includes('"Queue"') && macBtn.includes('"↵"') && macBtn.includes('"⌥↵"') && macBtn.includes('.onHover') && macBtn.includes('closeGraceSeconds'));
+  assert.ok(macComp.includes('ComposerSendQueueButton(') && !macComp.includes('Text("Queue")') && macComp.includes('queueSubmit: canQueueMessage ?'));
 });

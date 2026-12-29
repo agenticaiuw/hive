@@ -2,7 +2,7 @@
 import { isNeedsError, isPanelTaskUnread, reconcileLogDelivery, MAX_ATTACHMENT } from './chat.js';
 import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, matchSubagentRef, stableSessionTitle, canonicalProjectSlug, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, deriveCanonicalWaiting, groupProjectTasks, deriveViews, isBg, isSub, isSubError, isSubWorking, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, isSubagentBackedWorking, activeBackingSubagent, parseSubagentTargetTaskIds, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, loadSavedTaskFilter, saveTaskFilter, createUnreadReviewSession, renderUnreadStepperHtml, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, resolveAgentNavTarget, firstUnreadTaskId, TASK_FILTER_IDS, fileTypeIconSvg } from './calm-rail-v5-model.js';
 import { renderRightPanelHtml, createRightPanelController, formatPickedElementPrompt, buildProjectFileTree, isNonRepoArtifactPath, extractSessionMentionedFiles, sanitizeSubagentText, sanitizeSubagentLogRows, extractLatestSubagentStep, mergeFileWithInlineDiff, getStructuredDraft, getStructuredSelectionSummary, isStructuredDetached, setStructuredDetached, structuredReviewHtml, bindStructuredReviewHandlers, renderContextMenuHtml, renderCalmRailShellHtml } from './calm-rail-v5-right-panel.js';
-import { buildComposerChips, renderInlineComposerHtml, readInlineComposerText, syncComposerDockChips, syncInlineEditorEmpty, handleInlineComposerKeydown, insertPlainTextIntoEditor, insertChipIntoEditor, removeChipNodeFromEditor, clearLiveComposer, getComposerFieldValue, isComposerEditorEl, saveEditorCaret, appendFilesToComposerList, uploadSessionFiles, revokeComposerPreviews, createMentionMenuController, readInlineFileMentions } from './composer-inline.js';
+import { buildComposerChips, renderInlineComposerHtml, readInlineComposerText, syncComposerDockChips, syncInlineEditorEmpty, handleInlineComposerKeydown, insertPlainTextIntoEditor, insertChipIntoEditor, removeChipNodeFromEditor, clearLiveComposer, getComposerFieldValue, isComposerEditorEl, saveEditorCaret, appendFilesToComposerList, uploadSessionFiles, revokeComposerPreviews, createMentionMenuController, readInlineFileMentions, decorateSessionComposerQueueHtml, handleSendModeClick, consumeComposerQueueMode } from './composer-inline.js';
 import { normalizePromptTrace, synthesizePromptTimeline, normalizeTimelineData, renderPromptTimelineHtml, extractStepFileInfo, isOptimisticPromptMatched } from './calm-rail-v5-timeline.js';
 import { renderQuickOpenHtml, isQuickOpenShortcut, splitQuickOpenQuery, fuzzyFilterFiles } from './trace-craft.js';
 export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, deriveCanonicalWaiting, groupProjectTasks, deriveViews, isSubWorking, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, taskOutcomeAt, filterVisibleSessionTasks, isTaskNotStarted, isTaskInProgress, isTaskUnreadDone, isTaskDone, isSubagentBackedWorking, activeBackingSubagent, parseSubagentTargetTaskIds, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, matchesTaskFilter, countTaskFilterBuckets, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload, createOptimisticWaitingGuard, isUnreadQueueTask, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, firstUnreadTaskId, renderUnreadStepperHtml, fileTypeIconSvg } from './calm-rail-v5-model.js';
@@ -706,7 +706,7 @@ export function createCalmRailV5Controller(deps) {
       render(true);
     });
     root.addEventListener('click', async e => {
-      if (await rightPanel.handleClick(e)) return;
+      if (await rightPanel.handleClick(e) || handleSendModeClick(e)) return;
       const curTid = activeTaskId();
       const opt = e.target.closest('#inline-decision [data-option]');
       if (opt && curTid) {
@@ -988,7 +988,7 @@ export function createCalmRailV5Controller(deps) {
           } catch (err) { if (payload && isTransientOutboxError(err)) outboxCtl.enqueuePrompt({ id: cid, client_msg_id: cid, scopeKey: optScope, target: 'lead', projectSlug: projSlug, endpoint: '/api/sessions', payload, text: fullVal, at: Date.now() }, optId); else { dropOptimistic(optScope, optId, false); sessDrafts.set(lk, val); sessFiles.set(lk, batch); sessMentions.set(lk, mPaths); invalidateComposerCache(); ui.toast = { title: 'Could not upload photo', detail: err.message }; } }
         }
         else if (fid === 'v5-session-composer') {
-          const a = findAgent(); if (!a) return;
+          const a = findAgent(), queueMode = consumeComposerQueueMode(e.target); if (!a) return;
           const dk = composerDraftKey(a);
           const batch = [...(sessFiles.get(dk) || [])], fus = [...(sessFollowUps.get(dk) || [])], qs = [...(sessQuotes.get(dk) || [])], els = [...(sessElements.get(dk) || [])], mPaths = collectMentions(e.target, dk), fullVal = prependMentions(val, mPaths);
           const curTid = activeTaskId();
@@ -1032,21 +1032,21 @@ export function createCalmRailV5Controller(deps) {
           const effFus = [...fus];
           if (curTaskObj && curTaskObj.assignee !== 'owner' && !effFus.some(x => +x.id === +curTaskObj.id)) effFus.unshift({ id: +curTaskObj.id, title: cleanLabel(curTaskObj.title || curTaskObj.session_title || 'Untitled task') });
           const cid = makeClientMsgId(), optScope = filterScopeKey(), qPrefix = qs.map(q => String(q).split('\n').map(l => l ? `> ${l}` : '>').join('\n')).join('\n\n'), elPrefix = els.map(formatPickedElementPrompt).join('\n');
-          const optId = pushOptimistic(optScope, [qPrefix, elPrefix, fullVal].filter(Boolean).join('\n\n'), batch, cid, effFus[0]);
+          const optId = queueMode ? '' : pushOptimistic(optScope, [qPrefix, elPrefix, fullVal].filter(Boolean).join('\n\n'), batch, cid, effFus[0]);
           clearLiveComposer(e.target, activePicker(), { atts: batch, fus, qs, els });
           sessDrafts.set(dk, ''); sessFiles.set(dk, []); sessFollowUps.set(dk, []); sessQuotes.set(dk, []); sessElements.set(dk, []); sessMentions.set(dk, []);
           invalidateComposerCache();
           const hasOpenClarifyCard = t => Boolean(t?.clarify && ((t.clarify.options?.length > 0) || (t.clarify.fields?.length > 0) || t.clarify.non_blocking));
           const targetId = curTid || a.rep.id;
           const clearIds = [...new Set([targetId, ...effFus.map(x => Number(x.id)).filter(n => n > 0)])].filter(id => !hasOpenClarifyCard(lookupTask(id)));
-          const wg = clearIds.length ? deps.markWaitingCleared?.({ taskIds: clearIds }) : 0;
+          const wg = !queueMode && clearIds.length ? deps.markWaitingCleared?.({ taskIds: clearIds }) : 0;
           render(true); scrollTimelineToLatest(true);
           let payload = null;
           try {
             const attText = batch.length ? await resolveBatchAttachments(batch) : '', fuPrefix = !fullVal.includes('Follow up on ') ? effFus.map(x => `> Follow up on “${x.title}”`).join('\n') : '';
             const body = [fuPrefix, qPrefix, elPrefix, fullVal, attText].filter(Boolean).join('\n\n');
-            payload = { text: body, client_msg_id: cid, ...(effFus[0]?.id ? { follows_up_task_id: effFus[0].id } : {}) };
-            try { await deps.api(`/api/tasks/${targetId}/message`, payload, 'POST', { idempotent: true }); } catch (sendErr) { if (wg) deps.rollbackWaitingCleared?.(wg); throw sendErr; }
+            payload = { text: body, client_msg_id: cid, ...(effFus[0]?.id ? { follows_up_task_id: effFus[0].id } : {}), ...(queueMode ? { queue: true } : {}) };
+            try { const r = await deps.api(`/api/tasks/${targetId}/message`, payload, 'POST', { idempotent: true }); if (r?.queued) ui.toast = { title: 'Queued for next turn', detail: 'Will deliver after the current turn finishes.' }; } catch (sendErr) { if (wg) deps.rollbackWaitingCleared?.(wg); throw sendErr; }
             await deps.tick?.(); loadSessionData(a.key, a.rep.id, true);
             loadPromptTimeline(optScope, { slug: ui.projectSlug || a.projectSlug, repId: a.rep.id, force: true });
           } catch (err) { if (payload && isTransientOutboxError(err)) outboxCtl.enqueuePrompt({ id: cid, client_msg_id: cid, scopeKey: optScope, target: 'session', projectSlug: ui.projectSlug || a.projectSlug || '', repId: a.rep.id, endpoint: `/api/tasks/${targetId}/message`, payload, text: [qPrefix, elPrefix, fullVal].filter(Boolean).join('\n\n'), fu: effFus[0] ? { id: effFus[0].id, title: effFus[0].title } : null, at: Date.now() }, optId); else { dropOptimistic(optScope, optId, false); sessDrafts.set(dk, val); sessFiles.set(dk, batch); sessFollowUps.set(dk, fus); sessQuotes.set(dk, qs); sessElements.set(dk, els); sessMentions.set(dk, mPaths); invalidateComposerCache(); ui.toast = { title: 'Could not send message', detail: err.message }; } }
@@ -1200,6 +1200,7 @@ export function createCalmRailV5Controller(deps) {
       leadAttachments: sessFiles.get(`__lead__:${ui.projectSlug || ''}`) || [], leadMentions: sessMentions.get(`__lead__:${ui.projectSlug || ''}`) || [], leadDraft: sessDrafts.get(`__lead__:${ui.projectSlug || ''}`) || '', quickOpenHtml, esc: deps.esc,
     });
     if (isTouchMobileDevice()) nextHtml = nextHtml.replace(/enterkeyhint="send"/g, 'enterkeyhint="enter"');
+    nextHtml = decorateSessionComposerQueueHtml(nextHtml, Boolean(!taskChoicesChip && (activeA?.working > 0 || activeA?.rep?.status === 'working' || (detailTid > 0 && (st.tasks || []).find(x => +x.id === detailTid)?.status === 'working'))));
     nextHtml = outboxCtl.decorate(nextHtml, tlScopeKey, deps.esc);
     if (ui.route === 'agent' && !ui.overlayTaskId && effectiveTaskFilter(ui.agentTaskFilter) === 'done' && isNamedProject(activeA?.projectSlug || ui.projectSlug)) {
       const slug = activeA?.projectSlug || ui.projectSlug, doneCnt = (activeA?.tasks || []).filter(t => t && t.assignee !== 'owner' && isTaskDone(t)).length;
