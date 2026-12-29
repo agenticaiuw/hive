@@ -284,7 +284,7 @@ EOF
 }
 
 build_launcher() {
-  products=$out/derived/Build/Products/Debug-iphoneos; bin=$out/HiveLauncher; mkdir -p "$out"
+  products=${HIVE_IOS_DERIVED_DATA:-$out/derived}/Build/Products/Debug-iphoneos; bin=$out/HiveLauncher; mkdir -p "$out"
   xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=18.0 -fobjc-arc -fmodules -F "$products" -framework HiveApp -framework UIKit -framework Foundation -framework CoreFoundation -framework NetworkExtension -framework Security -framework SystemConfiguration -lresolv -lc++ -Wl,-rpath,@executable_path/Frameworks -Wl,-rpath,/System/Developer/Library/Frameworks -Wl,-rpath,/System/Developer/Library/PrivateFrameworks -Wl,-rpath,/System/Developer/usr/lib -Wl,-rpath,/Developer/Library/Frameworks -Wl,-rpath,/Developer/Library/PrivateFrameworks -Wl,-rpath,/Developer/usr/lib automation/phone/ios/Main.m "$archive" -o "$bin"
   otool -L "$bin" "$products/HiveApp.framework/HiveApp" | grep -q XCTest && { echo "Launcher links XCTest" >&2; exit 1; } || true
 }
