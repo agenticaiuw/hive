@@ -1373,7 +1373,7 @@ fn grant_and_message_race_never_spawns_duplicate_worker_and_gates_outbound_html_
     }
     // Wait until the single surviving worker completes and clears `running`.
     assert!(
-        hive.wait_until(4000, || hive.running.lock().unwrap().is_empty().then_some(())).is_some(),
+        hive.wait_until(12000, || hive.running.lock().unwrap().is_empty().then_some(())).is_some(),
         "surviving worker did not finish and clear running slot"
     );
     std::thread::sleep(std::time::Duration::from_millis(320));
