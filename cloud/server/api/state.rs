@@ -1222,6 +1222,13 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
         if ids.is_empty() { return Res::err(400, "Give at least one task with a title."); }
         let (mut resp, hints) = (json!({"id": ids[0], "ids": ids, "tasks": created}), ops::suggest_matching_addons(hive, &texts));
         if !hints.is_empty() { resp["marketplace_hint"] = json!(hints.join("\n")); }
+        let (proj, folder) = hive.task_project_and_folder(ids[0]);
+        let bc = hive.matching_bug_classes_for_project(&proj, &folder, &texts, 5);
+        if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
+        let (imm_metas, _) = crate::db::immune::matching_immune_context(hive, &proj, &folder, &[], &texts, "external", ids[0], 3);
+        if !imm_metas.is_empty() { resp["immune_meta_classes"] = json!(imm_metas); }
+        let pairs: Vec<(String, String)> = items.iter().filter_map(|it| { let t = s(&it["title"]); (!t.trim().is_empty()).then(|| (t, s(&it["quote"]))) }).collect();
+        hive.attach_generalization_context(&proj, &folder, &pairs, &mut resp);
         Res::json(&resp)
     } else {
         if let Err(e) = check_owner_punt(b, &s(&b["title"]), &s(&b["quote"])) { return Res::err(400, &e); }
@@ -1230,6 +1237,12 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
             ops::sync_external_folder(hive, id, req_id);
             let (mut resp, hints) = (json!({"id": id}), ops::suggest_matching_addons(hive, &texts));
             if !hints.is_empty() { resp["marketplace_hint"] = json!(hints.join("\n")); }
+            let (proj, folder) = hive.task_project_and_folder(id);
+            let bc = hive.matching_bug_classes_for_project(&proj, &folder, &texts, 5);
+            if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
+            let (imm_metas, _) = crate::db::immune::matching_immune_context(hive, &proj, &folder, &[], &texts, "external", id, 3);
+            if !imm_metas.is_empty() { resp["immune_meta_classes"] = json!(imm_metas); }
+            hive.attach_generalization_context(&proj, &folder, &[(s(&b["title"]), s(&b["quote"]))], &mut resp);
             resp
         }), 400)
     }
@@ -1273,10 +1286,15 @@ pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {
         if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
     }
     match crate::db::catchup_view::start_tasks_batch(hive, &json!({"task": tid, "estimated_mins": b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080)})) {
-        Ok(v) => {
+        Ok(mut v) => {
+            hive.attach_bug_classes_to_start_tasks(0, tid, &mut v);
             let item = &v["started"][0];
             hive.log(0, tid, 0, "tool-item", &json!({"tool": "start_tasks", "status": "completed", "arguments": {"task": tid, "estimated_mins": item["estimated_mins"]}}).to_string());
-            Res::json(&json!({"ok": true, "task": tid, "started_at": item["started_at"], "estimated_mins": item["estimated_mins"], "elapsed_mins": item["elapsed_mins"]}))
+            let mut resp = json!({"ok": true, "task": tid, "started_at": item["started_at"], "estimated_mins": item["estimated_mins"], "elapsed_mins": item["elapsed_mins"]});
+            for k in ["bug_classes", "immune_meta_classes", "immune_guards", "project_lineage", "generalization_protocol", "file_rationale"] {
+                if !v[k].is_null() { resp[k] = v[k].clone(); }
+            }
+            Res::json(&resp)
         }
         Err(e) => Res::err(if e.starts_with("No such task") { 404 } else { 400 }, &e),
     }

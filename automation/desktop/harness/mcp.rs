@@ -44,7 +44,7 @@ pub fn rules(rows: &Value) -> String {
     hive_protocol::rules::format_rules_organized(rows.as_array().map(Vec::as_slice).unwrap_or(&[]))
 }
 
-fn tools() -> Vec<Value> {
+pub(super) fn tools() -> Vec<Value> {
     let panel_meta = json!({
         "ui": { "resourceUri": MCP_TASKS_URI, "visibility": ["app"] },
         "com.google.antigravity/ui": { "entrypoints": [{ "type": "aux_pane", "title": "Hive Tasks" }] }
@@ -53,7 +53,7 @@ fn tools() -> Vec<Value> {
     let mut rule = preference.clone();
     rule["session"] = s("Conversation id"); rule["folder"] = s("Optional workspace folder"); rule["replaces"] = n("Rule id to update"); rule["check_cmd"] = s("Optional check returning 0 when satisfied");
     let clarify_fields = json!({"type":"array","description":"Optional structured multi-field review inputs — RECOMMENDED whenever asking 2+ decisions/parameters so the owner gets pre-filled interactive controls + 1-click Approve defaults instead of a bullet list: [{id, label, kind:'choice'|'text'|'toggle'|'confirm', options?:[{label, detail?, recommended?}], default?, placeholder?, hint?, required?}]","items":{"type":"object","properties":{"id":s("Slug identifier (e.g. org_id, stage)"),"label":s("Short clear question/field label"),"kind":s("choice | text | toggle | confirm"),"options":{"type":"array","items":{"type":"object","properties":{"label":s("Option label"),"detail":s("Optional detail"),"recommended":{"type":"boolean"}},"required":["label"]}},"default":s("Recommended pre-filled value"),"placeholder":s("Optional placeholder"),"hint":s("Optional short note"),"required":{"type":"boolean"}},"required":["id","label","kind"]}});
-    vec![
+    let mut out = vec![
         tool("device", "Control the owner's live connected devices & apps directly from this session — browser tabs/pages (browser_tabs, browser_open, browser_read, browser_screenshot, browser_click, browser_type, browser_js, browser_devices), desktop apps & Calendar/Reminders (mac_input/windows_input action='list_apps'|'open'|'read'|'press'|'set_value'|'click'|'scroll'|'type'|'key' with any app discovered via list_apps, mac_screenshot, mac_apple, mac_shell, mac_take_over), phone (phone_*), and blind vault type_password. Call action='list' first to see online devices & exact tool schemas, then action='call' with tool and args. Screenshots are returned inline as images.", json!({"action":s("list|call"),"tool":s("Device tool name when action='call', e.g. browser_tabs, browser_screenshot, mac_input, mac_screenshot, mac_apple, phone_open_app"),"args":{"type":"object","description":"Tool arguments object when action='call'"},"task":{"type":"integer","description":"Optional Hive task id to attribute this device call and its browser tab/screenshot logs to"}}), &["action"]),
         tool("ask_owner", "Pause and present a grounded clarifying question with clickable `options` and/or structured `fields` to the owner when genuine high-impact ambiguity remains after checking repo/KB. Whenever asking 2+ structured decisions or parameters, prefer `fields` (pre-filled choice/text/toggle/confirm controls + 1-click Approve defaults) instead of an unstructured bullet list of questions. Never use ask_owner to hand manual web-dashboard/browser steps to the owner when `hive_hive:device` can execute them directly in Safari/Chrome, and never reference unseen drafts 'above'/'prior report' unless complete reviewable drafts are already saved in the task's `outcome` (use `end_tasks(done=false, outcome=...)` to attach full drafts inline). Clears pending prompt and lets the turn stop cleanly.", json!({"question":s("Concise clarifying question or review heading"),"grounded_in":s("Concise repo/KB facts already checked"),"options":{"type":"array","minItems":1,"maxItems":4,"description":"1-4 concrete options [{label, detail?, tradeoff?, recommended?}] (optional when `fields` are provided)","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional detail"),"tradeoff":s("Optional key tradeoff"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable KB preference key"),"preference_value":s("Optional durable KB preference value")},"required":["label"]}},"fields":clarify_fields.clone(),"task":n("Optional task id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["question", "grounded_in"]),
         tool("add_tasks", "Record one or more agent or human tasks and any new standing owner preferences together. Pass title, estimated_mins, and quote or tasks, plus the session and folder from the hook. Always register deferred work or future roadmap items via `add_tasks(..., depends_on=[...])` so they stay tracked in `waiting_on` instead of dead prose inside a done outcome. Set assignee='owner' for human tasks (with optional due_at and required estimated_mins). Use depends_on broadly for any shared file, schema, interface, config, or prerequisite; pass writes footprints so overlapping edits auto-serialize into waiting_on while disjoint tasks run in parallel.", json!({"rules":{"type":"array","description":"New durable corrections from this prompt, even alongside a fix. Default to folder:<cwd> project scope; use scope=\"\" ONLY for truly universal cross-domain principles (ask if ambiguous). Send [] for one-offs, duplicates or no new preference. Never include secrets.","items":{"type":"object","properties":preference,"required":["scope","rule","quote"]}},"title":s("Task title (for single task)"),"quote":s("Owner's words (for single task)"),"assignee":s("Who executes this task: 'agent' (default) or 'owner' (human task)"),"due_at":{"description":"Optional deadline as unix ms or ISO-8601 string","oneOf":[{"type":"integer"},{"type":"string"}]},"estimated_mins":n("Required estimated duration in minutes (auto-calibrated from historical median if omitted)"),"writes":{"type":"array","description":"Optional files, folders, or symbols this task will modify (overlaps auto-wire depends_on)","items":{"type":"string"}},"reads":{"type":"array","description":"Optional files or interfaces this task reads/depends on","items":{"type":"string"}},"replaces":n("Optional task id superseded by this new task"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs that must finish before this task auto-triggers","items":{"type":"integer"}},"tasks":{"type":"array","description":"Batch list of {title, estimated_mins, quote?, assignee?, due_at?, writes?, reads?, replaces?, depends_on?} objects when a prompt contains multiple tasks","items":{"type":"object","properties":{"title":s("Task title"),"quote":s("Owner's words"),"assignee":s("'agent' (default) or 'owner'"),"due_at":{"oneOf":[{"type":"integer"},{"type":"string"}]},"estimated_mins":n("Required estimated duration in minutes (auto-calibrated from historical median if omitted)"),"writes":{"type":"array","items":{"type":"string"}},"reads":{"type":"array","items":{"type":"string"}},"replaces":n("Optional task id superseded by this task"),"depends_on":{"type":"array","items":{"type":"integer"}}},"required":["title","estimated_mins"]}},"request":n("Request id"),"folder":s("Workspace folder path (always pass from hook context)"),"project":s("Optional project slug"),"session":s("Conversation/session id (always pass from hook context to keep parallel sessions separate)")}), &["rules"]),
@@ -71,13 +71,15 @@ fn tools() -> Vec<Value> {
         tool("set_project_workspace", "Create or attach a real project workspace folder for this session (e.g. when building a new standalone project from an ephemeral scratch/unassigned conversation) so all tasks in this session get their own real Project instead of General.", json!({"path":s("Absolute folder path for the project workspace (e.g. ~/my-app)"),"title":s("Optional human-friendly project title"),"slug":s("Optional project slug (auto-derived from path if omitted)"),"node":s("Optional host node kind (e.g. mac, vm, windows)"),"summary":s("Optional brief project summary"),"task":n("Optional task id (defaults to this session's active task)"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["path"]),
         tool("vitals", "Inspect live Hive system vitals across VM, Mac, DB, quotas, and cloud health (read-only).", json!({"refresh":{"type":"boolean","description":"Force fresh probe bypassing short server cache (default false)"}}), &[]),
         tool("reinstall", "Test, build, and restart Hive Server from any node.", json!({"pull":{"type":"boolean","description":"Pull origin/main before building when clean on main (default true)."}}), &[]),
-    ]
+    ];
+    hive_protocol::rules::immune::augment_bug_class_schemas(&mut out);
+    out
 }
 
 #[derive(Clone)]
 pub struct Session { pub name: String, pub folder: String, pub pinned: bool }
 impl Session {
-    fn claude(id: Option<String>, folder: &str) -> Option<Session> {
+    pub(super) fn claude(id: Option<String>, folder: &str) -> Option<Session> {
         let id = id?;
         (!id.trim().is_empty()).then(|| Session { name: format!("claude:{}", id.trim()), folder: folder.into(), pinned: true })
     }
@@ -95,7 +97,7 @@ impl Session {
     }
 }
 
-fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<String>, Option<Value>), String> {
+pub(super) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<String>, Option<Value>), String> {
     let ok = |s: String| Ok((s, vec![], None));
     let ok_panel = |s: String, panel: Value| Ok((s, vec![], Some(panel)));
     let id = |k: &str| a[k].as_i64().ok_or(format!("give {k} as a number"));
@@ -389,6 +391,10 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 }
                 if item["influences"].is_array() { body["influences"] = item["influences"].clone(); }
                 else if a["influences"].is_array() { body["influences"] = a["influences"].clone(); }
+                if item["bug_class"].is_object() { body["bug_class"] = item["bug_class"].clone(); }
+                else if a["bug_class"].is_object() { body["bug_class"] = a["bug_class"].clone(); }
+                if item["not_a_bug_class_reason"].as_str().is_some_and(|s| !s.trim().is_empty()) { body["not_a_bug_class_reason"] = item["not_a_bug_class_reason"].clone(); }
+                else if a["not_a_bug_class_reason"].as_str().is_some_and(|s| !s.trim().is_empty()) { body["not_a_bug_class_reason"] = a["not_a_bug_class_reason"].clone(); }
                 hive("POST", &format!("/api/tasks/{tid}/end"), Some(&body))?;
                 Ok(tid)
             };

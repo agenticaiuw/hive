@@ -739,6 +739,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Ok(v) => Res::json(&v),
             Err(e) => Res::err(if e == "No such task." { 404 } else { 400 }, &e),
         },
+        ("GET", ["api", "immune", "bundle"]) => Res::json(&crate::db::immune::build_immune_bundle(hive, req.q("folder"), req.q("project"))),
+        ("POST", ["api", "immune", "events"]) => ok_or(crate::db::immune::record_immune_event(hive, &b), 400),
         ("GET", ["api", "owner-tasks"]) => handle_owner_tasks(hive),
         ("GET", ["api", "specialists"]) => Res::json(&json!({"specialists": crate::db::specialists::list_specialists(hive), "candidates": crate::db::specialists::detect_specialization_candidates(hive)})),
         ("POST", ["api", "specialists"]) => ok_or(crate::db::specialists::register_specialist(hive, &b), 400),

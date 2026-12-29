@@ -49,6 +49,7 @@ pub(super) fn dirty_file_count(folder: &str) -> usize {
 }
 pub mod hook_state;
 mod approvals;
+mod immune;
 mod post_edit;
 mod retention;
 pub mod read_set;
@@ -66,7 +67,11 @@ pub mod connect {
         if Path::new("/Applications/Hive.app/Contents/MacOS/hive").exists() { return "/Applications/Hive.app/Contents/MacOS/hive".into(); }
         std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "hive".into())
     }
-    pub fn run(target: &str) -> Result<String, String> { connect_in(&home()?, &hive_bin(), target) }
+    pub fn run(target: &str) -> Result<String, String> {
+        let mut out = connect_in(&home()?, &hive_bin(), target)?;
+        if let Some(msg) = super::immune::sync_workspace_guards_on_connect() { out.push('\n'); out.push_str(&msg); }
+        Ok(out)
+    }
     pub fn auto() { if let Ok(h) = home() { auto_in(&h, &hive_bin()); } }
     pub fn detect_json() -> String { home().map(|h| serde_json::to_string(&detect_in(&h)).unwrap_or_else(|_| "[]".into())).unwrap_or_else(|_| "[]".into()) }
     fn auto_in(home: &Path, bin: &str) { for h in detect_in(home) { if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || !h["hooks"].as_bool().unwrap_or(false)) { if let Some(id) = h["id"].as_str() { let _ = connect_in(home, bin, id); } } } }
@@ -129,7 +134,7 @@ pub mod connect {
                         let mut h = serde_json::Map::new();
                         for (ev, to) in AGY_EVENTS { h.insert((*ev).into(), json!([{"type":"command","command":format!("\"{bin}\" hook antigravity {ev}"),"timeout":to}])); }
                         h.insert("PreToolUse".into(), json!([{"matcher":"*","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PreToolUse"),"timeout":30}]}]));
-                        h.insert("PostToolUse".into(), json!([{"matcher":"invoke_subagent|manage_subagents|send_message","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PostToolUse"),"timeout":15}]}]));
+                        h.insert("PostToolUse".into(), json!([{"matcher":"edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|invoke_subagent|manage_subagents|send_message","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PostToolUse"),"timeout":15}]}]));
                         doc["hive"] = Value::Object(h);
                     })?;
                     for legacy in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] { let lp = home.join(legacy); if lp.exists() { let _ = edit_json(&lp, json!({}), |doc| { if let Some(m) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) { m.remove("hive"); } }); } }
@@ -649,6 +654,13 @@ pub mod hook {
                     if let Ok(rid) = v.rule_id.trim_start_matches('R').parse::<i64>() { send_telemetry(hive, &[rid], "check", session, &v.message, false); }
                     return Some(deny_pretool(agy, format!("Blocked by compiled rule [{}]: {}", v.rule_id, v.message)));
                 }
+                if is_edit || !cmd_s.is_empty() {
+                    match super::immune::on_pre_tool(&state_path, hive, &mut seen, harness, session, &folder, &project, is_edit, target, &tname, cmd_s, &added_txt, PRETOOL_CACHE_TTL) {
+                        Err(msg) => return Some(deny_pretool(agy, msg)),
+                        Ok(Some(n)) => notes.push(n),
+                        Ok(None) => {}
+                    }
+                }
                 let (mut hits, mut rids, mut matched) = (Vec::new(), Vec::new(), match_jit_rules(rows, target, &tname, cmd_s, &dom_s));
                 if is_edit { matched.extend(hive_protocol::rules::workspace_pins(rows, if target.is_empty() { &folder } else { target }, "before_edit", "")); }
                 for r in matched {
@@ -677,7 +689,9 @@ pub mod hook {
             if !delegated { if ok && hook_state::tool_saves_rule(e, &norm_tool_base(e, tname)) { hook_state::clear_pending_rule_cue(&state_path, session); } let _ = super::subagent_owner::observe_subagent_tool(hive, &state_path, session, e, tname, true); }
             else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), tname, &touched_path(e, &folder), shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
             if ok && super::post_edit::is_post_edit_tool(&tname.to_ascii_lowercase()) {
-                notes.extend(super::post_edit::check_edited_files(&folder, &super::post_edit::post_edit_paths(e, tname, &folder)));
+                let pe_files = super::post_edit::post_edit_paths(e, tname, &folder);
+                notes.extend(super::post_edit::check_edited_files(&folder, &pe_files));
+                notes.extend(super::immune::on_post_tool(&state_path, hive, harness, session, &folder, &project, &pe_files, PRETOOL_CACHE_TTL));
                 if !folder.is_empty() { let _ = crate::checkpoints::snapshot(Path::new(&folder), session, &format!("after {tname}")); }
             }
             return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
@@ -752,6 +766,7 @@ pub mod hook {
                     }
                 }
                 let touched = hook_state::touched_files(&state_path, session);
+                if let Some(msg) = super::immune::on_stop(&state_path, hive, harness, session, &folder, &project, &base_head, &touched, PRETOOL_CACHE_TTL) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); }
                 if !touched.is_empty() { if let Some(msg) = bloat_report_scoped(&folder, &base_head, &[], &touched) { if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
                 if !touched.is_empty() { if let Some(w) = hive_protocol::rules::rationale::check_diff_reversal(Path::new(&folder), &touched, &base_head) { let msg = w.format_message(); if !seen.mark_once(&format!("diffrev:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
                 if let Some(reason) = super::post_edit::check_scoped_commit_stop(&state_path, session, &folder) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})); }
@@ -772,6 +787,7 @@ pub mod hook {
             if !delegated { if let Some(c) = conflict { return emit(agy, out_event, &c); } }
             let ss_prompt = e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim();
             let init_ids = inject_rules(&mut out, &raw_rs, ("session_start", &folder, ss_prompt, true), (reachable, hive, session), &mut seen, &[]);
+            if let Some(im) = super::immune::on_session_start(&state_path, hive, &mut seen, harness, session, &folder, &project, PRETOOL_CACHE_TTL) { out += &format!("{im}\n"); }
             let c = super::read_set::format_contracts(&rs_path, &folder, 900);
             if !c.is_empty() { out += &format!("{c}\n"); }
             if delegated {

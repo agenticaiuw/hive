@@ -1010,6 +1010,7 @@ impl Hive {
         } else {
             e
         };
+        let task_row_for_bc = self.db.get("select id, title, coalesce(quote,'') as quote, coalesce(mode,'worker') as mode from tasks where id=?", args!(task)).unwrap_or_else(|| json!({}));
         if e["done"] == true {
             let mut gate_e = e.clone();
             if e["manual"] != true && (e["keep_outcome"] == true || s(&e["outcome"]).trim().is_empty()) {
@@ -1021,6 +1022,9 @@ impl Hive {
                         if s(&e["controls_json"]).trim().is_empty() && !s(&ex["c"]).trim().is_empty() { m.insert("controls_json".into(), json!(s(&ex["c"]))); }
                     }
                 }
+            }
+            if e["manual"] != true {
+                self.precheck_bug_class_for_task_done(agent, agent, task, &task_row_for_bc, &gate_e, &s(&gate_e["outcome"]), e["keep_outcome"] == true)?;
             }
             if let Err((tag, msg)) = self.check_completion_gates(agent, task, &gate_e) { self.log(agent, task, 0, "gate", tag); return Err(msg); }
         } else {
@@ -1038,6 +1042,10 @@ impl Hive {
             e
         };
         if self.finish(agent, task, finish_e) {
+            if e["done"] == true && e["manual"] != true {
+                let mut entry = json!({"kept_outcome": e["keep_outcome"] == true});
+                let _ = self.apply_bug_class_on_task_done(agent, agent, task, &task_row_for_bc, e, &s(&e["outcome"]), &mut entry);
+            }
             if let Some(infs) = e["influences"].as_array().filter(|x| !x.is_empty()) {
                 crate::db::catchup_view::record_influences(self, agent, task, "end_tasks", infs);
             }

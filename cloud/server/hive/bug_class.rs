@@ -9,33 +9,13 @@ use std::collections::HashSet;
 
 impl Hive {
     pub(crate) fn augment_bug_class_schemas(tools: &mut [Value]) {
-        let bc = json!({"type":"object","description":"Systemic bug-class record (`objects(kind='bug_class')`) — mechanically enforced on bug-fix `end_tasks(done=true)` with code/diff edits unless `not_a_bug_class_reason` is given. Requires non-trivial `title` + `invariant` + `category` + (`detection_pattern` or `population_audit_cmd` or `upstream_source`) + (`prevention_guard` or `check_cmd`). Global entries with `detection_pattern` auto-sweep sibling projects and surface to future agents on `start_tasks`/`spawn_subagent`.","properties":{"title":{"type":"string","description":"Bug-class name"},"invariant":{"type":"string","description":"General invariant preventing recurrence (>= 16 chars, >= 3 words)"},"category":{"type":"string","enum":["code_pattern","upstream_generator","shared_ui_surface","algorithmic_rule","data_or_model_eval"],"description":"Problem-class category"},"upstream_source":{"type":"string","description":"Upstream generator, template, script, or pipeline path/identifier"},"population_audit_cmd":{"type":"string","description":"Read-only command to audit the full affected population/siblings"},"affected_count":{"type":"integer","description":"Count of affected items/instances found during population audit"},"detection_pattern":{"type":"string","description":"Concrete substring/wildcard pattern (`*`, `|`, optional `(?i)`)"},"stack_layers":{"type":"array","items":{"type":"string"}},"sibling_sweep":{"oneOf":[{"type":"string"},{"items":{"type":"string"},"type":"array"}]},"prevention_guard":{"type":"string","description":"Regression test, static guard, or check_cmd"},"check_cmd":{"type":"string","description":"Optional verification command"},"applies_globally":{"type":"boolean"}},"required":["title","invariant"]});
-        let no_bc = json!({"type":"string","description":"Explicit concrete reason (>= 12 chars, >= 3 words) why a bug-fix edit is genuinely one-off/environmental rather than a reusable bug class (bypasses the bug_class gate only when concrete)."});
-        for t in tools.iter_mut() {
-            let Some(d) = t["description"].as_str().map(String::from) else { continue };
-            if t["name"] == "end_tasks" {
-                if !d.contains("bug_class") { t["description"] = json!(format!("{d} On bug-fix tasks with code edits, `bug_class` ({{title, invariant, category, detection_pattern|population_audit_cmd|upstream_source, prevention_guard|check_cmd, applies_globally?}}) or concrete `not_a_bug_class_reason` is mechanically enforced so Hive deduplicates, sweeps sibling projects, and surfaces invariants to future agents.")); }
-                if let Some(p) = t["inputSchema"]["properties"].as_object_mut() {
-                    p.insert("bug_class".into(), bc.clone());
-                    p.insert("not_a_bug_class_reason".into(), no_bc.clone());
-                    if let Some(ip) = p.get_mut("tasks").and_then(|v| v["items"]["properties"].as_object_mut()) {
-                        ip.insert("bug_class".into(), bc.clone());
-                        ip.insert("not_a_bug_class_reason".into(), no_bc.clone());
-                    }
-                }
-            } else if t["name"] == "objects" && !d.contains("bug_class") { t["description"] = json!(format!("{d} Built-in `kind='bug_class'` records reusable bug-class invariants (code patterns, upstream generators, shared UI surfaces, algorithmic rules, data/model evals) and auto-sweeps sibling projects when global with `detection_pattern`; `kind='project_lineage'` maps generated surfaces to upstream generators and sibling surfaces ({{surface, upstream_generator, sibling_surfaces?, audit_cmd?}}).")); }
-        }
+        hive_protocol::rules::immune::augment_bug_class_schemas(tools);
     }
     pub(crate) fn validate_bug_class_pattern(raw: &str) -> Option<String> {
-        const GEN: &[&str] = &["error", "errors", "warning", "todo", "fixme", "return", "const", "function", "import", "export", "struct", "class", "async", "await", "true", "false", "null", "none", "self", "this", "string"];
-        let (t, body) = (raw.trim(), raw.trim().strip_prefix("(?i)").unwrap_or(raw.trim()));
-        let bs: Vec<&str> = body.split('|').filter(|b| !b.is_empty()).collect();
-        (t.len() >= 5 && t.len() <= 200 && body.trim().len() >= 5 && !bs.is_empty() && bs.len() <= 8 && bs.iter().all(|b| { let c: String = b.chars().filter(|&x| x != '*').collect(); c.trim().len() >= 4 && c.split(|x: char| !x.is_alphanumeric() && x != '_').any(|w| w.len() >= 4 && !GEN.contains(&w.to_ascii_lowercase().as_str())) })).then(|| t.to_string())
+        hive_protocol::rules::immune::validate_immune_pattern(raw).map(|(p, _)| p)
     }
     pub(crate) fn line_matches_bug_pattern(line: &str, pat: &str) -> bool {
-        let (ci, body) = pat.strip_prefix("(?i)").map_or((false, pat), |r| (true, r));
-        let hay = if ci { std::borrow::Cow::Owned(line.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(line) };
-        body.split('|').filter(|b| !b.is_empty()).any(|rb| { let b = if ci { std::borrow::Cow::Owned(rb.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(rb) }; if !b.contains('*') { return hay.contains(b.as_ref()); } let mut rest = hay.as_ref(); b.split('*').filter(|p| !p.is_empty()).all(|p| rest.find(p).is_some_and(|i| { rest = &rest[i + p.len()..]; true })) })
+        hive_protocol::rules::immune::text_matches_pattern(line, pat, "")
     }
     pub(crate) fn is_bug_fix_task_text(title: &str, quote: &str, outcome: &str) -> bool {
         if hive_protocol::rules::verifiers::detect_single_instance_defect(title, quote).is_some() { return true; }
@@ -109,7 +89,7 @@ impl Hive {
         }
         out
     }
-    pub(super) fn task_project_and_folder(&self, tid: i64) -> (String, String) {
+    pub(crate) fn task_project_and_folder(&self, tid: i64) -> (String, String) {
         if tid <= 0 { return (String::new(), String::new()); }
         (self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(tid)).map(|r| s(&r["p"])).unwrap_or_default(), self.task_folder(tid))
     }
@@ -148,6 +128,12 @@ impl Hive {
         let saved = match eid { Some(id) => ops::update_object(self, id, &pay)?, None => ops::put_object(self, &pay)? };
         let mut out = json!({"id":saved["id"],"scope":saved["scope"],"title":saved["title"],"deduplicated":eid.is_some(),"object":saved});
         let oid = out["id"].as_i64().unwrap_or(0);
+        if oid > 0 {
+            let imm = crate::db::immune::sync_bug_class_into_immune(self, oid, &s(&saved["title"]), &data, &eff_sc, &eff_cmd, origin_tid);
+            if imm["guard_id"].as_i64().unwrap_or(0) > 0 || imm["meta_class_id"].as_i64().unwrap_or(0) > 0 {
+                out["immune"] = imm;
+            }
+        }
         if auto_sweep && oid > 0 && (out["scope"] == "global" || glob) { let sw = self.sweep_sibling_projects_for_bug_class(oid, ctx_proj, ctx_dir); if sw["scanned_projects"].as_u64().unwrap_or(0) > 0 { out["sweep"] = sw; } }
         Ok(out)
     }
@@ -341,6 +327,9 @@ impl Hive {
         }
         let bc = self.matching_bug_classes_for_paths(&proj, &folder, &all_paths, &ctx, 5);
         if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
+        let (imm_metas, imm_guards) = crate::db::immune::matching_immune_context(self, &proj, &folder, &all_paths, &ctx, "native", root_task, 4);
+        if !imm_metas.is_empty() { resp["immune_meta_classes"] = json!(imm_metas); }
+        if !imm_guards.is_empty() { resp["immune_guards"] = json!(imm_guards); }
         let rats = self.collect_writes_rationale(agent, root_task, &proj, &folder, &writes);
         if !rats.is_empty() { resp["file_rationale"] = json!(rats); }
         self.attach_generalization_context(&proj, &folder, &pairs, resp);

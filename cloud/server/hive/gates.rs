@@ -339,6 +339,8 @@ impl Hive {
         if !rules.is_empty() {
             t += &format!("\nRules (disclose via structured `influences` ONLY when a rule actually shaped your decision — never mention raw `R<id>`/`M<id>`/`#<id>` in owner-facing text):\n{rules}\n");
         }
+        let imm_block = crate::db::immune::format_task_start_immune_block(self, &proj, &target_path, task["id"].as_i64().unwrap_or(0));
+        if !imm_block.is_empty() { t += &format!("\n{imm_block}\n"); }
         if !is_subagent {
             if let Some(cue) = hive_protocol::rules::verifiers::detect_durable_rule_cue(&s(&req["text"])) {
                 t += &format!("Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) before finishing.\n");
@@ -792,6 +794,7 @@ impl Hive {
                 }
                 let comp_viols = if !bloat_scope.is_empty() || !is_subagent { hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope) } else { vec![] };
                 if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
+                if !bloat_scope.is_empty() || !is_subagent { crate::db::immune::check_completion_immune_guards(self, task, &s(&task_row["project"]), &ctx_folder, &cwd, base_ref, &bloat_scope)?; }
             }
             let bloat_err = if !is_external && !bloat_scope.is_empty() {
                 hive_protocol::rules::bloat_report_scoped(&cwd_str, base_ref, &[], &bloat_scope)

@@ -425,6 +425,7 @@ mod bloat;
 mod outbound;
 pub mod compiler;
 pub mod copy_verifiers;
+pub mod immune;
 pub mod mac_gui;
 pub mod outcome_verifiers;
 pub mod provenance;
