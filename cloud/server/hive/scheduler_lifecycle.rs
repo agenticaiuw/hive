@@ -46,7 +46,62 @@ fn is_same_substantive_done(old: &Value, no: &str, nh: &str, nd: &str) -> bool {
     s(&old["status"]) == "done" && upd > 0 && rev >= upd && !oo.trim().is_empty() && (nh.trim().is_empty() || nh.trim() == s(&old["outcome_html"]).trim()) && (nd.trim().is_empty() || nd.trim() == s(&old["outcome_diff"]).trim()) && !has_new_refs(&oo, no) && token_overlap_pct(&oo, no) >= 65
 }
 
+fn norm_title_tokens(raw: &str) -> HashSet<String> {
+    const STOP: &[&str] = &["the","and","for","with","that","this","from","your","you","are","was","were","has","have","had","not","but","can","will","still","please","need","needs","before","after","about","into","then","than","when","what","which","where","who","how","all","any","our","now","just","only","also","more","some","task","tasks"];
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !STOP.contains(w))
+        .map(String::from)
+        .collect()
+}
+
+pub(crate) fn titles_near_duplicate(a: &str, b: &str) -> bool {
+    let (ta, tb) = (norm_title_tokens(a), norm_title_tokens(b));
+    if ta.len() < 3 || tb.len() < 3 { return false; }
+    let inter = ta.intersection(&tb).count();
+    let union = ta.len() + tb.len() - inter;
+    let min_len = ta.len().min(tb.len());
+    if union == 0 || min_len == 0 { return false; }
+    let jaccard = inter as f64 / union as f64;
+    let overlap = inter as f64 / min_len as f64;
+    (jaccard >= 0.62 && overlap >= 0.72) || overlap >= 0.88
+}
+
 impl Hive {
+    /// Coalesces an incoming task into an existing active near-duplicate task in the same project
+    /// (and same session/agent when set) instead of creating duplicate overlapping rows.
+    pub(crate) fn coalesce_near_duplicate_active_task(&self, project: &str, agent_id: i64, assignee: &str, title: &str, quote: &str) -> Option<i64> {
+        let canon_proj = super::project_lead::canonical_project_slug(self, project);
+        if canon_proj.is_empty() && agent_id <= 0 { return None; }
+        let rows = if agent_id > 0 {
+            self.db.all(
+                "select id, title, quote, coalesce(project,'') as project from tasks where status in ('open','working','needs','waiting_on') and agent_id=?1 and coalesce(assignee,'agent')=?2 and coalesce(quote,'')!='Imported session' order by id desc limit 40",
+                args!(agent_id, assignee),
+            )
+        } else {
+            self.db.all(
+                "select id, title, quote, coalesce(project,'') as project from tasks where status in ('open','working','needs','waiting_on') and coalesce(assignee,'agent')=?1 and coalesce(quote,'')!='Imported session' and trim(coalesce(project,''))!='' order by id desc limit 80",
+                args!(assignee),
+            )
+        };
+        let matched = rows.into_iter().find(|r| {
+            let r_proj = super::project_lead::canonical_project_slug(self, &s(&r["project"]));
+            let same_proj = if canon_proj.is_empty() { r_proj.is_empty() } else { r_proj.eq_ignore_ascii_case(&canon_proj) };
+            same_proj && titles_near_duplicate(&s(&r["title"]), title)
+        })?;
+        let existing_id = matched["id"].as_i64().filter(|&id| id > 0)?;
+        let qt = quote.trim();
+        if !qt.is_empty() && qt != "Imported session" {
+            let dup_in_quote = s(&matched["quote"]).trim().eq_ignore_ascii_case(qt);
+            let dup_in_log = self.db.get("select 1 from log where task_id=? and who='owner' and (trim(text)=? or instr(text,?)>0) limit 1", args!(existing_id, qt, qt)).is_some();
+            if !dup_in_quote && !dup_in_log {
+                self.log(agent_id, existing_id, 0, "owner", qt);
+                self.bump();
+            }
+        }
+        Some(existing_id)
+    }
+
     /// Finds all non-done, non-dropped child subagent tasks belonging to `(tid, aid)` (including depth-2 children
     /// and optionally project-scoped subagents in the same named project).
     pub(crate) fn non_done_child_subagents(&self, tid: i64, aid: i64, include_project_subagents: bool) -> Vec<Value> {
@@ -230,7 +285,7 @@ impl Hive {
         Ok(())
     }
 
-    fn halt_task_locked(self: &Arc<Self>, task_id: i64, drop_it: bool) -> Result<(), String> {
+    fn halt_task_locked(self: &Arc<Self>, task_id: i64, drop_it: bool, unblock_ids: &mut Vec<i64>) -> Result<(), String> {
         let task = self.db.get("select status, agent_id, request_id from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
         let st = s(&task["status"]);
         let aid_row = task["agent_id"].as_i64().unwrap_or(0);
@@ -246,7 +301,7 @@ impl Hive {
             return Err(format!("task is {st}, cannot pause"));
         }
         let ts = now();
-        let preserve_done = drop_it && self.preserve_subagent_outcome_before_drop(task_id, aid_row, ts);
+        let preserve_done = drop_it && self.preserve_subagent_outcome_before_drop(task_id, aid_row, ts, unblock_ids);
         let (sql, child_sql) = if drop_it {
             ("update tasks set status='dropped', updated=? where id=?", "select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','waiting_on','working','needs','idle') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1")
         } else {
@@ -271,9 +326,7 @@ impl Hive {
             ops::resolve_open_clarifications(self, task_id, aid_row, "task_dropped");
         }
         self.close_agent_tabs(task_id, if drop_it { "drop_task" } else { "pause_task" });
-        for cid in self.db.all(child_sql, args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) {
-            let _ = self.halt_task_locked(cid, drop_it);
-        }
+        for cid in self.db.all(child_sql, args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) { let _ = self.halt_task_locked(cid, drop_it, unblock_ids); }
         for &aid in &aids {
             self.kill_running(aid);
             self.bump_runner_epoch(aid);
@@ -297,8 +350,10 @@ impl Hive {
     }
 
     pub fn pause_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
-        let _lock = self.assignments.lock().unwrap();
-        self.halt_task_locked(task_id, false)
+        let mut to_unblock = Vec::new();
+        let res = { let _lock = self.assignments.lock().unwrap(); self.halt_task_locked(task_id, false, &mut to_unblock) };
+        for uid in to_unblock { self.unblock_dependents(uid); }
+        res
     }
 
     pub fn resume_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
@@ -345,7 +400,7 @@ impl Hive {
             super::router::ProviderErrorKind::Cooldown(_) | super::router::ProviderErrorKind::Expired
         );
         if prev_quota_or_exp || !super::router::is_model_available(self, &cur_p, &cur_m) {
-            if let Some((next_p, next_m, next_e)) = super::router::pick_best_failover_target(self, &cur_p, &cur_m, &cur_e) {
+            if let Some((next_p, next_m, next_e)) = super::router::pick_best_failover_target_for_task(self, task_id, &cur_p, &cur_m, &cur_e) {
                 let mut cfg = json!({"provider": next_p.as_str(), "effort": next_e.as_str(), "resume": false});
                 if !next_m.is_empty() { cfg["model"] = json!(next_m.as_str()); }
                 if let Ok(sw) = self.update_task_config(task_id, &cfg) {
@@ -397,8 +452,9 @@ impl Hive {
     }
 
     pub fn drop_task(self: &Arc<Self>, task_id: i64) {
-        let _lock = self.assignments.lock().unwrap();
-        let _ = self.halt_task_locked(task_id, true);
+        let mut to_unblock = Vec::new();
+        { let _lock = self.assignments.lock().unwrap(); let _ = self.halt_task_locked(task_id, true, &mut to_unblock); }
+        for uid in to_unblock { self.unblock_dependents(uid); }
     }
 
     pub fn unblock_dependents(self: &Arc<Self>, completed_tid: i64) -> Vec<i64> {
@@ -495,45 +551,67 @@ impl Hive {
         }
         None
     }
-    /// Enforces strict 1:1 parity in SQLite: each active subagent owns at most 1 `working` task, and an agent's `working` checklist count never exceeds its live capacity.
+    pub(crate) fn active_subagent_summary_for_session(&self, aid: i64, ts: i64, extra_ids: &[String]) -> (usize, HashSet<i64>) {
+        if aid <= 0 { return (0, HashSet::new()); }
+        let db_ids: HashSet<i64> = self.db.all("select t.id from tasks t left join agents a on a.id=t.agent_id join requests r on r.id=t.request_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and (coalesce(t.agent_id,0)=0 or coalesce(a.status,'')='working') and (coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in (select id from tasks where agent_id=?1) or (coalesce((select name from agents where id=?1),'')!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=(select name from agents where id=?1)))", args!(aid)).into_iter().filter_map(|r| r["id"].as_i64()).filter(|&n| n > 0).collect();
+        let live = self.is_agent_running(aid) || self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working");
+        let mut subs: Vec<(Vec<String>, String, String, i64)> = Vec::new();
+        for r in self.db.all("select at, text from log where who='subagent' and (agent_id=?1 or task_id in (select id from tasks where agent_id=?1)) order by id desc limit 256", args!(aid)).into_iter().rev() {
+            let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
+            let (id, cid, at, np) = (s(&v["id"]), s(&v["call_id"]), r["at"].as_i64().unwrap_or(0), s(&v["prompt"]).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect::<String>());
+            let st = { let raw = s(&v["status"]); if raw.is_empty() { "working".into() } else { raw.to_ascii_lowercase() } };
+            if let Some((ks, p, cur_st, cur_at)) = subs.iter_mut().find(|(ks, p, _, _)| (!id.is_empty() && ks.contains(&id)) || (!cid.is_empty() && ks.contains(&cid)) || (np.len() >= 16 && *p == np)) {
+                for k in [id, cid] { if !k.is_empty() && !ks.contains(&k) { ks.push(k); } }
+                if np.len() > p.len() { *p = np; } *cur_st = st; *cur_at = (*cur_at).max(at);
+            } else { subs.push(([id, cid].into_iter().filter(|k| !k.is_empty()).collect(), np, st, at)); }
+        }
+        let mut inner: HashSet<String> = HashSet::new();
+        for (ks, _, st, at) in subs {
+            if !matches!(st.as_str(), "working" | "running" | "in_progress") || at <= 0 || ts.saturating_sub(at) >= 120_000 { continue; }
+            if let Some(c) = ks.iter().find_map(|k| k.strip_prefix("task-").or_else(|| k.strip_prefix("task:")).and_then(|n| n.parse::<i64>().ok())) {
+                if !db_ids.contains(&c) && self.db.get("select 1 from tasks t left join agents a on a.id=t.agent_id where t.id=? and t.status='working' and (coalesce(t.agent_id,0)=0 or coalesce(a.status,'')='working')", args!(c)).is_some() { inner.insert(format!("task-{c}")); }
+            } else if live { if let Some(k) = ks.into_iter().next() { inner.insert(k); } }
+        }
+        for tid in extra_ids {
+            if tid.strip_prefix("task-").or_else(|| tid.strip_prefix("task:")).and_then(|n| n.parse::<i64>().ok()).is_some_and(|c| db_ids.contains(&c)) { continue; }
+            inner.insert(tid.clone());
+        }
+        (db_ids.len() + inner.len(), db_ids)
+    }
+
+    pub(crate) fn session_parity_cap(&self, aid: i64, is_ext: bool, aw: bool, extra_ids: &[String]) -> (usize, bool, bool) {
+        let (active_subs, db_ids) = self.active_subagent_summary_for_session(aid, now(), extra_ids);
+        let (pure_lead, no_db) = (self.is_pure_lead_agent(aid), db_ids.is_empty());
+        let allow_non_sub = !is_ext && !pure_lead && no_db;
+        let cap = if allow_non_sub && active_subs > 0 { usize::from(aw) + active_subs } else if active_subs > 0 { active_subs } else if pure_lead { 0 } else if aw { 1 } else { 0 };
+        (cap, allow_non_sub, no_db)
+    }
+
     pub(crate) fn reconcile_subagent_task_parity(&self) -> bool {
         let ts = now();
-        let rows = self.db.all("select t.id, t.agent_id, coalesce(t.at,0) as at, coalesce(t.started_at,0) as started_at, coalesce(t.active_ms,0) as active_ms, coalesce(t.phase_changed_at,0) as phase_changed_at, coalesce(t.updated,0) as updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce((select max(at) from log where task_id=t.id and who not in ('hive','context','cite','hive-nudge')), 0) as last_log_at, coalesce((select count(*) from log where task_id=t.id and who not in ('hive','context','cite','hive-nudge')), 0) as work_logs from tasks t where t.status='working' and coalesce(t.mode,'worker')='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.agent_id,0)>0 and not (coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='')", &[]);
+        let rows = self.db.all("select t.id, t.agent_id, coalesce(t.mode,'worker') as mode, coalesce(a.kind,'') as a_kind, coalesce(a.role,'') as a_role, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as a_task_id, coalesce(t.at,0) as at, coalesce(t.started_at,0) as started_at, coalesce(t.active_ms,0) as active_ms, coalesce(t.phase_changed_at,0) as phase_changed_at, coalesce(t.updated,0) as updated, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce((select max(at) from log where task_id=t.id and who not in ('hive','context','cite','hive-nudge')), 0) as last_log_at, coalesce((select count(*) from log where task_id=t.id and who not in ('hive','context','cite','hive-nudge')), 0) as work_logs from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.status='working' and coalesce(t.mode,'worker') in ('checklist','external') and coalesce(t.assignee,'agent')!='owner' and coalesce(t.agent_id,0)>0 and not (coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='') and coalesce(a.role,'')!='subagent' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=0", &[]);
         if rows.is_empty() { return false; }
         let mut by_agent: std::collections::HashMap<i64, Vec<(bool, Option<String>, i64, i64, Value)>> = std::collections::HashMap::new();
         for r in rows {
-            let (tid, aid) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0));
-            let owner_key = self.active_subagent_owner_key(tid, ts);
-            let log_at = r["last_log_at"].as_i64().unwrap_or(0);
-            let act = log_at.max(r["updated"].as_i64().unwrap_or(0)).max(r["started_at"].as_i64().unwrap_or(0));
-            by_agent.entry(aid).or_default().push((owner_key.is_some(), owner_key, log_at, act, r));
+            let (tid, aid, la) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), r["last_log_at"].as_i64().unwrap_or(0));
+            let ok = self.active_subagent_owner_key(tid, ts);
+            by_agent.entry(aid).or_default().push((ok.is_some(), ok, la, la.max(r["updated"].as_i64().unwrap_or(0)).max(r["started_at"].as_i64().unwrap_or(0)), r));
         }
         let mut demoted = false;
         for (aid, mut items) in by_agent {
-            let db_subs = self.active_subagents_for_agent(aid).max(0) as usize;
-            let base_cap = self.checklist_working_cap(aid);
-            let mut unique_inner: HashSet<String> = HashSet::new();
-            for (_, owner_key, _, _, _) in &items {
-                if let Some(k) = owner_key.as_ref().filter(|k| k.starts_with("inner:")) { unique_inner.insert(k.clone()); }
-            }
-            let cap = if db_subs > 0 { base_cap } else if self.is_pure_lead_agent(aid) { unique_inner.len() } else { base_cap + unique_inner.len() };
-            items.sort_by_key(|(backed, _, log_at, act, r)| std::cmp::Reverse((*backed, *log_at, *act, r["id"].as_i64().unwrap_or(0))));
-            let (mut kept, mut non_sub_kept, mut seen_subs) = (0usize, 0usize, HashSet::<String>::new());
-            for (_, owner_key, _, _, r) in items {
+            let has_any_ck = items.iter().any(|(_, _, _, _, r)| s(&r["mode"]) == "checklist") || self.db.get("select 1 from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status!='dropped' limit 1", args!(aid)).is_some();
+            let (is_ext, a_tid, aw) = (items.first().is_some_and(|(_, _, _, _, r)| s(&r["a_role"]) == "external" || s(&r["a_kind"]) == "claude" || s(&r["mode"]) == "external"), items.first().and_then(|(_, _, _, _, r)| r["a_task_id"].as_i64()).unwrap_or(0), self.is_agent_running(aid) || items.first().is_some_and(|(_, _, _, _, r)| s(&r["a_status"]) == "working"));
+            let (cap, allow_non_sub, no_db) = self.session_parity_cap(aid, is_ext, aw, &[]);
+            if aw && a_tid > 0 && (has_any_ck || no_db) { items.retain(|(_, _, _, _, r)| !(r["id"].as_i64() == Some(a_tid) && s(&r["mode"]) == "external")); }
+            items.sort_by_key(|(b, _, la, act, r)| std::cmp::Reverse((*b, *la, *act, r["id"].as_i64().unwrap_or(0))));
+            let (mut kept, mut non_sub_kept, mut seen) = (0usize, 0usize, HashSet::<String>::new());
+            for (_, ok, _, _, r) in items {
                 let tid = r["id"].as_i64().unwrap_or(0);
-                let dup_sub = owner_key.as_ref().is_some_and(|k| !seen_subs.insert(k.clone()));
-                let extra_non_sub = owner_key.is_none() && db_subs == 0 && !self.is_pure_lead_agent(aid) && non_sub_kept >= 1;
-                if dup_sub || extra_non_sub || kept >= cap {
-                    if self.unresolved_deps(&self.task_deps(&r)).is_empty() {
-                        self.demote_working_row_to_open(&r, ts);
-                    } else {
-                        self.db.run("update tasks set status='waiting_on', updated=? where id=? and status='working'", args!(ts, tid));
-                    }
+                if ok.as_ref().is_some_and(|k| !seen.insert(k.clone())) || (ok.is_none() && allow_non_sub && non_sub_kept >= 1) || kept >= cap {
+                    let row_deps = self.task_deps(&r);
+                    if self.unresolved_deps(&row_deps).is_empty() { self.demote_working_row_to_open(&r, ts); } else { self.db.run("update tasks set status='waiting_on', updated=? where id=? and status='working'", args!(ts, tid)); }
                     demoted = true;
-                } else {
-                    kept += 1;
-                    if owner_key.is_none() { non_sub_kept += 1; }
-                }
+                } else { kept += 1; if ok.is_none() { non_sub_kept += 1; } }
             }
         }
         demoted
@@ -625,7 +703,7 @@ impl Hive {
             let recent_sw = self.db.get("select count(*) as n from log where task_id=? and who='hive' and text like 'Auto-switched%' and at>?", args!(task, now() - 900_000))
                 .and_then(|r| r["n"].as_i64()).unwrap_or(0);
             let failover_target = if recent_sw < 3 {
-                super::router::pick_best_failover_target(self, &cur_p, &cur_m, &cur_e).or_else(|| {
+                super::router::pick_best_failover_target_for_task(self, task, &cur_p, &cur_m, &cur_e).or_else(|| {
                     let cand = ["antigravity", "claude", "codex"];
                     super::router::pick_healthy_failover(self, &cur_p, &cand)
                         .filter(|p| self.is_stub() || crate::setup::probe_account(&self.state, p).1)
@@ -771,7 +849,7 @@ impl Hive {
         self.bump();
     }
 
-    fn preserve_subagent_outcome_before_drop(self: &Arc<Self>, task_id: i64, aid_row: i64, ts: i64) -> bool {
+    fn preserve_subagent_outcome_before_drop(self: &Arc<Self>, task_id: i64, aid_row: i64, ts: i64, unblock_ids: &mut Vec<i64>) -> bool {
         let Some(row) = self.db.get("select t.title, t.status, coalesce(t.agent_id,0) as agent_id, coalesce(t.outcome,'') as outcome, coalesce(t.outcome_html,'') as outcome_html, coalesce(t.outcome_diff,'') as outcome_diff, coalesce(t.controls_json,'') as controls_json, coalesce((select status from agents where id=t.agent_id),'') as ag_status, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_tid from tasks t where t.id=?", args!(task_id)) else { return false; };
         let eff_aid = if aid_row > 0 { aid_row } else { row["agent_id"].as_i64().unwrap_or(0) };
         let pid = row["parent_tid"].as_i64().unwrap_or(0);
@@ -787,14 +865,14 @@ impl Hive {
             let deps_clear = self.unresolved_deps(&self.task_deps(&tr)).is_empty();
             let (next_st, done_at, prog) = if deps_clear { ("done", ts, format!("[done] {}", short(summary, 240))) } else { ("waiting_on", 0, "Deliverable preserved — waiting on prerequisites".into()) };
             self.db.run("update tasks set status=?, outcome=case when trim(coalesce(outcome,''))='' then ? else outcome end, outcome_html=case when trim(coalesce(outcome_html,''))='' then ? else outcome_html end, outcome_diff=case when trim(coalesce(outcome_diff,''))='' then ? else outcome_diff end, controls_json=case when trim(coalesce(controls_json,''))='' then ? else controls_json end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, completed_at=case when ?>0 and coalesce(completed_at,0)=0 then ? else completed_at end, progress=?, updated=? where id=?", args!(next_st, out_trim, out_html.trim(), out_diff.trim(), ctrl.trim(), ts, done_at, done_at, prog, ts, ttid));
-            if deps_clear { self.unblock_dependents(ttid); }
+            if deps_clear && !unblock_ids.contains(&ttid) { unblock_ids.push(ttid); }
         }
         if pid > 0 && pid != task_id && self.db.get("select 1 from log where task_id=? and who='handoff' and instr(text,?)>0 limit 1", args!(pid, format!("subagent #{task_id} ("))).is_none() {
             self.log(0, pid, 0, "handoff", &format!("[handoff:preserved from subagent #{task_id} ({})]: {}", short(&title, 60), short(summary, 500)));
         }
         if ag_done || st == "done" {
             self.db.run("update tasks set status='done', completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, progress=case when trim(coalesce(progress,''))='' then ? else progress end, updated=? where id=?", args!(ts, format!("[done] {}", short(summary, 240)), ts, task_id));
-            self.unblock_dependents(task_id);
+            if !unblock_ids.contains(&task_id) { unblock_ids.push(task_id); }
             return true;
         }
         false
@@ -812,7 +890,7 @@ impl Hive {
         let closed_ck_this_turn = (is_root || is_session_anchor) && turn_start > 0 && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (coalesce(completed_at,0)>=?3 or coalesce(updated,0)>=?3) limit 1", args!(agent, task, turn_start)).is_some();
         let delivered_in_checklist = closed_ck_this_turn || (is_root && (!s(&info["outcome"]).trim().is_empty() || !s(&info["outcome_html"]).trim().is_empty() || !s(&info["outcome_diff"]).trim().is_empty()) && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (id>?2 or coalesce(at,0)>coalesce(?3,0)) limit 1", args!(agent, task, info["at"].as_i64().unwrap_or(0))).is_some());
         if e["done"] == true {
-            let (out, out_html, out_diff, out_ctrl) = (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"]));
+            let (out, out_html, mut out_diff, out_ctrl) = (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"]));
             let ts = now();
             if !reply_txt.trim().is_empty() {
                 let dup_ck_reply = delivered_in_checklist && reply_txt.trim().chars().count() >= 80 && self.db.get(
@@ -878,6 +956,18 @@ impl Hive {
                 } else { existing_reviewed };
                 self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, task));
             } else {
+                if out_diff.trim().is_empty() {
+                    let folder_pb = { let f = self.task_folder(task); (!f.trim().is_empty()).then(|| std::path::PathBuf::from(f)) };
+                    let repo_dir = folder_pb.as_deref().filter(|p| p.join(".git").exists()).or_else(|| self.repo.as_deref().filter(|p| p.join(".git").exists()));
+                    let mut steps = self.db.all("select id, at, who, text from log where task_id=? and who in ('tool-item','tool','command','files','edit') order by id desc limit 80", args!(task));
+                    steps.reverse();
+                    let mut gc = std::collections::HashMap::new();
+                    for sr in &mut steps { hive_protocol::compact_log_row(sr); crate::db::catchup_view::enrich_step_edit_fields(repo_dir, sr, &mut gc); }
+                    let ev = (agent > 0).then(|| self.current_evidence(agent));
+                    let edited: Vec<String> = ev.as_ref().map(|v| v.edited_files.iter().cloned().collect()).unwrap_or_default();
+                    let base = ev.as_ref().and_then(|v| v.base_head.clone());
+                    out_diff = crate::db::outcome_diff::synthesize_task_outcome_diff(repo_dir, &out, &steps, &edited, base.as_deref());
+                }
                 let summary_src = if !out.trim().is_empty() { out.as_str() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
                 let prog = format!("[done] {}", short(summary_src, 240));
                 let chg = i64::from(s(&info["status"]) != "done" || s(&info["outcome"]).trim() != out.trim() || (!out_html.is_empty() && s(&info["outcome_html"]).trim() != out_html.trim()) || (!out_diff.is_empty() && s(&info["outcome_diff"]).trim() != out_diff.trim()));
@@ -985,6 +1075,7 @@ impl Hive {
                 }
             } else { return false; }
         }
+        crate::db::outcome_diff::prune_latest_redundant_revision(&self.db, task);
         self.monitors.lock().unwrap().remove(&task);
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
@@ -1164,5 +1255,68 @@ impl Hive {
     pub(crate) fn session_subagent_counts(&self, parent_task_id: i64) -> (i64, i64) {
         let p = self.session_subagent_pool_counts(parent_task_id);
         (p.total_running(), p.total_queued())
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    #[test]
+    fn near_duplicate_active_tasks_coalesce_in_same_project_and_session() {
+        let dir = std::env::temp_dir().join(format!("hive-dedup-4748-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, super::super::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        // 1. Overlapping titles (>=3 tokens) in same project coalesce cleanly and append new quote to log.
+        let t1 = hive.try_add_task(0, &json!({"project":"hive","title":"Enforce strict subagent working parity","quote":"initial prompt"})).unwrap();
+        let t2 = hive.try_add_task(0, &json!({"project":"hive","title":"Enforce strict subagent parity invariant","quote":"follow-up quote"})).unwrap();
+        assert_eq!(t1, t2);
+        assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text='follow-up quote'", args!(t1)).is_some());
+
+        // 2. Short titles (<3 meaningful tokens) or unrelated tasks do NOT coalesce.
+        let s1 = hive.try_add_task(0, &json!({"project":"hive","title":"Fix UI","quote":"q1"})).unwrap();
+        let s2 = hive.try_add_task(0, &json!({"project":"hive","title":"Fix UI","quote":"q2"})).unwrap();
+        assert_ne!(s1, s2, "short <3 token titles must not false-positive coalesce");
+        let u1 = hive.try_add_task(0, &json!({"project":"hive","title":"Optimize SQLite outcome cache performance","quote":"q3"})).unwrap();
+        assert_ne!(u1, t1);
+
+        // 3. Different project does NOT coalesce; explicit replaces bypasses dedup.
+        let other_proj = hive.try_add_task(0, &json!({"project":"other","title":"Enforce strict subagent parity invariant","quote":"q4"})).unwrap();
+        assert_ne!(other_proj, t1);
+        let rep = hive.try_add_task(0, &json!({"project":"hive","title":"Enforce strict subagent parity invariant","quote":"q5","replaces":t1})).unwrap();
+        assert_ne!(rep, t1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn external_session_with_11_working_tasks_and_4_subagents_reconciles_to_4_and_drop_task_does_not_deadlock() {
+        let dir = std::env::temp_dir().join(format!("hive-ext-4787-4791-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, super::super::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = now();
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:ext-11','working',?,?)", args!(ts, ts));
+        let head = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Hive External Root','q','[\"mac\"]','normal','working',?,'external',?,?)", args!(aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(head, aid));
+        let cks: Vec<i64> = (0..11).map(|i| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,started_at,updated) values(0,'hive',?,'q','[\"mac\"]','normal','working',?,'checklist',?,?,?)", args!(format!("Task {i}"), aid, ts, ts, ts + i))).collect();
+        for i in 0..4 {
+            let sr = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'vm','','Sub',?,'direct')", args!(ts, json!({"parent_task_id": head, "target_tasks": [cks[i]]}).to_string()));
+            let sa = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent',?,'working',?,?)", args!(format!("Sub {i}"), ts, ts));
+            let st = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive',?,'q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(sr, format!("Sub {i}"), sa, ts, ts));
+            hive.db.run("update agents set task_id=? where id=?", args!(st, sa));
+        }
+        assert!(hive.reconcile_subagent_task_parity());
+        assert_eq!(hive.db.get("select count(*) as n from tasks where agent_id=? and mode='checklist' and status='working'", args!(aid)).unwrap()["n"].as_i64(), Some(4));
+
+        // #4791: drop_task on a completed subagent with a dependent task must NOT deadlock on self.assignments and MUST unblock the dependent task.
+        let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'vm','','Parent','{}','direct')", args!(ts));
+        let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
+        let p_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive','Lead','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(p_req, p_aid, ts, ts));
+        let s_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'vm','','Sub',?,'direct')", args!(ts, json!({"parent_task_id": p_tid}).to_string()));
+        let s_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','SubDone','done',?,?)", args!(ts, ts));
+        let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,at,updated) values(?,'hive','SubDone','q','[\"vm\"]','normal','done',?,'direct',?,?,?,?)", args!(s_req, s_aid, "Verified deliverable output exceeding eighty characters so preserve_subagent_outcome_before_drop triggers cleanly.", ts, ts, ts));
+        let dep_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,at,updated) values(?,'hive','Followup','q','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?)", args!(p_req, p_aid, sub_tid, ts, ts));
+        hive.drop_task(sub_tid);
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(dep_tid)).unwrap()["status"]), "working");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -101,10 +101,7 @@ extension CalmRailV5RootView {
 
     func projectLeadCanvas(slug: String) -> some View {
         let lead = CalmRailModel.buildProjectLead(slug: slug, allTasks: s.allTasks, projects: s.projects, liveSubagents: s.subagents)
-        return agentSessionBody(
-            agentTitle: lead.label, projSlug: lead.slug, projLabel: lead.label, isNamedProjectLead: true,
-            item: lead.leadAgent?.representative, sessTasks: lead.leadAgent?.tasks ?? [], sortedSubs: lead.secondarySubagents
-        )
+        return agentSessionBody(agentTitle: lead.label, projSlug: lead.slug, projLabel: lead.label, isNamedProjectLead: true, item: lead.leadAgent?.representative, sessTasks: lead.leadAgent?.tasks ?? [], sortedSubs: lead.secondarySubagents, ownerTasks: lead.ownerTasks)
     }
 
     func generalProjectCanvas(canon: String) -> some View {
@@ -137,9 +134,10 @@ extension CalmRailV5RootView {
                     if !projTabs.isEmpty {
                         HStack(spacing: 4) {
                             ForEach(Array(projTabs.enumerated()), id: \.element.id) { idx, tab in
-                                let cnt = tab.id == "not_started" ? nsA.count : (tab.id == "in_progress" ? ipA.count : dnA.count)
+                                let isDoneTab = tab.id == "done"
+                                let cnt = tab.id == "not_started" ? nsA.count : (tab.id == "in_progress" ? ipA.count : unA.count)
                                 let nm = tab.id == "not_started" ? "Not started" : (tab.id == "in_progress" ? "In progress" : "Done")
-                                quietFilterTab(nm, count: cnt, active: eff == tab.id) { projFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
+                                quietFilterTab(nm, count: cnt, active: eff == tab.id, hideZero: isDoneTab, countColor: isDoneTab ? Ink.good : nil) { projFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
                             }
                         }
                     }
@@ -161,17 +159,21 @@ extension CalmRailV5RootView {
                 }
             }
         }
+        .task(id: "pf-gen:\(canon):\(all.first?.id ?? 0):\(all.count)") {
+            s.prefetchTopTasks(from: all, limit: 8)
+        }
     }
 
     func agentCanvas(sessionKey: String, focusTaskId: Int) -> some View {
         let rk = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask })?.groupKey ?? sessionKey
         let sessTasks = IdeStore.sortPanelTasks(s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && ($0.groupKey == rk || $0.groupKey == sessionKey) })
+        let ownerTasks = IdeStore.sortPanelTasks(s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && $0.isOwnerTask && ($0.groupKey == rk || $0.groupKey == sessionKey) })
         let fb = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask }) ?? (s.loadedTask?.id == focusTaskId && s.loadedTask?.isOwnerTask == false ? s.loadedTask : nil) ?? s.task
         let item = sessTasks.first(where: { $0.id == focusTaskId }) ?? sessTasks.first(where: { $0.countsAsWaiting }) ?? sessTasks.first(where: { $0.status == "working" }) ?? sessTasks.first ?? fb
         let slug = CalmRailModel.canonicalProjectSlug(item?.project ?? "", projects: s.projects), projLabel = CalmRailModel.projectLabel(for: slug, projects: s.projects)
         let agentTitle = CalmRailModel.stableSessionTitle(for: sessTasks, fallback: item)
         let named = CalmRailModel.isNamedProject(slug) && (CalmRailModel.projectHasFolder(slug, projects: s.projects) || !s.projects.contains { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
-        return agentSessionBody(agentTitle: named ? projLabel : agentTitle, projSlug: slug, projLabel: projLabel, isNamedProjectLead: named, item: item, sessTasks: sessTasks, sortedSubs: SubagentItem.sorted(s.subagents))
+        return agentSessionBody(agentTitle: named ? projLabel : agentTitle, projSlug: slug, projLabel: projLabel, isNamedProjectLead: named, item: item, sessTasks: sessTasks, sortedSubs: SubagentItem.sorted(s.subagents), ownerTasks: ownerTasks)
     }
 
     func rightPanelToggleButton(ownerWaiting: Int = 0, activeSubs: Int = 0) -> some View {
@@ -183,19 +185,20 @@ extension CalmRailV5RootView {
         }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
     }
 
-    func agentSessionBody(agentTitle: String, projSlug slug: String, projLabel: String, isNamedProjectLead: Bool, item: TaskItem?, sessTasks: [TaskItem], sortedSubs: [SubagentItem]) -> some View {
+    func agentSessionBody(agentTitle: String, projSlug slug: String, projLabel: String, isNamedProjectLead: Bool, item: TaskItem?, sessTasks: [TaskItem], sortedSubs: [SubagentItem], ownerTasks: [TaskItem] = []) -> some View {
         let activeSubs = sortedSubs.filter(\.isWorking), ownerWaitingSubs = sortedSubs.filter(\.isOwnerWaiting)
         let projItem = s.projects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
         let rt = CalmRailModel.sessionRuntimeStatus(for: item, tasks: sessTasks, activeSubsCount: activeSubs.count, project: projItem, vmConnected: s.vmConnected)
         let visible = CalmRailModel.filterVisibleSessionTasks(sessTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects), scopeKey = isNamedProjectLead ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? "")"
-        let nsT = visible.filter { CalmRailModel.isTaskNotStarted($0, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
-        let ipT = visible.filter { CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
-        let dnT = visible.filter { CalmRailModel.isTaskDone($0) }, unT = visible.filter { CalmRailModel.isTaskUnreadDone($0) }
+        let inProgIds = CalmRailModel.inProgressTaskIds(from: visible, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects)
+        let nsT = visible.filter { !inProgIds.contains($0.id) && !CalmRailModel.isTaskDone($0) && $0.status != "dropped" } + ownerTasks.filter { $0.status != "dropped" && !CalmRailModel.isTaskDone($0) }
+        let ipT = visible.filter { inProgIds.contains($0.id) }
+        let dnT = visible.filter { CalmRailModel.isTaskDone($0) } + ownerTasks.filter { CalmRailModel.isTaskDone($0) }, unT = visible.filter { CalmRailModel.isTaskUnreadDone($0) }
         let unreadCnt = max(unT.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
         let isXfer = item != nil && transferringId == item?.id
         let filterTabs = CalmRailModel.taskFilterTabs(notStarted: nsT.count, inProgress: ipT.count, unread: unT.count, done: dnT.count, includePrompts: true)
         let eff = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
-        let filtered = visible.filter { CalmRailModel.matchesTaskFilter($0, filter: eff, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
+        let filtered = eff == "not_started" ? nsT : (eff == "in_progress" ? ipT : dnT)
         let ordered = eff == "done" ? CalmRailModel.sortDoneTasks(filtered) : filtered
         let groups = CalmRailModel.groupFollowUpThreads(ordered, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, expandedSet: expandedThreads, collapsedSet: collapsedThreads, defaultExpandAll: eff == "not_started" || eff == "in_progress")
         let mutedRt = isXfer ? (transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText) : (rt.location.isEmpty ? rt.label : rt.location)
@@ -206,9 +209,10 @@ extension CalmRailV5RootView {
                         if tab.id == "prompts" {
                             quietFilterTab("Prompts", active: eff == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("Prompts (⌘\(idx + 1))")
                         } else {
-                            let cnt = tab.id == "not_started" ? nsT.count : (tab.id == "in_progress" ? ipT.count : dnT.count)
+                            let isDoneTab = tab.id == "done"
+                            let cnt = tab.id == "not_started" ? nsT.count : (tab.id == "in_progress" ? ipT.count : unreadCnt)
                             let nm = tab.id == "not_started" ? "Not started" : (tab.id == "in_progress" ? "In progress" : "Done")
-                            quietFilterTab(nm, count: cnt, active: eff == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
+                            quietFilterTab(nm, count: cnt, active: eff == tab.id, hideZero: isDoneTab, countColor: isDoneTab ? Ink.good : nil) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
                         }
                     }
                 }
@@ -231,7 +235,7 @@ extension CalmRailV5RootView {
                 rightPanelToggleButton(ownerWaiting: ownerWaitingSubs.count, activeSubs: activeSubs.count)
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
-            if item != nil || isNamedProjectLead {
+            if item != nil || isNamedProjectLead || !ownerTasks.isEmpty {
                 let timelineScopeKey = PromptTimelineStore.scopeKey(projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id)
                 SessionTimelineScrollWrapper(
                     s: s, timelineScopeKey: timelineScopeKey, isPromptsTab: eff == "prompts",
@@ -241,16 +245,7 @@ extension CalmRailV5RootView {
                         VStack(alignment: .leading, spacing: 14) {
                             if eff == "prompts" {
                                 if !ownerWaitingSubs.isEmpty {
-                                    let n = ownerWaitingSubs.count, targetSub = ownerWaitingSubs[0]
-                                    FlatHairlineList {
-                                        HStack(spacing: 10) {
-                                            Circle().fill(Ink.honey).frame(width: 6, height: 6)
-                                            Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                            Button { _ = s.openSubagentTab(subId: targetSub.id, title: targetSub.name.isEmpty ? "Subagent" : targetSub.name, taskId: item?.id ?? targetSub.taskId, projectSlug: slug) } label: {
-                                                Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
-                                            }.buttonStyle(HandPlain()).handCursor()
-                                        }.padding(.horizontal, 4).frame(minHeight: 44)
-                                    }
+                                    FlatHairlineList { waitingSubagentBanner(ownerWaitingSubs, parentTaskId: item?.id ?? 0, slug: slug) }
                                 }
                                 PromptTimelineView(
                                     s: s, projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id, projectLabel: isNamedProjectLead ? projLabel : agentTitle,
@@ -260,14 +255,7 @@ extension CalmRailV5RootView {
                                 let shownGroups = Array(groups.prefix(taskVisibleLimit))
                                 LazyFlatHairlineList {
                                     if !ownerWaitingSubs.isEmpty {
-                                        let n = ownerWaitingSubs.count, targetSub = ownerWaitingSubs[0]
-                                        HStack(spacing: 10) {
-                                            Circle().fill(Ink.honey).frame(width: 6, height: 6)
-                                            Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                            Button { _ = s.openSubagentTab(subId: targetSub.id, title: targetSub.name.isEmpty ? "Subagent" : targetSub.name, taskId: item?.id ?? targetSub.taskId, projectSlug: slug) } label: {
-                                                Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
-                                            }.buttonStyle(HandPlain()).handCursor()
-                                        }.padding(.horizontal, 4).frame(minHeight: 44)
+                                        waitingSubagentBanner(ownerWaitingSubs, parentTaskId: item?.id ?? 0, slug: slug)
                                         if !shownGroups.isEmpty { Hair() }
                                     }
                                     if groups.isEmpty && ownerWaitingSubs.isEmpty {
@@ -292,5 +280,20 @@ extension CalmRailV5RootView {
                 VStack(spacing: 10) { Spinner(); Text("Loading agent session…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .task(id: "pf-sess:\(scopeKey):\(item?.id ?? 0):\(visible.first?.id ?? 0):\(visible.count)") { s.prefetchTopTasks(from: visible, limit: 8) }
+    }
+
+    private func waitingSubagentBanner(_ subs: [SubagentItem], parentTaskId: Int, slug: String) -> some View {
+        let n = subs.count, sub = subs[0], pTid = parentTaskId > 0 ? parentTaskId : sub.taskId
+        return Button {
+            _ = s.openSubagentTab(subId: sub.id, title: sub.name.isEmpty ? "Subagent" : sub.name, taskId: pTid, projectSlug: slug)
+            if s.inspectedSubagent?.id != sub.id { s.openSubagentHistory(sub, parentTaskId: pTid) }
+        } label: {
+            HStack(spacing: 10) {
+                Circle().fill(Ink.honey).frame(width: 6, height: 6)
+                Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+            }.padding(.horizontal, 4).frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).handCursor()
     }
 }

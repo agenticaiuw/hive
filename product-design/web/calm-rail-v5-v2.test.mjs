@@ -7,8 +7,11 @@ import {
   createDynamicTabsState, renderDynamicRpTabBarHtml, scopeStorageKey, defaultRpTabs,
   activeBackingSubagent, waitingBlockerLabel, filterVisibleSessionTasks, isTaskInProgress, countTaskFilterBuckets, fileTypeIconSvg,
   renderPromptTimelineHtml, normalizePromptTrace, buildProjectFileTree, extractSessionMentionedFiles, renderThoughtDisclosureHtml, renderRightPanelHtml, sanitizeSubagentText, sanitizeSubagentLogRows,
+  isTouchMobileDevice, syncVisualViewport, bindVisualViewport, uploadAttachmentWithProgress, prefetchTaskOutcomes,
 } from './calm-rail-v5.js';
-import { devicesPageHtml, taskOutcomeWorkspaceHtml, stepRowHtml } from './panels.js';
+import { dedupeTraceSubagents } from './calm-rail-v5-timeline.js';
+import { collectPrefetchTaskIds, adjacentPrefetchIds, patchTimelineListInPlace } from './calm-rail-v5-tabs.js';
+import { devicesPageHtml, taskOutcomeWorkspaceHtml, stepRowHtml, formatHonestTiming } from './panels.js';
 import { decorateTaskWorkspaceHtml, taskProof, foldLogBlocks } from './chat.js';
 import { summarizeStepGroup } from './trace-craft.js';
 
@@ -67,8 +70,8 @@ test('v2 Phase 1: flat 1px-hairline list, minimal header, clean core rail (no Ch
   assert.ok(html.includes('class="v5-flat-list"') && !html.includes('<div class="v5-card"><div class="v5-srow'), 'task list uses flat 1px-hairline container, not outer boxed card');
   assert.ok(subBar.includes('data-v5-atfilt="prompts"') && subBar.includes('data-v5-atfilt="done"') && subBar.includes('>Cloud<') && subBar.includes('data-v5-runtime-menu="1"') && subBar.includes('data-v5-rp-toggle="1"') && !subBar.includes('v5-hdr-title') && !html.includes('v5-grp-hd'));
   assert.ok(!subBar.includes('>Running in Cloud<') && !subBar.includes('v5-rt-badge') && !subBar.includes('Panel ('), 'minimal header omits heavy runtime pill & Panel (N) pill');
-  // Core left sidebar has ONLY Home, Add-ons, Projects | Sessions, Knowledge, Settings — ZERO Chat, Work, Objects!
-  assert.ok(rail.includes('data-v5-route="home"') && rail.includes('data-v5-route="addons"') && rail.includes('data-v5-railtab="projects"') && rail.includes('data-v5-railtab="sessions"') && rail.includes('data-v5-route="view"') && rail.includes('data-v5-settings="1"'));
+  // Core left sidebar has ONLY Home, Add-ons, Projects | Sessions, and Settings in footer (Knowledge moved into Settings) — ZERO Chat, Work, Objects!
+  assert.ok(rail.includes('data-v5-route="home"') && rail.includes('data-v5-route="addons"') && rail.includes('data-v5-railtab="projects"') && rail.includes('data-v5-railtab="sessions"') && !rail.includes('data-v5-route="view"') && !rail.includes('>Knowledge<') && rail.includes('data-v5-settings="1"') && renderCalmRailShellHtml({ state: st, ui: { route: 'home', settingsOpen: true, settingsTab: 'knowledge' }, projects: derived, views: [{ id: 'notes', label: 'Knowledge Base', kinds: ['note'], items: [{ id: 1, kind: 'note', title: 'Token spec', updated: now }] }], market: [], esc }).includes('Token spec'));
   assert.ok(!rail.includes('data-v5-route="chat"') && !rail.includes('data-v5-route="work"') && !rail.includes('data-v5-route="objects"') && !rail.includes('>Chat<') && !rail.includes('>Work<') && !rail.includes('>Objects<'), 'R645: unrequested Chat, Work, and Objects must NOT render in left sidebar');
   assert.ok(!rail.includes('Always-On') && !rail.includes('Projects (') && rail.includes('v5-rail-loc'));
   // Standalone Logs tab/button removed from project/session filter bar
@@ -183,7 +186,7 @@ test('v2 Wave-2: Prompt Timeline default tab, lazy Trace (Thinking + file-type-i
   }), staleCk, st.tasks, esc);
   assert.ok(wsLive.includes('In progress') && !wsLive.includes('Up next') && !wsLive.includes('Waiting on you'), 'delegated running task must show In progress');
   assert.ok(wsLive.includes('>now<') && !wsLive.includes('>1h<'), 'delegated running task header must use fresh subagent timestamp, never stale 1h parent updated');
-  assert.ok(wsLive.includes('<details class="task-drawer" open>') && wsLive.includes('Web Builder') && wsLive.includes('Writing timeline.js') && wsLive.includes('data-v5-open-sub="agent-20"') && wsLive.includes('>Inspect</button>'));
+  assert.ok(wsLive.includes('<details class="task-drawer" open>') && wsLive.includes('Web Builder') && wsLive.includes('Writing timeline.js') && wsLive.includes('data-v5-open-sub="agent-20"') && !wsLive.includes('>Inspect</button>'));
   assert.ok(wsLive.includes('v5-ft-ico') && wsLive.includes('data-v5-open-file="product-design/web/calm-rail-v5-timeline.js"'));
   assert.equal(waitingBlockerLabel({ id: 999, status: 'waiting_on', depends_on_ids: [888] }, { allTasks: [] }), 'Waiting on prerequisite', 'dependency fallback must not leak raw #id');
   for (const ext of ['a.rs', 'b.swift', 'c.ts', 'd.js', 'e.svelte', 'f.py', 'g.md', 'h.json', 'i.css', 'j.html', 'k.sh', 'l.sql', 'm.toml', 'n.png']) {
@@ -245,11 +248,10 @@ test('Task Detail declutter: minimal top bar, single quiet metadata row under H1
     }),
     waitTask, [depA, depB, waitTask], esc,
   );
-  // 1. No redundant .task-ws-head toolbar bar, no pill status chips, H1 title first followed by single metadata row
-  assert.ok(!wsHtml.includes('task-ws-head') && !wsHtml.includes('class="pill'), 'redundant status toolbar bar & pills must be deleted');
-  assert.ok(wsHtml.includes('<h1 class="task-ws-title">Ship final release</h1>'));
+  // 1. Title & aligned actions inside .task-ws-head row, zero pill status chips, H1 title before single metadata row
+  assert.ok(wsHtml.includes('class="task-ws-head"') && wsHtml.includes('<h1 class="task-ws-title">Ship final release</h1>') && !wsHtml.includes('class="pill'), 'title and aligned actions live in .task-ws-head with zero status pills');
   assert.ok(wsHtml.indexOf('<h1 class="task-ws-title">') < wsHtml.indexOf('class="task-ws-meta"'), 'single metadata row must render right under H1 title');
-  assert.ok(wsHtml.includes('Up next') && wsHtml.includes('1m') && wsHtml.includes('class="task-ws-ghost"') && wsHtml.includes('>Listen</button>') && wsHtml.includes('>Mark done</button>'));
+  assert.ok(wsHtml.includes('Up next') && wsHtml.includes('1m') && wsHtml.includes('class="task-ws-ghost"') && wsHtml.includes('<span>Listen</span>') && wsHtml.includes('>Mark done</button>'));
   // 2. Dependencies: strictly ONE compact clickable line, NO duplicate up-next-note sentence, NO dep-chip pills
   assert.ok(wsHtml.includes('class="task-ws-deps"') && wsHtml.includes('Waiting on ') && wsHtml.includes('onclick="openPanelTask(11)">Dep A</button>') && wsHtml.includes('onclick="openPanelTask(12)">Dep B</button>'));
   assert.ok(!wsHtml.includes('dep-chip') && !wsHtml.includes('dep-bar') && !wsHtml.includes('up-next-note'), 'dependencies must omit pill chips and duplicate text sentence');
@@ -462,9 +464,10 @@ test('R665/R669 Live Web v2 UX: sticky filter bar, sidebar Mac/Cloud icons, flat
     ] },
     allTasks: st.tasks, projectSlug: 'hive', now, renderMd: (md, e) => `<p>${e(md).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')}</p>`, esc,
   });
-  assert.ok(tlHtml.includes('class="v5-tl-fu-btn" data-v5-task="1"') && tlHtml.includes('Follow up on Ship flat timeline') && !tlHtml.includes('&gt; Follow up on') && !tlHtml.includes('Attachment: /var/lib/hive') && !tlHtml.includes('[Image 1:'));
-  assert.ok(tlHtml.includes('data-v5-tl-img="blob:http://localhost/abc"') && tlHtml.includes('data-v5-tl-img="/api/files/501-shot.png"') && tlHtml.includes('data-v5-open-file="/repo/notes.txt"'));
-  assert.ok(tlHtml.includes('class="v5-tl-reply"') && tlHtml.includes('>Lead<') && tlHtml.includes('<strong>great</strong>') && tlHtml.includes('data-v5-tl-img="/api/files/502-after.png"'));
+  const ownerOnlySlice = tlHtml.slice(0, tlHtml.indexOf('class="v5-tl-replies"'));
+  assert.ok(ownerOnlySlice.includes('class="v5-task-assoc-chip" data-task-assoc="1" data-v5-task="1"') && ownerOnlySlice.includes('Ship flat timeline') && !ownerOnlySlice.includes('v5-tl-img-btn') && !ownerOnlySlice.includes('Attachment: /var/lib/hive') && !ownerOnlySlice.includes('[Image 1:'));
+  assert.ok(ownerOnlySlice.includes('class="attachment attachment-img" data-v5-tl-img="/api/files/501"') && ownerOnlySlice.includes('>Image 1</button>') && ownerOnlySlice.includes('data-v5-tl-img="blob:http://localhost/abc"') && ownerOnlySlice.includes('>Image 2</button>') && ownerOnlySlice.includes('data-v5-open-file="/repo/notes.txt"'));
+  assert.ok(tlHtml.includes('class="v5-tl-reply"') && tlHtml.includes('>Lead<') && tlHtml.includes('<strong>great</strong>') && tlHtml.includes('v5-tl-img-btn" data-v5-tl-img="/api/files/502-after.png"'));
   assert.ok(tlHtml.includes('sinosphere-sans Lead') && tlHtml.includes('Lead Agent') && !tlHtml.includes('>Agent</button>'));
 
   await withFakeDom(async ({ listeners, clickAttr, getHtml }) => {
@@ -493,7 +496,10 @@ test('R665/R669 Live Web v2 UX: sticky filter bar, sidebar Mac/Cloud icons, flat
     const p2 = (async () => { for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('Failing prompt') }); })();
     assert.ok(getHtml().includes('Failing prompt') && getHtml().includes('Sending…'));
     rejectMsg(new Error('Network down')); await p2;
-    assert.ok(!getHtml().includes('Sending…') && !getHtml().includes('is-optimistic') && !getHtml().slice(0, getHtml().indexOf('v5-composer-dock')).includes('Failing prompt'));
+    assert.ok(!getHtml().includes('Sending…') && getHtml().includes('Queued offline — will retry') && getHtml().includes('data-v5-outbox-drop') && getHtml().includes('Failing prompt'));
+    await clickAttr({ v5OutboxDrop: getHtml().match(/data-v5-outbox-drop="([^"]+)"/)[1] });
+    const p3 = (async () => { for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('Invalid prompt') }); })();
+    rejectMsg(Object.assign(new Error('400 Bad Request'), { status: 400 })); await p3; assert.ok(!getHtml().includes('Queued offline') && !getHtml().slice(0, getHtml().indexOf('v5-composer-dock')).includes('Invalid prompt') && getHtml().includes('Invalid prompt'));
   });
 });
 
@@ -631,6 +637,9 @@ test('#4687/#4688 Web fixes: step diff stats & click-to-diff, SVG language logos
   assert.equal(isTaskInProgress(ck1, ctx), true);
   assert.equal(isTaskInProgress(ck2, ctx), false, '1 running subagent must never mark >1 task In progress simultaneously');
   assert.deepEqual(countTaskFilterBuckets([ck1, ck2], ctx), { notStarted: 1, inProgress: 1, unread: 0, done: 0 });
+  const w11 = Array.from({ length: 11 }, (_, i) => ({ id: 5000 + i, agent_id: 50, project: 'hive', mode: 'checklist', status: 'working', title: `Ck ${i}`, updated: now - i * 100 }));
+  assert.deepEqual(countTaskFilterBuckets(w11, { allTasks: w11, subagents: Array.from({ length: 4 }, (_, i) => ({ id: `sub-${i}`, task_id: 6000 + i, status: 'working' })), projects: [{ slug: 'hive', has_folder: true }] }), { notStarted: 7, inProgress: 4, unread: 0, done: 0 });
+  assert.deepEqual([countTaskFilterBuckets(w11, { allTasks: w11, subagents: [], projects: [{ slug: 'hive', has_folder: true }] }).inProgress, dedupeTraceSubagents([{ id: 'toolu_1', name: 'Auditor', status: 'working' }, { id: 'task-701', task_id: 701, name: 'Auditor', status: 'done', updated: now }])[0].status], [1, 'done']);
 
   // 3. Click-to-diff from Timeline + Task Detail .v5-step-file-btn, Lead reply 3-line clamp & full task-row clickability
   const longReply = 'Line one summary.\nLine two details.\nLine three notes.\nLine four extra context.\n' + 'verbose '.repeat(30);
@@ -798,4 +807,193 @@ test('#4687/#4688 Web fixes: step diff stats & click-to-diff, SVG language logos
     await new Promise(r => setTimeout(r, 15));
     assert.ok(pnpCalls >= 1 && getHtml().includes('Solve P vs NP'), 'named project with zero active tasks must still load historical prompts');
   });
+});
+
+test('#4740 Mobile Composer UX: visualViewport app-switch recovery, upload progress indicator, and Return=newline on mobile', async () => {
+  const now = 1_769_950_000_000;
+  // 1. isTouchMobileDevice() + enterkeyhint="enter" + Return inserts newline on mobile while sending on desktop
+  assert.equal(isTouchMobileDevice({ matchMedia: q => ({ matches: q.includes('coarse') }), innerWidth: 1280 }), true);
+  assert.equal(isTouchMobileDevice({ matchMedia: () => ({ matches: false }), ontouchstart: () => {}, innerWidth: 390 }), true);
+  assert.equal(isTouchMobileDevice({ matchMedia: () => ({ matches: false }), navigator: { maxTouchPoints: 0 }, innerWidth: 1280 }), false);
+
+  const origWin = globalThis.window, origMatch = globalThis.matchMedia;
+  const vvListeners = new Map(), winListeners = new Map(), docVars = new Map(), docClasses = new Set();
+  let scrolledTo = null, revealed = 0, fakeDocHidden = false;
+  const fakeComposer = { tagName: 'DIV', isContentEditable: true, classList: { contains: c => c === 'v5-comp-editor' }, getAttribute: () => 'true', closest: () => null, scrollIntoView() { revealed++; } };
+  const fakeVv = { height: 844, offsetTop: 0, addEventListener: (t, cb) => (vvListeners.get(t) || vvListeners.set(t, []).get(t)).push(cb) };
+  globalThis.window = {
+    innerWidth: 390, innerHeight: 844, scrollY: 44, scrollX: 0, visualViewport: fakeVv,
+    matchMedia: q => ({ matches: q.includes('coarse') }),
+    scrollTo(x, y) { scrolledTo = [x, y]; this.scrollY = y; },
+    addEventListener: (t, cb) => (winListeners.get(t) || winListeners.set(t, []).get(t)).push(cb),
+  };
+  globalThis.matchMedia = globalThis.window.matchMedia;
+  try {
+    await withFakeDom(async ({ listeners, docListeners, clickAttr, getHtml }) => {
+      Object.assign(globalThis.document, {
+        get hidden() { return fakeDocHidden; }, activeElement: fakeComposer,
+        documentElement: { clientHeight: 844, style: { setProperty: (k, v) => docVars.set(k, v) }, classList: { toggle: (c, f) => (f ? docClasses.add(c) : docClasses.delete(c)) } },
+      });
+      const st = { now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10 }], tasks: [{ id: 101, agent_id: 10, project: 'hive', title: 'Task 1', status: 'working', mode: 'direct', updated: now }] };
+      const byId = new Map(st.tasks.map(t => [t.id, t]));
+      let submitted = 0;
+      const ctl = createCalmRailV5Controller({
+        api: async () => ({ ok: true, log: [], subagents: [] }), esc, byId: () => byId, getState: () => st,
+        renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+      });
+      ctl.openProject('hive');
+      assert.ok(getHtml().includes('enterkeyhint="enter"') && !getHtml().includes('enterkeyhint="send"'), 'mobile composers must render enterkeyhint="enter"');
+
+      // Mobile Enter must NOT preventDefault or submit; desktop Enter MUST submit
+      let prevented = false;
+      const fakeEd = { classList: { contains: c => c === 'v5-comp-editor' }, closest: () => ({ requestSubmit() { submitted++; } }), scrollIntoView() {} };
+      for (const cb of listeners.get('keydown') || []) cb({ key: 'Enter', shiftKey: false, isComposing: false, target: fakeEd, preventDefault() { prevented = true; } });
+      assert.equal(prevented, false, 'mobile Return must let browser insert newline');
+      assert.equal(submitted, 0);
+      globalThis.window.matchMedia = () => ({ matches: false }); globalThis.window.innerWidth = 1280;
+      globalThis.matchMedia = globalThis.window.matchMedia;
+      for (const cb of listeners.get('keydown') || []) cb({ key: 'Enter', shiftKey: false, isComposing: false, target: fakeEd, preventDefault() { prevented = true; } });
+      assert.equal(prevented, true); assert.equal(submitted, 1, 'desktop Enter must still submit');
+      globalThis.window.matchMedia = q => ({ matches: q.includes('coarse') }); globalThis.window.innerWidth = 390;
+
+      // 2. syncVisualViewport() + visibilitychange / pageshow / iOS __hiveSyncViewport recovery
+      fakeVv.height = 490; fakeVv.offsetTop = 24;
+      const snap = syncVisualViewport({ win: globalThis.window, doc: globalThis.document, resetScroll: true, revealFocused: true });
+      assert.deepEqual(snap, { height: 490, offsetTop: 24, kbInset: 330 });
+      assert.equal(docVars.get('--vv-h'), '490px');
+      assert.equal(docVars.get('--vv-top'), '24px');
+      assert.equal(docVars.get('--kb-inset'), '330px');
+      assert.ok(docClasses.has('hive-kb-open'));
+      assert.deepEqual(scrolledTo, [0, 0]);
+      assert.ok(revealed >= 1);
+
+      fakeVv.height = 510; fakeVv.offsetTop = 10; fakeDocHidden = false;
+      for (const cb of docListeners.get('visibilitychange') || []) cb();
+      assert.equal(docVars.get('--vv-h'), '510px');
+      fakeVv.height = 480; fakeVv.offsetTop = 0;
+      for (const cb of winListeners.get('pageshow') || []) cb();
+      assert.equal(docVars.get('--vv-h'), '480px');
+      assert.equal(docVars.get('--kb-inset'), '364px');
+
+      // 3. Attachment upload progress (0% -> 50% -> 100%) + error/Retry + non-XHR fallback
+      const origXhr = globalThis.XMLHttpRequest, origCreateUrl = globalThis.URL?.createObjectURL;
+      const xhrInstances = [];
+      globalThis.XMLHttpRequest = class {
+        constructor() { this.upload = {}; this.headers = {}; xhrInstances.push(this); }
+        open(m, u) { this.method = m; this.url = u; }
+        setRequestHeader(k, v) { this.headers[k] = v; }
+        send() {}
+      };
+      if (globalThis.URL) globalThis.URL.createObjectURL = () => 'blob:mock-preview';
+      try {
+        const fakeFile = Object.assign(new Blob(['png'], { type: 'image/png' }), { name: 'photo.png' });
+        for (const cb of listeners.get('paste') || []) cb({ preventDefault() {}, clipboardData: { files: [fakeFile], items: [] } });
+        assert.ok(getHtml().includes('Uploading 0%') && getHtml().includes('blob:mock-preview') && getHtml().includes('v5-att-bar'), 'pasted image must immediately show preview + 0% upload progress');
+        xhrInstances[0].upload.onprogress({ lengthComputable: true, loaded: 1024, total: 2048 });
+        assert.ok(getHtml().includes('Uploading 50%'), 'progress event must update percentage to 50%');
+        xhrInstances[0].status = 500; xhrInstances[0].responseText = '{"error":"Gateway timeout"}'; xhrInstances[0].onload();
+        await new Promise(r => setTimeout(r, 10));
+        assert.ok(getHtml().includes('data-v5-att-retry="0"') && getHtml().includes('Retry'), 'failed upload must display Retry action');
+        await clickAttr({ v5AttRetry: '0' });
+        assert.equal(xhrInstances.length, 2);
+        xhrInstances[1].status = 200; xhrInstances[1].responseText = '{"path":"/tmp/photo.png"}'; xhrInstances[1].onload();
+        await new Promise(r => setTimeout(r, 10));
+        assert.ok(getHtml().includes('Image 1') && !getHtml().includes('Uploading ') && !getHtml().includes('data-v5-att-retry'), 'completed upload must replace progress with final Image 1 chip');
+      } finally {
+        globalThis.XMLHttpRequest = origXhr;
+        if (globalThis.URL && origCreateUrl) globalThis.URL.createObjectURL = origCreateUrl;
+      }
+      // Fallback when XMLHttpRequest is unavailable
+      const fbSeen = [];
+      const fbPath = await uploadAttachmentWithProgress({ name: 'doc.txt', file: { data: 'aGk=' } }, { api: async () => ({ path: '/tmp/doc.txt' }), onProgress: p => fbSeen.push(p) });
+      assert.deepEqual(fbSeen, [null]);
+      assert.equal(fbPath, '/tmp/doc.txt');
+
+      const v5Css = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.css'), 'utf8');
+      const swiftSrc = fs.readFileSync(path.join(import.meta.dirname, '../../automation/phone/ios/ui/App.swift'), 'utf8');
+      assert.ok(v5Css.includes('var(--vv-h, 100dvh)') && v5Css.includes('var(--vv-top, 0px)') && v5Css.includes('hive-kb-open'));
+      assert.ok(swiftSrc.includes('window.__hiveSyncViewport?.()') && swiftSrc.includes('didBecomeActiveNotification'));
+    });
+  } finally {
+    globalThis.window = origWin; globalThis.matchMedia = origMatch;
+  }
+});
+
+test('#4739/#4742/#4743/#4744/#4747/#4749/#4750 Web & Mobile Design Overhaul invariants', async () => {
+  const now = 1_770_000_000_000;
+  const v5Css = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.css'), 'utf8');
+  const appCss = fs.readFileSync(path.join(import.meta.dirname, 'app.css'), 'utf8');
+
+  // 1. #4742: Decluttered resting task rows (no Took Xm on done, no chevron, hover swap without opacity:0 width reservation, 2-line mobile wrap)
+  const doneT = { id: 601, agent_id: 10, project: 'hive', title: 'Implement Antigravity Web Design Overhaul across all viewports', status: 'done', mode: 'checklist', estimated_mins: 21, started_at: now - 300_000, completed_at: now - 278_000, updated: now - 3_600_000, reviewed_at: 0 };
+  const stRows = { now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10 }], tasks: [doneT] };
+  const rowShell = renderCalmRailShellHtml({ state: stRows, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTaskFilter: 'done' }, projects: deriveProjects(stRows), views: [], market: [], esc });
+  const rowHtml = rowShell.slice(rowShell.indexOf('data-v5-task-row="601"'), rowShell.indexOf('</div>', rowShell.indexOf('data-v5-task-row="601"')));
+  assert.ok(!rowHtml.includes('Took ') && !rowHtml.includes('v5-chev') && rowHtml.includes('v5-row-rest-meta') && rowHtml.includes('v5-row-hover-acts'));
+  const tlRowHtml = renderPromptTimelineHtml({ timeline: { prompts: [{ id: 'p-row', at: now - 60_000, who: 'owner', text: 'Check row', tasks: [{ id: 601, title: doneT.title, status: 'done', updated: doneT.updated, unread: true }], trace_summary: { has_trace: false } }] }, allTasks: [doneT], now, esc });
+  assert.ok(!tlRowHtml.includes('Took ') && !tlRowHtml.slice(tlRowHtml.indexOf('data-v5-task-row="601"')).includes('v5-chev'));
+  assert.ok(v5Css.includes('.v5-row-hover-acts { display:none;') && v5Css.includes('-webkit-line-clamp:2') && v5Css.includes('.v5-srow[data-v5-task-done="1"]:hover .v5-row-rest-meta'));
+
+  // 2. #4739/#4743/#4750: Single mobile detail header, touch comment pill hidden, calm metadata (<5s suppressed, no Est/Took cram), inline file links without 999px capsule, aligned title+actions with Listen icon, clean subagent & preference rows, generous timeline spacing
+  assert.ok(v5Css.includes('.v5-shell:has(.v5-task-canvas) .v5-mob-bar { display:none; }'));
+  assert.ok(appCss.includes('@media (hover:none), (pointer:coarse) { .ev-shot-wrap > .el-comment-btn, .outcome-frame-wrap > .el-comment-btn { display:none !important; } }'));
+  assert.ok(appCss.includes('.md-rich a.hive-jump { display:inline; padding:1px 5px; border-radius:4px; border:0;'));
+  assert.ok(v5Css.includes('.v5-tl-list { display:flex; flex-direction:column; gap:36px; }') && v5Css.includes('.v5-tl-step { border-bottom:0; padding:3px 2px; }'));
+  assert.equal(formatHonestTiming({ status: 'done', estimated_mins: 21, active_ms: 800 }).activeText, '');
+  assert.equal(formatHonestTiming({ status: 'done', estimated_mins: 21, active_ms: 22_000 }).activeText, 'Took 22s');
+  const wsDetail = taskOutcomeWorkspaceHtml({
+    inspected: { ...doneT, status: 'working', completed_at: 0 },
+    det: { outcome: 'Summary.', active_subagent: { id: 'sub-1', name: 'UI Auditor', status: 'working', model: 'Gemini', effort: 'high' }, recalled: [{ kind: 'rule', id: 1, title: 'Obsidian', changed_to: 'Flat rows', source: 'influence' }] },
+    pTasks: [], subagents: [], hasCanvas: false, kept: false, now, ago: () => 'now', esc,
+  });
+  assert.ok(wsDetail.includes('class="task-ws-head"') && wsDetail.includes('<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>') && wsDetail.includes('task-ws-acts-menu'));
+  assert.ok(!wsDetail.includes('>Inspect</button>') && !wsDetail.includes('>Review</small>') && !wsDetail.slice(wsDetail.indexOf('sub-live-card'), wsDetail.indexOf('class="md-rich"')).includes('In progress'));
+
+  // 3. #4744: Zero-shift .task-ws-skel on loading && stale + bounded/deduped prefetchTaskOutcomes
+  const wsLoading = taskOutcomeWorkspaceHtml({ inspected: { id: 701, title: 'Truncated item', status: 'done', outcome: 'Half-cut 240-char preview…', outcome_complete: false, updated: now }, det: null, loading: true, pTasks: [], now, ago: () => 'now', esc });
+  assert.ok(wsLoading.includes('class="task-ws-skel"') && !wsLoading.includes('Loading remaining details') && !wsLoading.includes('Half-cut 240-char preview'));
+  let maxConcurrent = 0, activeCalls = 0; const fetchedIds = [];
+  const fetcher = id => {
+    fetchedIds.push(id); activeCalls++; maxConcurrent = Math.max(maxConcurrent, activeCalls);
+    return new Promise(r => setTimeout(() => { activeCalls--; r({ id }); }, 12));
+  };
+  await Promise.all([
+    prefetchTaskOutcomes([1, 2, 3, 4, 5, { id: 6, outcome_complete: true }, 7], fetcher, { isCached: id => id === 7 }),
+    prefetchTaskOutcomes([1, 2, 8], fetcher, { isCached: id => id === 7 }),
+  ]);
+  assert.ok(maxConcurrent <= 3, `prefetch concurrency must stay <= 3 (got ${maxConcurrent})`);
+  assert.deepEqual([...fetchedIds].sort((a, b) => a - b), [1, 2, 3, 4, 5, 8]);
+  assert.deepEqual(collectPrefetchTaskIds([{ id: 1, outcome_complete: true }, { id: 2, status: 'done', reviewed_at: 0, updated: 10 }, { id: 3, status: 'working', updated: 20 }], 8).map(t => t.id), [2, 3]);
+  assert.deepEqual(adjacentPrefetchIds(20, [10, 20, 30, 40], []), [10, 30, 40]);
+
+  // 4. #4749: Mobile full-width filter bar + unread-only Done tab
+  assert.ok(v5Css.includes('.v5-filter-tabs { width:100%; display:flex; justify-content:space-between;'));
+
+  // 5. #4752: Timeline DOM patching preserves unchanged prompt nodes + viewport scroll avoids resetting scroll without keyboard
+  const mkNode = (pid, html, cls = 'v5-tl-group') => {
+    const n = {
+      className: cls, innerHTML: html, _pid: pid, _attrs: { 'data-v5-prompt-id': pid }, parent: null, nextSibling: null,
+      getAttribute: k => n._attrs[k] ?? null, querySelectorAll: () => [],
+      cloneNode: () => mkNode(pid, n.innerHTML, n.className),
+      remove() { if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n); },
+    };
+    return n;
+  };
+  const mkParent = (children = [], cls = '') => {
+    const findCls = (list, c) => { for (const x of list) { if (x.className === c) return x; const hit = x.children ? findCls(x.children, c) : null; if (hit) return hit; } return null; };
+    const p = { className: cls, children, firstChild: children[0] || null, querySelector: sel => (sel === '.v5-tl-list' ? findCls(children, 'v5-tl-list') : null), querySelectorAll: sel => (sel.includes('v5-tl-group') ? children.filter(c => c.className === 'v5-tl-group') : []), closest: sel => (sel === '.v5-grp' ? p._grp : null), insertBefore(node, ref) { node.parent = p; const i = ref ? children.indexOf(ref) : -1; if (children.includes(node)) children.splice(children.indexOf(node), 1); children.splice(i >= 0 ? i : children.length, 0, node); p.firstChild = children[0] || null; children.forEach((c, idx) => { c.nextSibling = children[idx + 1] || null; }); } };
+    children.forEach((c, idx) => { c.parent = p; c.nextSibling = children[idx + 1] || null; });
+    return p;
+  };
+  const p1Old = mkNode('p1', '<div>Prompt 1</div>'), p2Old = mkNode('p2', '<div>2m ago</div>');
+  const curList = mkParent([p1Old, p2Old], 'v5-tl-list'), curGrp = mkParent([curList], 'v5-grp'), curCanvas = mkParent([curGrp], 'v5-canvas'); curList._grp = curGrp;
+  const p1New = mkNode('p1', '<div>Prompt 1</div>'), p2New = mkNode('p2', '<div>3m ago</div>'), p3New = mkNode('p3', '<div>Prompt 3</div>');
+  const nxtList = mkParent([p1New, p2New, p3New], 'v5-tl-list'), nxtGrp = mkParent([nxtList], 'v5-grp'), nxtCanvas = mkParent([nxtGrp], 'v5-canvas'); nxtList._grp = nxtGrp;
+  assert.equal(patchTimelineListInPlace(curCanvas, nxtCanvas), true);
+  assert.equal(curList.children[0], p1Old, 'unchanged prompt node p1 must stay identical DOM node without flicker');
+  assert.equal(curList.children[1], p2Old); assert.equal(p2Old.innerHTML, '<div>3m ago</div>');
+  assert.equal(curList.children[2].getAttribute('data-v5-prompt-id'), 'p3');
+  let scrollCalls = 0;
+  syncVisualViewport({ win: { innerHeight: 844, scrollY: 120, scrollX: 0, visualViewport: { height: 844, offsetTop: 0 }, scrollTo() { scrollCalls++; } }, doc: { activeElement: null, documentElement: { clientHeight: 844, style: { setProperty() {} }, classList: { toggle() {} } } }, resetScroll: 'ifKeyboard' });
+  assert.equal(scrollCalls, 0, 'viewport scroll without open keyboard must never reset iOS scroll momentum');
 });

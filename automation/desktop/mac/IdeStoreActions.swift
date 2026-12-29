@@ -33,25 +33,46 @@ extension IdeStore {
         resetRemoteChat(keepCached: nil)
         refreshChat()
     }
-    func fetchTaskOutcome(_ id: Int, force: Bool = false, retryCount: Int = 0) {
-        guard id > 0 else { return }
-        if !force, let cur = taskOutcomes[id], let item = tasks.first(where: { $0.id == id }) {
-            let backingUpd = CalmRailModel.activeBackingSubagentItem(for: item, allTasks: allTasks, subagents: subagents, projects: projects)?.updated ?? 0
-            let wantTs = max(item.updated, backingUpd)
-            let curTs = max(cur.updated, cur.activeSubagent?.updated ?? 0)
-            if curTs >= wantTs && curTs > 0 { return }
+    func isTaskOutcomeCached(_ id: Int) -> Bool {
+        guard id > 0, let cur = taskOutcomes[id] else { return false }
+        guard let item = allTasks.first(where: { $0.id == id }) ?? (loadedTask?.id == id ? loadedTask : nil) else { return cur.updated > 0 }
+        let wantTs = max(item.updated, CalmRailModel.activeBackingSubagentItem(for: item, allTasks: allTasks, subagents: subagents, projects: projects)?.updated ?? 0)
+        return max(cur.updated, cur.activeSubagent?.updated ?? 0) >= wantTs && max(cur.updated, cur.activeSubagent?.updated ?? 0) > 0
+    }
+    func prefetchTopTasks(from list: [TaskItem], limit: Int = 8) { prefetchTaskOutcomes(CalmRailModel.topPrefetchTaskIds(from: list, limit: limit)) }
+    func prefetchTaskOutcomes(_ taskIds: [Int]) {
+        let lookup = Dictionary(allTasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for id in taskIds where id > 0 && !isTaskOutcomeCached(id) && !loadingTaskOutcomes.contains(id) && !activeOutcomePrefetches.contains(id) && !outcomePrefetchQueue.contains(id) && (lookup[id] ?? (loadedTask?.id == id ? loadedTask : nil))?.outcomeComplete != true {
+            outcomePrefetchQueue.append(id)
         }
+        pumpOutcomePrefetchQueue()
+    }
+    private func pumpOutcomePrefetchQueue() {
+        while activeOutcomePrefetches.count < 3, !outcomePrefetchQueue.isEmpty {
+            let id = outcomePrefetchQueue.removeFirst()
+            guard !isTaskOutcomeCached(id), !loadingTaskOutcomes.contains(id), !activeOutcomePrefetches.contains(id),
+                  (allTasks.first(where: { $0.id == id }) ?? (loadedTask?.id == id ? loadedTask : nil))?.outcomeComplete != true else { continue }
+            activeOutcomePrefetches.insert(id); fetchTaskOutcome(id, isPrefetch: true)
+        }
+    }
+    func fetchTaskOutcome(_ id: Int, force: Bool = false, retryCount: Int = 0, isPrefetch: Bool = false) {
+        guard id > 0 else { return }
+        if !isPrefetch {
+            explicitOutcomeRequests.insert(id); outcomePrefetchQueue.removeAll { $0 == id }
+            prefetchTaskOutcomes(CalmRailModel.adjacentPrefetchTaskIds(around: id, allTasks: allTasks, projects: projects, loadedTask: loadedTask))
+        }
+        if !force, isTaskOutcomeCached(id) { if isPrefetch { activeOutcomePrefetches.remove(id); pumpOutcomePrefetchQueue() }; return }
         if loadingTaskOutcomes.contains(id) { return }
-        loadingTaskOutcomes.insert(id)
-        taskOutcomeErrors.remove(id)
-        let _ = retryCount
+        loadingTaskOutcomes.insert(id); if !isPrefetch { taskOutcomeErrors.remove(id) }; let _ = retryCount
         Task {
-            defer { loadingTaskOutcomes.remove(id) }
-            // timeout=5 with idempotent=true performs 1 attempt + 1 automatic retry (~10s max total).
-            guard let r = await api("GET", "/api/tasks/\(id)/outcome", timeout: 5, idempotent: true) as? [String: Any] else {
-                taskOutcomeErrors.insert(id)
-                return
+            var fetchFailed = false
+            defer {
+                loadingTaskOutcomes.remove(id)
+                let wasExplicit = explicitOutcomeRequests.remove(id) != nil, wasPrefetch = activeOutcomePrefetches.remove(id) != nil
+                if fetchFailed && (!isPrefetch || wasExplicit) { taskOutcomeErrors.insert(id) }
+                if wasPrefetch { pumpOutcomePrefetchQueue() }
             }
+            guard let r = await api("GET", "/api/tasks/\(id)/outcome", timeout: 5, idempotent: true, silent: isPrefetch) as? [String: Any] else { fetchFailed = true; return }
             let parseThread: ([[String: Any]]) -> [TaskThreadItem] = { arr in
                 arr.compactMap { m in
                     let tid = (m["id"] as? NSNumber)?.intValue ?? 0
@@ -883,8 +904,10 @@ extension IdeStore {
     func replyToSubagent(taskId: Int, text: String, onDone: ((Bool) -> Void)? = nil) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard taskId > 0, !clean.isEmpty else { onDone?(false); return }
+        let wg = markWaitingClearedOptimistically(taskIds: [taskId]), cmid = UUID().uuidString
         Task {
-            let ok = await api("POST", "/api/tasks/\(taskId)/message", body: ["text": clean], timeout: 20) != nil
+            let ok = await api("POST", "/api/tasks/\(taskId)/message", body: ["text": clean, "client_msg_id": cmid], timeout: 20, idempotent: true) != nil
+            if !ok { rollbackOptimisticWaiting(gen: wg) }
             flash(ok ? "Sent reply to subagent." : "Couldn’t send reply to subagent.")
             refreshState(); refreshChat(); refreshInspectedSubagent()
             onDone?(ok)

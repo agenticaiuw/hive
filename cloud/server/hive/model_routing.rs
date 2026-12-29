@@ -348,6 +348,7 @@ pub(crate) fn missing_subagent_runtime_error(hive: &Hive, parent_provider: &str,
 }
 
 pub(crate) fn validate_subagent_runtime(hive: &Hive, task: i64, a: &Value) -> Result<(), String> {
+    // Allow `"auto"` for `model` and/or `effort` (routed adaptively); only reject omitted/blank values.
     let missing: Vec<&str> = ["provider", "model", "effort"]
         .into_iter()
         .filter(|k| s(&a[*k]).trim().is_empty())
@@ -412,23 +413,61 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
          - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted buckets such as Antigravity third-party Claude quota to healthy Gemini models).\n\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort to match task complexity and latency needs instead of inheriting blindly. Use faster/lighter models (e.g. flash/helium/haiku/mini) and `medium` effort ONLY for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes` (honoring R357); preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and latency needs instead of inheriting blindly. Phone-control (`phone_*`, iPhone/screen recording/tapping loops) and interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`) subagents MUST use healthy fast models (e.g. `gemini-helium` / `flash` / `haiku` / `mini`) with `low` or `medium` effort (or `\"auto\"`) rather than inheriting flagship `neon`/`opus`/`high`. Also use faster/lighter models (`gemini-helium`/`flash`/`haiku`/`mini`) and `medium` effort for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes` (honoring R357); preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
          - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
     )
 }
 
 
-/// Principled routing tier under R357: `FullRigor` by default; `FastReadOnlyScan` ONLY for bounded read-only/lookup/research/triage subagent scans with empty `writes`.
+/// Principled routing tier under R357: `FullRigor` by default; `FastReadOnlyScan` ONLY for bounded read-only/lookup/research/triage subagent scans with empty `writes`; `FastDeviceControl` for interactive phone/GUI/browser control loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutingTier { FullRigor, FastReadOnlyScan }
+pub enum RoutingTier { FullRigor, FastReadOnlyScan, FastDeviceControl }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdaptiveRoute { pub tier: RoutingTier, pub provider: String, pub model: String, pub effort: String, pub reason: &'static str }
 const HIGH_RIGOR_ROLES: &[&str] = &["coder", "coding", "engineer", "developer", "implementer", "implementation", "architect", "architecture", "debugger", "debugging", "verifier", "verification", "reviewer", "review", "tester", "testing", "writer", "editor", "builder", "security", "fix", "patch", "refactor", "migration", "deploy", "deployment"];
 const HIGH_RIGOR_TOKENS: &[&str] = &["implement", "implementation", "implementing", "edit", "editing", "modify", "modifying", "modification", "mutate", "mutating", "write", "writing", "rewrite", "rewriting", "patch", "patching", "refactor", "refactoring", "migrate", "migration", "migrating", "fix", "fixing", "hotfix", "bugfix", "coding", "deploy", "deploying", "deployment", "release", "releasing", "commit", "committing", "push", "pushing", "architect", "architecture", "architectural", "design", "redesign", "rfc", "debug", "debugging", "debugger", "diagnose", "diagnosis", "rootcause", "crash", "deadlock", "race", "regression", "bisect", "repro", "reproduce", "verify", "verifying", "verification", "verifier", "validate", "validation", "test", "tests", "testing", "unittest", "e2e", "review", "reviewing", "reviewer", "security", "vulnerability", "vulnerabilities", "exploit", "cve", "pentest", "compliance", "correctness", "proof", "prove", "formal", "benchmark", "benchmarks"];
 const HIGH_RIGOR_PHRASES: &[&str] = &["root cause", "code review", "pr review", "pull request", "security audit", "architecture review", "write code", "edit file", "edit files", "fix bug", "make changes", "apply patch"];
+const CODE_RIGOR_EXTRA_PHRASES: &[&str] = &["source code", "unit test", "cargo test", "build error", "compile error", "type error"];
+const CODE_RIGOR_EXTRA_TOKENS: &[&str] = &["compiler", "compile", "compiling", "backend", "frontend", "cargo", "rustc", "svelte", "sveltekit", "typescript", "javascript", "python", "swift", "rust", "sql", "sqlite", "endpoint", "endpoints", "codebase", "schema"];
+const NON_CODE_RIGOR_WORDS: &[&str] = &["test", "tests", "testing", "verify", "verifying", "verification", "verifier", "validate", "validation", "write", "writing", "design", "push", "pushing", "release", "releasing", "check", "benchmark", "benchmarks", "e2e", "fix", "fixing"];
+const DEVICE_CONTROL_ROLES: &[&str] = &["phone", "phone_control", "device_control", "gui", "gui_automation", "ui_automation", "browser_automation", "mobile_control"];
+const DEVICE_CONTROL_PHRASES: &[&str] = &["phone_", "phone control", "phone-control", "iphone", "ipad", "screen recording", "screen-recording", "record video", "record screen", "mac_input", "windows_input", "browser_click", "browser_type", "browser_scroll", "browser_open", "browser_navigate", "browser_screenshot", "gui control", "gui automation", "ui automation", "tap loop", "tapping loop"];
+const DEVICE_CONTROL_TOKENS: &[&str] = &["iphone", "ipad", "gui", "tap", "tapping", "swipe", "swiping", "screenrecord"];
+const SIMPLE_DEVICE_LOOP_TERMS: &[&str] = &["phone_screenshot", "screenshot", "tap", "tapping", "swipe", "swiping", "screen recording", "screen-recording", "record video", "record screen", "phone_open_app", "phone_unlock"];
 const FAST_SCAN_ROLES: &[&str] = &["read_only", "read-only", "readonly", "research", "researcher", "lookup", "triage", "scan", "scanner", "explorer", "scout", "index", "catalog"];
 const FAST_SCAN_KINDS: &[&str] = &["read_only", "read-only", "readonly", "research", "lookup", "triage", "scan", "audit", "inventory", "index", "summary", "summarize", "classify", "extract", "metadata"];
 fn is_unset_runtime(raw: &str) -> bool { matches!(raw.trim().to_ascii_lowercase().as_str(), "" | "auto" | "default") }
+fn has_non_device_writes(val: &Value) -> bool {
+    let is_tag = |tok: &str| ["device:", "account:", "phone:", "browser:", "app:", "ui:", "session:"].iter().any(|p| tok.trim().to_ascii_lowercase().starts_with(p));
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Array(a) => a.iter().any(|v| v.as_str().map(|x| !x.trim().is_empty() && !is_tag(x)).unwrap_or(!v.is_null())),
+        Value::String(st) => match st.trim() {
+            "" | "[]" => false,
+            t if t.starts_with('[') => serde_json::from_str::<Value>(t).map(|v| has_non_device_writes(&v)).unwrap_or(true),
+            t => !is_tag(t),
+        },
+        _ => true,
+    }
+}
+fn is_coding_or_rigor_intent(role: &str, kind: &str, combined: &str) -> bool {
+    let has_code_ext = combined.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')).any(|tok| {
+        let t = tok.trim_end_matches(['.', ':', '!', '?']);
+        [".rs", ".ts", ".tsx", ".js", ".jsx", ".svelte", ".swift", ".py", ".go", ".c", ".cpp", ".h", ".sql", ".toml", ".css", ".html"].iter().any(|ext| t.ends_with(ext) && t.len() > ext.len())
+    });
+    let code_role = |r: &str| !matches!(r, "tester" | "testing" | "verifier" | "verification") && (HIGH_RIGOR_ROLES.contains(&r) || matches!(r, "compiler" | "backend" | "frontend"));
+    code_role(role) || code_role(kind) || has_code_ext
+        || HIGH_RIGOR_PHRASES.iter().chain(CODE_RIGOR_EXTRA_PHRASES).any(|p| combined.contains(p))
+        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && !NON_CODE_RIGOR_WORDS.contains(&t) && (HIGH_RIGOR_TOKENS.contains(&t) || CODE_RIGOR_EXTRA_TOKENS.contains(&t)))
+}
+fn is_device_control_intent(spec: &Value, role: &str, kind: &str, combined: &str) -> bool {
+    if DEVICE_CONTROL_ROLES.contains(&role) || DEVICE_CONTROL_ROLES.contains(&kind) || DEVICE_CONTROL_PHRASES.iter().any(|p| combined.contains(p))
+        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && DEVICE_CONTROL_TOKENS.contains(&t)) { return true; }
+    let w_str = spec["writes"].to_string().to_ascii_lowercase();
+    (w_str.contains("device:") || w_str.contains("phone:") || w_str.contains("browser:"))
+        && ["screenshot", "record", "click", "type", "open", "unlock", "scroll", "navigate", "control", "tap", "swipe"].iter().any(|w| combined.contains(w))
+}
 fn has_non_empty_writes(val: &Value) -> bool {
     match val {
         Value::Null => false,
@@ -440,14 +479,24 @@ fn has_non_empty_writes(val: &Value) -> bool {
 }
 fn classify_routing_tier_with_reason(spec: &Value, is_subagent: bool) -> (RoutingTier, &'static str) {
     if !is_subagent { return (RoutingTier::FullRigor, "top-level owner task -> full rigor (R357)"); }
-    if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true
-        || !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) { return (RoutingTier::FullRigor, "explicit model/effort override preserved"); }
+    if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true {
+        return (RoutingTier::FullRigor, "explicit rigor override preserved");
+    }
     let mode = { let m = s(&spec["mode"]).trim().to_ascii_lowercase(); if m.is_empty() { s(&spec["subagent_mode"]).trim().to_ascii_lowercase() } else { m } };
     let is_ro_mode = matches!(mode.as_str(), "readonly" | "read_only" | "read-only");
-    if mode == "write" || spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor (R357)"); }
     let (role, kind) = (s(&spec["role"]).trim().to_ascii_lowercase(), s(&spec["kind"]).trim().to_ascii_lowercase());
     let prompt = { let p = s(&spec["prompt"]); if p.trim().is_empty() { s(&spec["quote"]) } else { p } };
     let combined = format!("{role} {kind} {} {prompt}", s(&spec["title"])).to_ascii_lowercase();
+    if is_device_control_intent(spec, &role, &kind, &combined)
+        && !has_non_device_writes(&spec["writes"])
+        && !is_coding_or_rigor_intent(&role, &kind, &combined)
+    {
+        return (RoutingTier::FastDeviceControl, "interactive phone/GUI/browser control -> healthy fast tier");
+    }
+    if !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) {
+        return (RoutingTier::FullRigor, "explicit model/effort override preserved");
+    }
+    if mode == "write" || spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor (R357)"); }
     if HIGH_RIGOR_ROLES.contains(&role.as_str()) || HIGH_RIGOR_ROLES.contains(&kind.as_str()) || HIGH_RIGOR_PHRASES.iter().any(|p| combined.contains(p))
         || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && HIGH_RIGOR_TOKENS.contains(&t)) { return (RoutingTier::FullRigor, "coding/architecture/verification/review intent -> full rigor (R357)"); }
     if is_ro_mode || spec["read_only"] == true || spec["readonly"] == true || FAST_SCAN_ROLES.contains(&role.as_str()) || FAST_SCAN_KINDS.contains(&kind.as_str()) {
@@ -502,7 +551,24 @@ pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Valu
     let (p_prov, p_mod, p_eff) = parent_row.map(|r| (s(&r["provider"]), s(&r["model"]), s(&r["effort"]))).unwrap_or_default();
     let exp_prov = s(&spec["provider"]).trim().to_string();
     let raw_prov = if !is_unset_runtime(&exp_prov) { exp_prov.clone() } else if !p_prov.trim().is_empty() { p_prov.clone() } else { hive.engine_name().into() };
-    let target_eff = if p_eff.trim().eq_ignore_ascii_case("low") { "low" } else { "medium" };
+    let target_eff = if tier == RoutingTier::FastDeviceControl {
+        let exp_eff = s(&spec["effort"]).trim().to_ascii_lowercase();
+        if exp_eff == "low" {
+            "low"
+        } else if is_unset_runtime(&exp_eff) {
+            let prompt = { let p = s(&spec["prompt"]); if p.trim().is_empty() { s(&spec["quote"]) } else { p } };
+            let combined = format!("{} {} {} {prompt}", s(&spec["role"]), s(&spec["kind"]), s(&spec["title"])).to_ascii_lowercase();
+            let simple_loop = SIMPLE_DEVICE_LOOP_TERMS.iter().any(|t| combined.contains(t))
+                && !["login", "signup", "checkout", "payment", "oauth", "form", "browser_type", "credential", "multi-step"].iter().any(|c| combined.contains(c));
+            if simple_loop { "low" } else { "medium" }
+        } else {
+            "medium"
+        }
+    } else if p_eff.trim().eq_ignore_ascii_case("low") {
+        "low"
+    } else {
+        "medium"
+    };
     let (canon_prov, eng_opt) = match hive.resolve_engine(&raw_prov) { Ok(eng) => (Hive::engine_id(&eng).into(), Some(eng)), Err(_) => (raw_prov, None) };
     let resolve_pair = |base_m: &str| eng_opt.as_ref().map(|eng| {
         hive.resolve_worker_selection(eng, base_m, target_eff).map(|(rm, re)| (canonicalize_display_model(super::model_family(eng, &rm)), re))
@@ -510,11 +576,21 @@ pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Valu
     }).unwrap_or_else(|| (if base_m.is_empty() { String::new() } else { canonicalize_display_model(base_m) }, target_eff.into()));
     if let Some(fast_fam) = pick_healthy_fast_model(hive, &canon_prov) {
         let (model, effort) = resolve_pair(&fast_fam);
-        return AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: "bounded read-only/research scan -> healthy fast catalog tier" };
+        let fast_reason = if tier == RoutingTier::FastDeviceControl {
+            "interactive phone/GUI/browser control -> healthy fast catalog tier"
+        } else {
+            "bounded read-only/research scan -> healthy fast catalog tier"
+        };
+        return AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: fast_reason };
     }
     let prov_changed = !is_unset_runtime(&exp_prov) && !p_prov.trim().is_empty() && !exp_prov.eq_ignore_ascii_case(&p_prov);
     let (model, effort) = resolve_pair(if prov_changed { "" } else { &p_mod });
-    AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: "bounded read-only/research scan -> medium effort on primary model" }
+    let fb_reason = if tier == RoutingTier::FastDeviceControl {
+        "interactive phone/GUI/browser control -> medium/low effort on primary model"
+    } else {
+        "bounded read-only/research scan -> medium effort on primary model"
+    };
+    AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: fb_reason }
 }
 pub fn rollover_ratio_pct(turn_count: u32) -> u64 { if turn_count >= EARLY_ROLLOVER_LONG_TURNS { EARLY_ROLLOVER_RATIO_LONG_PCT } else if turn_count >= EARLY_ROLLOVER_MID_TURNS { EARLY_ROLLOVER_RATIO_MID_PCT } else { EARLY_ROLLOVER_RATIO_BASE_PCT } }
 pub fn rollover_token_threshold(context_window: u64, turn_count: u32) -> u64 { if context_window == 0 { EARLY_ROLLOVER_TOKEN_CEILING } else { (context_window.saturating_mul(rollover_ratio_pct(turn_count)) / 100).clamp(1, EARLY_ROLLOVER_TOKEN_CEILING) } }
@@ -568,7 +644,8 @@ fn resolve_direct_runtime_base(hive: &Hive, b: &Value, parent_row: Option<&Value
     let p_prov = parent_row.map(|r| s(&r["provider"])).unwrap_or_default();
     let p_mod = parent_row.map(|r| s(&r["model"])).unwrap_or_default();
     let p_eff = parent_row.map(|r| s(&r["effort"])).unwrap_or_default();
-    let (exp_prov, exp_mod, exp_eff) = (s(&b["provider"]).trim().to_string(), s(&b["model"]).trim().to_string(), s(&b["effort"]).trim().to_string());
+    let clean_arg = |raw: &str| { let t = raw.trim(); if is_unset_runtime(t) { String::new() } else { t.to_string() } };
+    let (exp_prov, exp_mod, exp_eff) = (clean_arg(&s(&b["provider"])), clean_arg(&s(&b["model"])), clean_arg(&s(&b["effort"])));
     let prov_changed = !exp_prov.is_empty() && !p_prov.is_empty() && !exp_prov.eq_ignore_ascii_case(&p_prov);
     let provider = if !exp_prov.is_empty() { exp_prov } else { p_prov };
     let raw_model = if !exp_mod.is_empty() { exp_mod.clone() } else if prov_changed { String::new() } else { p_mod.clone() };
@@ -603,7 +680,7 @@ fn resolve_direct_runtime_base(hive: &Hive, b: &Value, parent_row: Option<&Value
 /// avoids inheriting incompatible models on provider switch, normalizes display names to
 /// canonical slugs, and defaults effort to inline suffix or "medium" when a different model is chosen.
 pub(crate) fn resolve_direct_runtime(hive: &Hive, b: &Value, parent_row: Option<&Value>) -> (String, String, String) {
-    if parent_row.is_some() && classify_routing_tier(b, true) == RoutingTier::FastReadOnlyScan {
+    if parent_row.is_some() && matches!(classify_routing_tier(b, true), RoutingTier::FastReadOnlyScan | RoutingTier::FastDeviceControl) {
         let route = select_adaptive_route(hive, b, parent_row, true);
         return (route.provider, route.model, route.effort);
     }
@@ -902,5 +979,37 @@ mod tests {
         assert!(dec.should_rollover && dec.threshold_tokens == 220_000 && dec.utilization_pct == 23);
         let prompt = build_rollover_handoff_prompt(&capture_rollover_handoff_state(&hive, aid, root_tid, dec, vec!["cloud/server/hive/model_routing.rs".into()]));
         assert!(prompt.contains("235k tokens") && prompt.contains("threshold 220k") && prompt.contains("Add fast router") && prompt.contains("Add rollover helper") && prompt.contains("cloud/server/hive/model_routing.rs") && prompt.contains("Verified 220k ceiling stops 1958k bloat"));
+    }
+
+    #[test]
+    fn fast_device_control_routes_phone_and_gui_subagents_to_healthy_fast_model() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high"]);
+        let parent = json!({"provider": "antigravity", "model": "gemini-4-neon", "effort": "high"});
+        // 1. validate_subagent_runtime allows "auto" for model/effort cleanly.
+        assert!(validate_subagent_runtime(&hive, 0, &json!({"provider": "antigravity", "model": "auto", "effort": "auto"})).is_ok());
+        assert!(validate_subagent_runtime(&hive, 0, &json!({"provider": "antigravity", "model": "", "effort": "auto"})).is_err());
+        // 2. Interactive phone/GUI subagents route to FastDeviceControl even with device:* / account:* writes, mode='write', or inherited neon/high.
+        for (spec, exp_eff) in [
+            (json!({"title": "Record iPhone flow", "prompt": "Use phone_open_app, phone_screenshot, phone_input to tap onboarding and record video", "mode": "write", "writes": ["device:iphone", "account:buckymatch"], "model": "gemini-4-neon", "effort": "high"}), "medium"),
+            (json!({"title": "iPhone screen tap loop", "prompt": "Tap through feed with phone_screenshot and screen recording", "model": "auto", "effort": "auto"}), "low"),
+            (json!({"title": "Desktop GUI clicker", "prompt": "Use mac_input and browser_click + browser_type to submit portal form", "mode": "write", "model": "gemini-4-neon", "effort": "xhigh"}), "medium"),
+        ] {
+            let r = select_adaptive_route(&hive, &spec, Some(&parent), true);
+            assert_eq!((r.tier, r.provider.as_str(), r.model.as_str(), r.effort.as_str()), (RoutingTier::FastDeviceControl, "antigravity", "gemini-helium", exp_eff), "spec={spec}");
+            assert_eq!(resolve_direct_runtime(&hive, &spec, Some(&parent)), ("antigravity".into(), "gemini-helium".into(), exp_eff.into()));
+        }
+        // 3. Coding/architecture/compiler tasks mentioning phone/GUI or preserve_rigor=true stay FullRigor.
+        for spec in [
+            json!({"title": "Fix phone_screenshot Rust handler", "prompt": "Edit cloud/server/hive/tools.rs to fix phone_screenshot", "writes": ["cloud/server/hive/tools.rs"], "model": "gemini-4-neon", "effort": "high"}),
+            json!({"title": "Compiler backend fix", "prompt": "Fix Rust compiler error in iphone bridge.rs", "model": "gemini-4-neon", "effort": "high"}),
+            json!({"title": "Record iPhone flow", "prompt": "Use phone_screenshot and tap", "model": "gemini-4-neon", "effort": "xhigh", "preserve_rigor": true}),
+        ] {
+            let r = select_adaptive_route(&hive, &spec, Some(&parent), true);
+            assert_eq!((r.tier, r.model.as_str()), (RoutingTier::FullRigor, "gemini-4-neon"), "must keep FullRigor for {spec}");
+        }
+        // 4. Guidance mentions phone-control / GUI automation -> healthy fast models.
+        let guidance = build_runtime_model_guidance(&hive, &parent, false);
+        assert!(guidance.contains("Phone-control") && guidance.contains("gemini-helium"));
     }
 }

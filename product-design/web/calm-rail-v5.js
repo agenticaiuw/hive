@@ -879,6 +879,7 @@ export function createCalmRailV5Controller(deps) {
       else if (d.v5ToggleIndexLife !== undefined) { try { await deps.api('/api/index-life/config', { enabled: d.v5ToggleIndexLife === '1' }); await deps.tick?.(); } catch (err) { ui.toast = { title: 'Update failed', detail: err.message }; } return render(true); }
       else if (d.v5RunIndexSync) { b.disabled = true; b.textContent = 'Starting…'; try { await deps.api('/api/sessions', { title: 'Index My Life', node: 'dashboard', personal_audit: { mode: 'sync', continuous: true } }); await deps.tick?.(); } catch (err) { ui.toast = { title: 'Sync failed', detail: err.message }; } return render(true); }
       else if (d.v5Proj !== undefined) return openProject(d.v5Proj);
+      else if (d.v5View === 'knowledge') { ui.settingsOpen = true; ui.drawerOpen = false; globalThis.__hiveV5SettingsTab?.('knowledge'); deps.ensureSettingsData?.(); return render(true); }
       else if (d.v5View) { leaveCurrentTask(); ui.route = 'view'; ui.viewId = d.v5View; ui.viewQuery = ''; ui.expKey = ''; ui.drawerOpen = false; setHash(buildHash()); }
       else if (d.v5Agent) return openAgent(d.v5Agent, +d.v5AgentTask || 0);
       else if (d.v5AgentTask) return openAgentForTask(+d.v5AgentTask);

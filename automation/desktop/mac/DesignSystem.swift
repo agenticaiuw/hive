@@ -229,15 +229,17 @@ func quietFilterTab(_ title: String, active: Bool, action: @escaping () -> Void)
     }.buttonStyle(HandPlain()).handCursor()
 }
 
-func quietFilterTab(_ title: String, count: Int, active: Bool, action: @escaping () -> Void) -> some View {
+func quietFilterTab(_ title: String, count: Int, active: Bool, hideZero: Bool = false, countColor: Color? = nil, action: @escaping () -> Void) -> some View {
     Button(action: action) {
         HStack(spacing: 5) {
             Text(title)
                 .font(Ink.metaFont(.medium))
                 .foregroundStyle(active ? Ink.text : Ink.muted)
-            Text("\(count)")
-                .font(Ink.metaFont(.medium).monospacedDigit())
-                .foregroundStyle(active ? Ink.muted : Ink.faint)
+            if !hideZero || count > 0 {
+                Text("\(count)")
+                    .font(Ink.metaFont(.medium).monospacedDigit())
+                    .foregroundStyle(countColor ?? (active ? Ink.muted : Ink.faint))
+            }
         }
         .lineLimit(1)
         .padding(.horizontal, 9).frame(height: 26)

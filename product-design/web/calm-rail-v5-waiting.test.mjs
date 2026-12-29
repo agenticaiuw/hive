@@ -7,6 +7,7 @@ import {
   isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets, canonicalProjectSlug, projectDisplayLabel,
   renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, createOptimisticWaitingGuard,
 } from './calm-rail-v5.js';
+import { isUnblockedOwnerTask } from './calm-rail-v5-model.js';
 import { createOptimisticReadGuard, findProjectMeta } from './chat.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -65,7 +66,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     rightPanel: { open: true, tab: 'subagents' },
     esc,
   });
-  assert.ok(sessWaitHtml.includes('data-v5-atfilt="prompts"') && sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('<span>Not started</span><span class="v5-fbtn-cnt">0</span>') && sessWaitHtml.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && sessWaitHtml.includes('<span>Done</span><span class="v5-fbtn-cnt">0</span>') && !sessWaitHtml.includes('data-v5-atfilt="unread"'), 'Session filter bar must render exact 4 tabs (Prompts, Not started, In progress, Done) without parens or Unread');
+  assert.ok(sessWaitHtml.includes('data-v5-atfilt="prompts"') && sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('<span>Not started</span><span class="v5-fbtn-cnt">0</span>') && sessWaitHtml.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && sessWaitHtml.includes('<span>Done</span></button>') && !sessWaitHtml.includes('v5-fbtn-unread') && !sessWaitHtml.includes('data-v5-atfilt="unread"'), 'Session filter bar must render exact 4 tabs (Prompts, Not started, In progress, Done) with unread-only Done count');
   assert.ok(sessWaitHtml.includes('Prompts (⌘1 or Alt+1)') && sessWaitHtml.includes('Not started (⌘2 or Alt+2)') && sessWaitHtml.includes('Done (⌘4 or Alt+4)') && !sessWaitHtml.includes('Your tasks') && !sessWaitHtml.includes('Owner tasks'), 'Filter tabs must include shortcut hints and omit Your/Owner tasks');
   assert.ok(!sessWaitHtml.includes('data-v5-atfilt="waiting"') && !sessWaitHtml.includes('data-v5-atfilt="all"') && !sessWaitHtml.includes('Waiting (1)'), 'Session filter bar must omit All and Waiting toggles');
   assert.ok(sessWaitHtml.includes('1 subagent waiting for your reply') && sessWaitHtml.includes('data-v5-open-sub="task-3789"') && sessWaitHtml.includes('Open subagent'), 'Session Tasks list must show quiet nested row with Open subagent');
@@ -100,23 +101,23 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
   assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('data-v5-rp-toggle="1"') && !sessPausedHtml.includes('v5-rp-alert-dot'), 'icon-only rpToggleBtn must omit alert dot when only parent/harness pauses exist');
 
-  // 5. #3820 & R686: Strictly read-only Subagent detail with why/need summary + compact header Retry & Dismiss actions (zero reply composer)
+  // 5. #3820 & #4751: Owner-waiting subagent detail renders pause summary, Open task button, header Retry/Dismiss, and clean .v5-sess-comp reply composer
   const subDetailHtml = renderRightPanelHtml({
     open: true, tab: 'subagents', subagents: [subOwner], openSubId: 'task-3789',
     openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
     esc,
   });
   assert.ok(subDetailHtml.includes('Waiting on you') && subDetailHtml.includes('Choose read or write scope') && subDetailHtml.includes('Need API scope'));
-  assert.ok(!subDetailHtml.includes('v5-sub-reply-form') && !subDetailHtml.includes('v5-sub-comp') && !subDetailHtml.includes('>Send reply<'));
+  assert.ok(subDetailHtml.includes('data-v5-task="3789"') && subDetailHtml.includes('>Open task</button>') && subDetailHtml.includes('id="v5-sub-reply-form"') && subDetailHtml.includes('class="v5-sess-comp v5-sub-reply-form"') && subDetailHtml.includes('class="v5-send"'));
   assert.ok(subDetailHtml.includes('data-v5-sub-retry="3789"') && subDetailHtml.includes('data-v5-sub-dismiss="3789"') && subDetailHtml.includes('>Retry</button>') && subDetailHtml.includes('>Dismiss</button>'));
 
-  // Even when opened by bare task id before subagents[] list arrives, transcript subagent metadata renders header actions & pause summary (strictly read-only)
+  // Even when opened by bare task id before subagents[] list arrives, transcript subagent metadata renders header actions, pause summary & reply composer
   const subDetailHydratedHtml = renderRightPanelHtml({
     open: true, tab: 'subagents', subagents: [], openSubId: '3789',
     openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
     esc,
   });
-  assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-sub-retry="3789"') && !subDetailHydratedHtml.includes('v5-sub-reply-form'));
+  assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-sub-retry="3789"') && subDetailHydratedHtml.includes('id="v5-sub-reply-form"'));
 
   // 6. Controller wires subagent actions & transfer routing & document.title (standalone Logs tab removed)
   const rootListeners = new Map(), apiCalls = [];
@@ -172,10 +173,12 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     assert.ok(apiCalls.some(c => c.url === '/api/sessions/2908/transfer'), 'handoff-vm on external session must call /transfer');
     assert.ok(!apiCalls.some(c => c.url.includes('/handoff-node')), 'handoff-vm on external session must NOT call /handoff-node');
 
-    // Open subagent via bare waiting_subagent_ids string "3789" -> matches task-3789 and renders read-only inspector with header retry/dismiss actions
+    // Open subagent via bare waiting_subagent_ids string "3789" -> matches task-3789 and renders Open task + reply composer + retry/dismiss actions
     ctl.openSubagent('3789');
     await new Promise(r => setTimeout(r, 0));
-    assert.ok(!htmlNow.includes('v5-sub-reply-form') && htmlNow.includes('data-v5-sub-retry="3789"') && htmlNow.includes('data-v5-sub-dismiss="3789"'));
+    assert.ok(htmlNow.includes('id="v5-sub-reply-form"') && htmlNow.includes('data-v5-task="3789"') && htmlNow.includes('data-v5-sub-retry="3789"') && htmlNow.includes('data-v5-sub-dismiss="3789"'));
+    for (const fn of rootListeners.get('submit') || []) await fn({ preventDefault() {}, target: { id: 'v5-sub-reply-form', dataset: { v5SubTaskId: '3789' }, querySelector: () => ({ value: 'Use read scope' }) } });
+    assert.ok(apiCalls.some(c => c.url === '/api/tasks/3789/message' && c.body?.text === 'Use read scope'), 'subagent reply composer must POST message to /api/tasks/:id/message');
 
     await clickAttr({ v5SubRetry: '3789' });
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/3789/resume'));
@@ -523,7 +526,7 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
     ui: { route: 'agent', projectSlug: 'font-ml', agentKey: 'a:50', agentTab: 'tasks', agentTaskFilter: 'not_started' },
     projects: deriveProjects(st3969), views: [], market: [], esc,
   });
-  assert.ok(html3969.includes('<span>Not started</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>Done</span><span class="v5-fbtn-cnt">2</span>') && !html3969.includes('Unread ('), '3 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done with unread indicator');
+  assert.ok(html3969.includes('<span>Not started</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>Done</span><span class="v5-fbtn-unread" aria-label="1 unread">1</span>') && !html3969.includes('Unread ('), '3 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done with unread-only count');
   assert.ok(!html3969.includes('Sinosphere Font ML'), 'hidden session-root anchor row must not render inside Tasks list');
   assert.ok(html3969.includes('Eval fonts') && html3969.includes('>Paused<'), 'non-completed idle task must display Paused status label instead of misleading age');
 
@@ -559,4 +562,14 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
   assert.equal(disAgents.find(a => a.rep.id === 903).title, 'Shared Name', 'same title across different projects must not collide');
   assert.equal(disAgents.find(a => a.rep.id === 904).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
   assert.equal(disAgents.find(a => a.rep.id === 905).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
+});
+test('#4783 & #4784: empty-need paused subagent stays Paused and unblocked owner blockers surface in waiting & Not started', () => {
+  const now = 1_770_100_000_000, emp = { id: 'sub-empty', task_id: 4100, status: 'needs', needs_kind: 'owner', human_required: false, need: '', why: '' };
+  assert.equal(isSubOwnerWaiting(emp), false); assert.equal(subNeedsLabel(emp), 'Paused');
+  const oOpen = { id: 3615, assignee: 'owner', status: 'open', project: 'sinosphere-sans', title: 'Owner blocker', updated: now - 200 }, oDone = { id: 3616, assignee: 'owner', status: 'done', project: 'sinosphere-sans', title: 'Owner done', updated: now - 300 }, agW = { id: 3620, agent_id: 10, project: 'sinosphere-sans', mode: 'checklist', status: 'waiting_on', depends_on_ids: [3615], title: 'Blocked agent task', updated: now - 100 };
+  assert.ok(isUnblockedOwnerTask(oOpen) && !isUnblockedOwnerTask(oDone));
+  const st = { now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [{ slug: 'sinosphere-sans', name: 'sinosphere-sans', has_folder: true, lead_agent_id: 10, lead_task_id: 3620 }], tasks: [oOpen, oDone, agW] };
+  assert.equal(computeOwnerWaitCount(st), 1); assert.equal(deriveProjects(st).find(p => p.slug === 'sinosphere-sans').waiting, 1);
+  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'sinosphere-sans', agentTaskFilter: 'not_started' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner blocker'));
+  assert.ok(renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'sinosphere-sans', agentTaskFilter: 'done' }, projects: deriveProjects(st), views: [], market: [], esc }).includes('Owner done'));
 });

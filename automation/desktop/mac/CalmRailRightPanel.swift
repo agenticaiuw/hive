@@ -350,6 +350,44 @@ struct ProjectChangeItem: Identifiable, Equatable {
     var name: String { (path as NSString).lastPathComponent }
 }
 
+private struct SubagentWaitingReplyBar: View {
+    @ObservedObject var s: IdeStore
+    let sub: SubagentItem
+    let taskId: Int
+    @State private var draft = ""
+    @State private var sending = false
+    @FocusState private var focused: Bool
+
+    private var cleanDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var blank: Bool { cleanDraft.isEmpty || sending || taskId <= 0 }
+    private func send() {
+        let text = cleanDraft; guard !text.isEmpty, taskId > 0, !sending else { return }
+        let saved = draft; draft = ""; sending = true
+        s.replyToSubagent(taskId: taskId, text: text) { ok in sending = false; if !ok && draft.isEmpty { draft = saved } }
+    }
+    var body: some View {
+        let name = sub.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(spacing: 0) {
+            Hair()
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(name.isEmpty ? "Write a reply…" : "Reply to \(name)…", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain).font(Ink.bodyFont).foregroundStyle(Ink.text).lineLimit(1...4)
+                    .focused($focused).onSubmit { send() }.padding(.vertical, 5).padding(.leading, 4)
+                Button(action: send) {
+                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 28, height: 28)
+                        .background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
+                }.buttonStyle(HandPlain()).handCursor().disabled(blank).help("Send reply")
+            }
+            .padding(.leading, 10).padding(.trailing, 7).padding(.vertical, 6)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Ink.strong))
+            .padding(.horizontal, 12).padding(.vertical, 10).background(Ink.bg)
+        }
+        .onAppear { focused = true }.onChange(of: sub.id) { _, _ in draft = ""; sending = false }
+    }
+}
+
 struct RightPanelResizeHandle: View {
     @ObservedObject var s: IdeStore
     @State private var dragStartWidth: CGFloat? = nil
@@ -655,7 +693,9 @@ struct CalmRailRightPanel: View {
 
     private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
-    private var pausedSubs: [SubagentItem] { sortedSubs.filter { $0.isPausedOrError && $0.taskId > 0 } }
+    private var pausedSubs: [SubagentItem] {
+        sortedSubs.filter { ($0.isPausedOrError || $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "needs") && $0.taskId > 0 }
+    }
 
     private var subagentsTabLabel: String {
         if !ownerWaitingSubs.isEmpty { return "Waiting (\(ownerWaitingSubs.count))" }
@@ -949,30 +989,48 @@ struct CalmRailRightPanel: View {
         ).id(tab.id)
     }
 
-    @ViewBuilder private func subagentHeaderControls(_ sub: SubagentItem, onRefresh: @escaping () -> Void) -> some View {
-        let canRetry = sub.taskId > 0 && (sub.isError || sub.isPausedOrError || sub.status == "idle" || sub.status == "needs")
-        if canRetry {
-            Button { s.retrySubagent(taskId: sub.taskId) } label: {
-                Image(systemName: "arrow.counterclockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-            }.buttonStyle(HandPlain()).handCursor().help("Retry subagent")
-        }
-        if sub.taskId > 0 {
-            Button { s.dismissSubagent(taskId: sub.taskId) } label: {
-                Image(systemName: "xmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-            }.buttonStyle(HandPlain()).handCursor().help("Dismiss subagent")
-        }
-        Button(action: onRefresh) {
-            Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
-                .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-        }.buttonStyle(HandPlain()).handCursor().help("Refresh subagent transcript")
+    private func subagentTaskId(_ sub: SubagentItem) -> Int {
+        if sub.taskId > 0 { return sub.taskId }
+        let raw = sub.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let n = Int(raw), n > 0 { return n }
+        for p in ["task:", "task-"] where raw.hasPrefix(p) { if let n = Int(raw.dropFirst(p.count)), n > 0 { return n } }
+        return 0
     }
-
+    private func isEmptyPausedSub(_ sub: SubagentItem) -> Bool {
+        sub.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "needs" && !sub.isError && !sub.isPausedOrError
+    }
+    private func resolveSubagent(for tab: RightPanelTabItem) -> SubagentItem {
+        let clean = tab.subId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tid: Int? = Int(clean) ?? ((clean.hasPrefix("task:") || clean.hasPrefix("task-")) ? Int(clean.dropFirst(5)) : nil)
+        return sortedSubs.first(where: { $0.id == clean || (tid != nil && tid! > 0 && $0.taskId == tid!) })
+            ?? (s.inspectedSubagent.flatMap { ($0.id == clean || (tid != nil && tid! > 0 && $0.taskId == tid!)) ? $0 : nil })
+            ?? SubagentItem(["id": tab.subId, "name": tab.title, "task_id": tid ?? tab.taskId, "status": "done"])
+    }
+    @ViewBuilder private func subagentDetailBody(_ sub: SubagentItem) -> some View {
+        SubagentHistoryBody(sub: sub, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
+        let tid = subagentTaskId(sub), replyTid = tid > 0 ? tid : (sessionItem?.id ?? 0)
+        if sub.isOwnerWaiting && replyTid > 0 { SubagentWaitingReplyBar(s: s, sub: sub, taskId: replyTid) }
+    }
+    private func subIconBtn(_ icon: String, size: CGFloat = 11, help: String, tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            Image(systemName: icon).font(.system(size: size, weight: icon == "xmark" ? .semibold : .regular)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+        }.buttonStyle(HandPlain()).handCursor().help(help)
+    }
+    @ViewBuilder private func subagentHeaderControls(_ sub: SubagentItem, onRefresh: @escaping () -> Void) -> some View {
+        let subTid = subagentTaskId(sub)
+        if sub.isOwnerWaiting && subTid > 0 {
+            Button { s.openFromNotification(taskId: subTid) } label: {
+                Text("Open task").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).padding(.horizontal, 8).frame(height: 24)
+                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+            }.buttonStyle(HandPlain()).handCursor().help("Open task detail")
+        }
+        if subTid > 0 && (sub.isError || sub.isPausedOrError || sub.status == "idle" || sub.status == "needs") { subIconBtn("arrow.counterclockwise", help: "Retry subagent") { s.retrySubagent(taskId: subTid) } }
+        if subTid > 0 { subIconBtn("xmark", size: 10.5, help: "Dismiss subagent") { s.dismissSubagent(taskId: subTid) } }
+        subIconBtn("arrow.clockwise", help: "Refresh subagent transcript", tap: onRefresh)
+    }
     @ViewBuilder private func subagentTabBody(_ tab: RightPanelTabItem) -> some View {
-        let matched = sortedSubs.first(where: { $0.id == tab.subId || ($0.taskId > 0 && "\($0.taskId)" == tab.subId) })
-            ?? (s.inspectedSubagent?.id == tab.subId ? s.inspectedSubagent : nil)
-            ?? SubagentItem(["id": tab.subId, "name": tab.title, "task_id": tab.taskId, "status": "done"])
+        let matched = resolveSubagent(for: tab)
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Text(matched.name.isEmpty ? tab.title : matched.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
@@ -981,15 +1039,14 @@ struct CalmRailRightPanel: View {
                 subagentHeaderControls(matched) { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) }
             }.padding(.horizontal, 12).frame(height: 38).background(Ink.bg)
             Hair()
-            SubagentHistoryBody(sub: matched, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
+            subagentDetailBody(matched)
                 .onAppear { if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } }
         }.id(tab.id)
     }
-
     @ViewBuilder private var subagentsBody: some View {
         if let rawSub = s.inspectedSubagent {
             let sub = sortedSubs.first(where: { $0.id == rawSub.id }) ?? rawSub
-            let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused
+            let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused, isPaused = isEmptyPausedSub(sub)
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button { s.inspectedSubagent = nil } label: {
@@ -1001,6 +1058,7 @@ struct CalmRailRightPanel: View {
                     else if isOwnerWait { Tag(text: "Waiting for your input", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                     else if isParentWait { Tag(text: "Waiting on lead", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     else if isHarnessPause { Tag(text: "Paused by check", color: Ink.muted, fill: Ink.hover).fixedSize() }
+                    else if isPaused { Tag(text: "Paused", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     subagentHeaderControls(sub) { s.refreshInspectedSubagent() }
                 }.padding(.horizontal, 12).frame(height: 40).background(Ink.card)
                 Hair()
@@ -1011,7 +1069,7 @@ struct CalmRailRightPanel: View {
                     if !modelMeta.isEmpty { Text(modelMeta).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1) }
                 }.padding(.horizontal, 14).padding(.vertical, 8).background(Ink.bg)
                 Hair()
-                SubagentHistoryBody(sub: sub, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
+                subagentDetailBody(sub)
             }
         } else {
             ScrollView {
@@ -1045,10 +1103,11 @@ struct CalmRailRightPanel: View {
     }
 
     private func rightPanelSubagentRow(_ sub: SubagentItem) -> some View {
-        let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused, canAct = sub.isPausedOrError && sub.taskId > 0
-        let rightText = isErr ? "Stopped with error" : (isOwnerWait ? "Waiting for your input" : (isParentWait ? "Waiting on lead" : (isHarnessPause ? "Paused by check" : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))))
-        let subGlyph: TaskStatusGlyph = isErr ? .error : (isOwnerWait ? .waiting : (sub.isWorking ? .running : ((isParentWait || isHarnessPause) ? .dependency : .readDone)))
-        let textColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.warn : (sub.isWorking ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.faint)))
+        let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused, isPaused = isEmptyPausedSub(sub)
+        let canAct = (sub.isPausedOrError || isPaused) && sub.taskId > 0
+        let rightText = isErr ? "Stopped with error" : (isOwnerWait ? "Waiting for your input" : (isParentWait ? "Waiting on lead" : (isHarnessPause ? "Paused by check" : (isPaused ? "Paused" : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done"))))))
+        let subGlyph: TaskStatusGlyph = isErr ? .error : (isOwnerWait ? .waiting : (sub.isWorking ? .running : ((isParentWait || isHarnessPause || isPaused) ? .dependency : .readDone)))
+        let textColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.warn : (sub.isWorking ? Ink.honey : ((isParentWait || isHarnessPause || isPaused) ? Ink.muted : Ink.faint)))
         return VStack(alignment: .leading, spacing: 6) {
             Button { _ = s.openSubagentTab(subId: sub.id, title: sub.name.isEmpty ? "Subagent" : sub.name, taskId: sessionItem?.id ?? sub.taskId, projectSlug: projectSlug) } label: {
                 HStack(spacing: 8) {

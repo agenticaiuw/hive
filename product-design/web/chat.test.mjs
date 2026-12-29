@@ -675,7 +675,7 @@ test('#3421/#3422 Always-On agents open consistent full pages and waiting/idle i
   const gen = projects.find(p => p.slug === '');
   const alpha = projects.find(p => p.slug === 'alpha');
   assert.equal(gen.active, 0, 'General with only idle + waiting + owner tasks must have 0 active');
-  assert.equal(gen.waiting, 1, 'General waiting count includes non-owner needs task only');
+  assert.equal(gen.waiting, 2, 'General waiting count includes non-owner needs task plus unblocked owner task (#4784)');
   assert.equal(alpha.active, 1, 'Alpha active count excludes waiting_on tasks');
   const genAgents = deriveProjectAgents(gen.tasks, st.projects);
   assert.equal(genAgents.filter(a => a.active > 0).length, 0, 'Waiting/idle sessions must not appear active');
@@ -685,7 +685,7 @@ test('#3421/#3422 Always-On agents open consistent full pages and waiting/idle i
   const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'sessions' }, projects, views: [], market: [], esc });
   assert.ok(homeHtml.includes('1 waiting') && !homeHtml.includes('2 active'), 'Standalone waiting session sidebar badge must say 1 waiting, not 2 active');
   assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Waiting General Session') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'), 'Home must show Waiting on you and composer without Active tasks or Your tasks');
-  assert.ok(homeHtml.includes('data-v5-route="home"') && /data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">1<\/span>/.test(homeHtml), 'Home sidebar badge must count waiting non-owner items only (1)');
+  assert.ok(homeHtml.includes('data-v5-route="home"') && /data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">2<\/span>/.test(homeHtml), 'Home sidebar badge counts waiting tasks plus unblocked owner tasks (2)');
 
   // Always-On list makes all 3 monitors consistently clickable with data-v5-alwayson
   const aoHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'alwayson' }, projects, views: [], market: [], esc });
@@ -739,7 +739,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   assert.ok(railSlice.includes('>Projects</button>') && railSlice.includes('>Sessions</button>') && !railSlice.includes('Projects (') && !railSlice.includes('Sessions (') && railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-proj="local-tool"'));
   assert.ok(railSlice.includes('>hive<') && railSlice.includes('>local-tool<'), 'folder-backed projects must display exact folder basename only');
   assert.ok(railSlice.includes('v5-rail-loc') && railSlice.includes('title="hive (Cloud, 1 running)"') && railSlice.includes('title="local-tool (Mac)"'));
-  assert.ok(!railSlice.includes('<span>Views</span>') && !railSlice.includes('data-v5-view="goals"') && railSlice.includes('data-v5-route="view"') && railSlice.includes('Knowledge') && !railSlice.includes('Always-On'));
+  assert.ok(!railSlice.includes('<span>Views</span>') && !railSlice.includes('data-v5-view="goals"') && !railSlice.includes('Knowledge') && railSlice.includes('Settings') && !railSlice.includes('Always-On'));
 
   // Sessions tab in rail lists standalone sessions with Cloud/Local icons
   const sessRailHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'sessions' }, projects: allProjs, views, market: [], esc });

@@ -58,21 +58,24 @@ const taskHarness = t => {
   if (t?.agent_role === 'external' || t?.mode === 'external' || (t?.agent_role !== 'worker' && n.includes(':') && hit)) return hit ? hit[1] : 'External';
   return 'Hive';
 };
-const taskRank = t => isTaskOwnerWaiting(t) ? 0 : t.status === 'needs' ? 1 : t.status === 'working' ? 2 : t.status === 'done' ? 4 : 3;
+const taskRank = t => (isTaskOwnerWaiting(t) || isUnblockedOwnerTask(t)) ? 0 : t.status === 'needs' ? 1 : t.status === 'working' ? 2 : t.status === 'done' ? 4 : 3;
 const sortSessionTasks = list => [...(list || [])].sort((a, b) => taskRank(a) - taskRank(b) || (+(b.updated || b.at || 0) - +(a.updated || a.at || 0)) || (+b.id - +a.id));
 export const isTaskOwnerWaiting = t => Boolean(t && t.status === 'needs' && t.needs_kind !== 'parent' && t.needs_kind !== 'harness');
+export const isUnblockedOwnerTask = t => Boolean(t && t.assignee === 'owner' && !['done', 'dropped', 'waiting_on'].includes(t.status) && !(Array.isArray(t.blocked_by) && t.blocked_by.length > 0));
 export const taskOutcomeAt = t => Number(t?.outcome_at || 0) || (t?.status === 'done' ? Number(t?.completed_at || 0) : 0);
 export const taskSubOwnerWaitingCount = t => Math.max(0, Number(t?.subagent_owner_waiting_count || 0) || 0);
 export const isSubWorking = s => /^(working|running|active|in_?progress)$/i.test(String(s?.status || '').trim());
 export const isSubError = s => /^(error|failed)$/i.test(String(s?.status || '').trim()) || (s?.status === 'needs' && (s?.needs_kind === 'error' || s?.needs_is_error === true));
-export const isSubOwnerWaiting = s => Boolean(s && s.status === 'needs' && (s.has_pending_approval === true || (s.needs_kind === 'owner' && !isSubError(s)) || (!s.needs_kind && !isSubError(s) && s.human_required === true)));
+const hasSubOwnerPrompt = s => Boolean(s?.has_pending_approval === true || s?.human_required === true || String(s?.need || '').trim() || String(s?.why || '').trim());
+export const isSubOwnerWaiting = s => Boolean(s && s.status === 'needs' && !isSubError(s) && (s.has_pending_approval === true || (s.needs_kind === 'owner' && hasSubOwnerPrompt(s)) || (!s.needs_kind && s.human_required === true)));
 export function subNeedsLabel(s) {
   if (!s) return '';
   if (isSubError(s)) return 'Error';
-  if (s.has_pending_approval === true || s.needs_kind === 'owner') return 'Waiting on you';
+  if (s.has_pending_approval === true) return 'Waiting on you';
+  if (s.needs_kind === 'owner') return hasSubOwnerPrompt(s) ? 'Waiting on you' : 'Paused';
   if (s.needs_kind === 'parent') return 'Waiting on lead';
   if (s.needs_kind === 'harness') return 'Paused by check';
-  if (s.status === 'needs') return s.human_required === true ? 'Waiting on you' : 'Waiting on lead';
+  if (s.status === 'needs') return s.human_required === true ? 'Waiting on you' : ((String(s?.need || '').trim() || String(s?.why || '').trim()) ? 'Waiting on lead' : 'Paused');
   return '';
 }
 const subRank = s => {
@@ -194,6 +197,8 @@ export function deriveProjects(state) {
       else if (ACTIVE_AGENT_STATUSES.has(t.status)) { g.active++; if (t.status === 'working') g.working++; }
       else if (t.status === 'done') { g.done++; if (isPanelTaskUnread(t)) g.unreadDone++; }
       g.subWaitFromTasks += taskSubOwnerWaitingCount(t);
+    } else if (isUnblockedOwnerTask(t)) {
+      g.ownWaiting++;
     }
     const outAt = taskOutcomeAt(t);
     if (outAt > g.lastOutcomeAt) g.lastOutcomeAt = outAt;
@@ -396,7 +401,7 @@ export function deriveProjectLead(slug, state, liveSubagents = []) {
   const mergedSubs = mergeProjectSubagents(liveSubagents, secondary);
   const leadCtx = { allTasks: state?.tasks || [], subagents: mergedSubs, projects: reg };
   const visLead = filterVisibleSessionTasks(sortedLead, leadCtx);
-  const leadOwnWaiting = sortedLead.filter(isTaskOwnerWaiting).length;
+  const leadOwnWaiting = sortedLead.filter(isTaskOwnerWaiting).length + ownerTasks.filter(isUnblockedOwnerTask).length;
   const leadSubWaitFromTasks = sortedLead.reduce((n, t) => n + taskSubOwnerWaitingCount(t), 0);
   const liveSubOwnerWaiting = mergedSubs.filter(isSubOwnerWaiting).length;
   const leadSubOwnerWaiting = Math.max(leadSubWaitFromTasks, liveSubOwnerWaiting);
@@ -465,7 +470,7 @@ export const sessionTransferMeta = t => {
 
 export function computeOwnerWaitCount(state) {
   const tasks = state?.tasks || [], aps = state?.approvals || [], regProjs = state?.projects || [];
-  const waitT = tasks.filter(t => t && isTaskOwnerWaiting(t) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
+  const waitT = tasks.filter(t => t && !isBg(t) && !isSub(t, regProjs) && (t.assignee !== 'owner' ? isTaskOwnerWaiting(t) : isUnblockedOwnerTask(t)));
   const allAgents = deriveProjectAgents(tasks, regProjs);
   const subWait = allAgents.reduce((n, a) => n + (Number(a.subOwnerWaiting) || 0), 0);
   return waitT.length + aps.length + subWait;
@@ -637,13 +642,13 @@ export function waitingBlockerLabel(t, ctx = null) {
   }
   return 'Waiting';
 }
-export const taskStatusIconHtml = (t, ctx = null) => statusIconHtml(t?.status === 'working' || isSubagentBackedWorking(t, ctx) ? 'running' : t?.status === 'needs' ? (isNeedsError(t) ? 'error' : 'waiting') : isTaskDone(t) ? (isTaskUnreadDone(t) ? 'unreadDone' : 'readDone') : t?.status === 'waiting_on' ? 'dependency' : 'idle');
+export const taskStatusIconHtml = (t, ctx = null) => statusIconHtml(isTaskInProgress(t, ctx) ? 'running' : t?.status === 'needs' ? (isNeedsError(t) ? 'error' : 'waiting') : isTaskDone(t) ? (isTaskUnreadDone(t) ? 'unreadDone' : 'readDone') : t?.status === 'waiting_on' ? 'dependency' : 'idle');
 const fmtCompactMins = m => { const n = Math.max(0, Math.round(Number(m) || 0)); if (n < 60) return `${n}m`; const h = Math.floor(n / 60), rm = n % 60; return rm > 0 ? `${h}h ${rm}m` : `${h}h`; };
 const fmtCompactSecs = s => { const n = Math.max(0, Math.round(Number(s) || 0)); if (n < 60) return `${n}s`; return fmtCompactMins(Math.floor(n / 60)); };
 export function formatTaskDurationCompact(t, now = Date.now(), ctx = null) {
   if (!t) return '';
   const estMins = Math.max(0, Math.round(Number(t.estimated_mins || 0)));
-  const isWork = t.status === 'working' || isSubagentBackedWorking(t, ctx);
+  const isWork = isTaskInProgress(t, ctx);
   const done = isTaskDone(t);
   const sAt = Number(t.started_at || 0), cAt = Number(t.completed_at || 0), uAt = Number(t.updated || 0);
   const actSecs = Number(t.active_mins) > 0
@@ -678,7 +683,21 @@ export function filterVisibleSessionTasks(tasks = [], ctx = null) {
 const hasCompletedDeliverable = t => Number(t?.completed_at || 0) > 0 && Boolean(String(t?.outcome || '').trim());
 export const isTaskDone = t => Boolean(t && (t.status === 'done' || (t.status === 'idle' && hasCompletedDeliverable(t))));
 export const isTaskUnreadDone = t => isTaskDone(t) && (t.status === 'done' ? isPanelTaskUnread(t) : !(Number(t?.reviewed_at) > 0 && Number(t?.reviewed_at) >= Number(t?.updated)));
-export const isTaskInProgress = (t, ctx = null) => Boolean(t && (t.status === 'working' || isSubagentBackedWorking(t, ctx)));
+const isSubTaskItem = (x, p = []) => Boolean(x && (isSub(x, p) || +x.parent_task_id > 0 || x.agent_role === 'subagent' || x.mode === 'subagent'));
+function sessionInProgressIdSet(t, ctx = null) {
+  const { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
+  if (!t || !allTasks.length || t.assignee === 'owner' || isSubTaskItem(t, projects)) return null;
+  const cp = canonicalProjectSlug(t.project, projects), tk = sessionGroupKey(t);
+  const raw = allTasks.filter(x => x && x.status !== 'dropped' && x.assignee !== 'owner' && !isSubTaskItem(x, projects) && (isNamedProject(cp) ? canonicalProjectSlug(x.project, projects) === cp : (!isNamedProject(canonicalProjectSlug(x.project, projects)) && sessionGroupKey(x) === tk)));
+  if (!raw.some(x => +x.id === +t.id)) return null;
+  const sIds = new Set(raw.map(x => +x.id).filter(Boolean)), subKeys = new Set((subagents || []).filter(isSubWorking).map(s => subKeyOf(s, false)));
+  for (const d of allTasks) if (d?.status === 'working' && isSubTaskItem(d, projects) && (isNamedProject(cp) ? canonicalProjectSlug(d.project, projects) === cp : (sIds.has(+d.parent_task_id || +d.effective_parent_task_id) || sessionGroupKey(d) === tk))) subKeys.add(subKeyOf(d, true));
+  const cap = Math.max(1, subKeys.size), cand = filterVisibleSessionTasks(raw, ctx).filter(x => !isTaskDone(x) && x.status !== 'dropped' && x.status !== 'needs' && (x.status === 'working' || isSubagentBackedWorking(x, ctx)));
+  if (cand.length <= cap) return null;
+  cand.sort((a, b) => (+isSubagentBackedWorking(b, ctx) - +isSubagentBackedWorking(a, ctx)) || (+(b.status === 'working') - +(a.status === 'working')) || (Math.max(+b.updated || 0, +b.started_at || 0, +b.at || 0) - Math.max(+a.updated || 0, +a.started_at || 0, +a.at || 0)) || ((+b.id || 0) - (+a.id || 0)));
+  return new Set(cand.slice(0, cap).map(x => +x.id));
+}
+export const isTaskInProgress = (t, ctx = null) => Boolean(t && !isTaskDone(t) && t.status !== 'dropped' && t.status !== 'needs' && ((sessionInProgressIdSet(t, ctx)?.has(Number(t.id))) ?? (t.status === 'working' || isSubagentBackedWorking(t, ctx))));
 export const isTaskNotStarted = (t, ctx = null) => Boolean(t && t.status !== 'dropped' && !isTaskDone(t) && !isTaskInProgress(t, ctx));
 export function matchesTaskFilter(t, filter, ctx = null) {
   if (!t || t.status === 'dropped') return false;
@@ -689,11 +708,12 @@ export function matchesTaskFilter(t, filter, ctx = null) {
   return isTaskDone(t);
 }
 export function countTaskFilterBuckets(tasks = [], ctx = null) {
+  const norm = normalizeTaskCtx(ctx), effCtx = norm.allTasks.length ? ctx : { ...norm, allTasks: (tasks || []).filter(Boolean) };
   let notStarted = 0, inProgress = 0, unread = 0, done = 0;
   for (const t of tasks || []) {
     if (!t || t.status === 'dropped') continue;
     if (isTaskDone(t)) { done++; if (isTaskUnreadDone(t)) unread++; }
-    else if (isTaskInProgress(t, ctx)) inProgress++;
+    else if (isTaskInProgress(t, effCtx)) inProgress++;
     else notStarted++;
   }
   return { notStarted, inProgress, unread, done };
@@ -764,28 +784,16 @@ export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = []
     return { rootKey, parent, children, rolledStatusKind: threadStatusKind(rolledTask, ctx), rolledTask, defaultExpanded, expanded };
   });
 }
-const agentVisibleTasks = (a, ctx = null) => filterVisibleSessionTasks(a?.tasks || [], ctx);
-export const countAgentFilterBuckets = (agents = [], ctx = null) => ({
-  notStarted: agents.filter(a => agentVisibleTasks(a, ctx).some(t => isTaskNotStarted(t, ctx))).length,
-  inProgress: agents.filter(a => agentVisibleTasks(a, ctx).some(t => isTaskInProgress(t, ctx))).length,
-  unread: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a, ctx).some(isTaskUnreadDone) : a.unreadDone > 0)).length,
-  done: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a, ctx).some(isTaskDone) : a.done > 0)).length,
-});
-export const matchesAgentFilter = (a, filter, ctx = null) => {
-  if (!a) return false;
-  const f = effectiveTaskFilter(filter), vt = agentVisibleTasks(a, ctx);
-  if (f === 'prompts') return true;
-  if (f === 'not_started') return vt.some(t => isTaskNotStarted(t, ctx));
-  if (f === 'in_progress') return vt.some(t => isTaskInProgress(t, ctx));
-  return a.tasks?.length ? vt.some(isTaskDone) : a.done > 0;
-};
+const agentCtx = (a, ctx = null) => { const n = normalizeTaskCtx(ctx); return n.allTasks.length ? ctx : { ...n, allTasks: a?.tasks || [] }; };
+export const countAgentFilterBuckets = (agents = [], ctx = null) => ({ notStarted: agents.filter(a => { const c = agentCtx(a, ctx); return filterVisibleSessionTasks(a?.tasks || [], c).some(t => isTaskNotStarted(t, c)); }).length, inProgress: agents.filter(a => { const c = agentCtx(a, ctx); return filterVisibleSessionTasks(a?.tasks || [], c).some(t => isTaskInProgress(t, c)); }).length, unread: agents.filter(a => (a?.tasks?.length ? filterVisibleSessionTasks(a.tasks, agentCtx(a, ctx)).some(isTaskUnreadDone) : a.unreadDone > 0)).length, done: agents.filter(a => (a?.tasks?.length ? filterVisibleSessionTasks(a.tasks, agentCtx(a, ctx)).some(isTaskDone) : a.done > 0)).length });
+export const matchesAgentFilter = (a, filter, ctx = null) => { if (!a) return false; const c = agentCtx(a, ctx), f = effectiveTaskFilter(filter), vt = filterVisibleSessionTasks(a?.tasks || [], c); return f === 'prompts' ? true : f === 'not_started' ? vt.some(t => isTaskNotStarted(t, c)) : f === 'in_progress' ? vt.some(t => isTaskInProgress(t, c)) : (a.tasks?.length ? vt.some(isTaskDone) : a.done > 0); };
 export function buildTaskFilterTabs({ notStarted = 0, inProgress = 0, unread = 0, done = 0, prompts = 0 } = {}) {
   if (!(prompts + notStarted + inProgress + unread + done > 0)) return [];
   return [
     ['prompts', 'Prompts'],
     ['not_started', `Not started ${notStarted}`],
     ['in_progress', `In progress ${inProgress}`],
-    ['done', `Done ${done}`],
+    ['done', unread > 0 ? `Done ${unread}` : 'Done'],
   ];
 }
 export const effectiveTaskFilter = (current, _tabs = []) => current === 'unread' ? 'done' : (TASK_FILTER_IDS.includes(current) ? current : 'prompts');

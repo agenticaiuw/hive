@@ -47,7 +47,7 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
   assert.deepEqual(sidebarRowMeta(pCapped), { text: '', dotCls: '', metaCls: '' });
   const railHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'projects' }, projects: allProjs, views: [], market: [], esc });
   const railSlice = railHtml.slice(railHtml.indexOf('id="v5-rail"'), railHtml.indexOf('</aside>'));
-  assert.ok(railSlice.includes('v5-meta v5-good">7</span>') && railSlice.includes('hive (7 unread, 4 running)') && !railSlice.includes('7 done'));
+  assert.ok(railSlice.includes('v5-meta v5-good">7</span>') && railSlice.includes('hive (7 unread, 1 running)') && !railSlice.includes('7 done'));
   assert.ok(!railSlice.includes('>383<') && !railSlice.includes('383 done'));
 
   // 2. Task list windowing (60 rows + Show N more), filter/route reset, and no-op DOM skip on identical 4s polls
@@ -106,7 +106,7 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
 
     // Switching task filter resets limit back to 60
     await clickAttr({ v5Atfilt: 'in_progress' });
-    assert.equal(countRows(), 4);
+    assert.equal(countRows(), 1);
     await clickAttr({ v5Atfilt: 'done' });
     assert.equal(countRows(), 60);
     assert.ok(htmlNow.includes('Show 80 more'));
@@ -302,7 +302,7 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
 
     ctl.openProject('hive');
     assert.ok(htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('Mark all read'));
-    assert.ok(!htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('data-v5-atfilt="done"') && htmlNow.includes('<span>Done</span><span class="v5-fbtn-cnt">2</span>'), 'project view with unread done tasks must expose unified Done 2 filter tab without parens or separate Unread tab');
+    assert.ok(!htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('data-v5-atfilt="done"') && htmlNow.includes('<span>Done</span><span class="v5-fbtn-unread" aria-label="2 unread">2</span>') && !htmlNow.includes('v5-fbtn-unread"><span class="v5-dot'), 'project view with unread done tasks must expose Done with unread-only count and zero green dot');
     assert.ok(htmlNow.includes('data-v5-atfilt="not_started"') && htmlNow.includes('data-v5-atfilt="in_progress"') && htmlNow.includes('data-v5-atfilt="done"'));
     assert.ok(!htmlNow.includes('data-v5-atfilt="all"') && !htmlNow.includes('data-v5-atfilt="waiting"'), 'filter bar must omit All and Waiting tabs');
     assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-st v5-st-unread"'));
@@ -327,7 +327,7 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
     const marCall = apiCalls.find(c => c.url === '/api/tasks/mark-all-read');
     assert.ok(marCall && marCall.body.project === 'hive' && marCall.body.agent_id === 50);
     assert.ok(tasks[1].reviewed_at >= tasks[1].updated && tasks[2].reviewed_at >= tasks[2].updated && st.projects[0].unread_done_count === 0);
-    assert.ok(!htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('<span>Done</span><span class="v5-fbtn-cnt">2</span>') && htmlNow.includes('is-read'), 'Mark all read must clear unread state in-place inside unified Done tab without disappearing tasks');
+    assert.ok(!htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('<span>Done</span></button>') && !htmlNow.includes('v5-fbtn-unread') && htmlNow.includes('is-read'), 'Mark all read must clear unread state in-place inside unified Done tab without disappearing tasks');
     await clickAttr({ v5Atfilt: 'in_progress' });
 
     // Transfer to Cloud shows in-flight spinner + disabled button, blocks double-clicks, and transitions to Cloud on completion
@@ -430,10 +430,10 @@ test('#3717/#3718 Life Coach completely removed from Web while keeping Owner tas
   const ownerState = { now: Date.now(), tasks: [{ id: 1, assignee: 'owner', status: 'open', project: 'hive', title: 'Buy coffee' }, { id: 2, assignee: 'owner', status: 'needs', project: 'hive', title: 'Review doc' }], approvals: [], apps: [], always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status: 'watching' }], projects: [{ slug: 'hive', name: 'Hive', has_folder: true }], objects: [] };
   const homeHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'home' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
   const railFoot = homeHtml.slice(homeHtml.indexOf('class="v5-foot'), homeHtml.indexOf('</aside>'));
-  assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Buy coffee') && !homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && !railFoot.includes('Always-On') && railFoot.includes('Knowledge') && railFoot.includes('Settings') && homeHtml.includes('Add-ons') && !homeHtml.includes('data-v5-route="chat"') && !homeHtml.includes('data-v5-route="work"') && !homeHtml.includes('data-v5-route="objects"'));
+  assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && homeHtml.includes('Buy coffee') && homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && !railFoot.includes('Always-On') && !railFoot.includes('Knowledge') && railFoot.includes('Settings') && homeHtml.includes('Add-ons') && !homeHtml.includes('data-v5-route="chat"') && !homeHtml.includes('data-v5-route="work"') && !homeHtml.includes('data-v5-route="objects"'));
   const advHtml = devicesPageHtml({ state: { nodes: [], rules: [] }, settingsTab: 'advanced', accountList: [], sources: [], ago: () => 'now', esc });
   assert.ok(advHtml.includes('Always-On Monitors') && advHtml.includes('openAlwaysOnRoute'), 'Always-On remains accessible from Settings Advanced tab');
-  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must be omitted when only owner tasks exist');
+  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">2<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must count unblocked owner blockers (#4784)');
   const projHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'agent', projectSlug: 'hive' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
   assert.ok(!projHtml.includes('Your tasks') && !projHtml.includes('Owner tasks') && !projHtml.includes('Buy coffee'), 'Project view must never render Your tasks or Owner tasks (#4022)');
 });
@@ -685,10 +685,10 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
     firstUnreadTaskId(tasks, projects, { preferredProjectSlug: 'hive' }),
   ], [true, true, false, false, true, true, false, false, false, 2]);
 
-  // Zero Your tasks / Owner tasks across Home, Project, and Agent routes
+  // Zero Your tasks / Owner tasks across Home, Project, and Agent routes (Prompts tab omits owner tasks; Home surfaces unblocked owner blockers)
   for (const ui of [{ route: 'home' }, { route: 'project', projectSlug: '' }, { route: 'agent', projectSlug: 'hive', agentTab: 'tasks' }]) {
     const h = renderCalmRailShellHtml({ state: st, ui, projects: deriveProjects(st), views: [], market: [], esc });
-    assert.ok(!h.includes('Your tasks') && !h.includes('Owner tasks') && !h.includes('Legacy owner todo') && !h.includes('data-v5-add-proj-owner'), `route ${ui.route} must omit Your tasks/Owner tasks`);
+    assert.ok(!h.includes('Your tasks') && !h.includes('Owner tasks') && (ui.route === 'home' || !h.includes('Legacy owner todo')) && !h.includes('data-v5-add-proj-owner'), `route ${ui.route} must omit Your tasks/Owner tasks`);
   }
   const homeH = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), views: [], market: [], esc });
   assert.ok(!homeH.includes('Review unread') && !homeH.includes('data-v5-review-unread'), 'redundant Review unread button must be removed while ⌘⇧U shortcut stays active');
@@ -972,7 +972,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   const hDurDetail = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 902 }, projects: deriveProjects(stDur), views: [], market: [], overlayOutcomeHtml: taskOutcomeWorkspaceHtml({ inspected: durWork, det: null, pTasks: [durWork], hasCanvas: false, kept: false, now, ago: () => 'now', stepInfo: () => ({ label: '' }), esc }), esc });
   assert.ok(hDurOpen.includes('~22m') && hDurOpen.includes('data-v5-duration="1"'), '#4371 Not started row must show ~22m duration estimate');
   assert.ok(hDurWork.includes('4m / ~22m'), '#4371 In progress row must show elapsed / ~est');
-  assert.ok(hDurDone.includes('Took 6m'), '#4371 Done row must show actual duration');
+  assert.ok(!hDurDone.includes('Took 6m') && !hDurDone.includes('v5-chev'), '#4742 Done row must show single timestamp without Took Xm or trailing chevron');
   assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('Est 22m / Elapsed 4m') && !hDurDetail.slice(hDurDetail.indexOf('v5-task-ov-head'), hDurDetail.indexOf('</header>')).includes('Working estimate'), '#4371 Task Detail renders quiet duration in single metadata row under H1 without repeating title in top nav');
 });
 

@@ -1096,7 +1096,7 @@ struct ChatTests {
         // #4187/#4564 Prompts-first 4-tab filter (Prompts, Not started, In progress, Done), General 3-tab fallback, legacy migration
         let fTabs1 = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3)
         let fTabsGen = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3, includePrompts: false)
-        precondition(fTabs1.map(\.id) == ["prompts", "not_started", "in_progress", "done"] && fTabsGen.map(\.label) == ["Not started 1", "In progress 2", "Done 3"] && CalmRailModel.taskFilterTabs(notStarted: 0, inProgress: 0, unread: 0, done: 0, includePrompts: false).isEmpty)
+        precondition(fTabs1.map(\.id) == ["prompts", "not_started", "in_progress", "done"] && fTabsGen.map(\.label) == ["Not started 1", "In progress 2", "Done 1"] && CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 0, done: 3, includePrompts: false).last?.label == "Done" && CalmRailModel.taskFilterTabs(notStarted: 0, inProgress: 0, unread: 0, done: 0, includePrompts: false).isEmpty)
         precondition(CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabs1) == "prompts" && CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabsGen) == "done" && CalmRailModel.effectiveTaskFilter(current: "unread", tabs: fTabsGen) == "done")
         let depTask = TaskItem(id: 39001, title: "Dep open", status: "open", project: "demo-app", need: "", updated: 1, dependsOn: [39000])
         let waitOnTask = TaskItem(id: 39002, title: "Waiting on", status: "waiting_on", project: "demo-app", need: "", updated: 1)
@@ -1418,6 +1418,56 @@ struct ChatTests {
         precondition(imgRef.markdownQuote == "> [Selected image: `Rules screenshot` (/api/files/18353.png)]", "Image WorkspaceElementRef must serialize cleanly with source: \(imgRef.markdownQuote)")
         precondition(TaskDashboard.outcomeSelectionScript.contains("hiveOutcomeSelect") && TaskDashboard.outcomeSelectionScript.contains("selectionchange") && TaskDashboard.pointScript.contains("el.currentSrc"), "TaskDashboard must bridge text selection and image/element picking from outcome_html")
         let _ = SelectableDiffTextView(lines: ["@@ -1 +1 @@", "-old", "+new"], onQuote: { _ in })
+        // #4736 Defensive deduplication of Earlier updates + #4738 Per-file scannable diff parsing/collapse
+        let fileIdDupRevs = TaskOutcomeRevision.parseList([
+            ["id": 601, "rev": 1, "at": Int64(100), "status": "done", "outcome": "Rendered [shot](/api/files/18874/shot.png) and verified fix at abc1234 [R468].", "is_current": false],
+            ["id": 0, "rev": 2, "at": Int64(200), "status": "done", "outcome": "Rendered [shot](/api/files/18877/shot.png) and verified fix at def5678 [R469].", "is_current": true]
+        ])
+        let dedupFileId = TaskOutcomeRevision.deduplicateHistory(fileIdDupRevs)
+        precondition(dedupFileId.count == 1 && dedupFileId[0].rev == 1 && dedupFileId[0].outcome.contains("18877"), "#4736 must suppress file-ID/SHA/rule-only duplicate revision")
+        let nearDupRevs = TaskOutcomeRevision.parseList([
+            ["id": 701, "rev": 1, "at": Int64(100), "status": "done", "outcome": "Initial draft summary of completely separate billing migration", "outcome_html": "<div>billing</div>", "is_current": false],
+            ["id": 702, "rev": 2, "at": Int64(200), "status": "done", "outcome": "Fixed header alignment and spacing across sidebar prompt rows", "is_current": false],
+            ["id": 0, "rev": 3, "at": Int64(300), "status": "done", "outcome": "Fixed the header alignment and spacing cleanly across all sidebar prompt rows", "is_current": true]
+        ])
+        let dedupNear = TaskOutcomeRevision.deduplicateHistory(nearDupRevs)
+        let dedupResolved = TaskOutcomeWorkspaceView.resolveDisplayedRevision(history: nearDupRevs, pinnedRev: nil, showAll: false)
+        precondition(dedupNear.count == 2 && dedupNear.map(\.rev) == [1, 2] && dedupNear[0].id == 701 && dedupNear[1].id == 0 && dedupResolved.history.count == 2, "#4736 must suppress #4720 near-duplicate rewordings while keeping distinct revisions and renumbering")
+        let multiFileDiff = "diff --git a/a.swift b/a.swift\n@@ -1 +1,2 @@\n-oldA\n+newA1\n+newA2\ndiff --git a/b.py b/b.py\n@@ -1,2 +1 @@\n-oldB1\n-oldB2\n+newB\ndiff --git a/c.ts b/c.ts\n@@ -1 +1 @@\n-oldC\n+newC\ndiff --git a/d.rs b/d.rs\n@@ -1 +1 @@\n-oldD\n+newD"
+        let multiDiffSecs = DiffParser.split(multiFileDiff), diffStats = DiffOutcomeView.summaryStats(for: multiDiffSecs), defClosed = DiffOutcomeView.defaultCollapsedIds(for: multiDiffSecs)
+        precondition(multiDiffSecs.count == 4 && diffStats.files == 4 && diffStats.added == 5 && diffStats.removed == 5 && defClosed == Set([2, 3]), "#4738 must parse per-file stats and auto-collapse after first 2 files on 4-file diffs")
+        // #4742/#4743/#4747 Mac declutter, clean inline file links, duration suppression, and owner inline prompt rendering
+        precondition(CalmRailTaskRowView.restingDisplayLabel(right: "8h", glyph: .readDone) == "8h" && CalmRailTaskRowView.restingDisplayLabel(right: "", glyph: .running) == "Running" && CalmRailTaskRowView.restingDisplayLabel(right: "Waiting", glyph: .waiting) == "Waiting", "#4742 resting row must show single timestamp or semantic label")
+        precondition(TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 0s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 4s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("2s") == "" && TaskOutcomeWorkspaceView.cleanDisplayDuration("1s / ~15m") == "~15m" && TaskOutcomeWorkspaceView.cleanDisplayDuration("Took 5s") == "Took 5s" && TaskOutcomeWorkspaceView.cleanDisplayDuration("4m / ~22m") == "4m / ~22m", "#4743 must suppress sub-5s duration noise")
+        let ownerRaw = PromptTimelineItem.ownerInlineRaw(text: "> Follow up on “Ship v2”\nCheck this\n[Image 1: shot.png]\nAttachment: /var/lib/hive/files/7-shot.png", attachments: [PromptTimelineAttachment(id: "0", name: "shot.png", path: "/api/files/7-shot.png")], followupTaskId: 55, followupTitle: "Ship v2")
+        let ownerEnc = OwnerInlineMessageView.encodedFromLog(ownerRaw, taskId: 55)
+        precondition(ownerEnc.contains(ChatTextView.followUpStart) && ownerEnc.contains("\(ChatTextView.imgStart)/api/files/7-shot.png\(ChatTextView.imgEnd)"), "#4747 PromptTimeline owner message must preserve inline follow-up and Image 1 chips: \(ownerEnc)")
+        let linkAttr = UnifiedMarkdownBuilder.build("See [Foo.swift](Foo.swift) and `Bar.rs` and SYSTEM_DESIGN.md", baseDir: "/tmp", projectSlug: "hive")
+        var linkTints = 0, linkUnderlines = 0
+        linkAttr.enumerateAttribute(.link, in: NSRange(location: 0, length: linkAttr.length)) { val, r, _ in
+            guard val != nil else { return }
+            if linkAttr.attribute(.backgroundColor, at: r.location, effectiveRange: nil) != nil { linkTints += 1 }
+            if linkAttr.attribute(.underlineStyle, at: r.location, effectiveRange: nil) != nil { linkUnderlines += 1 }
+        }
+        precondition(linkTints == 3 && linkUnderlines == 0, "#4743 inline file links must use subtle tint without underline clutter: tints=\(linkTints) underlines=\(linkUnderlines)")
+        // #4744/#4783 Mac outcome prefetch selection/dedup and empty stalled needs subagent classification
+        let pf1 = TaskItem(id: 47441, title: "Unread", status: "done", project: "hive", need: "", updated: 500, agentId: 77, reviewedAt: 0)
+        var pf2 = TaskItem(id: 47442, title: "Complete", status: "done", project: "hive", need: "", updated: 900, agentId: 77, reviewedAt: 0); pf2.outcomeComplete = true
+        let pf3 = TaskItem(id: 47443, title: "Read", status: "done", project: "hive", need: "", updated: 800, agentId: 77, reviewedAt: 800)
+        let pf4 = TaskItem(id: 47444, title: "Unread older", status: "done", project: "hive", need: "", updated: 400, agentId: 77, reviewedAt: 0)
+        precondition(CalmRailModel.topPrefetchTaskIds(from: [pf3, pf2, pf4, pf1], limit: 8) == [47441, 47444, 47443], "#4744 must prioritize unread before read and skip outcomeComplete")
+        precondition(CalmRailModel.adjacentPrefetchTaskIds(around: 47443, allTasks: [pf1, pf2, pf3, pf4], projects: []).contains(47441), "#4744 must collect adjacent non-complete tasks")
+        let stalledEmpty = IdeStore.sanitizedSubagent(SubagentItem(["id": "agent-99", "name": "Hive CI & Releases", "status": "needs", "task_id": 9999, "why": "", "need": "", "human_required": false]))
+        precondition(!stalledEmpty.isOwnerWaiting && stalledEmpty.needsKind == "paused", "#4783 empty stalled worker must not classify as Waiting on you")
+        // #4784 actionable owner tasks + #4787 1:1 In progress == active subagent parity cap
+        let ownAct = TaskItem(id: 47841, title: "Record demo", status: "open", project: "sino", need: "", updated: 900, assignee: "owner")
+        let ownDone = TaskItem(id: 47842, title: "Done owner", status: "done", project: "sino", need: "", updated: 800, assignee: "owner")
+        let sinoLead = CalmRailModel.buildProjectLead(slug: "sino", allTasks: [TaskItem(id: 47840, title: "Lead", status: "idle", project: "sino", need: "", updated: 500, agentId: 88), ownAct, ownDone], projects: [ProjectItem(slug: "sino", title: "sino", path: "/tmp/sino", leadAgentId: 88)])
+        let sinoSum = CalmRailModel.buildProjects(tasks: [TaskItem(id: 47840, title: "Lead", status: "idle", project: "sino", need: "", updated: 500, agentId: 88), ownAct, ownDone], projects: [ProjectItem(slug: "sino", title: "sino", path: "/tmp/sino", leadAgentId: 88)]).first
+        precondition(sinoLead.ownerTasks.map(\.id) == [47841, 47842] && sinoSum?.waitingCount == 1 && IdeStore.totalOwnerWaitingBadgeCount(tasks: [ownAct, ownDone], approvalsCount: 0) == 1, "#4784 actionable owner task must count in sidebar waiting, dock badge, and lead.ownerTasks")
+        let work5 = (1...5).map { TaskItem(id: 47870 + $0, title: "W\($0)", status: "working", project: "hive", need: "", updated: Int64(100 + $0), mode: "checklist", agentId: 91) }
+        let subs2 = [SubagentItem(["id": "s1", "name": "S1", "status": "working", "task_id": 9001]), SubagentItem(["id": "s2", "name": "S2", "status": "working", "task_id": 9002])]
+        precondition(CalmRailModel.inProgressTaskIds(from: work5, allTasks: work5, subagents: subs2, projects: []).count == 2, "#4787 In progress must cap 1:1 to active subagents count when subagents > 0")
         let _ = LazyCard { EmptyView() }; let _ = FlatHairlineList { EmptyView() }; let _ = Spinner()
         print("PASS: all Mac HiveIDE unit tests (including Hive v2 dynamic tabs, flat hairline lists, R645 clean core nav, Files scope/tree/deliverables, #4321 node online, #4419/#4420 VoiceEngine, and all prior regression suites)")
     }

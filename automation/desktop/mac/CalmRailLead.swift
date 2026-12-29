@@ -67,10 +67,10 @@ struct CalmRailRowMeta: Equatable {
 }
 
 struct CalmRailProjectLead: Equatable {
-    let slug: String
-    let label: String
+    let slug, label: String
     let leadAgent: CalmRailAgentSession?
     let secondarySubagents: [SubagentItem]
+    var ownerTasks: [TaskItem] = []
 }
 
 extension CalmRailModel {
@@ -345,9 +345,9 @@ extension CalmRailModel {
                 && canonicalProjectSlug($0.project, projects: projects) == canon
         }
         let built = buildProjectAgents(rows, projects: projects, allTasks: allTasks, subagents: liveSubagents)
-        let agents = built.agents
+        let ownerTasks = IdeStore.sortPanelTasks(rows.filter(\.isOwnerTask)), agents = built.agents
         guard !agents.isEmpty else {
-            return CalmRailProjectLead(slug: canon, label: label, leadAgent: nil, secondarySubagents: SubagentItem.sorted(liveSubagents))
+            return CalmRailProjectLead(slug: canon, label: label, leadAgent: nil, secondarySubagents: SubagentItem.sorted(liveSubagents), ownerTasks: ownerTasks)
         }
         let storedLeadAid = projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame })?.leadAgentId ?? 0
         let chosen: CalmRailAgentSession = {
@@ -372,7 +372,9 @@ extension CalmRailModel {
             let sid = rep.agentId > 0 ? "agent-\(rep.agentId)" : "task-\(rep.id)"
             let st = ag.hasError ? "error" : (ag.workingCount > 0 ? "working" : (ag.waitingCount > 0 ? "needs" : rep.status))
             let summary = rep.outcome.isEmpty ? rep.progress : rep.outcome
-            let effNeedsKind = ag.hasError ? (rep.needsKind.isEmpty ? "error" : rep.needsKind) : rep.needsKind
+            let hasNeedContext = !rep.why.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !rep.need.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || rep.hasPendingApproval
+            let isEmptyPausedNeeds = st == "needs" && !ag.hasError && !hasNeedContext
+            let effNeedsKind = ag.hasError ? (rep.needsKind.isEmpty ? "error" : rep.needsKind) : (isEmptyPausedNeeds ? "paused" : rep.needsKind)
             return SubagentItem(
                 id: sid,
                 kind: "project_subagent",
@@ -391,12 +393,12 @@ extension CalmRailModel {
                 needsIsError: rep.effectiveNeedsIsError,
                 why: rep.why,
                 need: rep.need,
-                humanRequired: rep.isOwnerWaitingTask
+                humanRequired: rep.isOwnerWaitingTask && !isEmptyPausedNeeds
             )
         }
         let mergedSubs = mergeProjectSubagents(live: liveSubagents, secondary: secondary)
         let visibleLead = filterVisibleSessionTasks(sortedLeadTasks, allTasks: allTasks, subagents: mergedSubs, projects: projects)
-        let leadInProg = visibleLead.filter { isTaskInProgress($0, allTasks: allTasks, subagents: mergedSubs, projects: projects) }.count
+        let leadInProg = inProgressTaskIds(from: visibleLead, allTasks: allTasks, subagents: mergedSubs, projects: projects).count
         let normalizedLead = CalmRailAgentSession(
             id: chosen.id,
             title: leadTitle,
@@ -415,12 +417,7 @@ extension CalmRailModel {
             lastOutcomeAt: sortedLeadTasks.reduce(chosen.lastOutcomeAt) { max($0, $1.effectiveOutcomeAt) },
             createdAt: sortedLeadTasks.compactMap { $0.at > 0 ? $0.at : nil }.min() ?? chosen.createdAt
         )
-        return CalmRailProjectLead(
-            slug: canon,
-            label: label,
-            leadAgent: normalizedLead,
-            secondarySubagents: mergedSubs
-        )
+        return CalmRailProjectLead(slug: canon, label: label, leadAgent: normalizedLead, secondarySubagents: mergedSubs, ownerTasks: ownerTasks)
     }
 
     static func mergeProjectSubagents(live: [SubagentItem], secondary: [SubagentItem]) -> [SubagentItem] {
@@ -643,6 +640,7 @@ extension CalmRailModel {
         let raw = t.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? t.displayTitle : t.title
         let title = cleanTitle(raw)
         let dur = compactDurationSummary(for: t, now: now, allTasks: allTasks, subagents: subagents, projects: projects)
+        if t.isActionableOwnerTask && t.status != "needs" { return .init(title: title, rightText: "Your turn", isException: true, isAlert: false, durationText: dur) }
         if t.status == "needs" {
             if t.needsKind == "parent" || t.needsKind == "harness" {
                 return .init(title: title, rightText: t.needsStatusLabel, isException: false, isAlert: false, durationText: dur)
@@ -763,13 +761,10 @@ extension CalmRailModel {
             let projItem = projBySlug[slug.lowercased()]
             if projItem?.status.lowercased() == "archived" { return nil }
             let agentOnly = list.filter { !$0.isOwnerTask }
-            let directOwnerWait = agentOnly.filter { $0.status == "needs" && !$0.isPausedNonOwner }.count
-            let parentSubWait = agentOnly.filter { !($0.status == "needs" && !$0.isPausedNonOwner) && $0.subagentOwnerWaitingCount > 0 }.count
-            let sumTaskSubWait = agentOnly.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }
-            let projSubWait = max(0, projItem?.subagentOwnerWaitingCount ?? 0)
-            let w = directOwnerWait + parentSubWait + max(0, projSubWait - sumTaskSubWait)
-            let visibleAgent = filterVisibleSessionTasks(agentOnly, allTasks: tasks, subagents: subagents, projects: projects)
-            let visibleActive = visibleAgent.filter { isTaskInProgress($0, allTasks: tasks, subagents: subagents, projects: projects) }.count
+            let w = agentOnly.filter { $0.status == "needs" && !$0.isPausedNonOwner }.count + agentOnly.filter { !($0.status == "needs" && !$0.isPausedNonOwner) && $0.subagentOwnerWaitingCount > 0 }.count + max(0, max(0, projItem?.subagentOwnerWaitingCount ?? 0) - agentOnly.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }) + (isNamedProject(slug) ? list.filter(\.isActionableOwnerTask).count : 0)
+            let projSubs = subagents.filter { sub in sub.isWorking && (sub.taskId <= 0 || tasks.first(where: { $0.id == sub.taskId }).map { keyFor(resolveSlug($0.project)) == slug } ?? false) }
+            let visibleAgent = filterVisibleSessionTasks(agentOnly, allTasks: tasks, subagents: projSubs, projects: projects)
+            let visibleActive = inProgressTaskIds(from: visibleAgent, allTasks: tasks, subagents: projSubs, projects: projects).count
             let activeChildSubs = tasks.filter { $0.status == "working" && $0.isSubagentTask && keyFor(resolveSlug($0.project)) == slug }.count
             let a = max(visibleActive, activeChildSubs)
             let d = agentOnly.filter { $0.status == "done" }.count
@@ -889,14 +884,26 @@ extension CalmRailModel {
     }
 
     static func taskGlyph(for t: TaskItem, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> TaskStatusGlyph {
-        if t.status == "working" || isSubagentBackedWorking(t, allTasks: allTasks, subagents: subagents, projects: projects) { return .running }
+        if t.isActionableOwnerTask && t.status != "needs" { return .waiting }
+        if isTaskInProgress(t, allTasks: allTasks, subagents: subagents, projects: projects) { return .running }
         if t.status == "needs" { return t.effectiveNeedsIsError ? .error : .waiting }
         if isTaskDone(t) { return isTaskUnreadDone(t) ? .unreadDone : .readDone }
         return t.status == "waiting_on" ? .dependency : .idle
     }
 
+    static func inProgressTaskIds(from visible: [TaskItem], allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> Set<Int> {
+        let pool = allTasks.isEmpty ? visible : allTasks, backed = activeSubagentTaskMap(allTasks: pool, subagents: subagents, projects: projects)
+        let raw = visible.filter { $0.status == "working" || backed[$0.id] != nil }, activeSubCount = subagents.filter(\.isWorking).count
+        guard activeSubCount > 0, raw.count > activeSubCount else { return Set(raw.map(\.id)) }
+        return Set(raw.sorted { a, b in (backed[a.id] != nil ? 0 : 1, -a.updated, -a.id) < (backed[b.id] != nil ? 0 : 1, -b.updated, -b.id) }.prefix(activeSubCount).map(\.id))
+    }
+
     static func isTaskInProgress(_ t: TaskItem, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> Bool {
-        t.status == "working" || isSubagentBackedWorking(t, allTasks: allTasks, subagents: subagents, projects: projects)
+        guard t.status == "working" || isSubagentBackedWorking(t, allTasks: allTasks, subagents: subagents, projects: projects) else { return false }
+        let activeSubCount = subagents.filter(\.isWorking).count
+        guard activeSubCount > 0, !allTasks.isEmpty else { return true }
+        let sessTasks = filterVisibleSessionTasks(allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && $0.groupKey == t.groupKey }, allTasks: allTasks, subagents: subagents, projects: projects)
+        return sessTasks.contains(where: { $0.id == t.id }) ? inProgressTaskIds(from: sessTasks, allTasks: allTasks, subagents: subagents, projects: projects).contains(t.id) : true
     }
 
     static func isTaskNotStarted(_ t: TaskItem, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> Bool {
@@ -991,11 +998,34 @@ extension CalmRailModel {
         let counts: [(id: String, label: String)] = [
             ("not_started", "Not started \(notStarted)"),
             ("in_progress", "In progress \(inProgress)"),
-            ("done", "Done \(done)"),
+            ("done", unread > 0 ? "Done \(unread)" : "Done"),
         ]
         if includePrompts { return [("prompts", "Prompts")] + counts }
         guard notStarted + inProgress + done > 0 else { return [] }
         return counts
+    }
+
+    static func topPrefetchTaskIds(from list: [TaskItem], limit: Int = 8) -> [Int] {
+        list.filter { $0.status != "dropped" && !$0.isOwnerTask && !$0.outcomeComplete }.sorted {
+            let ua = IdeStore.isPanelTaskUnread($0), ub = IdeStore.isPanelTaskUnread($1)
+            return ua != ub ? ua : ($0.updated != $1.updated ? $0.updated > $1.updated : $0.id > $1.id)
+        }.prefix(max(1, limit)).map(\.id)
+    }
+
+    static func adjacentPrefetchTaskIds(around id: Int, allTasks: [TaskItem], projects: [ProjectItem], loadedTask: TaskItem? = nil) -> [Int] {
+        guard id > 0 else { return [] }
+        var seen: Set<Int> = [id], out: [Int] = []
+        let pushAdj: ([TaskItem]) -> Void = { list in
+            guard let i = list.firstIndex(where: { $0.id == id }) else { return }
+            for d in [-1, 1, 2] where list.indices.contains(i + d) && list[i + d].id > 0 && !list[i + d].outcomeComplete && seen.insert(list[i + d].id).inserted { out.append(list[i + d].id) }
+        }
+        let cur = allTasks.first(where: { $0.id == id }) ?? (loadedTask?.id == id ? loadedTask : nil), curSlug = cur.map { canonicalProjectSlug($0.project, projects: projects) } ?? "", curGroup = cur?.groupKey ?? ""
+        let unread = allTasks.filter { $0.status != "dropped" && !$0.isOwnerTask && !$0.isSubagentTask && !isSecondaryProjectSubagent($0, projects: projects) && (!$0.isBackgroundService || $0.status == "needs") && (IdeStore.isPanelTaskUnread($0) || isTaskUnreadDone($0)) }
+        let pri = unread.filter { (!curGroup.isEmpty && $0.groupKey == curGroup) || (isNamedProject(curSlug) && canonicalProjectSlug($0.project, projects: projects) == curSlug) }
+        let priIds = Set(pri.map(\.id)), byRec: (TaskItem, TaskItem) -> Bool = { ($0.updated, $0.id) > ($1.updated, $1.id) }
+        pushAdj(pri.sorted(by: byRec) + unread.filter { !priIds.contains($0.id) }.sorted(by: byRec))
+        if let cur { pushAdj(IdeStore.sortPanelTasks(allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && $0.groupKey == cur.groupKey })) }
+        return out
     }
 
     static func effectiveTaskFilter(current: String, tabs: [(id: String, label: String)]) -> String {

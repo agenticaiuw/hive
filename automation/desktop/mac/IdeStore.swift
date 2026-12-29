@@ -33,15 +33,26 @@ final class IdeStore: ObservableObject {
         let ids = Set(tasks.lazy.filter { $0.groupKey == parent.groupKey }.map(\.id))
         return tasks.filter { $0.status != "dropped" && ids.contains($0.parentTaskId) }
     }
+    nonisolated static func sanitizedSubagent(_ sub: SubagentItem) -> SubagentItem {
+        let st = sub.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard st == "needs", !sub.hasPendingApproval, !sub.needsIsError, !sub.humanRequired,
+              sub.why.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              sub.need.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              sub.needsKind != "parent", sub.needsKind != "harness" else { return sub }
+        return SubagentItem(id: sub.id, kind: sub.kind, name: sub.name, status: sub.status, prompt: sub.prompt, summary: sub.summary, activity: sub.activity, device: sub.device, model: sub.model, effort: sub.effort, taskId: sub.taskId, updated: sub.updated, hasHistory: sub.hasHistory, needsKind: "paused", needsIsError: sub.needsIsError, why: sub.why, need: sub.need, humanRequired: false, hasPendingApproval: false, targetTaskIds: sub.targetTaskIds)
+    }
     var subagents: [SubagentItem] {
-        guard let task else { return SubagentItem.sorted(remoteSubagents) }
+        guard let task else { return SubagentItem.sorted(remoteSubagents.map(Self.sanitizedSubagent)) }
         // Local transcripts skip the server chat response. The board still has the child tasks.
         let known = Set(remoteSubagents.map(\.taskId))
-        return SubagentItem.sorted(remoteSubagents + children(of: task).filter { !known.contains($0.id) }.map {
-            SubagentItem(["id":"task:\($0.id)", "kind":"child_task", "task_id":$0.id, "name":$0.title,
+        return SubagentItem.sorted(remoteSubagents.map(Self.sanitizedSubagent) + children(of: task).filter { !known.contains($0.id) }.map {
+            let hasContext = !$0.why.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !$0.need.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.hasPendingApproval
+            let isEmptyPaused = $0.status == "needs" && !hasContext && !$0.effectiveNeedsIsError
+            return SubagentItem(["id":"task:\($0.id)", "kind":"child_task", "task_id":$0.id, "name":$0.title,
                           "status":$0.status, "prompt":$0.quote, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel,
-                          "needs_kind":$0.needsKind, "needs_is_error":$0.effectiveNeedsIsError, "why":$0.why, "need":$0.need,
-                          "human_required":$0.isOwnerWaitingTask])
+                          "needs_kind":(isEmptyPaused && $0.needsKind.isEmpty) ? "paused" : $0.needsKind,
+                          "needs_is_error":$0.effectiveNeedsIsError, "why":$0.why, "need":$0.need,
+                          "human_required":($0.isOwnerWaitingTask && !isEmptyPaused)])
         })
     }
     enum RightPanelTab: String, Equatable { case subagents, files, changes, browser, terminal }
@@ -104,6 +115,7 @@ final class IdeStore: ObservableObject {
     var stateRefreshQueued = false
     @Published var loadingTaskOutcomes: Set<Int> = []
     @Published var taskOutcomeErrors: Set<Int> = []
+    var outcomePrefetchQueue: [Int] = [], activeOutcomePrefetches: Set<Int> = [], explicitOutcomeRequests: Set<Int> = []
     @Published var pendingRetire: (id: Int, title: String)? = nil
     @Published var pendingArchiveProject: (slug: String, title: String, hasTasks: Bool)? = nil
     @Published var lastArchivedProjectSlug = ""
@@ -939,9 +951,9 @@ final class IdeStore: ObservableObject {
     }
 
     nonisolated static func totalOwnerWaitingBadgeCount(tasks: [TaskItem], approvalsCount: Int, projects: [ProjectItem] = []) -> Int {
-        let topLevel = tasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask }
-        let ownerTasks = topLevel.filter { $0.isOwnerWaitingTask }.count
-        let subWaiting = topLevel.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }
+        let topLevel = tasks.filter { $0.status != "dropped" && !$0.isSubagentTask }
+        let ownerTasks = topLevel.filter { (!$0.isOwnerTask && $0.isOwnerWaitingTask) || $0.isActionableOwnerTask }.count
+        let subWaiting = topLevel.filter { !$0.isOwnerTask }.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }
         return max(0, ownerTasks + subWaiting + max(0, approvalsCount))
     }
 
@@ -956,20 +968,15 @@ final class IdeStore: ObservableObject {
         seeded: inout Bool
     ) -> [(key: String, taskId: Int, subagentId: String, title: String, body: String)] {
         var current: [(key: String, taskId: Int, subagentId: String, title: String, body: String)] = []
-        for t in tasks where t.status != "dropped" && !t.isSubagentTask && !t.isOwnerTask {
-            if t.isOwnerWaitingTask {
-                let key = ownerWaitingNotificationKey(taskId: t.id, updated: t.updated)
-                let proj = t.project.isEmpty ? "Hive" : t.project
-                let sub = t.waitingSubagentIds.first ?? ""
-                let body = t.decisionPrompt.isEmpty ? "Waiting for your input." : t.decisionPrompt
-                current.append((key, t.id, sub, "Waiting on you in \(proj)", body))
-            } else if t.subagentOwnerWaitingCount > 0 {
-                let key = ownerWaitingNotificationKey(taskId: t.id, updated: t.updated)
-                let proj = t.project.isEmpty ? "Hive" : t.project
-                let sub = t.waitingSubagentIds.first ?? ""
+        for t in tasks where t.status != "dropped" && !t.isSubagentTask {
+            let proj = t.project.isEmpty ? "Hive" : t.project
+            if !t.isOwnerTask && t.isOwnerWaitingTask {
+                current.append((ownerWaitingNotificationKey(taskId: t.id, updated: t.updated), t.id, t.waitingSubagentIds.first ?? "", "Waiting on you in \(proj)", t.decisionPrompt.isEmpty ? "Waiting for your input." : t.decisionPrompt))
+            } else if !t.isOwnerTask && t.subagentOwnerWaitingCount > 0 {
                 let n = t.subagentOwnerWaitingCount
-                let body = n == 1 ? "1 subagent waiting for your reply in \(t.displayTitle)" : "\(n) subagents waiting for your reply in \(t.displayTitle)"
-                current.append((key, t.id, sub, "Subagent waiting in \(proj)", body))
+                current.append((ownerWaitingNotificationKey(taskId: t.id, updated: t.updated), t.id, t.waitingSubagentIds.first ?? "", "Subagent waiting in \(proj)", n == 1 ? "1 subagent waiting for your reply in \(t.displayTitle)" : "\(n) subagents waiting for your reply in \(t.displayTitle)"))
+            } else if t.isActionableOwnerTask {
+                current.append((ownerWaitingNotificationKey(taskId: t.id, updated: t.updated), t.id, "", "Action needed in \(proj)", t.displayTitle.isEmpty ? "Action needed." : t.displayTitle))
             }
         }
         for a in approvals where a.status == "pending" {
