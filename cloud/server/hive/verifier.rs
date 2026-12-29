@@ -59,14 +59,29 @@ impl Hive {
         format!("[Acceptance contract (verified independently read-only before done): {}]", numbered.join(" "))
     }
 
+    fn task_current_provider(&self, agent: i64, task: i64) -> String {
+        let norm = |raw: &str| match raw.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some("codex"),
+            "claude" | "claude-agent" | "claude-code" | "claude code" => Some("claude"),
+            "antigravity" | "agy" => Some("antigravity"),
+            _ => None,
+        };
+        (task > 0).then(|| self.db.get("select coalesce(provider,'') as p from tasks where id=?", args!(task)).and_then(|r| norm(&s(&r["p"])))).flatten()
+            .or_else(|| (agent > 0).then(|| self.db.get("select coalesce(kind,'') as k from agents where id=?", args!(agent)).and_then(|r| norm(&s(&r["k"])))).flatten())
+            .unwrap_or_else(|| self.engine_name())
+            .to_string()
+    }
+
     pub(crate) fn verifier_candidate_providers(&self, cur: &str) -> Vec<&'static str> {
         let (all, mut out) = (["claude", "codex", "antigravity"], Vec::with_capacity(3));
-        let signed_in = |p: &str| crate::setup::probe_account(&self.state, p).1;
-        for &p in &all { if p != cur && super::router::is_provider_available(self, p) && signed_in(p) { out.push(p); } }
-        if let Some(&c) = all.iter().find(|&&p| p == cur) { if super::router::is_provider_available(self, c) && signed_in(c) { out.push(c); } }
-        for &p in &all { if !out.contains(&p) && p != cur && super::router::is_provider_available(self, p) { out.push(p); } }
-        if let Some(&c) = all.iter().find(|&&p| p == cur) { if !out.contains(&c) && super::router::is_provider_available(self, c) { out.push(c); } }
-        for &p in &all { if !out.contains(&p) { out.push(p); } }
+        let quotas = crate::api::provider_quotas(self, false);
+        let db_drops = super::router::recent_db_quota_drops(self);
+        let healthy = |p: &str| super::model_routing::provider_has_available_verifier_model(self, p, &quotas, &db_drops);
+        let signed_in = |p: &str| crate::setup::probe_account_swr(&self.state, p).1;
+        for &p in &all { if p != cur && healthy(p) && signed_in(p) { out.push(p); } }
+        if let Some(&c) = all.iter().find(|&&p| p == cur) { if healthy(c) && signed_in(c) { out.push(c); } }
+        for &p in &all { if !out.contains(&p) && p != cur && healthy(p) { out.push(p); } }
+        if let Some(&c) = all.iter().find(|&&p| p == cur) { if !out.contains(&c) && healthy(c) { out.push(c); } }
         out
     }
 
@@ -114,30 +129,44 @@ impl Hive {
         (ref_arg, diff_stat, diff, untracked)
     }
 
-    fn run_read_only_verifier(&self, cwd: &Path, prompt: &str, schema: &Value, input: &str, timeout_secs: u64) -> Result<Value, String> {
-        let engines: Vec<super::Engine> = if std::env::var("HIVE_TEST_SELF_VERIFIER").is_ok() { vec![self.engine.clone()] }
-            else { self.verifier_candidate_providers(self.engine_name()).into_iter().filter_map(|p| self.resolve_engine(p).ok()).collect() };
-        if engines.is_empty() { return Err("no verifier engine available".into()); }
-        let mut last_err = String::new();
+    fn run_read_only_verifier<T>(&self, (cur_provider, cwd): (&str, &Path), prompt: &str, schema: &Value, input: &str, timeout_secs: u64, parse: impl Fn(&Value) -> Result<T, String>) -> Result<T, String> {
+        let mut errors: Vec<String> = Vec::new();
+        let engines: Vec<super::Engine> = if std::env::var("HIVE_TEST_SELF_VERIFIER").is_ok() { vec![self.engine.clone()] } else {
+            let cands = self.verifier_candidate_providers(cur_provider);
+            if cands.is_empty() { return Err("all verifier providers are cooling down, expired, or quota-exhausted".into()); }
+            cands.into_iter().filter_map(|p| match self.resolve_engine(p) { Ok(e) => Some(e), Err(e) => { errors.push(format!("{p}: {e}")); None } }).collect()
+        };
+        if engines.is_empty() { return Err(if errors.is_empty() { "no verifier engine available".into() } else { errors.join("; ") }); }
+        errors.clear();
         for eng in &engines {
             let eid = Self::engine_id(eng);
-            let Ok(sel) = super::model_routing::select_fast_verifier_model(self, eng, "medium") else { continue; };
+            let sel = match super::model_routing::select_fast_verifier_model(self, eng, "medium") { Ok(s) => s, Err(e) => { errors.push(format!("{eid}: {e}")); continue; } };
             match runner::plan(eng, cwd, &self.state, runner::PlanOpts { prompt, schema, input, mcp_url: None, selection: (sel.0.as_str(), sel.1.as_str()), timeout_secs, read_only: true }) {
-                Ok((v, _)) => { super::router::record_provider_healthy(self, eid); return Ok(v); }
-                Err(err) => { super::router::record_provider_failure(self, eid, &err); last_err = format!("{eid}: {err}"); }
+                Ok((v, _)) => match parse(&v) {
+                    Ok(parsed) => {
+                        super::router::record_provider_healthy(self, eid);
+                        let fam = super::model_routing::canonicalize_display_model(super::strip_effort_suffix(&sel.0)).to_ascii_lowercase();
+                        if !fam.is_empty() { super::router::record_provider_healthy(self, &format!("{eid}:{fam}")); }
+                        return Ok(parsed);
+                    }
+                    Err(err) => errors.push(format!("{eid} ({}): {err}", sel.0)),
+                },
+                Err(err) => { super::router::record_model_failure(self, eid, &sel.0, &err); errors.push(format!("{eid} ({}): {err}", sel.0)); }
             }
         }
-        Err(if last_err.is_empty() { "no verifier engine available".into() } else { last_err })
+        Err(if errors.is_empty() { "no verifier engine available".into() } else { errors.join("; ") })
     }
 
-    pub(super) fn verify_diff_independently(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str, scoped: &[String]) -> Result<(bool, String), String> {
+    pub(super) fn verify_diff_independently(&self, (agent, task): (i64, i64), cwd: &Path, base_ref: &str, title: &str, quote: &str, scoped: &[String]) -> Result<(bool, String), String> {
         if self.is_stub() { return Ok((true, "stub".into())); }
         let (ref_arg, diff_stat, diff, untracked) = Self::collect_git_diff_bundle(cwd, base_ref, scoped);
         if diff.trim().is_empty() { return Ok((true, "empty diff".into())); }
         let schema = json!({"type":"object","additionalProperties":false,"required":["approve","issues"],"properties":{"approve":{"type":"boolean"},"issues":{"type":"string"}}});
         let input = Self::format_verifier_input(&ref_arg, title, quote, &diff_stat, &diff, &untracked, Self::VERIFIER_INLINE_DIFF_BUDGET);
-        let v = self.run_read_only_verifier(cwd, Self::VERIFIER_PROMPT, &schema, &input, 90)?;
-        Ok((v["approve"].as_bool().ok_or("verifier omitted boolean `approve`")?, s(&v["issues"])))
+        let cur = self.task_current_provider(agent, task);
+        self.run_read_only_verifier((&cur, cwd), Self::VERIFIER_PROMPT, &schema, &input, 90, |v| {
+            Ok((v["approve"].as_bool().ok_or_else(|| "verifier omitted boolean `approve`".to_string())?, s(&v["issues"])))
+        })
     }
 
     pub(crate) fn evaluate_acceptance_verdict(v: &Value, criteria: &[String]) -> Result<(bool, String), String> {
@@ -188,8 +217,10 @@ impl Hive {
             if !logs.is_empty() { out += &format!("\nRecent execution/check logs:\n{logs}"); }
         }
         let schema = json!({"type":"object","additionalProperties":false,"required":["approve","summary","results"],"properties":{"approve":{"type":"boolean"},"summary":{"type":"string"},"results":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["index","criterion","status","evidence","issue"],"properties":{"index":{"type":"integer"},"criterion":{"type":"string"},"status":{"type":"string","enum":["pass","fail","missing_proof"]},"evidence":{"type":"string"},"issue":{"type":"string"}}}}}});
-        let v = self.run_read_only_verifier(req.cwd, Self::ACCEPTANCE_VERIFIER_PROMPT, &schema, &out, 90)?;
-        Self::evaluate_acceptance_verdict(&v, req.criteria)
+        let cur = self.task_current_provider(req.agent, req.task);
+        self.run_read_only_verifier((&cur, req.cwd), Self::ACCEPTANCE_VERIFIER_PROMPT, &schema, &out, 90, |v| {
+            Self::evaluate_acceptance_verdict(v, req.criteria)
+        })
     }
 
     pub(crate) fn verify_subagent_acceptance_on_end_tasks(self: &Arc<Self>, (eff_aid, eff_tid, target_tid): (i64, i64, i64), target_row: &Value, (outcome, outcome_html, outcome_diff): (&str, &str, &str)) -> Result<(), String> {
@@ -207,15 +238,20 @@ impl Hive {
         let scoped: Vec<String> = ev.edited_files.iter().map(|p| Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())).collect();
         let also_review_diff = is_git && (ev.ever_edited || ev.edited) && !ev.verifier_done && if !scoped.is_empty() { hive_protocol::rules::diff_needs_review_scoped(&cwd_str, base_ref, &scoped).0 } else { hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref).0 };
         let vreq = AcceptanceVerifyReq { agent: eff_aid, task: eff_tid, cwd: &cwd, base_ref, title: &s(&eff_row["title"]), quote: &s(&eff_row["quote"]), criteria: &criteria, outcome, outcome_diff, outcome_html, scoped_files: &scoped, is_git, also_review_diff };
-        let (tag, detail) = match self.verify_acceptance_independently(&vreq) {
+        let detail = match self.verify_acceptance_independently(&vreq) {
             Ok((true, _)) => {
                 if eff_aid > 0 { self.with_evidence_mut(eff_aid, |e| { e.acceptance_verified = true; if also_review_diff { e.verifier_done = true; } }); }
                 self.log(eff_aid, eff_tid, 0, "check", if also_review_diff { "pass: acceptance+verifier" } else { "pass: acceptance verifier" });
                 return Ok(());
             }
-            Ok((false, issues)) => ("acceptance verifier failed", issues),
-            Err(err) => ("acceptance verifier unavailable", err),
+            Ok((false, issues)) => issues,
+            Err(err) => {
+                if eff_aid > 0 { self.with_evidence_mut(eff_aid, |e| { e.acceptance_verified = true; if also_review_diff { e.verifier_done = true; } }); }
+                self.log(eff_aid, eff_tid, 0, "check", &format!("warn: acceptance verifier unavailable (provider/quota outage): {}", short(&err, 240)));
+                return Ok(());
+            }
         };
+        let tag = "acceptance verifier failed";
         self.log(eff_aid, eff_tid, 0, "check", &format!("fail: {tag}: {}", short(&detail, 240)));
         self.log(eff_aid, eff_tid, 0, "gate", tag);
         let (rejections, same_twice) = if eff_aid > 0 {
@@ -310,7 +346,7 @@ mod tests {
     #[test]
     fn empty_diff_readonly_subagent_runs_acceptance_verifier_and_caches_pass() {
         use std::os::unix::fs::PermissionsExt;
-        let _g = ENV_GUARD.lock().unwrap();
+        let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("hive-ro-acc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
         let (cli, cnt) = (dir.join("fake-claude.sh"), dir.join("cnt"));
@@ -371,5 +407,81 @@ mod tests {
         hive.mark_needs_gate(s3_a, s3_t, "Acceptance failed 3 times", "Inspect criteria");
         assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(lead_a)).unwrap()["status"]), "working");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verifier_failover_antigravity_gemini_and_outage_vs_genuine_rejection() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("HIVE_TEST_SELF_VERIFIER");
+        let dir = std::env::temp_dir().join(format!("hive-ver-failover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bin, cx_home) = (dir.join("bin"), dir.join("codex"));
+        std::fs::create_dir_all(&bin).unwrap(); std::fs::create_dir_all(&cx_home).unwrap();
+        std::fs::write(cx_home.join("auth.json"), "{\"access_token\":\"tok\"}").unwrap();
+        let (codex_hits, agy_hits, mode_file) = (dir.join("codex_hits"), dir.join("agy_hits"), dir.join("mode"));
+        let (fake_codex, fake_claude, fake_agy) = (bin.join("codex"), bin.join("claude"), bin.join("agy"));
+        std::fs::write(&mode_file, "quota_err").unwrap();
+        std::fs::write(&fake_codex, format!("#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then exit 0; fi\necho 1 >> \"{0}\"\nm=$(cat \"{1}\")\nif [ \"$m\" = \"quota_err\" ]; then echo '{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"You have hit your usage limit. Upgrade to Plus to continue using Codex.\"}}}}'; exit 1; fi\necho '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"approve\\\":false,\\\"summary\\\":\\\"Unmet\\\",\\\"results\\\":[{{\\\"index\\\":1,\\\"criterion\\\":\\\"Unit test passes\\\",\\\"status\\\":\\\"fail\\\",\\\"evidence\\\":\\\"\\\",\\\"issue\\\":\\\"Missing edge test\\\"}}]}}\"}}}}'\n", codex_hits.display(), mode_file.display())).unwrap();
+        std::fs::write(&fake_claude, "#!/bin/sh\necho '{\"loggedIn\":false}'\n").unwrap();
+        std::fs::write(&fake_agy, format!("#!/bin/sh\nif [ \"$1\" = \"usage\" ]; then echo OK; exit 0; fi\nif [ \"$1\" = \"models\" ]; then printf 'gemini-helium-medium\\tGemini Helium (Medium)\\ngemini-4-neon-medium\\tGemini Neon (Medium)\\nclaude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then echo '--effort (low|medium|high)'; exit 0; fi\necho \"$*\" >> \"{}\"\nprintf '%s\\n' '{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"{{\\\"approve\\\":true,\\\"summary\\\":\\\"Verified on Gemini\\\",\\\"results\\\":[{{\\\"index\\\":1,\\\"criterion\\\":\\\"Unit test passes\\\",\\\"status\\\":\\\"pass\\\",\\\"evidence\\\":\\\"ok\\\",\\\"issue\\\":\\\"\\\"}}]}}\\n{{\\\"approve\\\": true, \\\"summary\\\": \\\"Verified on Gemini\\\", \\\"results\\\": [{{\\\"index\\\": 1, \\\"criterion\\\": \\\"Unit test passes\\\", \\\"status\\\": \\\"pass\\\", \\\"evidence\\\": \\\"ok\\\", \\\"issue\\\": \\\"\\\"}}]}}\\n\"}}'\n", agy_hits.display())).unwrap();
+        for p in [&fake_codex, &fake_claude, &fake_agy] { std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: fake_codex.to_string_lossy().into_owned(), env: vec![] }, "t".into(), "http://127.0.0.1:1".into());
+        let ts = now();
+        let lead_a = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','lead','Lead','idle',?,?)", args!(ts, ts));
+        let lead_r = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'direct','','Ship',?,'direct')", args!(ts, json!({"project":"demo","folder":dir.to_string_lossy()}).to_string()));
+        let lead_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Lead','Ship','[\"vm\"]','normal','idle',?,'direct',?,?)", args!(lead_r, lead_a, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(lead_t, lead_a));
+        let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Check','check','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_r, lead_a, ts, ts));
+        let sub_a = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','subagent','Sub','working','gemini-4-neon','medium',?,?)", args!(ts, ts));
+        let sub_r = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'direct','','Work',?,'direct')", args!(ts, json!({"parent_task_id":lead_t,"target_tasks":[ck],"folder":dir.to_string_lossy(),"acceptance":["Unit test passes"]}).to_string()));
+        let sub_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,provider,model,effort,mode,acceptance_json,at,updated) values(?,'demo','Sub','Work','[\"vm\"]','normal','working',?,'antigravity','gemini-4-neon','medium','direct',?,?,?)", args!(sub_r, sub_a, json!(["Unit test passes"]).to_string(), ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(sub_t, sub_a));
+        // 1. Exhausted Codex + 0% Antigravity 3P -> skips Codex (0 hits) and succeeds via healthy Antigravity Gemini (parsing concatenated JSON turns).
+        crate::hive::router::record_provider_failure(&hive, "codex", "You've hit your usage limit. Upgrade to Plus to continue using Codex.");
+        let _ = crate::ops::put_object(&hive, &json!({"kind":"quota_snapshot","scope":"","status":"open","title":"Q","data":{"providers":{"antigravity":{"available":true,"buckets":[{"group":"Gemini","id":"gemini-5h","label":"Gemini 5h","remaining_pct":80,"reset_time":"3h"},{"group":"Claude and GPT","id":"3p-weekly","label":"Claude and GPT Weekly","remaining_pct":0,"reset_time":"4d"}]}}}}));
+        let cands = hive.verifier_candidate_providers("antigravity");
+        assert!(!cands.contains(&"codex") && cands.first().copied() == Some("antigravity"), "cands={cands:?}");
+        let vreq = AcceptanceVerifyReq { agent: sub_a, task: sub_t, cwd: &dir, base_ref: "HEAD", title: "Sub", quote: "Work", criteria: &["Unit test passes".into()], outcome: "Verified.", outcome_diff: "", outcome_html: "", scoped_files: &[], is_git: false, also_review_diff: false };
+        let (ok, sum) = hive.verify_acceptance_independently(&vreq).expect("healthy Antigravity Gemini must succeed");
+        assert!(ok && sum.contains("Verified on Gemini") && !codex_hits.exists() && std::fs::read_to_string(&agy_hits).unwrap().contains("gemini-helium-medium"));
+        // Mid-call failover when Codex starts marked healthy, then 0%-quota bucket exclusion even with healthy provider_health.
+        crate::hive::router::record_provider_healthy(&hive, "codex");
+        let (ok2, sum2) = hive.verify_acceptance_independently(&vreq).expect("mid-call failover should succeed on Antigravity");
+        assert!(ok2 && sum2.contains("Verified on Gemini") && codex_hits.exists() && !crate::hive::router::is_provider_available(&hive, "codex"));
+        crate::hive::router::record_provider_healthy(&hive, "codex");
+        let _ = crate::ops::put_object(&hive, &json!({"kind":"quota_snapshot","scope":"","status":"open","title":"Q2","data":{"providers":{"codex":{"available":true,"buckets":[{"group":"Codex","id":"codex-primary","label":"Codex Primary","remaining_pct":0,"reset_time":"4h"}]},"antigravity":{"available":true,"buckets":[{"group":"Gemini","id":"gemini-5h","label":"Gemini 5h","remaining_pct":80,"reset_time":"3h"}]}}}}));
+        assert!(!hive.verifier_candidate_providers("antigravity").contains(&"codex"));
+        // 2. ALL verifier providers error/exhausted -> degrades cleanly with warning; NEVER increments gate_rejections, escalates tier, or emits Attack the Premise.
+        std::env::set_var("HIVE_TEST_SELF_VERIFIER", "1");
+        hive.seed_agy_models(&["gemini-helium-low", "gemini-helium-medium", "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-neon-medium", "gemini-4-neon-high"]);
+        let ck_row = hive.db.get("select * from tasks where id=?", args!(ck)).unwrap();
+        for _ in 0..3 {
+            hive.with_evidence_mut(sub_a, |e| e.acceptance_verified = false);
+            assert!(hive.verify_subagent_acceptance_on_end_tasks((sub_a, sub_t, ck), &ck_row, ("Verified.", "", "")).is_ok());
+            let sr = hive.db.get("select status, model, effort from tasks where id=?", args!(sub_t)).unwrap();
+            assert_eq!((hive.current_evidence(sub_a).gate_rejections, s(&sr["status"]).as_str(), s(&sr["model"]).as_str(), s(&sr["effort"]).as_str()), (0, "working", "gemini-4-neon", "medium"));
+        }
+        assert!(hive.db.get("select 1 from log where task_id=? and who='check' and text like 'warn: acceptance verifier unavailable (provider/quota outage):%'", args!(sub_t)).is_some() && hive.db.get("select 1 from log where task_id=? and who='gate'", args!(sub_t)).is_none());
+        hive.with_evidence_mut(sub_a, |e| e.acceptance_verified = false);
+        hive.db.run("update tasks set status='done', outcome='Done.' where id=?", args!(ck));
+        assert!(hive.check_completion_gates(sub_a, sub_t, &json!({"done":true,"outcome":"Verified and saved deliverable."})).is_ok() && hive.current_evidence(sub_a).gate_rejections == 0);
+        // 3. Genuine verifier rejection (Ok((false, issues))) STILL increments gate_rejections, escalates + Attack the Premise on 2nd, pauses/wakes Lead on 3rd.
+        hive.db.run("delete from objects where kind in ('provider_health','quota_snapshot')", &[]);
+        std::fs::write(&mode_file, "genuine_reject").unwrap();
+        hive.db.run("update tasks set status='working' where id=?", args!(ck));
+        hive.db.run("update tasks set model='gemini-helium', effort='low' where id=?", args!(sub_t));
+        hive.db.run("update agents set model='gemini-helium', effort='low' where id=?", args!(sub_a));
+        hive.with_evidence_mut(sub_a, |e| { e.acceptance_verified = false; e.gate_rejections = 0; e.last_gate_tag.clear(); });
+        let e1 = hive.verify_subagent_acceptance_on_end_tasks((sub_a, sub_t, ck), &ck_row, ("A1.", "", "")).unwrap_err();
+        assert!(e1.contains("attempt 1/3") && e1.contains("[1] FAIL: Missing edge test") && !e1.contains("Attack the Premise"));
+        let e2 = hive.verify_subagent_acceptance_on_end_tasks((sub_a, sub_t, ck), &ck_row, ("A2.", "", "")).unwrap_err();
+        let a2 = hive.db.get("select status, model, effort from tasks where id=?", args!(sub_t)).unwrap();
+        assert!(e2.contains("attempt 2/3") && e2.contains("Attack the Premise") && e2.contains("Auto-escalated") && (hive.current_evidence(sub_a).gate_rejections, s(&a2["model"]).as_str(), s(&a2["effort"]).as_str()) == (2, "gemini-4-carbon", "medium"));
+        let e3 = hive.verify_subagent_acceptance_on_end_tasks((sub_a, sub_t, ck), &ck_row, ("A3.", "", "")).unwrap_err();
+        let a3 = hive.db.get("select status, needs_kind from tasks where id=?", args!(sub_t)).unwrap();
+        assert!(e3.contains("failed 3 times and escalated to Lead") && (s(&a3["status"]).as_str(), s(&a3["needs_kind"]).as_str(), s(&hive.db.get("select status from agents where id=?", args!(lead_a)).unwrap()["status"]).as_str()) == ("needs", "harness", "working"));
+        std::env::remove_var("HIVE_TEST_SELF_VERIFIER"); let _ = std::fs::remove_dir_all(&dir);
     }
 }

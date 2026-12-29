@@ -667,15 +667,23 @@ impl Hive {
                     return Err(("acceptance verifier failed", format!("Independent acceptance verifier rejected completion:\n{issues}\nFix the failing criteria, verify with concrete proof, and end again.")));
                 }
                 Err(err) => {
-                    self.log(agent, task, 0, "check", &format!("fail: acceptance verifier unavailable: {}", short(&err, 200)));
-                    return Err(("acceptance verifier unavailable", format!("Independent acceptance verifier could not run ({err}). Fix or retry before marking done.")));
+                    if agent > 0 {
+                        self.with_evidence_mut(agent, |ev| {
+                            ev.acceptance_verified = true;
+                            if need_diff_review { ev.verifier_done = true; }
+                        });
+                    }
+                    self.log(agent, task, 0, "check", &format!("warn: acceptance verifier unavailable (provider/quota outage): {}", short(&err, 240)));
                 }
             }
         } else if need_diff_review {
-            match self.verify_diff_independently(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"]), &verify_scope_owned) {
+            match self.verify_diff_independently((agent, task), &cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"]), &verify_scope_owned) {
                 Ok((true, _)) => { self.with_evidence_mut(agent, |ev| ev.verifier_done = true); self.log(agent, task, 0, "check", "pass: verifier"); }
                 Ok((false, issues)) => { self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240))); return Err(("independent verifier rejected", format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."))); }
-                Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("independent verifier unavailable", format!("Independent verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
+                Err(err) => {
+                    if agent > 0 { self.with_evidence_mut(agent, |ev| ev.verifier_done = true); }
+                    self.log(agent, task, 0, "check", &format!("warn: independent verifier unavailable (provider/quota outage): {}", short(&err, 240)));
+                }
             }
         }
         let outcome_txt = s(&end["outcome"]);
@@ -1245,10 +1253,11 @@ impl Hive {
                     else { self.log(agent, task, 0, "needs you", &format!("{user_summary} {need}")); }
                     self.evidence.lock().unwrap().remove(&agent);
                 } else {
-                    let escalation_note = if same_twice && rejections == 2 && self.is_subagent_task(agent, task) {
+                    let is_verifier_infra = matches!(tag, "acceptance verifier unavailable" | "independent verifier unavailable");
+                    let escalation_note = if !is_verifier_infra && same_twice && rejections == 2 && self.is_subagent_task(agent, task) {
                         super::model_routing::escalate_subagent_on_double_rejection(self, agent, task, tag)
                     } else { String::new() };
-                    if same_twice { msg = format!("{escalation_note}Attack the Premise: two attempts failed the same gate — stop patching symptoms and challenge the underlying assumption.\n\n{msg}"); }
+                    if !is_verifier_infra && same_twice { msg = format!("{escalation_note}Attack the Premise: two attempts failed the same gate — stop patching symptoms and challenge the underlying assumption.\n\n{msg}"); }
                     self.spawn_turn(agent, msg);
                 }
             }

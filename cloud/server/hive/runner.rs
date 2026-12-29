@@ -149,31 +149,33 @@ fn text_of(v: &Value) -> String {
 
 pub fn parse_json_text(raw: &str) -> Result<Value, String> {
     let t = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(t) {
-        return Ok(v);
-    }
-    if let Some(start) = t.find("```") {
-        let rest = &t[start + 3..];
+    if let Ok(v) = serde_json::from_str::<Value>(t) { return Ok(v); }
+    let (mut fenced, mut p) = (None, 0usize);
+    while let Some(rel) = t[p..].find("```") {
+        let rest = &t[p + rel + 3..];
         let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or(rest);
-        let inside = body.split("```").next().unwrap_or(body).trim();
-        if let Ok(v) = serde_json::from_str::<Value>(inside) {
-            return Ok(v);
-        }
+        let (inside, next) = match body.find("```") {
+            Some(c) => (body[..c].trim(), (body.as_ptr() as usize - t.as_ptr() as usize) + c + 3),
+            None => (body.trim(), t.len()),
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(inside) { fenced = Some(v); }
+        p = next;
     }
+    if let Some(v) = fenced { return Ok(v); }
     if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
-        if b > a {
-            if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
-                return Ok(v);
-            }
-        }
+        if b > a { if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) { return Ok(v); } }
     }
-    serde_json::from_str::<Value>(t).map_err(|e| {
-        if t.is_empty() {
-            "empty planner answer".into()
-        } else {
-            format!("planner answer wasn't JSON ({e})")
+    let (mut best, mut pos) = (None, 0usize);
+    while let Some(rel) = t[pos..].find('{') {
+        let idx = pos + rel;
+        let mut st = serde_json::Deserializer::from_str(&t[idx..]).into_iter::<Value>();
+        if let Some(Ok(v)) = st.next() {
+            if v.is_object() { best = Some(v); pos = idx + st.byte_offset().max(1); continue; }
         }
-    })
+        pos = idx + 1;
+    }
+    if let Some(v) = best { return Ok(v); }
+    serde_json::from_str::<Value>(t).map_err(|e| if t.is_empty() { "empty planner answer".into() } else { format!("planner answer wasn't JSON ({e})") })
 }
 
 pub fn agy_env(
@@ -736,6 +738,7 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
             let sf = pool.cached_schema("plan", &schema.to_string())?;
             let (_agy_lease, e) = pool.acquire_agy_home(env, &crate::api::random(12), mcp_url)?;
             let mut c = worker_cmd(cmd, &e, env, cwd, state);
+            c.env("BROWSER", "/usr/bin/false");
             c.args(["--output-format", "json", "--json-schema", &sf.to_string_lossy(), "--disable-slash-commands"]);
             agy_model_args(&mut c, selection.0, selection.1);
             for d in &att_dirs {
@@ -831,13 +834,14 @@ pub fn parse_agy_plan(out: &str) -> Result<(Value, Option<Value>), String> {
         }
     }
     if candidates.is_empty() {
-        return parse_json_text(t).map(|v| (v, None)).map_err(|_| format!("Antigravity said: {}", short(t, 240)));
+        candidates.push(parse_json_text(t).map_err(|_| format!("Antigravity said: {}", short(t, 240)))?);
     }
     let mut last_err = "empty planner answer".to_string();
     for r in &candidates {
         let st = s(&r["status"]);
         if !st.is_empty() && st != "SUCCESS" {
-            let msg = s(&r["error"]);
+            let msg = [s(&r["error"]), s(&r["error"]["message"])].into_iter().find(|m| !m.is_empty())
+                .unwrap_or_else(|| if r["error"].is_null() { String::new() } else { r["error"].to_string() });
             return Err(format!("planner error: {}", if msg.is_empty() { st } else { msg }));
         }
         match extract_plan(r, "response") {

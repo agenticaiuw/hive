@@ -633,10 +633,45 @@ fn pick_healthy_fast_model(hive: &Hive, provider: &str) -> Option<String> {
     let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
     fams.into_iter().find(|fam| !quarantined.contains(&(prov.clone(), fam.to_ascii_lowercase())) && matches!(scoped_model_quota_status(hive, &prov, fam, &quotas, &db_drops), super::router::ModelQuotaState::Healthy { .. }))
 }
+fn ranked_available_verifier_models(hive: &Hive, prov: &str, quotas: &Value, db_drops: &std::collections::HashMap<String, (String, i64)>, quarantined: Option<&std::collections::HashSet<(String, String)>>) -> Vec<String> {
+    if prov.is_empty() || !super::router::is_provider_available(hive, prov) { return Vec::new(); }
+    let def_fam = super::provider_default(prov).map(|(dm, _)| canonicalize_display_model(strip_effort_suffix(dm)).to_ascii_lowercase()).unwrap_or_default();
+    let (mut seen, mut ranked): (Vec<String>, Vec<(u16, usize, String)>) = (Vec::new(), Vec::new());
+    for (idx, raw) in hive.provider_models(prov).iter().enumerate() {
+        let fam = canonicalize_display_model(if prov == "antigravity" { strip_effort_suffix(raw) } else { raw.as_str() });
+        let fl = fam.to_ascii_lowercase();
+        if fam.is_empty() || fl.contains("orchestrator") || seen.contains(&fl) || quarantined.is_some_and(|q| q.contains(&(prov.to_string(), fl.clone()))) { continue; }
+        seen.push(fl.clone());
+        let q_pen: u16 = match scoped_model_quota_status(hive, prov, &fam, quotas, db_drops) { super::router::ModelQuotaState::Exhausted { .. } => continue, super::router::ModelQuotaState::LowQuota { .. } => 100, super::router::ModelQuotaState::Healthy { .. } => 0 };
+        let tp_pen = if prov == "antigravity" && is_third_party_model_slug(&fl) { 50 } else { 0 };
+        let tier_pen: u16 = if q_pen == 0 && fast_tier_rank(prov, &fam).is_some() { fast_tier_rank(prov, &fam).unwrap() as u16 }
+            else if !def_fam.is_empty() && fl == def_fam { 10 } else if fl.contains("carbon") || fl.contains("sonnet") { 11 }
+            else if fl.contains("neon") || fl.contains("pro") || fl.contains("opus") { 12 } else { 14 };
+        ranked.push((q_pen + tp_pen + tier_pen, idx, fam));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, f)| f).collect()
+}
+pub(crate) fn provider_has_available_verifier_model(hive: &Hive, provider: &str, quotas: &Value, db_drops: &std::collections::HashMap<String, (String, i64)>) -> bool {
+    let prov = provider.trim().to_ascii_lowercase();
+    super::router::is_provider_available(hive, &prov) && (!ranked_available_verifier_models(hive, &prov, quotas, db_drops, None).is_empty()
+        || (hive.provider_models(&prov).is_empty() && super::provider_default(&prov).is_some_and(|(dm, _)| !matches!(scoped_model_quota_status(hive, &prov, dm, quotas, db_drops), super::router::ModelQuotaState::Exhausted { .. }))))
+}
 pub(crate) fn select_fast_verifier_model(hive: &Hive, eng: &super::Engine, effort: &str) -> Result<(String, String), String> {
     let prov = Hive::engine_id(eng);
-    if let Some(fast) = pick_healthy_fast_model(hive, prov) { if let Ok(sel) = hive.resolve_worker_selection(eng, &fast, effort) { return Ok(sel); } }
-    hive.catalog_default(prov)
+    if !super::router::is_provider_available(hive, prov) {
+        let r = s(&super::router::provider_health(hive, prov)["reason"]);
+        return Err(if r.is_empty() { format!("{prov} provider is unavailable") } else { format!("{prov} provider unavailable: {r}") });
+    }
+    let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
+    for fam in ranked_available_verifier_models(hive, prov, &quotas, &db_drops, Some(&quarantined)) {
+        if let Ok(sel) = hive.resolve_worker_selection(eng, &fam, effort) { return Ok(sel); }
+    }
+    if hive.provider_models(prov).is_empty() {
+        let (dm, de) = Hive::default_for_engine(eng);
+        if !matches!(scoped_model_quota_status(hive, prov, dm, &quotas, &db_drops), super::router::ModelQuotaState::Exhausted { .. }) { return Ok((dm.to_string(), super::normalize_effort(eng, effort, de))); }
+    }
+    Err(format!("{prov} has no available non-exhausted verifier model"))
 }
 /// Principled adaptive router: healthy fast catalog tier + `medium` ONLY for bounded read-only/research/triage subagents; full rigor otherwise.
 pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Value>, is_subagent: bool) -> AdaptiveRoute {

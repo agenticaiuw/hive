@@ -292,11 +292,11 @@ fn verifier_candidate_providers_failover_and_edited_paths_scope_anti_bloat() {
     let init_cands = hive.verifier_candidate_providers("antigravity");
     assert_eq!(init_cands.len(), 3);
     assert_eq!(init_cands.last().copied(), Some("antigravity"));
-    // When codex hits usage limit and claude is expired, healthy antigravity moves to the front ahead of unavailable providers.
+    // When codex hits usage limit and claude is expired, healthy antigravity is selected and unavailable providers are excluded.
     crate::hive::router::record_provider_failure(&hive, "codex", "You’ve hit your usage limit. Try again in 2 hours.");
     crate::hive::router::record_provider_failure(&hive, "claude", "HTTP 401 unauthorized: token expired");
     let fail_cands = hive.verifier_candidate_providers("antigravity");
-    assert_eq!(fail_cands.first().copied(), Some("antigravity"));
+    assert_eq!(fail_cands, vec!["antigravity"]);
     // Path extraction handles both JSON tool payloads and Codex file_change summaries.
     assert_eq!(Hive::extract_edited_paths(r#"{"path":"/opt/hive/cloud/server/hive/gates.rs","kind":"edit"}"#), vec!["/opt/hive/cloud/server/hive/gates.rs"]);
     assert_eq!(Hive::extract_edited_paths("Updated src/a.rs, Created src/b.rs"), vec!["src/a.rs", "src/b.rs"]);
