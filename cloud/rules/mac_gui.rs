@@ -650,11 +650,11 @@ swiftc /tmp/wk_repro2.swift -framework AppKit -framework WebKit -o /tmp/wk_repro
     fn local_mode_inspects_existing_temp_swift_script_on_disk() {
         let p = std::env::temp_dir().join(format!("hive-wk-repro-{}.swift", std::process::id()));
         std::fs::write(&p, "import AppKit\nlet win = NSWindow()\nwin.orderBack(nil)\napp.run()\n").unwrap();
-        let cmd = format!("swift {}", p.display());
+        let cmd = format!("swift '{}'", p.display());
         assert!(check_mac_background_window_cmd_local(&cmd).is_some());
         let ok_p = std::env::temp_dir().join(format!("hive-headless-{}.swift", std::process::id()));
         std::fs::write(&ok_p, "import Foundation\nprint(\"ok\")\n").unwrap();
-        assert!(check_mac_background_window_cmd_local(&format!("swift {}", ok_p.display())).is_none());
+        assert!(check_mac_background_window_cmd_local(&format!("swift '{}'", ok_p.display())).is_none());
         let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_file(ok_p);
     }
