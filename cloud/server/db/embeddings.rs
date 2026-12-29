@@ -587,7 +587,11 @@ pub fn backfill_selective_corpus(
         );
     }
 
-    let mut queue: Vec<PendingEmbedItem> = Vec::new();
+    let mut q_bug: Vec<PendingEmbedItem> = Vec::new();
+    let mut q_rule: Vec<PendingEmbedItem> = Vec::new();
+    let mut q_mem: Vec<PendingEmbedItem> = Vec::new();
+    let mut q_task: Vec<PendingEmbedItem> = Vec::new();
+    let mut q_prompt: Vec<PendingEmbedItem> = Vec::new();
     let mut push_if_dirty = |kind: &'static str, id: String, project: String, raw_text: String| {
         let clean = short(raw_text.trim(), 1200);
         if !is_safe_embeddable_text(&id, &clean) {
@@ -598,7 +602,14 @@ pub fn backfill_selective_corpus(
         if existing.get(&(kind.to_string(), id.clone())).is_some_and(|(eh, em, ep)| *eh == h && *em == model_id && *ep == proj) {
             return;
         }
-        queue.push(PendingEmbedItem { kind, id, project: proj, text: clean });
+        let item = PendingEmbedItem { kind, id, project: proj, text: clean };
+        match kind {
+            ENTITY_BUG_CLASS => q_bug.push(item),
+            ENTITY_RULE => q_rule.push(item),
+            ENTITY_MEMORY => q_mem.push(item),
+            ENTITY_TASK_SUMMARY => q_task.push(item),
+            _ => q_prompt.push(item),
+        }
     };
 
     // 1. owner_prompt: verbatim owner requests + deduplicated owner follow-up logs + orphan task quotes.
@@ -729,6 +740,33 @@ pub fn backfill_selective_corpus(
             let text = if out_dist.is_empty() { short(title.trim(), 240) } else { format!("{}. {out_dist}", short(title.trim(), 200)) };
             push_if_dirty(ENTITY_TASK_SUMMARY, format!("task:{id}"), s(&t["project"]), text);
         }
+    }
+
+    // @synthesis: prioritize smallest high-leverage immune/rule corpora then round-robin interleave
+    // memory, task_summary, and owner_prompt (newest first) so all 5 entity kinds become live-searchable
+    // within seconds of startup without starving behind thousands of historical prompts.
+    let mut queue: Vec<PendingEmbedItem> =
+        Vec::with_capacity(q_bug.len() + q_rule.len() + q_mem.len() + q_task.len() + q_prompt.len());
+    queue.extend(q_bug);
+    let mut it_rule = q_rule.into_iter();
+    let mut it_mem = q_mem.into_iter();
+    let mut it_task = q_task.into_iter();
+    let mut it_prompt = q_prompt.into_iter();
+    loop {
+        let mut pushed = false;
+        for _ in 0..4 {
+            if let Some(x) = it_rule.next() { queue.push(x); pushed = true; }
+        }
+        for _ in 0..2 {
+            if let Some(x) = it_mem.next() { queue.push(x); pushed = true; }
+        }
+        for _ in 0..2 {
+            if let Some(x) = it_task.next() { queue.push(x); pushed = true; }
+        }
+        for _ in 0..2 {
+            if let Some(x) = it_prompt.next() { queue.push(x); pushed = true; }
+        }
+        if !pushed { break; }
     }
 
     let total_pending = queue.len();
