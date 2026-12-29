@@ -614,26 +614,17 @@ impl Hive {
         ).and_then(|r| r["laid"].as_i64()).is_some_and(|lead_aid| lead_aid > 0 && lead_aid != aid)
     }
 
+    /// Never silently fail over Mac sessions to Cloud VM on vitals degradation without explicit owner action
+    /// (clean Mac storage first instead). Only restores previously failed-over unstarted tasks when Mac recovers.
     pub(crate) fn check_mac_vitals_failover(self: &Arc<Self>) -> Vec<i64> {
-        let rows = self.db.all("select t.id, r.context from tasks t join requests r on r.id=t.request_id where t.status in ('working','open','queued') and coalesce(t.mode,'worker')!='checklist' and instr(coalesce(r.context,''), 'auto_failover')>0 order by t.id", &[]);
-        let is_eligible = |raw: &str| serde_json::from_str::<Value>(raw).ok().is_some_and(|c| (s(&c["execution_target"]).eq_ignore_ascii_case("mac") || s(&c["edit_on_device"]).eq_ignore_ascii_case("mac")) && c["auto_failover"].as_bool() == Some(true));
-        let cands: Vec<i64> = rows.into_iter().filter_map(|r| (is_eligible(&s(&r["context"]))).then(|| r["id"].as_i64().filter(|&id| id > 0)).flatten()).collect();
         #[cfg(not(test))]
         {
             let mut g = self.sent_ids.lock().unwrap();
             if g.get("mac_vitals_failover").is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(20)) { return Vec::new(); }
             g.insert("mac_vitals_failover".into(), (std::time::Instant::now(), Value::Null));
         }
-        let Some(reason) = self.mac_failover_reason() else {
-            let _ = self.restore_mac_tasks_on_wake();
-            return Vec::new();
-        };
-        if cands.is_empty() { return Vec::new(); }
-        let (msg, mut moved) = (format!("Automatic vitals failover: {reason}"), Vec::new());
-        for tid in cands {
-            if self.db.get("select r.context from tasks t join requests r on r.id=t.request_id where t.id=?", args!(tid)).is_some_and(|r| is_eligible(&s(&r["context"]))) && self.handoff_task_node_auto_failover(tid, "mac", &msg).is_ok() { moved.push(tid); }
-        }
-        moved
+        if self.mac_failover_reason().is_none() { let _ = self.restore_mac_tasks_on_wake(); }
+        Vec::new()
     }
 
     pub fn tick(self: &Arc<Self>) {
@@ -1198,7 +1189,7 @@ impl Hive {
         let want_auto = !transferred && (exec_target == "auto" || (exec_target.is_empty() && !explicit_edit_dev && parent_edit_dev.is_empty() && crate::vitals::is_compute_heavy_hint(&title, &prompt, &s(&b["verify_cmd"]))));
         let mac_offload = if want_auto {
             match self.mac_compute_eligible() {
-                Ok(mac) => { exec_target = "mac".into(); auto_failover = Some(b["auto_failover"].as_bool().unwrap_or(true)); Some(mac) }
+                Ok(mac) => { exec_target = "mac".into(); auto_failover = Some(b["auto_failover"].as_bool().unwrap_or(false)); Some(mac) }
                 Err(_) => { exec_target = "vm".into(); None }
             }
         } else { None };

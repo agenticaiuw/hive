@@ -100,8 +100,8 @@ pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel)
         let (kind, key) = (n["kind"].as_str().filter(|x| !x.is_empty()).unwrap_or("node"), n["id"].as_str().filter(|x| !x.is_empty()).or_else(|| n["kind"].as_str()).unwrap_or("node"));
         let (name, hw) = (n["name"].as_str().filter(|x| !x.is_empty()).unwrap_or(kind), node_hw(n));
         if let Some(g) = hw.df {
-            if g < 15.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "crit", format!("node:{kind}"), format!("{name} disk critical: {g:.1}GB free"), format!("Free disk on {name}.")); }
-            else if g < 30.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "warn", format!("node:{kind}"), format!("{name} disk low: {g:.1}GB free"), format!("Avoid large downloads on {name}.")); }
+            if g < 15.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "crit", format!("node:{kind}"), format!("{name} disk critical: {g:.1}GB free"), format!("Clean caches and temp build files on {name} first instead of moving sessions to Cloud VM.")); }
+            else if g < 30.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "warn", format!("node:{kind}"), format!("{name} disk low: {g:.1}GB free"), format!("Prune stale caches on {name} and avoid large downloads.")); }
         }
         chk_hi(&mut a, &mut p, hw.rp, 85.0, 92.0, (&format!("node_{key}_ram"), &format!("node:{kind}"), &format!("{name} RAM"), "%", "Offload heavy jobs to VM."));
         if let Some(l) = hw.lpc.filter(|&l| l >= 2.5) { push_a(&mut a, &mut p, format!("node_{key}_cpu"), "warn", format!("node:{kind}"), format!("{name} CPU high: {l:.2}/cpu"), format!("Shift background work off {name}.")); }
@@ -166,12 +166,10 @@ pub fn backpressure_for_snapshot_with_project(snap: &Value, is_owner_interactive
     let owned;
     let alerts = match snap["alerts"].as_array() { Some(a) => a.as_slice(), None => { owned = evaluate_alerts_and_pressure(snap).0; owned.as_slice() } };
     let defer_soft = project_active_subagents != Some(0);
-    let mut hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_HARD_SCOPES.contains(&sc) || (defer_soft && sc == "vm_cpu"))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
-    // Hard resource stops (disk/RAM/WAL) always defer; transient CPU spikes and recent DB latency contention
-    // defer busy projects without starving a quiet project that currently has 0 running subagents.
-    if defer_soft {
-        if let Some(db_hit) = recent_db_contention_summary(snap) { hits.push(db_hit); }
-    }
+    let mut hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_HARD_SCOPES.contains(&sc))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
+    // Hard resource stops (disk/RAM/WAL) always defer; sustained DB latency contention defers busy projects
+    // without starving quiet 0-active projects. VM CPU load stays visible in alerts without freezing API-bound LLM spawns.
+    if defer_soft { if let Some(db_hit) = recent_db_contention_summary(snap) { hits.push(db_hit); } }
     if hits.is_empty() { BackpressureDecision::Allow } else { BackpressureDecision::Defer { reason: format!("System backpressure (crit): {}", short(&hits.join("; "), 200)), retry_ms: 60_000 } }
 }
 pub fn backpressure_for_snapshot(snap: &Value, is_owner_interactive: bool) -> BackpressureDecision {
@@ -586,11 +584,11 @@ mod tests {
         ] {
             assert!(matches!(backpressure_for_snapshot_with_project(&hard, false, Some(0)), BackpressureDecision::Defer { .. }), "hard stop must defer 0-active project: {hard}");
         }
-        // Transient vm_cpu spikes defer global/busy projects (None / Some(1+)) without starving quiet 0-active projects.
+        // Transient vm_cpu spikes stay visible in alerts without freezing API-bound LLM subagents across projects.
         let cpu_crit = json!({"vm": {"cpu": {"load_per_cpu": 3.6}}});
         assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(0)), BackpressureDecision::Allow);
-        assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(1)), BackpressureDecision::Defer { .. }));
-        assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, None), BackpressureDecision::Defer { .. }));
+        assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(1)), BackpressureDecision::Allow);
+        assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, None), BackpressureDecision::Allow);
 
         // (c) Immediate recovery as soon as the 2-minute window clears (even while 15m max is still critical!).
         let recovered = json!({
@@ -630,7 +628,7 @@ mod tests {
         let oom = json!({"vm": {"ram": {"avail_mb": 512.0, "used_pct": 95.0}}});
         assert!(matches!(backpressure_for_snapshot_with_project(&oom, false, hive.project_active_subagents("beta")), BackpressureDecision::Defer { .. }));
         let cpu_crit = json!({"vm": {"cpu": {"load_per_cpu": 3.8}}});
-        assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, hive.project_active_subagents("alpha")), BackpressureDecision::Defer { .. }));
+        assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, hive.project_active_subagents("alpha")), BackpressureDecision::Allow);
         assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, hive.project_active_subagents("beta")), BackpressureDecision::Allow);
     }
 

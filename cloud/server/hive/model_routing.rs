@@ -471,15 +471,16 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
          - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted third-party buckets to healthy native models).\n\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and latency needs instead of inheriting blindly. Phone-control (`phone_*`, iPhone/screen recording/tapping loops), interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`), and bulk web scraping/crawling/batch-extraction subagents MUST use a healthy fast-tier model from the live catalog above with `low` or `medium` effort (or `\"auto\"`) rather than inheriting a flagship model with `high`/`xhigh`/`max` effort. Also use a healthy fast-tier model from the live catalog above and `medium` effort for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes`; preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and conserve weekly quota instead of inheriting a flagship model blindly. Default MOST subagents to a healthy fast-tier model from the live catalog above with `low` or `medium` effort (or `\"auto\"`): Phone-control (`phone_*`, iPhone/screen recording/tapping loops), interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`), bulk web scraping/crawling/batch extraction, read-only lookups/audits/mockups/research/triage, AND simple/bounded UI, CSS, layout, spacing, alignment, copy, button/badge, icon/SVG, or 1–2 file tweaks. Reserve flagship models (`medium` or `high`) strictly for complex multi-file architecture, concurrency/distributed state, subtle debugging, ML/math/compilers, security, or high-risk migrations — avoid `xhigh`/`max` on routine subagents.\n\
+         - Split unrelated deliverables (e.g. website/UI edits vs long video renders or ML training) into separate disjoint subagents with minimal `writes[]` so fast tracks run in parallel instead of queueing behind slow jobs.\n\
          - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
     )
 }
 
 
-/// Principled routing tier: `FullRigor` by default; `FastReadOnlyScan` for bounded read-only scans; `FastDeviceControl` for phone/GUI loops; `FastBulkScrape` for bulk scraping/crawling/batch extraction.
+/// Principled routing tier: fast catalog tier for read-only scans, phone/GUI loops, bulk scraping, and simple bounded UI/CSS/copy tweaks; `FullRigor` for complex engineering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutingTier { FullRigor, FastReadOnlyScan, FastDeviceControl, FastBulkScrape }
+pub enum RoutingTier { FullRigor, FastReadOnlyScan, FastDeviceControl, FastBulkScrape, FastBoundedUiWrite }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdaptiveRoute { pub tier: RoutingTier, pub provider: String, pub model: String, pub effort: String, pub reason: &'static str }
 const HIGH_RIGOR_ROLES: &[&str] = &["coder", "coding", "engineer", "developer", "implementer", "implementation", "architect", "architecture", "debugger", "debugging", "verifier", "verification", "reviewer", "review", "tester", "testing", "writer", "editor", "builder", "security", "fix", "patch", "refactor", "migration", "deploy", "deployment"];
@@ -580,27 +581,29 @@ fn has_non_empty_writes(val: &Value) -> bool {
         _ => true,
     }
 }
+fn is_simple_ui_tweak_intent(spec: &Value, combined: &str) -> bool {
+    const UI_CUES: &[&str] = &["align", "right-align", "left-align", "center", "spacing", "padding", "margin", "width", "cap ", "column", "default", "toggle", "button", "cta", "badge", "pill", "subtitle", "label", "copy", "logo", "icon", "svg", "favicon", "border", "color", "font", "css", "declutter", "hide", "remove stray", "rename"];
+    const HARD_CUES: &[&str] = &["architect", "architecture", "compiler", "concurrency", "deadlock", "race", "migration", "schema", "sqlite", "database", "auth", "oauth", "security", "vulnerability", "encryption", "crypto", "kernel", "ffmpeg", "training", "pytorch", "onnx", "model", "shader", "protocol", "scheduler", "failover", "refactor", "consolidat", "restructur", "backend", "endpoint", "api/"];
+    let has_ui = UI_CUES.iter().any(|c| combined.contains(c));
+    if !has_ui || HARD_CUES.iter().any(|c| combined.contains(c)) { return false; }
+    let w_arr = spec["writes"].as_array();
+    if w_arr.is_some_and(|a| a.len() > 4) { return false; }
+    let bad_ext = |p: &str| [".rs", ".sql", ".py", ".go", ".c", ".cpp", ".sh", ".toml"].iter().any(|e| p.to_ascii_lowercase().ends_with(e));
+    !w_arr.into_iter().flatten().filter_map(Value::as_str).any(bad_ext) && !combined.split_whitespace().any(|t| bad_ext(t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.')))
+}
 fn classify_routing_tier_with_reason(spec: &Value, is_subagent: bool) -> (RoutingTier, &'static str) {
     if !is_subagent { return (RoutingTier::FullRigor, "top-level owner task -> full rigor"); }
-    if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true {
-        return (RoutingTier::FullRigor, "explicit rigor override preserved");
-    }
+    if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true { return (RoutingTier::FullRigor, "explicit rigor override preserved"); }
     let mode = { let m = s(&spec["mode"]).trim().to_ascii_lowercase(); if m.is_empty() { s(&spec["subagent_mode"]).trim().to_ascii_lowercase() } else { m } };
     let is_ro_mode = matches!(mode.as_str(), "readonly" | "read_only" | "read-only");
     let (role, kind, combined) = spec_role_kind_text(spec);
-    if is_device_control_intent(spec, &role, &kind, &combined) && !has_non_device_writes(&spec["writes"]) && !is_coding_or_rigor_intent(&role, &kind, &combined) {
-        return (RoutingTier::FastDeviceControl, "interactive phone/GUI/browser control -> healthy fast tier");
-    }
+    if is_device_control_intent(spec, &role, &kind, &combined) && !has_non_device_writes(&spec["writes"]) && !is_coding_or_rigor_intent(&role, &kind, &combined) { return (RoutingTier::FastDeviceControl, "interactive phone/GUI/browser control -> healthy fast tier"); }
     if is_bulk_scrape_intent(spec) { return (RoutingTier::FastBulkScrape, "bulk scraping/crawling/batch extraction -> healthy fast tier"); }
-    if !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) {
-        return (RoutingTier::FullRigor, "explicit model/effort override preserved");
-    }
+    if is_simple_ui_tweak_intent(spec, &combined) { return (RoutingTier::FastBoundedUiWrite, "simple bounded UI/CSS/copy tweak -> healthy fast tier"); }
+    if !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) { return (RoutingTier::FullRigor, "explicit model/effort override preserved"); }
     if mode == "write" || spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor"); }
-    if HIGH_RIGOR_ROLES.contains(&role.as_str()) || HIGH_RIGOR_ROLES.contains(&kind.as_str()) || HIGH_RIGOR_PHRASES.iter().any(|p| combined.contains(p))
-        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && HIGH_RIGOR_TOKENS.contains(&t)) { return (RoutingTier::FullRigor, "coding/architecture/verification/review intent -> full rigor"); }
-    if is_ro_mode || spec["read_only"] == true || spec["readonly"] == true || FAST_SCAN_ROLES.contains(&role.as_str()) || FAST_SCAN_KINDS.contains(&kind.as_str()) {
-        return (RoutingTier::FastReadOnlyScan, "strictly bounded read-only/research/triage scan");
-    }
+    if HIGH_RIGOR_ROLES.contains(&role.as_str()) || HIGH_RIGOR_ROLES.contains(&kind.as_str()) || HIGH_RIGOR_PHRASES.iter().any(|p| combined.contains(p)) || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && HIGH_RIGOR_TOKENS.contains(&t)) { return (RoutingTier::FullRigor, "coding/architecture/verification/review intent -> full rigor"); }
+    if is_ro_mode || spec["read_only"] == true || spec["readonly"] == true || FAST_SCAN_ROLES.contains(&role.as_str()) || FAST_SCAN_KINDS.contains(&kind.as_str()) { return (RoutingTier::FastReadOnlyScan, "strictly bounded read-only/research/triage scan"); }
     (RoutingTier::FullRigor, "default full rigor")
 }
 pub fn classify_routing_tier(spec: &Value, is_subagent: bool) -> RoutingTier { classify_routing_tier_with_reason(spec, is_subagent).0 }
@@ -713,7 +716,7 @@ pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Valu
     }).unwrap_or_else(|| (if base_m.is_empty() { String::new() } else { canonicalize_display_model(base_m) }, target_eff.into()));
     if let Some(fast_fam) = pick_healthy_fast_model(hive, &canon_prov) {
         let (model, effort) = resolve_pair(&fast_fam);
-        let fast_reason = match tier { RoutingTier::FastDeviceControl => "interactive phone/GUI/browser control -> healthy fast catalog tier", RoutingTier::FastBulkScrape => "bulk scraping/crawling/batch extraction -> healthy fast catalog tier", _ => "bounded read-only/research scan -> healthy fast catalog tier" };
+        let fast_reason = match tier { RoutingTier::FastDeviceControl => "interactive phone/GUI/browser control -> healthy fast catalog tier", RoutingTier::FastBulkScrape => "bulk scraping/crawling/batch extraction -> healthy fast catalog tier", RoutingTier::FastBoundedUiWrite => "simple bounded UI/CSS/copy tweak -> healthy fast catalog tier", _ => "bounded read-only/research scan -> healthy fast catalog tier" };
         return AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: fast_reason };
     }
     let prov_changed = !is_unset_runtime(&exp_prov) && !p_prov.trim().is_empty() && !exp_prov.eq_ignore_ascii_case(&p_prov);

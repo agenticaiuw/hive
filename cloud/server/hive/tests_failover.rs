@@ -524,17 +524,17 @@ fn vitals_gated_mac_compute_offload_respects_eligibility_and_explicit_targets() 
     let (t_off, r_off) = spawn(json!({"execution_target": "auto"}));
     assert_eq!((r_off["execution_target"].as_str(), ctx_of(t_off)["execution_target"].as_str(), ctx_of(t_off)["edit_on_device"].as_str()), (Some("vm"), Some("vm"), Some("")));
 
-    // 2. Awake & healthy Mac -> execution_target="auto" AND omitted-target compute-heavy tasks route to Mac with auto_failover=true.
+    // 2. Awake & healthy Mac -> execution_target="auto" AND omitted-target compute-heavy tasks route to Mac without silent auto_failover.
     hive.db.run("insert into nodes(id, kind, name, seen, version, meta) values('mac-1','mac','Dev MacBook',?,'1.0',?)", args!(now(), mac_meta("awake", 120.0, 1.6)));
     let _ = hive.refresh_vitals();
     let (t_auto, r_auto) = spawn(json!({"execution_target": "auto"}));
-    assert_eq!((r_auto["execution_target"].as_str(), r_auto["auto_failover"].as_bool()), (Some("mac"), Some(true)));
+    assert_eq!((r_auto["execution_target"].as_str(), r_auto["auto_failover"].as_bool()), (Some("mac"), Some(false)));
     let c_auto = ctx_of(t_auto);
-    assert_eq!((c_auto["execution_target"].as_str(), c_auto["edit_on_device"].as_str(), c_auto["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(true)));
+    assert_eq!((c_auto["execution_target"].as_str(), c_auto["edit_on_device"].as_str(), c_auto["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(false)));
     assert!(nodes_of(t_auto).iter().any(|n| n == "mac"));
     let (t_omitted, _) = spawn(json!({"title": "Verify build", "prompt": "Inspect module", "verify_cmd": "cargo clippy"}));
     let c_om = ctx_of(t_omitted);
-    assert_eq!((c_om["execution_target"].as_str(), c_om["edit_on_device"].as_str(), c_om["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(true)));
+    assert_eq!((c_om["execution_target"].as_str(), c_om["edit_on_device"].as_str(), c_om["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(false)));
 
     // 3. Explicit execution_target="vm" is NEVER overridden to Mac even when compute-heavy + Mac eligible.
     let (t_vm, r_vm) = spawn(json!({"execution_target": "vm"}));
@@ -586,14 +586,13 @@ fn periodic_tick_fails_over_auto_failover_mac_tasks_and_preserves_pinned_tasks()
     hive.tick();
     assert_eq!((ctx_of(r_auto_work)["execution_target"].as_str(), ctx_of(r_auto_q)["edit_on_device"].as_str(), ctx_of(r_pinned)["execution_target"].as_str()), (Some("mac"), Some("mac"), Some("mac")));
 
-    // 2. Mac degrades (disk < 15GB) -> tick() fails over active non-checklist auto_failover=true tasks to VM while leaving auto_failover=false and checklist untouched.
+    // 2. Mac disk degrades (< 15GB) -> tick() MUST NOT silently move Mac tasks to Cloud VM without user permission.
     hive.db.run("update nodes set meta=? where id='mac-1'", args!(mac_meta("awake", 12.5)));
     let _ = hive.refresh_vitals();
     hive.tick();
-    assert_eq!((ctx_of(r_auto_work)["execution_target"].as_str(), ctx_of(r_auto_work)["edit_on_device"].as_str()), (Some("vm"), Some("")));
-    assert_eq!((ctx_of(r_auto_q)["execution_target"].as_str(), ctx_of(r_auto_q)["edit_on_device"].as_str()), (Some("vm"), Some("")));
-    assert!(list(&hive.db.get("select nodes from tasks where id=?", args!(t_auto_work)).unwrap()["nodes"]).iter().any(|n| n == "vm"));
-    assert!(hive.db.get("select 1 from log where task_id=? and text like '%Automatic vitals failover:%'", args!(t_auto_work)).is_some());
+    assert_eq!((ctx_of(r_auto_work)["execution_target"].as_str(), ctx_of(r_auto_work)["edit_on_device"].as_str()), (Some("mac"), Some("mac")));
+    assert_eq!((ctx_of(r_auto_q)["execution_target"].as_str(), ctx_of(r_auto_q)["edit_on_device"].as_str()), (None, Some("mac")));
+    assert!(hive.db.get("select 1 from log where task_id=? and text like '%Automatic vitals failover:%'", args!(t_auto_work)).is_none());
     assert_eq!((ctx_of(r_pinned)["execution_target"].as_str(), ctx_of(r_pinned)["edit_on_device"].as_str(), ctx_of(r_pinned)["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(false)));
     assert_eq!(ctx_of(r_ck)["execution_target"].as_str(), Some("mac"));
     let _ = (t_pinned, t_ck, t_auto_q);

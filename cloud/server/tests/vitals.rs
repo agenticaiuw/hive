@@ -46,17 +46,15 @@ fn backpressure_gates_heavy_dispatch_on_crit_scopes_and_allows_owner_interactive
     let warn_snap = json!({"vm": {"disk": {"free_gb": 15.0, "used_pct": 82.0}, "ram": {"avail_mb": 1500.0, "used_pct": 88.0}, "cpu": {"load_per_cpu": 1.8}}, "db": {"wal_mb": 55.0, "slow_sql": {"max_ms_15m": 2200.0}}});
     let non_bp_crit = json!({"nodes": [{"id": "n1", "kind": "mac", "name": "Laptop", "seen_age_s": 5, "disk": {"free_gb": 8.0, "total_gb": 500.0}}], "http": {"slow_http": {"max_ms_15m": 9500.0}}, "egress": {"used_pct": 95.0}, "quotas": {"providers": {"codex": {"available": true, "remaining_pct": 2.0}}}});
     assert_eq!((evaluate_alerts_and_pressure(&warn_snap).1, backpressure_for_snapshot(&warn_snap, false), evaluate_alerts_and_pressure(&non_bp_crit).1, backpressure_for_snapshot(&non_bp_crit, false)), (PressureLevel::Warn, BackpressureDecision::Allow, PressureLevel::Crit, BackpressureDecision::Allow));
-    for (label, crit_snap) in [("vm_disk", json!({"vm": {"disk": {"free_gb": 10.0, "used_pct": 91.0}}})), ("vm_ram", json!({"vm": {"ram": {"avail_mb": 768.0, "used_pct": 94.0}}})), ("vm_cpu", json!({"vm": {"cpu": {"load_per_cpu": 2.8}}})), ("db_wal", json!({"db": {"wal_mb": 120.0}})), ("db_latency_sustained", json!({"db": {"slow_sql": {"max_ms_15m": 5500.0, "count_2m": 2, "count_crit_2m": 2, "max_ms_2m": 5500.0}}}))] {
+    for (label, crit_snap) in [("vm_disk", json!({"vm": {"disk": {"free_gb": 10.0, "used_pct": 91.0}}})), ("vm_ram", json!({"vm": {"ram": {"avail_mb": 768.0, "used_pct": 94.0}}})), ("db_wal", json!({"db": {"wal_mb": 120.0}})), ("db_latency_sustained", json!({"db": {"slow_sql": {"max_ms_15m": 5500.0, "count_2m": 2, "count_crit_2m": 2, "max_ms_2m": 5500.0}}}))] {
         assert_eq!((evaluate_alerts_and_pressure(&crit_snap).1, backpressure_for_snapshot(&crit_snap, true)), (PressureLevel::Crit, BackpressureDecision::Allow), "{label}");
         assert!(matches!(backpressure_for_snapshot(&crit_snap, false), BackpressureDecision::Defer { ref reason, retry_ms: 60_000 } if reason.starts_with("System backpressure (crit):")), "{label}");
     }
     let stale_db_spike = json!({"db": {"slow_sql": {"max_ms_15m": 12_000.0, "count_2m": 0, "count_crit_2m": 0, "max_ms_2m": 0.0}}});
     assert_eq!((evaluate_alerts_and_pressure(&stale_db_spike).1, backpressure_for_snapshot(&stale_db_spike, false)), (PressureLevel::Crit, BackpressureDecision::Allow));
-    // Transient vm_cpu spikes allow quiet 0-active-subagent projects while still deferring busy/global scopes; hard stops defer all.
+    // VM CPU load stays visible as a crit alert without freezing API-bound LLM subagents across projects; hard stops defer all.
     let cpu_crit = json!({"vm": {"cpu": {"load_per_cpu": 3.8}}});
-    assert_eq!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(0)), BackpressureDecision::Allow);
-    assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, Some(1)), BackpressureDecision::Defer { .. }));
-    assert!(matches!(backpressure_for_snapshot_with_project(&cpu_crit, false, None), BackpressureDecision::Defer { .. }));
+    assert_eq!((evaluate_alerts_and_pressure(&cpu_crit).1, backpressure_for_snapshot_with_project(&cpu_crit, false, Some(0)), backpressure_for_snapshot_with_project(&cpu_crit, false, Some(1)), backpressure_for_snapshot_with_project(&cpu_crit, false, None)), (PressureLevel::Crit, BackpressureDecision::Allow, BackpressureDecision::Allow, BackpressureDecision::Allow));
     for hard in [json!({"vm": {"ram": {"avail_mb": 768.0, "used_pct": 94.0}}}), json!({"vm": {"disk": {"free_gb": 10.0, "used_pct": 91.0}}}), json!({"db": {"wal_mb": 120.0}})] {
         assert!(matches!(backpressure_for_snapshot_with_project(&hard, false, Some(0)), BackpressureDecision::Defer { .. }), "{hard}");
     }

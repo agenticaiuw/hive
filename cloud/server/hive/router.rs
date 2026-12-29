@@ -397,7 +397,7 @@ pub fn recent_db_quota_drops(hive: &Hive) -> HashMap<String, (String, i64)> {
             if !fam.is_empty() { record(format!("{prov}:{fam}")); }
         }
     };
-    for r in hive.db.all("select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, coalesce(t.why,'') as why, coalesce(t.updated,t.at,0) as at from tasks t left join agents a on a.id=t.agent_id where coalesce(t.updated,t.at,0)>=? and trim(coalesce(t.why,''))!='' and (coalesce(t.needs_is_error,0)=1 or t.status in ('needs','dropped')) order by coalesce(t.updated,t.at,0) desc limit 60", args!(cutoff)) {
+    for r in hive.db.all("select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, coalesce(t.why,'') as why, coalesce(t.updated,t.at,0) as at from tasks t left join agents a on a.id=t.agent_id where coalesce(t.updated,t.at,0)>=? and trim(coalesce(t.why,''))!='' and (coalesce(t.needs_is_error,0)=1 or t.status='needs') order by coalesce(t.updated,t.at,0) desc limit 60", args!(cutoff)) {
         ingest(s(&r["prov"]), s(&r["mdl"]), &s(&r["why"]), r["at"].as_i64().unwrap_or(0));
     }
     for r in hive.db.all("select l.id as lid, l.task_id, lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, l.text as why, l.at as at from log l join tasks t on t.id=l.task_id left join agents a on a.id=t.agent_id where l.at>=? and l.who='hive' and l.text like 'Turn failed:%' order by l.id desc limit 40", args!(cutoff)) {
@@ -504,16 +504,16 @@ pub fn model_quota_status(
         }
     }
 
-    // 4. Recent DB quota-drop detection (even when provider APIs omit explicit remaining %)
-    let mut drop_keys = scopes;
-    drop_keys.push(prov.clone());
-    for k in &drop_keys {
-        if let Some((reason, until)) = db_drops.get(k) {
-            if *until > ts {
-                return ModelQuotaState::Exhausted {
-                    reason: reason.clone(),
-                    reset_hint: format_reset_duration(until.saturating_sub(ts)),
-                };
+    // 4. Recent DB quota-drop fallback (only when provider API omits live healthy >=15% remaining % for this model)
+    let live_healthy = min_pct.is_some_and(|p| p >= 15);
+    if !live_healthy {
+        let mut drop_keys = scopes;
+        drop_keys.push(prov.clone());
+        for k in &drop_keys {
+            if let Some((reason, until)) = db_drops.get(k) {
+                if *until > ts {
+                    return ModelQuotaState::Exhausted { reason: reason.clone(), reset_hint: format_reset_duration(until.saturating_sub(ts)) };
+                }
             }
         }
     }

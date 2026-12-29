@@ -180,7 +180,7 @@ impl Hive {
                     if let Some(m) = ctx.as_object_mut() {
                         m.insert("execution_target".into(), json!(tgt));
                         m.insert("edit_on_device".into(), json!(edit_dev));
-                        m.insert("auto_failover".into(), json!(true));
+                        if failover_from.is_some() { m.insert("auto_failover".into(), json!(true)); }
                         if tgt == "vm" && failover_from.is_some_and(|d| !d.trim().is_empty()) { m.insert("failover_from".into(), json!(failover_from.unwrap().trim().to_ascii_lowercase())); } else { m.remove("failover_from"); }
                         if tgt == "mac" { let lf = s(m.get("local_folder").unwrap_or(&Value::Null)).trim().to_string(); if !lf.is_empty() { m.insert("folder".into(), json!(lf.clone())); if restored_out.is_empty() { *restored_out = lf; } } }
                     }
@@ -245,7 +245,7 @@ impl Hive {
         if st == "sleeping" || st == "offline" {
             for r in self.db.all("select t.id, r.context from tasks t join requests r on r.id=t.request_id where t.status in ('working','open','queued') and t.mode!='checklist'", &[]) {
                 let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or_else(|_| json!({}));
-                if ctx["auto_failover"].as_bool() != Some(false) && (s(&ctx["edit_on_device"]).eq_ignore_ascii_case(kind) || s(&ctx["execution_target"]).eq_ignore_ascii_case(kind)) {
+                if ctx["auto_failover"].as_bool() == Some(true) && (s(&ctx["edit_on_device"]).eq_ignore_ascii_case(kind) || s(&ctx["execution_target"]).eq_ignore_ascii_case(kind)) {
                     let tid = r["id"].as_i64().unwrap_or(0);
                     if tid > 0 && self.handoff_task_node_auto_failover(tid, kind, &format!("{kind} went to sleep — automatic Cloud VM failover")).is_ok() { handed_off.push(tid); }
                 }
@@ -517,11 +517,11 @@ impl Hive {
         if self.live_subagent_for_target_task(task_id, 0, true).is_some() { return true; }
         let needle = task_id.to_string();
         self.db.all(
-            "select t.id, coalesce(r.context,'') as ctx from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','working','queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and (cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer)=?1 or instr(coalesce(json_extract(r.context,'$.target_tasks'),''),?2)>0)",
+            "select t.id, coalesce(r.context,'') as ctx from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','working','queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and (cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer)=?1 or cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1 or instr(coalesce(json_extract(r.context,'$.target_tasks'),''),?2)>0)",
             args!(task_id, needle),
         ).into_iter().any(|r| {
             let ctx: Value = serde_json::from_str(&s(&r["ctx"])).unwrap_or(Value::Null);
-            ctx["backing_task_id"].as_i64() == Some(task_id) || Self::parse_depends_on(&ctx["target_tasks"]).contains(&task_id)
+            ctx["backing_task_id"].as_i64() == Some(task_id) || ctx["parent_task_id"].as_i64() == Some(task_id) || Self::parse_depends_on(&ctx["target_tasks"]).contains(&task_id)
         })
     }
     pub(crate) fn activate_assigned_target_tasks(&self, subagent_tid: i64, ts: i64) {
