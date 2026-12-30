@@ -81,7 +81,9 @@ fn antigravity_hooks_track_unified_tasks_emit_protojson_and_guard_stop() {
 
 #[test]
 fn rules_injection_is_token_budgeted_skips_check_cmd_and_reinjects_after_compaction() {
-    let seen = std::env::temp_dir().join(format!("hive-hook-budget-{}.json", std::process::id())); std::fs::remove_file(&seen).ok();
+    let dir = std::env::temp_dir().join(format!("hive-hook-budget-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let seen = dir.join("seen.json");
     let hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
         if m == "GET" && p.starts_with("/api/tasks?") { return Ok(json!([])); }
         if m == "GET" && p.starts_with("/api/rules?") { return Ok(json!([{"id":1,"text":"Answer first before running tools","scope":"","code":null},{"id":2,"text":"Never use fallback codecs for audio","scope":"","code":null,"when_json":"{\"keywords\":[\"audio\",\"codec\"]}"},{"id":3,"text":"Executable privacy gate","scope":"","code":null,"check_cmd":"node --test .github/privacy.test.mjs"},{"id":4,"text":"Only inside repo alpha","scope":"","code":null,"when_json":"{\"path_glob\":\"/other/**\"}"}])); }
@@ -101,7 +103,7 @@ fn rules_injection_is_token_budgeted_skips_check_cmd_and_reinjects_after_compact
     assert_eq!(write_payload_lines(&json!({"Content":"a\nb\n","Overwrite":true}), &shrink_f.to_string_lossy()), 0); std::fs::remove_file(&shrink_f).ok();
     let gtool = handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).unwrap();
     assert!(gtool["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("R4 Only inside") && handle_with_seen(&json!({"hook_event_name":"BeforeTool","session_id":"g-1","cwd":"/repo","tool_input":{"file_path":"/other/foo.rs"}}), "gemini", "PreToolUse", &hive, Some(&seen)).is_none());
-    std::fs::remove_file(&seen).ok();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
