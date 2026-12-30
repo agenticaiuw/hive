@@ -126,11 +126,23 @@ export function serializeEditor(editorEl: HTMLElement, quoteMap: ReadonlyMap<str
 }
 export const draftStorageKey = (t: ComposerTarget): string =>
   t.kind === 'home' ? 'hive:composer:draft:home' : t.kind === 'project' ? `hive:composer:draft:project:${t.slug}`
-  : t.kind === 'subagent' ? `hive:composer:draft:subagent:${t.subagentId}` : `hive:composer:draft:${t.kind}:${t.taskId}`;
+  : t.kind === 'subagent' ? `hive:composer:draft:subagent:${t.subagentId}` : `hive:composer:draft:task:${t.taskId}`;
 export function saveDraft(target: ComposerTarget, draft: ComposerDraft, storage: Storage | null = globalThis.localStorage ?? null): void {
-  if (storage) try { !draft.html.trim() && !draft.quotes.length ? storage.removeItem(draftStorageKey(target)) : storage.setItem(draftStorageKey(target), JSON.stringify(draft)); } catch {}
+  if (!storage) return;
+  try {
+    const key = draftStorageKey(target);
+    if (!draft.html.trim() && !draft.quotes.length) {
+      storage.removeItem(key);
+      if (target.kind === 'task' || target.kind === 'decision') storage.removeItem(`hive:composer:draft:decision:${target.taskId}`);
+    } else {
+      storage.setItem(key, JSON.stringify(draft));
+    }
+  } catch {}
 }
 export function loadDraft(target: ComposerTarget, storage: Storage | null = globalThis.localStorage ?? null): ComposerDraft | null {
   if (!storage) return null;
-  try { const p = JSON.parse(storage.getItem(draftStorageKey(target)) ?? 'null') as Partial<ComposerDraft> | null; return p && typeof p.html === 'string' && Array.isArray(p.quotes) ? { html: p.html, quotes: p.quotes } : null; } catch { return null; }
+  const read = (k: string): ComposerDraft | null => {
+    try { const p = JSON.parse(storage.getItem(k) ?? 'null') as Partial<ComposerDraft> | null; return p && typeof p.html === 'string' && Array.isArray(p.quotes) ? { html: p.html, quotes: p.quotes } : null; } catch { return null; }
+  };
+  return read(draftStorageKey(target)) ?? (target.kind === 'task' || target.kind === 'decision' ? read(`hive:composer:draft:decision:${target.taskId}`) : null);
 }

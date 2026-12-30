@@ -10,13 +10,13 @@
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
   import ComposerRuntimePicker from './ComposerRuntimePicker.svelte';
 
-  interface Props { target: ComposerTarget; projectSlug?: string; devMode?: boolean; disabled?: boolean; canQueue?: boolean; activeTask?: HiveTask | null; folderLabel?: string; runtimeCatalog?: ComposerRuntimeCatalog | null; runtimeSelection?: ComposerRuntimeSelection | null; onsubmit?: (p: ComposerSubmitPayload) => void; onqueue?: (p: ComposerSubmitPayload) => void; onquote?: () => InlineQuotePayload | null | void; ondictate?: () => void; oncleartarget?: () => void; onpickfolder?: () => void; onopenruntime?: () => void; onselectprovider?: (id: string) => void; onselectmodel?: (m: string) => void; onselecteffort?: (e: string) => void; }
-  let { target, projectSlug = '', devMode = false, disabled = false, canQueue = false, activeTask = null, folderLabel = '', runtimeCatalog = null, runtimeSelection = null, onsubmit, onqueue, onquote, ondictate, oncleartarget, onpickfolder, onopenruntime, onselectprovider, onselectmodel, onselecteffort }: Props = $props();
+  interface Props { target: ComposerTarget; projectSlug?: string; devMode?: boolean; disabled?: boolean; canQueue?: boolean; activeTask?: HiveTask | null; folderLabel?: string; runtimeCatalog?: ComposerRuntimeCatalog | null; runtimeSelection?: ComposerRuntimeSelection | null; onsubmit?: (p: ComposerSubmitPayload) => void; onqueue?: (p: ComposerSubmitPayload) => void; onquote?: () => InlineQuotePayload | null | void; ondictate?: () => void; oncleartarget?: () => void; onpickfolder?: () => void; onopenruntime?: () => void; onselectprovider?: (id: string) => void; onselectmodel?: (m: string) => void; onselecteffort?: (e: string) => void; onpreviewimage?: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; }
+  let { target, projectSlug = '', devMode = false, disabled = false, canQueue = false, activeTask = null, folderLabel = '', runtimeCatalog = null, runtimeSelection = null, onsubmit, onqueue, onquote, ondictate, oncleartarget, onpickfolder, onopenruntime, onselectprovider, onselectmodel, onselecteffort, onpreviewimage }: Props = $props();
   let editorEl = $state<HTMLDivElement | null>(null), fileInput = $state<HTMLInputElement | null>(null);
   let hasContent = $state(false), dragging = $state(false), voiceState = $state<NativeEventMap['voice:state'] | null>(null);
   let mentionMatch = $state<AtMentionMatch | null>(null), mentionFiles = $state<ProjectFileEntry[]>([]), mentionIdx = $state(0);
   let localCatalog = $state<ComposerRuntimeCatalog>(EMPTY_RUNTIME_CATALOG), localSelection = $state<ComposerRuntimeSelection>({ ...EMPTY_RUNTIME_SELECTION });
-  let savedRange: Range | null = null, lastKey = '', fetchedProj = '', fetchedCat = false, seq = 0, imgSeq = 0;
+  let savedRange: Range | null = null, lastKey = '', lastTarget: ComposerTarget | null = null, fetchedProj = '', fetchedCat = false, seq = 0, imgSeq = 0;
   const quoteMap = new Map<string, InlineQuotePayload>(), filesByQuote = new Map<string, File>(), history = createEditorHistory();
   const targetKey = $derived(draftStorageKey(target)), mentionProject = $derived(projectSlug.trim() || (target.kind === 'project' ? target.slug : ''));
   const isMobile = $derived(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px), (hover: none) and (pointer: coarse)').matches);
@@ -34,7 +34,11 @@
   $effect(() => hiveNative.on('voice:state', (ev) => { if (!ev.target || ev.target === 'composer') voiceState = ev; }));
   $effect(() => {
     const key = targetKey; if (!editorEl || key === lastKey) return;
-    lastKey = key; quoteMap.clear(); filesByQuote.clear(); mentionMatch = null;
+    if (lastTarget && lastKey) {
+      const prev = serializeEditor(editorEl, quoteMap);
+      if (prev.text || prev.inlineQuotes.length) saveDraft(lastTarget, { html: editorEl.innerHTML, quotes: prev.inlineQuotes });
+    }
+    lastKey = key; lastTarget = target; quoteMap.clear(); filesByQuote.clear(); mentionMatch = null;
     const draft = loadDraft(target); editorEl.innerHTML = draft?.html ?? '';
     for (const q of draft?.quotes ?? []) quoteMap.set(q.id, q);
     hasContent = Boolean(editorEl.textContent?.trim() || editorEl.querySelector('.iq-chip'));
@@ -115,7 +119,23 @@
     if (plain != null && editorEl) { e.preventDefault(); if (!editorEl.ownerDocument.execCommand?.('insertText', false, plain)) insertPlainTextAtCaret(editorEl, plain, savedRange); syncDraft(true); }
   }
   function onDrop(e: DragEvent): void { dragging = false; const files = [...(e.dataTransfer?.files ?? [])]; if (!files.length) return; e.preventDefault(); attachFiles(files, true); }
-  const onClick = (e: MouseEvent): void => { const chip = (e.target as Element | null)?.closest('[data-quote-remove]')?.closest<HTMLElement>('.iq-chip'); if (chip) { e.preventDefault(); dropChip(chip); return; } captureCaret(); refreshMention(); };
+  const onClick = (e: MouseEvent): void => {
+    const targetEl = e.target as Element | null;
+    const rmChip = targetEl?.closest('[data-quote-remove]')?.closest<HTMLElement>('.iq-chip');
+    if (rmChip) { e.preventDefault(); dropChip(rmChip); return; }
+    const imgChip = targetEl?.closest<HTMLElement>('.iq-chip[data-quote-kind="image"]');
+    if (imgChip && onpreviewimage) {
+      const q = quoteMap.get(imgChip.dataset.quoteId ?? '');
+      const src = q?.src || q?.path || '';
+      if (src) {
+        e.preventDefault();
+        const items = [...quoteMap.values()].filter((x) => x.kind === 'image' && (x.src || x.path)).map((x) => ({ src: (x.src || x.path)!, alt: x.label || 'Image' }));
+        onpreviewimage({ src, alt: q?.label || 'Image', ...(items.length > 1 ? { items } : {}) });
+        return;
+      }
+    }
+    captureCaret(); refreshMention();
+  };
   function submit(queue = false): void {
     if (!editorEl || disabled) return;
     const { text, inlineQuotes } = serializeEditor(editorEl, quoteMap), attachments = inlineQuotes.map((q) => filesByQuote.get(q.id)).filter((f): f is File => Boolean(f));

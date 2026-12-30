@@ -153,7 +153,7 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     expect(ed.textContent).toContain('Dictated plain text');
     expect(ed.querySelector('.iq-chip')).toBeNull();
     window.__hiveNativeEvent?.('app:flushDrafts', { reason: 'hide' });
-    expect(localStorage.getItem('hive:composer:draft:decision:11')).toContain('Dictated plain text');
+    expect(localStorage.getItem('hive:composer:draft:task:11')).toContain('Dictated plain text');
     unmount(app);
   });
 

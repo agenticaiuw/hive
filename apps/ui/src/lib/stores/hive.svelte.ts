@@ -42,6 +42,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   let timelineCache = $state<Record<string, TimelinePrompt[]>>({}), optimisticByScope = $state<Record<string, TimelinePrompt[]>>(initialOpt);
   let timelineRefreshedAt: Record<string, number> = {};
   const timelineInFlight = new Map<string, Promise<void>>(), timelinePending = new Map<string, { force: boolean; promise: Promise<void> }>();
+  let stateMutationEpoch = 0; const pendingArchivedSlugs = new Set<string>();
   let outboxEntries = $state<OutboxEntry[]>(initialOutbox), qSeq = 0, pendingQuote = $state<{ seq: number; quote: InlineQuotePayload } | null>(null), flushingOutbox: Promise<number> | null = null;
   let runtimeCatalog = $state<ComposerRuntimeCatalog>(EMPTY_RUNTIME_CATALOG), runtimeSelection = $state<ComposerRuntimeSelection>(loadSavedRuntimeSelection(storage)), pollingProviders = false;
   const persistOutbox = (next: OutboxEntry[]): void => { outboxEntries = next.slice(-50); try { storage?.setItem(OUTBOX_KEY, JSON.stringify(outboxEntries)); } catch {} };
@@ -133,10 +134,12 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   }
   async function refreshState(force = false): Promise<void> {
     if (authStatus === 'unauthenticated') return;
+    const reqEpoch = stateMutationEpoch;
     try {
       const res = await fetchDashboardState(force);
+      if (reqEpoch !== stateMutationEpoch) return;
       if (res.changed && res.state) {
-        state = res.state;
+        state = pendingArchivedSlugs.size > 0 ? { ...res.state, projects: res.state.projects.filter((p) => !pendingArchivedSlugs.has(p.slug.toLowerCase())) } : res.state;
         const d = res.state.developer_mode ?? res.state.dev_mode; if (typeof d === 'boolean') devMode = d;
         if (route === 'project' && selectedTaskId && !projectSlug) { const cur = state.tasks.find((x) => x.id === selectedTaskId); const cp = canonicalProjectSlug(cur?.project, state.projects); if (cp) projectSlug = cp; }
       }
@@ -218,16 +221,26 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     return r.tasks ?? [];
   }
   async function toggleTaskRead(tid: number, reviewed: boolean): Promise<void> {
+    stateMutationEpoch += 1;
     const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, reviewed_at: reviewed ? Date.now() : 0 } : t)) };
     try { await markTaskReviewed(tid, reviewed); } catch { state = { ...state, tasks: prev }; }
   }
-  async function markAllReadAction(slug?: string): Promise<void> { const prev = state.tasks, low = slug?.toLowerCase() ?? '', ts = Date.now(); state = { ...state, tasks: state.tasks.map((t) => (isTaskDone(t) && (!low || canonicalProjectSlug(t.project, state.projects).toLowerCase() === low) ? { ...t, reviewed_at: Math.max(ts, Number(t.updated ?? 0) + 1) } : t)) }; try { await markAllDoneRead(slug); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
-  async function parkTaskAction(tid: number): Promise<void> { const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, status: 'idle', need: '', why: '' } : t)) }; try { await parkTask(tid); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
-  const resumeTaskAction = async (tid: number): Promise<void> => { await resumeTask(tid); void refreshState(true); }, endTaskAction = async (tid: number): Promise<void> => { await endTask(tid); void refreshState(true); };
-  const transferSessionAction = async (tid: number, targetNode: string): Promise<void> => { await transferSession(tid, targetNode); void refreshState(true); }, assignFolderAction = async (tid: number, folder: string): Promise<void> => { await assignFolder(tid, folder); void refreshState(true); }, pinTaskAction = async (tid: number, pinned: boolean): Promise<void> => { await pinTask(tid, pinned); void refreshState(true); };
-  async function archiveProjectAction(slug: string): Promise<void> { const prev = state.projects, low = slug.toLowerCase(); state = { ...state, projects: state.projects.filter((p) => p.slug.toLowerCase() !== low) }; if (route === 'project' && projectSlug.toLowerCase() === low) { route = 'home'; projectSlug = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; syncBrowserHash(); } try { await archiveProject(slug); void refreshState(true); } catch { state = { ...state, projects: prev }; } }
-  async function retireSessionAction(tid: number): Promise<void> { const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, status: 'dropped' } : t)) }; if (selectedTaskId === tid) { selectedTaskId = null; fallbackTask = null; focusedSubagent = null; route = 'home'; syncBrowserHash(); } try { await retireSession(tid); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
-  async function respondApprovalAction(id: string, decision: 'approve' | 'comment' | 'ignore', comment = ''): Promise<void> { const prevAps = state.approvals, prevTasks = state.tasks, ap = prevAps.find((a) => a.id === id); state = { ...state, approvals: prevAps.filter((a) => a.id !== id), tasks: ap?.task_id ? prevTasks.map((t) => (t.id === ap.task_id ? { ...t, has_pending_approval: false, status: t.status === 'needs' ? 'working' : t.status } : t)) : prevTasks }; try { await respondApproval(id, decision, comment); void refreshState(true); } catch (e) { state = { ...state, approvals: prevAps, tasks: prevTasks }; throw e; } }
+  async function markAllReadAction(slug?: string): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks, low = slug?.toLowerCase() ?? '', ts = Date.now(); state = { ...state, tasks: state.tasks.map((t) => (isTaskDone(t) && (!low || canonicalProjectSlug(t.project, state.projects).toLowerCase() === low) ? { ...t, reviewed_at: Math.max(ts, Number(t.updated ?? 0) + 1) } : t)) }; try { await markAllDoneRead(slug); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
+  async function parkTaskAction(tid: number): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, status: 'idle', need: '', why: '' } : t)) }; try { await parkTask(tid); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
+  const resumeTaskAction = async (tid: number): Promise<void> => { stateMutationEpoch += 1; await resumeTask(tid); resetStateEtag(); void refreshState(true); }, endTaskAction = async (tid: number): Promise<void> => { stateMutationEpoch += 1; await endTask(tid); resetStateEtag(); void refreshState(true); };
+  const transferSessionAction = async (tid: number, targetNode: string): Promise<void> => { stateMutationEpoch += 1; await transferSession(tid, targetNode); resetStateEtag(); void refreshState(true); }, assignFolderAction = async (tid: number, folder: string): Promise<void> => { stateMutationEpoch += 1; await assignFolder(tid, folder); resetStateEtag(); void refreshState(true); }, pinTaskAction = async (tid: number, pinned: boolean): Promise<void> => { stateMutationEpoch += 1; await pinTask(tid, pinned); resetStateEtag(); void refreshState(true); };
+  async function archiveProjectAction(slug: string): Promise<void> {
+    stateMutationEpoch += 1;
+    const prev = state.projects, low = slug.toLowerCase();
+    pendingArchivedSlugs.add(low);
+    state = { ...state, projects: state.projects.filter((p) => p.slug.toLowerCase() !== low) };
+    if (route === 'project' && projectSlug.toLowerCase() === low) { route = 'home'; projectSlug = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; syncBrowserHash(); }
+    try { await archiveProject(slug); resetStateEtag(); await refreshState(true); }
+    catch { state = { ...state, projects: prev }; }
+    finally { pendingArchivedSlugs.delete(low); }
+  }
+  async function retireSessionAction(tid: number): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, status: 'dropped' } : t)) }; if (selectedTaskId === tid) { selectedTaskId = null; fallbackTask = null; focusedSubagent = null; route = 'home'; syncBrowserHash(); } try { await retireSession(tid); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
+  async function respondApprovalAction(id: string, decision: 'approve' | 'comment' | 'ignore', comment = ''): Promise<void> { stateMutationEpoch += 1; const prevAps = state.approvals, prevTasks = state.tasks, ap = prevAps.find((a) => a.id === id); state = { ...state, approvals: prevAps.filter((a) => a.id !== id), tasks: ap?.task_id ? prevTasks.map((t) => (t.id === ap.task_id ? { ...t, has_pending_approval: false, status: t.status === 'needs' ? 'working' : t.status } : t)) : prevTasks }; try { await respondApproval(id, decision, comment); resetStateEtag(); void refreshState(true); } catch (e) { state = { ...state, approvals: prevAps, tasks: prevTasks }; throw e; } }
   function openProject(slug: string, tab: ProjectTab = 'prompts', syncUrl = true): void { route = 'project'; projectSlug = slug; projectTab = tab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; settingsFocus = ''; if (syncUrl) syncBrowserHash(); void loadTimeline(slug); }
   function openTask(tid: number, hint?: Partial<HiveTask>, syncUrl = true): void {
     const t = state.tasks.find((x) => x.id === tid), cached = outcomeCache[tid], rawProj = t?.project ?? cached?.project ?? hint?.project ?? '', proj = canonicalProjectSlug(rawProj, state.projects);

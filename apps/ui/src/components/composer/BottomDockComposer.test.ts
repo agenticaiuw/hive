@@ -192,4 +192,39 @@ describe('BottomDockComposer Antigravity hover Send/Queue selector', () => {
     expect(sent[0]).toMatchObject({ text: 'Run check', provider: 'codex', model: 'gpt-5.4-mini', effort: 'medium' });
     unmount(cDev);
   });
+
+  it('opens ImageLightbox when clicking an attached image chip and preserves draft across task/decision transitions', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const previews: Array<{ src: string; alt: string }> = [];
+    const comp = mount(BottomDockComposer, {
+      target: host,
+      props: {
+        target: { kind: 'task', taskId: 42 },
+        onpreviewimage: (img: { src: string; alt: string }) => previews.push(img),
+      },
+    }) as { insertInlineQuote: (q: { id: string; kind: 'image'; label: string; src: string }) => void };
+    flushSync();
+
+    comp.insertInlineQuote({ id: 'img-1', kind: 'image', label: 'Image 1', src: 'blob:preview-1' });
+    const ed = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    ed.appendChild(document.createTextNode('check this shot'));
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    const chip = host.querySelector<HTMLElement>('.iq-chip[data-quote-kind="image"]')!;
+    chip.querySelector<HTMLElement>('.iq-lbl')!.click();
+    expect(previews).toEqual([{ src: 'blob:preview-1', alt: 'Image 1' }]);
+    unmount(comp);
+
+    // Remounting as decision for the same taskId recovers the exact unsent text & image chip
+    const dec = mount(BottomDockComposer, {
+      target: host,
+      props: { target: { kind: 'decision', taskId: 42, question: 'Approve?' } },
+    });
+    flushSync();
+    expect(host.querySelector('.dock-editor')?.textContent).toContain('check this shot');
+    expect(host.querySelector('.iq-chip[data-quote-kind="image"]')).not.toBeNull();
+    unmount(dec);
+  });
 });

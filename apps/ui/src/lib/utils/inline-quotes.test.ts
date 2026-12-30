@@ -34,8 +34,13 @@ describe('inline-quotes & BottomDockComposer', () => {
     removeQuoteChip(adj!, map); c1.remove();
     expect(serializeEditor(ed, map).inlineQuotes.map(q => q.id)).toEqual([c2.dataset.quoteId]);
     const ts: ComposerTarget[] = [{ kind: 'home' }, { kind: 'project', slug: 'demo-app' }, { kind: 'task', taskId: 42 }, { kind: 'decision', taskId: 42, question: 'Proceed?' }, { kind: 'subagent', subagentId: 'worker-1', name: 'Researcher' }];
-    expect(new Set(ts.map(draftStorageKey)).size).toBe(5);
-    saveDraft(ts[2]!, { html: ed.innerHTML, quotes: [ALL_SIX[1]!] }); expect(loadDraft(ts[2]!)?.quotes).toEqual([ALL_SIX[1]!]); expect(loadDraft(ts[3]!)).toBeNull();
+    // Task and decision for the same taskId share one draft key so mid-typing status flips never wipe user text
+    expect(draftStorageKey(ts[2]!)).toBe(draftStorageKey(ts[3]!));
+    expect(new Set(ts.map(draftStorageKey)).size).toBe(4);
+    saveDraft(ts[2]!, { html: ed.innerHTML, quotes: [ALL_SIX[1]!] });
+    expect(loadDraft(ts[2]!)?.quotes).toEqual([ALL_SIX[1]!]);
+    expect(loadDraft(ts[3]!)?.quotes).toEqual([ALL_SIX[1]!]);
+    expect(loadDraft({ kind: 'task', taskId: 99 })).toBeNull();
     saveDraft(ts[2]!, { html: '', quotes: [] }); expect(loadDraft(ts[2]!)).toBeNull();
   });
   it('renders quotes strictly inline (zero external strip), handles Cmd+E, pasted image, ×/Backspace remove, devMode, and Enter submit', () => {
