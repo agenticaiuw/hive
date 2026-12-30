@@ -1,0 +1,181 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { hiveNative } from '../../lib/bridge.js';
+import SettingsView from './SettingsView.svelte';
+import AddonsView from '../views/AddonsView.svelte';
+
+const jsonRes = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status });
+
+describe('SettingsView 7-tab hub parity', () => {
+  beforeEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks(); });
+
+  it('renders General & Devices with custom policy popover, catalog toggles, pairing QR, and native bridge calls', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input), method = String(init?.method || 'GET').toUpperCase();
+      if (url === '/api/autonomy' && method === 'GET') return jsonRes({ autonomy_mode: 'standard', approval_policies: [{ tool: 'mac_shell', action: 'git_push', label: 'Git push', allow: false, configurable: true }] });
+      if (url === '/api/settings/catalog') return jsonRes({ settings: [{ key: 'local_tz', title: 'Local timestamps', kind: 'toggle', current: false }] });
+      if (url.startsWith('/api/state')) return jsonRes({ nodes: [{ id: 'mac-1', kind: 'mac', name: 'Studio Mac', online: true }] });
+      if (url === '/api/pairing' || url === '/api/pair/ticket') return jsonRes({ ticket: 'https://example.com/#pair-demo-123' });
+      return jsonRes({ ok: true });
+    });
+    const hostStatusSpy = vi.spyOn(hiveNative.host, 'status').mockResolvedValue({ connected: true, mode: 'cloud', tccMissing: ['Accessibility'] });
+    const updateCheckSpy = vi.spyOn(hiveNative.update, 'check').mockResolvedValue();
+    const exportSpy = vi.spyOn(hiveNative.fs, 'exportSetup').mockResolvedValue();
+    const runLocalSpy = vi.spyOn(hiveNative.host, 'runLocally').mockResolvedValue();
+    const reconnectSpy = vi.spyOn(hiveNative.host, 'reconnectToCloudVm').mockResolvedValue();
+    const ondevmode = vi.fn();
+
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(SettingsView, { target: host, props: { tab: 'general', devMode: false, ontab: () => {}, ondevmode } });
+    expect(host.querySelectorAll('[role="tab"]').length).toBe(7);
+    expect(host.querySelectorAll('select').length).toBe(0);
+
+    await vi.waitFor(() => { expect(host.querySelector('[data-policy-trigger="mac_shell:git_push"]')).not.toBeNull(); });
+    host.querySelector<HTMLButtonElement>('[data-dev-mode-toggle="1"]')!.click();
+    expect(ondevmode).toHaveBeenCalledWith(true);
+
+    host.querySelector<HTMLButtonElement>('[data-policy-trigger="mac_shell:git_push"]')!.click();
+    flushSync();
+    expect(host.querySelector('[data-policy-menu="mac_shell:git_push"]')).not.toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-policy-opt="allow"]')!.click();
+    await vi.waitFor(() => { expect(fetchSpy).toHaveBeenCalledWith('/api/approvals/policy', expect.objectContaining({ method: 'POST', body: JSON.stringify({ tool: 'mac_shell', action: 'git_push', allow: true }) })); });
+
+    host.querySelector<HTMLButtonElement>('[data-setting-key="local_tz"] button')!.click();
+    await vi.waitFor(() => { expect(fetchSpy).toHaveBeenCalledWith('/api/settings/apply', expect.objectContaining({ method: 'POST', body: JSON.stringify({ key: 'local_tz', value: true }) })); });
+
+    host.querySelector<HTMLButtonElement>('[data-update-check="1"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-setup-export="1"]')!.click();
+    expect(updateCheckSpy).toHaveBeenCalled();
+    expect(exportSpy).toHaveBeenCalled();
+
+    // Switch to Devices tab
+    host.querySelector<HTMLButtonElement>('[data-settings-tab="devices"]')!.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.querySelector('[data-device-node="mac-1"]')).not.toBeNull(); });
+    expect(hostStatusSpy).toHaveBeenCalled();
+    expect(host.querySelector('[data-tcc-banner="1"]')?.textContent).toContain('Accessibility');
+
+    host.querySelector<HTMLButtonElement>('[data-pair-qr-btn="1"]')!.click();
+    flushSync();
+    expect(host.querySelector('[data-pairing-qr="1"] svg')).not.toBeNull();
+
+    host.querySelector<HTMLButtonElement>('[data-run-locally="1"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-reconnect-vm="1"]')!.click();
+    expect(runLocalSpy).toHaveBeenCalled();
+    expect(reconnectSpy).toHaveBeenCalled();
+    unmount(app);
+  });
+
+  it('renders AI quota, Voice controls/transcripts, Knowledge search/iframe, Rules & Vault CRUD, and Advanced MDM downloads', async () => {
+    let vaultItems = [{ id: 'v1', site: 'example.com', username: 'alice@example.com' }];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input), method = String(init?.method || 'GET').toUpperCase();
+      if (url === '/api/accounts') return jsonRes({ accounts: [{ id: 'codex', label: 'Codex', signed_in: true, default: false }] });
+      if (url.startsWith('/api/quota')) return jsonRes({ providers: { codex: { buckets: [{ label: '5h window', remaining_pct: 72 }] } } });
+      if (url === '/api/voice/status') return jsonRes({ vm_installed: true, settings: { run_on: 'local', auto_paste: true, wake_word: false } });
+      if (url === '/api/tts/status') return jsonRes({ vm_installed: true, size_mb: 310 });
+      if (url === '/api/voice/transcripts') return jsonRes({ transcripts: [{ id: 1, text: 'Draft weekly summary', engine: 'parakeet' }] });
+      if (url.startsWith('/api/memory')) return jsonRes({ items: [{ id: 'm1', title: 'Preferred editor', value: 'Neovim', tier: 'profile' }] });
+      if (url.startsWith('/api/objects')) return jsonRes({ objects: [{ id: 'o1', title: 'Demo Spec', kind: 'doc' }] });
+      if (url === '/api/mdm/status') return jsonRes({ enabled: true, rootd_installed: true, devices: [{ id: 'd1' }], crx: { ext_id: 'crx-demo' } });
+      if (url === '/api/rules') return jsonRes([{ id: 7, text: 'Keep layout flat', scope: '' }]);
+      if (url === '/api/rules?status=proposed') return jsonRes([]);
+      if (url === '/api/rules/triage') return jsonRes({ clusters: [] });
+      if (url.startsWith('/api/vault') && method === 'GET') return jsonRes({ credentials: vaultItems });
+      if (url.startsWith('/api/vault') && method === 'POST') { const b = JSON.parse(String(init?.body || '{}')); vaultItems = [...vaultItems, { id: 'v2', site: b.site, username: b.username }]; return jsonRes({ ok: true }); }
+      if (url.startsWith('/api/vault') && method === 'DELETE') { vaultItems = vaultItems.filter((x) => !url.endsWith(`/${x.id}`)); return jsonRes({ ok: true }); }
+      return jsonRes({ ok: true });
+    });
+    const wakeSpy = vi.spyOn(hiveNative.voice, 'setWakeWord').mockResolvedValue();
+    const micSpy = vi.spyOn(hiveNative.voice, 'openMicSettings').mockResolvedValue();
+    const dlSpy = vi.spyOn(hiveNative.fs, 'downloadAutopilotProfile').mockResolvedValue();
+
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(SettingsView, { target: host, props: { tab: 'ai', devMode: true, ontab: () => {}, ondevmode: () => {} } });
+    await vi.waitFor(() => { expect(host.textContent).toContain('72% left'); });
+
+    host.querySelector<HTMLButtonElement>('[data-settings-tab="voice"]')!.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.querySelector('[data-voice-transcript="0"]')?.textContent).toContain('Draft weekly summary'); });
+    host.querySelector<HTMLButtonElement>('[data-wake-word="1"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-mic-settings="1"]')!.click();
+    expect(wakeSpy).toHaveBeenCalledWith(true);
+    expect(micSpy).toHaveBeenCalled();
+
+    host.querySelector<HTMLButtonElement>('[data-settings-tab="knowledge"]')!.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.textContent).toContain('Preferred editor'); });
+    host.querySelector<HTMLButtonElement>('[data-knowledge-iframe-toggle="1"]')!.click();
+    flushSync();
+    expect(host.querySelector<HTMLIFrameElement>('[data-knowledge-iframe="1"]')?.src).toContain('/api/knowledge/view');
+
+    host.querySelector<HTMLButtonElement>('[data-settings-tab="rules"]')!.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.querySelector('[data-vault-row="example.com"]')).not.toBeNull(); });
+    host.querySelector<HTMLButtonElement>('[data-vault-add-toggle="1"]')!.click();
+    flushSync();
+    const siteEl = host.querySelector<HTMLInputElement>('[data-vault-site="1"]')!;
+    const userEl = host.querySelector<HTMLInputElement>('[data-vault-user="1"]')!;
+    const passEl = host.querySelector<HTMLInputElement>('[data-vault-pass="1"]')!;
+    siteEl.value = 'demo-app.example.com'; siteEl.dispatchEvent(new Event('input', { bubbles: true }));
+    userEl.value = 'dev@example.com'; userEl.dispatchEvent(new Event('input', { bubbles: true }));
+    passEl.value = 'secret-pass'; passEl.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-vault-save="1"]')!.click();
+    await vi.waitFor(() => { expect(host.querySelector('[data-vault-row="demo-app.example.com"]')).not.toBeNull(); });
+    host.querySelector<HTMLButtonElement>('[data-vault-delete="example.com"]')!.click();
+    await vi.waitFor(() => { expect(host.querySelector('[data-vault-row="example.com"]')).toBeNull(); });
+    expect(fetchSpy).toHaveBeenCalledWith('/api/vault/v1', expect.objectContaining({ method: 'DELETE' }));
+
+    host.querySelector<HTMLButtonElement>('[data-settings-tab="advanced"]')!.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.textContent).toContain('crx-demo'); });
+    host.querySelector<HTMLButtonElement>('[data-dl-macos="1"]')!.click();
+    expect(dlSpy).toHaveBeenCalledWith('macos', 'Hive-Autopilot-macOS.mobileconfig', true);
+    unmount(app);
+  });
+});
+
+describe('AddonsView interactive hub parity', () => {
+  beforeEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks(); });
+
+  it('switches Installed/Marketplace, installs, embeds /app/:slug iframe with Back, opens in browser, and removes', async () => {
+    let installed = [{ slug: 'clip-kit', title: 'Clip Kit', kind: 'interface' }, { slug: 'site-helper', title: 'Site Helper', kind: 'extension' }];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input), method = String(init?.method || 'GET').toUpperCase();
+      if (url === '/api/apps' && method === 'GET') return jsonRes(installed);
+      if (url.startsWith('/api/apps/market')) return jsonRes({ addons: [{ slug: 'board-pro', title: 'Board Pro', installed: false }] });
+      if (url === '/api/apps/install' && method === 'POST') { installed = [...installed, { slug: 'board-pro', title: 'Board Pro', kind: 'addon' }]; return jsonRes({ ok: true }); }
+      if (url === '/api/apps/clip-kit' && method === 'DELETE') { installed = installed.filter((x) => x.slug !== 'clip-kit'); return jsonRes({ ok: true }); }
+      return jsonRes({ ok: true });
+    });
+    const openExtSpy = vi.spyOn(hiveNative.fs, 'openExternal').mockResolvedValue();
+
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(AddonsView, { target: host });
+    await vi.waitFor(() => { expect(host.querySelector('[data-addon-row="clip-kit"]')).not.toBeNull(); });
+    expect(host.querySelector('[data-site-ext-row="site-helper"]')).not.toBeNull();
+
+    host.querySelector<HTMLButtonElement>('[data-addon-browser="clip-kit"]')!.click();
+    expect(openExtSpy).toHaveBeenCalledWith('/app/clip-kit');
+
+    host.querySelector<HTMLButtonElement>('[data-addon-open="clip-kit"]')!.click();
+    flushSync();
+    expect(host.querySelector<HTMLIFrameElement>('[data-addon-iframe="clip-kit"]')?.src).toContain('/app/clip-kit');
+    host.querySelector<HTMLButtonElement>('[data-addon-back="1"]')!.click();
+    flushSync();
+    expect(host.querySelector('[data-addon-iframe="clip-kit"]')).toBeNull();
+
+    host.querySelector<HTMLButtonElement>('[data-addons-tab="marketplace"]')!.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.querySelector('[data-addon-install="board-pro"]')).not.toBeNull(); });
+    host.querySelector<HTMLButtonElement>('[data-addon-install="board-pro"]')!.click();
+    await vi.waitFor(() => { expect(fetchSpy).toHaveBeenCalledWith('/api/apps/install', expect.objectContaining({ method: 'POST', body: JSON.stringify({ slug: 'board-pro' }) })); });
+
+    host.querySelector<HTMLButtonElement>('[data-addons-tab="installed"]')!.click();
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-addon-remove="clip-kit"]')!.click();
+    await vi.waitFor(() => { expect(host.querySelector('[data-addon-row="clip-kit"]')).toBeNull(); });
+    unmount(app);
+  });
+});
