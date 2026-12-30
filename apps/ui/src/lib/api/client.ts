@@ -1,9 +1,14 @@
 import type { ComposerRuntimeAccount, ComposerRuntimeCatalog } from '../types/composer.js';
-import type { ActiveRuleItem, CommitDiffResponse, DevInspectorData, DirectSubagentResponse, FilePreviewResponse, HiveState, HiveTask, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
+import type { ActiveRuleItem, CommitDiffResponse, DevInspectorData, DirectSubagentResponse, FilePreviewResponse, HiveState, HiveSubagent, HiveTask, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
 
 export class HttpError extends Error { readonly status: number; constructor(message: string, status: number) { super(message); this.name = 'HttpError'; this.status = status; } }
 let stateEtag = '';
-export const resetStateEtag = (): void => { stateEtag = ''; };
+const timelineEtags = new Map<string, string>();
+export const resetTimelineEtags = (project?: string): void => {
+  if (project) timelineEtags.delete(project.trim().toLowerCase());
+  else timelineEtags.clear();
+};
+export const resetStateEtag = (): void => { stateEtag = ''; resetTimelineEtags(); };
 const isBinary = (b: BodyInit | null | undefined): boolean => Boolean(b && ((typeof Blob !== 'undefined' && b instanceof Blob) || (typeof FormData !== 'undefined' && b instanceof FormData) || b instanceof ArrayBuffer || ArrayBuffer.isView(b)));
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -19,6 +24,46 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
 const post = <T>(url: string, body: unknown = {}): Promise<T> => reqJson<T>(url, { method: 'POST', body: JSON.stringify(body) });
 const postFb = async (a: string, b: string): Promise<unknown> => { try { return await post(a, {}); } catch (e) { if (e instanceof HttpError && (e.status === 404 || e.status === 405)) return post(b, {}); throw e; } };
 
+function normalizeSubagents(rawSubagents: HiveSubagent[] | undefined, rawTasks: HiveTask[]): HiveSubagent[] {
+  const out: HiveSubagent[] = [];
+  const seenIds = new Set<string>(), seenTaskIds = new Set<number>();
+  const taskById = new Map<number, HiveTask>();
+  for (const t of rawTasks) if (t && Number(t.id) > 0) taskById.set(Number(t.id), t);
+  const markSeen = (id: string, tid: number): void => {
+    seenIds.add(id.toLowerCase());
+    if (tid > 0) { seenTaskIds.add(tid); seenIds.add(`task-${tid}`); seenIds.add(String(tid)); }
+  };
+  for (const s of rawSubagents ?? []) {
+    if (!s) continue;
+    const rawId = String(s.id || (Number(s.task_id) > 0 ? `task-${s.task_id}` : '')).trim();
+    if (!rawId) continue;
+    const stripped = rawId.replace(/^task[:-]/i, '');
+    const tid = Number(s.task_id || 0) || (/^\d+$/.test(stripped) ? Number(stripped) : 0);
+    if (seenIds.has(rawId.toLowerCase()) || (tid > 0 && seenTaskIds.has(tid))) continue;
+    const linked = (tid > 0 ? taskById.get(tid) : undefined) ?? (Number(s.parent_task_id) > 0 ? taskById.get(Number(s.parent_task_id)) : undefined);
+    out.push({ ...s, id: rawId, ...(tid > 0 && !s.task_id ? { task_id: tid } : {}), project: s.project ?? linked?.project, parent_task_id: s.parent_task_id ?? linked?.parent_task_id });
+    markSeen(rawId, tid);
+  }
+  for (const t of rawTasks) {
+    if (!t || t.status === 'dropped') continue;
+    const isSub = Boolean(t.is_subagent || Number(t.parent_task_id) > 0 || t.agent_role === 'subagent' || t.mode === 'subagent');
+    if (!isSub) continue;
+    const synId = `task-${t.id}`;
+    if (seenTaskIds.has(t.id) || seenIds.has(synId) || seenIds.has(String(t.id))) continue;
+    const tx = t as HiveTask & { model?: string; effort?: string; name?: string };
+    const parent = Number(t.parent_task_id) > 0 ? taskById.get(Number(t.parent_task_id)) : undefined;
+    out.push({
+      id: synId, task_id: t.id, parent_task_id: t.parent_task_id, project: t.project ?? parent?.project,
+      name: t.agent_name || tx.name || t.title || `Subagent #${t.id}`, title: t.title, status: t.status || 'done',
+      model: t.agent_model ?? tx.model, effort: t.agent_effort ?? tx.effort, activity: t.progress, summary: t.outcome, prompt: t.quote,
+      why: t.why, need: t.need, needs_kind: t.needs_kind, needs_is_error: t.needs_is_error, human_required: t.human_required, has_pending_approval: t.has_pending_approval,
+      updated: t.updated ?? t.completed_at ?? t.at, at: t.at,
+    });
+    markSeen(synId, t.id);
+  }
+  return out;
+}
+
 export async function fetchDashboardState(force = false): Promise<{ changed: boolean; state?: HiveState }> {
   const headers: Record<string, string> = { 'X-Hive-Tz-Offset': String(-new Date().getTimezoneOffset()) };
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -29,13 +74,31 @@ export async function fetchDashboardState(force = false): Promise<{ changed: boo
   if (!res.ok) throw new HttpError(`Failed to load state (${res.status})`, res.status);
   const nextEtag = res.headers.get('etag'); if (nextEtag) stateEtag = nextEtag;
   const raw = (await res.json()) as Partial<HiveState> & { developer_mode?: boolean; dev_mode?: boolean };
-  const devFlag = raw.developer_mode ?? raw.dev_mode;
-  return { changed: true, state: { projects: raw.projects ?? [], tasks: raw.tasks ?? [], subagents: raw.subagents ?? [], approvals: raw.approvals ?? [], nodes: raw.nodes ?? [], developer_mode: devFlag, dev_mode: devFlag, now: raw.now, home_waiting_count: raw.home_waiting_count, waiting_counts: raw.waiting_counts } };
+  const devFlag = raw.developer_mode ?? raw.dev_mode, tasks = raw.tasks ?? [];
+  return { changed: true, state: { projects: raw.projects ?? [], tasks, subagents: normalizeSubagents(raw.subagents, tasks), approvals: raw.approvals ?? [], nodes: raw.nodes ?? [], developer_mode: devFlag, dev_mode: devFlag, now: raw.now, home_waiting_count: raw.home_waiting_count, waiting_counts: raw.waiting_counts } };
 }
 export const fetchTaskOutcome = (taskId: number): Promise<TaskOutcome> => reqJson(`/api/tasks/${taskId}/outcome`);
 export const fetchTaskInspector = (taskId: number): Promise<DevInspectorData> => reqJson(`/api/tasks/${taskId}/inspector`);
-export const fetchTimeline = (project: string, beforeAt?: number, limit = 40): Promise<{ prompts: TimelinePrompt[]; has_more?: boolean }> => { const q = new URLSearchParams(); if (limit > 0) q.set('limit', String(limit)); if (beforeAt && beforeAt > 0) q.set('before_at', String(beforeAt)); return reqJson(`/api/projects/${encodeURIComponent(project)}/timeline${q.toString() ? `?${q}` : ''}`); };
-export const fetchProjectTimeline = (slug: string, beforeAt?: number): Promise<{ prompts: TimelinePrompt[]; has_more?: boolean }> => fetchTimeline(slug, beforeAt);
+export async function fetchTimeline(project: string, beforeAt?: number, limit = 40, force = false): Promise<{ changed?: boolean; project?: string; prompts: TimelinePrompt[]; has_more?: boolean; next_before_at?: number }> {
+  const q = new URLSearchParams();
+  if (limit > 0) q.set('limit', String(limit));
+  if (beforeAt && beforeAt > 0) q.set('before_at', String(beforeAt));
+  const url = `/api/projects/${encodeURIComponent(project)}/timeline${q.toString() ? `?${q}` : ''}`;
+  const key = project.trim().toLowerCase(), isLatest = !(beforeAt && beforeAt > 0);
+  const headers: Record<string, string> = {};
+  if (isLatest && !force) { const etag = timelineEtags.get(key); if (etag) headers['If-None-Match'] = etag; }
+  const res = await fetch(url, { credentials: 'same-origin', ...(Object.keys(headers).length ? { headers } : {}) });
+  if (res.status === 304) return { changed: false, prompts: [] };
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try { const e = (await res.json()) as { error?: string; message?: string }; msg = e.error ?? e.message ?? msg; } catch {}
+    throw new HttpError(msg, res.status);
+  }
+  if (isLatest) { const nextEtag = res.headers?.get?.('etag'); if (nextEtag) timelineEtags.set(key, nextEtag); }
+  const data = (await res.json()) as { project?: string; prompts?: TimelinePrompt[]; has_more?: boolean; next_before_at?: number };
+  return { ...data, changed: true, prompts: Array.isArray(data.prompts) ? data.prompts : [] };
+}
+export const fetchProjectTimeline = (slug: string, beforeAt?: number): Promise<{ changed?: boolean; prompts: TimelinePrompt[]; has_more?: boolean }> => fetchTimeline(slug, beforeAt);
 export const fetchOlderDone = (project: string, beforeId?: number, beforeUpdated?: number, limit = 30): Promise<{ project: string; tasks: HiveTask[]; has_more?: boolean; next_before_id?: number; next_before_updated?: number; total_done?: number }> => { const q = new URLSearchParams({ limit: String(limit) }); if (beforeId && beforeId > 0) q.set('before_id', String(beforeId)); if (beforeUpdated && beforeUpdated > 0) q.set('before_updated', String(beforeUpdated)); return reqJson(`/api/projects/${encodeURIComponent(project)}/done?${q}`); };
 export const fetchPromptTrace = (promptId: string): Promise<{ thinking?: unknown[]; steps?: Record<string, unknown>[]; subagents?: Record<string, unknown>[] }> => reqJson(`/api/prompts/${encodeURIComponent(promptId)}/trace`);
 export const fetchSubagentHistory = (taskId: number, subId: string, after = 0): Promise<{ id: string; subagent?: Record<string, unknown>; log: Array<Record<string, unknown>>; cursor: number; has_more?: boolean }> =>

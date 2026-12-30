@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import App from '../../App.svelte';
+import { fetchDashboardState, resetStateEtag } from '../../lib/api/client.js';
 import { hiveNative } from '../../lib/bridge.js';
 import { createHiveStore } from '../../lib/stores/hive.svelte.js';
 import { createRightPanelStore } from '../../lib/stores/rightPanel.svelte.js';
@@ -10,7 +11,7 @@ import RightPanel from './RightPanel.svelte';
 const okJson = (data: unknown = { ok: true }) => new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
 describe('Wave 3 Part B: RightPanel, CommandSearch, App AddonsView & TTS parity', () => {
-  beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); vi.restoreAllMocks(); });
+  beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); resetStateEtag(); vi.restoreAllMocks(); });
 
   it('combines live Subagents + View more in New Tab, opens individual subagent tab with Back/actions/3s auto-poll and zero SubagentWaitingReplyBar', async () => {
     vi.useFakeTimers();
@@ -23,7 +24,7 @@ describe('Wave 3 Part B: RightPanel, CommandSearch, App AddonsView & TTS parity'
         subagents: [
           { id: 'sub-live', task_id: 77, name: 'Build Runner', status: 'working' },
           { id: 'sub-wait', task_id: 88, name: 'Approval Bot', status: 'needs', human_required: true },
-          { id: 'sub-done', task_id: 99, name: 'Past Worker', status: 'done' },
+          { id: 'sub-done', task_id: 99, project: 'alpha', name: 'Past Worker', status: 'done' },
         ],
         approvals: [],
       };
@@ -220,5 +221,53 @@ describe('Wave 3 Part B: RightPanel, CommandSearch, App AddonsView & TTS parity'
       Reflect.deleteProperty(window, 'speechSynthesis');
       off(); unmount(td);
     }
+  });
+
+  it('synthesizes subagents from raw.tasks + deduplicates against raw.subagents and scopes subagentsForProject strictly without cross-project leaks', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(okJson({
+      projects: [
+        { slug: 'alpha', name: 'Alpha', path: '/workspace/alpha' },
+        { slug: 'beta', name: 'Beta', path: '/workspace/beta' },
+      ],
+      subagents: [
+        { id: 'sub-explicit', task_id: 201, project: 'alpha', name: 'Explicit Worker', status: 'working', model: 'gpt-5', effort: 'high' },
+        { id: 'sub-orphan', name: 'Unscoped Orphan', status: 'working' },
+      ],
+      tasks: [
+        { id: 100, project: 'alpha', title: 'Alpha root', status: 'working' },
+        { id: 200, project: 'beta', title: 'Beta root', status: 'working' },
+        // Duplicate of sub-explicit via task_id 201 -> must NOT double-add
+        { id: 201, project: 'alpha', title: 'Explicit Worker', status: 'working', is_subagent: true, parent_task_id: 100 },
+        // Synthesized from raw.tasks via is_subagent / parent_task_id / agent_role / mode
+        { id: 202, project: '/workspace/alpha', title: 'Alpha Reviewer', agent_name: 'Code Reviewer', status: 'needs', is_subagent: true, parent_task_id: 100, agent_model: 'sonnet', agent_effort: 'medium', needs_kind: 'owner', needs_is_error: false, human_required: true, has_pending_approval: true, updated: 5000 },
+        { id: 203, project: 'Alpha', title: 'Parent-linked Worker', status: 'working', parent_task_id: 100 },
+        { id: 204, project: 'beta', title: 'Beta Agent Role', status: 'working', agent_role: 'subagent' },
+        { id: 205, project: 'beta', title: 'Beta Mode Subagent', status: 'done', mode: 'subagent', updated: 4000 },
+        { id: 206, project: 'alpha', title: 'Dropped Subagent', status: 'dropped', is_subagent: true },
+      ],
+      approvals: [],
+    }));
+
+    const res = await fetchDashboardState(true);
+    expect(res.changed).toBe(true);
+    const subs = res.state!.subagents;
+    expect(subs.filter((s) => s.task_id === 201)).toHaveLength(1);
+    expect(subs.some((s) => s.task_id === 206)).toBe(false);
+    expect(subs.find((s) => s.task_id === 202)).toMatchObject({
+      id: 'task-202', task_id: 202, parent_task_id: 100, project: '/workspace/alpha',
+      name: 'Code Reviewer', title: 'Alpha Reviewer', status: 'needs',
+      model: 'sonnet', effort: 'medium', updated: 5000,
+      needs_kind: 'owner', needs_is_error: false, human_required: true, has_pending_approval: true,
+    });
+
+    const store = createHiveStore();
+    store.setStateForTest(res.state!);
+    const alphaSubs = store.subagentsForProject('alpha');
+    const betaSubs = store.subagentsForProject('beta');
+    expect(alphaSubs.map((s) => s.id).sort()).toEqual(['sub-explicit', 'task-202', 'task-203']);
+    expect(betaSubs.map((s) => s.id).sort()).toEqual(['task-204', 'task-205']);
+    // Orphan subagent with no project/task/parent never leaks into either project
+    expect(alphaSubs.some((s) => s.id === 'sub-orphan')).toBe(false);
+    expect(betaSubs.some((s) => s.id === 'sub-orphan')).toBe(false);
   });
 });

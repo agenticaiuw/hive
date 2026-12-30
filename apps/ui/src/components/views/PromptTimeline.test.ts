@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import App from '../../App.svelte';
+import { resetStateEtag } from '../../lib/api/client.js';
 import { createHiveStore } from '../../lib/stores/hive.svelte.js';
 import { createRightPanelStore } from '../../lib/stores/rightPanel.svelte.js';
 import type { TimelinePrompt } from '../../lib/types/hive.js';
@@ -17,7 +18,7 @@ function mockDynamicPromptHeight(el: HTMLElement, pxPerPrompt = 350, clientHeigh
 }
 
 describe('PromptTimeline scroll anchoring & stability (Svelte 5)', () => {
-  beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); vi.restoreAllMocks(); });
+  beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); resetStateEtag(); vi.restoreAllMocks(); });
 
   it('snaps to bottom on project load/switch, stays pinned on new prompts only near bottom, preserves prepend offset, and restores scroll across task detail', async () => {
     const now = 1_777_000_000_000;
@@ -119,5 +120,81 @@ describe('PromptTimeline scroll anchoring & stability (Svelte 5)', () => {
     expect(scrollEl.scrollTop).toBe(700);
 
     unmount(app);
+  });
+
+  it('refreshes live timeline on refreshState (with ETag 304 caching & pending optimistic prompts), tab/detail return, and task/decision/subagent submits', async () => {
+    const now = Date.now();
+    let stateEtag = '"st-1"', tlEtag = '"tl-1"', tlCalls = 0, tlInFlightCount = 0, maxConcurrentTl = 0;
+    let prompts: TimelinePrompt[] = [{ id: 'req:1', at: now - 60_000, text: 'Initial prompt', tasks: [] }];
+    const tasks = [{ id: 10, project: 'hive', title: 'Parent task', status: 'working', updated: now - 5_000 }];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input), headers = new Headers(init?.headers);
+      if (url.startsWith('/api/state')) {
+        if (headers.get('If-None-Match') === stateEtag) return new Response(null, { status: 304 });
+        return new Response(JSON.stringify({ projects: [{ slug: 'hive', name: 'Hive' }], tasks, subagents: [], approvals: [] }), { status: 200, headers: { ETag: stateEtag, 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/projects/hive/timeline')) {
+        tlCalls += 1; tlInFlightCount += 1; maxConcurrentTl = Math.max(maxConcurrentTl, tlInFlightCount);
+        await new Promise((r) => setTimeout(r, 5));
+        tlInFlightCount -= 1;
+        if (headers.get('If-None-Match') === tlEtag) return new Response(null, { status: 304 });
+        return new Response(JSON.stringify({ prompts }), { status: 200, headers: { ETag: tlEtag, 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/tasks/10/outcome')) return new Response(JSON.stringify({ id: 10, project: 'hive', title: 'Parent task', status: 'working', outcome: 'Working' }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const store = createHiveStore();
+    await store.refreshState(true);
+    store.openProject('hive');
+    await vi.waitFor(() => { expect(store.getTimeline('hive')).toHaveLength(1); });
+
+    // 1. State changes (new task derived from prompt) -> refreshState triggers timeline fetch -> new task appears live!
+    stateEtag = '"st-2"'; tlEtag = '"tl-2"';
+    prompts = [{ id: 'req:1', at: now - 60_000, text: 'Initial prompt', tasks: [{ id: 11, title: 'Live derived task', status: 'working', updated: now }] }];
+    await store.refreshState();
+    await vi.waitFor(() => { expect(store.getTimeline('hive')[0]?.tasks?.[0]?.id).toBe(11); });
+
+    // 2. Unchanged ETag returns 304 Not Modified -> cached prompts remain intact with zero wipe
+    const before304 = store.getTimeline('hive');
+    await store.loadTimeline('hive');
+    expect(store.getTimeline('hive')).toEqual(before304);
+
+    // 3. Overlapping refreshState calls while timeline fetch is in-flight never pile up concurrent requests
+    stateEtag = '"st-3"';
+    await Promise.all([store.refreshState(), store.refreshState()]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(maxConcurrentTl).toBe(1);
+
+    // 4. Switching away to Done tab and back to Prompts triggers fresh timeline load
+    const callsBeforeTab = tlCalls;
+    store.projectTab = 'done';
+    store.projectTab = 'prompts';
+    await vi.waitFor(() => { expect(tlCalls).toBeGreaterThan(callsBeforeTab); expect(tlInFlightCount).toBe(0); });
+
+    // 5. Opening Task Detail and closing back to Prompts triggers fresh timeline load
+    const callsBeforeDetail = tlCalls;
+    store.openTask(10);
+    store.selectedTaskId = null;
+    await vi.waitFor(() => { expect(tlCalls).toBeGreaterThan(callsBeforeDetail); expect(tlInFlightCount).toBe(0); });
+
+    // 6. Task follow-up submit refreshes timeline (even from Task Detail), resets ETag, and keeps unconfirmed optimistic prompt intact on 304 state until confirmed
+    store.openTask(10);
+    const callsBeforeSubmit = tlCalls;
+    await store.handleComposerSubmit({ target: { kind: 'task', taskId: 10, title: 'Parent task' }, text: 'Follow-up prompt', inlineQuotes: [], attachments: [] });
+    await vi.waitFor(() => { expect(tlCalls).toBeGreaterThan(callsBeforeSubmit); expect(tlInFlightCount).toBe(0); });
+    expect(store.getTimeline('hive').some((p) => p._optimistic && p.text === 'Follow-up prompt')).toBe(true);
+
+    // Even when /api/state returns 304 (unchanged), pending optimistic prompt triggers timeline poll in refreshState and reconciles once server returns it
+    store.selectedTaskId = null;
+    tlEtag = '"tl-3"';
+    prompts = [...prompts, { id: 'req:2', at: Date.now(), text: 'Follow-up prompt', tasks: [{ id: 12, title: 'Created from follow-up', status: 'working' }] }];
+    await store.refreshState();
+    await vi.waitFor(() => {
+      const list = store.getTimeline('hive');
+      expect(list.some((p) => p.id === 'req:2' && p.tasks?.[0]?.id === 12)).toBe(true);
+      expect(list.some((p) => p._optimistic)).toBe(false);
+    });
   });
 });

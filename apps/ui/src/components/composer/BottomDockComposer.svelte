@@ -87,7 +87,7 @@
   function pickMention(path: string): void { if (!editorEl || !mentionMatch) return; replaceAtMention(editorEl, mentionMatch, path); mentionMatch = null; captureCaret(); syncDraft(true); }
   function onWinKey(e: KeyboardEvent): void {
     if (e.key === 'Escape' && !isMobile && voiceState && (voiceState.phase === 'listening' || voiceState.phase === 'transcribing')) { e.preventDefault(); void hiveNative.voice.cancel(); return; }
-    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== 'e') return;
+    if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== 'e') return;
     e.preventDefault(); const custom = onquote?.(); if (custom) { insertInlineQuote(custom); return; }
     const sel = window.getSelection?.()?.toString().trim() ?? '';
     if (sel) insertInlineQuote({ id: `q-${++seq}`, kind: 'text', label: sel.length > 32 ? `${sel.slice(0, 31)}…` : sel, text: sel });

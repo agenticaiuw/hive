@@ -1,5 +1,6 @@
 <script lang="ts">
   import { fetchOlderDoneTasks, resumeTask } from '../../lib/api/task-api.js';
+  import type { InlineQuotePayload } from '../../lib/types/composer.js';
   import type { HiveTask, ProjectTab, TaskContextMenuState, TimelinePrompt } from '../../lib/types/hive.js';
   import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread } from '../../lib/utils/format.js';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
@@ -9,12 +10,12 @@
   type OlderRes = HiveTask[] | { tasks?: HiveTask[]; has_more?: boolean } | void;
   type RowItem = { t: ThreadTask; done: boolean; unread: boolean; elapsed: string; parked: boolean };
 
-  let { projectSlug, tab, tasks, prompts, now, unreadDoneCount = 0, hasMorePrompts, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, onopenhivelink, oncontextmenu, onmarkallread, onresume, onlightbox, onopensubagent }: {
+  let { projectSlug, tab, tasks, prompts, now, unreadDoneCount = 0, hasMorePrompts, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, onopenhivelink, oncontextmenu, onmarkallread, onresume, onlightbox, onopensubagent, onquote }: {
     projectSlug: string; tab: ProjectTab; tasks: HiveTask[]; prompts: TimelinePrompt[]; now: number; unreadDoneCount?: number; hasMorePrompts?: boolean;
     onloadearlierprompts?: (beforeAt: number) => Promise<TimelinePrompt[] | { prompts?: TimelinePrompt[]; has_more?: boolean } | void> | void;
     onloadolderdone?: (opts: { beforeId: number; beforeUpdated: number }) => Promise<OlderRes> | OlderRes;
     onopentask: (id: number) => void; onopenfile: (opts: { path: string; commit?: string; diff?: string; line?: number }) => void; onopenhivelink?: (href: string) => void; oncontextmenu: (m: TaskContextMenuState) => void;
-    onmarkallread?: () => void; onresume?: (id: number) => void | Promise<void>; onlightbox?: (img: { src: string; alt: string }) => void; onopensubagent?: (sub: { id: string; name: string; task_id?: number }) => void;
+    onmarkallread?: () => void; onresume?: (id: number) => void | Promise<void>; onlightbox?: (img: { src: string; alt: string }) => void; onopensubagent?: (sub: { id: string; name: string; task_id?: number }) => void; onquote?: (q: InlineQuotePayload) => void;
   } = $props();
 
   let viewEl = $state<HTMLDivElement | null>(null), lastSlug = '', olderDone = $state<HiveTask[]>([]), loadingOlder = $state(false), moreDone = $state(true);
@@ -79,7 +80,7 @@
 
 <div class="col-wrap" data-view="project" data-project-slug={projectSlug} bind:this={viewEl}>
   {#if tab === 'prompts'}
-    <PromptTimeline {projectSlug} {prompts} {tasks} {now} hasMore={hasMorePrompts} onloadearlier={onloadearlierprompts} {onopentask} {onopenfile} {onopenhivelink} {oncontextmenu} {onlightbox} {onopensubagent} />
+    <PromptTimeline {projectSlug} {prompts} {tasks} {now} hasMore={hasMorePrompts} onloadearlier={onloadearlierprompts} {onopentask} {onopenfile} {onopenhivelink} {oncontextmenu} {onlightbox} {onopensubagent} {onquote} />
   {:else if threadGroups.length === 0}
     <div class="muted" style="padding:18px 0">{tab === 'not_started' ? 'Nothing waiting to start.' : tab === 'in_progress' ? 'Nothing running right now.' : 'No completed tasks yet.'}</div>
   {:else}
