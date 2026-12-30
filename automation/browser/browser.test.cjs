@@ -6,8 +6,14 @@ const vm = require('node:vm');
 const code = f => readFileSync(`${__dirname}/${f}`, 'utf8');
 const hiveSrc = code('hive.js').replace(/^export /gm, '');
 const hivePageFns = vm.runInNewContext(`${hiveSrc}\n({ HIVE_FAVICON_HREF, badgeAgentPage, unbadgeAgentPage })`, { URL, URLSearchParams, Response, AbortController, AbortSignal, setTimeout, clearTimeout, JSON, crypto, navigator: {}, chrome: { storage: { local: { get: async () => ({}), set: async () => {} } } } });
-const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async function run(c, call)')[0];
-const clipSrc = 'function clipPage(' + code('worker.js').split('function clipPage(')[1].split('try { chrome.contextMenus')[0];
+const stripEsm = (s) => s.replace(/^import\s[\s\S]*?from\s+['"][^'"]+['"];?$/gm, '').replace(/^import\s+['"][^'"]+['"];?$/gm, '').replace(/^export /gm, '');
+const WORKER_FILES = ['upload_guard.js', 'agent_tabs.js', 'safari_isolation.js', 'agent_reaper.js', 'dom_actions.js', 'clipper.js', 'worker.js'];
+const workerAll = () => WORKER_FILES.map((f) => code(f)).join('\n');
+const workerSrc = ['upload_guard.js', 'agent_tabs.js', 'safari_isolation.js', 'agent_reaper.js', 'dom_actions.js', 'worker.js']
+  .map((f) => stripEsm(code(f)))
+  .join('\n')
+  .split('async function run(c, call)')[0];
+const clipSrc = stripEsm(code('clipper.js'));
 const workerCtx = (chrome) => vm.runInNewContext(`${workerSrc}\n({ TOOLS, RUN })`, { chrome, setTimeout, clearTimeout, ...hivePageFns });
 const clipCtx = (chrome, api) => vm.runInNewContext(`const inTab = async (tab, func, args = []) => (await chrome.scripting.executeScript({ target: { tabId: tab }, func, args }))[0]?.result;\nconst conf = async () => (await chrome.storage.local.get('hive')).hive;\n${clipSrc}\n({ clipPage, saveIdeaClip, flushIdeaQueue })`, { chrome, api, URL });
 const handlers = (tabs, windows) => workerCtx({ tabs, windows }).RUN;
@@ -49,14 +55,14 @@ test('new agent tabs open in the background and prefer non-fullscreen windows', 
 });
 
 test('background browser_type, browser_type_password, and iframe runJs never steal OS focus', async () => {
-  const src = code('worker.js');
-  const pw = src.slice(src.indexOf('browser_type_password:'), src.indexOf('browser_js:'));
+  const src = workerAll();
+  const pw = code('upload_guard.js').slice(code('upload_guard.js').indexOf('function typePasswordInPage'));
   assert.ok(!pw.includes('.focus('), 'browser_type_password must not call focus()');
   assert.ok(src.includes('w.focus = () => {}') && src.includes("querySelectorAll('iframe')"), 'runJs must suppress focus/dialogs in top window and iframes');
   assert.ok(src.includes('if (document.hasFocus()) el.scrollIntoView'), 'browser_click must skip scrollIntoView in background tabs');
-  assert.ok(!/chrome\.windows\??\.update\b/.test(src), 'worker.js must never call windows.update');
+  assert.ok(!/chrome\.windows\??\.update\b/.test(src), 'worker modules must never call windows.update');
   assert.ok(src.includes('shouldUseDedicatedAgentWindow()') && src.includes('chrome.windows.create({ url, focused: false })'), 'windows.create must be gated to dedicated background Safari windows with focused: false');
-  assert.ok(!/tabs\.update\([^)]*active:\s*true/.test(src), 'worker.js must never activate tabs via tabs.update');
+  assert.ok(!/tabs\.update\([^)]*active:\s*true/.test(src), 'worker modules must never activate tabs via tabs.update');
   const runType = async (focused) => {
     const events = [], execs = [], focusOpts = [];
     const el = {
@@ -241,7 +247,7 @@ test('browser_verify inspects a specified background tab without switching focus
 });
 
 test('clipPage & saveIdeaClip generalize across feeds, video timestamps, selections, offline queue, and have zero site hardcoding', async () => {
-  const src = code('worker.js') + code('popup.js');
+  const src = workerAll() + code('popup.js');
   for (const forbidden of ['x.com', 'twitter.com', 'youtube.com', 'youtu.be', 'reddit.com', 'tiktok.com', 'instagram.com', 'tweetText', 'ytd-']) {
     assert.ok(!src.toLowerCase().includes(forbidden.toLowerCase()), `clipper must never hardcode platform identifier: ${forbidden}`);
   }
@@ -367,9 +373,15 @@ test('popup composer embeds Image 1 chips inline in #text and persists/restores 
 });
 
 function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, windows, runtimeOrigin = '', navigator: nav = undefined, executeScriptImpl = null, markTimeoutMs = null } = {}) {
-  let src = code('worker.js');
+  const guardFns = vm.runInNewContext(`${stripEsm(code('upload_guard.js'))}\n({ isLocalhostUrl, checkBrowserJsUploadGuard, clickElementInPage, typePasswordInPage })`, {});
+  let src = ['agent_tabs.js', 'safari_isolation.js', 'agent_reaper.js', 'dom_actions.js']
+    .map((f) => stripEsm(code(f)))
+    .join('\n');
+  src = src.slice(src.indexOf('const agentTabs = new Map();'));
+  const runIdx = src.indexOf('const RUN = {');
+  src = src.slice(0, src.indexOf('const sleep =')) + src.slice(runIdx);
   if (markTimeoutMs != null) src = src.replace('MARK_TIMEOUT_MS = 4_000', `MARK_TIMEOUT_MS = ${markTimeoutMs}`);
-  const start = src.indexOf('const agentTabs = new Map();'), end = src.indexOf('\nasync function run(', start);
+  const start = 0, end = src.length;
   assert.ok(start >= 0 && end > start);
   const tabs = new Map([
     [101, { id: 101, windowId: 1, active: true, status: 'complete', title: 'YouTube Video', url: 'https://www.youtube.com/watch?v=abc' }],
@@ -442,7 +454,7 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
   const ctx = vm.runInNewContext(
     `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, getHiveAgentWindowId: () => hiveAgentWindowId, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, isSafariBrowser, isIosBrowser, shouldUseDedicatedAgentWindow, markAgentTab, rebadgeActiveAgentTabs, detectOrphanedAgentTabs, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS, REAP_GRACE_MS })`,
     {
-      api, setTimeout, clearTimeout, ...hivePageFns, ...(nav ? { navigator: nav } : {}),
+      api, setTimeout, clearTimeout, ...hivePageFns, ...guardFns, ...(nav ? { navigator: nav } : {}),
       chrome: {
         action: { setBadgeText: async (o) => { badges.push(o.text); }, setBadgeBackgroundColor: async (o) => { badgeColors.push(o.color); } },
         ...(runtimeOrigin ? { runtime: { getURL: (p) => `${runtimeOrigin}/${p}` } } : {}),
@@ -462,7 +474,7 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
 }
 
 test('browser_open never hijacks owner active/unowned tabs, uses obsidian blue badges (zero yellow), and browser_close protects owner tabs', async () => {
-  const workerCode = code('worker.js');
+  const workerCode = workerAll();
   assert.ok(!/#(?:d99a26|f0b43a)|rgba\(240,\s*180,\s*58|color:\s*['"]yellow['"]/i.test(workerCode), 'worker.js must use #5b9bf8 obsidian blue with zero yellow accents');
   const { ctx, tabs, updated, removed, badges, badgeColors, scriptCalls, localStore } = makeAgentTabHarness();
   const out1 = await ctx.RUN.browser_open({ url: 'https://www.youtube.com/playlist?list=WL', tab: 101, _owner_label: 'Index My Life' });
@@ -1013,7 +1025,7 @@ function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async 
 }
 
 test('manifest.json has alarms permission & version 2.0.3, worker.js never calls windows.update or activates tabs, and package.sh stamps Safari manifest version', () => {
-  const manifest = JSON.parse(code('manifest.json')), workerCode = code('worker.js'), pkgSh = readFileSync(`${__dirname}/../desktop/package.sh`, 'utf8');
+  const manifest = JSON.parse(code('manifest.json')), workerCode = workerAll(), pkgSh = readFileSync(`${__dirname}/../desktop/package.sh`, 'utf8');
   assert.ok(manifest.permissions.includes('alarms') && manifest.version === '2.0.3');
   assert.ok(!/chrome\.windows\??\.update\b/.test(workerCode) && !/tabs\.update\([^)]*active:\s*true/.test(workerCode));
   assert.ok(workerCode.includes('shouldUseDedicatedAgentWindow()') && workerCode.includes('chrome.windows.create({ url, focused: false })'));
@@ -1105,7 +1117,7 @@ test('popup persists Ask Hive direct replies across close/reopen and routes subm
 });
 
 test('strict agent-only tab ownership refuses all interaction/read/close tools on pre-existing owner tabs (active & background) and allows them on agent-opened tabs', async () => {
-  const workerCode = code('worker.js');
+  const workerCode = workerAll();
   assert.ok(!workerCode.includes('controlledTabs') && !workerCode.includes('ensureControlGroup'), 'controlledTabs and ensureControlGroup must be completely removed');
   assert.ok(workerCode.includes('requireAgentTab'), 'worker.js must enforce requireAgentTab');
   for (const nativeTabGroups of [false, true]) {

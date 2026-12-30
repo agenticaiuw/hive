@@ -9,7 +9,11 @@ const hivePageFns = vm.runInNewContext(`${hiveSrc}\n({ HIVE_FAVICON_HREF, badgeA
   URL, URLSearchParams, Response, AbortController, AbortSignal, setTimeout, clearTimeout, JSON, crypto, navigator: {},
   chrome: { storage: { local: { get: async () => ({}), set: async () => {} } } },
 });
-const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async function run(c, call)')[0];
+const stripEsm = (s) => s.replace(/^import\s[\s\S]*?from\s+['"][^'"]+['"];?$/gm, '').replace(/^import\s+['"][^'"]+['"];?$/gm, '').replace(/^export /gm, '');
+const workerSrc = ['upload_guard.js', 'agent_tabs.js', 'safari_isolation.js', 'agent_reaper.js', 'dom_actions.js', 'worker.js']
+  .map((f) => stripEsm(code(f)))
+  .join('\n')
+  .split('async function run(c, call)')[0];
 
 function makeHarness({ tabUrl = 'https://example.com/upload', domEl = null, byId = {} } = {}) {
   const executed = [], tabs = new Map([[77, { id: 77, url: tabUrl, status: 'complete', active: false }]]);
