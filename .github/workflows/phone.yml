@@ -66,7 +66,7 @@ jobs:
             fi
           fi
           files=$(git diff --name-only "$base" HEAD 2>/dev/null || true)
-          if printf '%s\n' "$files" | grep -qE '^(automation/browser/([^/]+\.(js|html|png)|manifest\.json)|cloud/p2p\.rs|automation/phone/ios/.+|automation/phone/provision\.rs|product-design/web/chat\.js|product-design/icon\.png)$'; then
+          if printf '%s\n' "$files" | grep -qE '^(automation/browser/([^/]+\.(js|html|png)|manifest\.json)|cloud/p2p\.rs|automation/phone/ios/.+|automation/phone/provision\.rs|product-design/icon\.png)$'; then
             echo "Phone files changed between $base and $sha; running phone build."
             printf 'run=true\nsha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
           else

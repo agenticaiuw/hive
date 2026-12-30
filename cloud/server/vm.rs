@@ -170,6 +170,31 @@ fn run_cargo(args: &[&str], repo: &Path) -> (bool, String) {
     }
 }
 
+fn run_npm(args: &[&str], repo: &Path) -> (bool, String) {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["npm.cmd", "npm"]
+    } else {
+        &["npm", "/opt/homebrew/bin/npm", "/usr/local/bin/npm", "/usr/bin/npm"]
+    };
+    let mut bin = "npm";
+    let mut extra_path: Option<String> = None;
+    for &cand in candidates {
+        let mut probe = Command::new(cand);
+        let p_env = Path::new(cand).parent().filter(|p| !p.as_os_str().is_empty()).map(|dir| {
+            let cur = std::env::var("PATH").unwrap_or_default();
+            if cur.is_empty() { dir.display().to_string() } else { format!("{}:{cur}", dir.display()) }
+        });
+        if let Some(ref p) = p_env { probe.env("PATH", p); }
+        if probe.arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+            bin = cand;
+            extra_path = p_env;
+            break;
+        }
+    }
+    let envs: Vec<(&str, &str)> = extra_path.as_deref().map(|p| vec![("PATH", p)]).unwrap_or_default();
+    run_cmd(bin, args, repo, &envs)
+}
+
 pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
     let previous = head_sha(repo);
     let mut note = String::new();
@@ -189,6 +214,19 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
     }
     let commit = head_sha(repo);
     let changes = recent_changes(repo, &previous, 8);
+    let app_dir = repo.join("product-design/app");
+    if app_dir.join("package.json").is_file() {
+        if !app_dir.join("node_modules").is_dir() {
+            let (ok, ci_out) = run_npm(&["--prefix", "product-design/app", "ci"], repo);
+            if !ok {
+                return Err(format!("Web app npm ci failed:\n{}", tail(&ci_out, 3000)));
+            }
+        }
+        let (ok, app_out) = run_npm(&["--prefix", "product-design/app", "run", "build"], repo);
+        if !ok {
+            return Err(format!("Web app build failed:\n{}", tail(&app_out, 3000)));
+        }
+    }
     let (mut ok, mut clip_out) = run_cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "dead_code"], repo);
     if !ok && clip_out.contains("is not installed for the toolchain") {
         let _ = run_cmd("rustup", &["component", "add", "clippy"], repo, &[]);

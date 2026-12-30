@@ -106,6 +106,9 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
     export CARGO_BUILD_JOBS="$_cpus"
   fi
 fi
+if [ -f product-design/app/package.json ]; then
+  npm --prefix product-design/app ci && npm --prefix product-design/app run build
+fi
 cargo build --release -p hive-server
 printf '#!/bin/sh\nexec sudo /opt/hive/target/release/hive-server cred "$@"\n' >/usr/local/bin/hive-cred && chmod 755 /usr/local/bin/hive-cred
 cat >/etc/systemd/system/hive-server.service <<'EOF'

@@ -46,8 +46,11 @@ run_cargo() {
   fi
 }
 
-echo "==> [1/8] Web inline script syntax check"
-node -e 'const html = require("fs").readFileSync("product-design/web/index.html", "utf8"), m = html.match(/<script>([\s\S]*?)<\/script>/); if (!m) throw new Error("missing inline script"); new Function(m[1]);'
+echo "==> [1/8] Shared Svelte 5 app check, tests & build"
+[ -d product-design/app/node_modules ] || npm --prefix product-design/app ci
+npm --prefix product-design/app run check
+npm --prefix product-design/app run test
+npm --prefix product-design/app run build
 
 echo "==> [2/8] Privacy, browser extension, headless browser, mockup & structural unit tests"
 node --test \
@@ -55,7 +58,6 @@ node --test \
   automation/browser/*.test.cjs \
   product-design/verify/*.test.mjs \
   .hive/*.test.mjs \
-  product-design/web/*.test.mjs \
   cloud/cf-releases/tests/*.test.mjs
 
 echo "==> [3/8] rules.json verifier (base=$BASE)"

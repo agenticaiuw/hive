@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# @synthesis: Retargeted web media preload/iframe guards from retired legacy product-design/web/ JS to shared Svelte 5 components in product-design/app/src/ while preserving standalone HTML and Mac Swift guards.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -28,8 +29,8 @@ grep -qF 'TaskDashboard.sharedMediaDataStore' automation/desktop/mac/FileViewer.
 grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/FileViewer.swift
 grep -qF 'urlWithoutKeyQuery(' automation/desktop/mac/FileViewer.swift
 grep -qF 'should_trade_key' cloud/server/api/mod.rs
-grep -qF 'preload="metadata"' product-design/web/calm-rail-v5-right-panel.js
-grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/web/panels.js
+grep -qF 'preload="metadata"' product-design/app/src/components/right-panel/FullFileDiffViewer.svelte
+grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/app/src/components/inspector/TaskDetailView.svelte
 grep -qF 'upgradeOutcomeMedia' product-design/web/mcp-tasks.html
 grep -qF 'primeMedia' product-design/web/hive-kit.html
 grep -qF 'deadMicWatchdogDecision(' automation/desktop/mac/VoiceEngine.swift

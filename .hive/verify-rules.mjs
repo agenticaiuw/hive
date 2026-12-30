@@ -96,7 +96,7 @@ function parseGitDiff(diffText) {
 }
 
 const STRICT_POLICY_GLOBS = ['**/prompts/**', 'rules.json', '.hive/**'];
-const CODE_POLICY_GLOBS = ['**/scheduler*.rs', '**/gates.rs', '**/tool_schema.rs', '**/rules_ops.rs', '**/compiler.rs', 'product-design/web/**', 'automation/desktop/mac/**'];
+const CODE_POLICY_GLOBS = ['**/scheduler*.rs', '**/gates.rs', '**/tool_schema.rs', '**/rules_ops.rs', '**/compiler.rs', 'product-design/web/**', 'product-design/app/src/**', 'automation/desktop/mac/**'];
 
 function isSubstantivePolicyLine(line) {
   const t = String(line || '').trim();
@@ -428,12 +428,12 @@ function checkEvalSuiteInvariants() {
 
 export function checkVisualClutterInvariants() {
   return [
-    [['product-design/web/calm-rail-v5-right-panel.js', 'product-design/web/calm-rail-v5.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
-    [['product-design/web/calm-rail-v5-right-panel.js', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-actions/, 'forbidden legacy Reply to subagent composer'],
-    [['product-design/web/calm-rail-v5-timeline.js', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
-    [['product-design/web/app.css', 'product-design/web/calm-rail-v5.css'], /\.(?:step-box|step-detail|v5-tl-step(?:-out)?|v5-tl-think-body|v5-thought-body)\b[^{]*\{[^}]*border(?:-left)?\s*:\s*(?!0(?:\b|;|px\b)|none\b)/i, 'forbidden border-left/border on expanded step or thought output CSS rule'],
+    [['product-design/app/src/components/shell/Sidebar.svelte', 'product-design/app/src/styles/app.css', 'automation/desktop/mac/CalmRailV5.swift'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
+    [['product-design/app/src/components/right-panel/RightPanel.svelte', 'automation/desktop/mac/CalmRailRightPanel.swift'], /Reply to subagent|v5-sub-actions/, 'forbidden legacy Reply to subagent composer'],
+    [['product-design/app/src/components/views/PromptTimeline.svelte', 'automation/desktop/mac/PromptTimelineView.swift'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
+    [['product-design/app/src/styles/app.css', 'product-design/app/src/components/views/PromptTimeline.svelte'], /\.(?:step-box|step-detail|step-out|tl-think-body|v5-tl-step(?:-out)?|v5-tl-think-body|v5-thought-body)\b[^{]*\{[^}]*border(?:-left)?\s*:\s*(?!0(?:\b|;|px\b)|none\b)/i, 'forbidden border-left/border on expanded step or thought output CSS rule'],
     [['automation/desktop/mac/Chat.swift', 'automation/desktop/mac/CalmRailRightPanel.swift', 'automation/desktop/mac/PromptTimelineView.swift', 'automation/desktop/mac/TaskOutcomes.swift'], /overlay\s*\(\s*alignment\s*:\s*\.leading\s*\)\s*\{\s*Rectangle\s*\(\s*\)/, 'forbidden vertical leading Rectangle border bar on Mac step/timeline output'],
-    [['product-design/web/calm-rail-v5-timeline.js'], /v5-tl-replies|v5-tl-reply\b/, 'forbidden Lead prose reply rendering in Prompt Timeline'],
+    [['product-design/app/src/components/views/PromptTimeline.svelte'], /v5-tl-replies|v5-tl-reply\b/, 'forbidden Lead prose reply rendering in Prompt Timeline'],
   ].flatMap(([rels, rx, msg]) => rels.filter(r => rx.test(readRel(r))).map(r => `[hive.visual-clutter] ${r}: ${msg}`));
 }
 
@@ -565,21 +565,21 @@ export function checkProductInvariants(readFn = readRel) {
   const mustNot = (rel, re, msg) => { if (re.test(String(readFn(rel) || ''))) errs.push(`[hive.product-invariants] ${rel}: ${msg}`); };
   // 1. Offline durable outbox (Mac + Web)
   must('automation/desktop/mac/DurableOutbox.swift', /class DurableOutboxStore[\s\S]*mac-outbox\.json[\s\S]*options:\s*\.atomic/, 'missing atomic DurableOutboxStore persistence');
-  must('product-design/web/calm-rail-v5-tabs.js', /export function createLocalOutbox\b/, 'missing Web createLocalOutbox');
-  must('product-design/web/index.html', /flushOutbox/, 'missing reconnect outbox flush');
+  must('product-design/app/src/lib/stores/hive.svelte.ts', /OUTBOX_KEY\s*=\s*'hive\.outbox\.v1'[\s\S]*async function flushOutbox\b/, 'missing Web durable outbox in hive.svelte.ts');
+  must('product-design/app/src/App.svelte', /flushOutbox\(\)/, 'missing reconnect outbox flush in App.svelte');
   // 2. Voice WAV preservation across crash/shutdown/chunking
   must('automation/desktop/mac/VoiceEngine.swift', /recoverPendingRecordingIfAny[\s\S]*recoveryMarkerURL[\s\S]*activeMarkerURL/, 'missing VoiceEngine WAV recovery/preservation markers');
   must('automation/desktop/mac/VoiceChunker.swift', /func planWavChunks\b[\s\S]*func extractSingleChunk\b/, 'missing VoiceChunker lossless WAV chunking');
   // 3. No "You" sender bubble labels in chat bubbles & no fabricated owner-prompt subject headers
   must('automation/desktop/mac/Chat.swift', /OwnerInlineMessageView/, 'missing OwnerInlineMessageView');
   mustNot('automation/desktop/mac/Chat.swift', /Text\("You"\)/, 'forbidden "You" sender label in owner chat bubble');
-  mustNot('product-design/web/chat.js', />You</, 'forbidden "You" sender label in Web chat bubble');
-  for (const rel of ['automation/desktop/mac/Chat.swift', 'automation/desktop/mac/PromptTimelineView.swift', 'product-design/web/chat.js', 'product-design/web/calm-rail-v5-timeline.js']) {
+  mustNot('product-design/app/src/components/views/PromptTimeline.svelte', />You</, 'forbidden "You" sender label in PromptTimeline');
+  for (const rel of ['automation/desktop/mac/Chat.swift', 'automation/desktop/mac/PromptTimelineView.swift', 'product-design/app/src/components/views/PromptTimeline.svelte']) {
     mustNot(rel, /\b(?:v5-tl-subject|OwnerSubjectHeader|promptSubjectHeader|fabricatedSubject)\b/, 'forbidden fabricated subject header above owner prompt');
   }
   // 4. Single sticky project nav tabs (Web + Mac)
-  must('product-design/web/calm-rail-v5.css', /\.v5-sub-bar\s*\{[^}]*position\s*:\s*sticky[^}]*top\s*:\s*0/, 'missing sticky .v5-sub-bar project header');
-  must('product-design/web/calm-rail-v5-right-panel.js', /namedSlug\s*\?\s*filterCtrl\b/, 'named projects must pin filter tabs directly in sticky header without redundant title bar');
+  must('product-design/app/src/styles/app.css', /\.topbar\s*\{[^}]*position\s*:\s*sticky[^}]*top\s*:\s*0/, 'missing sticky .topbar project header');
+  must('product-design/app/src/components/shell/TopBar.svelte', /role="tablist"[\s\S]*?\{#each TABS as t/, 'project view must pin filter tabs directly in sticky header');
   must('automation/desktop/mac/CalmRailSessionView.swift', /quietFilterTab\("Prompts"[\s\S]{0,2600}\.frame\(height:\s*48\)\s*Hair\(\)/, 'Mac project view must pin filter tabs in single top header bar');
   // 5. Dedicated Safari isolation + localhost/file-picker upload guard
   must('automation/browser/worker.js', /shouldUseDedicatedAgentWindow[\s\S]*createDedicatedSafariTab[\s\S]*hiveAgentWindowId/, 'missing dedicated Safari isolation');

@@ -642,7 +642,7 @@ xcrun stapler validate out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Server.dmg
 rm -rf out/app.zip out/server.zip out/notary-*.log out/s out/dmg out/sdmg
-cp product-design/web/chat.js product-design/inter.woff2 automation/browser/
+cp product-design/inter.woff2 automation/browser/
 (cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md')
 "#,
             td = target_dir,
@@ -658,7 +658,6 @@ cp product-design/web/chat.js product-design/inter.woff2 automation/browser/
             f.starts_with("automation/phone/ios/")
                 || f == "automation/phone/provision.rs"
                 || f.starts_with("automation/browser/")
-                || f == "product-design/web/chat.js"
                 || f == "product-design/icon.png"
         });
 

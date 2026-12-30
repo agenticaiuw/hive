@@ -20,13 +20,21 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! files=$(git diff --name-only "$base" HEAD 2>/dev/null); then rust=true; mac=true; windows=true
           elif [ -n "$files" ]; then
             printf '%s\n' "$files" | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|scripts/verify-ci\.sh|\.github/workflows/check\.yml)' && rust=true || true
-            printf '%s\n' "$files" | grep -vE '^automation/desktop/windows/' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/tokens\.json|automation/desktop/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|\.github/workflows/check\.yml)' && mac=true || true
-            printf '%s\n' "$files" | grep -vE '^(automation/desktop/(mac/|mac.*\.rs$|chat\.test\.sh$|chat_static\.test\.sh$|mac_fast_update\.test\.sh$)|cloud/server/ServerApp\.swift)' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/tokens\.json|automation/desktop/|\.github/workflows/check\.yml)' && windows=true || true
+            printf '%s\n' "$files" | grep -vE '^automation/desktop/windows/' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/(tokens\.json|app/)|automation/desktop/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|\.github/workflows/check\.yml)' && mac=true || true
+            printf '%s\n' "$files" | grep -vE '^(automation/desktop/(mac/|mac.*\.rs$|chat\.test\.sh$|chat_static\.test\.sh$|mac_fast_update\.test\.sh$)|cloud/server/ServerApp\.swift)' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/(tokens\.json|app/)|automation/desktop/|\.github/workflows/check\.yml)' && windows=true || true
           fi
           printf 'base=%s\nrust=%s\nmac=%s\nwindows=%s\n' "$base" "$rust" "$mac" "$windows" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: product-design/app/package-lock.json
       - run: |
-          node -e 'const html = require("fs").readFileSync("product-design/web/index.html", "utf8"), m = html.match(/<script>([\s\S]*?)<\/script>/); if (!m) throw new Error("missing inline script"); new Function(m[1]);'
-          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs .hive/*.test.mjs product-design/web/*.test.mjs
+          npm --prefix product-design/app ci
+          npm --prefix product-design/app run check
+          npm --prefix product-design/app run test
+          npm --prefix product-design/app run build
+          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs .hive/*.test.mjs
           node .hive/verify-rules.mjs --ci --base "${{ steps.s.outputs.base }}"
           node .hive/verify-rules.mjs --check-core-gates
           node .hive/verify-rules.mjs --check-core-purity
@@ -43,6 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: product-design/app/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -52,6 +65,7 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-linux-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-linux-
+      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
       - run: |
           cargo clippy -p hive-protocol -p hive-server -p hive-phone -p hive-phone-launcher --all-targets -- -D dead_code
           cargo test -p hive-protocol -p hive-server -p hive-phone -p hive-phone-launcher
@@ -66,6 +80,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: product-design/app/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -75,6 +94,7 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-mac-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-mac-
+      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
       - run: cargo clippy --workspace --all-targets -- -D dead_code && cargo test --workspace && cargo test --manifest-path automation/phone/ios/Cargo.toml
       - run: bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
       - run: cargo build -p hive -p hive-server && automation/desktop/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server && test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive && rm -rf target/Hive-ci.app
@@ -87,6 +107,11 @@ jobs:
         with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
       - uses: actions/setup-dotnet@v6
         with: { dotnet-version: '10.0.x' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: product-design/app/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -96,6 +121,7 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-windows-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-windows-
+      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
       - run: cargo build -p hive
       - run: cargo test -p hive -p hive-protocol -p hive-server
       - run: dotnet build automation/desktop/windows/HiveIDE.csproj -c Release
