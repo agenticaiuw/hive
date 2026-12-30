@@ -104,7 +104,7 @@
   async function loadSubLog(tid: number, subId: string, reset: boolean): Promise<void> {
     if (!tid && !subId) return;
     try {
-      let r: { log?: HiveLogItem[]; cursor?: number; subagent?: Partial<HiveSubagent> | null; task_id?: number } | null = null;
+      let r: { log?: typeof subLog; cursor?: number; subagent?: Partial<HiveSubagent> | null; task_id?: number } | null = null;
       if (tid > 0) {
         try { r = await fetchSubagentHistory(tid, subId, reset ? 0 : subCursor); } catch {}
         if (reset && (!r || !Array.isArray(r.log) || r.log.length === 0) && subId) {

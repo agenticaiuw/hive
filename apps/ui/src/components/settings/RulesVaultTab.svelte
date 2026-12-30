@@ -1,18 +1,26 @@
 <script lang="ts">
   import { confirmRuleProposal, deleteRule, dismissRuleProposal, dryRunRuleProposal, fetchActiveRules, fetchProposedRules, fetchRuleTriage, resolveTriageCluster, updateRule } from '../../lib/api/client.js';
-  import { addVaultEntry, deleteVaultEntry, fetchVaultEntries, type VaultEntry } from '../../lib/api/settings-api.js';
+  import { addVaultEntry, deleteVaultEntry, fetchVaultEntries, scrollSettingsFocus, type VaultEntry } from '../../lib/api/settings-api.js';
+  import { hiveNative } from '../../lib/bridge.js';
   import type { ActiveRuleItem, ProposedRule, TriageCluster } from '../../lib/types/hive.js';
+  import ChevronIcon from '../shared/ChevronIcon.svelte';
   let { focus = '', showProposalsFirst = false }: { focus?: string; showProposalsFirst?: boolean } = $props();
   let rules = $state<ActiveRuleItem[]>([]), proposals = $state<ProposedRule[]>([]), clusters = $state<TriageCluster[]>([]), dryRuns = $state<Record<number, string>>({});
   let editingId = $state<number | null>(null), editText = $state(''), editScope = $state(''), saving = $state(false), editErr = $state(''), autoFocusedKey = $state('');
-  let vault = $state<VaultEntry[]>([]), vaultQuery = $state(''), addingLogin = $state(false), site = $state(''), username = $state(''), password = $state('');
+  let vault = $state<VaultEntry[]>([]), vaultLoaded = $state(false), vaultQuery = $state(''), addingLogin = $state(false), site = $state(''), username = $state(''), password = $state('');
+  let expandedVault = $state(''), copiedUser = $state(''), autoVaultKey = $state('');
+  const normDomain = (r: string): string => String(r || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '').replace(/\/+$/, '');
+  const vKey = (v: VaultEntry, i: number): string => `${v.id ?? ''}:${v.site}:${v.username ?? ''}:${i}`;
+  const matchesVault = (v: VaultEntry, d: string): boolean => Boolean(d) && [v.site, v.url, v.label].filter(Boolean).map((x) => normDomain(String(x))).some((h) => h && (h === d || h.includes(d) || d.endsWith(`.${h}`)));
   const focusedRuleId = $derived.by(() => { const m = String(focus || '').trim().match(/^(?:ru?|rule):(\d+)$/i); return m ? Number(m[1]) : 0; });
-  const filteredVault = $derived.by(() => { const q = vaultQuery.trim().toLowerCase(); return q ? vault.filter((v) => `${v.site} ${v.username || ''} ${v.label || ''}`.toLowerCase().includes(q)) : vault; });
+  const focusedVaultDomain = $derived.by(() => { const m = String(focus || '').trim().match(/^(?:vault|v):(.+)$/i); return m?.[1] ? normDomain(m[1]) : ''; });
+  const filteredVault = $derived.by(() => { const q = vaultQuery.trim().toLowerCase(); return q ? vault.filter((v) => `${v.site} ${v.url || ''} ${v.username || ''} ${v.label || ''}`.toLowerCase().includes(q)) : vault; });
+  const vaultRows = $derived(filteredVault.map((v, i) => { const k = vKey(v, i); return { v, k, hit: matchesVault(v, focusedVaultDomain), open: expandedVault === k }; }));
   $effect(() => {
     void fetchActiveRules().then((r) => { rules = Array.isArray(r) ? r : []; }).catch(() => {});
     void fetchProposedRules().then((p) => { proposals = Array.isArray(p) ? p : []; }).catch(() => {});
     void fetchRuleTriage().then((t) => { clusters = Array.isArray(t?.clusters) ? t.clusters : []; }).catch(() => {});
-    void fetchVaultEntries().then((v) => { vault = Array.isArray(v) ? v : []; }).catch(() => {});
+    void fetchVaultEntries().then((v) => { vault = Array.isArray(v) ? v : []; }).catch(() => {}).finally(() => { vaultLoaded = true; });
   });
   const startEdit = (r: ActiveRuleItem): void => { editingId = r.id; editText = r.text; editScope = r.scope || ''; editErr = ''; };
   const cancelEdit = (): void => { editingId = null; editErr = ''; };
@@ -22,7 +30,14 @@
     try { await updateRule(id, { text, scope }); rules = rules.map((r) => (r.id === id ? { ...r, text, scope } : r)); editingId = null; }
     catch (e) { editErr = e instanceof Error ? e.message : 'Could not save rule.'; } finally { saving = false; }
   };
-  $effect(() => { if (!focusedRuleId || autoFocusedKey === focus) return; const hit = rules.find((r) => r.id === focusedRuleId); if (hit) { autoFocusedKey = focus; startEdit(hit); } });
+  $effect(() => { if (!focusedRuleId || autoFocusedKey === focus) return; const hit = rules.find((r) => r.id === focusedRuleId); if (hit) { autoFocusedKey = focus; startEdit(hit); scrollSettingsFocus('data-active-rule', String(hit.id)); } });
+  $effect(() => {
+    if (!focusedVaultDomain || !vaultLoaded || autoVaultKey === focus) return;
+    autoVaultKey = focus;
+    const hitIdx = vault.findIndex((v) => matchesVault(v, focusedVaultDomain));
+    if (hitIdx >= 0) { vaultQuery = ''; addingLogin = false; expandedVault = vKey(vault[hitIdx]!, hitIdx); scrollSettingsFocus('data-vault-row', vault[hitIdx]!.site); }
+    else { site = focusedVaultDomain; username = ''; password = ''; addingLogin = true; scrollSettingsFocus('data-vault-form', '1'); }
+  });
   const dryRun = async (id: number): Promise<void> => { try { const r = await dryRunRuleProposal(id); dryRuns = { ...dryRuns, [id]: r.summary || (r.clean ? 'No conflicts found.' : `${r.false_positive_count ?? 0} matches`) }; } catch {} };
   const confirmProp = async (id: number): Promise<void> => { await confirmRuleProposal(id); proposals = proposals.filter((p) => p.id !== id); };
   const dismissProp = async (id: number): Promise<void> => { await dismissRuleProposal(id); proposals = proposals.filter((p) => p.id !== id); };
@@ -30,6 +45,8 @@
   const removeRule = async (id: number): Promise<void> => { await deleteRule(id); if (editingId === id) editingId = null; rules = rules.filter((r) => r.id !== id); };
   const saveLogin = async (): Promise<void> => { if (!site.trim() || !password) return; await addVaultEntry({ site: site.trim(), username: username.trim(), password }); site = ''; username = ''; password = ''; addingLogin = false; vault = await fetchVaultEntries().catch(() => vault); };
   const removeLogin = async (v: VaultEntry): Promise<void> => { await deleteVaultEntry(v); vault = vault.filter((x) => !(x.site === v.site && (x.username || '') === (v.username || '') && x.id === v.id)); };
+  const prefillUpdate = (v: VaultEntry): void => { site = v.site || normDomain(v.url || ''); username = v.username || ''; password = ''; addingLogin = true; scrollSettingsFocus('data-vault-form', '1'); };
+  const copyUser = (u: string): void => { if (!u) return; void hiveNative.clipboard.writeText(u); copiedUser = u; setTimeout(() => { if (copiedUser === u) copiedUser = ''; }, 1400); };
 </script>
 {#if showProposalsFirst || proposals.length > 0 || clusters.length > 0}
   <section data-proposals-section="1"><h2 class="sec-h gap-h">Proposed Rules &amp; Triage</h2><div class="flat-list">
@@ -51,10 +68,17 @@
   <div class="flat-list">
     {#if addingLogin}<div class="flat-row stack" data-vault-form="1"><div class="seg"><input type="text" class="in-field" placeholder="Website (e.g. example.com)" data-vault-site="1" bind:value={site} /><input type="text" class="in-field" placeholder="Username or email" data-vault-user="1" bind:value={username} /></div><div class="seg"><input type="password" class="in-field" placeholder="Password" data-vault-pass="1" bind:value={password} /><button type="button" class="btn primary" data-vault-save="1" disabled={!site.trim() || !password} onclick={() => void saveLogin()}>Save login</button></div></div>{/if}
     {#if vault.length > 0}<div class="flat-row"><input type="search" class="in-field" placeholder="Filter saved logins..." aria-label="Filter saved logins" bind:value={vaultQuery} /></div>{/if}
-    {#each filteredVault as v, i (`${v.id ?? ''}:${v.site}:${v.username ?? ''}:${i}`)}<div class="flat-row" data-vault-row={v.site}><span class="row-title">{v.site || v.label}</span><span class="row-end"><span class="muted">{v.username || v.last4 || ''}</span><button type="button" class="btn ghost" data-vault-delete={v.site} onclick={() => void removeLogin(v)}>Remove login</button></span></div>{:else}<div class="muted pad">No saved logins yet.</div>{/each}
+    {#each vaultRows as { v, k, hit, open } (k)}
+      <div class={['flat-row', 'stack', hit && 'is-hit']} data-vault-row={v.site}>
+        <div class="bar-row"><button type="button" class="v-tog" aria-expanded={open} data-vault-toggle={v.site} onclick={() => { expandedVault = open ? '' : k; }}><ChevronIcon size={12} rotated={open} /><span class="row-title">{v.site || v.label}</span></button><span class="row-end"><span class="muted">{v.username || v.last4 || ''}</span><button type="button" class="btn ghost" data-vault-delete={v.site} onclick={() => void removeLogin(v)}>Remove login</button></span></div>
+        {#if open}<div class="seg v-acts" data-vault-actions={v.site}>{#if v.url && v.url !== v.site}<span class="muted trunc">{v.url}</span>{/if}{#if v.username}<button type="button" class="btn" data-vault-copy-user={v.site} onclick={() => copyUser(v.username!)}>{copiedUser === v.username ? 'Copied username' : 'Copy username'}</button>{/if}<button type="button" class="btn" data-vault-update={v.site} onclick={() => prefillUpdate(v)}>Update password</button></div>{/if}
+      </div>
+    {:else}<div class="muted pad">No saved logins yet.</div>{/each}
   </div>
 </section>
 <style>
   .stack{flex-direction:column;align-items:stretch;gap:8px} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
   .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .gap-h{margin-bottom:8px} .err-msg{font-size:var(--t-meta);color:var(--alert)} .pad{padding:8px 4px}
+  .v-tog{display:inline-flex;align-items:center;gap:6px;min-width:0;text-align:left} .v-acts{padding-left:18px}
+  .is-hit{background:var(--accent-bg);border-radius:var(--r-control);padding-left:8px;padding-right:8px;outline:1px solid var(--accent)}
 </style>
