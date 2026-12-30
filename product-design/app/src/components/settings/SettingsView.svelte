@@ -1,14 +1,16 @@
 <script lang="ts">
   import { confirmRuleProposal, deleteRule, dismissRuleProposal, dryRunRuleProposal, fetchActiveRules, fetchAutonomy, fetchProposedRules, fetchRuleTriage, resolveTriageCluster, setAutonomyMode, updateRule } from '../../lib/api/client.js';
   import type { ActiveRuleItem, ProposedRule, SettingsTab, TriageCluster } from '../../lib/types/hive.js';
+  const AUTONOMY_MODES = [{ value: 'standard', label: 'Standard' }, { value: 'high', label: 'High' }, { value: 'autopilot', label: 'Autopilot' }] as const;
+  const normMode = (raw?: string): string => { const l = String(raw || '').toLowerCase(); return l === 'high' ? 'high' : (l === 'autopilot' || l === 'full' || l === 'autonomous' ? 'autopilot' : 'standard'); };
   let { tab, focus = '', devMode, ontab, ondevmode }: { tab: SettingsTab; focus?: string; devMode: boolean; ontab: (t: SettingsTab) => void; ondevmode: (n: boolean) => void } = $props();
-  let autonomy = $state('balanced'), proposals = $state<ProposedRule[]>([]), clusters = $state<TriageCluster[]>([]), rules = $state<ActiveRuleItem[]>([]), dryRuns = $state<Record<number, string>>({});
+  let autonomy = $state('standard'), proposals = $state<ProposedRule[]>([]), clusters = $state<TriageCluster[]>([]), rules = $state<ActiveRuleItem[]>([]), dryRuns = $state<Record<number, string>>({});
   let editingId = $state<number | null>(null), editText = $state(''), editScope = $state(''), saving = $state(false), editErr = $state(''), autoFocusedKey = $state('');
   const focusedRuleId = $derived.by(() => { const m = String(focus || '').trim().match(/^(?:ru?|rule):(\d+)$/i); return m ? Number(m[1]) : 0; });
   $effect(() => {
     (async () => {
       try {
-        if (tab === 'general') autonomy = (await fetchAutonomy()).autonomy_mode || 'balanced';
+        if (tab === 'general') autonomy = normMode((await fetchAutonomy()).autonomy_mode);
         else if (tab === 'proposals') { const [p, tr] = await Promise.all([fetchProposedRules(), fetchRuleTriage()]); proposals = p; clusters = tr.clusters ?? []; }
         else rules = await fetchActiveRules();
       } catch {}
@@ -45,7 +47,7 @@
   {#if tab === 'general'}
     <section class="flat-list">
       <div class="flat-row"><span>Developer Mode</span><button type="button" class={['btn', devMode && 'primary']} data-dev-mode-toggle="1" aria-pressed={devMode} onclick={() => ondevmode(!devMode)}>{devMode ? 'Enabled' : 'Disabled'}</button></div>
-      <div class="flat-row"><span>Autonomy Mode</span><div style="display:flex;gap:6px">{#each ['ask', 'balanced', 'autonomous'] as m (m)}<button type="button" class={['btn', autonomy === m && 'primary']} onclick={() => setMode(m)}>{m}</button>{/each}</div></div>
+      <div class="flat-row"><span>Autonomy Mode</span><div style="display:flex;gap:6px">{#each AUTONOMY_MODES as m (m.value)}<button type="button" class={['btn', autonomy === m.value && 'primary']} data-autonomy-mode={m.value} onclick={() => setMode(m.value)}>{m.label}</button>{/each}</div></div>
     </section>
   {:else if tab === 'proposals'}
     <section><h2 class="sec-h" style="margin-bottom:8px">Proposed Rules</h2><div class="flat-list">
