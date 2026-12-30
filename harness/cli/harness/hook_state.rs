@@ -13,11 +13,10 @@ mod transcript;
 
 pub use attachments::{
     browser_autonomy_hint, inbox_poll_ack, inbox_poll_check_ttl, inbox_poll_defer,
-    inbox_poll_due_ttl, intercept_remote_file_read, materialize_remote_attachments,
-    sync_prompt_attachments,
+    intercept_remote_file_read, materialize_remote_attachments, sync_prompt_attachments,
 };
 #[cfg(test)]
-pub use attachments::cache_antigravity_desktop_title;
+pub use attachments::{cache_antigravity_desktop_title, inbox_poll_due_ttl};
 pub use git_state::{
     advance_base_head_if_clean, check_growth, is_session_created, record_created, record_touched,
     session_base_head, touched_files, touched_files_for_task,

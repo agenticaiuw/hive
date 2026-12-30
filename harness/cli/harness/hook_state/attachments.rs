@@ -96,6 +96,7 @@ pub fn browser_autonomy_hint(prompt: &str) -> Option<&'static str> {
     )
 }
 
+#[cfg(test)]
 pub fn inbox_poll_due_ttl(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, dirty_path: &Path, session: &str, ttl_secs: u64) -> bool {
     let sid = session.trim();
     if sid.is_empty() { return false; }
