@@ -2,7 +2,7 @@
   import { fetchOlderDoneTasks, resumeTask } from '../../lib/api/task-api.js';
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
   import type { HiveTask, ProjectTab, TaskContextMenuState, TimelinePrompt } from '../../lib/types/hive.js';
-  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread } from '../../lib/utils/format.js';
+  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, taskDisplayTime } from '../../lib/utils/format.js';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
   import PromptTimeline from './PromptTimeline.svelte';
 
@@ -24,7 +24,7 @@
   $effect(() => { const curTab = tab, slug = projectSlug; if (curTab !== 'prompts' && slug !== undefined && viewEl) { const host = (viewEl.closest('.workspace-scroll') as HTMLElement | null) ?? viewEl.parentElement; if (host && host !== document.body && host !== document.documentElement) host.scrollTop = 0; } });
 
   const mergedTasks = $derived.by<ThreadTask[]>(() => { if (!olderDone.length) return tasks as ThreadTask[]; const seen = new Set(tasks.map((t) => t.id)); return [...tasks, ...olderDone.filter((t) => !seen.has(t.id))] as ThreadTask[]; });
-  const doneTasks = $derived(mergedTasks.filter(isTaskDone).sort((a, b) => Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0)));
+  const doneTasks = $derived(mergedTasks.filter(isTaskDone).sort((a, b) => taskDisplayTime(b) - taskDisplayTime(a)));
   const toRow = (t: ThreadTask): RowItem => { const done = isTaskDone(t), unread = done && isTaskUnread(t); return { t, done, unread, elapsed: formatWallClockElapsed(t, now), parked: tab === 'not_started' && t.status === 'idle' && !resumed[t.id] }; };
   const threadGroups = $derived.by(() => {
     const raw: ThreadTask[] = tab === 'not_started' ? mergedTasks.filter((t) => isTaskNotStarted(t) || t.status === 'needs') : tab === 'in_progress' ? mergedTasks.filter(isTaskInProgress) : tab === 'done' ? doneTasks : [];
@@ -71,7 +71,7 @@
   <div class="pv-row-wrap">
     <button type="button" class={['flat-row pv-row-hit', r.done && !r.unread && 'is-read']} data-task-row={r.t.id} data-task-unread={r.unread ? '1' : '0'} onclick={() => onopentask(r.t.id)} oncontextmenu={(e) => openCtx(e, r.t)}>
       <span class="row-title">{cleanLabel(r.t.title)}</span>
-      <span class="row-end">{#if r.t.status === 'needs'}<span class="pill alert">Needs input</span>{:else if r.t.status === 'working'}<span class="pill accent tabular" data-wall-clock="1">{r.elapsed || 'Working'}</span>{:else if r.parked}<span class="pill" data-parked-label={r.t.id}>Parked</span>{:else if r.unread}<span class="dot" aria-label="Unread"></span>{/if}{#if r.done}<span class="tabular">{formatRelativeTime(r.t.updated ?? r.t.completed_at ?? r.t.at, now)}</span>{:else if r.t.status !== 'working' && r.elapsed}<span class="tabular">{r.elapsed}</span>{/if}</span>
+      <span class="row-end">{#if r.t.status === 'needs'}<span class="pill alert">Needs input</span>{:else if r.t.status === 'working'}<span class="pill accent tabular" data-wall-clock="1">{r.elapsed || 'Working'}</span>{:else if r.parked}<span class="pill" data-parked-label={r.t.id}>Parked</span>{:else if r.unread}<span class="dot" aria-label="Unread"></span>{/if}{#if r.done}<span class="tabular">{formatRelativeTime(taskDisplayTime(r.t), now)}</span>{:else if r.t.status !== 'working' && r.elapsed}<span class="tabular">{r.elapsed}</span>{/if}</span>
     </button>
     {#if r.parked}<button type="button" class="btn pv-act" data-resume-task={r.t.id} disabled={Boolean(resuming[r.t.id])} onclick={() => void handleResume(r.t.id)}>{resuming[r.t.id] ? 'Resuming…' : 'Resume'}</button>{/if}
     {#if childCount > 0}<button type="button" class="btn ghost pv-act tabular" data-thread-toggle={rootKey} aria-expanded={expanded} aria-label="Toggle follow-up thread" onclick={() => { threadToggles = { ...threadToggles, [rootKey]: !expanded }; }}><span>{childCount}</span><ChevronIcon rotated={expanded} size={12} /></button>{/if}

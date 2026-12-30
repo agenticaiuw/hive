@@ -4,7 +4,7 @@
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
   import type { HiveTask, TaskOutcome } from '../../lib/types/hive.js';
   import { parseDiffFileSummaries, type DiffFileSummary } from '../../lib/utils/diff.js';
-  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, linkifyPlainText, parseOutcomeDeliverable, renderRichMarkdown } from '../../lib/utils/format.js';
+  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, linkifyPlainText, parseOutcomeDeliverable, renderRichMarkdown, taskDisplayTime } from '../../lib/utils/format.js';
   import { extractClickedHiveHref, parseHiveLink } from '../../lib/utils/hive-links.js';
   import { normalizeActivitySteps } from '../../lib/utils/steps.js';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
@@ -33,7 +33,18 @@
   const history = $derived<ExtendedOutcomeRevision[]>((outcome?.outcome_history ?? []) as ExtendedOutcomeRevision[]);
   const latestRev = $derived(history.length ? history[history.length - 1] ?? null : null);
   const viewingRev = $derived(pinnedRev != null ? (history.find((r) => r.rev === pinnedRev) ?? null) : null);
-  const earlierRevs = $derived(history.filter((r) => !latestRev || r.rev < latestRev.rev));
+  const normRev = (v?: string): string => String(v ?? '').replace(/\s+/g, ' ').trim();
+  const earlierRevs = $derived.by(() => {
+    const curO = normRev(outcome?.outcome || task.outcome), curH = normRev(outcome?.outcome_html);
+    const seen = new Set<string>([`${curO}\0${curH}`]);
+    return history.filter((r) => {
+      if (r.is_current || (latestRev && r.rev >= latestRev.rev && (!curO || normRev(r.outcome) === curO))) return false;
+      const k = `${normRev(r.outcome)}\0${normRev(r.outcome_html)}`;
+      if (!k.replace('\0', '') || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  });
   const effStatus = $derived(markedDone ? 'done' : (outcome?.status ?? task.status));
   const shownOutcome = $derived(viewingRev ? viewingRev.outcome : (outcome?.outcome || task.outcome || ''));
   const shownHtml = $derived(viewingRev ? (viewingRev.outcome_html ?? '') : (outcome?.outcome_html ?? ''));
@@ -45,6 +56,7 @@
     for (const f of outcome?.files ?? []) if (f?.path && !byPath.has(f.path)) byPath.set(f.path, { path: f.path, added: Number(f.added ?? 0), removed: Number(f.removed ?? 0), diff: f.diff ?? '' });
     return [...byPath.values()];
   });
+  const codeTotals = $derived.by(() => codeFiles.reduce((acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }), { added: 0, removed: 0 }));
   const influences = $derived(outcome?.influences ?? outcome?.recalled ?? []), steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, outcome?.steps));
   const origQuote = $derived((outcome?.quote || task.quote || '').trim()), taskProgress = $derived((outcome?.progress || task.progress || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
   const hasOutcomeBody = $derived(Boolean(shownHtml || deliverable.summaryHtml || deliverable.visuals.length > 0));
@@ -62,6 +74,7 @@
     return outcome?.clarify ?? task.clarify ?? outcome?.follow_up ?? task.follow_up ?? null;
   });
   const elapsed = $derived(formatWallClockElapsed({ status: effStatus, started_at: outcome?.started_at ?? task.started_at, completed_at: outcome?.completed_at ?? task.completed_at, at: outcome?.at ?? task.at, updated: outcome?.updated ?? task.updated }, now));
+  const displayAt = $derived(taskDisplayTime({ status: effStatus, completed_at: outcome?.completed_at ?? task.completed_at, outcome_at: (outcome as { outcome_at?: number } | null)?.outcome_at ?? (task as { outcome_at?: number }).outcome_at, updated: outcome?.updated ?? task.updated, at: outcome?.at ?? task.at }));
   const stPill = $derived.by(() => effStatus === 'working' ? { label: 'Working', cls: 'accent' } : effStatus === 'needs' ? { label: (outcome?.needs_is_error ?? task.needs_is_error) ? 'Error' : 'Waiting on you', cls: 'alert' } : effStatus === 'idle' ? { label: 'Parked', cls: '' } : null);
 
   const emitTts = (on: boolean): void => { window.__hiveNativeEvent?.('tts:state', { speaking: on, label: task.title, localInstalled: false, installing: false }); };
@@ -162,7 +175,7 @@
       <div class="td-acts">
         {#if stPill}<span class={['td-status', stPill.cls]} data-task-status="1">{stPill.label}</span>{/if}
         {#if elapsed}<span class="muted tabular" data-wall-clock="1">{elapsed}</span>{/if}
-        {#if outcome?.updated || task.updated}<span class="faint tabular">{formatRelativeTime(outcome?.updated ?? task.updated, now)}</span>{/if}
+        {#if displayAt > 0}<span class="faint tabular" data-task-time="1">{formatRelativeTime(displayAt, now)}</span>{/if}
         {#if viewingRev}<button type="button" class="btn ghost td-act" data-return-latest="1" onclick={() => { pinnedRev = null; }}>Viewing v{viewingRev.rev} — Show latest</button>{/if}
         {#if influences.length > 0}<button type="button" class="pill accent" data-influence-chip="1" aria-expanded={showInf} onclick={() => { showInf = !showInf; }}>Adjusted by {influences.length} {influences.length === 1 ? 'rule & memory' : 'rules & memories'}</button>{/if}
       </div>
@@ -193,7 +206,7 @@
   {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} {onsubmitted} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
   {#if codeFiles.length > 0}
     <section class="drawer" data-code-changes="1">
-      <button type="button" class="drawer-toggle" data-code-changes-toggle="1" aria-expanded={showFiles} onclick={() => { showFiles = !showFiles; }}><span>Code Changes</span><span class="faint tabular">{codeFiles.length}</span><ChevronIcon rotated={showFiles} /></button>
+      <button type="button" class="drawer-toggle td-changes-toggle" data-code-changes-toggle="1" aria-expanded={showFiles} onclick={() => { showFiles = !showFiles; }}><span class="td-changes-l"><span>Code Changes</span><span class="faint tabular">{codeFiles.length}</span><ChevronIcon rotated={showFiles} /></span>{#if codeTotals.added > 0 || codeTotals.removed > 0}<span class="row-end tabular" data-code-changes-totals="1"><span class="diff-add">+{codeTotals.added}</span><span class="diff-del">-{codeTotals.removed}</span></span>{/if}</button>
       <div class="coll-body" data-code-changes-body="1" hidden={!showFiles}><div class="flat-list" data-edited-files="1">{#each codeFiles as f (f.path)}<button type="button" class="flat-row" data-open-edited-file={f.path} onclick={() => onopenfile({ path: f.path, taskId: task.id, diff: f.diff })}><span class="step-main"><FileTypeIcon path={f.path} /><code class="step-path">{f.path}</code></span><span class="row-end tabular"><span class="diff-add">+{f.added}</span><span class="diff-del">-{f.removed}</span></span></button>{/each}</div></div>
     </section>
   {/if}
@@ -237,6 +250,7 @@
   .td-banner { padding: 8px 12px; border-radius: var(--r-control); background: var(--accent-bg); color: var(--link); font-size: var(--t-meta); }
   .outcome-frame { width: 100%; min-height: 360px; border: 0; border-radius: 8px; background: var(--bg); display: block; } .coll-body[hidden] { display: none; }
   .td-rev { flex-direction: column; align-items: stretch; gap: 6px; } .accent-on { background: var(--accent-bg); color: var(--link); border-color: var(--accent); }
+  .td-changes-toggle { width: 100%; justify-content: space-between; } .td-changes-l { display: inline-flex; align-items: center; gap: 6px; }
   .td-orig { padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); white-space: pre-wrap; font-size: var(--t-meta); }
   .rich-md :global(.hive-link), .td-progress :global(.hive-link), .td-inline-quote :global(.hive-link), .td-orig :global(.hive-link) { color: var(--link); text-decoration: none; }
   .rich-md :global(.hive-link:hover), .td-progress :global(.hive-link:hover), .td-inline-quote :global(.hive-link:hover), .td-orig :global(.hive-link:hover) { text-decoration: underline; }

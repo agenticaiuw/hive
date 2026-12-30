@@ -245,8 +245,9 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(onquote).toHaveBeenCalledWith(expect.objectContaining({ kind: 'text', text: 'Applied R42', taskId: 70 }));
     expect(host.querySelector('[data-selection-quote-pill="1"]')).toBeNull();
 
-    // Collapsible sections (collapsed by default -> expand cleanly)
+    // Collapsible sections (collapsed by default -> expand cleanly; aggregate +added -removed visible BEFORE expanding)
     expect(host.querySelector<HTMLElement>('[data-code-changes-body="1"]')!.hidden).toBe(true);
+    expect(host.querySelector('[data-code-changes-totals="1"]')?.textContent).toBe('+12-3');
     host.querySelector<HTMLButtonElement>('[data-code-changes-toggle="1"]')!.click(); flushSync();
     expect(host.querySelector<HTMLElement>('[data-code-changes-body="1"]')!.hidden).toBe(false);
     host.querySelector<HTMLButtonElement>('[data-open-edited-file="src/foo.ts"]')!.click();
@@ -255,6 +256,29 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(host.querySelector('[data-earlier-rev="1"]')).toBeNull();
     host.querySelector<HTMLButtonElement>('[data-earlier-updates-toggle="1"]')!.click(); flushSync();
     expect(host.querySelector('[data-earlier-rev="1"]')?.textContent).toContain('Draft v1');
+    // Duplicate revision matching current outcome is never shown in Earlier updates, and done tasks use completed_at over bumped updated
+    unmount(view);
+    const dedupView = mount(TaskDetailView, {
+      target: host,
+      props: {
+        ...props,
+        task: { id: 72, title: 'Restored report', status: 'done', completed_at: now - 37 * 60_000, updated: now },
+        outcome: {
+          id: 72, title: 'Restored report', status: 'done', completed_at: now - 37 * 60_000, updated: now, outcome: 'Empirical report body',
+          outcome_history: [
+            { id: 10, rev: 1, at: now - 37 * 60_000, status: 'needs', outcome: 'Empirical report body' },
+            { id: 11, rev: 2, at: now - 31 * 60_000, status: 'dropped', outcome: 'Superseded note' },
+          ],
+        },
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-task-time="1"]')?.textContent).toBe('37m ago');
+    host.querySelector<HTMLButtonElement>('[data-earlier-updates-toggle="1"]')!.click(); flushSync();
+    expect(host.querySelector('[data-earlier-rev="1"]')).toBeNull();
+    expect(host.querySelector('[data-earlier-rev="2"]')?.textContent).toContain('Superseded note');
+    unmount(dedupView);
+    const view2 = mount(TaskDetailView, { target: host, props }); flushSync();
 
     expect(host.querySelector('[data-original-instruction-body="1"]')).toBeNull();
     host.querySelector<HTMLButtonElement>('[data-original-instruction-toggle="1"]')!.click(); flushSync();
@@ -267,7 +291,7 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     host.querySelector<HTMLButtonElement>('[data-prereqs-toggle="1"]')!.click(); flushSync();
     host.querySelector<HTMLButtonElement>('[data-prereq-task="88"]')!.click();
     expect(onopentask).toHaveBeenCalledWith(88);
-    unmount(view);
+    unmount(view2);
 
     // Outcome HTML iframe + window message bridge (openNative, applySetting, pointPick, quote, selection, clearSelection)
     const htmlView = mount(TaskDetailView, {

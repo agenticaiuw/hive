@@ -1,7 +1,7 @@
 <script lang="ts">
   import { isOwnerWaiting } from '../../lib/stores/hive.svelte.js';
   import type { HiveProject, HiveTask, TaskContextMenuState } from '../../lib/types/hive.js';
-  import { cleanLabel, formatRelativeTime, isTaskDone, isTaskUnread, projectLabel } from '../../lib/utils/format.js';
+  import { cleanLabel, formatRelativeTime, isTaskDone, isTaskUnread, projectLabel, taskDisplayTime } from '../../lib/utils/format.js';
   interface Props { projects: HiveProject[]; tasks: HiveTask[]; now: number; homeWaitingCount?: number; onopenproject?: (slug: string) => void; onopentask: (id: number) => void; onpark?: (id: number) => void; onmarkallread?: () => void; oncontextmenu: (m: TaskContextMenuState) => void; }
   let { projects, tasks, now, homeWaitingCount, onopentask, onpark, onmarkallread, oncontextmenu }: Props = $props();
   let showAllReview = $state(false);
@@ -9,9 +9,9 @@
   const dateLabel = $derived(new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'short', day: 'numeric' }).format(new Date(now || Date.now())));
   const waiting = $derived(tasks.filter(isOwnerWaiting).sort((a, b) => Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0) || b.id - a.id));
   const runningCount = $derived(tasks.filter((t) => t.status === 'working').length), waitCount = $derived(homeWaitingCount ?? waiting.length);
-  const readyToReview = $derived(tasks.filter((t) => isTaskDone(t) && isTaskUnread(t)).sort((a, b) => Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0) || b.id - a.id)), shownReview = $derived(showAllReview ? readyToReview : readyToReview.slice(0, CAP));
+  const readyToReview = $derived(tasks.filter((t) => isTaskDone(t) && isTaskUnread(t)).sort((a, b) => taskDisplayTime(b) - taskDisplayTime(a) || b.id - a.id)), shownReview = $derived(showAllReview ? readyToReview : readyToReview.slice(0, CAP));
   const projName = (slug?: string): string => { if (!slug) return ''; const hit = projects.find((p) => p.slug.toLowerCase() === slug.toLowerCase()); return hit ? projectLabel(hit) : cleanLabel(slug); };
-  const rowMeta = (t: HiveTask): string => [projName(t.project), formatRelativeTime(t.updated ?? t.at, now)].filter(Boolean).join(', ');
+  const rowMeta = (t: HiveTask): string => [projName(t.project), formatRelativeTime(taskDisplayTime(t), now)].filter(Boolean).join(', ');
   const ctx = (e: MouseEvent, t: HiveTask): void => { e.preventDefault(); oncontextmenu({ taskId: t.id, title: cleanLabel(t.title), isUnread: isTaskUnread(t), x: e.clientX, y: e.clientY }); };
 </script>
 <div class="col-wrap" data-view="home">

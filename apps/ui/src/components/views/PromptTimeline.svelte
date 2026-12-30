@@ -25,7 +25,7 @@
   import { hiveNative } from '../../lib/bridge.js';
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
   import type { HiveTask, NormalizedStep, TaskContextMenuState, TimelinePrompt } from '../../lib/types/hive.js';
-  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskUnread, linkifyPlainText } from '../../lib/utils/format.js';
+  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskUnread, linkifyPlainText, taskDisplayTime } from '../../lib/utils/format.js';
   import { handleHiveLinkClick } from '../../lib/utils/hive-links.js';
   import { normalizeActivitySteps } from '../../lib/utils/steps.js';
   import ActivityTimeline from '../inspector/ActivityTimeline.svelte';
@@ -241,7 +241,7 @@
       {/if}
       {#if !item.parsed.handoff && item.p.at > 0}<span class="owner-meta tabular">{formatRelativeTime(item.p.at, now)}</span>{/if}
       {#if item.tasks.length}
-        <div class="flat-list">{#each item.tasks as t (t.live.id)}<button type="button" class={['flat-row', t.done && !t.unread && 'is-read']} data-task-row={t.live.id} onclick={() => onopentask(t.live.id)} oncontextmenu={(e) => { e.preventDefault(); oncontextmenu({ taskId: t.live.id, title: cleanLabel(t.live.title), isUnread: t.unread, x: e.clientX, y: e.clientY }); }}><span class="row-title">{cleanLabel(t.live.title)}</span><span class="row-end">{#if t.live.status === 'needs'}<span class="pill alert">Needs input</span>{:else if t.live.status === 'working'}<span class="pill accent tabular">{formatWallClockElapsed(t.live, now) || 'Working'}</span>{:else if t.unread}<span class="dot"></span>{/if}{#if t.done}<span class="tabular">{formatRelativeTime(t.live.updated ?? t.live.at, now)}</span>{/if}</span></button>{/each}</div>
+        <div class="flat-list">{#each item.tasks as t (t.live.id)}<button type="button" class={['flat-row', t.done && !t.unread && 'is-read']} data-task-row={t.live.id} onclick={() => onopentask(t.live.id)} oncontextmenu={(e) => { e.preventDefault(); oncontextmenu({ taskId: t.live.id, title: cleanLabel(t.live.title), isUnread: t.unread, x: e.clientX, y: e.clientY }); }}><span class="row-title">{cleanLabel(t.live.title)}</span><span class="row-end">{#if t.live.status === 'needs'}<span class="pill alert">Needs input</span>{:else if t.live.status === 'working'}<span class="pill accent tabular">{formatWallClockElapsed(t.live, now) || 'Working'}</span>{:else if t.unread}<span class="dot"></span>{/if}{#if t.done}<span class="tabular">{formatRelativeTime(taskDisplayTime(t.live), now)}</span>{/if}</span></button>{/each}</div>
       {/if}
       {#if item.hasTrace}
         <button type="button" class="drawer-toggle" data-trace-toggle={item.p.id} aria-expanded={item.isOpen} onclick={() => void toggleTrace(item.p.id)}><span>Trace</span><ChevronIcon rotated={item.isOpen} /></button>

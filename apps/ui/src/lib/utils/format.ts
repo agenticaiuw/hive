@@ -10,10 +10,14 @@ export function projectLabel(p: Pick<HiveProject, 'slug' | 'name' | 'title' | 'p
 export const isTaskDone = (t: Pick<HiveTask, 'status'>): boolean => t.status === 'done';
 export const isTaskInProgress = (t: Pick<HiveTask, 'status'>): boolean => t.status === 'working';
 export const isTaskNotStarted = (t: Pick<HiveTask, 'status'>): boolean => t.status === 'open' || t.status === 'queued' || t.status === 'waiting_on' || t.status === 'idle';
-export const isTaskUnread = (t: Pick<HiveTask, 'status' | 'reviewed_at' | 'updated' | 'at'>): boolean => {
+export const taskDisplayTime = (t: { status?: string; completed_at?: number; outcome_at?: number; updated?: number; at?: number }): number => {
+  if (t.status === 'done') return Number(t.completed_at || t.outcome_at || t.updated || t.at || 0);
+  return Number(t.updated || t.at || 0);
+};
+export const isTaskUnread = (t: { status?: string; reviewed_at?: number; updated?: number; at?: number; completed_at?: number; outcome_at?: number }): boolean => {
   if (t.status !== 'done' && t.status !== 'needs') return false;
-  const rev = Number(t.reviewed_at ?? 0), upd = Number(t.updated ?? t.at ?? 0);
-  return rev <= 0 || (upd > 0 && rev < upd);
+  const rev = Number(t.reviewed_at ?? 0), refTs = t.status === 'done' ? taskDisplayTime(t) : Number(t.updated ?? t.at ?? 0);
+  return rev <= 0 || (refTs > 0 && rev < refTs);
 };
 
 /** Wall-clock elapsed ms: active tasks ALWAYS use started_at -> now (never fragmented active_ms). */
