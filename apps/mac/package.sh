@@ -1,93 +1,71 @@
 #!/bin/sh
 # Packages Hive Desktop: `package.sh mac [out] [bin] [server]`, `package.sh mac-fast [out] [--notarize|--no-notarize] [--install] [--no-stage]`, `package.sh mac-install [--if-closed] [src] [dest]`, or `package.sh windows [out]`.
+# @synthesis: unregister temporary mac/mac-fast build bundles from PlugInKit/LaunchServices and tighten packaging boilerplate under 500 LOC.
 set -e
 cd "$(dirname "$0")/../.."
 inst_app="/Applications/Hive.app"
 inst_plist="$inst_app/Contents/Info.plist"
+lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || true; }
 team_id() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1; }
+abs_path() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+unregister_bundle_safari() {
+  for _raw in "$@"; do
+    [ -n "$_raw" ] || continue
+    _b=$(abs_path "$_raw")
+    [ "$_b" != "$inst_app" ] || continue
+    /usr/bin/pluginkit -r "$_b/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
+    "$lsreg" -u "$_b" >/dev/null 2>&1 || true
+  done
+}
+restore_installed_safari() {
+  unregister_bundle_safari "$@"
+  [ -d "$inst_app/Contents/PlugIns/Safari.appex" ] || return 0
+  "$lsreg" -f "$inst_app" >/dev/null 2>&1 || true
+  /usr/bin/pluginkit -a "$inst_app/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
+  /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
+}
 if [ "$1" = "windows" ]; then
-  out="${2:-out}"
-  mkdir -p "$out"
-  cp target/release/hive.exe "$out/hive-windows.exe"
+  out="${2:-out}"; mkdir -p "$out"; cp target/release/hive.exe "$out/hive-windows.exe"
   if command -v dotnet >/dev/null 2>&1; then
     dist_idx="apps/ui/dist/index.html"
-    if [ ! -f "$dist_idx" ]; then
-      [ -d apps/ui/node_modules ] || npm --prefix apps/ui ci
-      npm --prefix apps/ui run build
-    fi
+    if [ ! -f "$dist_idx" ]; then [ -d apps/ui/node_modules ] || npm --prefix apps/ui ci; npm --prefix apps/ui run build; fi
     [ -f "$dist_idx" ] || { echo "Missing Svelte 5 dist bundle: $dist_idx" >&2; exit 1; }
-    win_n=$(git rev-list --count HEAD 2>/dev/null || echo 0)
-    win_sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "")
-    win_ver="${HIVE_VERSION:-1.0.$win_n}"
+    win_n=$(git rev-list --count HEAD 2>/dev/null || echo 0); win_sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo ""); win_ver="${HIVE_VERSION:-1.0.$win_n}"
     stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT INT TERM
     dotnet publish apps/windows/HiveIDE.csproj -c Release -r win-x64 --self-contained true \
       -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
       -p:Version="$win_ver" -p:InformationalVersion="${win_ver}${win_sha:++$win_sha}" -o "$stage"
     cp target/release/hive.exe "$stage/hive.exe"
     [ -f target/release/hive-server.exe ] && cp target/release/hive-server.exe "$stage/hive-server.exe"
-    mkdir -p "$stage/web"
-    cp -R apps/ui/dist/. "$stage/web/"
-    cp apps/ui/icon.png apps/ui/inter.woff2 "$stage/web/"
+    mkdir -p "$stage/web"; cp -R apps/ui/dist/. "$stage/web/"; cp apps/ui/icon.png apps/ui/inter.woff2 "$stage/web/"
     cp "$stage/HiveIDE.exe" "$out/HiveIDE-Windows.exe"
-    win_ps_items="HiveIDE.exe,hive.exe,web"
-    win_zip_items="HiveIDE.exe hive.exe web"
-    if [ -f "$stage/hive-server.exe" ]; then
-      win_ps_items="HiveIDE.exe,hive.exe,hive-server.exe,web"
-      win_zip_items="HiveIDE.exe hive.exe hive-server.exe web"
-    fi
+    win_ps_items="HiveIDE.exe,hive.exe,web"; win_zip_items="HiveIDE.exe hive.exe web"
+    [ -f "$stage/hive-server.exe" ] && { win_ps_items="HiveIDE.exe,hive.exe,hive-server.exe,web"; win_zip_items="HiveIDE.exe hive.exe hive-server.exe web"; }
     (cd "$stage" && powershell.exe -NoProfile -Command "Compress-Archive -Path $win_ps_items -DestinationPath Hive-Windows.zip -Force" 2>/dev/null || zip -qr Hive-Windows.zip $win_zip_items)
     [ -f "$stage/Hive-Windows.zip" ] && cp "$stage/Hive-Windows.zip" "$out/Hive-Windows.zip"
   fi
   exit 0
 fi
 if [ "$1" = "mac-pkg" ]; then
-  shift
-  app=${1:-target/Hive.app}; out=${2:-target/Hive-Autopilot.pkg}
+  shift; app=${1:-target/Hive.app}; out=${2:-target/Hive-Autopilot.pkg}
   [ -d "$app" ] || { echo "Missing bundle: $app (run package.sh mac first)" >&2; exit 1; }
   ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || echo "1.0.0")
   stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT INT TERM
   mkdir -p "$stage/root/Applications" "$stage/root/Library/PrivilegedHelperTools" "$stage/root/Library/LaunchDaemons" "$stage/scripts"
   ditto "$app" "$stage/root/Applications/Hive.app"
-  cp "$app/Contents/MacOS/hive" "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"
-  chmod 755 "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"
+  cp "$app/Contents/MacOS/hive" "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"; chmod 755 "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"
   app_id=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application/ { print $2; exit }')
-  if [ -n "$app_id" ]; then
-    codesign -f -s "$app_id" -i app.hive.rootd --options runtime --timestamp "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"
-  else
-    codesign -f -s - -i app.hive.rootd "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"
-  fi
-  cat > "$stage/root/Library/LaunchDaemons/app.hive.rootd.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>app.hive.rootd</string>
-<key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/app.hive.rootd</string><string>rootd</string></array>
-<key>RunAtLoad</key><true/>
-<key>KeepAlive</key><true/>
-<key>StandardOutPath</key><string>/var/log/hive-rootd.log</string>
-<key>StandardErrorPath</key><string>/var/log/hive-rootd.log</string>
-</dict></plist>
-PLIST
-  cat > "$stage/scripts/postinstall" <<'POST'
-#!/bin/sh
-chown root:wheel /Library/LaunchDaemons/app.hive.rootd.plist /Library/PrivilegedHelperTools/app.hive.rootd
-chmod 644 /Library/LaunchDaemons/app.hive.rootd.plist
-launchctl bootout system /Library/LaunchDaemons/app.hive.rootd.plist 2>/dev/null || true
-launchctl bootstrap system /Library/LaunchDaemons/app.hive.rootd.plist 2>/dev/null || true
-exit 0
-POST
+  if [ -n "$app_id" ]; then codesign -f -s "$app_id" -i app.hive.rootd --options runtime --timestamp "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"
+  else codesign -f -s - -i app.hive.rootd "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"; fi
+  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>Label</key><string>app.hive.rootd</string><key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/app.hive.rootd</string><string>rootd</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>/var/log/hive-rootd.log</string><key>StandardErrorPath</key><string>/var/log/hive-rootd.log</string></dict></plist>' > "$stage/root/Library/LaunchDaemons/app.hive.rootd.plist"
+  printf '%s\n' '#!/bin/sh' 'chown root:wheel /Library/LaunchDaemons/app.hive.rootd.plist /Library/PrivilegedHelperTools/app.hive.rootd' 'chmod 644 /Library/LaunchDaemons/app.hive.rootd.plist' 'launchctl bootout system /Library/LaunchDaemons/app.hive.rootd.plist 2>/dev/null || true' 'launchctl bootstrap system /Library/LaunchDaemons/app.hive.rootd.plist 2>/dev/null || true' 'exit 0' > "$stage/scripts/postinstall"
   chmod 755 "$stage/scripts/postinstall"
   pkg_id=$(security find-identity -v -p basic 2>/dev/null | awk '/Developer ID Installer/ { print $2; exit }')
   raw_pkg="$stage/raw.pkg"
   pkgbuild --root "$stage/root" --scripts "$stage/scripts" --identifier app.hive.mac.pkg --version "$ver" "$raw_pkg"
-  if [ -n "$pkg_id" ]; then
-    productsign --sign "$pkg_id" "$raw_pkg" "$out"
-  else
-    mv "$raw_pkg" "$out"
-  fi
-  echo "$out"
-  exit 0
+  if [ -n "$pkg_id" ]; then productsign --sign "$pkg_id" "$raw_pkg" "$out"; else mv "$raw_pkg" "$out"; fi
+  echo "$out"; exit 0
 fi
 if [ "$1" = "mac-install" ]; then
   shift
@@ -127,7 +105,6 @@ if [ "$1" = "mac-install" ]; then
     echo "Refusing to swap $dest while HiveIDE is still running (replacing an active bundle breaks macOS TCC mic/screen permissions)." >&2
     exit 3
   fi
-  lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
   staged="${dest%/*}/.Hive.app.staging.$$"
   rm -rf "$staged"; ditto --noqtn "$src" "$staged"
   if [ -d "$dest" ]; then
@@ -135,78 +112,64 @@ if [ "$1" = "mac-install" ]; then
   else
     mv "$staged" "$dest"
   fi
-  for old in "${dest}.new" /tmp/Hive.app.old.* "$src"; do
-    [ -d "$old" ] || continue
-    [ -d "$old/Contents/PlugIns/Safari.appex" ] && /usr/bin/pluginkit -r "$old/Contents/PlugIns/Safari.appex" >/dev/null 2>&1 || true
-    "$lsreg" -u "$old" >/dev/null 2>&1 || true
-  done
+  for old in "${dest}.new" /tmp/Hive.app.old.* "$src"; do [ -d "$old" ] && unregister_bundle_safari "$old"; done
   rm -rf "${dest}.new" "${dest%/*}/.Hive.app."* /tmp/Hive.app.old.* 2>/dev/null || true
   case "$src" in "$HOME/.config/hive/pending-update"*) rm -rf "$HOME/.config/hive/pending-update" 2>/dev/null || true ;; esac
   if [ "$dest" = "$inst_app" ] && [ -d "$HOME/.config/hive/pending-update/Hive.app" ]; then
     python3 - "$HOME/.config/hive/pending-update/Hive.app/Contents/Info.plist" "$dest/Contents/Info.plist" <<'PY' >/dev/null 2>&1 && rm -rf "$HOME/.config/hive/pending-update" 2>/dev/null || true
 import plistlib, sys
-def read_p(p):
-    with open(p, 'rb') as f: return plistlib.load(f)
-def ver_t(v):
-    return tuple(int(x) for x in str(v or '').split('.') if x.isdigit())
-p, d = read_p(sys.argv[1]), read_p(sys.argv[2])
-pv, dv = ver_t(p.get('CFBundleShortVersionString') or p.get('CFBundleVersion')), ver_t(d.get('CFBundleShortVersionString') or d.get('CFBundleVersion'))
+rd = lambda p: plistlib.load(open(p, 'rb'))
+vt = lambda v: tuple(int(x) for x in str(v or '').split('.') if x.isdigit())
+p, d = rd(sys.argv[1]), rd(sys.argv[2])
+pv, dv = vt(p.get('CFBundleShortVersionString') or p.get('CFBundleVersion')), vt(d.get('CFBundleShortVersionString') or d.get('CFBundleVersion'))
 ps, ds = str(p.get('HiveGitSha') or '').lower(), str(d.get('HiveGitSha') or '').lower()
-# Exit 0 to prune pending-update when it is NOT strictly newer than the newly installed app.
 sys.exit(0 if (not pv or not dv or pv <= dv or (ps and ds and ps == ds)) else 1)
 PY
   fi
   if [ "$dest" = "$inst_app" ]; then
     mkdir -p "$HOME/.config/hive"
     printf 'ver=%s\nsha=%s\ninstalled_at=%s\n' "$(plist_get "$dest/Contents/Info.plist" CFBundleShortVersionString)" "$(plist_get "$dest/Contents/Info.plist" HiveGitSha)" "$(date +%s)" > "$HOME/.config/hive/last-install-meta" 2>/dev/null || true
-  fi
-  "$lsreg" -f "$dest" >/dev/null 2>&1 || true
-  expected_appex="$dest/Contents/PlugIns/Safari.appex"
-  /usr/bin/pluginkit -m -v -i app.hive.mac.safari 2>/dev/null | awk '{ if (match($0, /\t\/.*\.appex[[:space:]]*$/)) { p = substr($0, RSTART + 1, RLENGTH - 1); sub(/[[:space:]]+$/, "", p); print p } else if (match($0, /[[:space:]]\/.*\.appex[[:space:]]*$/)) { p = substr($0, RSTART + 1, RLENGTH - 1); sub(/[[:space:]]+$/, "", p); print p } }' | while IFS= read -r stale_appex; do
-    [ -n "$stale_appex" ] && [ "$stale_appex" != "$expected_appex" ] && /usr/bin/pluginkit -r "$stale_appex" >/dev/null 2>&1 || true
-  done
-  if [ -d "$expected_appex" ]; then
-    /usr/bin/pluginkit -a "$expected_appex" >/dev/null 2>&1 || true
-    /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
-  fi
-  # Dedupe duplicate Hive.app entries in Dock recent-apps via defaults export/import so cfprefsd flushes cleanly.
-  python3 - <<'PY' >/dev/null 2>&1 || true
-import plistlib, os, subprocess, tempfile
-raw = subprocess.check_output(["defaults", "export", "com.apple.dock", "-"])
-d = plistlib.loads(raw)
+    "$lsreg" -f "$dest" >/dev/null 2>&1 || true
+    expected_appex="$dest/Contents/PlugIns/Safari.appex"
+    /usr/bin/pluginkit -m -v -i app.hive.mac.safari 2>/dev/null | awk '{ if (match($0, /\t\/.*\.appex[[:space:]]*$/)) { p = substr($0, RSTART + 1, RLENGTH - 1); sub(/[[:space:]]+$/, "", p); print p } else if (match($0, /[[:space:]]\/.*\.appex[[:space:]]*$/)) { p = substr($0, RSTART + 1, RLENGTH - 1); sub(/[[:space:]]+$/, "", p); print p } }' | while IFS= read -r stale_appex; do
+      [ -n "$stale_appex" ] && [ "$stale_appex" != "$expected_appex" ] && /usr/bin/pluginkit -r "$stale_appex" >/dev/null 2>&1 || true
+    done
+    if [ -d "$expected_appex" ]; then
+      /usr/bin/pluginkit -a "$expected_appex" >/dev/null 2>&1 || true
+      /usr/bin/pluginkit -e use -i app.hive.mac.safari >/dev/null 2>&1 || true
+    fi
+    # Dedupe duplicate Hive.app entries in Dock recent-apps via defaults export/import so cfprefsd flushes cleanly.
+    python3 - <<'PY' >/dev/null 2>&1 || true
+import os, plistlib, subprocess, tempfile
+d = plistlib.loads(subprocess.check_output(["defaults", "export", "com.apple.dock", "-"]))
 rec = d.get("recent-apps")
 if isinstance(rec, list):
     seen, out = False, []
     for item in reversed(rec):
         td = (item or {}).get("tile-data") or {}
-        bid = td.get("bundle-identifier", "")
-        url = ((td.get("file-data") or {}).get("_CFURLString", ""))
-        if bid == "app.hive.mac" or "/Hive.app" in url:
+        if td.get("bundle-identifier") == "app.hive.mac" or "/Hive.app" in ((td.get("file-data") or {}).get("_CFURLString", "")):
             if seen: continue
             seen = True
         out.append(item)
-    out.reverse()
     if len(out) != len(rec):
-        d["recent-apps"] = out
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".plist")
-        plistlib.dump(d, tmp); tmp.close()
-        subprocess.run(["defaults", "import", "com.apple.dock", tmp.name], check=True)
-        os.unlink(tmp.name)
-        subprocess.run(["killall", "Dock"], check=False)
+        d["recent-apps"] = list(reversed(out))
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".plist"); plistlib.dump(d, tmp); tmp.close()
+        subprocess.run(["defaults", "import", "com.apple.dock", tmp.name], check=True); os.unlink(tmp.name); subprocess.run(["killall", "Dock"], check=False)
 PY
-  if [ "${HIVE_APPROVE_RESTART:-0}" = "1" ]; then
-    open "$dest"
-  elif [ "$if_closed" != "1" ]; then
-    open -g "$dest" --args --background
-  fi
-  if launchctl list app.hive.daemon >/dev/null 2>&1; then
-    (sleep 1; launchctl kickstart -k "gui/$(id -u)/app.hive.daemon" >/dev/null 2>&1 || true) >/dev/null 2>&1 </dev/null &
-  elif [ -x "$dest/Contents/MacOS/hive" ]; then
-    nohup "$dest/Contents/MacOS/hive" daemon --background >/dev/null 2>&1 &
-  fi
-  for _ in 1 2 3 4 5 6; do curl -sf --max-time 1 http://127.0.0.1:8793/health >/dev/null 2>&1 && break; sleep 0.5; done
-  if [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]; then
-    curl -sf --max-time 3 -H "Content-Type: application/json" -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" -d '{"serverName":"hive_hive"}' "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1 || true
+    if [ "${HIVE_APPROVE_RESTART:-0}" = "1" ]; then
+      open "$dest"
+    elif [ "$if_closed" != "1" ]; then
+      open -g "$dest" --args --background
+    fi
+    if launchctl list app.hive.daemon >/dev/null 2>&1; then
+      (sleep 1; launchctl kickstart -k "gui/$(id -u)/app.hive.daemon" >/dev/null 2>&1 || true) >/dev/null 2>&1 </dev/null &
+    elif [ -x "$dest/Contents/MacOS/hive" ]; then
+      nohup "$dest/Contents/MacOS/hive" daemon --background >/dev/null 2>&1 &
+    fi
+    for _ in 1 2 3 4 5 6; do curl -sf --max-time 1 http://127.0.0.1:8793/health >/dev/null 2>&1 && break; sleep 0.5; done
+    if [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]; then
+      curl -sf --max-time 3 -H "Content-Type: application/json" -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" -d '{"serverName":"hive_hive"}' "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1 || true
+    fi
   fi
   echo "Installed $install_kind $dest"
   exit 0
@@ -241,27 +204,11 @@ hash_stream() {
   elif command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'
   else cksum | awk '{print $1":"$2}'; fi
 }
-hash_files() {
-  {
-    for f in "$@"; do
-      [ -f "$f" ] || continue
-      printf '%s\n' "$f"
-      hash_stream < "$f"
-    done
-  } | hash_stream
-}
+hash_files() { { for f in "$@"; do [ -f "$f" ] || continue; printf '%s\n' "$f"; hash_stream < "$f"; done; } | hash_stream; }
 ensure_web_dist() {
-  dist_idx="apps/ui/dist/index.html"
-  need_web_build=0
-  if [ ! -f "$dist_idx" ]; then
-    need_web_build=1
-  elif [ -n "$(find apps/ui/src apps/ui/index.html apps/ui/package.json apps/ui/vite.config.ts -type f -newer "$dist_idx" 2>/dev/null | head -n 1)" ]; then
-    need_web_build=1
-  fi
-  if [ "$need_web_build" = "1" ]; then
-    [ -d apps/ui/node_modules ] || npm --prefix apps/ui ci
-    npm --prefix apps/ui run build
-  fi
+  dist_idx="apps/ui/dist/index.html"; need_web_build=0
+  if [ ! -f "$dist_idx" ] || [ -n "$(find apps/ui/src apps/ui/index.html apps/ui/package.json apps/ui/vite.config.ts -type f -newer "$dist_idx" 2>/dev/null | head -n 1)" ]; then need_web_build=1; fi
+  if [ "$need_web_build" = "1" ]; then [ -d apps/ui/node_modules ] || npm --prefix apps/ui ci; npm --prefix apps/ui run build; fi
   [ -f "$dist_idx" ] || { echo "Missing Svelte 5 dist bundle: $dist_idx" >&2; exit 1; }
 }
 rust_input_hash() {
@@ -323,7 +270,13 @@ if [ "$fast_mode" = "1" ]; then
     fi
   fi
 fi
-new="$out.new"; ext="$out.new/Contents/PlugIns/Safari.appex"; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT INT TERM
+new="$out.new"; ext="$out.new/Contents/PlugIns/Safari.appex"; pending_app="$HOME/.config/hive/pending-update/Hive.app"; out_abs=$(abs_path "$out"); tmp=$(mktemp -d)
+need_safari_restore=1
+cleanup_build() {
+  rm -rf "$tmp"
+  if [ "${need_safari_restore:-0}" = "1" ] && [ "$out_abs" != "$inst_app" ]; then restore_installed_safari "$new" "$out" "$out.old" "$pending_app"; fi
+}
+trap cleanup_build EXIT INT TERM
 base_n=$(git rev-list --count HEAD 2>/dev/null || echo 0)
 inst_n=$(plist_get "$inst_plist" CFBundleShortVersionString | sed 's/.*\.//')
 case "$inst_n" in ''|*[!0-9]*) inst_n=0 ;; esac
@@ -369,12 +322,8 @@ import json, pathlib, sys
 cache, root, files = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3:]
 m = {"": {"swift-dependencies": str((root / cache / "master.swiftdeps").resolve())}}
 for rel in files:
-    abs_p = str((root / rel).resolve())
     stem = pathlib.Path(rel).stem
-    m[abs_p] = {
-        "object": str((root / cache / f"{stem}.o").resolve()),
-        "swift-dependencies": str((root / cache / f"{stem}.swiftdeps").resolve()),
-    }
+    m[str((root / rel).resolve())] = {"object": str((root / cache / f"{stem}.o").resolve()), "swift-dependencies": str((root / cache / f"{stem}.swiftdeps").resolve())}
 (cache / "output-file-map.json").write_text(json.dumps(m, indent=2) + "\n", "utf-8")
 PYMAP
     ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -485,7 +434,7 @@ if [ "$do_notarize" = "1" ]; then
 fi
 [ -e "$out" ] && mv "$out" "$out.old"; mv "$new" "$out"; rm -rf "$out.old"
 xattr -dr com.apple.quarantine "$out" 2>/dev/null || true
-stage_status="no"; pending_app="$HOME/.config/hive/pending-update/Hive.app"
+stage_status="no"
 if [ "$fast_mode" = "1" ] && [ "$do_stage" = "1" ]; then
   if [ "$notarize_status" = "notarized" ]; then
     pending_tmp="${pending_app%/*}/.Hive.app.tmp.$$"
@@ -496,6 +445,8 @@ if [ "$fast_mode" = "1" ] && [ "$do_stage" = "1" ]; then
     echo "Skipping pending-update staging because bundle is unnotarized (--no-notarize)." >&2
   fi
 fi
+if [ "$out_abs" != "$inst_app" ]; then restore_installed_safari "$new" "$out" "$out.old" "$pending_app"; fi
+need_safari_restore=0
 elapsed=$(( $(date +%s) - t_start ))
 [ "$fast_mode" = "1" ] && echo "Built $out in ${elapsed}s (ver=$ver, sha=$sha, rust=$rust_status, swift=$swift_status, safari=$safari_status, staged=$stage_status, notarized=$notarize_status)" || echo "$out"
 if [ "$fast_mode" = "1" ] && [ "$do_install" = "1" ]; then

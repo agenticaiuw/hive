@@ -50,7 +50,12 @@ grep -q 'lsreg' "$PKG" || fail "package.sh mac-install lost lsregister"
 grep -q 'Contents/Resources/web' "$PKG" || fail "package.sh must bundle shared Svelte 5 web assets into Contents/Resources/web"
 grep -q 'apps/ui/dist' "$PKG" || fail "package.sh must source Svelte 5 bundle from apps/ui/dist"
 grep -q 'notarize-v2' "$PKG" || fail "package.sh bundle_sign_hash must track Contents/Resources/web"
-ok "package.sh enforces notarization+stapling, bundles Svelte 5 web assets, always rebuilds Safari.appex, and cleans/enables pluginkit"
+grep -q 'restore_installed_safari' "$PKG" || fail "package.sh missing build-time restore_installed_safari hygiene"
+grep -q 'unregister_bundle_safari' "$PKG" || fail "package.sh missing build-time unregister_bundle_safari hygiene"
+grep -q 'trap cleanup_build EXIT INT TERM' "$PKG" || fail "package.sh missing cleanup_build EXIT trap for Safari PlugInKit hygiene"
+pkg_lines=$(wc -l < "$PKG" | tr -d ' ')
+[ "$pkg_lines" -le 500 ] || fail "package.sh exceeded 500 LOC ($pkg_lines)"
+ok "package.sh enforces notarization+stapling, bundles Svelte 5 web assets, always rebuilds Safari.appex, cleans/enables pluginkit (including build-time restore), and stays <=500 LOC"
 
 # 2b. Behavioral check on mac-install trust gate using stubbed macOS tools
 TMP="$(mktemp -d)"
@@ -146,6 +151,9 @@ grep -q 'Install to Update' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicato
 grep -q 'IdeStore\.shared\.installMacApp()' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator must trigger installMacApp"
 grep -q 'IdeStore\.shared\.restartToApplyMacUpdate()' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator must apply staged updates via restartToApplyMacUpdate"
 grep -q 'func staleSafariExtensionPaths(' "${IDE_ALL[@]}" || fail "HiveIDE*.swift missing staleSafariExtensionPaths helper"
+grep -q 'func safariExtensionNeedsRepair(' "${IDE_ALL[@]}" || fail "HiveIDE*.swift missing safariExtensionNeedsRepair helper"
+grep -q 'func ensureSafariExtensionRegisteredIfNeeded(' "${IDE_ALL[@]}" || fail "HiveIDE*.swift missing ensureSafariExtensionRegisteredIfNeeded watchdog helper"
+grep -q 'HiveInstance\.ensureSafariExtensionRegisteredIfNeeded()' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing periodic Safari extension watchdog timer"
 grep -q 'pluginkit.*-e.*use.*app.hive.mac.safari' "${IDE_ALL[@]}" || fail "HiveIDE*.swift registerSafariExtension missing pluginkit -e use"
 grep -q 'lsregisterPath' "${IDE_ALL[@]}" || fail "HiveIDE*.swift registerSafariExtension missing lsregister"
 ok "RuntimeSync*.swift, WebBridge.swift, ApprovalsHUD.swift & HiveIDE*.swift enforce notarization, newest-version install, and Install-over-Restart priority"
@@ -162,6 +170,10 @@ if command -v swiftc >/dev/null 2>&1; then
     echo '}'
     echo 'enum TestHUD {'
     awk '/nonisolated static func shouldAutoRelaunch/,/nonisolated static func transition/' "$HUD" | sed '/nonisolated static func transition/d'
+    echo '}'
+    echo 'enum TestSafari {'
+    echo '    static let installedApp = "/Applications/Hive.app"'
+    awk '/static func parentAppBundle\(/,/private static func runQuiet\(/' "$ROOT/apps/mac/HiveIDEShell.swift" | sed '/private static func runQuiet(/d'
     echo '}'
     cat <<'EOF'
 @main struct Runner {
@@ -229,6 +241,23 @@ if command -v swiftc >/dev/null 2>&1; then
         precondition(TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .buildLocal, stagedPendingValidNewer: false, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == .downloadRemote("ccccccc") && TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .buildLocal, stagedPendingValidNewer: false, effectiveReadySha: "aaaaaaa", remoteSha: "aaaaaaa", remAncReady: true) == .none)
         precondition(TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: true, failedChoice: .buildLocal, stagedPendingValidNewer: true, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == .none && TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .downloadRemote("ccccccc"), stagedPendingValidNewer: true, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == .none)
         precondition(!TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: true) && TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: false) && TestHUD.primaryActionTitle(newerAvailable: true, installing: false) == "Install to Update" && TestHUD.primaryActionTitle(newerAvailable: true, installing: true) == "Installing…" && TestHUD.primaryActionTitle(newerAvailable: false, installing: false) == "Restart to Update" && TestHUD.headlineText(version: "1.889", newerAvailable: true, installing: false) == "Newer Hive update available" && TestHUD.headlineText(version: "1.889", newerAvailable: false, installing: false, stagedPending: true) == "Hive update is ready")
+        let healthyPk = "+    app.hive.mac.safari(1.0.1481)\t059D30B8-33BB-4D04-893F-C1230FD7AE04\t2026-12-30 16:49:52 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n (1 plug-in)\n"
+        let okRes = TestSafari.safariExtensionNeedsRepair(pluginkitOutput: healthyPk)
+        precondition(!okRes.needsRepair && okRes.stalePaths.isEmpty)
+        let missRes = TestSafari.safariExtensionNeedsRepair(pluginkitOutput: "  (no matches)\n")
+        precondition(missRes.needsRepair && missRes.stalePaths.isEmpty)
+        let disRes = TestSafari.safariExtensionNeedsRepair(pluginkitOutput: "-    app.hive.mac.safari(1.0.1481)\tUUID\t2026-12-30 16:49:52 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n")
+        precondition(disRes.needsRepair && disRes.stalePaths.isEmpty)
+        let unkRes = TestSafari.safariExtensionNeedsRepair(pluginkitOutput: "?    app.hive.mac.safari(1.0.1481)\tUUID\t2026-12-30 16:49:52 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n")
+        precondition(unkRes.needsRepair && unkRes.stalePaths.isEmpty)
+        let shadowPath = "/Users/you/hive/target/Hive.app/Contents/PlugIns/Safari.appex"
+        let shadowRes = TestSafari.safariExtensionNeedsRepair(pluginkitOutput: "+    app.hive.mac.safari(1.0.1482)\tUUID\t2026-12-30 17:00:00 +0000\t\(shadowPath)\n")
+        precondition(shadowRes.needsRepair && shadowRes.stalePaths == [shadowPath])
+        let dupRes = TestSafari.safariExtensionNeedsRepair(pluginkitOutput: healthyPk + "+    app.hive.mac.safari(1.0.1482)\tUUID2\t2026-12-30 17:01:00 +0000\t\(shadowPath)\n")
+        precondition(dupRes.needsRepair && dupRes.stalePaths == [shadowPath])
+        precondition(TestSafari.parentAppBundle(for: shadowPath) == "/Users/you/hive/target/Hive.app")
+        precondition(TestSafari.parentAppBundle(for: "/Applications/Hive.app.new/Contents/PlugIns/Safari.appex") == "/Applications/Hive.app.new")
+        precondition(TestSafari.parentAppBundle(for: "/Applications/Hive.app/Contents/PlugIns/Safari.appex") == nil)
         print("SWIFT_OK")
     }
 }

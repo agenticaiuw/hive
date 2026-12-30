@@ -28,7 +28,7 @@ pub use capture::{
 };
 pub use control::{give_back, handed, take_over};
 pub use input::{click, click_screen_fallback, drag, key, scroll, type_text, type_text_fallback};
-pub use install::{ensure_daemon_agent, install};
+pub use install::{ensure_daemon_agent, install, start_safari_extension_watchdog};
 pub use vitals::collect_mac_vitals;
 
 use control::{app_name_for_pid, target_for};

@@ -10,6 +10,7 @@ export const markLocks = new Map();
 export const markPending = new Map();
 export const markRetryTimers = new Map();
 export const IDLE_TAB_TTL_MS = 90_000, REAP_INTERVAL_MS = 10_000, REAP_GRACE_MS = 5_000, MAX_TABS_PER_TASK = 4, MARK_TIMEOUT_MS = 4_000;
+export const AGENT_TAB_STORE_TTL_MS = 24 * 60 * 60 * 1000, MAX_STORED_AGENT_TABS = 24, MAX_STORED_URL_LEN = 256;
 let agentTabsLoaded = false;
 export let hiveAgentWindowId = null;
 
@@ -81,12 +82,18 @@ export const syncAgentBadge = () => {
   chrome.action?.setBadgeText?.({ text: n ? String(n) : '' })?.catch?.(() => {});
   if (n) chrome.action?.setBadgeBackgroundColor?.({ color: '#5b9bf8' })?.catch?.(() => {});
 };
+// @synthesis: prune takenOver/expired (>24h) entries and cap stored hiveAgentTabs to 24 newest with 256-char URLs so storage.session.set never exceeds Safari quota.
+export const boundedAgentTabEntries = (now = Date.now()) => [...agentTabs.entries()]
+  .filter(([, m]) => m && !m.takenOver && (now - Math.max(Number(m.lastUsedAt) || 0, Number(m.createdAt) || 0)) <= AGENT_TAB_STORE_TTL_MS)
+  .sort((a, b) => Math.max(Number(b[1].lastUsedAt) || 0, Number(b[1].createdAt) || 0) - Math.max(Number(a[1].lastUsedAt) || 0, Number(a[1].createdAt) || 0))
+  .slice(0, MAX_STORED_AGENT_TABS)
+  .map(([id, m]) => [id, { ...m, label: cleanLabel(m.label), url: typeof m.url === 'string' ? m.url.slice(0, MAX_STORED_URL_LEN) : '' }]);
 export const syncAgentTabs = () => {
   syncAgentBadge();
-  const payload = { hiveAgentTabs: [...agentTabs.entries()] };
+  const payload = { hiveAgentTabs: boundedAgentTabEntries() };
   if (hiveAgentWindowId != null || shouldUseDedicatedAgentWindow()) payload.hiveAgentWindowId = hiveAgentWindowId;
-  chrome.storage?.session?.set?.(payload)?.catch?.(() => {});
-  chrome.storage?.local?.set?.(payload)?.catch?.(() => {});
+  try { chrome.storage?.session?.set?.(payload)?.catch?.(() => {}); } catch {}
+  try { chrome.storage?.local?.set?.(payload)?.catch?.(() => {}); } catch {}
 };
 const readStoreKey = async (key) => {
   const sv = (await chrome.storage?.session?.get?.(key)?.catch?.(() => null))?.[key];

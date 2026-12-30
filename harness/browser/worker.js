@@ -156,7 +156,13 @@ chrome.storage?.onChanged?.addListener?.((ch) => {
   if (ch.hive?.newValue) { const changed = ch.hive.newValue.server !== ch.hive.oldValue?.server || ch.hive.newValue.token !== ch.hive.oldValue?.token; if (changed) lastHelloAt = 0; wakeLoop({ restart: changed }); flushIdeaQueue(); }
   if (ch.joining?.newValue) pending();
 });
+let lastTickAt = Date.now();
 setInterval(() => { reapNow(false); }, REAP_INTERVAL_MS);
+setInterval(() => {
+  const now = Date.now(), gap = now - lastTickAt;
+  lastTickAt = now;
+  if (gap > 60_000) { lastHelloAt = 0; wakeLoop({ restart: true }); }
+}, REAP_INTERVAL_MS);
 wakeLoop();
 async function here() {
   const c = await conf(); if (!c) { if (await tryAutoPair() && !running) wakeLoop({ restart: true }); return; }

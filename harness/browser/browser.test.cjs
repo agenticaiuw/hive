@@ -399,25 +399,16 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
     getAll: async () => [...windowsMap.values()],
     get: async (id) => { const w = windowsMap.get(id); if (!w) throw new Error('missing window'); return w; },
     create: async (opts) => {
-      winCreated.push({ ...opts });
-      const wid = nextWinId++;
-      const w = { id: wid, state: 'normal', focused: !!opts?.focused, tabs: [] };
-      if (opts?.url) {
-        const t = { id: nextId++, windowId: wid, active: true, status: 'complete', title: 'Agent Page', url: opts.url };
-        tabs.set(t.id, t);
-        w.tabs.push(t);
-      }
-      windowsMap.set(wid, w);
-      return w;
+      winCreated.push({ ...opts }); const wid = nextWinId++, w = { id: wid, state: 'normal', focused: !!opts?.focused, tabs: [] };
+      if (opts?.url) { const t = { id: nextId++, windowId: wid, active: true, status: 'complete', title: 'Agent Page', url: opts.url }; tabs.set(t.id, t); w.tabs.push(t); }
+      windowsMap.set(wid, w); return w;
     },
     update: async (id, patch) => { winUpdated.push([id, patch]); return windowsMap.get(id); },
     remove: async (id) => { winRemoved.push(id); windowsMap.delete(id); },
     onRemoved: { addListener: (fn) => { listeners.winRemoved = fn; } },
   };
   const tabsApi = {
-    onRemoved: { addListener: (fn) => { listeners.removed = fn; } },
-    onCreated: { addListener: (fn) => { listeners.created = fn; } },
-    onUpdated: { addListener: (fn) => { listeners.updated = fn; } },
+    onRemoved: { addListener: (fn) => { listeners.removed = fn; } }, onCreated: { addListener: (fn) => { listeners.created = fn; } }, onUpdated: { addListener: (fn) => { listeners.updated = fn; } },
     query: async (q = {}) => [...tabs.values()].filter((t) => q.windowId == null || t.windowId === q.windowId),
     get: async (id) => { const t = tabs.get(id); if (!t) throw new Error('missing'); return t; },
     create: async (opts) => { tabCreated.push({ ...opts }); const t = { id: nextId++, windowId: opts.windowId ?? 1, active: !!opts.active, status: 'complete', title: 'Agent Page', url: opts.url }; tabs.set(t.id, t); return t; },
@@ -428,22 +419,13 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
   let tabGroupsApi;
   if (nativeTabGroups) {
     tabsApi.group = async ({ groupId, tabIds }) => {
-      groupCalls.push({ groupId, tabIds: [...tabIds] });
-      let gid = groupId;
+      groupCalls.push({ groupId, tabIds: [...tabIds] }); let gid = groupId;
       if (gid != null) { if (!groups.has(gid)) throw new Error('missing group'); }
-      else {
-        gid = nextGroupId++;
-        const first = tabs.get(tabIds[0]);
-        groups.set(gid, { id: gid, windowId: first?.windowId ?? 1, title: '', color: 'grey', collapsed: false });
-      }
+      else { gid = nextGroupId++; groups.set(gid, { id: gid, windowId: tabs.get(tabIds[0])?.windowId ?? 1, title: '', color: 'grey', collapsed: false }); }
       for (const tid of tabIds) { const t = tabs.get(tid); if (t) t.groupId = gid; }
       return gid;
     };
-    tabsApi.ungroup = async (tabIds) => {
-      const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
-      ungroupCalls.push(ids);
-      for (const tid of ids) { const t = tabs.get(tid); if (t) t.groupId = -1; }
-    };
+    tabsApi.ungroup = async (tabIds) => { const ids = Array.isArray(tabIds) ? tabIds : [tabIds]; ungroupCalls.push(ids); for (const tid of ids) { const t = tabs.get(tid); if (t) t.groupId = -1; } };
     tabGroupsApi = {
       query: async (q = {}) => [...groups.values()].filter((g) => (q.windowId == null || g.windowId === q.windowId) && (q.title == null || g.title === q.title)),
       update: async (gid, patch) => { groupUpdates.push([gid, patch]); const g = groups.get(gid); if (!g) throw new Error('missing group'); return Object.assign(g, patch); },
@@ -452,17 +434,14 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
   }
   const inTabCalls = [], runJsCalls = [];
   const ctx = vm.runInNewContext(
-    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, getHiveAgentWindowId: () => hiveAgentWindowId, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, isSafariBrowser, isIosBrowser, shouldUseDedicatedAgentWindow, markAgentTab, rebadgeActiveAgentTabs, detectOrphanedAgentTabs, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS, REAP_GRACE_MS })`,
+    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, getHiveAgentWindowId: () => hiveAgentWindowId, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, isSafariBrowser, isIosBrowser, shouldUseDedicatedAgentWindow, markAgentTab, rebadgeActiveAgentTabs, detectOrphanedAgentTabs, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, syncAgentTabs, boundedAgentTabEntries, IDLE_TAB_TTL_MS, REAP_GRACE_MS, AGENT_TAB_STORE_TTL_MS, MAX_STORED_AGENT_TABS, MAX_STORED_URL_LEN })`,
     {
       api, setTimeout, clearTimeout, ...hivePageFns, ...guardFns, ...(nav ? { navigator: nav } : {}),
       chrome: {
         action: { setBadgeText: async (o) => { badges.push(o.text); }, setBadgeBackgroundColor: async (o) => { badgeColors.push(o.color); } },
         ...(runtimeOrigin ? { runtime: { getURL: (p) => `${runtimeOrigin}/${p}` } } : {}),
         storage, windows: windowsApi, tabs: tabsApi, ...(tabGroupsApi ? { tabGroups: tabGroupsApi } : {}),
-        scripting: {
-          insertCSS: async (opts) => { cssCalls.push(opts); },
-          executeScript: async (opts) => { scriptCalls.push(opts); return executeScriptImpl ? executeScriptImpl(opts) : [{ result: 'ok' }]; },
-        },
+        scripting: { insertCSS: async (opts) => { cssCalls.push(opts); }, executeScript: async (opts) => { scriptCalls.push(opts); return executeScriptImpl ? executeScriptImpl(opts) : [{ result: 'ok' }]; } },
       },
       loaded: async (id) => tabs.get(id), verifyInPage: () => {},
       inTab: async (tab, ...rest) => { inTabCalls.push([tab, rest.length]); return 'ok'; },
@@ -952,40 +931,22 @@ test('auto-close cleanup closes task tabs via closeAllAgentTabs without closing 
 
 test('popup task cards support compact and older server responses', async () => {
   const workSource = code('popup.js').match(/async function work\(c\)[\s\S]*?\n}/)[0];
-  const elements = {
-    work: { replaceChildren(...rows) { this.rows = rows; } },
-    workBox: {},
-  };
-  const calls = [];
+  const elements = { work: { replaceChildren(...rows) { this.rows = rows; } }, workBox: {} }, calls = [];
   const cards = new Map([
     [1, { task: { id: 1, title: 'Compact', status: 'working' }, latest: 'a'.repeat(239) + '🐝!' }],
-    [2, { task: { id: 2, title: 'Legacy' }, log: [
-      { who: 'agent', text: 'old' }, { who: 'done', text: 'latest visible' },
-      { who: 'tool-item', text: 'not visible' },
-    ] }],
+    [2, { task: { id: 2, title: 'Legacy' }, log: [{ who: 'agent', text: 'old' }, { who: 'done', text: 'latest visible' }, { who: 'tool-item', text: 'not visible' }] }],
     [3, { task: null, log: [] }],
     [5, { task: { id: 5, title: 'Empty' }, latest: null }],
   ]);
   const work = vm.runInNewContext(workSource + '\nwork', {
-    $: (id) => elements[id],
-    chrome: { storage: { local: { get: async () => ({ last: [1, 2, 3, 4, 5] }) } } },
-    api: async (_, path) => {
-      calls.push(path);
-      const id = Number(path.match(/\/api\/tasks\/([^/]+)\?view=popup$/)?.[1]);
-      if (!cards.has(id)) throw new Error('Missing task');
-      return cards.get(id);
-    },
+    $: (id) => elements[id], chrome: { storage: { local: { get: async () => ({ last: [1, 2, 3, 4, 5] }) } } },
+    api: async (_, path) => { calls.push(path); const id = Number(path.match(/\/api\/tasks\/([^/]+)\?view=popup$/)?.[1]); if (!cards.has(id)) throw new Error('Missing task'); return cards.get(id); },
     document: { createElement: (tag) => ({ tag, children: [], append(child) { this.children.push(child); } }) },
   });
   await work({});
   assert.deepEqual(calls, ['/api/state?view=popup&ids=1%2C2%2C3%2C4%2C5', ...[1, 2, 3, 4, 5].map((id) => `/api/tasks/${id}?view=popup`)]);
   const [compact, legacy, empty] = elements.work.rows;
-  assert.equal(elements.work.rows.length, 3);
-  assert.equal(compact.children[0].className, 'spin');
-  assert.equal(compact.children[1].children[1].textContent, 'a'.repeat(239) + '🐝');
-  assert.equal(legacy.children[1].children[1].textContent, 'latest visible');
-  assert.equal(empty.children[1].children.length, 1);
-  assert.equal(elements.workBox.hidden, false);
+  assert.deepEqual([elements.work.rows.length, compact.children[0].className, compact.children[1].children[1].textContent, legacy.children[1].children[1].textContent, empty.children[1].children.length, elements.workBox.hidden], [3, 'spin', 'a'.repeat(239) + '🐝', 'latest visible', 1, false]);
 });
 
 function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async () => null, joinLocal = async () => null, pollTimeoutMs = 40, helloIntervalMs = 50, fastRetryMs = 20 } = {}) {
@@ -997,7 +958,7 @@ function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async 
     .replace('HELLO_INTERVAL_MS = 45_000', `HELLO_INTERVAL_MS = ${helloIntervalMs}`)
     .replace('FAST_RETRY_MS = 1_000', `FAST_RETRY_MS = ${fastRetryMs}`);
   let currentConf = initialConf;
-  const alarmsCreated = [], alarmsCleared = [], listeners = {}, timers = new Set();
+  const alarmsCreated = [], alarmsCleared = [], listeners = {}, timers = new Set(), intervals = [];
   const trackTimeout = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
   const trackClear = (id) => { timers.delete(id); clearTimeout(id); };
   const chrome = {
@@ -1008,18 +969,18 @@ function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async 
     storage: { onChanged: { addListener: (fn) => { listeners.storageChanged = fn; } } },
   };
   const ctx = vm.runInNewContext(
-    `${slice}\n({ getState: () => ({ running, offline, lastHelloAt, pollStartedAt, activePoll }), setState: (p) => { if ('pollStartedAt' in p) pollStartedAt = p.pollStartedAt; }, wakeLoop })`,
+    `${slice}\n({ getState: () => ({ running, offline, lastHelloAt, pollStartedAt, activePoll, lastTickAt }), setState: (p) => { if ('pollStartedAt' in p) pollStartedAt = p.pollStartedAt; if ('lastTickAt' in p) lastTickAt = p.lastTickAt; }, wakeLoop })`,
     {
       chrome, AbortController, AbortSignal, Date, console: { warn: () => {} },
       navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15' },
-      setTimeout: trackTimeout, clearTimeout: trackClear, setInterval: () => 0,
+      setTimeout: trackTimeout, clearTimeout: trackClear, setInterval: (fn, ms) => { intervals.push([fn, ms]); return intervals.length; },
       REAP_INTERVAL_MS: 10_000, TOOLS: [], NOTES: 'test', agentTabs: new Map(),
       conf: async () => currentConf, api, reconnectLocal, joinLocal,
       run: () => {}, reapAgentTabs: async () => [], pending: () => {}, flushIdeaQueue: () => {},
     },
   );
   return {
-    ctx, listeners, alarmsCreated, alarmsCleared, setConf: (c) => { currentConf = c; },
+    ctx, listeners, alarmsCreated, alarmsCleared, intervals, setConf: (c) => { currentConf = c; },
     dispose: () => { currentConf = null; try { ctx.getState().activePoll?.abort(); } catch {} for (const id of [...timers]) clearTimeout(id); timers.clear(); },
   };
 }
@@ -1490,4 +1451,37 @@ test('chat-utils.js decouples popup.js from product-design/web/chat.js', async (
   assert.equal(MAX_ATTACHMENT, 25 * 1024 * 1024);
   assert.deepEqual([sendsOnEnter({ key: 'Enter' }), sendsOnEnter({ key: 'Enter', shiftKey: true }), sendsOnEnter({ key: 'Enter', isComposing: true }), sendsOnEnter({ key: 'a' })], [true, false, false, false]);
   assert.ok(code('popup.js').includes("from './chat-utils.js'") && !code('popup.js').includes("from './chat.js'"));
+});
+
+// @synthesis: compact test harnesses under 1500 LOC budget while adding bounded syncAgentTabs quota and worker sleep-gap poll recovery tests.
+test('syncAgentTabs bounds storage payloads against session quota and worker sleep-gap tick aborts dead polls immediately', async () => {
+  const h = makeAgentTabHarness({ hasSession: true }), now = Date.now(), longUrl = `https://oauth.example/cb?token=${'x'.repeat(600)}`;
+  h.ctx.agentTabs.set(1, { label: 'Taken Over', taskId: 1, agentId: 1, windowId: 1, url: longUrl, createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: true, grouped: false });
+  h.ctx.agentTabs.set(2, { label: 'Expired 25h', taskId: 2, agentId: 1, windowId: 1, url: longUrl, createdAt: now - 90_000_000, lastUsedAt: now - 90_000_000, keepOpen: false, takenOver: false, grouped: false });
+  for (let i = 0; i < 30; i++) h.ctx.agentTabs.set(100 + i, { label: `Tab ${i}`, taskId: 10 + i, agentId: 1, windowId: 1, url: longUrl, createdAt: now - 60_000, lastUsedAt: now - (30 - i) * 1000, keepOpen: false, takenOver: false, grouped: false });
+  h.ctx.syncAgentTabs();
+  for (const saved of [h.sessionStore.hiveAgentTabs, h.localStore.hiveAgentTabs]) {
+    assert.equal(saved.length, 24);
+    assert.ok(!saved.some(([id]) => id === 1 || id === 2));
+    assert.deepEqual(plain(saved.map(([id]) => id).slice(0, 3)), [129, 128, 127]);
+    assert.ok(saved.every(([, m]) => m.url.length === 256));
+  }
+  let pollN = 0, helloN = 0, sig1 = null;
+  const hk = makeKeepaliveHarness({
+    initialConf: { id: 'browser-sleep', name: 'Safari', server: 'https://edge.example', token: 'tok' }, pollTimeoutMs: 5_000, helloIntervalMs: 5_000, fastRetryMs: 20,
+    api: async (_c, path, _b, _m, opts) => {
+      if (path === '/api/node/hello') { helloN++; return { ok: true }; }
+      if (path.startsWith('/api/node/next')) { pollN++; if (pollN === 1) sig1 = opts?.signal; return new Promise(() => {}); }
+      return null;
+    },
+  });
+  try {
+    for (let i = 0; i < 40 && pollN < 1; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual([pollN, helloN, sig1?.aborted], [1, 1, false]);
+    const sleepTick = hk.intervals[hk.intervals.length - 1][0];
+    sleepTick(); assert.equal(sig1?.aborted, false);
+    hk.ctx.setState({ lastTickAt: Date.now() - 120_000 }); sleepTick();
+    for (let i = 0; i < 40 && pollN < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual([sig1?.aborted, pollN, helloN], [true, 2, 2]);
+  } finally { hk.dispose(); }
 });

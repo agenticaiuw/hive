@@ -31,6 +31,7 @@ extension IdeStore {
     }
 
     private static var powerReportEpoch: Int = 0
+    private static var safariWatchdogTimer: Timer?
 
     private func reportMacAwakeWithRetry() {
         Self.powerReportEpoch &+= 1
@@ -56,6 +57,10 @@ extension IdeStore {
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.flushAllDraftsSynchronously() }
+        }
+        Self.safariWatchdogTimer?.invalidate()
+        Self.safariWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { _ in
+            HiveInstance.ensureSafariExtensionRegisteredIfNeeded()
         }
         reportMacAwakeWithRetry()
         if DurableOutboxStore.shared.hasPending {

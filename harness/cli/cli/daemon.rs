@@ -35,6 +35,8 @@ pub fn run_daemon(args: &[String]) {
     #[cfg(unix)]
     if !background { daemon_guard::watch_parent(); }
     hive_protocol::process::start_orphan_browser_reaper();
+    #[cfg(target_os = "macos")]
+    os::start_safari_extension_watchdog();
     harness::mcp::start_http_daemon();
     browser_bridge::start();
     connect::auto();

@@ -90,22 +90,54 @@ enum HiveInstance {
     }
     private static let safariRegisterQueue = DispatchQueue(label: "app.hive.safari-register", qos: .utility)
     private static let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-    static func staleSafariExtensionPaths(pluginkitOutput: String, expectedPath: String = installedApp + "/Contents/PlugIns/Safari.appex") -> [String] {
+    // @synthesis: upgrade Safari extension registration to pure repair parser + lsregister parent cleanup + 60s read-only watchdog probe.
+    static func parentAppBundle(for appexPath: String) -> String? {
+        var cur = URL(fileURLWithPath: appexPath).standardizedFileURL.deletingLastPathComponent()
+        var fallbackApp: String? = nil
+        while cur.path != "/" && !cur.path.isEmpty {
+            if cur.lastPathComponent == "Contents" {
+                let parent = cur.deletingLastPathComponent().standardizedFileURL.path
+                return (!parent.isEmpty && parent != installedApp) ? parent : nil
+            }
+            if fallbackApp == nil && cur.pathExtension == "app" { fallbackApp = cur.path }
+            let next = cur.deletingLastPathComponent()
+            if next.path == cur.path { break }
+            cur = next
+        }
+        return fallbackApp.flatMap { (!$0.isEmpty && $0 != installedApp) ? $0 : nil }
+    }
+    static func safariExtensionNeedsRepair(pluginkitOutput: String, expectedPath: String = installedApp + "/Contents/PlugIns/Safari.appex") -> (needsRepair: Bool, stalePaths: [String]) {
         let want = URL(fileURLWithPath: expectedPath).standardizedFileURL.path
+        var entryCount = 0, canonicalEnabled = 0
         var stale: [String] = [], seen: Set<String> = []
         for rawLine in pluginkitOutput.split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
-            let path: String
+            guard !line.isEmpty else { continue }
+            var extracted: String? = nil
             if let tabIdx = line.lastIndex(of: "\t") {
-                path = String(line[line.index(after: tabIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let cand = String(line[line.index(after: tabIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if cand.hasPrefix("/"), cand.hasSuffix(".appex") { extracted = cand }
             } else if let spRange = line.range(of: " /") {
-                path = String(line[line.index(after: spRange.lowerBound)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else { continue }
-            guard path.hasPrefix("/"), path.hasSuffix(".appex") else { continue }
-            let std = URL(fileURLWithPath: path).standardizedFileURL.path
-            if std != want && seen.insert(std).inserted { stale.append(std) }
+                let cand = String(line[line.index(after: spRange.lowerBound)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if cand.hasPrefix("/"), cand.hasSuffix(".appex") { extracted = cand }
+            }
+            guard extracted != nil || line.contains("app.hive.mac.safari") else { continue }
+            entryCount += 1
+            let enabled = line.hasPrefix("+")
+            if let path = extracted {
+                let std = URL(fileURLWithPath: path).standardizedFileURL.path
+                if std == want {
+                    if enabled { canonicalEnabled += 1 }
+                } else if seen.insert(std).inserted {
+                    stale.append(std)
+                }
+            }
         }
-        return stale
+        let healthy = entryCount == 1 && canonicalEnabled == 1 && stale.isEmpty
+        return (!healthy, stale)
+    }
+    static func staleSafariExtensionPaths(pluginkitOutput: String, expectedPath: String = installedApp + "/Contents/PlugIns/Safari.appex") -> [String] {
+        safariExtensionNeedsRepair(pluginkitOutput: pluginkitOutput, expectedPath: expectedPath).stalePaths
     }
     private static func runQuiet(_ exe: String, _ args: [String], captureStdout: Bool = false) -> String {
         let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
@@ -115,6 +147,26 @@ enum HiveInstance {
         let out = pipe.map { String(decoding: $0.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) } ?? ""
         p.waitUntilExit()
         return out
+    }
+    private static func repairSafariExtensionRegistration(bundlePath: String, appexPath: String, stalePaths: [String]) {
+        for stale in stalePaths {
+            _ = runQuiet("/usr/bin/pluginkit", ["-r", stale])
+            if let parent = parentAppBundle(for: stale) { _ = runQuiet(lsregisterPath, ["-u", parent]) }
+        }
+        _ = runQuiet(lsregisterPath, ["-f", bundlePath])
+        _ = runQuiet("/usr/bin/pluginkit", ["-a", appexPath])
+        _ = runQuiet("/usr/bin/pluginkit", ["-e", "use", "-i", "app.hive.mac.safari"])
+    }
+    static func ensureSafariExtensionRegisteredIfNeeded(in bundlePath: String = installedApp) {
+        let stdBundle = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
+        let appex = (stdBundle as NSString).appendingPathComponent("Contents/PlugIns/Safari.appex")
+        guard stdBundle == installedApp, FileManager.default.fileExists(atPath: appex) else { return }
+        safariRegisterQueue.async {
+            let listed = runQuiet("/usr/bin/pluginkit", ["-m", "-v", "-i", "app.hive.mac.safari"], captureStdout: true)
+            let check = safariExtensionNeedsRepair(pluginkitOutput: listed, expectedPath: appex)
+            guard check.needsRepair else { return }
+            repairSafariExtensionRegistration(bundlePath: stdBundle, appexPath: appex, stalePaths: check.stalePaths)
+        }
     }
     static func registerSafariExtension(in bundlePath: String = Bundle.main.bundleURL.standardizedFileURL.path) {
         let stdBundle = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
@@ -129,12 +181,8 @@ enum HiveInstance {
                 try? fm.removeItem(atPath: staleBundle)
             }
             let listed = runQuiet("/usr/bin/pluginkit", ["-m", "-v", "-i", "app.hive.mac.safari"], captureStdout: true)
-            for stale in staleSafariExtensionPaths(pluginkitOutput: listed, expectedPath: appex) {
-                _ = runQuiet("/usr/bin/pluginkit", ["-r", stale])
-            }
-            _ = runQuiet(lsregisterPath, ["-f", stdBundle])
-            _ = runQuiet("/usr/bin/pluginkit", ["-a", appex])
-            _ = runQuiet("/usr/bin/pluginkit", ["-e", "use", "-i", "app.hive.mac.safari"])
+            let stale = staleSafariExtensionPaths(pluginkitOutput: listed, expectedPath: appex)
+            repairSafariExtensionRegistration(bundlePath: stdBundle, appexPath: appex, stalePaths: stale)
         }
     }
     static func enforceSingleInstance() {

@@ -5,6 +5,7 @@ use super::control::{
     HANDED, IDLE_HAND_BACK_SECS,
 };
 use super::input::unicode_event;
+use super::install::{parent_app_bundle, safari_pluginkit_needs_repair, CANONICAL_SAFARI_APPEX};
 use super::vitals::{
     collect_mac_vitals, parse_clamshell_closed, parse_heavy_jobs, parse_pmset_batt,
     parse_sysctl_vitals, parse_vm_stat_avail_gb,
@@ -115,4 +116,38 @@ fn mac_vitals_parsers_and_live_probe_return_valid_telemetry() {
     let live = collect_mac_vitals();
     assert!(live["disk_total_gb"].as_f64().unwrap_or(0.0) > 1.0 && live["disk_free_gb"].as_f64().unwrap_or(-1.0) >= 0.0 && live["disk_free_gb"].as_f64().unwrap() <= live["disk_total_gb"].as_f64().unwrap() && (0.0..=100.0).contains(&live["inode_pct"].as_f64().unwrap_or(-1.0)));
     assert!(live["cpu_cores"].as_u64().unwrap_or(0) >= 1 && live["ram_total_gb"].as_f64().unwrap_or(0.0) > 0.0 && live["ram_avail_gb"].as_f64().unwrap_or(-1.0) <= live["ram_total_gb"].as_f64().unwrap() && live["heavy_jobs"].is_object());
+}
+
+#[test]
+fn safari_pluginkit_parser_detects_healthy_missing_disabled_shadowed_and_duplicated_states() {
+    let healthy = "+    app.hive.mac.safari(1.0.1481)\t059D30B8-33BB-4D04-893F-C1230FD7AE04\t2026-12-30 16:49:52 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n (1 plug-in)\n";
+    assert_eq!(safari_pluginkit_needs_repair(healthy, CANONICAL_SAFARI_APPEX), (false, vec![]));
+
+    assert_eq!(safari_pluginkit_needs_repair("  (no matches)\n", CANONICAL_SAFARI_APPEX), (true, vec![]));
+    assert_eq!(safari_pluginkit_needs_repair("", CANONICAL_SAFARI_APPEX), (true, vec![]));
+
+    let disabled = "-    app.hive.mac.safari(1.0.1481)\t059D30B8-33BB-4D04-893F-C1230FD7AE04\t2026-12-30 16:49:52 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n (1 plug-in)\n";
+    assert_eq!(safari_pluginkit_needs_repair(disabled, CANONICAL_SAFARI_APPEX), (true, vec![]));
+
+    let unknown = "?    app.hive.mac.safari(1.0.1481)\t059D30B8-33BB-4D04-893F-C1230FD7AE04\t2026-12-30 16:49:52 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n";
+    assert_eq!(safari_pluginkit_needs_repair(unknown, CANONICAL_SAFARI_APPEX), (true, vec![]));
+
+    let unelected = "     app.hive.mac.safari(1.0.1481)\t059D30B8-33BB-4D04-893F-C1230FD7AE04\t2026-12-30 16:49:52 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n";
+    assert_eq!(safari_pluginkit_needs_repair(unelected, CANONICAL_SAFARI_APPEX), (true, vec![]));
+
+    let shadowed_path = "/Users/you/hive/target/Hive.app/Contents/PlugIns/Safari.appex";
+    let shadowed = format!("+    app.hive.mac.safari(1.0.1482)\t1111-2222\t2026-12-30 17:00:00 +0000\t{shadowed_path}\n (1 plug-in)\n");
+    assert_eq!(safari_pluginkit_needs_repair(&shadowed, CANONICAL_SAFARI_APPEX), (true, vec![shadowed_path.to_string()]));
+
+    let pending_path = "/Users/you/.config/hive/pending-update/Hive.app/Contents/PlugIns/Safari.appex";
+    let duplicated = format!("{healthy}+    app.hive.mac.safari(1.0.1482)\t3333-4444\t2026-12-30 17:01:00 +0000\t{pending_path}\n (2 plug-ins)\n");
+    assert_eq!(safari_pluginkit_needs_repair(&duplicated, CANONICAL_SAFARI_APPEX), (true, vec![pending_path.to_string()]));
+
+    let dup_canonical = format!("{healthy}{healthy}");
+    assert_eq!(safari_pluginkit_needs_repair(&dup_canonical, CANONICAL_SAFARI_APPEX), (true, vec![]));
+
+    assert_eq!(parent_app_bundle(shadowed_path).as_deref(), Some("/Users/you/hive/target/Hive.app"));
+    assert_eq!(parent_app_bundle("/Applications/Hive.app.new/Contents/PlugIns/Safari.appex").as_deref(), Some("/Applications/Hive.app.new"));
+    assert_eq!(parent_app_bundle(CANONICAL_SAFARI_APPEX), None);
+    assert_eq!(parent_app_bundle("/tmp/Safari.appex"), None);
 }
