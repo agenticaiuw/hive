@@ -6,7 +6,7 @@ import AddonsView from '../views/AddonsView.svelte';
 
 const jsonRes = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status });
 
-describe('SettingsView 8-tab hub parity', () => {
+describe('SettingsView 7-tab hub parity', () => {
   beforeEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks(); });
 
   it('renders General & Devices with custom policy popover, catalog toggles, pairing QR, and native bridge calls', async () => {
@@ -27,7 +27,8 @@ describe('SettingsView 8-tab hub parity', () => {
 
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(SettingsView, { target: host, props: { tab: 'general', devMode: false, ontab: () => {}, ondevmode } });
-    expect(host.querySelectorAll('[role="tab"]').length).toBe(8);
+    expect(host.querySelectorAll('[role="tab"]').length).toBe(7);
+    expect(host.querySelector('[data-settings-tab="design"]')).toBeNull();
     expect(host.querySelectorAll('select').length).toBe(0);
     expect(host.querySelectorAll('.btn.primary').length).toBeLessThanOrEqual(1);
 
@@ -165,6 +166,9 @@ describe('SettingsView 8-tab hub parity', () => {
     const app = mount(SettingsView, { target: host, props: { tab: 'design', devMode: false, ontab: () => {}, ondevmode: () => {} } });
     await vi.waitFor(() => { expect(host.querySelector('[data-design-override="studio"]')).not.toBeNull(); });
 
+    expect(host.querySelector('[data-settings-tab="design"]')).toBeNull();
+    expect(host.querySelector('[data-settings-tab="rules"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(host.querySelector('[data-rules-design-toggle="1"]')?.getAttribute('aria-expanded')).toBe('true');
     expect(host.querySelectorAll('textarea, select, details').length).toBe(0);
     expect(host.querySelectorAll('.btn.primary').length).toBe(0);
     expect(host.textContent).not.toContain('·');

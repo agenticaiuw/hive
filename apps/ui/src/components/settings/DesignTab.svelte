@@ -116,7 +116,7 @@
   </div></section>
 </div>
 <style>
-  .dp-wrap{display:flex;flex-direction:column;gap:22px} .dp-sec{display:flex;flex-direction:column;gap:8px} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .dp-wrap{display:flex;flex-direction:column;gap:22px} .dp-sec{display:flex;flex-direction:column;gap:8px} .dp-sec .sec-h{font-size:var(--t-meta);font-weight:600;color:var(--muted)} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
   .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .stack{flex-direction:column;align-items:stretch;gap:8px} .field-col{display:flex;flex-direction:column;gap:4px}
   .field-lbl{font-size:var(--t-meta);color:var(--muted)} .row-lbl{font-size:var(--t-body);color:var(--text)} .hex-in{width:112px} .font-in{width:180px}
   .swatch{width:22px;height:22px;border-radius:6px;border:1px solid var(--strong);flex:none} .step-btn{width:28px;justify-content:center;padding:4px 0} .step-val{min-width:24px;text-align:center;font-size:var(--t-meta);color:var(--text)}

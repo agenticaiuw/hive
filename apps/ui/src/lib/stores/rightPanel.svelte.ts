@@ -18,7 +18,6 @@ export const LAUNCHER_ITEMS = [
   { kind: 'files', label: 'Open File' },
   { kind: 'terminal', label: 'Terminal' },
   { kind: 'browser', label: 'Browser' },
-  { kind: 'subagents', label: 'Subagents' },
 ] as const;
 
 const DEFAULT_W = 420, MIN_W = 320, MAX_W = 860, PFX = 'hive.rp.v2.';

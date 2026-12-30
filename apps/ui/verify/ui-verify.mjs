@@ -402,10 +402,17 @@ try {
     const traceOpen = Boolean(document.querySelector('[data-trace-drawer="p-106"]'));
     document.querySelector('[data-toggle-right-panel="1"]')?.click();
     await new Promise(r => setTimeout(r, 150));
-    const launcher = Boolean(document.querySelector('[data-rp-launcher="1"]') && document.querySelector('[data-launcher-item="terminal"]'));
-    document.querySelector('[data-newtab-subagent="sub-run-1"]')?.click();
+    const launcher = Boolean(
+      document.querySelector('[data-rp-launcher="1"]')
+      && document.querySelector('[data-launcher-item="files"]')
+      && document.querySelector('[data-launcher-item="terminal"]')
+      && document.querySelector('[data-launcher-item="browser"]')
+      && !document.querySelector('[data-launcher-item="subagents"]')
+      && !document.querySelector('[data-rp-newtab-subagents="1"]')
+    );
+    document.querySelector('[data-trace-subagent="sub-run-1"]')?.click();
     await new Promise(r => setTimeout(r, 200));
-    const subOk = Boolean(document.querySelector('[data-rp-subagent="sub-run-1"]'));
+    const subOk = Boolean(document.querySelector('[data-task-detail="106"]') && document.querySelector('[data-activity-drawer="1"]'));
     return { promptsActive, traceOpen, launcher, subOk };
   })()` })).result?.value;
   if (!projRes?.promptsActive || !projRes?.traceOpen || !projRes?.launcher || !projRes?.subOk) failures.push(`interactive: project prompt timeline + right-panel flow failed (${JSON.stringify(projRes)})`);

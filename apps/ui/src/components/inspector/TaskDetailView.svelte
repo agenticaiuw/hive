@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { fetchSubagentById, fetchSubagentHistory } from '../../lib/api/client.js';
   import { applyTaskSetting, endTask, markTaskReviewStatus, type ExtendedOutcomeRevision, type ExtendedTaskOutcome, type TaskSettingControl } from '../../lib/api/task-api.js';
   import { hiveNative } from '../../lib/bridge.js';
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
-  import type { HiveTask, TaskOutcome } from '../../lib/types/hive.js';
+  import type { HiveSubagent, HiveTask, TaskOutcome } from '../../lib/types/hive.js';
   import { parseDiffFileSummaries, type DiffFileSummary } from '../../lib/utils/diff.js';
   import { cleanLabel, formatRelativeTime, formatWallClockElapsed, linkifyPlainText, parseOutcomeDeliverable, renderRichMarkdown, taskDisplayTime } from '../../lib/utils/format.js';
   import { extractClickedHiveHref, parseHiveLink } from '../../lib/utils/hive-links.js';
@@ -16,8 +17,8 @@
   type OutcomeFile = { path: string; added?: number; removed?: number; diff?: string };
   type DetailOutcome = (TaskOutcome | ExtendedTaskOutcome) & { files?: OutcomeFile[]; setting_controls?: TaskSettingControl[]; controls?: TaskSettingControl[]; quote?: string; depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[]; needs_is_error?: boolean; provider?: string };
   export interface SameProjectStepper { index: number; total: number; canPrev: boolean; canNext: boolean; }
-  let { task, outcome, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onsubmitted, onend, ontoggleread }: {
-    task: HiveTask; outcome: DetailOutcome | null; loading?: boolean; devMode: boolean; now: number; showInlineNav?: boolean; stepper?: SameProjectStepper | null;
+  let { task, outcome, subagent = null, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onsubmitted, onend, ontoggleread }: {
+    task: HiveTask; outcome: DetailOutcome | null; subagent?: HiveSubagent | null; loading?: boolean; devMode: boolean; now: number; showInlineNav?: boolean; stepper?: SameProjectStepper | null;
     onback: () => void; onopenfile: (opts: { path: string; taskId?: number; commit?: string; diff?: string; line?: number }) => void;
     onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void; onopenhivelink?: (href: string) => void;
     onlightbox: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; onquote: (q: InlineQuotePayload) => void;
@@ -29,6 +30,7 @@
   let showInf = $state(false), showFiles = $state(false), showEarlier = $state(false), showQuote = $state(false), showControls = $state(false), showPrereqs = $state(false);
   let speaking = $state(false), markedDone = $state(false), markedUnread = $state(false), busyAct = $state(false), pinnedRev = $state<number | null>(null), hasNewUpdate = $state(false);
   let appliedCtrl = $state<Record<string, boolean>>({}), selPill = $state<{ x: number; y: number; text: string; fromIframe?: boolean } | null>(null);
+  let liveSubLog = $state<Array<Record<string, unknown>>>([]), subCursor = $state(0), lastSubKey = '';
 
   const history = $derived<ExtendedOutcomeRevision[]>((outcome?.outcome_history ?? []) as ExtendedOutcomeRevision[]);
   const latestRev = $derived(history.length ? history[history.length - 1] ?? null : null);
@@ -58,7 +60,16 @@
     return [...byPath.values()];
   });
   const codeTotals = $derived.by(() => codeFiles.reduce((acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }), { added: 0, removed: 0 }));
-  const influences = $derived(outcome?.influences ?? outcome?.recalled ?? []), steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, outcome?.steps));
+  const influences = $derived(outcome?.influences ?? outcome?.recalled ?? []);
+  const mergedRawSteps = $derived.by(() => {
+    const base = outcome?.steps ?? [];
+    if (!liveSubLog.length) return base;
+    const out: Array<Record<string, unknown>> = [...(base as Array<Record<string, unknown>>)], seen = new Set(out.map((x) => String(x?.id ?? '')));
+    for (const row of liveSubLog) { const k = String(row?.id ?? ''); if (!k || !seen.has(k)) { out.push(row); if (k) seen.add(k); } }
+    return out;
+  });
+  const isSubLive = $derived(effStatus === 'working' || /^(working|running|active|in_?progress)$/i.test(String(subagent?.status || '').trim()));
+  const steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, mergedRawSteps, { isWorking: isSubLive }));
   const origQuote = $derived((outcome?.quote || task.quote || '').trim()), taskProgress = $derived((outcome?.progress || task.progress || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
   const hasOutcomeBody = $derived(Boolean(shownHtml || deliverable.summaryHtml || deliverable.visuals.length > 0));
   const inlineQuoteFallback = $derived(!(loading && !outcome) && !hasOutcomeBody && Boolean(origQuote));
@@ -83,7 +94,34 @@
   const stPill = $derived.by(() => effStatus === 'working' ? { label: 'Working', cls: 'accent' } : effStatus === 'needs' ? { label: (outcome?.needs_is_error ?? task.needs_is_error) ? 'Error' : 'Waiting on you', cls: 'alert' } : effStatus === 'idle' ? { label: 'Parked', cls: '' } : null);
 
   const emitTts = (on: boolean): void => { window.__hiveNativeEvent?.('tts:state', { speaking: on, label: task.title, localInstalled: false, installing: false }); };
-  $effect(() => { if (task.id !== lastTid) { lastTid = task.id; showInf = showFiles = showEarlier = showQuote = showControls = showPrereqs = markedDone = markedUnread = hasNewUpdate = false; pinnedRev = null; baseSig = ''; selPill = null; appliedCtrl = {}; if (speaking) { void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); speaking = false; emitTts(false); } } });
+  async function loadTaskSubLog(tid: number, subId: string, subName: string, reset: boolean): Promise<void> {
+    if (!tid && !subId) return;
+    try {
+      let r: { log?: Array<Record<string, unknown>>; cursor?: number } | null = null;
+      if (tid > 0 && subId) {
+        try { r = await fetchSubagentHistory(tid, subId, reset ? 0 : subCursor); } catch {}
+        if (reset && (!r || !Array.isArray(r.log) || !r.log.length)) {
+          try { const fb = await fetchSubagentById(subId, 0); if (Array.isArray(fb.log) && fb.log.length) r = fb; else if (!r) r = fb; } catch {}
+        }
+      } else if (subId) {
+        r = await fetchSubagentById(subId, reset ? 0 : subCursor);
+      }
+      if (!r || !Array.isArray(r.log)) return;
+      const tagged = r.log.map((row) => (subName && !('subagent_name' in row) ? { ...row, subagent_name: subName } : row));
+      if (reset) { liveSubLog = tagged; subCursor = r.cursor ?? tagged.length; }
+      else if (tagged.length) { const seen = new Set(liveSubLog.map((x) => String(x.id ?? ''))); liveSubLog = [...liveSubLog, ...tagged.filter((x) => !x.id || !seen.has(String(x.id)))]; subCursor = r.cursor ?? subCursor; }
+    } catch {}
+  }
+  $effect(() => { if (task.id !== lastTid) { lastTid = task.id; lastSubKey = ''; liveSubLog = []; subCursor = 0; showInf = showFiles = showEarlier = showQuote = showControls = showPrereqs = markedDone = markedUnread = hasNewUpdate = false; pinnedRev = null; baseSig = ''; selPill = null; appliedCtrl = {}; if (speaking) { void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); speaking = false; emitTts(false); } } });
+  $effect(() => {
+    const subId = String(subagent?.id || '').trim(), subName = cleanLabel(subagent?.name || '') || '';
+    if (!subId || (!isSubLive && effStatus === 'done')) return;
+    const key = `${task.id}:${subId}`;
+    if (lastSubKey !== key) { lastSubKey = key; liveSubLog = []; subCursor = 0; void loadTaskSubLog(task.id, subId, subName, true); }
+    if (!isSubLive) return;
+    const timer = setInterval(() => { void loadTaskSubLog(task.id, subId, subName, false); }, 3000);
+    return () => { clearInterval(timer); };
+  });
   $effect(() => { if (!outcome) return; const sig = outcomeContentSig(outcome, latestRev?.rev ?? 0); if (!baseSig) baseSig = sig; else if (sig !== baseSig) hasNewUpdate = true; });
   $effect(() => { const off = hiveNative.on('tts:state', (ev) => { speaking = Boolean(ev.speaking); }), onSel = () => { selPill = inspectSelection(); }; document.addEventListener('selectionchange', onSel); return () => { off(); document.removeEventListener('selectionchange', onSel); }; });
 
@@ -242,7 +280,7 @@
     </section>
   {/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div onclick={handleActClick}><ActivityTimeline {steps} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} oneditsettings={(f) => oneditsettings(f.replace(/^rule:/i, 'r:'))} onopenhivelink={(h) => openHiveTarget(h)} /></div>
+  <div onclick={handleActClick}>{#key task.id}<ActivityTimeline {steps} defaultOpen={isSubLive} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} oneditsettings={(f) => oneditsettings(f.replace(/^rule:/i, 'r:'))} onopenhivelink={(h) => openHiveTarget(h)} />{/key}</div>
 </div>
 {#if selPill}<button type="button" class="sel-quote-pill" data-selection-quote-pill="1" style={`left:${selPill.x}px;top:${selPill.y}px`} onmousedown={(e) => e.preventDefault()} onclick={() => { commitSelectionQuote(); }}><span>Quote</span><span class="sel-quote-kbd">⌘E</span></button>{/if}
 <style>

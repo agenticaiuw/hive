@@ -25,7 +25,7 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     expect(rp.getState('alpha').tabs.map((t) => t.kind)).toEqual(['file', 'terminal']);
     expect(rp.getState('beta').tabs.map((t) => t.kind)).toEqual(['browser']);
     expect([rp.isOpen('project', 'alpha'), rp.isOpen('project', 'beta'), rp.isOpen('home', 'alpha')]).toEqual([true, false, false]);
-    expect(LAUNCHER_ITEMS.map((i) => i.label)).toEqual(['Open File', 'Terminal', 'Browser', 'Subagents']);
+    expect(LAUNCHER_ITEMS.map((i) => i.label)).toEqual(['Open File', 'Terminal', 'Browser']);
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
     expect(host.querySelector('[data-right-panel]')).toBeNull();
@@ -34,7 +34,7 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     expect(host.querySelector('[data-right-panel="alpha"]')).not.toBeNull();
     rp.openNewTab('alpha'); flushSync();
     const launcherLabels = [...host.querySelectorAll('[data-launcher-item]')].map((el) => el.textContent?.trim());
-    expect(launcherLabels).toEqual(['Open File', 'Terminal', 'Browser', 'Subagents']);
+    expect(launcherLabels).toEqual(['Open File', 'Terminal', 'Browser']);
     store.openProject('beta'); flushSync();
     expect(host.querySelector('[data-right-panel]')).toBeNull();
     store.route = 'settings'; flushSync();
@@ -165,7 +165,7 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
 
-    for (const kind of ['files', 'terminal', 'browser', 'subagents'] as const) {
+    for (const kind of ['files', 'terminal', 'browser'] as const) {
       host.querySelector<HTMLButtonElement>(`[data-launcher-item="${kind}"]`)!.click(); flushSync();
       expect(rp.getState('alpha').tabs[0]?.fromNewTab).toBe(true);
       const backBtn = host.querySelector<HTMLButtonElement>('[data-rp-back-new-tab="1"]');

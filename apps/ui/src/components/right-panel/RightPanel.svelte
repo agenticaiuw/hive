@@ -22,7 +22,7 @@
   let { projectSlug, panel, subagents, tasks = [], devMode, initialFiles, fullscreen, onnewtab, onactivate, onclose, onresize, onlaunch, onopenfile, onopenhivelink, onfocussubagent, onquote, onback, onopensubagent, ontogglefullscreen, onopentask, onupdatebrowser, onrefreshstate }: {
     projectSlug: string; panel: ProjectRightPanelState; subagents: HiveSubagent[]; tasks?: HiveTask[]; devMode: boolean; initialFiles?: ProjectFileEntry[]; fullscreen?: boolean;
     onnewtab: () => void; onactivate: (id: string) => void; onclose: (id: string) => void; onresize: (w: number) => void;
-    onlaunch: (kind: 'files' | 'terminal' | 'browser' | 'subagents') => void; onopenfile: (opts: { path: string; commit?: string; diff?: string; line?: number }) => void; onopenhivelink?: (href: string) => void;
+    onlaunch: (kind: 'files' | 'terminal' | 'browser') => void; onopenfile: (opts: { path: string; commit?: string; diff?: string; line?: number }) => void; onopenhivelink?: (href: string) => void;
     onfocussubagent: (sub: { id: string; name: string } | null) => void; onquote: (q: InlineQuotePayload) => void; onback?: (tabId: string) => void;
     onopensubagent?: (sub: { id: string; name: string; task_id?: number }, fromNewTab?: boolean) => void;
     ontogglefullscreen?: () => void; onopentask?: (taskId: number) => void; onupdatebrowser?: (tabId: string, patch: { url?: string; title?: string }) => void; onrefreshstate?: () => void;
@@ -186,14 +186,7 @@
   <div class="rp-body">
     {#if !activeTab || activeTab.kind === 'empty'}
       <div class="rp-scroll rp-stack" data-rp-launcher="1">
-        <div class="flat-list">{#each LAUNCHER_ITEMS.filter((i) => i.kind !== 'subagents') as it (it.kind)}<button type="button" class="flat-row" data-launcher-item={it.kind} onclick={() => onlaunch(it.kind)}><span class="row-title">{it.label}</span></button>{/each}</div>
-        <div class="rp-sec" data-rp-newtab-subagents="1">
-          <div class="rp-sec-hd"><button type="button" class="rp-sec-btn" data-launcher-item="subagents" onclick={() => onlaunch('subagents')}>Subagents</button>{#if liveSubs.length > 0}<span class="faint tabular">{liveSubs.length}</span>{/if}</div>
-          <div class="flat-list">
-            {#each liveSubs as s (s.id)}<button type="button" class="flat-row" data-newtab-subagent={s.id} onclick={() => selectSub(s, true)}><span class="row-title">{cleanLabel(s.name) || 'Subagent'}</span><span class={['pill', isSubOwnerWaiting(s) ? 'alert' : 'accent']}>{isSubOwnerWaiting(s) ? 'Waiting' : 'Running'}</span></button>{:else}<div class="muted rp-pad">No active subagents.</div>{/each}
-            {#if pastSubs.length > 0}<button type="button" class="flat-row rp-more" data-rp-subagents-more="1" onclick={() => onlaunch('subagents')}><span>View more ({pastSubs.length})</span><ChevronIcon size={12} /></button>{/if}
-          </div>
-        </div>
+        <div class="flat-list">{#each LAUNCHER_ITEMS as it (it.kind)}<button type="button" class="flat-row" data-launcher-item={it.kind} onclick={() => onlaunch(it.kind)}><span class="row-title">{it.label}</span></button>{/each}</div>
       </div>
     {:else if activeTab.kind === 'files'}
       <div class="rp-body" data-rp-files="1">
@@ -254,10 +247,9 @@
 <style>
   .rp-fs-btn { margin-left: auto; flex: none; } .rp-stack { display: flex; flex-direction: column; gap: 12px; } .rp-sec { display: flex; flex-direction: column; gap: 6px; }
   .rp-sec-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; }
-  .rp-sec-btn { font-size: var(--t-meta); font-weight: 500; color: var(--muted); padding: 0; } .rp-sec-btn:hover { color: var(--text); }
   .rp-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
   .rp-row-l, .rp-acts { display: flex; align-items: center; gap: 6px; min-width: 0; } .rp-row-l { flex: 1; } .rp-acts { flex: none; }
-  .rp-pad { padding: 8px 4px; } .rp-more { color: var(--muted); font-size: var(--t-meta); } .rp-tree-row { padding-top: 7px; padding-bottom: 7px; }
+  .rp-pad { padding: 8px 4px; } .rp-tree-row { padding-top: 7px; padding-bottom: 7px; }
   .rp-chips { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); overflow-x: auto; flex: none; }
   .rp-chip { flex: none; border: 1px solid var(--line); background: var(--bg); color: var(--muted); } .rp-chip:hover { color: var(--text); border-color: var(--strong); }
   .rp-frame { flex: 1; border: 0; background: var(--bg); }

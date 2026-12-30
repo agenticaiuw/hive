@@ -13,7 +13,7 @@ const okJson = (data: unknown = { ok: true }) => new Response(JSON.stringify(dat
 describe('Wave 3 Part B: RightPanel, CommandSearch, App AddonsView & TTS parity', () => {
   beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); resetStateEtag(); vi.restoreAllMocks(); });
 
-  it('combines live Subagents + View more in New Tab, opens individual subagent tab with Back/actions/3s auto-poll and zero SubagentWaitingReplyBar', async () => {
+  it('keeps Right Panel launcher strictly Files/Terminal/Browser and folds live subagent steps into TaskDetail Activity with 3s auto-poll', async () => {
     vi.useFakeTimers();
     try {
       const calls: string[] = [];
@@ -31,6 +31,7 @@ describe('Wave 3 Part B: RightPanel, CommandSearch, App AddonsView & TTS parity'
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
         const url = String(input); calls.push(url);
         if (url.startsWith('/api/state')) return okJson(mockState);
+        if (url.includes('/api/tasks/77/outcome')) return okJson({ id: 77, title: 'Live task', status: 'working', steps: [] });
         if (url.includes('/api/tasks/77/subagent/sub-live')) {
           pollN++;
           return okJson({ log: [{ id: pollN, at: 1000 + pollN, who: 'command', text: `$ step-${pollN}\nok` }], cursor: pollN });
@@ -46,27 +47,23 @@ describe('Wave 3 Part B: RightPanel, CommandSearch, App AddonsView & TTS parity'
 
       const launcher = host.querySelector('[data-rp-launcher="1"]')!;
       expect(launcher.textContent).not.toContain('New Tab');
-      expect(launcher.querySelector('[data-newtab-subagent="sub-live"]')?.textContent).toContain('Build Runner');
-      expect(launcher.querySelector('[data-newtab-subagent="sub-wait"]')?.textContent).toContain('Approval Bot');
-      expect(launcher.querySelector('[data-newtab-subagent="sub-done"]')).toBeNull();
-      expect(launcher.querySelector('[data-rp-subagents-more="1"]')?.textContent).toContain('View more (1)');
+      expect([...launcher.querySelectorAll('[data-launcher-item]')].map((el) => el.getAttribute('data-launcher-item'))).toEqual(['files', 'terminal', 'browser']);
+      expect(launcher.querySelector('[data-rp-newtab-subagents="1"]')).toBeNull();
+      expect(launcher.querySelector('[data-newtab-subagent]')).toBeNull();
 
-      // Launch live subagent from New Tab -> individual subagent tab + Back button + 3s auto-poll + composer focus
-      launcher.querySelector<HTMLButtonElement>('[data-newtab-subagent="sub-live"]')!.click(); flushSync();
+      // Open working task -> live subagent steps fold directly into Activity drawer with 3s auto-poll
+      store.openTask(77); flushSync();
       await vi.advanceTimersByTimeAsync(10); flushSync();
-      expect(rp.getState('alpha').tabs[0]?.kind).toBe('subagent');
-      expect(host.querySelector('[data-rp-subagent="sub-live"]')).not.toBeNull();
-      expect(host.querySelector('[data-rp-back-new-tab="1"]')).not.toBeNull();
-      expect(store.focusedSubagent?.id).toBe('sub-live');
+      expect(host.querySelector('[data-task-detail="77"]')).not.toBeNull();
+      expect(host.querySelector('[data-activity-list="1"]')?.textContent).toContain('step-1');
       expect(host.querySelector('[data-subagent-waiting-reply-bar]')).toBeNull();
       expect(pollN).toBe(1);
       await vi.advanceTimersByTimeAsync(3100); flushSync();
       expect(pollN).toBeGreaterThanOrEqual(2);
+      expect(host.querySelector('[data-activity-list="1"]')?.textContent).toContain('step-2');
 
-      // Back returns to New Tab; click waiting subagent -> Open task, Retry, Dismiss
-      host.querySelector<HTMLButtonElement>('[data-rp-back-new-tab="1"]')!.click(); flushSync();
-      expect(host.querySelector('[data-rp-launcher="1"]')).not.toBeNull();
-      host.querySelector<HTMLButtonElement>('[data-newtab-subagent="sub-wait"]')!.click(); flushSync();
+      // Direct deep-link subagent viewer tab still supports Retry, Open task, Dismiss when opened via rp.openSubagentTab
+      rp.openSubagentTab('alpha', { id: 'sub-wait', name: 'Approval Bot', task_id: 88 }, true); flushSync();
       expect(host.querySelector('[data-sub-open-task="88"]')).not.toBeNull();
       expect(host.querySelector('[data-sub-retry="88"]')).not.toBeNull();
       expect(host.querySelector('[data-sub-dismiss="88"]')).not.toBeNull();
@@ -103,7 +100,7 @@ describe('Wave 3 Part B: RightPanel, CommandSearch, App AddonsView & TTS parity'
         tasks: [{ id: 1, title: 'Preview', status: 'done', outcome: 'Preview at https://demo.example.com/app' }],
         fullscreen: state.fullscreen,
         onnewtab: () => { rp.openNewTab('alpha'); }, onactivate: (id: string) => { rp.activateTab('alpha', id); }, onclose: (id: string) => { rp.closeTab('alpha', id); },
-        onresize: vi.fn(), onlaunch: (k: 'files' | 'terminal' | 'browser' | 'subagents') => { if (k === 'files') rp.openFiles('alpha', true); },
+        onresize: vi.fn(), onlaunch: (k: 'files' | 'terminal' | 'browser') => { if (k === 'files') rp.openFiles('alpha', true); },
         onopenfile: (o: { path: string; diff?: string }) => openedFiles.push(o), onfocussubagent: vi.fn(), onquote: (q: unknown) => quotes.push(q),
         ontogglefullscreen: () => { rp.toggleFullscreen('alpha'); state = rp.getState('alpha'); },
         onupdatebrowser: (tid: string, patch: { url?: string; title?: string }) => { rp.updateBrowserTab('alpha', tid, patch); state = rp.getState('alpha'); },

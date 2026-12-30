@@ -4,13 +4,15 @@
   import { hiveNative } from '../../lib/bridge.js';
   import type { ActiveRuleItem, ProposedRule, TriageCluster } from '../../lib/types/hive.js';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
+  import DesignTab from './DesignTab.svelte';
   type RuleProposal = ProposedRule & { source_kind?: string; origin?: { source?: string } };
-  let { focus = '', devMode = false, showProposalsFirst = false }: { focus?: string; devMode?: boolean; showProposalsFirst?: boolean } = $props();
+  let { focus = '', devMode = false, showProposalsFirst = false, showDesignOpen = false }: { focus?: string; devMode?: boolean; showProposalsFirst?: boolean; showDesignOpen?: boolean } = $props();
   let rules = $state<ActiveRuleItem[]>([]), proposals = $state<RuleProposal[]>([]), clusters = $state<TriageCluster[]>([]), dryRuns = $state<Record<number, { text: string; clean: boolean }>>({});
   let ruleQuery = $state(''), scopeFilter = $state('all');
   let editingId = $state<number | null>(null), editText = $state(''), editScope = $state(''), saving = $state(false), editErr = $state(''), autoFocusedKey = $state('');
   let vault = $state<VaultEntry[]>([]), vaultLoaded = $state(false), vaultQuery = $state(''), addingLogin = $state(false), site = $state(''), username = $state(''), password = $state('');
   let expandedVault = $state(''), copiedUser = $state(''), autoVaultKey = $state('');
+  let designOpen = $state(false), autoDesignKey = $state('');
   const normDomain = (r: string): string => String(r || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '').replace(/\/+$/, '');
   const vKey = (v: VaultEntry, i: number): string => `${v.id ?? ''}:${v.site}:${v.username ?? ''}:${i}`;
   const matchesVault = (v: VaultEntry, d: string): boolean => Boolean(d) && [v.site, v.url, v.label].filter(Boolean).map((x) => normDomain(String(x))).some((h) => h && (h === d || h.includes(d) || d.endsWith(`.${h}`)));
@@ -56,6 +58,13 @@
     const hitIdx = vault.findIndex((v) => matchesVault(v, focusedVaultDomain));
     if (hitIdx >= 0) { vaultQuery = ''; addingLogin = false; expandedVault = vKey(vault[hitIdx]!, hitIdx); scrollSettingsFocus('data-vault-row', vault[hitIdx]!.site); }
     else { editingId = null; site = focusedVaultDomain; username = ''; password = ''; addingLogin = true; scrollSettingsFocus('data-vault-form', '1'); }
+  });
+  $effect(() => {
+    if (!showDesignOpen) return;
+    const key = `design:${focus}`;
+    if (autoDesignKey === key) return;
+    autoDesignKey = key; designOpen = true;
+    scrollSettingsFocus('data-rules-design-section', '1');
   });
   const dryRun = async (id: number): Promise<void> => { try { const r = await dryRunRuleProposal(id), clean = r.clean !== false && (r.false_positive_count ?? 0) === 0; dryRuns = { ...dryRuns, [id]: { text: r.summary || (clean ? 'No conflicts found.' : `${r.false_positive_count ?? 0} matches`), clean } }; } catch {} };
   const confirmProp = async (id: number): Promise<void> => { await confirmRuleProposal(id); proposals = proposals.filter((p) => p.id !== id); };
@@ -105,6 +114,10 @@
     {:else}<div class="muted pad">No saved logins yet.</div>{/each}
   </div>
 </section>
+<section class="rv-sec rv-design-sec" data-rules-design-section="1">
+  <button type="button" class="design-tog" aria-expanded={designOpen} data-rules-design-toggle="1" onclick={() => { designOpen = !designOpen; }}><ChevronIcon size={12} rotated={designOpen} /><span class="sec-h">Design preferences</span></button>
+  {#if designOpen}<div class="design-body"><DesignTab {devMode} /></div>{/if}
+</section>
 <style>
   .rv-sec{display:flex;flex-direction:column;gap:8px} .rv-ctl{display:flex;flex-direction:column;gap:8px}
   .stack{flex-direction:column;align-items:stretch;gap:8px} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -112,5 +125,6 @@
   .v-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px} .v-save-col{display:flex;align-items:flex-end}
   .active-ctl{background:var(--accent-bg);border-color:var(--accent);color:var(--link)} .err-msg{font-size:var(--t-meta);color:var(--alert)} .pad{padding:8px 4px}
   .v-tog{display:inline-flex;align-items:center;gap:6px;min-width:0;text-align:left} .v-acts{padding-left:18px}
+  .rv-design-sec{padding-top:10px;border-top:1px solid var(--line)} .design-tog{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;padding:2px 0;text-align:left;cursor:pointer} .design-tog .sec-h{color:var(--muted)} .design-tog:hover .sec-h{color:var(--text)} .design-body{padding-top:6px}
   .is-hit{background:var(--accent-bg);border-radius:var(--r-control);padding-left:8px;padding-right:8px;outline:1px solid var(--accent)}
 </style>

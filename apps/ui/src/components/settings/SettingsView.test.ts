@@ -194,4 +194,36 @@ describe('SettingsView active rule inline editing and deep-link focus', () => {
     ]);
     unmount(appDev);
   });
+
+  it('folds Design preferences collapsed inside Rules & Vault with no top-level Design tab', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/api/settings/design-pack') return new Response(JSON.stringify({ ok: true, anti_slop_enabled: true, pack: {}, design_rules: [] }), { status: 200 });
+      if (url === '/api/rules') return new Response(JSON.stringify([]), { status: 200 });
+      if (url === '/api/rules?status=proposed') return new Response(JSON.stringify([]), { status: 200 });
+      if (url === '/api/rules/triage') return new Response(JSON.stringify({ clusters: [] }), { status: 200 });
+      if (url.startsWith('/api/vault') || url.startsWith('/api/credentials')) return new Response(JSON.stringify({ credentials: [] }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(SettingsView, { target: host, props: { tab: 'rules', devMode: false, ontab: () => {}, ondevmode: () => {} } });
+    flushSync();
+    expect(host.querySelector('[data-settings-tab="design"]')).toBeNull();
+    const tog = host.querySelector<HTMLButtonElement>('[data-rules-design-toggle="1"]')!;
+    expect(tog.getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('[data-settings-section="design"]')).toBeNull();
+
+    tog.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.querySelector('[data-settings-section="design"]')).not.toBeNull(); });
+    expect(tog.getAttribute('aria-expanded')).toBe('true');
+    unmount(app);
+
+    const host2 = document.createElement('div'); document.body.appendChild(host2);
+    const app2 = mount(SettingsView, { target: host2, props: { tab: 'rules', focus: 'design', devMode: false, ontab: () => {}, ondevmode: () => {} } });
+    await vi.waitFor(() => { expect(host2.querySelector('[data-settings-section="design"]')).not.toBeNull(); });
+    expect(host2.querySelector('[data-rules-design-toggle="1"]')?.getAttribute('aria-expanded')).toBe('true');
+    unmount(app2);
+  });
 });
