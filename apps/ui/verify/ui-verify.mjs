@@ -318,7 +318,7 @@ try {
     { id: 'task', url: `${base}/#task=106`, ready: '[data-structured-review="106"]', shot: 'web-structured-review-live.png' },
     { id: 'task-decision', url: `${base}/#task=105`, ready: '[data-decision-card="1"]' },
     { id: 'task-outcome', url: `${base}/#task=102`, ready: '[data-task-detail="102"]', shot: 'web-task-composer-live.png' },
-    { id: 'settings-rules', url: `${base}/#settings=rules`, ready: '[data-rules-section="1"]' },
+    { id: 'settings-rules', url: `${base}/`, open: `Array.from(document.querySelectorAll('.sb-foot button')).find(b => /Settings/i.test(b.textContent || ''))?.click(); setTimeout(() => { document.querySelector('[data-settings-tab="rules"]')?.click(); setTimeout(() => document.querySelector('[data-rules-design-toggle="1"]')?.click(), 60); }, 60);`, ready: '[data-design-density="1"]' },
   ];
   const VIEWPORTS = [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }];
   if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
@@ -328,6 +328,7 @@ try {
       const label = `${rt.id}@${vp.name}`;
       await cdp('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 2, mobile: vp.mobile });
       await cdp('Page.navigate', { url: rt.url });
+      if (rt.open) { await waitReady('[data-view="home"]'); await cdp('Runtime.evaluate', { expression: rt.open }); }
       await waitReady(rt.ready);
       await cdp('Runtime.evaluate', { expression: 'document.fonts?.ready', awaitPromise: true });
       const r = (await cdp('Runtime.evaluate', { returnByValue: true, expression: auditExpr(vp.mobile) })).result?.value;
