@@ -79,7 +79,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             if !plat.trim().is_empty() { nmeta.insert("platform".into(), json!(plat)); }
             if !b["locks"].is_null() { nmeta.insert("locks".into(), b["locks"].clone()); }
             if b["vitals"].is_object() { nmeta.insert("vitals".into(), b["vitals"].clone()); }
-            let phone_live = nid != crate::hive::PHONE_ID || hive_phone::connected();
+            let phone_live = nid != crate::hive::PHONE_ID || hive_protocol::phone::connected();
             let seen_at = if phone_live { now() } else { 0 };
             let mut auto_woke_mac = false;
             let explicit_pw = s(&b["power"]).trim().to_ascii_lowercase();
@@ -125,7 +125,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             }
             let nid = req.q("id").to_string();
             const NODE_NEXT_SEEN_SQL: &str = "update nodes set seen=?1, meta=case when json_valid(meta) and json_type(meta)='object' and lower(coalesce(json_extract(meta,'$.power'),'')) in ('sleeping','offline') and coalesce(json_extract(meta,'$.vitals.clamshell_closed'),0)!=1 and cast(coalesce(json_extract(meta,'$.power_at'),0) as integer)>0 and ?1>=cast(coalesce(json_extract(meta,'$.power_at'),0) as integer)+45000 then json_set(meta,'$.power','awake','$.power_at',?1) else meta end where id=?2";
-            if nid != crate::hive::PHONE_ID || hive_phone::connected() {
+            if nid != crate::hive::PHONE_ID || hive_protocol::phone::connected() {
                 hive.db.run(NODE_NEXT_SEEN_SQL, args!(now(), nid.clone()));
             }
             let call = hive.wait_until(25_000, || {
@@ -137,7 +137,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             if call.as_ref().is_some_and(|c| c["_moved"] == true) {
                 return Some(Res::new(410, "application/json", json!({"error":"Moved","moved_to":hive.moved_to.lock().unwrap().clone().unwrap_or_else(|| "auto".into())}).to_string()));
             }
-            if nid != crate::hive::PHONE_ID || hive_phone::connected() {
+            if nid != crate::hive::PHONE_ID || hive_protocol::phone::connected() {
                 hive.db.run(NODE_NEXT_SEEN_SQL, args!(now(), nid.clone()));
             }
             match call {

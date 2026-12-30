@@ -10,7 +10,7 @@ The workspace is partitioned into four ownership roots with a single shared UI a
 
 | Team Root | Responsibility | Current Repo Path(s) | Target Repo Path(s) |
 |---|---|---|---|
-| **`contracts/`** | Shared protocol, typed schemas, TS codegen, zero-IO rule compiler & stateless verifiers | `cloud/{lib,p2p,sync,audit,embeddings,process,build}.rs` (`hive-protocol`)<br>*(Phase 1 new)* `hive-contracts` + TS codegen<br>`cloud/rules/` | `contracts/protocol/` (`hive-protocol`)<br>`contracts/schemas/` (`hive-contracts`) + `contracts/ts/generated/`<br>`contracts/rules/` (`hive-rules`) |
+| **`contracts/`** | Shared protocol, typed schemas, TS codegen, zero-IO rule compiler & stateless verifiers | `cloud/{lib,p2p,phone,sync,audit,embeddings,process,build}.rs` (`hive-protocol`)<br>*(Phase 1 new)* `hive-contracts` + TS codegen<br>`cloud/rules/` | `contracts/protocol/` (`hive-protocol`)<br>`contracts/schemas/` (`hive-contracts`) + `contracts/ts/generated/`<br>`contracts/rules/` (`hive-rules`) |
 | **`system/`** | Always-on server, orchestrator/scheduler, SQLite state, built-in MDM/Santa/CRX3, prompts, edge workers, builder, VM | `cloud/server/` (`hive-server`)<br>`cloud/prompts/` (`worker.md`)<br>`cloud/cf-{edge,oauth-proxy,releases}/`<br>`cloud/builder/` (`hive-builder`)<br>`cloud/vm/` | `system/server/` (`hive-server`)<br>`system/prompts/`<br>`system/edge/`<br>`system/builder/`<br>`system/vm/` |
 | **`harness/`** | Local CLI, coding-agent hooks, MCP daemon, OS/browser/phone automation bridges | `automation/desktop/` Rust crate (`hive`)<br>`automation/browser/` (MV3 extension)<br>`automation/phone/` (`hive-phone`, `hive-phone-launcher`) | `harness/cli/` (`hive`)<br>`harness/browser/`<br>`harness/phone/` |
 | **`apps/`** | **One shared Svelte 5 + TypeScript UI** hosted inside thin native OS shells (Web, Mac, Windows, iOS, Android) + plugins | `product-design/app/` (+ `tokens.json`, `icon.png`, `inter.woff2`, `verify/`)<br>`automation/desktop/mac/` (+ `package.sh`, `ServerApp.swift`)<br>`automation/desktop/windows/`<br>`automation/phone/ios/` (Swift/Xcode)<br>`automation/phone/android/` (Kotlin)<br>`plugins/hive/` | `apps/ui/`<br>`apps/mac/`<br>`apps/windows/`<br>`apps/ios/`<br>`apps/android/`<br>`apps/plugins/` |
@@ -28,7 +28,7 @@ Hive maintains **one canonical Svelte 5 + TypeScript application** (`product-des
 
 ## 2. Strict Acyclic Dependency Rules
 
-All architectural boundaries are enforced mechanically by `node .hive/check-boundaries.mjs` (wired into `scripts/verify-ci.sh`).
+All architectural boundaries are enforced mechanically by `node .hive/check-boundaries.mjs --strict` (wired into `scripts/verify-ci.sh`).
 
 ### A. Workspace Crate DAG
 
@@ -42,7 +42,7 @@ All architectural boundaries are enforced mechanically by `node .hive/check-boun
 - `contracts/*` (`hive-protocol`, `hive-contracts`, `hive-rules`) MUST NOT depend on `system/*`, `harness/*`, or `apps/*`.
 - `harness/*` (`hive`, `hive-phone`, `hive-phone-launcher`) MUST NOT depend on `system/*` (`hive-server`, `hive-builder`).
 - `system/*` (`hive-server`, `hive-builder`) MUST NOT depend on `harness/*`.
-- **Tracked legacy exception:** `hive-server -> hive-phone` is currently tracked as a Phase 4 migration item until phone wire/link protocol types move into `hive-protocol`. Adding any **new** cross-team crate dependency fails CI immediately.
+- **Zero tracked crate debt:** the legacy `hive-server -> hive-phone` exception is retired (phone wire/link/bootstrap/WDA protocol lives in `hive-protocol` behind the optional `phone` feature); `node .hive/check-boundaries.mjs --strict` passes with 0 tracked crate edges and any cross-team crate dependency fails CI immediately.
 
 ### B. Internal Server Layer DAG (`cloud/server/` → `system/server/`)
 
@@ -106,8 +106,8 @@ bash scripts/dev-setup.sh --check
 bash scripts/dev-setup.sh
 
 # Architecture boundary verification (crate DAG, server layers, frontend boundary)
-node .hive/check-boundaries.mjs
-node .hive/check-boundaries.mjs --json
+node .hive/check-boundaries.mjs --strict
+node .hive/check-boundaries.mjs --strict --json
 
 # Full local CI gate (mirrors remote CI)
 bash scripts/verify-ci.sh

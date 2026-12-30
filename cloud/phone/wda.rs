@@ -1,17 +1,17 @@
 //! Low-level WebDriverAgent HTTP-over-WebSocket helpers and blind passcode unlock flow.
-use crate::link;
-use crate::ui_tree::visible_labels;
+use super::link;
+use super::ui_tree::visible_labels;
 use serde_json::{json, Value};
 use std::{
     path::Path,
     time::{Duration, Instant},
 };
 
-pub(crate) const TIMEOUT_FAST: u64 = 10;
-pub(crate) const TIMEOUT_ACTION: u64 = 15;
-pub(crate) const TIMEOUT_SCREENSHOT: u64 = 18;
-pub(crate) const DOWN: &str = "The iPhone isn't connected to Hive: open Hive Phone on the iPhone.";
-pub(crate) const UNRESPONSIVE: &str = "iPhone automation didn't respond (iOS may have suspended Hive Phone while another app was open). Reopen Hive Phone or tap Resume automation on your iPhone.";
+pub(super) const TIMEOUT_FAST: u64 = 10;
+pub(super) const TIMEOUT_ACTION: u64 = 15;
+pub(super) const TIMEOUT_SCREENSHOT: u64 = 18;
+pub(super) const DOWN: &str = "The iPhone isn't connected to Hive: open Hive Phone on the iPhone.";
+pub(super) const UNRESPONSIVE: &str = "iPhone automation didn't respond (iOS may have suspended Hive Phone while another app was open). Reopen Hive Phone or tap Resume automation on your iPhone.";
 const PROMPT: &str = "type == 'XCUIElementTypeStaticText' AND visible == 1 AND (label CONTAINS[c] 'enter passcode' OR label CONTAINS[c] 'enter iphone passcode')";
 const NOT_LOCK: [&str; 13] = [
     "incorrect",
@@ -32,13 +32,13 @@ pub const PASSCODE: &str = "phone-passcode";
 pub const PAUSED: &str = "phone-unlock-paused";
 
 fn no_entry(why: &str) -> String { format!("{why} No passcode was entered.") }
-pub(crate) fn sleep(ms: u64) { std::thread::sleep(Duration::from_millis(ms)) }
+pub(super) fn sleep(ms: u64) { std::thread::sleep(Duration::from_millis(ms)) }
 
 pub fn wda(path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<Value, String> {
     wda_timeout(path, method, body, Duration::from_secs(secs))
 }
 
-pub(crate) fn wda_timeout(path: &str, method: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
+pub(super) fn wda_timeout(path: &str, method: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
     let res = match link::call_timeout(method, path, &body.map(|b| b.to_string()).unwrap_or_default(), timeout) {
         Err(e) => Err(e),
         Ok((st, text)) => {
@@ -66,7 +66,7 @@ pub(crate) fn wda_timeout(path: &str, method: &str, body: Option<Value>, timeout
     })
 }
 
-pub(crate) fn read_passcode(state: &Path) -> Result<String, String> {
+pub(super) fn read_passcode(state: &Path) -> Result<String, String> {
     let saved: Value = std::fs::read(state.join(PASSCODE))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -80,7 +80,7 @@ pub(crate) fn read_passcode(state: &Path) -> Result<String, String> {
     Ok(saved["passcode"].as_str().unwrap_or("").into())
 }
 
-pub(crate) fn unlock_with<F, T, L>(state: &Path, in_session: F, touch: T, locked: L) -> Result<(), String>
+pub(super) fn unlock_with<F, T, L>(state: &Path, in_session: F, touch: T, locked: L) -> Result<(), String>
 where
     F: Fn(&str, &str, Option<Value>, u64) -> Result<Value, String>,
     T: Fn(Vec<Value>) -> Result<(), String>,

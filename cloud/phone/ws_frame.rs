@@ -10,16 +10,10 @@ use std::{
 pub type WsFrame = (bool, u8, Vec<u8>, usize);
 
 pub fn accept(key: &str) -> String {
-    hive_protocol::b64::encode(
-        ring::digest::digest(
-            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
-            format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key.trim()).as_bytes(),
-        )
-        .as_ref(),
-    )
+    crate::p2p::ws_accept_key(key.trim())
 }
 
-pub(crate) fn parse(b: &[u8]) -> Result<Option<WsFrame>, String> {
+pub(super) fn parse(b: &[u8]) -> Result<Option<WsFrame>, String> {
     if b.len() < 2 {
         return Ok(None);
     }
@@ -49,7 +43,7 @@ pub(crate) fn parse(b: &[u8]) -> Result<Option<WsFrame>, String> {
     )))
 }
 
-pub(crate) fn frame(w: &mut dyn Write, op: u8, p: &[u8]) -> std::io::Result<()> {
+pub(super) fn frame(w: &mut dyn Write, op: u8, p: &[u8]) -> std::io::Result<()> {
     let mut h = vec![0x80 | op];
     match p.len() {
         n if n < 126 => h.push(n as u8),
@@ -67,14 +61,14 @@ pub(crate) fn frame(w: &mut dyn Write, op: u8, p: &[u8]) -> std::io::Result<()> 
     w.flush()
 }
 
-pub(crate) struct LinkHooks {
-    pub(crate) fresh: fn(u64) -> bool,
-    pub(crate) touch_rx: fn(u64),
-    pub(crate) handle_inbound: fn(u64, &[u8]),
-    pub(crate) clear_if: fn(u64, &str),
+pub(super) struct LinkHooks {
+    pub(super) fresh: fn(u64) -> bool,
+    pub(super) touch_rx: fn(u64),
+    pub(super) handle_inbound: fn(u64, &[u8]),
+    pub(super) clear_if: fn(u64, &str),
 }
 
-pub(crate) fn run_tcp_device(
+pub(super) fn run_tcp_device(
     mut conn: TcpStream,
     me: u64,
     rx: Receiver<String>,
@@ -126,8 +120,8 @@ pub(crate) fn run_tcp_device(
     (hooks.clear_if)(me, "closed");
 }
 
-pub(crate) fn spawn_bridge_loops(
-    bridge: hive_protocol::p2p::EdgeWsBridge,
+pub(super) fn spawn_bridge_loops(
+    bridge: crate::p2p::EdgeWsBridge,
     me: u64,
     out_rx: Receiver<String>,
     ping_every: Duration,

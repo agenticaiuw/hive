@@ -71,7 +71,7 @@ node .hive/verify-rules.mjs --check-eval-suite
 node .hive/verify-rules.mjs --check-core-gates
 node .hive/verify-rules.mjs --check-core-purity
 node .hive/verify-rules.mjs --check-product-invariants
-node .hive/check-boundaries.mjs
+node .hive/check-boundaries.mjs --strict
 
 echo "==> [4/8] Desktop static & bridge guards, workflow/CI tests & script syntax checks"
 bash automation/desktop/chat_static.test.sh

@@ -1,7 +1,7 @@
 //! WDA UI tree XML parsing, image dimension detection, and visible label extraction.
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct UiElem {
+pub(super) struct UiElem {
     pub role: String,
     pub label: String,
     pub value: String,
@@ -30,7 +30,7 @@ fn jpeg_width(b: &[u8]) -> Option<u32> {
     None
 }
 
-pub(crate) fn detect_image(b: &[u8]) -> (&'static str, Option<u32>) {
+pub(super) fn detect_image(b: &[u8]) -> (&'static str, Option<u32>) {
     if b.starts_with(b"\x89PNG") {
         ("image/png", (b.len() >= 20).then(|| u32::from_be_bytes([b[16], b[17], b[18], b[19]])).filter(|&w| w > 0))
     } else if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 {
@@ -58,7 +58,7 @@ fn clean_text(raw: &str, max: usize) -> String {
     }
 }
 
-pub(crate) fn parse_ui_tree(xml: &str) -> Vec<UiElem> {
+pub(super) fn parse_ui_tree(xml: &str) -> Vec<UiElem> {
     let mut out = Vec::new();
     for part in xml.split("<XCUIElementType").skip(1) {
         if out.len() >= 160 {
@@ -147,7 +147,7 @@ pub(crate) fn parse_ui_tree(xml: &str) -> Vec<UiElem> {
     out
 }
 
-pub(crate) fn format_ui_tree(app: &str, elems: &[UiElem], query: &str) -> String {
+pub(super) fn format_ui_tree(app: &str, elems: &[UiElem], query: &str) -> String {
     let q = query.trim().to_lowercase();
     let hdr = if app.is_empty() { "iPhone".into() } else { format!("iPhone ({app})") };
     let lines: Vec<String> = elems
@@ -186,7 +186,7 @@ pub(crate) fn format_ui_tree(app: &str, elems: &[UiElem], query: &str) -> String
     }
 }
 
-pub(crate) fn visible_labels(tree: &str) -> String {
+pub(super) fn visible_labels(tree: &str) -> String {
     let mut out = String::new();
     for tag in tree.split("<XCUIElementType").skip(1) {
         let t = tag.split('>').next().unwrap_or("");

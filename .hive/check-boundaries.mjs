@@ -13,9 +13,8 @@ const ALLOWED_TEAM_DEPS = {
   apps: new Set(['contracts', 'apps']),
 };
 
-export const TRACKED_CRATE_EDGES = new Map([
-  ['hive-server -> hive-phone', 'Phase 4: move phone wire/link protocol types into hive-protocol'],
-]);
+// Ratchet-locked Phase 4 crate boundary debt allowlist (cleanly retired: 1 -> 0).
+export const TRACKED_CRATE_EDGES = new Map([]);
 
 // Ratchet-locked Phase 2 debt allowlist for cloud/server/ (cleanly retired: 43 -> 0).
 export const TRACKED_SERVER_EDGES = new Set([]);

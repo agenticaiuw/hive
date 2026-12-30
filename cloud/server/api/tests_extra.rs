@@ -737,8 +737,8 @@ fn agy_subagents_in_dirs_deduplicates_symlinked_dirs_and_hides_orchestrator_in_s
 #[test]
 fn state_reports_honest_iphone_online_status_when_ws_disconnected() {
     let t0 = std::time::Instant::now();
-    while hive_phone::connected() && t0.elapsed() < std::time::Duration::from_secs(2) { std::thread::sleep(std::time::Duration::from_millis(10)); }
-    assert!(!hive_phone::connected());
+    while hive_protocol::phone::connected() && t0.elapsed() < std::time::Duration::from_secs(2) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+    assert!(!hive_protocol::phone::connected());
     let (hive, state_dir) = test_hive("phone-online-honest", true);
     let (auth, ts) = (format!("Bearer {}", new_token(&hive, "test")), now());
     for (id, kind, name, seen) in [("phone-iphone", "phone", "iPhone", ts), ("mac-live", "mac", "MacBook", ts), ("mac-stale", "mac", "OldMac", ts - 180_000)] {

@@ -150,7 +150,7 @@ pub(super) const MCP_NOTES: &str = "Hive tools are exposed via the `hive` MCP se
 pub(super) const VM_NOTES: &str = "- VM shell (Ubuntu, root). Screen Xvfb :99 (`DISPLAY=:99 XAUTHORITY=/home/ubuntu/.Xauthority-99`; `vm-chrome`, `vm-shot`, xdotool). Credential vault: `hive-cred list`, `type_password`. Shared files: /var/lib/hive/files.";
 
 pub(crate) fn node_online(n: &Value) -> bool {
-    n["seen"].as_i64().unwrap_or(0) > now() - 90_000 && (n["id"] != PHONE_ID || hive_phone::connected())
+    n["seen"].as_i64().unwrap_or(0) > now() - 90_000 && (n["id"] != PHONE_ID || hive_protocol::phone::connected())
 }
 
 pub(crate) use crate::domain::{ended, list_values, split_trailing_end_turn};

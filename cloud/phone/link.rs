@@ -1,6 +1,6 @@
 //! WebSocket & Edge-bridge link state, request multiplexing, and liveness tracking for iPhone WDA.
-pub use crate::ws_frame::accept;
-use crate::ws_frame::{run_tcp_device, spawn_bridge_loops, LinkHooks};
+pub use super::ws_frame::accept;
+use super::ws_frame::{run_tcp_device, spawn_bridge_loops, LinkHooks};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -38,7 +38,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 type ChangeHook = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 static HOOKS: Mutex<Vec<(u64, ChangeHook)>> = Mutex::new(Vec::new());
 #[cfg(test)]
-pub(crate) static TEST_GUARD: Mutex<()> = Mutex::new(());
+pub(super) static TEST_GUARD: Mutex<()> = Mutex::new(());
 
 pub fn set_on_change(cb: Arc<dyn Fn() + Send + Sync>) { *ON_CHANGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb); }
 
@@ -105,7 +105,7 @@ pub fn call(method: &str, path: &str, body: &str, secs: u64) -> Result<(u16, Str
     call_timeout(method, path, body, Duration::from_secs(secs))
 }
 
-pub(crate) fn call_timeout(method: &str, path: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
+pub(super) fn call_timeout(method: &str, path: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
     let ((tx, rx), id) = (channel(), NEXT.fetch_add(1, Ordering::Relaxed));
     let (mut stale_evicted, mut closed_evicted) = (None, None);
     let prep = {
@@ -152,7 +152,7 @@ fn spawn_update_check(me: u64, version: String, build: u64) {
     std::thread::spawn(move || {
         let mut told = None;
         while LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me) {
-            let link = crate::update(&version, build);
+            let link = super::update(&version, build);
             if told.as_ref() != Some(&link) {
                 if !send_to(me, json!({"update":link}).to_string()) { break; }
                 told = Some(link);
@@ -164,7 +164,7 @@ fn spawn_update_check(me: u64, version: String, build: u64) {
 
 pub fn device(conn: TcpStream, version: String, build: u64) { device_with_timeouts(conn, version, build, PING_INTERVAL, STALE_TIMEOUT); }
 
-pub(crate) fn device_with_timeouts(conn: TcpStream, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
+pub(super) fn device_with_timeouts(conn: TcpStream, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
     let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
     *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
     log_connect("device", me, &version, build);
@@ -175,11 +175,11 @@ pub(crate) fn device_with_timeouts(conn: TcpStream, version: String, build: u64,
 
 /// Registers an Edge-tunneled iPhone WebSocket bridge synchronously (so `connected()` is true
 /// before the 101 upgrade completes) and forwards JSON text messages bidirectionally until close.
-pub fn device_bridge(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64) {
+pub fn device_bridge(bridge: crate::p2p::EdgeWsBridge, version: String, build: u64) {
     device_bridge_with_timeouts(bridge, version, build, PING_INTERVAL, STALE_TIMEOUT);
 }
 
-pub(crate) fn device_bridge_with_timeouts(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
+pub(super) fn device_bridge_with_timeouts(bridge: crate::p2p::EdgeWsBridge, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
     let (me, (out, out_rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
     *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
     log_connect("device_bridge", me, &version, build);

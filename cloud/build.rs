@@ -32,10 +32,8 @@ fn main() {
             ":/product-design/tokens.json",
             ":/product-design/inter.woff2",
             ":/contracts",
-            ":/cloud/*.rs",
-            ":/cloud/rules",
-            ":/cloud/Cargo.toml",
-            ":/Cargo.lock"
+            ":/cloud/*.rs", ":/cloud/phone", ":/cloud/rules",
+            ":/cloud/Cargo.toml", ":/Cargo.lock"
         ])
     );
     println!("cargo:rerun-if-changed=../.git/HEAD");

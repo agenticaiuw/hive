@@ -9,10 +9,13 @@ path = "lib.rs"
 [features]
 default = []
 p2p = ["dep:tokio", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:webpki-roots"]
+phone = ["dep:ring", "dep:plist"]
 
 [dependencies]
 serde_json = "1"
 ureq = "2"
+ring = { version = "0.17", optional = true }
+plist = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 rustls-pki-types = { version = "1", optional = true }

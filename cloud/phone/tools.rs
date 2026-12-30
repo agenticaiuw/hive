@@ -1,7 +1,7 @@
 //! WebDriverAgent session client and iPhone tool dispatch (`phone_*`).
-use crate::ui_tree::{detect_image, format_ui_tree, parse_ui_tree, UiElem};
-pub(crate) use crate::wda::{wda, PASSCODE, PAUSED, TIMEOUT_ACTION};
-use crate::wda::{sleep, unlock_with, TIMEOUT_FAST, TIMEOUT_SCREENSHOT};
+use super::ui_tree::{detect_image, format_ui_tree, parse_ui_tree, UiElem};
+pub(super) use super::wda::{wda, PASSCODE, PAUSED, TIMEOUT_ACTION};
+use super::wda::{sleep, unlock_with, TIMEOUT_FAST, TIMEOUT_SCREENSHOT};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Mutex};
 
@@ -51,7 +51,7 @@ impl Phone {
         let b64 = self.wda("/screenshot", "GET", None, TIMEOUT_SCREENSHOT)?["value"]
             .as_str().filter(|s| !s.is_empty()).ok_or("no screenshot")?.to_string();
         let need_scale = self.scale.lock().unwrap().is_none();
-        let decoded = hive_protocol::b64::decode(if need_scale { &b64 } else { &b64[..b64.len().min(16)] }).unwrap_or_default();
+        let decoded = crate::b64::decode(if need_scale { &b64 } else { &b64[..b64.len().min(16)] }).unwrap_or_default();
         let (mime, w_px) = detect_image(&decoded);
         if need_scale {
             if let Some(w_px) = w_px {

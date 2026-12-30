@@ -1406,7 +1406,7 @@ fn external_approval_endpoint_creates_dedups_polls_decides_and_honors_policies()
 #[test]
 fn phone_iphone_online_status_tracks_live_ws_link_instead_of_loopback_polls() {
     let _guard = crate::hive::PHONE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(!hive_phone::connected());
+    assert!(!hive_protocol::phone::connected());
     let (hive, state) = test_hive("phone-online-state", false);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
     let call = |m: &str, p: &str, q: &[(&str, &str)], body: Value| {
@@ -1428,8 +1428,8 @@ fn phone_iphone_online_status_tracks_live_ws_link_instead_of_loopback_polls() {
     assert_eq!(m1["online"].as_bool(), Some(true));
 
     let ((in_tx, in_rx), (out_tx, _out_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
-    hive_phone::device_bridge(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "1.2.3".into(), 42);
-    assert!(hive_phone::connected());
+    hive_protocol::phone::device_bridge(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "1.2.3".into(), 42);
+    assert!(hive_protocol::phone::connected());
     let st2 = call("GET", "/api/state", &[], Value::Null).1;
     let p2 = st2["nodes"].as_array().unwrap().iter().find(|n| n["id"] == crate::hive::PHONE_ID).unwrap();
     let connected_seen = p2["seen"].as_i64().unwrap_or(0);
@@ -1438,10 +1438,10 @@ fn phone_iphone_online_status_tracks_live_ws_link_instead_of_loopback_polls() {
 
     drop(in_tx);
     let t0 = std::time::Instant::now();
-    while hive_phone::connected() && t0.elapsed() < std::time::Duration::from_secs(2) {
+    while hive_protocol::phone::connected() && t0.elapsed() < std::time::Duration::from_secs(2) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(!hive_phone::connected());
+    assert!(!hive_protocol::phone::connected());
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert_eq!(call("POST", "/api/node/hello", &[], hello).0, 200);
     let st3 = call("GET", "/api/state", &[], Value::Null).1;

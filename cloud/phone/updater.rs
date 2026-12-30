@@ -1,5 +1,5 @@
 //! iPhone OTA update checks, device registration status, and passcode persistence.
-use crate::{bootstrap, link, tools};
+use super::{bootstrap, link, tools};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -80,7 +80,7 @@ pub fn save_passcode(state: &Path, passcode: &str) -> Result<(), String> {
     }
     let dev = tools::wda("/wda/device/info", "GET", None, tools::TIMEOUT_ACTION)
         .map_err(|_| "Open Hive Phone on the iPhone first.")?;
-    hive_protocol::write_private_atomic(
+    crate::write_private_atomic(
         &state.join(tools::PASSCODE),
         json!({"device":dev["value"]["uuid"],"passcode":passcode}).to_string().as_bytes(),
     )

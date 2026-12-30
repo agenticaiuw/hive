@@ -1,6 +1,6 @@
 use super::*;
-use crate::link;
-use crate::wda::{wda_timeout, DOWN, UNRESPONSIVE};
+use crate::phone::link;
+use crate::phone::wda::{wda_timeout, DOWN, UNRESPONSIVE};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -43,10 +43,10 @@ fn screenshot_detects_jpeg_png_survives_size_failure_and_alive_ping_not_evicted(
     let c2 = changes.clone();
     link::set_on_change(std::sync::Arc::new(move || { c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
     let ((in_tx, in_rx), (out_tx, out_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
-    link::device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(40), Duration::from_secs(5));
+    link::device_bridge_with_timeouts(crate::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(40), Duration::from_secs(5));
     assert!(changes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     let _ = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let (jpg_b64, png_b64) = (hive_protocol::b64::encode(&jpg), hive_protocol::b64::encode(&png));
+    let (jpg_b64, png_b64) = (crate::b64::encode(&jpg), crate::b64::encode(&png));
     let (j2, p2, stop) = (jpg_b64.clone(), png_b64.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let stop2 = stop.clone();
     let h = std::thread::spawn(move || {
@@ -87,7 +87,7 @@ fn hung_wda_request_times_out_within_budget_and_evicts_unresponsive_link() {
     const _: () = assert!(TIMEOUT_FAST <= 15 && TIMEOUT_ACTION <= 15 && TIMEOUT_SCREENSHOT <= 20);
     let _guard = link::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let ((_in_tx, in_rx), (out_tx, out_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
-    link::device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_secs(5), Duration::from_secs(30));
+    link::device_bridge_with_timeouts(crate::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_secs(5), Duration::from_secs(30));
     assert!(link::connected());
     let _ = out_rx.recv_timeout(Duration::from_secs(2)).unwrap(); // initial {"update":null}
     let t0 = Instant::now();

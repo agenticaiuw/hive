@@ -63,7 +63,7 @@ impl Hive {
         project_lead::dedupe_projects(&hive);
         project_lead::merge_duplicate_session_agents(&hive);
         let weak = Arc::downgrade(&hive);
-        hive_phone::on_change(move |live| {
+        hive_protocol::phone::on_change(move |live| {
             let Some(h) = weak.upgrade() else { return false };
             if live {
                 h.db.run("update nodes set seen=? where id=?", args!(now(), PHONE_ID));
@@ -129,7 +129,7 @@ impl Hive {
                 "insert into tokens(hash, node, at) values(?,?,?)",
                 args!(crate::util::hash(&token), "phone:iPhone", now()),
             );
-            hive_phone::start(
+            hive_protocol::phone::start(
                 self.state.clone(),
                 hive_protocol::Conf { server: self.local.clone(), token, id: PHONE_ID.into() },
             );

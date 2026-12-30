@@ -268,7 +268,7 @@ rust_input_hash() {
   hash_files \
     Cargo.toml Cargo.lock automation/desktop/Cargo.toml automation/phone/Cargo.toml cloud/Cargo.toml cloud/server/Cargo.toml contracts/schemas/Cargo.toml \
     $(find automation/desktop cloud automation/phone -maxdepth 1 -name '*.rs' 2>/dev/null | sort) \
-    $(find automation/desktop/cli automation/desktop/mac_ctl automation/desktop/harness cloud/rules cloud/server contracts/schemas/src -name '*.rs' 2>/dev/null | sort) \
+    $(find automation/desktop/cli automation/desktop/mac_ctl automation/desktop/harness cloud/phone cloud/rules cloud/server contracts/schemas/src -name '*.rs' 2>/dev/null | sort) \
     $(find cloud/prompts -type f 2>/dev/null | sort) \
     $(find product-design/web -maxdepth 1 \( -name '*.html' -o -name '*.js' -o -name '*.css' \) 2>/dev/null | sort) \
     $(find product-design/app/src -type f 2>/dev/null | sort) \

@@ -757,7 +757,9 @@ dependencies = [
 name = "hive-protocol"
 version = "0.1.0"
 dependencies = [
+ "plist",
  "proptest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -772,7 +774,6 @@ name = "hive-server"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "hive-phone",
  "hive-protocol",
  "proptest",
  "ring",

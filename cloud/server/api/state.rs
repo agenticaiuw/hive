@@ -89,7 +89,7 @@ pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
 pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     sync_owner_timezone_from_req(hive, req);
     let (dash, refs, full_objs) = (req.q("view") == "dashboard", req.q("include_refs") == "1", req.q("full_objects") == "1");
-    let (ver, phone_on) = (hive.state_ver(), hive_phone::connected());
+    let (ver, phone_on) = (hive.state_ver(), hive_protocol::phone::connected());
     let etag = format!("\"s-{ver}-{}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs), usize::from(phone_on));
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }
     let (wants_gzip, cacheable) = (client_wants_gzip(req), hive.state.join("hive.db").is_file());
@@ -97,7 +97,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     if cacheable { if let Some(res) = serve_cached_state(req, &cache_key, ver, None, wants_gzip) { return res; } }
     let (req_at, seq_before) = (now(), STATE_BUILD_SEQ.load(std::sync::atomic::Ordering::Acquire));
     let _build_guard = cacheable.then(|| STATE_BUILD_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner()));
-    let (ver, phone_on) = (hive.state_ver(), hive_phone::connected());
+    let (ver, phone_on) = (hive.state_ver(), hive_protocol::phone::connected());
     let etag = format!("\"s-{ver}-{}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs), usize::from(phone_on));
     let cache_key: StateCacheKey = (hive as *const Hive as usize, hive.state.clone(), dash, refs, full_objs, phone_on);
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }

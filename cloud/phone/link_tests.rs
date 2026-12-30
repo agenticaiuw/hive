@@ -1,5 +1,5 @@
 use super::*;
-use crate::ws_frame::parse;
+use crate::phone::ws_frame::parse;
 use std::io::{Read, Write};
 
 #[test]
@@ -65,7 +65,7 @@ fn passes_calls_to_the_phone_and_back() {
 fn device_bridge_connects_roundtrips_and_disconnects_cleanly() {
     let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let ((in_tx, in_rx), (out_tx, out_rx)) = (channel::<String>(), channel::<String>());
-    device_bridge(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0);
+    device_bridge(crate::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0);
     assert!(connected(), "connected() must be true immediately after device_bridge registers");
     let first: Value = serde_json::from_str(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
     assert_eq!(first, json!({"update": null}));
@@ -120,7 +120,7 @@ fn stale_tcp_and_bridge_links_ping_and_evict_when_silent() {
     drop(phone);
     // 2. Cloudflare Edge bridge: sends JSON ping, stays alive on pong, evicts + closes outbound on silence.
     let ((in_tx, in_rx), (out_tx, out_rx)) = (channel::<String>(), channel::<String>());
-    device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(80), Duration::from_millis(450));
+    device_bridge_with_timeouts(crate::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(80), Duration::from_millis(450));
     assert_eq!(serde_json::from_str::<Value>(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap(), json!({"update": null}));
     let ping: Value = serde_json::from_str(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
     assert!(ping["ping"].is_u64(), "bridge must send periodic ping keepalive: {ping}");

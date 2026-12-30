@@ -46,22 +46,22 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             hive.vitals_snapshot(req.q("refresh") == "1")
         }),
         ("GET", ["api", "phone", "bootstrap", dev]) => {
-            hive_phone::seen(&hive.state, dev);
-            match hive_phone::bootstrap::load(&hive.state, dev) {
+            hive_protocol::phone::seen(&hive.state, dev);
+            match hive_protocol::phone::bootstrap::load(&hive.state, dev) {
                 Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"),
                 Ok(None) => Res::err(404, "No saved pairing identity."),
                 Err(e) => Res::err(400, e),
             }
         }
-        ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) {
+        ("POST", ["api", "phone", "bootstrap", dev]) => match hive_protocol::phone::bootstrap::save(&hive.state, dev, &req.body) {
             Ok(()) => phone_pairing(hive)
                 .map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store"))
                 .unwrap_or_else(|e| e),
             Err(e) => Res::err(409, e),
         },
-        ("GET", ["api", "phone"]) => Res::json(&hive_phone::status(&hive.state)),
-        ("POST", ["api", "phone", "passcode"]) => match hive_phone::save_passcode(&hive.state, &s(&b["passcode"])) {
-            Ok(()) => Res::json(&hive_phone::status(&hive.state)),
+        ("GET", ["api", "phone"]) => Res::json(&hive_protocol::phone::status(&hive.state)),
+        ("POST", ["api", "phone", "passcode"]) => match hive_protocol::phone::save_passcode(&hive.state, &s(&b["passcode"])) {
+            Ok(()) => Res::json(&hive_protocol::phone::status(&hive.state)),
             Err(e) => Res::err(409, &e),
         },
         ("GET", ["api", "autonomy"]) => handle_autonomy(hive),

@@ -49,7 +49,7 @@ fn ensure_phone_hook(hive: &Arc<Hive>) {
     let ptr = Arc::as_ptr(hive) as usize;
     if PHONE_HOOK_HIVE.load(std::sync::atomic::Ordering::Acquire) == ptr { return; }
     let weak = Arc::downgrade(hive);
-    hive_phone::set_on_change(Arc::new(move || { if let Some(h) = weak.upgrade() { h.bump(); } }));
+    hive_protocol::phone::set_on_change(Arc::new(move || { if let Some(h) = weak.upgrade() { h.bump(); } }));
     PHONE_HOOK_HIVE.store(ptr, std::sync::atomic::Ordering::Release);
 }
 
@@ -134,7 +134,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 eprintln!("phone ws: /phone/device 401 reject (peer={})", req.peer);
                 return Res::err(401, "Invalid iPhone key.");
             }
-            let accept = hive_phone::accept(req.headers.get("sec-websocket-key").map(String::as_str).unwrap_or(""));
+            let accept = hive_protocol::phone::accept(req.headers.get("sec-websocket-key").map(String::as_str).unwrap_or(""));
             let mut res = Res::new(101, "", "")
                 .header("Upgrade", "websocket")
                 .header("Connection", "Upgrade")
@@ -144,15 +144,15 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 req.headers.get("x-hive-build").and_then(|v| v.parse().ok()).unwrap_or(0),
             );
             let (ver_edge, bld_edge) = (ver.clone(), bld);
-            res.upgrade = Some(Box::new(move |conn| hive_phone::device(conn, ver, bld)));
-            res.ws_upgrade = Some(Box::new(move |bridge| hive_phone::device_bridge(bridge, ver_edge, bld_edge)));
+            res.upgrade = Some(Box::new(move |conn| hive_protocol::phone::device(conn, ver, bld)));
+            res.ws_upgrade = Some(Box::new(move |bridge| hive_protocol::phone::device_bridge(bridge, ver_edge, bld_edge)));
             return res;
         }
         ("POST", ["phone", "bootstrap", dev]) => {
             return if !(phones(hive, &req) || authed(hive, &req)) {
                 Res::err(401, "Invalid iPhone key.")
             } else {
-                match hive_phone::bootstrap::save(&hive.state, dev, &req.body) {
+                match hive_protocol::phone::bootstrap::save(&hive.state, dev, &req.body) {
                     Ok(()) => Res::json(&json!({"ok":true})),
                     Err(e) => Res::err(409, e),
                 }
