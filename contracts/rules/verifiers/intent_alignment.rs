@@ -70,8 +70,8 @@ fn requires_substantive_outcome(title: &str, quote: &str) -> bool {
     PHRASES.iter().any(|p| low.contains(p))
 }
 
-fn outcome_has_visual_deliverable(outcome: &str, outcome_html: &str) -> bool {
-    !outcome_html.trim().is_empty() || { let st = strip_markdown_code(outcome); contains_embedded_image(&st) || { let l = st.to_ascii_lowercase(); l.contains("<video") || l.contains("/api/files/") } }
+fn outcome_has_visual_deliverable(outcome: &str) -> bool {
+    let st = strip_markdown_code(outcome); contains_embedded_image(&st) || { let l = st.to_ascii_lowercase(); l.contains("<video") || l.contains("/api/files/") }
 }
 
 fn distinctive_subject_tokens(text: &str) -> Vec<String> {
@@ -89,14 +89,14 @@ fn token_stem_matches(a: &str, b: &str) -> bool {
 /// Enforces generalized task-to-outcome alignment, plus opt-in Before & After UI screenshot enforcement when
 /// `require_before_after_ui` is true (or always when the task explicitly requests before & after visual proof),
 /// factoring in ground-truth `touched_paths` edited by the agent when available.
-pub fn check_task_outcome_alignment_with_policy_and_paths(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str, touched_paths: &[String], require_before_after_ui: bool) -> Option<String> {
+pub fn check_task_outcome_alignment_with_policy_and_paths(title: &str, quote: &str, outcome: &str, _outcome_html: &str, outcome_diff: &str, touched_paths: &[String], require_before_after_ui: bool) -> Option<String> {
     if requests_before_after_visual(title, quote) || (require_before_after_ui && is_ui_visual_task_with_touched(title, quote, outcome_diff, touched_paths)) {
-        if let Some(err) = check_before_after_screenshots(outcome, outcome_html) { return Some(err); }
+        if let Some(err) = check_before_after_screenshots(outcome, "") { return Some(err); }
     }
-    let (spec, has_html, has_diff, has_visual) = (strip_attachment_wrappers(&format!("{title} {quote}")), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
-    if requests_visual_deliverable(title, quote) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
+    let (spec, has_diff, has_visual) = (strip_attachment_wrappers(&format!("{title} {quote}")), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome));
+    if requests_visual_deliverable(title, quote) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, or `/api/files/...` link. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
     if is_hollow_meta_stub(outcome) { return Some("Hollow meta-stub outcome rejected: write the verified findings, root cause, or concrete changes directly instead of a pointer like 'submitted via end_turn'.".into()); }
-    if has_html || has_diff || has_visual { return None; }
+    if has_diff || has_visual { return None; }
     let out_trim = outcome.trim();
     if out_trim.is_empty() { return Some("Task outcome is empty; provide a concrete verified deliverable addressing what was specified in this task.".into()); }
     const FILLER: &[&str] = &["all", "applied", "addressed", "been", "bug", "changes", "checked", "clean", "cleanly", "complete", "completed", "done", "everything", "finished", "fixed", "go", "good", "handled", "has", "is", "issue", "it", "looks", "made", "now", "ready", "resolved", "set", "sorted", "successfully", "task", "the", "this", "to", "updated", "up", "was", "work", "working", "works", "wrapped"];

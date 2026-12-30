@@ -30,7 +30,8 @@ fn blocks_recycled_api_files_across_project_with_safe_exemptions_and_alignment_g
     assert!(hive.tool_inner("end_tasks", &json!({"task": t2, "done": true, "outcome": format!("Fixed footer.\n![Footer](/api/files/{f1})")}), aid, t1).unwrap_err().contains("Recycled screenshot blocked:"));
     assert_eq!(hive.check_completion_gates(aid, t2, &json!({"done": true, "outcome": format!("Fixed.\n![F](/api/files/{f1})")})).unwrap_err().0, "recycled outcome image");
     assert!(hive.tool_inner("end_tasks", &json!({"task": t2, "done": true, "outcome": format!("Fixed footer.\n![Footer](/api/files/{f10})")}), aid, t1).is_ok());
-    assert!(hive.tool_inner("end_tasks", &json!({"task": t1, "done": true, "outcome": format!("Updated header.\n![Header](/api/files/{f1})")}), aid, t1).is_ok());
+    assert!(hive.tool_inner("end_tasks", &json!({"task": t1, "done": true, "outcome": format!("Fixed header.\n![Header](/api/files/{f1})")}), aid, t1).is_ok());
+    assert!(hive.tool_inner("end_tasks", &json!({"task": t1, "done": true, "outcome": format!("Updated header.\n![Header](/api/files/{f1})")}), aid, t1).unwrap_err().contains("already done and immutable"));
     let t_beta = mk_t("beta", "Fix beta header", "fix", "working");
     assert!(hive.tool_inner("end_tasks", &json!({"task": t_beta, "done": true, "outcome": format!("Fixed beta.\n![B](/api/files/{f1})")}), aid, t1).is_ok());
     let (t_ba, t_ba_bad) = (mk_t("alpha", "Before and after navbar polish", "polish navbar", "working"), mk_t("alpha", "Before and after card polish", "polish card", "working"));

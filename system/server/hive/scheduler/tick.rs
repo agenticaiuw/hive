@@ -49,7 +49,7 @@ impl Hive {
             }
             if wait_dep { continue; }
             if s(&t["assignee"]) == "owner" {
-                if st_now == "waiting_on" { self.db.run("update tasks set status='open', updated=? where id=?", args!(now(), id)); self.bump(); }
+                if st_now == "waiting_on" { self.db.run("update tasks set status='open', updated=? where id=? and status not in ('done','dropped')", args!(now(), id)); self.bump(); }
                 continue;
             }
             let parent_tid = t["parent_task_id"].as_i64().unwrap_or(0);
@@ -98,7 +98,7 @@ impl Hive {
                 continue;
             }
             if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && aid <= 0 && s(&t["mode"]) != "checklist" && !crate::hive::parking::is_parked_or_paused_progress(&s(&t["progress"])) {
-                if run_at > now() { self.db.run("update tasks set status='queued', agent_id=null, updated=? where id=?", args!(now(), id)); continue; }
+                if run_at > now() { self.db.run("update tasks set status='queued', agent_id=null, updated=? where id=? and status not in ('done','dropped')", args!(now(), id)); continue; }
                 if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
                 if parent_tid > 0 {
                     if crate::hive::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
@@ -107,13 +107,13 @@ impl Hive {
                     if self.session_subagent_pool_counts(parent_tid).running_for(ro) >= cap {
                         if st_now != "queued" || resume_at > 0 {
                             let lane = if ro { "reader" } else { "writer" };
-                            self.db.run("update tasks set status='queued', agent_id=null, resume_at=0, progress=?, updated=? where id=?", args!(format!("Queued for balanced concurrency ({cap}/{cap} active {lane} subagent slots in use) — starts automatically when a slot opens."), now(), id));
+                            self.db.run("update tasks set status='queued', agent_id=null, resume_at=0, progress=?, updated=? where id=? and status not in ('done','dropped')", args!(format!("Queued for balanced concurrency ({cap}/{cap} active {lane} subagent slots in use) — starts automatically when a slot opens."), now(), id));
                             self.bump();
                         }
                         continue;
                     }
                 }
-                self.db.run("update tasks set status='working', agent_id=null, resume_at=0, progress='', updated=? where id=?", args!(now(), id));
+                self.db.run("update tasks set status='working', agent_id=null, resume_at=0, progress='', updated=? where id=? and status not in ('done','dropped')", args!(now(), id));
                 if self.is_stub() { self.start_agent(id); } else { let me = self.clone(); std::thread::spawn(move || me.start_agent(id)); }
             }
         }

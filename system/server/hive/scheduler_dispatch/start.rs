@@ -56,7 +56,7 @@ impl Hive {
             Err(e) => {
                 let (ts, need) = (now(), "Sign in on Accounts or choose another AI provider.");
                 self.db.run(
-                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, updated=? where id=? and status!='dropped'",
+                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, updated=? where id=? and status not in ('done','dropped')",
                     args!(e.clone(), need, ts, task_id),
                 );
                 self.log(0, task_id, 0, "hive", &e);

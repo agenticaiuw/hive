@@ -1073,7 +1073,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     let apps_arr = apps.as_array().unwrap();
     for slug in ["life-coach", "index-my-life", "hive-call", "media-studio", "kokoro-tts"] { assert!(apps_arr.iter().all(|a| a["slug"].as_str() != Some(slug)), "retired/system app {slug} must not clutter /api/apps"); }
     assert_eq!((apps_arr.len(), call("POST", "/api/call/demo-room/signal", &[], br#"{"peer_id":"p1","type":"join"}"#).status, call("GET", "/api/life/state", &[], b"").status), (0, 404, 404));
-    // 3-3b. Rich task outcomes (outcome_html + outcome_diff) store and render via /outcome & /outcome/view (MCP + external POST /end).
+    // 3-3b. Rich task outcomes ignore outcome_html, store outcome_diff, and return 404 for /outcome/view (MCP + external POST /end).
     let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'mac','','test','{}','direct','')", &[]);
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','w','working',1,1)", &[]);
     let parent_tid = hive.add_task(rid, &json!({"title":"Parent","quote":"test","agent":aid,"status":"working","mode":"direct"}));
@@ -1082,8 +1082,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     assert!(end_ok, "end_tasks failed: {end_msg}");
     let out_v = call_j("GET", &format!("/api/tasks/{ck_tid}/outcome"), &[], b"");
     let ov_r = call("GET", &format!("/api/tasks/{ck_tid}/outcome/view"), &[], b"");
-    let ov_key = handle(&hive, req("GET", &format!("/api/tasks/{ck_tid}/outcome/view"), &[("key", auth.strip_prefix("Bearer ").unwrap())], &[], b"", "127.0.0.1"));
-    assert!(out_v["outcome_diff"].as_str().unwrap().contains("+new()") && out_v["outcome_html"].as_str().unwrap().contains("chart") && ov_r.status == 200 && String::from_utf8_lossy(&ov_r.body).contains("chart") && ov_key.status == 302 && ov_key.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.contains("hive=")));
+    assert!(out_v["outcome_diff"].as_str().unwrap().contains("+new()") && ov_r.status == 404);
     std::fs::create_dir_all(hive.state.join("files")).unwrap();
     std::fs::write(hive.state.join("files/verify-proof.png"), b"\x89PNG\r\n\x1a\n").unwrap();
     let img_r = call("GET", "/api/files/verify-proof.png", &[], b"");
@@ -1092,7 +1091,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     let ext_body = json!({"done": true, "outcome": "External harness rich report.", "outcome_diff": "--- a/ext.rs\n+++ b/ext.rs\n@@ -1 +1 @@\n-plain()\n+rich()\n", "outcome_html": "<section id='ext-widget'>Rich HTML</section>"}).to_string();
     assert_eq!(call("POST", &format!("/api/tasks/{ext_tid}/end"), &[], ext_body.as_bytes()).status, 200);
     let (ext_out, ext_ov) = (call_j("GET", &format!("/api/tasks/{ext_tid}/outcome"), &[], b""), call("GET", &format!("/api/tasks/{ext_tid}/outcome/view"), &[], b""));
-    assert!(ext_out["outcome_diff"].as_str().unwrap().contains("+rich()") && ext_out["outcome_html"].as_str().unwrap().contains("ext-widget") && ext_ov.status == 200 && String::from_utf8_lossy(&ext_ov.body).contains("ext-widget"));
+    assert!(ext_out["outcome_diff"].as_str().unwrap().contains("+rich()") && ext_out["outcome_html"].as_str().unwrap_or("").is_empty() && ext_ov.status == 404);
     // 4-8. Local-First Mac handoff + sleep failover + setup v1->v2 migration + approval auto-resolution + portable add-ons & federated Edge Marketplace.
     assert_eq!(call("POST", &format!("/api/tasks/{parent_tid}/handoff-node"), &[], br#"{"target":"mac"}"#).status, 200);
     assert!(call_j("POST", "/api/nodes/power", &[], br#"{"node":"mac","state":"sleeping"}"#)["handed_off"].as_array().unwrap().iter().any(|x| x.as_i64() == Some(parent_tid)));
@@ -1311,13 +1310,14 @@ fn owner_dedup_unanswered_visibility_and_verified_external_cli_resume() {
     hive.db.run("update tasks set status='done', outcome='First turn complete.', reviewed_at=?, updated=? where id=?", args!(ts, ts, tid));
     hive.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid));
 
-    // 1. Duplicate identical owner messages within 5s deduplicate (1 log, 1 inbox row) & reset reviewed_at=0.
+    // 1. Duplicate identical owner messages within 5s deduplicate (1 log, 1 inbox row), wake agent, and keep done task immutable.
     for body in [json!({"text":"Check build","client_msg_id":"c1"}), json!({"text":"Check build","client_msg_id":"c2"}), json!({"text":"Check build"})] {
         assert_eq!(call("POST", &format!("/api/tasks/{tid}/message"), &[], body).0, 200);
     }
     assert_eq!(hive.db.get("select count(*) as c from log where task_id=? and who='owner' and text='Check build'", args!(tid)).unwrap()["c"], 1);
     assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='inbox'", args!(tid)).unwrap()["c"], 1);
-    assert_eq!(hive.db.get("select reviewed_at, status from tasks where id=?", args!(tid)).unwrap(), json!({"reviewed_at": 0, "status": "working"}));
+    assert_eq!(hive.db.get("select reviewed_at, status from tasks where id=?", args!(tid)).unwrap(), json!({"reviewed_at": ts, "status": "done"}));
+    assert_eq!(hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"], "working");
     for _ in 0..2 { assert_eq!(call("POST", &format!("/api/tasks/{tid}/message"), &[], json!({"text":"Queued note","queue":true})).0, 200); }
     assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='queued_owner' and seen=0", args!(tid)).unwrap()["c"], 1);
     assert_eq!(call("GET", "/api/inbox", &[("session", "conv-vis"), ("consume", "0")], Value::Null).1["messages"].as_array().unwrap().len(), 1);

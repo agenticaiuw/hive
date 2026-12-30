@@ -26,8 +26,9 @@ grep -qF 'MediaSupport.prepareMediaDoc(' apps/mac/QuickBar*.swift
 grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' apps/mac/HiveWebShell.swift
 grep -qF 'should_trade_key' system/server/api/mod.rs
 grep -qF 'preload="metadata"' apps/ui/src/components/right-panel/FullFileDiffViewer.svelte
-grep -qF 'allow="autoplay; fullscreen" allowfullscreen' apps/ui/src/components/inspector/TaskDetailView.svelte
-grep -qF 'upgradeOutcomeMedia' apps/ui/web/mcp-tasks.html
+! grep -qF 'outcome-frame' apps/ui/src/components/inspector/TaskDetailView.svelte
+grep -qF 'data-legacy-html-fallback' apps/ui/src/components/inspector/TaskDetailView.svelte
+! grep -qF 'outcome-frame' apps/ui/web/mcp-tasks.html
 grep -qF 'primeMedia' apps/ui/web/hive-kit.html
 grep -qF 'deadMicWatchdogDecision(' apps/mac/VoiceEngine*.swift
 grep -qF 'currentInputDeviceInfo()' apps/mac/VoiceEngine*.swift

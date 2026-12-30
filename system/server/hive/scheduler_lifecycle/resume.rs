@@ -26,8 +26,8 @@ impl Hive {
         if st == "dropped" && !is_retry {
             return Err("This task was dismissed.".into());
         }
-        if st == "done" && !is_retry && !is_err {
-            return Err("Task is already done.".into());
+        if st == "done" {
+            return Err(Self::done_immutable_err(task_id));
         }
         self.reset_spin_breaker(task_id);
         if aid > 0 {
@@ -67,7 +67,7 @@ impl Hive {
         let (ts, mode) = (now(), s(&task["mode"]));
         if let Some(wait_res) = self.check_resume_deps_and_locks(task_id, aid, &task, ts, (&cur_p, &cur_m, &cur_e, switched)) { return Ok(wait_res); }
         if agent_exists {
-            self.db.run("update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='Resuming…', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?", args!(if mode == "checklist" { "open" } else { "idle" }, ts, task_id));
+            self.db.run("update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='Resuming…', updated=? where id=? and status not in ('done','dropped')", args!(if mode == "checklist" { "open" } else { "idle" }, ts, task_id));
             if !self.is_agent_running(aid) {
                 let sql = if mode == "checklist" { "update agents set status='idle', task_id=case when coalesce(task_id,0)<=0 then ? else task_id end, updated=? where id=?" } else { "update agents set status='idle', task_id=?, updated=? where id=?" };
                 self.db.run(sql, args!(task_id, ts, aid));
@@ -85,7 +85,7 @@ impl Hive {
             let ro = self.is_readonly_subagent_task(task_id);
             if self.session_subagent_pool_counts(parent_tid).running_for(ro) >= SubagentPoolCounts::cap_for(ro) {
                 self.db.run(
-                    "update tasks set agent_id=null, status='queued', needs_is_error=0, needs_kind='', resume_at=0, progress='Queued for available subagent slot…', why=null, need=null, completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?",
+                    "update tasks set agent_id=null, status='queued', needs_is_error=0, needs_kind='', resume_at=0, progress='Queued for available subagent slot…', why=null, need=null, updated=? where id=? and status not in ('done','dropped')",
                     args!(ts, task_id),
                 );
                 self.log(0, task_id, 0, "hive", "Resumed — queued until a subagent slot opens.");
@@ -95,7 +95,7 @@ impl Hive {
         }
         let launch_st = if mode == "checklist" { "open" } else { "queued" };
         self.db.run(
-            "update tasks set agent_id=null, status=?, needs_is_error=0, needs_kind='', resume_at=0, progress='Starting…', why=null, need=null, completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?",
+            "update tasks set agent_id=null, status=?, needs_is_error=0, needs_kind='', resume_at=0, progress='Starting…', why=null, need=null, updated=? where id=? and status not in ('done','dropped')",
             args!(launch_st, ts, task_id),
         );
         self.log(0, task_id, 0, "hive", "Resumed — launching agent.");

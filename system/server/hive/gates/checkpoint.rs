@@ -103,7 +103,7 @@ impl Hive {
     pub(super) fn mark_needs(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) { self.mark_needs_with_kind(agent, task, true, "error", "mark_needs", why, need); }
     pub(in crate::hive) fn mark_needs_gate(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) { self.mark_needs_with_kind(agent, task, false, "harness", "mark_needs_gate", why, need); }
     pub(super) fn mark_needs_with_kind(self: &Arc<Self>, agent: i64, task: i64, is_err: bool, kind: &str, tab_reason: &str, why: &str, need: &str) {
-        self.db.run("update tasks set status='needs', needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'", args!(i64::from(is_err), kind, why, need, format!("[needs] {}", short(why, 220)), now(), task));
+        self.db.run("update tasks set status='needs', needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status not in ('done','dropped')", args!(i64::from(is_err), kind, why, need, format!("[needs] {}", short(why, 220)), now(), task));
         self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
         self.close_agent_tabs(task, tab_reason);
         self.notify_parent_subagent_paused(task, kind, why, need);

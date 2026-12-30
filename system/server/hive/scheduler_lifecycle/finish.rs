@@ -39,7 +39,7 @@ impl Hive {
                 let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
                 if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
             }
-            if is_session_anchor && !is_repeating && s(&info["status"]) == "done" && info["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&info["outcome"]).trim().is_empty() && !self.is_subagent_task(agent, task) {
+            if s(&info["status"]) == "done" {
                 ops::expire_takeover_approvals(self, agent);
                 self.advance_or_set_agent_status(agent, "idle");
                 self.close_agent_tabs(task, "finish_done_anchor");
@@ -52,11 +52,11 @@ impl Hive {
             if !unresolved.is_empty() {
                 let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
                 let wait_human = self.dep_wait_label(&unresolved, &proj).unwrap_or_else(|| "Waiting on prerequisite task".into());
-                let (w, no, nh, nd) = (s(&e["why"]), s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
+                let (w, no, nh, nd) = (s(&e["why"]), s(&e["outcome"]).trim().to_string(), String::new(), s(&e["outcome_diff"]).trim().to_string());
                 let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("{wait_human} — {}", short(w.trim(), 180)) } else { wait_human };
                 let was_done = s(&info["status"]) == "done" || info["completed_at"].as_i64().unwrap_or(0) > 0;
                 let clear_stale = i64::from(was_done && no.is_empty());
-                self.db.run("update tasks set status='waiting_on', completed_at=0, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=case when ?!='' then ? when ?=1 then '' else outcome end, outcome_html=case when ?!='' then ? when ?=1 then '' else outcome_html end, outcome_diff=case when ?!='' then ? when ?=1 then '' else outcome_diff end, reviewed_at=case when ?=1 then 0 else reviewed_at end, progress=?, updated=? where id=?", args!(no.as_str(), no.as_str(), clear_stale, nh.as_str(), nh.as_str(), clear_stale, nd.as_str(), nd.as_str(), clear_stale, i64::from(was_done), prog.clone(), now(), task));
+                self.db.run("update tasks set status='waiting_on', completed_at=0, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=case when ?!='' then ? when ?=1 then '' else outcome end, outcome_html=case when ?!='' then ? when ?=1 then '' else outcome_html end, outcome_diff=case when ?!='' then ? when ?=1 then '' else outcome_diff end, reviewed_at=case when ?=1 then 0 else reviewed_at end, progress=?, updated=? where id=? and status not in ('done','dropped')", args!(no.as_str(), no.as_str(), clear_stale, nh.as_str(), nh.as_str(), clear_stale, nd.as_str(), nd.as_str(), clear_stale, i64::from(was_done), prog.clone(), now(), task));
                 ops::resolve_open_clarifications(self, task, agent, "waiting_on");
                 ops::expire_takeover_approvals(self, agent);
                 self.advance_or_set_agent_status(agent, "idle");
@@ -75,13 +75,13 @@ impl Hive {
                     else if explicit_owner { "owner" }
                     else { ops::infer_needs_kind(&raw_nk, false, &why, &need, is_sub) };
                 let prog = if has_apr { "Waiting for approval in floating window".into() } else { format!("[blocked] {}", short(&need, 240)) };
-                let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
+                let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]).trim().to_string(), String::new(), s(&e["outcome_diff"]).trim().to_string());
                 let no_new_rich = (nh.is_empty() || nh == s(&info["outcome_html"]).trim()) && (nd.is_empty() || nd == s(&info["outcome_diff"]).trim()) && !has_new_refs(&format!("{} {} {}", s(&info["why"]), s(&info["need"]), s(&info["outcome"])), &format!("{nw} {nn} {no}"));
                 if !has_apr && (is_same_substantive_needs(&info, nw, nn, &no, &nh, &nd) || (s(&info["status"]) == "needs" && closed_ck_this_turn && no_new_rich && e["is_error"] != true && e["options"].as_array().is_none_or(|a| a.is_empty()) && e["fields"].as_array().is_none_or(|a| a.is_empty()))) {
-                    self.db.run("update tasks set status='needs', completed_at=0, needs_is_error=?, needs_kind=?, resume_at=0 where id=? and status!='dropped'", args!(i64::from(e["is_error"] == true), needs_kind, task));
+                    self.db.run("update tasks set status='needs', completed_at=0, needs_is_error=?, needs_kind=?, resume_at=0 where id=? and status not in ('done','dropped')", args!(i64::from(e["is_error"] == true), needs_kind, task));
                 } else {
                     let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.is_empty() && s(&info["outcome"]).trim() != no.as_str()) || (!nh.is_empty() && s(&info["outcome_html"]).trim() != nh.as_str()) || (!nd.is_empty() && s(&info["outcome_diff"]).trim() != nd.as_str()));
-                    self.db.run("update tasks set status='needs', completed_at=0, needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and status!='dropped'", args!(i64::from(e["is_error"] == true), needs_kind, nw, nn, no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog, chg, chg, now(), task));
+                    self.db.run("update tasks set status='needs', completed_at=0, needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and status not in ('done','dropped')", args!(i64::from(e["is_error"] == true), needs_kind, nw, nn, no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog, chg, chg, now(), task));
                     if !has_apr && !is_sub && needs_kind == "owner" { ops::save_clarification_with_fields(self, task, &why, &need, &e["options"], &e["fields"]); }
                     else if !has_apr { ops::resolve_open_clarifications(self, task, agent, if is_sub { "routed_to_parent" } else { "non_owner_pause" }); }
                     self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));

@@ -822,7 +822,7 @@ fn tangible_viewable_outcomes_block_empty_hidden_and_hollow_meta_summaries() {
     assert!(verifiers::check_visible_outcome_surface("", "", "", "").is_some());
     assert!(verifiers::check_visible_outcome_surface("   \n<!-- hidden -->", "", "", "").is_some());
     assert!(verifiers::check_visible_outcome_surface("<details><summary>Details</summary>Shipped abc123.</details>", "", "", "").is_some());
-    assert!(verifiers::check_visible_outcome_surface("<details><summary>Details</summary>Log</details>", "<div>Preview</div>", "", "").is_none());
+    assert!(verifiers::check_visible_outcome_surface("<details><summary>Details</summary>Log</details>", "<div>Preview</div>", "", "").is_some());
     let hollow = "Compiled active engineering and UI/design rules into executable DOM (`ui-verify.mjs`), pixel/layout (`mockup-verify.mjs`), AST/structural (`.hive/check-structure.mjs`), and schema/eval verifiers wired into `scripts/verify-ci.sh`, retired script-compiled rules from prose prompt budgets.\n\nShipped to `origin/main` and live on `hive-server` with all 8 local CI checks passing.\n\n<details><summary>Details</summary>- Commits: `731abb91`</details>";
     assert!(verifiers::check_tangible_outcome_structure("Compile and enforce active rules deterministically as executable verifiers", "make more of them deterministic", hollow, "", "", "").unwrap().contains("abstract engineering meta-summary"));
     assert!(verifiers::check_tangible_outcome_structure("Verify and finish Product Demo Video v2 S04-S06 deliverables", "Verify and finish Product Demo Video v2 S04-S06 deliverables", "Done", "", "", "").is_some());
@@ -898,7 +898,8 @@ fn before_after_screenshot_verifier_blocks_prose_only_after_only_and_duplicate_u
     let valid_headings = "### Before\n![Desktop](/api/files/20)\n### After\n![Desktop](/api/files/21)";
     assert!(verifiers::check_before_after_screenshots(valid_headings, "").is_none());
     let valid_html = r#"<figure><figcaption>Before</figcaption><img src="/api/files/30"></figure><figure><figcaption>After</figcaption><img src="/api/files/31"></figure>"#;
-    assert!(verifiers::check_before_after_screenshots("Updated modal spacing.", valid_html).is_none());
+    assert!(verifiers::check_before_after_screenshots("Updated modal spacing.", valid_html).is_some());
+    assert!(verifiers::check_before_after_screenshots(valid_html, "").is_none());
 
     // Backend .rs task with policy=true -> NOT rejected (no screenshots forced on backend tasks).
     assert!(!verifiers::is_ui_visual_task("Fix quote-aware parser in guards.rs", "update cloud/rules/guards.rs and run cargo test", rs_diff));

@@ -29,11 +29,9 @@ pub(super) fn run_end_tasks(ctx: &ToolCtx<'_>) -> ToolResult {
     for (item, prep) in items.into_iter().zip(prepared.into_iter()) {
         let (tid, done) = (prep.tid, prep.done);
         let raw_outcome = item["outcome"].as_str().unwrap_or("");
-        let outcome_html = item["outcome_html"].as_str().unwrap_or("");
         let raw_diff = item["outcome_diff"].as_str().unwrap_or("");
         if is_mcp_live_working(item) {
             let mut p_body = json!({"who": "agent", "outcome": prep.outcome});
-            if !outcome_html.trim().is_empty() { p_body["outcome_html"] = json!(outcome_html); }
             if !raw_diff.trim().is_empty() { p_body["outcome_diff"] = json!(raw_diff); }
             hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&p_body))?;
             live_working_n += 1; closed.push(tid); continue;
@@ -44,7 +42,7 @@ pub(super) fn run_end_tasks(ctx: &ToolCtx<'_>) -> ToolResult {
             auto_diff = task_diff::capture_task_diff_scoped(&folder, tid, raw_outcome, &touched, from_sub);
             auto_diff.as_str()
         } else { raw_diff };
-        let mut body = json!({"done":done,"outcome":prep.outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
+        let mut body = json!({"done":done,"outcome":prep.outcome,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
         if let Some(st) = item["status"].as_str().filter(|x| !x.trim().is_empty()) { body["status"] = json!(st); }
         if !folder.trim().is_empty() { body["folder"] = json!(folder); }
         if !item["depends_on"].is_null() { body["depends_on"] = item["depends_on"].clone(); }

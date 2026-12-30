@@ -65,7 +65,7 @@ impl Hive {
             } else { None };
             if let Some((next_prov, next_mdl, next_eff)) = failover_target {
                 let cur_lbl = crate::setup::label(&cur_p);
-                self.db.run("update tasks set status='queued', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, updated=? where id=? and status!='dropped'", args!(now(), task));
+                self.db.run("update tasks set status='queued', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, updated=? where id=? and status not in ('done','dropped')", args!(now(), task));
                 let mut cfg = json!({"provider": next_prov.as_str(), "effort": next_eff, "resume": true});
                 if !next_mdl.is_empty() { cfg["model"] = json!(next_mdl); }
                 if let Ok(sw) = self.update_task_config(task, &cfg) {
@@ -76,7 +76,7 @@ impl Hive {
                     } else {
                         format!("Auto-switched provider from {cur_lbl} to {nl} ({}) after {cause} ({why}). Re-sign in or switch back anytime in Settings → AI & Harnesses.", s(&sw["model"]))
                     };
-                    self.db.run("update tasks set progress=?, needs_is_error=0, needs_kind='', updated=? where id=?", args!(format!("[failover] Switched to {nl} ({}) after {cause}", s(&sw["model"])), now(), task));
+                    self.db.run("update tasks set progress=?, needs_is_error=0, needs_kind='', updated=? where id=? and status not in ('done','dropped')", args!(format!("[failover] Switched to {nl} ({}) after {cause}", s(&sw["model"])), now(), task));
                     self.log(agent, task, 0, "hive", &switched_lbl);
                     return true;
                 }
@@ -91,7 +91,7 @@ impl Hive {
                 let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
                 if !is_quota && n >= 2 { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
                 let err_flag = i64::from(is_goal);
-                self.db.run("update tasks set status='queued', needs_is_error=?, needs_kind='', resume_at=?, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+                self.db.run("update tasks set status='queued', needs_is_error=?, needs_kind='', resume_at=?, why=?, need=?, progress=?, updated=? where id=? and status not in ('done','dropped')",
                     args!(err_flag, resume_at, why, format!("Auto-resuming in {mins}m — switch provider/model anytime to retry immediately"), format!("[queued] Auto-retrying in {mins}m"), now(), task));
                 self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
                 self.demote_assigned_target_tasks(task, now());

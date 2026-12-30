@@ -6,6 +6,10 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 impl Hive {
+    pub(in crate::hive) fn done_immutable_err(tid: i64) -> String {
+        format!("Task #{tid} is already done and immutable; create a new task via add_tasks for follow-ups.")
+    }
+
     pub(super) fn handle_end_tasks_tool(self: &Arc<Self>, a: &Value, agent: i64, task: i64) -> Result<Value, String> {
         if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
         let mut raw_items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
@@ -30,7 +34,7 @@ impl Hive {
         for item in items {
             let tid = item["task"].as_i64().unwrap_or(0);
             if tid <= 0 { return Err("Give `task` id for end_tasks.".into()); }
-            let Some(row) = self.db.get("select id, title, coalesce(project,'') as project, coalesce(quote,'') as quote, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else {
+            let Some(row) = self.db.get("select id, title, coalesce(project,'') as project, coalesce(quote,'') as quote, agent_id, mode, status, coalesce(completed_at,0) as completed_at, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else {
                 return Err(format!("No such task #{tid}."));
             };
             let allow_root = tid == task && matches!(s(&row["mode"]).as_str(), "checklist" | "direct" | "worker");
@@ -43,6 +47,7 @@ impl Hive {
             let owner_agent = if (is_assigned_target || is_same_named_project_authorized) && row_aid > 0 { row_aid } else { agent };
             let fu_needs_owner = item["done"] == true && item["follow_up"].as_object().is_some_and(|fu| fu.get("options").and_then(Value::as_array).is_some_and(|a| a.len() >= 2) || fu.get("fields").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
             if fu_needs_owner {
+                if s(&row["status"]) == "done" { return Err(Self::done_immutable_err(tid)); }
                 let (mut promoted, fu) = (item.clone(), &item["follow_up"]);
                 promoted["done"] = json!(false); promoted["status"] = json!("waiting_for_owner");
                 let why_s = s(&fu["why"]);

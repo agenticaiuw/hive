@@ -13,26 +13,29 @@ impl Hive {
         }
         let (was_needs, ts) = (s(&task["status"]) == "needs", now());
         let mode = s(&task["mode"]);
-        let has_completed_deliverable = s(&task["status"]) == "done"
+        let is_done_task = s(&task["status"]) == "done";
+        let has_completed_deliverable = is_done_task
             || (task["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&task["outcome"]).trim().is_empty());
         let has_other_task = a["task_id"].as_i64().filter(|&n| n > 0).is_some_and(|n| n != task_id)
             || self.db.get("select 1 from tasks where agent_id=? and id!=? and status!='dropped' and coalesce(assignee,'agent')!='owner' and (status in ('working','open','needs','waiting_on') or id>?) limit 1", args!(agent, task_id, task_id)).is_some();
         let explicit_target_reopen = (follows_up_task_id > 0 && follows_up_task_id == task_id) || text.starts_with("Clarification selected:");
         let is_repeat_trigger = from == "hive" && text.starts_with("Time for this task's next run");
-        let is_done_item = has_completed_deliverable
-            && (mode == "checklist" || (!is_repeat_trigger && from != "owner") || (has_other_task && !explicit_target_reopen));
+        // Once a task is done, never resurrect it to open/working or clear completed_at; still wake the agent below.
+        let is_done_item = is_done_task
+            || (has_completed_deliverable
+                && (mode == "checklist" || (!is_repeat_trigger && from != "owner") || (has_other_task && !explicit_target_reopen)));
         if is_ext_agent {
             let was_idle = matches!(s(&a["status"]).as_str(), "idle" | "done");
             let has_unmet = s(&task["status"]) == "waiting_on" || !self.unresolved_deps(&self.task_deps(task)).is_empty();
             self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
             if !has_unmet && !is_done_item {
-                let sql = if was_needs { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')" } else { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=? and status in ('needs','done','dropped','idle')" };
+                let sql = if was_needs { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','dropped','idle')" } else { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', updated=? where id=? and status in ('needs','dropped','idle')" };
                 self.db.run(sql, args!(ts, task_id));
             }
             if from == "owner" {
                 self.with_evidence_mut(agent, |ev| ev.pending_follows_up = explicit_fu);
                 if !is_done_item {
-                    self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
+                    self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where (id=?1 and status!='done') or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
                 }
                 ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
             }
@@ -84,7 +87,7 @@ impl Hive {
             // Closed TOCTOU window: agent started running before we spawned a new turn.
             if from == "owner" {
                 if was_needs && is_ck && !is_done_item {
-                    self.db.run("update tasks set status='open', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(ts, task_id));
+                    self.db.run("update tasks set status='open', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status!='done'", args!(ts, task_id));
                 }
                 let sid = if opts.existing_msg_ids.len() == 1 && opts.existing_msg_ids[0] > 0 {
                     let mid = opts.existing_msg_ids[0];
@@ -117,15 +120,15 @@ impl Hive {
             self.bump();
             return Ok(DispatchOutcome::Deferred);
         }
-        if !is_done_item && (matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on" | "error" | "failed") || (is_ck && from == "hive-dependency" && s(&task["status"]) == "open" && !self.is_pure_lead_agent(agent))) {
+        if !is_done_item && (matches!(s(&task["status"]).as_str(), "idle" | "needs" | "dropped" | "queued" | "waiting_on" | "error" | "failed") || (is_ck && from == "hive-dependency" && s(&task["status"]) == "open" && !self.is_pure_lead_agent(agent))) {
             let next_st = if is_ck && self.is_pure_lead_agent(agent) && !self.has_active_checklist_subagent(task_id, ts) { "open" } else { "working" };
             if !(from == "hive-dependency" && next_st == s(&task["status"]) && !was_needs) {
-                let sql = if was_needs { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
+                let sql = if was_needs { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status!='done'" } else { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', updated=? where id=? and status!='done'" };
                 self.db.run(sql, args!(next_st, ts, task_id));
             }
         }
         if from == "owner" && !is_done_item {
-            self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
+            self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where (id=?1 and status!='done') or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
         }
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
         if !is_ck && self.is_subagent_task(agent, task_id) { self.activate_assigned_target_tasks(task_id, ts); }

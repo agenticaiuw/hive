@@ -125,7 +125,7 @@ fn repo_rules_json_scoped_filters_violations_to_subagent_files() {
 fn task_outcome_alignment_and_single_instance_generalization_helpers() {
     assert!(check_task_outcome_alignment("Capture screenshots of settings modal", "capture screenshots of settings", "Updated settings modal and verified layout.", "", "").unwrap().contains("visual proof"));
     assert!(check_task_outcome_alignment("Capture screenshots of settings modal", "capture screenshots of settings", "Captured settings modal.\n\n![Settings](/api/files/42)", "", "").is_none());
-    assert!(check_task_outcome_alignment("Render preview for billing card", "render preview", "Rendered preview widget.", "<div>card</div>", "").is_none());
+    assert!(check_task_outcome_alignment("Render preview for billing card", "render preview", "Rendered preview widget.", "<div>card</div>", "").is_some());
     assert!(check_task_outcome_alignment("Capture screenshot", "take a screenshot", "Example: `![fake](/api/files/1)`", "", "").is_some());
     for bad in ["", "Done.", "Completed.", "Fixed.", "All set.", "Bug fixed cleanly."] { assert!(check_task_outcome_alignment("Fix query planner latency bug", "fix query planner latency bug", bad, "", "").is_some(), "expected rejection for {bad:?}"); }
     for ok in ["Done", "Done.", "Updated.", "Renamed."] { assert!(check_task_outcome_alignment("Rename sidebar label to Sessions", "rename sidebar label to Sessions", ok, "", "").is_none(), "expected concise Done allowed for {ok:?}"); }

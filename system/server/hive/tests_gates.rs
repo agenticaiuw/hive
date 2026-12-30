@@ -122,7 +122,7 @@ fn pause_outcome_rejects_dangling_pointers_and_preserves_rich_prior_drafts() {
     // Idempotent repeat of identical outcome must NOT create a duplicate archived revision.
     assert_eq!(post_end(ext_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
     assert_eq!(crate::hive::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap()["outcome_history"].as_array().unwrap().len(), 2);
-    // Completing the task archives v2 (with its outcome_html) and serves archived HTML via ?rev=<id>.
+    // Completing the task archives v2 and /outcome/view is removed (404).
     assert_eq!(post_end(ext_tid, json!({"done": true, "outcome": "All applications submitted.", "outcome_html": "<div>v3 final</div>"})).status, 200);
     let p2 = crate::hive::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap();
     let h2 = p2["outcome_history"].as_array().unwrap();
@@ -130,8 +130,7 @@ fn pause_outcome_rejects_dangling_pointers_and_preserves_rich_prior_drafts() {
     let v2_id = h2[1]["id"].as_i64().unwrap();
     assert!(v2_id > 0);
     let rev_view = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: format!("/api/tasks/{ext_tid}/outcome/view"), query: [("rev".into(), v2_id.to_string())].into_iter().collect(), headers: [("authorization".into(), "Bearer test".into())].into_iter().collect(), body: vec![], peer: "127.0.0.1".into() });
-    assert_eq!(rev_view.status, 200);
-    assert!(String::from_utf8_lossy(&rev_view.body).contains("<div>v2 chart</div>"));
+    assert_eq!(rev_view.status, 404);
     let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Review grant drafts", "quote": "Grant drafts", "estimated_mins": 10}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
     hive.db.run("update tasks set outcome=? where id=?", args!(rich.clone(), sub_tid));
     hive.tool_inner("end_tasks", &json!({"task": sub_tid, "done": false, "why": "Updated status", "need": "Approve Draft B", "outcome": "Second status note: budget line verified.", "options": [{"label": "Approve Draft B", "recommended": true}]}), aid, root_tid).unwrap();
@@ -413,17 +412,18 @@ fn ask_owner_and_end_turn_require_or_preserve_exact_task_without_clobbering_sibl
     assert!(err.contains("Ambiguous target task") && err.contains(&format!("#{t_seal}")) && err.contains(&format!("#{t_audio}")), "got: {err}");
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_seal)).unwrap()["status"]), "working");
 
-    // 3. Explicit `task=t_v5` routes ask_owner ONLY to t_v5, and subsequent after_turn(t_seal) does NOT clobber t_seal!
+    // 3. ask_owner rejects done t_v5; explicit `task=t_audio` routes strictly to t_audio without clobbering t_seal or t_v5.
     let other_tid = hive.db.run("insert into tasks(request_id,title,status,agent_id,mode,at,updated) values(0,'Other session','working',999,'direct',?,?)", args!(ts, ts));
     assert!(hive.tool_inner("ask_owner", &json!({"task":other_tid,"question":"Cross-session?","grounded_in":"x","options":[{"label":"No"}]}), aid, t_seal).unwrap_err().contains("does not belong"));
-    let ok = hive.tool_inner("ask_owner", &json!({"task":t_v5,"question":"Lock in 45M V5 recipe?","grounded_in":"Checked writer depth","options":[{"label":"Lock in 45M V5","recommended":true},{"label":"Stay on V4"}]}), aid, t_seal).unwrap();
-    assert!(s(&ok).contains(&format!("#{t_v5}")));
+    assert!(hive.tool_inner("ask_owner", &json!({"task":t_v5,"question":"Lock in 45M V5 recipe?","grounded_in":"Checked writer depth","options":[{"label":"Lock in 45M V5","recommended":true},{"label":"Stay on V4"}]}), aid, t_seal).unwrap_err().contains("already done and immutable"));
+    let ok = hive.tool_inner("ask_owner", &json!({"task":t_audio,"question":"Lock in 45M V5 recipe?","grounded_in":"Checked writer depth","options":[{"label":"Lock in 45M V5","recommended":true},{"label":"Stay on V4"}]}), aid, t_seal).unwrap();
+    assert!(s(&ok).contains(&format!("#{t_audio}")));
     hive.after_turn(aid, t_seal, "completed", None);
-    let seal_row = hive.db.get("select status, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where id=?", args!(t_seal)).unwrap();
-    let v5_row = hive.db.get("select status, coalesce(need,'') as need from tasks where id=?", args!(t_v5)).unwrap();
+    let (seal_row, audio_row, v5_row) = (hive.db.get("select status, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where id=?", args!(t_seal)).unwrap(), hive.db.get("select status, coalesce(need,'') as need from tasks where id=?", args!(t_audio)).unwrap(), hive.db.get("select status, coalesce(outcome,'') as outcome, completed_at from tasks where id=?", args!(t_v5)).unwrap());
     assert_eq!((s(&seal_row["status"]).as_str(), s(&seal_row["need"]).as_str(), s(&seal_row["outcome"]).as_str()), ("working", "", ""));
-    assert_eq!((s(&v5_row["status"]).as_str(), s(&v5_row["need"]).as_str(), ops::open_clarify_for(&hive, t_v5)["options"].as_array().map(Vec::len)), ("needs", "Lock in 45M V5 recipe?", Some(2)));
+    assert_eq!((s(&audio_row["status"]).as_str(), s(&audio_row["need"]).as_str(), ops::open_clarify_for(&hive, t_audio)["options"].as_array().map(Vec::len), s(&v5_row["status"]).as_str(), s(&v5_row["outcome"]).as_str(), v5_row["completed_at"].as_i64()), ("needs", "Lock in 45M V5 recipe?", Some(2), "done", "Measured 45M-50M knee.", Some(ts)));
     assert!(ops::open_clarify_for(&hive, t_seal).is_null());
+    hive.db.run("update tasks set status='working', need=null where id=?", args!(t_audio)); ops::resolve_open_clarifications(&hive, t_audio, aid, "reset");
 
     // 4. end_tasks(task=t_audio, done=false) followed by end_turn(done=false) parks cleanly without clobbering t_seal!
     hive.db.run("update tasks set status='done' where id=?", args!(t_v5));

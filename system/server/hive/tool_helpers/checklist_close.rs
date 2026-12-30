@@ -7,22 +7,31 @@ use std::sync::Arc;
 
 impl Hive {
     pub(crate) fn close_checklist_task_done(self: &Arc<Self>, agent: i64, tid: i64, row: &Value, item: &Value, ts: i64, caller_task_id: i64) -> Result<Value, String> {
+        let already_done = s(&row["status"]) == "done";
         let (old_out, old_html, old_diff, old_ctrl) = (s(&row["outcome"]), s(&row["outcome_html"]), s(&row["outcome_diff"]), s(&row["controls_json"]));
         let (existing_updated, existing_reviewed) = (row["updated"].as_i64().unwrap_or(0), row["reviewed_at"].as_i64().unwrap_or(0));
         let has_existing = !old_out.trim().is_empty() || !old_html.trim().is_empty() || !old_diff.trim().is_empty() || !old_ctrl.trim().is_empty();
-        let (keep_req, raw_out, out_html, out_diff) = (item["keep_outcome"] == true, s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
+        let (keep_req, raw_out, req_html, out_html, out_diff) = (item["keep_outcome"] == true, s(&item["outcome"]), s(&item["outcome_html"]), String::new(), s(&item["outcome_diff"]));
         let controls_json = item.get("setting_controls").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|a| serde_json::to_string(a).ok()).unwrap_or_default();
+        let would_overwrite_done = !keep_req && (
+            (!raw_out.trim().is_empty() && raw_out.trim() != old_out.trim())
+            || (!req_html.trim().is_empty() && req_html.trim() != old_html.trim())
+            || (!out_diff.trim().is_empty() && out_diff.trim() != old_diff.trim())
+            || (!controls_json.is_empty() && controls_json != old_ctrl.trim())
+        );
+        if already_done && has_existing && would_overwrite_done {
+            return Err(Self::done_immutable_err(tid));
+        }
         let caller_empty = raw_out.trim().is_empty() && out_html.trim().is_empty() && out_diff.trim().is_empty() && controls_json.is_empty();
         if caller_empty && !has_existing {
             return Err(format!("Give a concrete verified `outcome`, `outcome_html`, `outcome_diff`, or `setting_controls` when closing task #{tid}."));
         }
         let out = if keep_req || raw_out.trim().is_empty() { String::new() } else { self.auto_upload_outcome_images(&raw_out, &self.task_folder(tid)) };
-        if item["manual"] != true {
+        if item["manual"] != true && !already_done {
             let unresolved: Vec<i64> = self.unresolved_deps(&self.task_deps(row)).into_iter().filter(|&d| d != caller_task_id).collect();
             if !unresolved.is_empty() {
-                if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                 let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
-                self.db.run("update tasks set status='waiting_on', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress='Deliverable saved — waiting on prerequisites', completed_at=0, updated=? where id=?", args!(out.trim(), out.trim(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), controls_json.as_str(), controls_json.as_str(), ts, tid));
+                self.db.run("update tasks set status='waiting_on', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress='Deliverable saved — waiting on prerequisites', completed_at=0, updated=? where id=? and status not in ('done','dropped')", args!(out.trim(), out.trim(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), controls_json.as_str(), controls_json.as_str(), ts, tid));
                 ops::resolve_open_clarifications(self, tid, agent, "waiting_on");
                 self.close_agent_tabs(tid, "end_tasks_waiting_on");
                 return Ok(json!({"id": tid, "status": "waiting_on", "waiting_on": unresolved, "note": format!("Deliverable saved on task #{tid}, but prerequisite(s) {wait_lbl} are not done yet — kept in `waiting_on` instead of marking done prematurely.")}));
@@ -53,13 +62,16 @@ impl Hive {
             }
             Some((fq, fwhy, json!(fopts), json!(ffields)))
         } else { None };
-        let (preserve_existing, engaged_or_followup) = self.should_preserve_existing_outcome(agent, tid, row, item, &out, &out_html, &out_diff, &controls_json);
+        let (preserve_existing, engaged_or_followup) = if already_done && has_existing {
+            (true, true)
+        } else {
+            self.should_preserve_existing_outcome(agent, tid, row, item, &out, &out_html, &out_diff, &controls_json)
+        };
         if preserve_existing {
             if let Some(err) = hive_rules::verifiers::check_visible_outcome_surface(&old_out, &old_html, &old_diff, &old_ctrl) {
                 return Err(format!("Task #{tid} existing outcome cannot be preserved: {err}"));
             }
         } else {
-            if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             if let Some(err) = hive_rules::verifiers::check_visible_outcome_surface(&out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if parsed_follow_up.is_none() {
@@ -130,12 +142,14 @@ impl Hive {
             let new_reviewed = if engaged_or_followup {
                 if s(&row["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
             } else { existing_reviewed };
-            self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
+            if !(already_done && has_existing && row["completed_at"].as_i64().unwrap_or(0) > 0) {
+                self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
+            }
         } else {
             let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
             let prog = format!("[done] {}", short(summary_src, 240));
             let changed = i64::from(s(&row["status"]) != "done" || old_out.trim() != out.trim() || old_html.trim() != out_html.trim() || old_diff.trim() != out_diff.trim());
-            self.db.run("update tasks set status='done', needs_kind='', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, changed, changed, ts, tid));
+            self.db.run("update tasks set status='done', needs_kind='', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and (status!='done' or (trim(coalesce(outcome,''))='' and trim(coalesce(outcome_html,''))='' and trim(coalesce(outcome_diff,''))='' and trim(coalesce(controls_json,''))=''))", args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, changed, changed, ts, tid));
         }
         ops::resolve_open_clarifications(self, tid, agent, "task_done");
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));

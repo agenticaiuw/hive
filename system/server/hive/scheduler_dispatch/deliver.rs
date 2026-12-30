@@ -90,15 +90,15 @@ impl Hive {
                 self.log(0, task_id, request, from, text);
             }
             let ts = now();
-            if (from == "owner" && (dep_dropped || s(&task["status"]) == "done")) || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "queued" | "waiting_on") {
-                self.db.run(if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=?" }, args!(ts, task_id));
-            } else { self.db.run("update tasks set updated=? where id=?", args!(ts, task_id)); }
-            if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
+            if s(&task["status"]) != "done" && ((from == "owner" && dep_dropped) || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "queued" | "waiting_on")) {
+                self.db.run(if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=? and status!='done'" } else { "update tasks set status='open', why=null, need=null, progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=? and status!='done'" }, args!(ts, task_id));
+            } else { self.db.run("update tasks set updated=? where id=? and status!='done'", args!(ts, task_id)); }
+            if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=? and status!='done'", args!(task_id)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
             self.mark_delivered_msg_ids(opts.existing_msg_ids);
             self.bump();
             return Ok(DispatchOutcome::Delivered);
         };
-        if dep_dropped && (from == "owner" || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done")) { self.db.run("update tasks set depends_on=0, depends_on_json='' where id=?", args!(task_id)); }
+        if dep_dropped && s(&task["status"]) != "done" && (from == "owner" || matches!(s(&task["status"]).as_str(), "needs" | "dropped")) { self.db.run("update tasks set depends_on=0, depends_on_json='' where id=? and status!='done'", args!(task_id)); }
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let is_ext_agent = s(&a["role"]) == "external" || s(&a["kind"]) == "claude";
         // Active native worker live-steer path:

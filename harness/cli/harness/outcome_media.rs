@@ -258,8 +258,8 @@ pub(crate) fn prepare_and_check_batch_with(items: &[&Value], folder: &str, proje
     for &item in items {
         let tid = item["task"].as_i64().filter(|&n| n > 0).ok_or("give task as a positive number")?;
         let (done, raw_outcome) = (item["done"] == true, item["outcome"].as_str().unwrap_or(""));
-        if done && raw_outcome.trim().is_empty() && item["outcome_html"].as_str().unwrap_or("").trim().is_empty() && item["outcome_diff"].as_str().unwrap_or("").trim().is_empty() {
-            return Err(format!("Cannot mark task #{tid} done without a concrete `outcome`, `outcome_html`, or `outcome_diff` describing what has ALREADY been delivered, rendered, or verified."));
+        if done && raw_outcome.trim().is_empty() && item["outcome_diff"].as_str().unwrap_or("").trim().is_empty() {
+            return Err(format!("Cannot mark task #{tid} done without a concrete `outcome` or `outcome_diff` describing what has ALREADY been delivered, rendered, or verified."));
         }
         let mut keys = Vec::new();
         if done && !raw_outcome.trim().is_empty() {

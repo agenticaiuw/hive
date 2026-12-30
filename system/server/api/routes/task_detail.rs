@@ -136,16 +136,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             }
             None => Res::err(404, "Task not found."),
         },
-        ("GET", ["api", "tasks", _, "outcome", "view"]) => match crate::hive::catchup_view::task_outcome_view_row(hive, id(2), req.q("rev").parse::<i64>().unwrap_or(0)) {
-            Some(r) if !s(&r["outcome_html"]).trim().is_empty() => {
-                let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
-                let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
-                let html = s(&r["outcome_html"]).replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(req)))));
-                Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"task":tid,"state":st})))
-                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; frame-src 'self' {host}/api/files/ http://127.0.0.1:* http://localhost:* blob:; img-src 'self' data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; font-src 'self' data: {host}/inter.woff2 http://127.0.0.1:* http://localhost:*; connect-src 'self' {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/tasks/{tid}/context {host}/api/settings/apply {host}/api/settings/catalog http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"))
-            }
-            _ => Res::err(404, "No interactive HTML outcome for this task."),
-        },
+        ("GET", ["api", "tasks", _, "outcome", "view"]) => Res::err(404, "HTML outcome widgets have been removed; outcomes render as Markdown and images."),
         ("POST", ["api", "tasks", _, "handoff-node"]) => {
             let tid = id(2);
             let tgt = s(&b["target"]).trim().to_ascii_lowercase();

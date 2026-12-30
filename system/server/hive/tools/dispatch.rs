@@ -17,6 +17,9 @@ impl Hive {
         match name {
             "ask_owner" => {
                 let target_tid = self.resolve_clarify_target_task(agent, task, a["task"].as_i64().unwrap_or(0))?;
+                if self.db.get("select status from tasks where id=?", args!(target_tid)).is_some_and(|r| s(&r["status"]) == "done") {
+                    return Err(Self::done_immutable_err(target_tid));
+                }
                 if let Some(apr) = self.turn_decided_approval(agent, target_tid) { return Err(Self::approval_decision_directive(&apr)); }
                 if ops::has_pending_approval(self, agent, target_tid) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());

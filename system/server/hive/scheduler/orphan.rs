@@ -7,7 +7,7 @@ impl Hive {
         let ts = now();
         let is_sub = self.is_subagent_task(agent, task) || self.owning_lead_task_for(task, agent).is_some();
         self.db.run(
-            "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+            "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status not in ('done','dropped')",
             args!(why, need, format!("[needs] {}", short(why, 220)), ts, task),
         );
         self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));

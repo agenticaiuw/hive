@@ -15,7 +15,7 @@ fn visible_surface_rejects_empty_comment_only_and_details_only_outcomes() {
             "expected rejection for {bad:?}"
         );
     }
-    assert!(check_visible_outcome_surface("", "<div>Preview</div>", "", "").is_none());
+    assert!(check_visible_outcome_surface("", "<div>Preview</div>", "", "").is_some(), "legacy outcome_html must not satisfy empty outcome surface");
     assert!(check_visible_outcome_surface("<details><summary>Log</summary>ok</details>", "", "--- a\n+++ b\n", "").is_none());
     assert!(check_visible_outcome_surface("![Shot](/api/files/1)", "", "", "").is_none());
     assert!(check_visible_outcome_surface("```sh\nPASS: 12/12\n```", "", "", "").is_none());

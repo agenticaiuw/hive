@@ -79,7 +79,7 @@ pub(crate) fn parse_semantic_deliverable_verdict(v: &Value) -> Result<(), String
         reason
     };
     let hint = if suggestion.is_empty() {
-        "Render concrete viewable deliverables directly above `<details>` (e.g. before/after examples, a comparison table, live output/code snippet, screenshot/visual, or `outcome_html`/`outcome_diff`).".to_string()
+        "Render concrete viewable deliverables directly above `<details>` (e.g. before/after examples, a comparison table, live output/code snippet, screenshot/visual, or `outcome_diff`).".to_string()
     } else {
         suggestion
     };

@@ -94,6 +94,9 @@ impl Hive {
     }
 
     pub(crate) fn pause_checklist_task(self: &Arc<Self>, agent: i64, tid: i64, row: &Value, item: &Value, ts: i64) -> Result<Value, String> {
+        if s(&row["status"]) == "done" {
+            return Err(Self::done_immutable_err(tid));
+        }
         let mut deps = Self::parse_depends_on(&item["depends_on"]);
         for d in Self::parse_depends_on(&item["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }
         let explicit_clear_deps = item.get("depends_on").is_some_and(|v| {
@@ -115,27 +118,25 @@ impl Hive {
             let wait_human = self.dep_wait_label(&unresolved, &s(&row["project"])).unwrap_or_else(|| "Waiting on prerequisite task".into());
             let w = s(&item["why"]);
             let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("{wait_human} — {}", short(w.trim(), 180)) } else { wait_human };
-            let (raw_out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
-            if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+            let (raw_out, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_diff"]));
             let was_done = s(&row["status"]) == "done" || row["completed_at"].as_i64().unwrap_or(0) > 0 || self.db.get("select coalesce(completed_at,0) as ca from tasks where id=?", args!(tid)).is_some_and(|r| r["ca"].as_i64().unwrap_or(0) > 0);
             let (next_out, clear_stale_rich, reset_rev) = if !raw_out.trim().is_empty() {
                 (raw_out.trim().to_string(), 0i64, i64::from(was_done || s(&row["outcome"]).trim() != raw_out.trim()))
             } else if was_done { (String::new(), 1i64, 1i64) } else { (s(&row["outcome"]), 0i64, 0i64) };
             self.db.run(
-                "update tasks set status='waiting_on', completed_at=0, needs_is_error=0, needs_kind='', why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? when ?=1 then '' else outcome_html end, outcome_diff=case when ?!='' then ? when ?=1 then '' else outcome_diff end, reviewed_at=case when ?=1 then 0 else reviewed_at end, progress=?, updated=? where id=?",
-                args!(next_out, out_html.trim(), out_html.trim(), clear_stale_rich, out_diff.trim(), out_diff.trim(), clear_stale_rich, reset_rev, prog, ts, tid),
+                "update tasks set status='waiting_on', completed_at=0, needs_is_error=0, needs_kind='', why=null, need=null, outcome=?, outcome_diff=case when ?!='' then ? when ?=1 then '' else outcome_diff end, reviewed_at=case when ?=1 then 0 else reviewed_at end, progress=?, updated=? where id=? and status not in ('done','dropped')",
+                args!(next_out, out_diff.trim(), out_diff.trim(), clear_stale_rich, reset_rev, prog, ts, tid),
             );
             ops::resolve_open_clarifications(self, tid, agent, "waiting_on");
             return Ok(json!({"id": tid, "status": "waiting_on"}));
         }
         if let Some(apr) = self.turn_decided_approval(agent, tid) { return Err(Self::approval_decision_directive(&apr)); }
         if ops::has_pending_approval(self, agent, tid) {
-            let (out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
-            if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
-            let out = self.prepare_pause_outcome(tid, &out, "", "", !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
-            let repause = s(&row["status"]) == "needs" && self.is_semantic_repause(tid, row, "", "", &out, &out_html, &out_diff, &[], &[]);
-            let changed = i64::from(!repause && (s(&row["status"]) != "needs" || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
-            self.db.run("update tasks set status='needs', completed_at=0, needs_kind='owner', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
+            let (out, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_diff"]));
+            let out = self.prepare_pause_outcome(tid, &out, "", "", !out_diff.trim().is_empty())?;
+            let repause = s(&row["status"]) == "needs" && self.is_semantic_repause(tid, row, "", "", &out, "", &out_diff, &[], &[]);
+            let changed = i64::from(!repause && (s(&row["status"]) != "needs" || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
+            self.db.run("update tasks set status='needs', completed_at=0, needs_kind='owner', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and status not in ('done','dropped')", args!(out.as_str(), out.as_str(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
             ops::resolve_open_clarifications(self, tid, agent, "pending_approval");
             return Ok(json!({"id": tid, "status": "needs", "waiting_on_approval": true}));
         }
@@ -150,16 +151,15 @@ impl Hive {
         } else if st_enum == "blocked" && item["options"].as_array().is_none_or(Vec::is_empty) {
             Vec::new()
         } else { Self::normalize_pause_options(&item["options"])? };
-        let (out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
-        if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
-        let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
+        let (out, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_diff"]));
+        let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_diff.trim().is_empty())?;
         let is_sub = self.is_subagent_task(agent, tid);
         let pause_kind = if is_sub { "parent" } else if st_enum == "waiting_for_owner" { "owner" } else if st_enum == "blocked" && opts.is_empty() && fields.is_empty() { ops::infer_needs_kind("blocked", false, &why, &need, false) } else { "owner" };
         if !is_sub && pause_kind == "owner" { Self::validate_waiting_for_owner_not_parked(&why, &need, &opts, &fields)?; }
         let prog = format!("[blocked] {}", short(need.trim(), 240));
-        let repause = self.is_semantic_repause(tid, row, why.trim(), need.trim(), &out, &out_html, &out_diff, &opts, &fields);
-        let changed = i64::from(!repause && (s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
-        self.db.run("update tasks set status='needs', completed_at=0, needs_kind=?, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(pause_kind, why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
+        let repause = self.is_semantic_repause(tid, row, why.trim(), need.trim(), &out, "", &out_diff, &opts, &fields);
+        let changed = i64::from(!repause && (s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
+        self.db.run("update tasks set status='needs', completed_at=0, needs_kind=?, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and status not in ('done','dropped')", args!(pause_kind, why.trim(), need.trim(), out.as_str(), out.as_str(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
         if is_sub {
             ops::resolve_open_clarifications(self, tid, agent, "routed_to_parent");
             self.notify_parent_subagent_paused(tid, "parent", why.trim(), need.trim());

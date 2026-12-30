@@ -97,7 +97,7 @@ test('Retired legacy web dashboard shell is removed and shared Svelte 5 app enfo
 
   assert.ok(topBar.includes("'Prompts'") && topBar.includes("'Not started'") && topBar.includes("'In progress'") && topBar.includes("'Done'"));
   assert.ok(sidebar.includes('data-nav-home="1"') && sidebar.includes('data-nav-addons="1"') && sidebar.includes('data-sidebar-seg="projects"') && sidebar.includes('data-sidebar-seg="sessions"'));
-  assert.ok(detail.includes('allow="autoplay; fullscreen" allowfullscreen') && detail.includes('⌘E') && detail.includes('⌘L') && detail.includes('<span>Updates</span>') && detail.includes('New update available') && detail.includes('outcome/view?rev='));
+  assert.ok(!detail.includes('outcome-frame') && detail.includes('data-legacy-html-fallback') && detail.includes('⌘E') && detail.includes('⌘L') && detail.includes('<span>Updates</span>') && detail.includes('New update available') && !detail.includes('outcome/view?rev='));
   assert.ok(lightbox.includes('data-lb-prev="1"') && lightbox.includes('data-lb-next="1"') && lightbox.includes('data-lb-count="1"') && lightbox.includes('data-lb-quote="1"'));
   assert.ok(timeline.includes('data-prompt-timeline="1"') && !timeline.includes('>You<') && !timeline.includes('v5-tl-replies'));
   assert.ok(review.includes('data-structured-review=') && review.includes('data-clarify-option='));

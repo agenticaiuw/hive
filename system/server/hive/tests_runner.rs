@@ -11,7 +11,7 @@ fn merge_end_turn_preserves_mcp_options_and_goal_cmd_ignores_quotes() {
     let short_fin = json!({"done":true,"outcome":"Done.","reply":""}).to_string();
     let merged_done: Value = serde_json::from_str(&merge_end_turn(Some(&rich_end), &short_fin)).unwrap();
     assert_eq!(merged_done["outcome"], "Verified fix with proof ![shot](/api/files/1) and 42/42 tests green.");
-    assert_eq!(merged_done["outcome_html"], "<div>report</div>");
+    assert!(merged_done.get("outcome_html").is_none());
     assert_eq!(merged_done["reply"], "All verified.");
     assert!(Hive::has_goal_command("/goal ship this"));
     assert!(Hive::has_goal_command("note\n  /GOAL keep working"));

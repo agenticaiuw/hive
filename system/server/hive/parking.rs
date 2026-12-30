@@ -73,10 +73,9 @@ impl Hive {
     }
 
     fn apply_parked_row(self: &Arc<Self>, agent: i64, tid: i64, item: &Value, ts: i64, upload_imgs: bool) -> Result<(), String> {
-        let (raw_out, out_html, out_diff, why, need) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]), s(&item["why"]), s(&item["need"]));
-        if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+        let (raw_out, out_diff, why, need) = (s(&item["outcome"]), s(&item["outcome_diff"]), s(&item["why"]), s(&item["need"]));
         let out = if upload_imgs && !raw_out.trim().is_empty() { self.auto_upload_outcome_images(&raw_out, &self.task_folder(tid)) } else { raw_out };
-        self.db.run("update tasks set status='idle', completed_at=0, needs_kind='', needs_is_error=0, resume_at=0, why=case when ?!='' then ? else why end, need=case when ?!='' then ? else need end, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, updated=? where id=? and status not in ('done','dropped')", args!(why.trim(), why.trim(), need.trim(), need.trim(), out.trim(), out.trim(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), PARKED_PROGRESS, ts, tid));
+        self.db.run("update tasks set status='idle', completed_at=0, needs_kind='', needs_is_error=0, resume_at=0, why=case when ?!='' then ? else why end, need=case when ?!='' then ? else need end, outcome=case when ?!='' then ? else outcome end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, updated=? where id=? and status not in ('done','dropped')", args!(why.trim(), why.trim(), need.trim(), need.trim(), out.trim(), out.trim(), out_diff.trim(), out_diff.trim(), PARKED_PROGRESS, ts, tid));
         self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, tid));
         ops::resolve_open_clarifications(self, tid, agent, "parked");
         self.close_agent_tabs(tid, "park_task"); self.log(agent, tid, 0, "hive", "Parked for later.");
@@ -103,6 +102,9 @@ impl Hive {
     }
 
     pub(crate) fn park_checklist_task_from_tool(self: &Arc<Self>, agent: i64, tid: i64, item: &Value, ts: i64) -> Result<Value, String> {
+        if self.db.get("select status from tasks where id=?", args!(tid)).is_some_and(|r| s(&r["status"]) == "done") {
+            return Err(Self::done_immutable_err(tid));
+        }
         self.apply_parked_row(agent, tid, item, ts, true)?;
         let unblocked = crate::hive::catchup_view::unblock_dependents_released(self, tid, Some("parked"));
         let mut entry = json!({"id": tid, "status": "idle", "parked": true, "progress": PARKED_PROGRESS});
@@ -138,7 +140,7 @@ impl Hive {
         }
         let (dp, dj) = (dep_ids.first().copied().unwrap_or(0), if dep_ids.is_empty() { String::new() } else { json!(dep_ids).to_string() });
         let wait_prog = self.shared_resource_wait_progress(&auto_deps, &overlap_paths, &proj).or_else(|| self.dep_wait_label(&unmet, &proj)).unwrap_or_else(|| "Waiting on prerequisite task(s)".into());
-        self.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?", args!(dp, dj, wait_prog.clone(), ts, task_id));
+        self.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, updated=? where id=? and status not in ('done','dropped')", args!(dp, dj, wait_prog.clone(), ts, task_id));
         if !writes.is_empty() || !reads.is_empty() || !auto_deps.is_empty() { self.save_task_footprint_with_auto((task_id, aid, ts), (&proj, &folder_norm), (&writes, &reads), &auto_deps); }
         ops::resolve_open_clarifications(self, task_id, aid, "resumed_waiting_on");
         self.log(aid, task_id, 0, "hive", &format!("Resumed — queued in waiting_on: {wait_prog}")); self.bump();

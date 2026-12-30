@@ -123,7 +123,7 @@ impl Hive {
             let out_uploaded = self.auto_upload_outcome_images(&s(&norm["outcome"]), &out_folder);
             let mut rec = json!({
                 "done": done_flag, "status": status_str, "reply": s(&norm["reply"]), "outcome": out_uploaded,
-                "outcome_html": s(&norm["outcome_html"]), "outcome_diff": s(&norm["outcome_diff"]),
+                "outcome_diff": s(&norm["outcome_diff"]),
                 "setting_controls": norm["setting_controls"], "influences": norm["influences"],
                 "why": s(&norm["why"]), "need": s(&norm["need"]), "options": norm["options"],
                 "fields": norm["fields"], "human_required": norm["human_required"], "_from_mcp_end_turn": true

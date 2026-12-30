@@ -235,7 +235,7 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     unmount(cBare);
   });
 
-  it('wires TaskDetailView rule/task link delegation, Listen/Mark done, selection-only Quote pill, collapsible sections, iframe bridge, and same-project stepper', async () => {
+  it('wires TaskDetailView rule/task link delegation, Listen/Mark done, selection-only Quote pill, collapsible sections, legacy outcome_html fallback, and same-project stepper', async () => {
     const fetchCalls: Array<{ url: string; body?: Record<string, unknown> }> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       fetchCalls.push({ url: String(input), body: typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined });
@@ -366,27 +366,27 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(onopentask).toHaveBeenCalledWith(88);
     unmount(view2);
 
-    // Outcome HTML iframe + window message bridge (openNative, applySetting, pointPick, quote, selection, clearSelection)
+    // Legacy outcome_html never renders an iframe or wires postMessage bridges; shows a plain fallback note when outcome Markdown is empty.
+    onopentask.mockClear();
+    oneditsettings.mockClear();
+    onquote.mockClear();
+    const fetchCountBeforeLegacy = fetchCalls.length;
     const htmlView = mount(TaskDetailView, {
       target: host,
       props: { ...props, outcome: { id: 71, title: 'Widget', status: 'done', outcome: '', outcome_html: '<div>hi</div>' }, task: { id: 71, title: 'Widget', status: 'done' } },
     });
     flushSync();
-    const frame = host.querySelector<HTMLIFrameElement>('iframe.outcome-frame')!;
-    expect(frame.getAttribute('src')).toBe('/api/tasks/71/outcome/view');
-    expect(frame.getAttribute('allow')).toBe('autoplay; fullscreen');
-    expect(frame.hasAttribute('allowfullscreen')).toBe(true);
+    expect(host.querySelector('iframe.outcome-frame')).toBeNull();
+    expect(host.querySelector('iframe')).toBeNull();
+    expect(host.querySelector('[data-legacy-html-fallback="1"]')?.textContent).toContain('Legacy HTML widget');
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:openNative', body: { target: 'hive://task/123' } } }));
-    expect(onopentask).toHaveBeenCalledWith(123);
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:openNative', body: { target: 'hive://rule/19' } } }));
-    expect(oneditsettings).toHaveBeenCalledWith('r:19');
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:applySetting', body: { key: 'dev_mode', value: true } } }));
-    await vi.waitFor(() => { expect(fetchCalls.some((c) => c.url === '/api/settings/apply' && c.body?.key === 'dev_mode')).toBe(true); });
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:pointPick', body: { label: 'Chart', selector: '.chart', text: 'Q4' } } }));
-    expect(onquote).toHaveBeenCalledWith(expect.objectContaining({ kind: 'element', selector: '.chart', taskId: 71 }));
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:selection', body: { text: 'From iframe', rect: { left: 10, top: 60, width: 80, height: 18 } } } })); flushSync();
-    expect(host.querySelector('[data-selection-quote-pill="1"]')).not.toBeNull();
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:clearSelection' } })); flushSync();
+    expect(onopentask).not.toHaveBeenCalled();
+    expect(oneditsettings).not.toHaveBeenCalled();
+    expect(onquote).not.toHaveBeenCalled();
+    expect(fetchCalls.length).toBe(fetchCountBeforeLegacy);
     expect(host.querySelector('[data-selection-quote-pill="1"]')).toBeNull();
     unmount(htmlView);
 
@@ -525,7 +525,7 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
       target: host,
       props: {
         task: { id: 81, title: 'File refs', status: 'done' },
-        outcome: { id: 81, title: 'File refs', status: 'done', outcome: 'Updated `system/server/hive/parking.rs:1,21-42` and `harness/cli/app_gen/ui.rs:15-16,169`.' },
+        outcome: { id: 81, title: 'File refs', status: 'done', outcome: 'Updated `system/server/hive/parking.rs:1,21-42`, `harness/cli/app_gen/ui.rs:15-16,169`, and `apps/ui/verify/deslop-dom.mjs:278`.' },
         devMode: false, now: 1_700_000_000_000,
         onback: vi.fn(), onopenfile, onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(),
       },
@@ -535,7 +535,7 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(onopenfile).toHaveBeenNthCalledWith(1, { path: 'system/server/hive/parking.rs', taskId: 81, line: 1 });
     host.querySelector<HTMLElement>('a[data-hive-file="harness/cli/app_gen/ui.rs"] code')!.click();
     expect(onopenfile).toHaveBeenNthCalledWith(2, { path: 'harness/cli/app_gen/ui.rs', taskId: 81, line: 15 });
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:openNative', body: { target: 'apps/ui/verify/deslop-dom.mjs:278' } } }));
+    host.querySelector<HTMLElement>('a[data-hive-file="apps/ui/verify/deslop-dom.mjs"] code')!.click();
     expect(onopenfile).toHaveBeenNthCalledWith(3, { path: 'apps/ui/verify/deslop-dom.mjs', taskId: 81, line: 278 });
     unmount(view);
   });

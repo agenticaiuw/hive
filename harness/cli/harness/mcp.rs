@@ -32,7 +32,7 @@ pub const HTTP_MCP_ADDR: &str = "127.0.0.1:8793";
 pub const HTTP_MCP_URL: &str = "http://127.0.0.1:8793/mcp";
 pub(super) const MCP_SCHEMA_VER: u64 = 2;
 pub(super) const MCP_END_TASKS_FIELDS: &[&str] = &[
-    "task", "status", "done", "outcome", "outcome_html", "outcome_diff", "bug_class",
+    "task", "status", "done", "outcome", "outcome_diff", "bug_class",
     "not_a_bug_class_reason", "why", "need", "depends_on", "options", "fields", "influences",
 ];
 

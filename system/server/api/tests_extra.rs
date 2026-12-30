@@ -417,7 +417,7 @@ fn video_head_range_outcome_csp_and_removed_legacy_routes() {
     let r_key_auth_range = handle(&hive, req("GET", &format!("/api/files/{fid}"), &[("key", &token)], &[("authorization", &auth), ("range", "bytes=4-7")], &[], "127.0.0.1"));
     assert_eq!((r_key_auth_range.status, r_key_auth_range.body.as_slice()), (206, b"4567".as_slice()));
 
-    // /api/tasks/:id/outcome/view CSP includes 'self' for img-src, media-src, frame-src, font-src
+    // /api/tasks/:id/outcome/view is removed (404) even for legacy tasks with outcome_html
     let tid = hive.add_task(0, &json!({"title":"Video outcome"}));
     hive.db.run(
         "update tasks set outcome_html=? where id=?",
@@ -427,16 +427,7 @@ fn video_head_range_outcome_csp_and_removed_legacy_routes() {
         &hive,
         req("GET", &format!("/api/tasks/{tid}/outcome/view"), &[], &[("authorization", &auth), ("host", "127.0.0.1:8790")], &[], "127.0.0.1"),
     );
-    assert_eq!(out_view.status, 200);
-    let csp = out_view.headers.iter().find(|(k, _)| k == "Content-Security-Policy").map(|(_, v)| v.as_str()).unwrap_or("");
-    for dir in [
-        "media-src 'self' data: blob: 127.0.0.1:8790/api/files/",
-        "img-src 'self' data: blob: 127.0.0.1:8790/api/files/",
-        "frame-src 'self' 127.0.0.1:8790/api/files/",
-        "font-src 'self' data: 127.0.0.1:8790/inter.woff2",
-    ] {
-        assert!(csp.contains(dir), "missing `{dir}` in outcome CSP: {csp}");
-    }
+    assert_eq!(out_view.status, 404);
 
     // Machine Browser render endpoint is removed (404)
     let mr = handle(&hive, req("POST", "/api/browser/machine-render", &[], &[("authorization", &auth)], br#"{"url":"https://example.com"}"#, "127.0.0.1"));
@@ -494,14 +485,15 @@ fn subagent_resume_succeeds_across_paused_errored_quota_stale_working_and_missin
     assert_eq!((s(&r3["status"]).as_str(), r3["needs_is_error"].as_i64()), ("working", Some(0)));
     assert!(r3["agent_id"].as_i64().unwrap_or(0) > 0 && r3["agent_id"].as_i64() != Some(999999));
 
-    // 4. Legacy /retry route returns 404; /resume with retry=true on a done subagent succeeds cleanly with 200.
+    // 4. Legacy /retry route returns 404; /resume with retry=true refuses to resurrect a done subagent.
     let a4 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','subagent','Sub Done','done',1,1)", &[]);
     let t4 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,provider,model,effort,agent_id,mode,at,updated) values(0,'hive','Sub Done','q','[\"vm\"]','done','antigravity','gemini-helium','low',?,'direct',1,1)", args!(a4));
     hive.db.run("update agents set task_id=? where id=?", args!(t4, a4));
     assert_eq!(call("POST", &format!("/api/tasks/{t4}/retry"), json!({})).0, 404);
     let (st4, v4) = call("POST", &format!("/api/tasks/{t4}/resume"), json!({"retry": true}));
-    assert_eq!((st4, v4["ok"].as_bool()), (200, Some(true)));
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t4)).unwrap()["status"]), "working");
+    assert_eq!(st4, 409);
+    assert!(s(&v4["error"]).contains("already done and immutable"), "unexpected resume error: {v4}");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t4)).unwrap()["status"]), "done");
 
     std::fs::remove_dir_all(state).ok();
 }

@@ -13,15 +13,14 @@ use serde_json::{json, Value};
 pub(crate) fn apply_live_working_outcome(hive: &Hive, tid: i64, aid: i64, cur_st: &str, prev_started: i64, b: &Value, ts: i64) -> Result<bool, String> {
     if b["log_only"] == true || matches!(cur_st, "done" | "needs" | "dropped") { return Ok(false); }
     let Some(raw_out) = extract_live_outcome(b) else { return Ok(false); };
-    let (out_html, out_diff) = (s(&b["outcome_html"]), s(&b["outcome_diff"]));
-    if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+    let out_diff = s(&b["outcome_diff"]);
     let uploaded = hive.auto_upload_outcome_images(&raw_out, &hive.task_folder(tid));
     let exp_prog = short(ops::summary_text(&s(&b["progress"])), 240);
     let prog_hint = if !exp_prog.is_empty() { exp_prog } else if !s(&b["summary"]).trim().is_empty() { String::new() } else { short(ops::summary_text(&uploaded), 240) };
     let refresh_start = prev_started <= 0;
     hive.db.run(
-        "update tasks set status=case when status in ('open','idle','queued','waiting_on') then 'working' else status end, outcome=?1, outcome_html=case when trim(?2)!='' then ?2 else outcome_html end, outcome_diff=case when trim(?3)!='' then ?3 else outcome_diff end, outcome_at=?4, progress=case when trim(?5)!='' then ?5 else progress end, started_at=case when ?6=1 then ?4 else started_at end, phase_changed_at=case when status!='working' then ?4 else phase_changed_at end, updated=?4 where id=?7 and status not in ('done','needs','dropped')",
-        args!(uploaded.clone(), out_html, out_diff, ts, prog_hint, i64::from(refresh_start), tid),
+        "update tasks set status=case when status in ('open','idle','queued','waiting_on') then 'working' else status end, outcome=?1, outcome_diff=case when trim(?2)!='' then ?2 else outcome_diff end, outcome_at=?3, progress=case when trim(?4)!='' then ?4 else progress end, started_at=case when ?5=1 then ?3 else started_at end, phase_changed_at=case when status!='working' then ?3 else phase_changed_at end, updated=?3 where id=?6 and status not in ('done','needs','dropped')",
+        args!(uploaded.clone(), out_diff, ts, prog_hint, i64::from(refresh_start), tid),
     );
     prune_latest_redundant_revision(&hive.db, tid);
     if s(&b["text"]).trim() != raw_out { hive.log(aid, tid, 0, "agent", &uploaded); }

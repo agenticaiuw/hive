@@ -109,7 +109,7 @@ pub(super) fn merge_end_turn(prev: Option<&str>, next: &str) -> String {
                             || n_out.len() * 3 <= p_out.len() * 2
                             || (p_out.contains("![") && !n_out.contains("![")))));
             if preserve_out { no.insert("outcome".into(), json!(p_out)); }
-            for k in ["outcome_html", "outcome_diff", "reply", "why", "need"] {
+            for k in ["outcome_diff", "reply", "why", "need"] {
                 let p_s = po.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
                 let n_s = no.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
                 if !p_s.is_empty() && (n_s.is_empty() || (from_mcp && matches!(k, "why" | "need") && n_s.len() < p_s.len())) {

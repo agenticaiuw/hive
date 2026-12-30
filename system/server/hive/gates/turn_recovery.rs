@@ -129,7 +129,7 @@ impl Hive {
             return true;
         }
         if ops::has_pending_approval(self, agent, task) {
-            self.db.run("update tasks set status='needs', needs_is_error=0, needs_kind='owner', why='', need='', progress='Waiting for approval in floating window', view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(now(), task));
+            self.db.run("update tasks set status='needs', needs_is_error=0, needs_kind='owner', why='', need='', progress='Waiting for approval in floating window', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status not in ('done','dropped')", args!(now(), task));
             ops::resolve_open_clarifications(self, task, agent, "pending_approval");
             self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
             self.notify_parent_subagent_paused(task, "owner", "Waiting for approval in floating window", "Approve or reject the pending action");

@@ -156,11 +156,11 @@ grep -q 'parseDashboardState' apps/mac/IdeStore.swift \
     && grep -q 'stage/web' apps/mac/package.sh \
     && grep -qF 'should_trade_key' system/server/api/mod.rs \
     && grep -qF 'preload="metadata"' apps/ui/src/components/right-panel/FullFileDiffViewer.svelte \
-    && grep -qF 'allow="autoplay; fullscreen" allowfullscreen' apps/ui/src/components/inspector/TaskDetailView.svelte \
-    && grep -qF 'upgradeOutcomeMedia' apps/ui/web/mcp-tasks.html \
+    && ! grep -qF 'outcome-frame' apps/ui/src/components/inspector/TaskDetailView.svelte \
+    && grep -qF 'data-legacy-html-fallback' apps/ui/src/components/inspector/TaskDetailView.svelte \
+    && ! grep -qF 'outcome-frame' apps/ui/web/mcp-tasks.html \
     && grep -qF 'primeMedia' apps/ui/web/hive-kit.html \
     && grep -qF 'hive:clearSelection' apps/ui/web/hive-kit.html \
-    && grep -qF 'hive:clearSelection' apps/ui/src/components/inspector/TaskDetailView.svelte \
     && grep -qF '::-webkit-details-marker' apps/ui/src/styles/tokens.css \
     && grep -qF '::-webkit-details-marker' apps/ui/web/hive-kit.html \
     && ! grep -rqE '[▸▶]' apps/ui/src/components apps/ui/src/styles apps/ui/web/knowledge.html apps/ui/web/mcp-tasks.html \

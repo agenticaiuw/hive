@@ -58,7 +58,7 @@ fn message_queue_queues_while_working_cancels_and_drains_on_finish() {
     hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(aid, tid));
     let (q1, q2) = (hive.queue_owner_message(tid, "Also update tests", 0).unwrap(), hive.queue_owner_message(tid, "And check dark mode", 0).unwrap());
     assert_eq!((&q1["queued"], &q2["queued"], hive.list_queued_messages(tid).len(), hive.cancel_queued_message(tid, q2["id"].as_i64().unwrap()).unwrap()["queued_messages"].as_array().unwrap().len()), (&json!(true), &json!(true), 2, 1));
-    assert!(hive.finish(aid, tid, &json!({"done": true, "outcome": "Finished phase 1", "reply": "Done"})) && hive.list_queued_messages(tid).is_empty() && hive.db.all("select who, text from log where task_id=? order by id asc", args!(tid)).iter().any(|r| s(&r["who"]) == "owner" && s(&r["text"]).contains("Also update tests")) && hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"] == "working");
+    assert!(hive.finish(aid, tid, &json!({"done": true, "outcome": "Finished phase 1", "reply": "Done"})) && hive.list_queued_messages(tid).is_empty() && hive.db.all("select who, text from log where task_id=? order by id asc", args!(tid)).iter().any(|r| s(&r["who"]) == "owner" && s(&r["text"]).contains("Also update tests")) && hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"] == "done" && hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"] == "working");
 }
 #[test]
 fn ask_owner_and_rule_scope_guard_behavior() {
@@ -859,12 +859,13 @@ fn desktop_ui_delivery_logs_working_skips_inbox_and_cli_wake() {
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:sess-desk','idle',?,?)", args!(now(), now()));
     let tid = hive.add_task(rid, &json!({"title":"Desktop Conv","quote":"q","status":"done","mode":"external"}));
     hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
-    hive.db.run("update tasks set agent_id=?, status='done', progress='Old summary', reviewed_at=? where id=?", args!(aid, now(), tid));
+    let rev_ts = now();
+    hive.db.run("update tasks set agent_id=?, status='done', progress='Old summary', reviewed_at=? where id=?", args!(aid, rev_ts, tid));
     let post = |path: &str, body: Value| crate::api::handle(&hive, crate::http::Req { method: "POST".into(), path: path.into(), query: Default::default(), headers: [("host".into(), "127.0.0.1:8800".into()), ("authorization".into(), format!("Bearer {tok}"))].into_iter().collect(), body: serde_json::to_vec(&body).unwrap(), peer: "127.0.0.1".into() });
     let r = post(&format!("/api/tasks/{tid}/message"), json!({"text":"Continue in Antigravity Desktop","delivery":"desktop_ui"}));
     assert_eq!((r.status, serde_json::from_slice::<Value>(&r.body).unwrap()["delivery"].as_str()), (200, Some("desktop_ui")));
     let t = hive.db.get("select status, progress, reviewed_at from tasks where id=?", args!(tid)).unwrap();
-    assert_eq!((s(&t["status"]).as_str(), s(&t["progress"]).as_str(), t["reviewed_at"].as_i64(), s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str()), ("working", "", Some(0), "working"));
+    assert_eq!((s(&t["status"]).as_str(), s(&t["progress"]).as_str(), t["reviewed_at"].as_i64(), s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str()), ("done", "Old summary", Some(rev_ts), "working"));
     assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text='Continue in Antigravity Desktop'", args!(tid)).is_some());
     assert_eq!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len(), 0);
     ops::save_clarification(&hive, tid, "Pick mode", "Which mode?", &json!([{"label":"Fast","recommended":true},{"label":"Full"}]));
@@ -1400,7 +1401,7 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     assert!(hive.finish(aid, done_t, &json!({"done":true,"outcome":"Verified the latency benchmark is under 120ms across all endpoints."})));
     assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(old));
     assert!(hive.finish(aid, done_t, &json!({"done":true,"outcome":"Verified latency benchmark under 120ms with ![chart](/api/files/bench.png)."})));
-    assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(0));
+    assert_eq!(hive.db.get("select reviewed_at, outcome from tasks where id=?", args!(done_t)).unwrap(), json!({"reviewed_at": old, "outcome": "Verified latency benchmark under 120ms across all endpoints."}));
     // 2. Direct-worker stale/over-capacity working checklists demote to open; start_tasks enforces strict 1:1 subagent parity.
     let aid2 = mk_a("working", ts);
     let root2 = mk_t(aid2, "Root2", "working", "direct", ts);

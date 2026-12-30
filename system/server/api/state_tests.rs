@@ -160,13 +160,14 @@ fn read_done_and_needs_tasks_stay_read_across_heartbeats_logs_and_metadata_touch
     let m_row = hive.db.get("select status, updated, reviewed_at from tasks where id=?", args!(t_man)).unwrap();
     assert!(s(&m_row["status"]) == "done" && m_row["reviewed_at"].as_i64().unwrap() >= m_row["updated"].as_i64().unwrap() && m_row["reviewed_at"].as_i64().unwrap() > 0);
 
-    // 3. Genuinely NEW substantive outcome/need updates DO reset reviewed_at=0 and bump updated (marking unread!).
+    // 3. Genuinely NEW substantive outcome/need updates on open/needs tasks mark unread; done tasks stay immutable.
     let opts3 = json!([{"label":"Option A"},{"label":"Option B"},{"label":"Option C"}]);
-    hive.tool_inner("end_tasks", &json!({"tasks":[{"task":t_done,"done":true,"outcome":"Verified parser output + added edge-case benchmarks."},{"task":t_needs,"done":false,"outcome":"Expanded scope proposal.","why":"Updated options","need":"Pick option A, B, or C","options":opts3}]}), aid, t_work).unwrap();
-    for tid in [t_done, t_needs] {
-        let row = hive.db.get("select updated, reviewed_at from tasks where id=?", args!(tid)).unwrap();
-        assert!(row["updated"].as_i64().unwrap() > old && row["reviewed_at"].as_i64() == Some(0), "new substantive update must mark task {tid} unread: {row}");
-    }
+    assert!(hive.tool_inner("end_tasks", &json!({"task":t_done,"done":true,"outcome":"Verified parser output + added edge-case benchmarks."}), aid, t_work).unwrap_err().contains("already done and immutable"));
+    let d_row = hive.db.get("select status, updated, reviewed_at from tasks where id=?", args!(t_done)).unwrap();
+    assert_eq!((s(&d_row["status"]).as_str(), d_row["updated"].as_i64(), d_row["reviewed_at"].as_i64()), ("done", Some(old), Some(old)));
+    hive.tool_inner("end_tasks", &json!({"tasks":[{"task":t_needs,"done":false,"outcome":"Expanded scope proposal.","why":"Updated options","need":"Pick option A, B, or C","options":opts3}]}), aid, t_work).unwrap();
+    let n_row = hive.db.get("select updated, reviewed_at from tasks where id=?", args!(t_needs)).unwrap();
+    assert!(n_row["updated"].as_i64().unwrap() > old && n_row["reviewed_at"].as_i64() == Some(0), "new substantive update must mark task {t_needs} unread: {n_row}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

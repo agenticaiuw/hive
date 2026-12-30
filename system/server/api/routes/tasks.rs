@@ -145,6 +145,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         ("POST", ["api", "tasks", _, "end"]) => {
             let tid = id(2);
             let mut payload = b.clone();
+            if let Some(m) = payload.as_object_mut() { m.remove("outcome_html"); }
             crate::hive::Hive::stamp_http_end_mcp_schema(&mut payload, &req.headers);
             if payload["manual"] != true { if let Err(e) = hive.fence_external_task(tid) { return Some(Res::err(409, &e)); } }
             if payload["done"] != true && !s(&payload["status"]).trim().eq_ignore_ascii_case("parked") {
@@ -165,11 +166,10 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
                         match crate::hive::Hive::normalize_pause_options(&payload["options"]) { Ok(opts) => { payload["options"] = json!(opts); } Err(e) => return Some(Res::err(400, &e)) }
                     }
                 }
-                let (out_html, out_diff) = (s(&payload["outcome_html"]), s(&payload["outcome_diff"]));
-                if !out_html.trim().is_empty() { if let Err(e) = crate::db::view_guard::validate_outcome_html(&out_html) { return Some(Res::err(400, &e)); } }
+                let out_diff = s(&payload["outcome_diff"]);
                 if pausing_needs {
                     let (w, n) = if has_pending_apr { (String::new(), String::new()) } else { (s(&payload["why"]), s(&payload["need"])) };
-                    match hive.prepare_pause_outcome(tid, &s(&payload["outcome"]), &w, &n, !out_html.trim().is_empty() || !out_diff.trim().is_empty()) {
+                    match hive.prepare_pause_outcome(tid, &s(&payload["outcome"]), &w, &n, !out_diff.trim().is_empty()) {
                         Ok(prepared) => { payload["outcome"] = json!(prepared); }
                         Err(e) => return Some(Res::err(400, &e)),
                     }

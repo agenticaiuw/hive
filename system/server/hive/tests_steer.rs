@@ -424,17 +424,14 @@ fn end_turn_anchor_protection_and_reopen_to_waiting_on_survives_reconcile() {
     assert!(s(&lr["status"]) != "done" && lr["completed_at"].as_i64() == Some(0) && s(&lr["outcome"]).is_empty());
     let premature = mk_t(lead_req, "demo", "Rename mismatched identifiers", "Rename identifiers", "done", lead_aid, "checklist", 1, "Stale premature wrap-up", ts - 500);
     hive.db.run("update tasks set reviewed_at=? where id=?", args!(ts - 400, premature));
-    hive.tool_inner("end_tasks", &json!({"task": premature, "done": false, "depends_on": [sub_tid], "why": "Track 1 running"}), lead_aid, lead_root).unwrap();
+    assert!(hive.tool_inner("end_tasks", &json!({"task": premature, "done": false, "depends_on": [sub_tid], "why": "Track 1 running"}), lead_aid, lead_root).unwrap_err().contains("already done and immutable"));
     let r2 = hive.db.get("select status, completed_at, reviewed_at, outcome from tasks where id=?", args!(premature)).unwrap();
-    assert_eq!((s(&r2["status"]).as_str(), r2["completed_at"].as_i64(), r2["reviewed_at"].as_i64(), s(&r2["outcome"]).as_str()), ("waiting_on", Some(0), Some(0), ""));
-    hive.db.run("update tasks set outcome='Interim note', completed_at=? where id=?", args!(ts - 500, premature));
+    assert_eq!((s(&r2["status"]).as_str(), r2["completed_at"].as_i64(), r2["reviewed_at"].as_i64(), s(&r2["outcome"]).as_str()), ("done", Some(ts - 500), Some(ts - 400), "Stale premature wrap-up"));
     hive.reconcile_statuses(); hive.tick();
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(premature)).unwrap()["status"]), "waiting_on");
-    hive.db.run("update tasks set status='done', completed_at=?, outcome='Old summary' where id=?", args!(ts, premature));
-    hive.tool_inner("end_tasks", &json!({"task": premature, "done": false, "depends_on": [sub_tid], "outcome": "Track 1 running; Track 2 queued."}), lead_aid, lead_root).unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(premature)).unwrap()["status"]), "done");
+    assert!(hive.tool_inner("end_tasks", &json!({"task": premature, "done": false, "depends_on": [sub_tid], "outcome": "Track 1 running; Track 2 queued."}), lead_aid, lead_root).unwrap_err().contains("already done and immutable"));
     let r3 = hive.db.get("select status, completed_at, outcome from tasks where id=?", args!(premature)).unwrap();
-    hive.reconcile_statuses();
-    assert_eq!((s(&r3["status"]).as_str(), r3["completed_at"].as_i64(), s(&r3["outcome"]).as_str(), s(&hive.db.get("select status from tasks where id=?", args!(premature)).unwrap()["status"]).as_str()), ("waiting_on", Some(0), "Track 1 running; Track 2 queued.", "waiting_on"));
+    assert_eq!((s(&r3["status"]).as_str(), r3["completed_at"].as_i64(), s(&r3["outcome"]).as_str()), ("done", Some(ts - 500), "Stale premature wrap-up"));
 }
 
 #[test]
@@ -449,12 +446,12 @@ fn backlog_prevention_unmet_deps_same_project_auth_lead_priority_and_thread_safe
     let (dep_d, dep_ck) = (mk_t(0, "alpha", "Deploy", "q", "working", aid, "direct", prereq, "", 0), mk_t(0, "alpha", "Publish", "q", "working", aid, "checklist", prereq, "", 0));
     assert!(hive.finish(aid, dep_d, &json!({"done": true, "outcome": "Staging verified", "outcome_html": "<div>Preview</div>"})));
     let dr = hive.db.get("select status, completed_at, outcome, outcome_html from tasks where id=?", args!(dep_d)).unwrap();
-    assert_eq!((s(&dr["status"]).as_str(), dr["completed_at"].as_i64(), s(&dr["outcome"]).as_str(), s(&dr["outcome_html"]).as_str()), ("waiting_on", Some(0), "Staging verified", "<div>Preview</div>"));
+    assert_eq!((s(&dr["status"]).as_str(), dr["completed_at"].as_i64(), s(&dr["outcome"]).as_str(), s(&dr["outcome_html"]).as_str()), ("waiting_on", Some(0), "Staging verified", ""));
     let end_ck: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task": dep_ck, "done": true, "outcome": "Pkg built"}), aid, prereq).unwrap())).unwrap();
     assert_eq!((s(&end_ck["updated"][0]["status"]).as_str(), st_of(dep_ck).as_str(), hive.db.get("select completed_at from tasks where id=?", args!(dep_ck)).unwrap()["completed_at"].as_i64()), ("waiting_on", "waiting_on", Some(0)));
     hive.db.run("update tasks set status='done', completed_at=? where id=?", args!(ts, dep_ck));
-    hive.tool_inner("end_tasks", &json!({"task": dep_ck, "done": false, "why": "Need confirmation", "need": "Confirm rollout", "outcome": "Rollout plan ready with staged checks and rollback.", "options": [{"label": "Proceed", "recommended": true}]}), aid, prereq).unwrap();
-    assert_eq!(hive.db.get("select completed_at from tasks where id=?", args!(dep_ck)).unwrap()["completed_at"].as_i64(), Some(0));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": dep_ck, "done": false, "why": "Need confirmation", "need": "Confirm rollout", "outcome": "Rollout plan ready with staged checks and rollback.", "options": [{"label": "Proceed", "recommended": true}]}), aid, prereq).unwrap_err().contains("already done and immutable"));
+    assert_eq!(hive.db.get("select status, completed_at from tasks where id=?", args!(dep_ck)).unwrap(), json!({"status": "done", "completed_at": ts}));
     let (ck_ready, ck_tgt) = (mk_t(0, "alpha", "Ready ck", "q", "idle", aid, "checklist", 0, "Shipped", ts), mk_t(0, "alpha", "Tgt ck", "q", "idle", aid, "checklist", 0, "Shipped", ts));
     let sreq = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','vm',?,'direct',?)", args!(json!({"parent_task_id": prereq, "target_tasks": [ck_tgt]}).to_string(), ts));
     mk_t(sreq, "alpha", "Sub", "q", "working", 0, "direct", 0, "", 0); hive.reconcile_statuses();
@@ -506,4 +503,56 @@ fn completed_tasks_are_never_resurrected_by_handoffs_or_implicit_anchor_pause() 
     assert!(hive.finish(aid, done_tid, &json!({"done": false, "why": "Waiting on next owner prompt", "need": "Tell me what to work on next", "reply": "All set."})));
     let after_fin = hive.db.get("select status, completed_at, outcome from tasks where id=?", args!(done_tid)).unwrap();
     assert_eq!((s(&after_fin["status"]).as_str(), after_fin["completed_at"].as_i64(), s(&after_fin["outcome"]).as_str()), ("done", Some(ts - 10_000), "Feature verified and merged"));
+}
+
+#[test]
+fn done_tasks_are_strictly_immutable_across_delivery_end_tasks_finish_and_scheduler_paths() {
+    let (hive, ts) = (make_test_hive(), now());
+    let done_ts = ts - 50_000;
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Lead','idle',?,?)", args!(done_ts, done_ts));
+    let done_nat = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,outcome_html,outcome_diff,completed_at,reviewed_at,at,updated) values(0,'hive','Done native','q','[\"vm\"]','normal','done',?,'direct','Saved v1','<div>v1</div>','diff-v1',?,?,?,?)", args!(aid, done_ts, done_ts, done_ts - 1000, done_ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(done_nat, aid));
+    // 1. Owner message to a done native task wakes the agent and logs the message while leaving the task row untouched.
+    hive.message_task_with_followup(done_nat, 0, "Follow up on saved v1", "owner", done_nat).unwrap();
+    let nat_row = hive.db.get("select status, completed_at, outcome, outcome_html, outcome_diff, reviewed_at from tasks where id=?", args!(done_nat)).unwrap();
+    assert_eq!(nat_row, json!({"status": "done", "completed_at": done_ts, "outcome": "Saved v1", "outcome_html": "<div>v1</div>", "outcome_diff": "diff-v1", "reviewed_at": done_ts}));
+    assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]), "working");
+    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text='Follow up on saved v1'", args!(done_nat)).is_some());
+    // 2. Owner message to an agentless done task keeps status/outcome/completed_at/reviewed_at/updated untouched.
+    let agentless = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,reviewed_at,at,updated) values(0,'hive','Done solo','q','[]','normal','done',NULL,'direct','Solo v1',?,?,?,?)", args!(done_ts, done_ts, done_ts - 1000, done_ts));
+    hive.message_task(agentless, 0, "Also check another case", "owner").unwrap();
+    assert_eq!(hive.db.get("select status, completed_at, outcome, reviewed_at, updated from tasks where id=?", args!(agentless)).unwrap(), json!({"status": "done", "completed_at": done_ts, "outcome": "Solo v1", "reviewed_at": done_ts, "updated": done_ts}));
+    // 3. end_tasks refuses overwriting outcome/html/diff or reopening/parking a done task, while allowing keep_outcome/empty.
+    let ck_done = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,outcome_html,outcome_diff,completed_at,at,updated) values(0,'hive','Done ck','q','[\"vm\"]','normal','done',?,'checklist','Ck v1','<p>v1</p>','d1',?,?,?)", args!(aid, done_ts, done_ts - 1000, done_ts));
+    for bad in [
+        json!({"task": ck_done, "done": true, "outcome": "Overwrite v2"}),
+        json!({"task": ck_done, "done": true, "outcome_html": "<p>v2</p>"}),
+        json!({"task": ck_done, "done": true, "outcome_diff": "d2"}),
+        json!({"task": ck_done, "done": false, "status": "waiting_for_owner", "why": "w", "need": "n", "options": [{"label": "Go"}]}),
+        json!({"task": ck_done, "done": false, "status": "blocked", "why": "w", "need": "n"}),
+        json!({"task": ck_done, "done": false, "status": "parked"}),
+        json!({"task": ck_done, "done": true, "outcome": "Ck v1", "follow_up": {"question": "Pick one?", "options": [{"label": "A"}, {"label": "B"}]}}),
+    ] {
+        assert!(hive.tool_inner("end_tasks", &bad, aid, done_nat).unwrap_err().contains("already done and immutable"), "expected rejection for {bad}");
+    }
+    let kept: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task": ck_done, "done": true, "keep_outcome": true, "outcome": "Ignored"}), aid, done_nat).unwrap())).unwrap();
+    assert_eq!(kept["updated"][0]["kept_outcome"], json!(true));
+    assert_eq!(hive.db.get("select status, completed_at, outcome, outcome_html, outcome_diff from tasks where id=?", args!(ck_done)).unwrap(), json!({"status": "done", "completed_at": done_ts, "outcome": "Ck v1", "outcome_html": "<p>v1</p>", "outcome_diff": "d1"}));
+    // 4. waiting_for_owner -> done without outcome preserves saved outcome (including when controls_json is set).
+    let wfo = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,controls_json,why,need,at,updated) values(0,'hive','Wait owner','q','[\"vm\"]','normal','needs',?,'checklist','Saved proposal','[{\"id\":\"c1\"}]','Pick','Confirm',?,?)", args!(aid, done_ts, done_ts));
+    hive.tool_inner("end_tasks", &json!({"task": wfo, "done": true}), aid, done_nat).unwrap();
+    assert_eq!(hive.db.get("select status, outcome, controls_json from tasks where id=?", args!(wfo)).unwrap(), json!({"status": "done", "outcome": "Saved proposal", "controls_json": "[{\"id\":\"c1\"}]"}));
+    let wfo2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,controls_json,why,need,at,updated) values(0,'hive','Wait owner 2','q','[\"vm\"]','normal','needs',?,'direct','Saved proposal 2','[{\"id\":\"c2\"}]','Pick','Confirm',?,?)", args!(aid, done_ts, done_ts));
+    assert!(hive.finish(aid, wfo2, &json!({"done": true})));
+    assert_eq!(hive.db.get("select status, outcome, controls_json from tasks where id=?", args!(wfo2)).unwrap(), json!({"status": "done", "outcome": "Saved proposal 2", "controls_json": "[{\"id\":\"c2\"}]"}));
+    // 5. finish, finish_done, mark_needs_gate, resume_task_with_retry, unblock_dependents, and tick never resurrect/overwrite done tasks.
+    let open_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Open prereq','q','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(aid, done_ts, done_ts));
+    hive.db.run("update tasks set depends_on=? where id=?", args!(open_dep, done_nat));
+    hive.finish(aid, done_nat, &json!({"done": false, "why": "Blocked", "need": "Wait"}));
+    hive.finish(aid, done_nat, &json!({"done": true, "outcome": "Overwritten v2", "outcome_html": "<div>v2</div>", "outcome_diff": "diff-v2"}));
+    hive.mark_needs_gate(aid, done_nat, "gate why", "gate need");
+    assert!(hive.resume_task_with_retry(done_nat, true).unwrap_err().contains("already done and immutable"));
+    hive.unblock_dependents(open_dep);
+    hive.tick();
+    assert_eq!(hive.db.get("select status, completed_at, outcome, outcome_html, outcome_diff from tasks where id=?", args!(done_nat)).unwrap(), json!({"status": "done", "completed_at": done_ts, "outcome": "Saved v1", "outcome_html": "<div>v1</div>", "outcome_diff": "diff-v1"}));
 }

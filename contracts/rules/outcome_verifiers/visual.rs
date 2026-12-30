@@ -134,11 +134,8 @@ fn extract_visible_images(text: &str, strip_md_code: bool) -> Vec<(String, ImgRo
 
 /// Requires at least 2 distinct embedded screenshot URLs visibly above `<details>` —
 /// at least one labeled Before (`before`/`previous`/`old`) and a different URL labeled After (`after`/`updated`/`new`/`fixed`).
-pub fn check_before_after_screenshots(outcome: &str, outcome_html: &str) -> Option<String> {
-    let mut imgs = extract_visible_images(outcome, true);
-    if !outcome_html.trim().is_empty() {
-        imgs.extend(extract_visible_images(outcome_html, false));
-    }
+pub fn check_before_after_screenshots(outcome: &str, _outcome_html: &str) -> Option<String> {
+    let imgs = extract_visible_images(outcome, true);
     let mut unique_urls: Vec<String> = Vec::new();
     for (u, _) in &imgs {
         if !unique_urls.contains(u) { unique_urls.push(u.clone()); }

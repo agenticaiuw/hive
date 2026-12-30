@@ -53,7 +53,7 @@ impl Hive {
                     .unwrap_or(0);
                 let (ts, why, need) = (now(), format!("Hive couldn't run worker: {e}"), "Send a message to retry.");
                 me.db.run(
-                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status not in ('done','dropped')",
                     args!(why.clone(), need, format!("[needs] {}", short(&why, 220)), ts, tid),
                 );
                 me.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));

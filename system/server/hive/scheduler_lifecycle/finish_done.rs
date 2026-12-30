@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 impl Hive {
     pub(super) fn finish_done(self: &Arc<Self>, agent: i64, task: i64, e: &Value, info: &Value, meta: &FinishMeta) -> bool {
-        let (out, out_html, mut out_diff, out_ctrl) = (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"]));
+        let (out, mut out_diff, out_ctrl) = (s(&e["outcome"]), s(&e["outcome_diff"]), s(&info["controls_json"]));
         let ts = now();
         if !meta.reply_txt.trim().is_empty() {
             let dup_ck_reply = meta.delivered_in_checklist && meta.reply_txt.trim().chars().count() >= 80 && self.db.get(
@@ -29,7 +29,9 @@ impl Hive {
                 self.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(dep, dep_json, task));
             }
         }
-        let already_completed = s(&info["status"]) == "done" || info["completed_at"].as_i64().unwrap_or(0) > 0;
+        let is_already_done = s(&info["status"]) == "done";
+        let has_existing_outcome = !s(&info["outcome"]).trim().is_empty() || !s(&info["outcome_html"]).trim().is_empty() || !s(&info["outcome_diff"]).trim().is_empty() || !s(&info["controls_json"]).trim().is_empty();
+        let already_completed = is_already_done || info["completed_at"].as_i64().unwrap_or(0) > 0;
         let has_any_sib_ck = (meta.is_session_anchor || (meta.is_root && meta.delivered_in_checklist))
             && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and coalesce(mode,'worker')='checklist' and status!='dropped' limit 1", args!(agent, task)).is_some();
         let keep_open_anchor = (meta.is_session_anchor || (meta.is_root && meta.delivered_in_checklist)) && !already_completed && !is_sub;
@@ -40,15 +42,15 @@ impl Hive {
         if !unresolved.is_empty() || defer_anchor {
             if !unresolved.is_empty() {
                 let keep_out = meta.is_session_anchor && !self.is_subagent_task(agent, task) && has_any_sib_ck && (meta.closed_ck_this_turn || e["_from_mcp_end_turn"] == true);
-                let (so, sh, sd) = if keep_out { ("", "", "") } else { (out.trim(), out_html.trim(), out_diff.trim()) };
+                let (so, sd) = if keep_out { ("", "") } else { (out.trim(), out_diff.trim()) };
                 let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
-                self.db.run("update tasks set status='waiting_on', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Deliverable saved — waiting on prerequisites', completed_at=0, updated=? where id=? and status!='dropped'", args!(so, so, sh, sh, sd, sd, ts, task));
+                self.db.run("update tasks set status='waiting_on', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=case when ?!='' then ? else outcome end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Deliverable saved — waiting on prerequisites', completed_at=0, updated=? where id=? and status not in ('done','dropped')", args!(so, so, sd, sd, ts, task));
                 ops::resolve_open_clarifications(self, task, agent, "waiting_on");
                 ops::expire_takeover_approvals(self, agent);
                 self.advance_or_set_agent_status(agent, "idle");
                 self.log(agent, task, 0, "progress", &format!("Deliverable saved — waiting on prerequisites ({wait_lbl})"));
             } else {
-                if meta.mode != "checklist" { self.db.run("update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, completed_at=0, updated=? where id=? and status!='dropped'", args!(if has_active_subs { "working" } else { "idle" }, ts, task)); }
+                if meta.mode != "checklist" { self.db.run("update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, completed_at=0, updated=? where id=? and status not in ('done','dropped')", args!(if has_active_subs { "working" } else { "idle" }, ts, task)); }
                 self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));
             }
             self.release_all(agent);
@@ -58,14 +60,14 @@ impl Hive {
             self.bump(); let _ = self.drain_queued_messages(agent, task);
             return true;
         }
-        let (mut preserve_existing, mut engaged_or_followup) = if meta.delivered_in_checklist {
+        let (mut preserve_existing, mut engaged_or_followup) = if (is_already_done && has_existing_outcome) || meta.delivered_in_checklist {
             (true, true)
         } else if e["manual"] != true {
-            self.should_preserve_existing_outcome(agent, task, info, e, &out, &out_html, &out_diff, &out_ctrl)
+            self.should_preserve_existing_outcome(agent, task, info, e, &out, "", &out_diff, "")
         } else {
             (false, false)
         };
-        if !preserve_existing && e["manual"] != true && is_same_substantive_done(info, &out, &out_html, &out_diff) {
+        if !preserve_existing && e["manual"] != true && is_same_substantive_done(info, &out, "", &out_diff) {
             preserve_existing = true;
             engaged_or_followup = true;
         }
@@ -80,7 +82,7 @@ impl Hive {
             let new_reviewed = if meta.is_repeating && already_reviewed { ts } else if engaged_or_followup {
                 if s(&info["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
             } else { existing_reviewed };
-            self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, new_updated, new_reviewed, new_updated, task));
+            self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=case when status='done' then progress else ? end, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, new_updated, new_reviewed, new_updated, task));
         } else {
             if out_diff.trim().is_empty() {
                 let folder_pb = { let f = self.task_folder(task); (!f.trim().is_empty()).then(|| std::path::PathBuf::from(f)) };
@@ -96,13 +98,13 @@ impl Hive {
             }
             let summary_src = if !out.trim().is_empty() { out.as_str() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
             let prog = format!("[done] {}", short(summary_src, 240));
-            let chg = i64::from(s(&info["status"]) != "done" || s(&info["outcome"]).trim() != out.trim() || (!out_html.is_empty() && s(&info["outcome_html"]).trim() != out_html.trim()) || (!out_diff.is_empty() && s(&info["outcome_diff"]).trim() != out_diff.trim()));
+            let chg = i64::from(s(&info["status"]) != "done" || s(&info["outcome"]).trim() != out.trim() || (!out_diff.is_empty() && s(&info["outcome_diff"]).trim() != out_diff.trim()));
             if e["manual"] == true {
                 let rep_i = i64::from(meta.is_repeating);
-                self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 and coalesce(reviewed_at,0)>0 and reviewed_at>=coalesce(updated,0) then ? else max(coalesce(reviewed_at,0), case when ?=1 then ? else coalesce(nullif(updated,0), at, ?) end) end, updated=case when ?=1 then ? else coalesce(nullif(updated,0), at, ?) end where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, rep_i, ts, rep_i, ts, ts, rep_i, ts, ts, task));
+                self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 and coalesce(reviewed_at,0)>0 and reviewed_at>=coalesce(updated,0) then ? else max(coalesce(reviewed_at,0), case when ?=1 then ? else coalesce(nullif(updated,0), at, ?) end) end, updated=case when ?=1 then ? else coalesce(nullif(updated,0), at, ?) end where id=? and (status!='done' or (trim(coalesce(outcome,''))='' and trim(coalesce(outcome_html,''))='' and trim(coalesce(outcome_diff,''))='' and trim(coalesce(controls_json,''))=''))", args!(out, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, rep_i, ts, rep_i, ts, ts, rep_i, ts, ts, task));
             } else {
                 let (bump_upd, next_reviewed) = (i64::from(chg == 1 || meta.is_repeating), if chg == 1 { 0 } else if meta.is_repeating && already_reviewed { ts } else { existing_reviewed });
-                self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=case when ?=1 then ? else updated end where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, next_reviewed, bump_upd, ts, task));
+                self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=case when ?=1 then ? else updated end where id=? and (status!='done' or (trim(coalesce(outcome,''))='' and trim(coalesce(outcome_html,''))='' and trim(coalesce(outcome_diff,''))='' and trim(coalesce(controls_json,''))=''))", args!(out, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, next_reviewed, bump_upd, ts, task));
             }
         }
         self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task));

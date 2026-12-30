@@ -26,34 +26,33 @@
     onsubmitted?: (taskId: number) => void; onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
   } = $props();
 
-  let detailEl = $state<HTMLDivElement | null>(null), iframeEl = $state<HTMLIFrameElement | null>(null), lastTid = 0, baseSig = '';
+  let detailEl = $state<HTMLDivElement | null>(null), lastTid = 0, baseSig = '';
   let showInf = $state(false), showFiles = $state(false), showEarlier = $state(false), showQuote = $state(false), showControls = $state(false), showPrereqs = $state(false);
   let speaking = $state(false), markedDone = $state(false), markedUnread = $state(false), busyAct = $state(false), pinnedRev = $state<number | null>(null), hasNewUpdate = $state(false);
-  let appliedCtrl = $state<Record<string, boolean>>({}), selPill = $state<{ x: number; y: number; text: string; fromIframe?: boolean } | null>(null);
+  let appliedCtrl = $state<Record<string, boolean>>({}), selPill = $state<{ x: number; y: number; text: string } | null>(null);
   let liveSubLog = $state<Array<Record<string, unknown>>>([]), subCursor = $state(0), lastSubKey = '';
 
   const history = $derived<ExtendedOutcomeRevision[]>((outcome?.outcome_history ?? []) as ExtendedOutcomeRevision[]);
   const latestRev = $derived(history.length ? history[history.length - 1] ?? null : null);
   const viewingRev = $derived(pinnedRev != null ? (history.find((r) => r.rev === pinnedRev) ?? null) : null);
   const normRev = (v?: string): string => String(v ?? '').replace(/\s+/g, ' ').trim();
-  const outcomeContentSig = (o: DetailOutcome | null, rev: number): string => o ? `${rev}\0${normRev(o.outcome)}\0${normRev(o.outcome_html)}\0${normRev(o.outcome_diff)}\0${o.setting_controls?.length ?? o.controls?.length ?? 0}` : '';
+  const outcomeContentSig = (o: DetailOutcome | null, rev: number): string => o ? `${rev}\0${normRev(o.outcome)}\0${normRev(o.outcome_diff)}\0${o.setting_controls?.length ?? o.controls?.length ?? 0}` : '';
   const earlierRevs = $derived.by(() => {
-    const curO = normRev(outcome?.outcome || task.outcome), curH = normRev(outcome?.outcome_html);
-    const seen = new Set<string>([`${curO}\0${curH}`]);
+    const curO = normRev(outcome?.outcome || task.outcome);
+    const seen = new Set<string>([curO]);
     return history.filter((r) => {
       if (r.is_current || (latestRev && r.rev >= latestRev.rev && (!curO || normRev(r.outcome) === curO))) return false;
-      const k = `${normRev(r.outcome)}\0${normRev(r.outcome_html)}`;
-      if (!k.replace('\0', '') || seen.has(k)) return false;
+      const k = normRev(r.outcome);
+      if (!k || seen.has(k)) return false;
       seen.add(k);
       return true;
     });
   });
   const effStatus = $derived(markedDone ? 'done' : (outcome?.status ?? task.status));
   const shownOutcome = $derived(viewingRev ? viewingRev.outcome : (outcome?.outcome || task.outcome || ''));
-  const shownHtml = $derived(viewingRev ? (viewingRev.outcome_html ?? '') : (outcome?.outcome_html ?? ''));
   const shownDiff = $derived(viewingRev ? (viewingRev.outcome_diff ?? '') : (outcome?.outcome_diff || task.outcome_diff || ''));
-  const iframeSrc = $derived(viewingRev?.id ? `/api/tasks/${task.id}/outcome/view?rev=${viewingRev.id}` : `/api/tasks/${task.id}/outcome/view`);
   const deliverable = $derived(parseOutcomeDeliverable(shownOutcome));
+  const legacyHtmlFallback = $derived(!deliverable.summaryHtml && deliverable.visuals.length === 0 && Boolean((viewingRev ? viewingRev.outcome_html : outcome?.outcome_html)?.trim()));
   const codeFiles = $derived.by<DiffFileSummary[]>(() => {
     const byPath = new Map(parseDiffFileSummaries(shownDiff).map((f) => [f.path, f]));
     for (const f of outcome?.files ?? []) if (f?.path && !byPath.has(f.path)) byPath.set(f.path, { path: f.path, added: Number(f.added ?? 0), removed: Number(f.removed ?? 0), diff: f.diff ?? '' });
@@ -73,7 +72,7 @@
   const isUpdatesOpen = $derived(effStatus === 'done' ? showEarlier : true);
   const steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, mergedRawSteps, { isWorking: isSubLive }));
   const origQuote = $derived((outcome?.quote || task.quote || '').trim()), taskProgress = $derived((outcome?.progress || task.progress || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
-  const hasOutcomeBody = $derived(Boolean(shownHtml || deliverable.summaryHtml || deliverable.visuals.length > 0));
+  const hasOutcomeBody = $derived(Boolean(deliverable.summaryHtml || deliverable.visuals.length > 0));
   const cleanTitle = $derived(cleanLabel(outcome?.title || task.title));
   const isDupQuote = $derived(Boolean(origQuote) && cleanLabel(origQuote).toLowerCase() === cleanTitle.toLowerCase());
   const inlineQuoteFallback = $derived(!(loading && !outcome) && !hasOutcomeBody && Boolean(origQuote) && !isDupQuote);
@@ -168,7 +167,7 @@
   function commitSelectionQuote(): boolean {
     const info = selPill ?? inspectSelection(); if (!info) return false;
     onquote({ id: `sel-${task.id}-${Date.now()}`, kind: 'text', label: info.text.slice(0, 36), text: info.text, taskId: task.id });
-    if (selPill?.fromIframe) iframeEl?.contentWindow?.postMessage({ type: 'hive:clearSelection' }, '*'); else window.getSelection?.()?.removeAllRanges();
+    window.getSelection?.()?.removeAllRanges();
     selPill = null; return true;
   }
   function toggleListen(): void {
@@ -186,17 +185,6 @@
   const handleToggleUnread = async (): Promise<void> => { if (busyAct) return; busyAct = true; const nxt = !markedUnread; try { if (ontoggleread) ontoggleread(task.id, !nxt); else await markTaskReviewStatus(task.id, !nxt); markedUnread = nxt; } finally { busyAct = false; } };
   const isCtrlOn = (c: TaskSettingControl): boolean => appliedCtrl[`${c.key}:${c.target_value ?? ''}`] ?? Boolean(c.active);
   async function toggleControl(c: TaskSettingControl): Promise<void> { const k = `${c.key}:${c.target_value ?? ''}`, nxt = !isCtrlOn(c); let extra = c.extra; if (extra == null && c.extra_json) try { extra = JSON.parse(c.extra_json); } catch {} await applyTaskSetting(c.key, nxt ? (c.target_value ?? true) : (c.undo_value ?? false), extra, task.id); appliedCtrl = { ...appliedCtrl, [k]: nxt }; }
-  function handleFrameMessage(e: MessageEvent): void {
-    const rawType = String((e.data as { type?: string } | null)?.type || ''); if (!rawType.startsWith('hive:')) return;
-    if (iframeEl && e.source && e.source !== iframeEl.contentWindow) return;
-    const type = rawType.slice(5), b = (e.data as { body?: Record<string, unknown> })?.body ?? {};
-    if (type === 'clearSelection') { selPill = null; return; }
-    if (type === 'selection') { const txt = String(b.text ?? '').trim(), r = b.rect as { left?: number; top?: number; width?: number; height?: number } | null; if (!txt || !r || (!r.width && !r.height)) { selPill = null; return; } const fr = iframeEl?.getBoundingClientRect() ?? { left: 0, top: 0 }; selPill = { text: txt.slice(0, 400), x: Math.max(56, Math.round(fr.left + Number(r.left || 0) + Number(r.width || 0) / 2)), y: Math.max(8, Math.round(fr.top + Number(r.top || 0) - 34)), fromIframe: true }; return; }
-    if (type === 'quote') { const txt = String(b.text ?? '').trim(); if (txt) onquote({ id: `fq-${task.id}-${Date.now()}`, kind: 'text', label: txt.slice(0, 36), text: txt, taskId: task.id }); selPill = null; return; }
-    if (type === 'pointPick') { const src = String(b.src ?? '').trim(), label = String(b.label || b.selector || b.tag || 'Element').trim(); onquote({ id: `pt-${task.id}-${Date.now()}`, kind: src ? 'image' : 'element', label: label.slice(0, 36), selector: String(b.selector || b.tag || 'element'), text: String(b.text ?? '').slice(0, 180), ...(src ? { src } : {}), taskId: task.id }); return; }
-    if (type === 'applySetting' && b.key) void applyTaskSetting(String(b.key), b.value, b.extra ?? null, task.id);
-    else if (type === 'openNative' && b.target) openHiveTarget(String(b.target));
-  }
   function handleKeydown(e: KeyboardEvent): void {
     const el = e.target instanceof HTMLElement ? e.target : null, inEdit = Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable));
     if (e.key === 'Escape' && selPill) { selPill = null; return; }
@@ -207,7 +195,7 @@
     else if (((e.metaKey || e.ctrlKey) && !e.altKey && e.key === ']') || (e.altKey && !e.metaKey && !e.ctrlKey && !inEdit && e.key === 'ArrowRight')) { if (stepper.canNext) { e.preventDefault(); onstep(1); } }
   }
 </script>
-<svelte:window onkeydown={handleKeydown} onmessage={handleFrameMessage} />
+<svelte:window onkeydown={handleKeydown} />
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="col-wrap" bind:this={detailEl} data-task-detail={task.id} onmouseup={() => { selPill = inspectSelection(); }} onkeyup={() => { selPill = inspectSelection(); }}>
   <div class="td-head">
@@ -237,7 +225,6 @@
   {#if showInf && influences.length > 0}<InfluenceDrawer {influences} oneditsettings={(k) => { const mm = k.match(/^memory:(\d+)$/i); if (mm?.[1]) { if (onopenhivelink) onopenhivelink(`hive://memory/${mm[1]}`); else oneditsettings(`m:${mm[1]}`); return; } oneditsettings(k.replace(/^rule:/i, 'r:')); }} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
   <section class="outcome-card" data-outcome-card="1">
     {#if loading && !outcome}<div class="muted">Loading deliverable…</div>
-    {:else if shownHtml}<iframe bind:this={iframeEl} class="outcome-frame" title={cleanLabel(task.title)} src={iframeSrc} sandbox="allow-scripts allow-popups" allow="autoplay; fullscreen" allowfullscreen></iframe>
     {:else if hasOutcomeBody}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       {#if deliverable.summaryHtml}<div class="rich-md" onclick={handleRichClick}>{@html deliverable.summaryHtml}</div>{/if}
@@ -247,7 +234,7 @@
       {#if taskProgress}<div class="td-progress" data-task-progress="1" onclick={handleRichClick}>{@html linkifyPlainText(taskProgress)}</div>{/if}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       {#if origQuote && !isDupQuote}<div class="td-inline-quote" data-inline-quote="1" onclick={handleRichClick}>{@html linkifyPlainText(origQuote)}</div>{/if}
-      {#if !taskProgress && (!origQuote || isDupQuote)}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
+      {#if legacyHtmlFallback}<div class="muted" data-legacy-html-fallback="1">Legacy HTML widget (not rendered).</div>{:else if !taskProgress && (!origQuote || isDupQuote)}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
     {/if}
   </section>
   {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} hideWhy={hasOutcomeBody} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} onchoose={(opt) => onquote({ id: `opt-${task.id}-${Date.now()}`, kind: 'decision', label: opt.label, text: opt.detail ? `${opt.label}: ${opt.detail}` : opt.label, taskId: task.id })} {onpark} {onresume} {onsubmitted} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
@@ -295,7 +282,7 @@
   .td-progress { color: var(--text); font-size: var(--t-body); line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; }
   .td-inline-quote { color: var(--muted); font-size: var(--t-body); line-height: 1.55; white-space: pre-wrap; overflow-wrap: break-word; }
   .td-banner { padding: 8px 12px; border-radius: var(--r-control); background: var(--accent-bg); color: var(--link); font-size: var(--t-meta); }
-  .outcome-frame { width: 100%; min-height: 360px; border: 0; border-radius: 8px; background: var(--bg); display: block; } .coll-body[hidden] { display: none; }
+  .coll-body[hidden] { display: none; }
   .td-updates-list { display: flex; flex-direction: column; gap: 12px; padding: 6px 0 2px; } .td-upd-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 0 4px; } .td-upd-body { flex: 1; min-width: 0; } .td-upd-age { flex: none; white-space: nowrap; text-align: right; font-size: var(--t-meta); line-height: 1.5; padding: 0; cursor: pointer; } .td-upd-age:hover { color: var(--text); } .accent-on { background: var(--accent-bg); color: var(--link); border-color: var(--accent); }
   .td-changes-toggle { width: 100%; justify-content: space-between; } .td-changes-l { display: inline-flex; align-items: center; gap: 6px; }
   .td-orig { padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); white-space: pre-wrap; font-size: var(--t-meta); }

@@ -120,7 +120,7 @@ pub(crate) fn unblock_dependents_released(hive: &Arc<Hive>, completed_tid: i64, 
         };
         if s(&row["assignee"]) == "owner" {
             if matches!(st.as_str(), "waiting_on" | "queued") {
-                hive.db.run("update tasks set status='open', progress=?, updated=? where id=?", args!(format!("[ready] #{completed_tid} done"), ts, dep_tid));
+                hive.db.run("update tasks set status='open', progress=?, updated=? where id=? and status not in ('done','dropped')", args!(format!("[ready] #{completed_tid} done"), ts, dep_tid));
                 hive.log(0, dep_tid, 0, "hive", &format!("Prerequisite #{completed_tid} ({done_lbl}) completed — ready for owner."));
                 unblocked.push(dep_tid);
                 hive.bump();
@@ -141,7 +141,7 @@ pub(crate) fn unblock_dependents_released(hive: &Arc<Hive>, completed_tid: i64, 
             let cap = if aid > 0 { hive.checklist_working_cap(aid) as i64 } else { 0 };
             let next_st = if wake_other && working_now < cap { "working" } else { "open" };
             hive.db.run(
-                "update tasks set status=?, progress=case when ?='open' then ? else '' end, started_at=case when ?='working' and coalesce(started_at,0)=0 then ? else started_at end, phase_changed_at=case when ?='working' and status!='working' then ? else phase_changed_at end, updated=? where id=?",
+                "update tasks set status=?, progress=case when ?='open' then ? else '' end, started_at=case when ?='working' and coalesce(started_at,0)=0 then ? else started_at end, phase_changed_at=case when ?='working' and status!='working' then ? else phase_changed_at end, updated=? where id=? and status not in ('done','dropped')",
                 args!(next_st, next_st, format!("[ready] #{completed_tid} {}", released_reason.unwrap_or("done")), next_st, ts, next_st, ts, ts, dep_tid),
             );
             if wake_other { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); }
@@ -152,7 +152,7 @@ pub(crate) fn unblock_dependents_released(hive: &Arc<Hive>, completed_tid: i64, 
             unblocked.push(dep_tid);
             hive.bump();
         } else if is_external {
-            hive.db.run("update tasks set status='working', progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(format!("[unblocked] #{completed_tid} {}", released_reason.unwrap_or("done")), ts, ts, dep_tid));
+            hive.db.run("update tasks set status='working', progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=? and status not in ('done','dropped')", args!(format!("[unblocked] #{completed_tid} {}", released_reason.unwrap_or("done")), ts, ts, dep_tid));
             let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency");
             unblocked.push(dep_tid);
         } else {
