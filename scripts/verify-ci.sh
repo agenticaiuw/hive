@@ -59,7 +59,7 @@ node --test \
   automation/browser/*.test.cjs \
   product-design/verify/*.test.mjs \
   .hive/*.test.mjs \
-  cloud/cf-releases/tests/*.test.mjs
+  system/edge/cf-releases/tests/*.test.mjs
 
 echo "==> [3/8] rules.json verifier (base=$BASE)"
 node .hive/verify-rules.mjs --ci --base "$BASE"
@@ -83,10 +83,10 @@ bash scripts/verify-ci.test.sh
 echo "==> [5/8] Windows CRLF prompt byte-cap check (<4500 bytes)"
 node -e '
 const fs = require("fs");
-const raw = fs.readFileSync("cloud/prompts/worker.md", "utf8");
+const raw = fs.readFileSync("system/prompts/worker.md", "utf8");
 const crlfLen = Buffer.byteLength(raw.replace(/\r?\n/g, "\r\n"), "utf8");
-if (crlfLen >= 4500) { console.error(`FAIL: cloud/prompts/worker.md CRLF length ${crlfLen} >= 4500`); process.exit(1); }
-console.log(`PASS: cloud/prompts/worker.md CRLF length ${crlfLen} < 4500`);
+if (crlfLen >= 4500) { console.error(`FAIL: system/prompts/worker.md CRLF length ${crlfLen} >= 4500`); process.exit(1); }
+console.log(`PASS: system/prompts/worker.md CRLF length ${crlfLen} < 4500`);
 '
 
 echo "==> [6/8] Rust clippy (-D dead_code) & workspace tests"
@@ -130,7 +130,7 @@ fi
 if [ "$(uname -s)" = "Darwin" ]; then
   echo "==> [8/8] macOS Swift compile + chat.test.sh + ServerApp typecheck"
   bash automation/desktop/chat.test.sh
-  swiftc -parse-as-library -target "$(uname -m)-apple-macos13" -typecheck cloud/server/ServerApp.swift
+  swiftc -parse-as-library -target "$(uname -m)-apple-macos13" -typecheck system/server/ServerApp.swift
 else
   CHANGED_SWIFT="$(git diff --name-only "$BASE"..HEAD -- '*.swift' 2>/dev/null || true)"
   if [ -n "$CHANGED_SWIFT" ]; then

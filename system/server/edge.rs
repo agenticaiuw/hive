@@ -1,6 +1,6 @@
 //! Single-path Cloudflare Edge connector, 1-click app publisher, and portable open-source exporter.
 //! Local same-machine traffic stays on 127.0.0.1; cross-device tunnels and published apps route
-//! through the owner's free Cloudflare Edge Worker (`cloud/cf-edge/`) with zero platform lock-in.
+//! through the owner's free Cloudflare Edge Worker (`system/edge/cf-edge/`) with zero platform lock-in.
 use crate::{args, db::{now, Db}, hive::Hive, http::{decode, Req, Res}, ops};
 use hive_protocol::p2p::{EdgeHostHandle, EdgeHttpReq, EdgeHttpRes};
 use serde_json::{json, Value};
@@ -123,7 +123,7 @@ pub fn status_payload(hive: &Hive, probe: bool) -> Value {
     let mut out = json!({
         "ok": true, "transport": if ready { "cloudflare_edge" } else { "localhost" }, "local_url": hive.local, "ready": ready,
         "tunnel_online": tunnel_online(&hive.db), "worker_configured": !cfg.worker_url.is_empty(), "config": redacted_config(&cfg),
-        "published_apps": published, "worker_template": "cloud/cf-edge/", "cloudflare_tokens_url": "https://dash.cloudflare.com/profile/api-tokens",
+        "published_apps": published, "worker_template": "system/edge/cf-edge/", "cloudflare_tokens_url": "https://dash.cloudflare.com/profile/api-tokens",
     });
     if probe && !cfg.worker_url.is_empty() { out["remote_health"] = probe_worker_health(&cfg.worker_url); }
     out

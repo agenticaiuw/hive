@@ -266,10 +266,10 @@ ensure_web_dist() {
 }
 rust_input_hash() {
   hash_files \
-    Cargo.toml Cargo.lock automation/desktop/Cargo.toml automation/phone/Cargo.toml contracts/protocol/Cargo.toml contracts/rules/Cargo.toml cloud/server/Cargo.toml contracts/schemas/Cargo.toml \
+    Cargo.toml Cargo.lock automation/desktop/Cargo.toml automation/phone/Cargo.toml contracts/protocol/Cargo.toml contracts/rules/Cargo.toml system/server/Cargo.toml contracts/schemas/Cargo.toml \
     $(find automation/desktop automation/phone -maxdepth 1 -name '*.rs' 2>/dev/null | sort) \
-    $(find automation/desktop/cli automation/desktop/mac_ctl automation/desktop/app_gen automation/desktop/harness contracts/protocol contracts/rules cloud/server contracts/schemas/src -name '*.rs' 2>/dev/null | sort) \
-    $(find cloud/prompts -type f 2>/dev/null | sort) \
+    $(find automation/desktop/cli automation/desktop/mac_ctl automation/desktop/app_gen automation/desktop/harness contracts/protocol contracts/rules system/server contracts/schemas/src -name '*.rs' 2>/dev/null | sort) \
+    $(find system/prompts -type f 2>/dev/null | sort) \
     $(find product-design/web -maxdepth 1 \( -name '*.html' -o -name '*.js' -o -name '*.css' \) 2>/dev/null | sort) \
     $(find product-design/app/src -type f 2>/dev/null | sort) \
     product-design/app/index.html product-design/app/package.json product-design/app/vite.config.ts \
@@ -303,7 +303,7 @@ ensure_web_dist
 if [ "$fast_mode" = "1" ]; then
   emit_phase "1/4" "Checking Rust binaries…"
   if bin_matches_arch "$inst_app/Contents/MacOS/hive" "$host_arch" && bin_matches_arch "$inst_app/Contents/MacOS/hive-server" "$host_arch" \
-    && ! has_changes_since "$inst_sha" 'automation/desktop/*.rs' 'automation/desktop/Cargo.toml' 'automation/desktop/cli' 'automation/desktop/mac_ctl' 'automation/desktop/app_gen' 'automation/desktop/harness' 'cloud' 'contracts' 'Cargo.toml' 'Cargo.lock' 'product-design/app/src' 'product-design/app/index.html' 'product-design/app/package.json' 'product-design/app/vite.config.ts'; then
+    && ! has_changes_since "$inst_sha" 'automation/desktop/*.rs' 'automation/desktop/Cargo.toml' 'automation/desktop/cli' 'automation/desktop/mac_ctl' 'automation/desktop/app_gen' 'automation/desktop/harness' 'system' 'contracts' 'Cargo.toml' 'Cargo.lock' 'product-design/app/src' 'product-design/app/index.html' 'product-design/app/package.json' 'product-design/app/vite.config.ts'; then
     bin="$inst_app/Contents/MacOS/hive"; server="$inst_app/Contents/MacOS/hive-server"; rust_status="reused"
     emit_phase "1/4" "Rust binaries reused from installed Hive.app"
   else

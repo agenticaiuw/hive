@@ -552,7 +552,7 @@ fn repo_hygiene_dark_css_loc_cap_no_dead_code_allow_and_no_tailnet() {
         }
     }
     let mut files = Vec::new();
-    for sub in ["cloud", "automation", "product-design"] {
+    for sub in ["contracts", "system", "automation", "product-design"] {
         let d = root.join(sub);
         if d.is_dir() { walk(&d, &mut files); }
     }
@@ -568,7 +568,7 @@ fn repo_hygiene_dark_css_loc_cap_no_dead_code_allow_and_no_tailnet() {
         }
         if ext == "rs" {
             assert!(txt.lines().count() <= 1850, "{} exceeded 1850 LOC", p.display());
-            if p.starts_with(root.join("cloud/server")) {
+            if p.starts_with(root.join("system/server")) {
                 assert!(!txt.contains(&dead_attr), "dead_code attr in {}", p.display());
             }
         }

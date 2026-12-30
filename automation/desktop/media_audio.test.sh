@@ -24,7 +24,7 @@ grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/QuickBar*.sw
 grep -qF 'MediaSupport.prepareMediaDoc(' automation/desktop/mac/QuickBar*.swift
 ! grep -qF 'loadHTMLString(' automation/desktop/mac/QuickBar*.swift
 grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/HiveWebShell.swift
-grep -qF 'should_trade_key' cloud/server/api/mod.rs
+grep -qF 'should_trade_key' system/server/api/mod.rs
 grep -qF 'preload="metadata"' product-design/app/src/components/right-panel/FullFileDiffViewer.svelte
 grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/app/src/components/inspector/TaskDetailView.svelte
 grep -qF 'upgradeOutcomeMedia' product-design/web/mcp-tasks.html

@@ -35,11 +35,11 @@ pub(crate) fn execute_linux_job(
 
     *phase.lock().unwrap() = "verify-ci".into();
     run_cmd_captured("bash", &["scripts/verify-ci.sh", "HEAD~1"], stage, &env_refs, log_buf)?;
-    if stage.join("cloud/cf-releases/tests/releases.test.mjs").exists() {
-        run_cmd_captured("npm", &["--prefix", "cloud/cf-releases", "test"], stage, &env_refs, log_buf)?;
+    if stage.join("system/edge/cf-releases/tests/releases.test.mjs").exists() {
+        run_cmd_captured("npm", &["--prefix", "system/edge/cf-releases", "test"], stage, &env_refs, log_buf)?;
     }
-    if stage.join("cloud/cf-edge/tests/edge.test.mjs").exists() {
-        run_cmd_captured("npm", &["--prefix", "cloud/cf-edge", "test"], stage, &env_refs, log_buf)?;
+    if stage.join("system/edge/cf-edge/tests/edge.test.mjs").exists() {
+        run_cmd_captured("npm", &["--prefix", "system/edge/cf-edge", "test"], stage, &env_refs, log_buf)?;
     }
 
     if run_mode != "release" {
@@ -112,10 +112,10 @@ pub(crate) fn execute_linux_job(
         }
     }
 
-    if stage.join("cloud/vm/terraform/main.tf").exists() && tool_exists("zip") {
+    if stage.join("system/vm/terraform/main.tf").exists() && tool_exists("zip") {
         let _ = run_cmd_captured(
             "sh",
-            &["-c", "cd cloud/vm/terraform && zip -qr ../../../out/hive-oracle-stack.zip main.tf schema.yaml"],
+            &["-c", "cd system/vm/terraform && zip -qr ../../../out/hive-oracle-stack.zip main.tf schema.yaml"],
             stage,
             &env_refs,
             log_buf,

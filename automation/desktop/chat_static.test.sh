@@ -154,7 +154,7 @@ grep -q 'parseDashboardState' automation/desktop/mac/IdeStore.swift \
     && grep -q 'class WebBridge' automation/desktop/windows/WebBridge.cs \
     && grep -q 'window.__hiveNativePlatform' automation/desktop/windows/WebBridge.cs \
     && grep -q 'stage/web' automation/desktop/package.sh \
-    && grep -qF 'should_trade_key' cloud/server/api/mod.rs \
+    && grep -qF 'should_trade_key' system/server/api/mod.rs \
     && grep -qF 'preload="metadata"' product-design/app/src/components/right-panel/FullFileDiffViewer.svelte \
     && grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/app/src/components/inspector/TaskDetailView.svelte \
     && grep -qF 'upgradeOutcomeMedia' product-design/web/mcp-tasks.html \
@@ -202,16 +202,16 @@ grep -q 'parseDashboardState' automation/desktop/mac/IdeStore.swift \
     && ! grep -rqF '/ ~' product-design/app/src/components \
     || { echo "FAIL: Shared Svelte 5, Windows, or standalone HTML guard failed" >&2; exit 1; }
 
-grep -qF 'pub fn backfill_historical_prompt_provenance' cloud/server/db/mod.rs \
-    && grep -qF 'fn schema_indexes_never_reference_post_alter_columns' cloud/server/db/mod.rs \
-    && grep -qF 'fn legacy_db_missing_requests_project_and_thread_root_migrates_cleanly' cloud/server/db/mod.rs \
-    && grep -qF 'requests_project_at' cloud/server/db/mod.rs cloud/server/db/schema.rs \
-    && ! awk '/pub const SCHEMA/,/^";$/' cloud/server/db/schema.rs | grep -qE 'requests_project_at|tasks_agent_thread' \
-    && grep -qF 'log_agent_who_id' cloud/server/db/mod.rs cloud/server/db/schema.rs \
-    && grep -qF 'build_slice_traces(hive, sc, &ps, slice, false)' cloud/server/api/timeline.rs cloud/server/api/timeline/*.rs \
-    && ! grep -qF "from requests where status!='dropped' order by at desc, id desc limit 1200" cloud/server/api/timeline.rs cloud/server/api/timeline/*.rs \
-    && grep -qF "kind in ('owner_steer','queued_owner')" cloud/server/api/timeline.rs cloud/server/api/timeline/*.rs \
-    && grep -qF 'is_ck_or_backed' cloud/server/hive/scheduler_lifecycle.rs cloud/server/hive/scheduler_lifecycle/*.rs \
+grep -qF 'pub fn backfill_historical_prompt_provenance' system/server/db/mod.rs \
+    && grep -qF 'fn schema_indexes_never_reference_post_alter_columns' system/server/db/mod.rs \
+    && grep -qF 'fn legacy_db_missing_requests_project_and_thread_root_migrates_cleanly' system/server/db/mod.rs \
+    && grep -qF 'requests_project_at' system/server/db/mod.rs system/server/db/schema.rs \
+    && ! awk '/pub const SCHEMA/,/^";$/' system/server/db/schema.rs | grep -qE 'requests_project_at|tasks_agent_thread' \
+    && grep -qF 'log_agent_who_id' system/server/db/mod.rs system/server/db/schema.rs \
+    && grep -qF 'build_slice_traces(hive, sc, &ps, slice, false)' system/server/api/timeline.rs system/server/api/timeline/*.rs \
+    && ! grep -qF "from requests where status!='dropped' order by at desc, id desc limit 1200" system/server/api/timeline.rs system/server/api/timeline/*.rs \
+    && grep -qF "kind in ('owner_steer','queued_owner')" system/server/api/timeline.rs system/server/api/timeline/*.rs \
+    && grep -qF 'is_ck_or_backed' system/server/hive/scheduler_lifecycle.rs system/server/hive/scheduler_lifecycle/*.rs \
     || { echo "FAIL: Server DB/timeline/scheduler guard failed" >&2; exit 1; }
 
 echo "PASS: chat_static.test.sh (Mac thin-WKWebView cutover + native macOS + Svelte 5 + Server guards)"

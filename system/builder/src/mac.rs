@@ -48,7 +48,7 @@ pub(crate) fn execute_mac_job(
             "bash",
             &[
                 "-c",
-                "scripts/cargo-locked.sh clippy --workspace --all-targets -- -D dead_code && scripts/cargo-locked.sh test --workspace && scripts/cargo-locked.sh test --manifest-path automation/phone/ios/Cargo.toml && bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift",
+                "scripts/cargo-locked.sh clippy --workspace --all-targets -- -D dead_code && scripts/cargo-locked.sh test --workspace && scripts/cargo-locked.sh test --manifest-path automation/phone/ios/Cargo.toml && bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck system/server/ServerApp.swift",
             ],
             stage,
             &envs,
@@ -80,7 +80,7 @@ id=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID A
 CI=1 HIVE_SKIP_NOTARIZE=1 automation/desktop/package.sh mac out/Hive.app out/hive-macos out/hive-server-macos
 ditto -c -k --keepParent out/Hive.app out/app.zip
 codesign -f -s "$id" -o runtime --timestamp out/hive-server-macos
-cloud/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
+system/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
 mkdir -p out/s && cp -R out/hive-server-macos "out/Hive Server.app" out/s/ && ditto -c -k out/s out/server.zip
 notarize() {{
   local attempt rc=1

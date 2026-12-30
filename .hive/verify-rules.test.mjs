@@ -77,11 +77,11 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
   const rawTask = '#' + '4821';
   const bad = checkNoHardcodedPersonalRuleIds({
     added: [
-      { file: 'cloud/server/api/tests_extra.rs', line: 952, text: `assert!(ok, "${p730}: omit lead replies");` },
+      { file: 'system/server/api/tests_extra.rs', line: 952, text: `assert!(ok, "${p730}: omit lead replies");` },
       { file: 'automation/desktop/mac/TaskOutcomes.swift', line: 12, text: `// honor ${p1042}` },
       { file: 'scripts/harness-evals.py', line: 44, text: `# ${p113} scope filter` },
       { file: 'contracts/rules/guards.rs', line: 623, text: `// ${hiveTag}` },
-      { file: 'cloud/server/hive/scheduler_dispatch.rs', line: 1067, text: `// ${immTag}` },
+      { file: 'system/server/hive/scheduler_dispatch.rs', line: 1067, text: `// ${immTag}` },
       { file: 'automation/desktop/windows/HiveIDE.cs', line: 14, text: `// fix ${rawTask}` },
     ],
   });
@@ -92,7 +92,7 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
       { file: 'contracts/rules/copy_verifiers.rs', line: 208, text: 'assert!(check("Enforced R123 and [R12] and R99 and #1234 and DeepSeek R1 and Cloudflare R2").is_some());' },
       { file: 'product-design/web/app.css', line: 20, text: 'color: #2020;' },
       { file: '.hive/decisions.jsonl', line: 10, text: `{"note":"${p730} audit entry"}` },
-      { file: 'cloud/server/api/tests_extra.rs', line: 952, text: 'assert!(ok, "Prompt Timeline must omit Lead prose replies");' },
+      { file: 'system/server/api/tests_extra.rs', line: 952, text: 'assert!(ok, "Prompt Timeline must omit Lead prose replies");' },
     ],
   });
   assert.deepEqual(ok, [], `synthetic parser tokens, CSS colors, and decisions.jsonl must pass: ${ok}`);
@@ -100,24 +100,24 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
 
 test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_edit, guards, and vitals while passing clean core', () => {
   const cleanFiles = {
-    'cloud/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
-    'cloud/server/hive/tools.rs': 'fn run_shell() {}',
+    'system/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
+    'system/server/hive/tools.rs': 'fn run_shell() {}',
     'automation/desktop/harness/mod.rs': 'fn hook() {}',
-    'cloud/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
+    'system/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
     'contracts/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { vec![] }',
     'automation/desktop/harness/post_edit.rs': 'fn check_edited_files() { raw_users_leak(line); }',
     'contracts/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { None }',
-    'cloud/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(0);',
+    'system/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(0);',
   };
   assert.deepEqual(checkCoreGates(rel => cleanFiles[rel] || ''), []);
 
   const dirtyFiles = {
     ...cleanFiles,
-    'cloud/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str) { check_html_surface(html); }',
+    'system/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str) { check_html_surface(html); }',
     'contracts/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { /* Hive is obsidian dark-mode only */ hex_is_banned_yellow("#facc15"); vec![] }',
     'automation/desktop/harness/post_edit.rs': 'fn check_edited_files() { if low.contains("#eab354") {} middle_dot_in_literal(line); }',
     'contracts/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { if cmd.contains("anthropic_api_key=") { return Some("paid LLM API key"); } None }',
-    'cloud/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(-360);',
+    'system/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(-360);',
   };
   const errs = checkCoreGates(rel => dirtyFiles[rel] || '');
   assert.ok(errs.some(e => e.includes('view_guard.rs')), `expected view_guard violation: ${errs}`);
@@ -128,18 +128,18 @@ test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_e
 
 test('checkUpgradePurity and checkProductInvariants catch regressions on mock fixtures while passing clean fixtures', () => {
   const cleanUpgrade = {
-    'cloud/server/db/ops.rs': 'pub fn report_feedback() { let repo = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
-    'cloud/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
-    'cloud/server/hive/gates.rs': 'pub fn check_completion_gates() {}',
+    'system/server/db/ops.rs': 'pub fn report_feedback() { let repo = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
+    'system/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
+    'system/server/hive/gates.rs': 'pub fn check_completion_gates() {}',
     'contracts/rules/copy_verifiers.rs': 'pub fn check_raw_utc_timestamps() {}',
     'contracts/rules/compiler.rs': 'pub const KINDS: &[&str] = &["cmd_guard", "diff_ban", "schema_eval"];',
     'contracts/rules/verifiers.rs': 'pub fn check_html_surface() {}',
   };
   assert.deepEqual(checkUpgradePurity(rel => cleanUpgrade[rel] || ''), []);
   const dirtyUpgrade = {
-    'cloud/server/db/ops.rs': 'args(["issue", "create", "--repo", "agenticaiuw/hive"])',
-    'cloud/server/hive/tool_helpers.rs': 'if self.has_active_verifier_kind("no_n_layer_prose") { check_n_layer_framing(&out); }',
-    'cloud/server/hive/gates.rs': 'check_no_n_layer_prose(text)',
+    'system/server/db/ops.rs': 'args(["issue", "create", "--repo", "agenticaiuw/hive"])',
+    'system/server/hive/tool_helpers.rs': 'if self.has_active_verifier_kind("no_n_layer_prose") { check_n_layer_framing(&out); }',
+    'system/server/hive/gates.rs': 'check_no_n_layer_prose(text)',
     'contracts/rules/copy_verifiers.rs': 'pub fn check_no_n_layer_prose(text: &str) -> Option<String> { None }',
     'contracts/rules/compiler.rs': 'const KINDS: &[&str] = &["no_n_layer_prose", "no_yellow_accent", "no_middle_dot"];',
     'contracts/rules/verifiers.rs': 'pub fn is_worktree_cmd() {} pub fn hex_is_banned_yellow() {} pub fn check_n_layer_framing() {}',
@@ -176,28 +176,28 @@ test('readRustModule and directory-glob invariants pass when Rust modules are sp
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-split-invariants-'));
   try {
     writeFixtures(tmp, {
-      'cloud/server/hive/scheduler/mod.rs': 'mod reconcile; mod escalation;',
-      'cloud/server/hive/scheduler/reconcile.rs': 'fn tick() { reconcile_subagent_task_parity(); } fn pause_orphaned_worker() { notify_parent_subagent_paused(); }',
-      'cloud/server/hive/scheduler/escalation.rs': 'fn nudge() { escalate_stranded_idle_subagent(); }',
-      'cloud/server/hive/scheduler_lifecycle/mod.rs': 'mod parity; mod transitions;',
-      'cloud/server/hive/scheduler_lifecycle/parity.rs': 'fn p() { demote_assigned_target_tasks(); reconcile_subagent_task_parity(); }',
-      'cloud/server/hive/scheduler_lifecycle/transitions.rs': 'fn halt_task_locked() { preserve_subagent_outcome_before_drop(); }',
-      'cloud/server/hive/tools/mod.rs': 'mod spawn;',
-      'cloud/server/hive/tools/spawn.rs': 'fn spawn() { if target_tasks.len() > 1 || live_subagent_for_target_task() {} }',
-      'cloud/server/hive/tool_helpers/mod.rs': 'mod close;',
-      'cloud/server/hive/tool_helpers/close.rs': 'fn close() { check_visible_outcome_surface(); check_tangible_deliverable_gate(); check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment(); }',
-      'cloud/server/hive/gates/mod.rs': 'mod completion; #[cfg(test)] mod tests_gates;',
-      'cloud/server/hive/gates/completion.rs': 'fn done() { check_visible_outcome_surface(); check_tangible_deliverable_gate(); check_outcome_hygiene_for_task_db(has_registered_followup); }',
-      'cloud/server/hive/gates/tests_gates.rs': '#[test] fn tangible_deliverable_gate_works() {}',
-      'cloud/server/hive/outcome_gate/mod.rs': 'fn check_tangible_deliverable_gate() { verify_outcome_deliverable_semantically(); }',
-      'cloud/server/api/state/mod.rs': 'const STALE_MS: i64 = 120_000;',
-      'cloud/server/api/timeline/mod.rs': 'fn build() {}',
-      'cloud/server/vitals/mod.rs': 'fn probe() { let _ = subagent_parity_drift(); reconcile_statuses(); let tz = v["tz_offset_mins"].as_i64().unwrap_or(0); }',
-      'cloud/server/db/rules_ops/mod.rs': 'fn norm() { canonicalize_scratch_folder(); }',
-      'cloud/server/db/ops/mod.rs': 'pub fn report_feedback() {}',
-      'cloud/server/db/view_guard/mod.rs': 'pub fn validate(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
-      'cloud/server/tests/invariants/mod.rs': '#[test] fn subagent_parity_holds() {}',
-      'cloud/server/tests/subagent_parity/mod.rs': '#[test] fn parity_regression() {}',
+      'system/server/hive/scheduler/mod.rs': 'mod reconcile; mod escalation;',
+      'system/server/hive/scheduler/reconcile.rs': 'fn tick() { reconcile_subagent_task_parity(); } fn pause_orphaned_worker() { notify_parent_subagent_paused(); }',
+      'system/server/hive/scheduler/escalation.rs': 'fn nudge() { escalate_stranded_idle_subagent(); }',
+      'system/server/hive/scheduler_lifecycle/mod.rs': 'mod parity; mod transitions;',
+      'system/server/hive/scheduler_lifecycle/parity.rs': 'fn p() { demote_assigned_target_tasks(); reconcile_subagent_task_parity(); }',
+      'system/server/hive/scheduler_lifecycle/transitions.rs': 'fn halt_task_locked() { preserve_subagent_outcome_before_drop(); }',
+      'system/server/hive/tools/mod.rs': 'mod spawn;',
+      'system/server/hive/tools/spawn.rs': 'fn spawn() { if target_tasks.len() > 1 || live_subagent_for_target_task() {} }',
+      'system/server/hive/tool_helpers/mod.rs': 'mod close;',
+      'system/server/hive/tool_helpers/close.rs': 'fn close() { check_visible_outcome_surface(); check_tangible_deliverable_gate(); check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment(); }',
+      'system/server/hive/gates/mod.rs': 'mod completion; #[cfg(test)] mod tests_gates;',
+      'system/server/hive/gates/completion.rs': 'fn done() { check_visible_outcome_surface(); check_tangible_deliverable_gate(); check_outcome_hygiene_for_task_db(has_registered_followup); }',
+      'system/server/hive/gates/tests_gates.rs': '#[test] fn tangible_deliverable_gate_works() {}',
+      'system/server/hive/outcome_gate/mod.rs': 'fn check_tangible_deliverable_gate() { verify_outcome_deliverable_semantically(); }',
+      'system/server/api/state/mod.rs': 'const STALE_MS: i64 = 120_000;',
+      'system/server/api/timeline/mod.rs': 'fn build() {}',
+      'system/server/vitals/mod.rs': 'fn probe() { let _ = subagent_parity_drift(); reconcile_statuses(); let tz = v["tz_offset_mins"].as_i64().unwrap_or(0); }',
+      'system/server/db/rules_ops/mod.rs': 'fn norm() { canonicalize_scratch_folder(); }',
+      'system/server/db/ops/mod.rs': 'pub fn report_feedback() {}',
+      'system/server/db/view_guard/mod.rs': 'pub fn validate(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
+      'system/server/tests/invariants/mod.rs': '#[test] fn subagent_parity_holds() {}',
+      'system/server/tests/subagent_parity/mod.rs': '#[test] fn parity_regression() {}',
       'contracts/rules/outcome_verifiers/mod.rs': 'pub fn check_visible_outcome_surface() {} pub fn check_tangible_outcome_structure() {}',
       'contracts/rules/verifiers/mod.rs': 'mod hygiene; #[cfg(test)] mod t { fn check_html_surface() {} }',
       'contracts/rules/verifiers/hygiene.rs': 'pub fn is_hollow_meta_stub() {} pub fn check_research_outcome_actionability() {} pub fn check_html_surface() {}',
@@ -216,7 +216,7 @@ test('readRustModule and directory-glob invariants pass when Rust modules are sp
     assert.deepEqual(checkCoreGates(tmp), []);
 
     writeFixtures(tmp, {
-      'cloud/server/hive/tools/spawn.rs': 'fn spawn() { is_worktree_cmd("git worktree add"); }',
+      'system/server/hive/tools/spawn.rs': 'fn spawn() { is_worktree_cmd("git worktree add"); }',
       'contracts/rules/compiler/prune.rs': 'pub fn prune(exps: f64, acks: f64) -> bool { exps >= 15.0 && acks <= 0.0 }',
     });
     assert.ok(checkCoreGates(tmp).some(e => e.includes('is_worktree_cmd')));
@@ -234,10 +234,10 @@ test('check-boundaries passes on current repo and catches synthetic crate, serve
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-boundaries-test-'));
   try {
     writeFixtures(tmp, {
-      'cloud/server/db/new_repo.rs': 'use crate::api::hash;\npub fn k() { let _ = hash("x"); }',
-      'cloud/server/db/clean_repo.rs': 'pub fn ok() {}\n#[cfg(test)]\nmod tests { use crate::api::hash; }',
+      'system/server/db/new_repo.rs': 'use crate::api::hash;\npub fn k() { let _ = hash("x"); }',
+      'system/server/db/clean_repo.rs': 'pub fn ok() {}\n#[cfg(test)]\nmod tests { use crate::api::hash; }',
       'product-design/app/src/bad.ts': "import legacy from '../../web/setup.html';\nexport { legacy };",
-      'product-design/app/src/escape.ts': "import serverCode from '../../../cloud/server/foo.ts';\nexport { serverCode };",
+      'product-design/app/src/escape.ts': "import serverCode from '../../../system/server/foo.ts';\nexport { serverCode };",
       'product-design/app/src/ok.ts': "import tokens from '../../tokens.json';\nimport type { TaskDto } from '../../../contracts/ts/generated/index.ts';\nexport { tokens };",
     });
     const serverRes = checkServerLayerDag(tmp);
@@ -253,7 +253,7 @@ test('check-boundaries passes on current repo and catches synthetic crate, serve
         packages: [
           { id: 'p1', name: 'hive-protocol', manifest_path: path.join(tmp, 'cloud/Cargo.toml'), dependencies: [{ name: 'hive', kind: null }] },
           { id: 'p2', name: 'hive', manifest_path: path.join(tmp, 'automation/desktop/Cargo.toml'), dependencies: [{ name: 'hive-server', kind: null }] },
-          { id: 'p3', name: 'hive-server', manifest_path: path.join(tmp, 'cloud/server/Cargo.toml'), dependencies: [{ name: 'hive-protocol', kind: null }] },
+          { id: 'p3', name: 'hive-server', manifest_path: path.join(tmp, 'system/server/Cargo.toml'), dependencies: [{ name: 'hive-protocol', kind: null }] },
         ],
       },
     });
@@ -285,7 +285,7 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
       'automation/browser/agent_tabs.js': 'export let hiveAgentWindowId = null; export const shouldUseDedicatedAgentWindow = () => true;',
       'automation/browser/safari_isolation.js': 'export async function createDedicatedSafariTab(url) { return url; }',
       'automation/browser/upload_guard.js': 'export const isLocalhostUrl = () => false; const re = /showOpenFilePicker/; const err = "Refused to click a file input";',
-      'cloud/server/hive/ops/mod.rs': 'pub fn report_feedback() { let _ = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
+      'system/server/hive/ops/mod.rs': 'pub fn report_feedback() { let _ = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
     });
     assert.deepEqual(checkProductInvariants(tmp), []);
     assert.deepEqual(checkUpgradePurity(tmp), []);
@@ -295,13 +295,13 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
       'automation/desktop/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine {}',
       'automation/desktop/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { NSApp.terminate(nil) }\n    func restartToApplyMacUpdate() {}\n}',
       'automation/browser/safari_isolation.js': 'export async function createDedicatedSafariTab() { chrome.windows.update(1, { focused: true }); }',
-      'cloud/server/hive/ops/feedback.rs': 'pub fn send() { let _ = ["--repo", "agenticaiuw/hive"]; }',
+      'system/server/hive/ops/feedback.rs': 'pub fn send() { let _ = ["--repo", "agenticaiuw/hive"]; }',
     });
     const prodErrs = checkProductInvariants(tmp);
     assert.ok(prodErrs.some(e => e.includes('VoiceEngine.swift')), `expected VoiceEngine regression: ${prodErrs}`);
     assert.ok(prodErrs.some(e => e.includes('RuntimeSync.swift')), `expected RuntimeSync regression: ${prodErrs}`);
     assert.ok(prodErrs.some(e => e.includes('worker.js')), `expected browser worker regression: ${prodErrs}`);
-    assert.ok(checkUpgradePurity(tmp).some(e => e.includes('cloud/server/hive/ops.rs')), 'expected checkUpgradePurity to inspect cloud/server/hive/ops');
+    assert.ok(checkUpgradePurity(tmp).some(e => e.includes('system/server/hive/ops.rs')), 'expected checkUpgradePurity to inspect system/server/hive/ops');
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 
   const badLines = [
@@ -311,7 +311,7 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
   for (const scopedFile of [
     'contracts/rules/guards/shell.rs',
     'contracts/rules/verifiers/hygiene.rs',
-    'cloud/server/hive/gates/completion.rs',
+    'system/server/hive/gates/completion.rs',
     'system/server/hive/gates/completion.rs',
     'automation/desktop/harness/pretool.rs',
     'harness/cli/harness/stop.rs',
@@ -320,5 +320,5 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
     assert.ok(errs.some(e => e.includes('hive.no-numbered-taxonomies')), `expected taxonomy hit in ${scopedFile}: ${errs}`);
     assert.ok(errs.some(e => e.includes('hive.no-hardcoded-phrase-lists')), `expected phrase-list hit in ${scopedFile}: ${errs}`);
   }
-  assert.deepEqual(checkStructureAddedLines('cloud/server/api/mod.rs', badLines), []);
+  assert.deepEqual(checkStructureAddedLines('system/server/api/mod.rs', badLines), []);
 });

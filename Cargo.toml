@@ -1,5 +1,5 @@
 [workspace]
-members = ["contracts/schemas", "contracts/protocol", "contracts/rules", "cloud/builder", "cloud/server", "automation/desktop", "automation/phone", "automation/phone/ios"]
+members = ["contracts/schemas", "contracts/protocol", "contracts/rules", "system/builder", "system/server", "automation/desktop", "automation/phone", "automation/phone/ios"]
 resolver = "2"
 
 [workspace.package]

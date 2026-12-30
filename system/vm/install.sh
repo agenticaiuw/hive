@@ -1,5 +1,5 @@
 #!/bin/bash
-# Self-contained VM installer for Hive Server (`sudo cloud/vm/install.sh`) and headless desktop (`sudo cloud/vm/install.sh screen`).
+# Self-contained VM installer for Hive Server (`sudo system/vm/install.sh`) and headless desktop (`sudo system/vm/install.sh screen`).
 set -euo pipefail
 
 if [ "${1:-}" = "screen" ]; then

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zero-prompt Oracle Cloud Free-Tier ARM capacity-retry launcher (run in Oracle Cloud Shell >_ or with oci CLI).
-# Usage: curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/cloud/vm/provision.sh | bash -s -- '<https://...#code>'
+# Usage: curl -fsSL https://raw.githubusercontent.com/agenticaiuw/hive/main/system/vm/provision.sh | bash -s -- '<https://...#code>'
 set -euo pipefail
 
 PAIR="${1:-${HIVE_PAIRING_LINK:-}}"
