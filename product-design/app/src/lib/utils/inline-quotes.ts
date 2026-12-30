@@ -7,6 +7,16 @@ export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 export const formatByteSize = (b: number): string => b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(2)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b} B`;
 export const createLocalPathRefQuote = (id: string, path: string, fileSize: number, name?: string): InlineQuotePayload => ({ id, kind: 'local-file', label: name || path.split(/[\\/]/).filter(Boolean).pop() || 'file', path, fileSize, localPathRef: true });
 export const formatLocalPathRef = (q: Pick<InlineQuotePayload, 'label' | 'path' | 'fileSize'>): string => `[File: ${q.label} (local Mac path: ${q.path ?? q.label}${typeof q.fileSize === 'number' ? `, ${formatByteSize(q.fileSize)}` : ''})]`;
+export function extractLocalFilePath(file: File): string { const f = file as File & { path?: string; webkitRelativePath?: string }; return (f.path && String(f.path).trim()) || (f.webkitRelativePath && String(f.webkitRelativePath).trim()) || file.name; }
+export type ClassifiedFileEntry = { kind: 'local-ref'; quote: InlineQuotePayload } | { kind: 'upload'; file: File; quote: InlineQuotePayload };
+export function classifyDroppedFiles(files: Iterable<File>, nextId: () => string, nextImgIndex: () => number): ClassifiedFileEntry[] {
+  return [...files].map((f) => {
+    const id = nextId();
+    if (f.size > MAX_UPLOAD_BYTES) return { kind: 'local-ref', quote: createLocalPathRefQuote(id, extractLocalFilePath(f), f.size, f.name) };
+    const isImg = f.type.startsWith('image/'), src = isImg && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(f) : undefined;
+    return { kind: 'upload', file: f, quote: isImg ? { id, kind: 'image', label: `Image ${nextImgIndex()}`, src, fileSize: f.size } : { id, kind: 'file-line', label: f.name, path: f.name, fileSize: f.size } };
+  });
+}
 export function createInlineQuoteChip(q: InlineQuotePayload, doc: Document = document): HTMLSpanElement {
   const tip = q.localPathRef ? `${q.path ?? q.label}${q.fileSize ? ` (${formatByteSize(q.fileSize)} — linked by local path)` : ''}` : (q.text ?? q.path ?? q.selector ?? q.label);
   const chip = Object.assign(doc.createElement('span'), { className: 'iq-chip', title: tip });
@@ -35,6 +45,53 @@ export function insertQuoteAtCaret(editorEl: HTMLElement, q: InlineQuotePayload,
   if (sel && after) { const nr = doc.createRange(); nr.setStart(after, 1); nr.collapse(true); sel.removeAllRanges(); sel.addRange(nr); }
   return chip;
 }
+export function insertPlainTextAtCaret(editorEl: HTMLElement, text: string, savedRange?: Range | null): void {
+  if (!text) return;
+  const doc = editorEl.ownerDocument, sel = doc.defaultView?.getSelection?.() ?? null;
+  let r = savedRange && editorEl.contains(savedRange.startContainer) ? savedRange : sel?.rangeCount ? sel.getRangeAt(0) : null;
+  if (r && !editorEl.contains(r.startContainer)) r = null;
+  let node: Text;
+  if (r) {
+    const host = (r.startContainer.nodeType === 1 ? (r.startContainer as Element) : r.startContainer.parentElement)?.closest('.iq-chip');
+    if (host && editorEl.contains(host)) { r.setStartAfter(host); r.collapse(true); }
+    r.deleteContents(); node = doc.createTextNode(text); r.insertNode(node);
+  } else {
+    const prev = editorEl.lastChild?.nodeType === 3 ? (editorEl.lastChild.nodeValue ?? '') : '';
+    node = doc.createTextNode(`${prev && /\S$/.test(prev) && !/^\s/.test(text) ? ' ' : ''}${text}`);
+    editorEl.appendChild(node);
+  }
+  if (sel) { const nr = doc.createRange(); nr.setStart(node, node.nodeValue?.length ?? 0); nr.collapse(true); sel.removeAllRanges(); sel.addRange(nr); }
+}
+export interface AtMentionMatch { query: string; node: Text; startOffset: number; endOffset: number; }
+export function findAtMentionQuery(editorEl: HTMLElement): AtMentionMatch | null {
+  const sel = editorEl.ownerDocument.defaultView?.getSelection?.(), r = sel?.rangeCount ? sel.getRangeAt(0) : null;
+  if (!r?.collapsed || !editorEl.contains(r.startContainer)) return null;
+  let node: Text | null = null, offset = 0;
+  if (r.startContainer.nodeType === 3) { node = r.startContainer as Text; offset = r.startOffset; }
+  else if (r.startContainer.nodeType === 1 && r.startOffset > 0) { const p = r.startContainer.childNodes[r.startOffset - 1]; if (p?.nodeType === 3) { node = p as Text; offset = (p.nodeValue ?? '').length; } }
+  if (!node) return null;
+  const m = (node.nodeValue ?? '').slice(0, offset).match(/(?:^|\s)@([A-Za-z0-9_./-]*)$/);
+  return m ? { query: m[1] ?? '', node, startOffset: offset - (m[1] ?? '').length - 1, endOffset: offset } : null;
+}
+export function replaceAtMention(editorEl: HTMLElement, match: AtMentionMatch, filePath: string): void {
+  const cur = match.node.nodeValue ?? '', ins = `@${filePath} `;
+  match.node.nodeValue = `${cur.slice(0, match.startOffset)}${ins}${cur.slice(match.endOffset)}`;
+  const sel = editorEl.ownerDocument.defaultView?.getSelection?.();
+  if (sel) { const nr = editorEl.ownerDocument.createRange(); nr.setStart(match.node, Math.min(match.startOffset + ins.length, match.node.nodeValue.length)); nr.collapse(true); sel.removeAllRanges(); sel.addRange(nr); }
+}
+export interface EditorHistory { push(snap: ComposerDraft): void; undo(): ComposerDraft | null; redo(): ComposerDraft | null; reset(initial?: ComposerDraft): void; readonly canUndo: boolean; readonly canRedo: boolean; }
+export function createEditorHistory(maxEntries = 80): EditorHistory {
+  let stack: ComposerDraft[] = [{ html: '', quotes: [] }], idx = 0;
+  const clone = (s: ComposerDraft): ComposerDraft => ({ html: s.html, quotes: s.quotes.map((q) => ({ ...q })) });
+  const same = (a: ComposerDraft, b: ComposerDraft): boolean => a.html === b.html && a.quotes.length === b.quotes.length && a.quotes.every((q, i) => q.id === b.quotes[i]?.id);
+  return {
+    push(snap) { const next = clone(snap); if (stack[idx] && same(stack[idx]!, next)) return; stack = stack.slice(0, idx + 1); stack.push(next); if (stack.length > maxEntries) stack.shift(); idx = stack.length - 1; },
+    undo() { if (idx <= 0) return null; idx -= 1; return clone(stack[idx]!); },
+    redo() { if (idx >= stack.length - 1) return null; idx += 1; return clone(stack[idx]!); },
+    reset(initial = { html: '', quotes: [] }) { stack = [clone(initial)]; idx = 0; },
+    get canUndo() { return idx > 0; }, get canRedo() { return idx < stack.length - 1; },
+  };
+}
 export function findAdjacentQuoteChip(editorEl: HTMLElement, dir: -1 | 1 = -1): HTMLElement | null {
   const sel = editorEl.ownerDocument.defaultView?.getSelection?.(), r = sel?.rangeCount ? sel.getRangeAt(0) : null;
   if (!r?.collapsed || !editorEl.contains(r.startContainer)) return null;
@@ -55,11 +112,8 @@ export function removeQuoteChip(chip: HTMLElement, quoteMap?: Map<string, Inline
 export function serializeEditor(editorEl: HTMLElement, quoteMap: ReadonlyMap<string, InlineQuotePayload>): { text: string; inlineQuotes: InlineQuotePayload[] } {
   const inlineQuotes: InlineQuotePayload[] = []; let text = '', afterChip = false;
   const walk = (n: Node): void => {
-    if (n.nodeType === 3) {
-      let s = (n.nodeValue ?? '').replace(/\u200B/g, '').replace(/\u00A0/g, ' ');
-      if (afterChip && text.endsWith(' ') && s.startsWith(' ')) s = s.slice(1);
-      text += s; if (s) afterChip = false;
-    } else if (n.nodeType === 1) {
+    if (n.nodeType === 3) { let s = (n.nodeValue ?? '').replace(/\u200B/g, '').replace(/\u00A0/g, ' '); if (afterChip && text.endsWith(' ') && s.startsWith(' ')) s = s.slice(1); text += s; if (s) afterChip = false; }
+    else if (n.nodeType === 1) {
       const el = n as HTMLElement;
       if (el.classList.contains('iq-chip')) { const q = quoteMap.get(el.dataset.quoteId ?? ''); if (q) inlineQuotes.push(q); afterChip = true; return; }
       if (el.tagName === 'BR') { text += '\n'; afterChip = false; return; }
