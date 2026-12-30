@@ -1,8 +1,5 @@
 //! Pure SQLite project resolution/upsert, privacy/PII scrubbing, and feedback helpers.
-use crate::{
-    args,
-    db::{now, objects, Db},
-};
+use crate::db::{now, objects, Db};
 pub use crate::domain::{
     action_text, clean_ident, folder_basename, is_named_project, sanitize_quoted_numeric_keys,
     session_args, summary_text, Actor, Role, MAX_HANDOFF_HOPS, MAX_HELP_PER_TASK, SESSION_NAME_SQL,

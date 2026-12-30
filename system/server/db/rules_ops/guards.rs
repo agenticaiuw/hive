@@ -1,10 +1,7 @@
 //! Rule provenance grounding and rule-reversal oscillation conflict guards.
 
 use super::scope::is_duplicate_rule;
-use crate::{
-    args,
-    db::{now, Db},
-};
+use crate::db::{now, Db};
 use hive_protocol::{short, str_val as s};
 use serde_json::Value;
 

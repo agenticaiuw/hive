@@ -1,7 +1,6 @@
 //! Rule CRUD, repo `rules.json` loading, exposure/ack telemetry, and usage attribution.
 
 use crate::{
-    args,
     db::{now, objects, Db},
     domain::Actor,
 };

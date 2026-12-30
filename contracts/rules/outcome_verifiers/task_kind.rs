@@ -9,7 +9,7 @@ use super::visual::has_ascii_word_ci;
 
 fn is_backend_only_word(w: &str) -> bool {
     let b = if w.ends_with("ss") { w } else { w.strip_suffix('s').unwrap_or(w) };
-    matches!(b, "rust" | "server" | "backend" | "verifier" | "scheduler" | "orchestrator" | "worker" | "harness" | "hook" | "planner" | "database" | "sqlite" | "sql" | "migration" | "schema" | "endpoint" | "graphql" | "cli" | "cargo" | "clippy" | "parser" | "detector" | "classifier" | "mcp" | "gate" | "deterministically" | "python" | "unittest" | "pytest" | "mypy" | "ruff" | "golang" | "daemon" | "webhook" | "cron" | "grpc" | "protobuf" | "serializer" | "deserializer" | "tokenizer" | "normalizer" | "phoneme" | "ipa" | "g2p" | "regex" | "algorithm")
+    matches!(b, "rust" | "server" | "backend" | "verifier" | "scheduler" | "orchestrator" | "worker" | "harness" | "hook" | "planner" | "database" | "sqlite" | "sql" | "migration" | "schema" | "endpoint" | "graphql" | "cli" | "cargo" | "clippy" | "parser" | "detector" | "classifier" | "mcp" | "gate" | "deterministically" | "python" | "unittest" | "pytest" | "mypy" | "ruff" | "golang" | "daemon" | "webhook" | "cron" | "grpc" | "protobuf" | "serializer" | "deserializer" | "tokenizer" | "normalizer" | "phoneme" | "ipa" | "g2p" | "regex" | "algorithm" | "delivery" | "queued" | "latency" | "wakeup" | "polling" | "poll" | "retry" | "dispatch" | "timeout" | "deadlock" | "race" | "heartbeat" | "transport" | "protocol" | "backlog" | "ingestion")
 }
 
 fn is_strict_backend_noun(clause: &str, toks: &[String]) -> bool {
@@ -137,7 +137,6 @@ fn is_frontend_ui_diff_path(rel: &str) -> bool {
 pub fn is_ui_visual_task_with_touched(title: &str, quote: &str, outcome_diff: &str, touched_paths: &[String]) -> bool {
     let mut diff_files: Vec<&str> = outcome_diff.lines().filter_map(|l| l.strip_prefix("+++ b/").map(str::trim)).filter(|p| !p.is_empty()).collect();
     for p in touched_paths { let t = p.trim(); if !t.is_empty() { diff_files.push(t); } }
-    if diff_files.iter().any(|p| is_frontend_ui_diff_path(p)) { return true; }
     let spec = clean_spec(title, quote);
     let has_fe_path = has_positive_fe_path(&spec);
     if is_backend_gate_meta_task(&spec.title_low, &spec.raw_quote_low, has_fe_path) || (diff_files.is_empty() && is_non_visual_qa_or_rule_task(&spec.title_low)) || spec_explicitly_excludes_ui(&spec) { return false; }
@@ -146,6 +145,8 @@ pub fn is_ui_visual_task_with_touched(title: &str, quote: &str, outcome_diff: &s
     let title_backend = pos_title.iter().any(|(c, t)| has_backend_only_clause(c, t));
     let title_has_ui = pos_title.iter().any(|(_, t)| t.iter().any(|w| is_unambiguous_ui_word(w)))
         || (!title_backend && (pos_title.iter().any(|(c, t)| clause_has_ui_surface(c, t)) || pos_title.iter().any(|(_, t)| t.iter().any(|w| matches!(w.as_str(), "ui" | "visual")))));
+    if title_backend && !title_has_ui && !has_fe_path { return false; }
+    if diff_files.iter().any(|p| is_frontend_ui_diff_path(p)) { return true; }
     if !diff_files.is_empty() && !title_has_ui && !has_fe_path { return false; }
     if !title_has_ui && !has_fe_path && (title_backend || has_backend_quote_marker(&spec)) { return false; }
     let has_ui = title_has_ui || has_fe_path || pos_quote.iter().any(|(c, t)| clause_has_ui_surface(c, t));

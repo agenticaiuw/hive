@@ -237,4 +237,13 @@ fn before_after_visual_gate_stays_strict_for_genuine_ui_and_visual_proof_tasks()
     assert!(is_ui_visual_task_with_touched("Fix issue", "fix spacing", "", &["apps/ui/src/Modal.svelte".into()]));
     assert!(check_task_outcome_alignment_with_policy_and_paths("Fix issue", "fix spacing", prose_only, "", "", &["apps/ui/src/Modal.svelte".into()], true).unwrap().contains("Before & After visual proof required"));
     assert!(check_task_outcome_alignment_with_policy_and_paths("Fix issue", "fix spacing", valid_pair, "", "", &["apps/ui/src/Modal.svelte".into()], true).is_none());
+
+    // Non-UI backend/delivery forensic task must NOT demand Before/After screenshots when a sibling UI file leaks into diff/touched_paths.
+    let deliv_t = "Diagnose and fix delayed prompt delivery causing older queued prompt to arrive late after newer prompt";
+    let deliv_q = "and for this prompt i sent this a long time ago way before this rpompt why is it only now sending? fix this";
+    let deliv_diff = "diff --git a/apps/ui/src/components/views/PromptTimeline.svelte b/apps/ui/src/components/views/PromptTimeline.svelte\n+++ b/apps/ui/src/components/views/PromptTimeline.svelte\n+const k = 1;\n";
+    assert!(!is_ui_visual_task_with_touched(deliv_t, deliv_q, deliv_diff, &["apps/ui/src/components/views/PromptTimeline.svelte".into()]));
+    assert!(check_task_outcome_alignment_with_policy_and_paths(deliv_t, deliv_q, "All 5 owner messages arrived in 2.1-5.3s; fixed premature ack in harness/cli/harness/. PromptTimeline.svelte renders timestamps below bubbles.", "", deliv_diff, &["apps/ui/src/components/views/PromptTimeline.svelte".into()], true).is_none());
+    // Backend-worded title that explicitly targets a UI surface still requires Before/After screenshots.
+    assert!(is_ui_visual_task_with_touched("Fix queued task row badge in sidebar", "sidebar badge stays stale", deliv_diff, &[]));
 }

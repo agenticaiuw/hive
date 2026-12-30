@@ -1,6 +1,5 @@
 //! Pure SQLite CRUD and indexing for structured `objects`, `objects_fts`, events, and stale decision pruning.
 use crate::{
-    args,
     db::{now, Db},
     domain::clean_ident,
 };

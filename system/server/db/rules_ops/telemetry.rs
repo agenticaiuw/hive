@@ -1,10 +1,7 @@
 //! Rule overrides, exposure/ack counters, context telemetry, and usage attribution.
 
 use super::scope::rule_is_noisy;
-use crate::{
-    args,
-    db::{now, Db},
-};
+use crate::db::{now, Db};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 

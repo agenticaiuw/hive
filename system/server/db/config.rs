@@ -1,5 +1,5 @@
 //! Pure SQLite persistence for Edge and Autopilot (MDM) configuration objects.
-use crate::{args, db::{now, Db}};
+use crate::db::{now, Db};
 use hive_protocol::str_val as s;
 use serde_json::{json, Value};
 
