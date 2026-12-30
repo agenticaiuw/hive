@@ -385,18 +385,13 @@ try {
     document.querySelector('.visual-thumb')?.closest('button')?.click();
     await new Promise(r => setTimeout(r, 150));
     const opened = Boolean(document.querySelector('.lb-backdrop'));
-    document.querySelector('[data-lb-in="1"]')?.click();
-    await new Promise(r => setTimeout(r, 80));
-    const z1 = Number(document.querySelector('.lb-img')?.getAttribute('data-lb-zoom') || '1');
-    document.querySelector('[data-lb-fit="1"]')?.click();
-    await new Promise(r => setTimeout(r, 80));
-    const zReset = Number(document.querySelector('.lb-img')?.getAttribute('data-lb-zoom') || '1');
+    const noClutter = !document.querySelector('[data-lb-in],[data-lb-out],[data-lb-fit],[data-lb-native]') && ![...document.querySelectorAll('.lb-backdrop button')].some((b) => b.textContent?.trim() === 'Close');
     document.querySelector('.lb-scrim')?.click();
     await new Promise(r => setTimeout(r, 80));
     const closed = !document.querySelector('.lb-backdrop');
-    return { opened, z1, zReset, closed };
+    return { opened, noClutter, closed };
   })()` })).result?.value;
-  if (!lbRes?.opened || !(lbRes.z1 > 1.2) || lbRes.zReset !== 1 || !lbRes.closed) failures.push(`interactive: lightbox flow failed (${JSON.stringify(lbRes)})`);
+  if (!lbRes?.opened || !lbRes.noClutter || !lbRes.closed) failures.push(`interactive: lightbox flow failed (${JSON.stringify(lbRes)})`);
 
   await cdp('Page.navigate', { url: `${base}/#project=demo-app` });
   await waitReady('[data-prompt-timeline="1"]');
