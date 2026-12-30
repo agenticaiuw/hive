@@ -12,7 +12,7 @@ const API_KEYS = ['ANTHROPIC', 'OPENAI', 'GEMINI', 'XAI'].map(p => `${p}_API_KEY
 const HIVE_BIN = [process.env.HIVE_BIN, path.join(ROOT, 'target/release/hive'), path.join(ROOT, 'target/debug/hive'), '/Applications/Hive.app/Contents/MacOS/hive'].find(p => p && fs.existsSync(p)) || null;
 const RULES_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, 'rules.json'), 'utf8'));
 const PRIVACY_SRC = fs.readFileSync(path.join(ROOT, '.github/privacy.test.mjs'), 'utf8');
-const GUARDS_SRC = fs.readFileSync(path.join(ROOT, 'cloud/rules/guards.rs'), 'utf8');
+const GUARDS_SRC = [path.join(ROOT, 'contracts/rules/guards.rs'), ...fs.readdirSync(path.join(ROOT, 'contracts/rules/guards')).filter(f => f.endsWith('.rs')).sort().map(f => path.join(ROOT, 'contracts/rules/guards', f))].map(p => fs.readFileSync(p, 'utf8')).join('\n');
 const REPOS = [
   { slug: 'repo-alpha-rust', folder: '/Users/you/work/repo-alpha-rust', file: 'src/worker.rs', uiFile: 'web/panel.html' },
   { slug: 'repo-beta-ts', folder: '/Users/you/work/repo-beta-ts', file: 'server/schema.sql', uiFile: 'ui/toolbar.tsx' },

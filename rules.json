@@ -13,11 +13,16 @@
       "exempt_tag": false,
       "summary": "SPECS.md and AGENTS.md are human-owned and read-only to agents.",
       "when": {
-        "events": ["pre_tool"]
+        "events": [
+          "pre_tool"
+        ]
       },
       "check": {
         "kind": "path_guard",
-        "deny_write_globs": ["**/SPECS.md", "**/AGENTS.md"]
+        "deny_write_globs": [
+          "**/SPECS.md",
+          "**/AGENTS.md"
+        ]
       }
     },
     {
@@ -27,12 +32,19 @@
       "exempt_tag": true,
       "summary": "Keep Hive's own app UI aligned with apps/ui/tokens.json obsidian dark tokens (never imposed on user projects); avoid light-mode or theme override toggles in Hive's own shell.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/**|apps/mac/**|apps/windows/**|apps/ios/**|apps/android/**|system/server/{db,hive}/settings_catalog**"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["prefers-color-scheme: light", "prefers-color-scheme:light"],
+        "added_literals": [
+          "prefers-color-scheme: light",
+          "prefers-color-scheme:light"
+        ],
         "added_regexes": [
           "prefers-color-scheme\\s*:\\s*light",
           "\\b(lightModeToggle|themePicker|accentColorPicker|customCssOverride)\\b"
@@ -46,7 +58,11 @@
       "exempt_tag": true,
       "summary": "Keep Hive's own app UI aligned with obsidian dark + crisp blue (#5B9BF8) and Inter tokens (scoped strictly to Hive's own UI, not user projects).",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/**/*.{html,css,js,ts,svelte}|apps/ui/src/**/*.{html,css,js,ts,svelte}|apps/mac/*.swift|apps/ios/ui/*.swift|apps/windows/*.cs"
       },
       "check": {
@@ -62,13 +78,21 @@
       "exempt_tag": true,
       "summary": "Every modal, popup, or detail overlay in Hive must dismiss on outside clicks; never add SwiftUI .sheet() modals that ignore outside clicks.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/mac/*.swift"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": [".sheet("],
-        "added_regexes": ["\\.sheet\\s*\\("]
+        "added_literals": [
+          ".sheet("
+        ],
+        "added_regexes": [
+          "\\.sheet\\s*\\("
+        ]
       }
     },
     {
@@ -77,12 +101,18 @@
       "exempt_tag": true,
       "summary": "Never call raw JSONSerialization.data(withJSONObject:) directly in Swift (uncatchable ObjC NSInvalidArgumentException crashes actors); use safeJSONData/safeJSONString.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/**/*.swift"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["JSONSerialization.data(withJSONObject:"]
+        "added_literals": [
+          "JSONSerialization.data(withJSONObject:"
+        ]
       }
     },
     {
@@ -92,7 +122,11 @@
       "exempt_tag": true,
       "summary": "Non-developer onboarding UI must be download-and-click, never terminal install commands.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/setup.html"
       },
       "check": {
@@ -108,7 +142,11 @@
       "exempt_tag": true,
       "summary": "Confirmation buttons must state their exact verb+target consequence, never bare OK/Confirm/Proceed.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/mac/Approvals*.swift|apps/windows/*.cs|system/server/hive/approvals**|apps/ui/web/*.{html,js}|apps/ui/src/**/*.{ts,svelte}"
       },
       "check": {
@@ -122,16 +160,29 @@
       "id": "hive.file-size-and-suppression-budget",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Keep modules cohesive (<=1,500 LOC, warn >1,000 LOC) and never add lint or dead_code suppressions.",
+      "summary": "Keep production modules cohesive (<=500 LOC, warn >400 LOC; test files <=1,500 LOC) and never add lint or dead_code suppressions.",
       "when": {
-        "events": ["pre_tool", "stop", "pre_commit", "ci"],
+        "events": [
+          "pre_tool",
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "**/*.{rs,swift,cs,kt,js,mjs,cjs,ts,tsx,svelte,py}"
       },
       "check": {
         "kind": "file_budget",
-        "max_file_loc": 1500,
-        "warn_file_loc": 1000,
-        "ban_suppressions": ["#[allow(dead_code)]", "eslint-disable", "@ts-ignore", "@ts-nocheck", "# type: ignore", "# noqa"]
+        "max_file_loc": 500,
+        "warn_file_loc": 400,
+        "ban_suppressions": [
+          "#[allow(dead_code)]",
+          "eslint-disable",
+          "@ts-ignore",
+          "@ts-nocheck",
+          "# type: ignore",
+          "# noqa"
+        ],
+        "max_test_file_loc": 1500
       }
     },
     {
@@ -140,7 +191,10 @@
       "exempt_tag": false,
       "summary": "Never commit personal emails, real home paths, workers.dev subdomains, Apple team IDs, or personal project names.",
       "when": {
-        "events": ["pre_commit", "ci"]
+        "events": [
+          "pre_commit",
+          "ci"
+        ]
       },
       "check": {
         "kind": "command",
@@ -154,7 +208,10 @@
       "exempt_tag": true,
       "summary": "Verify dark-mode luminance, Inter font, zero yellow accents, and zero overflow across mobile, tablet, and desktop viewports.",
       "when": {
-        "events": ["stop", "ci"],
+        "events": [
+          "stop",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/**/*.{html,css,js,ts,svelte}|apps/ui/src/**/*.{html,css,js,ts,svelte}|apps/ui/tokens.json"
       },
       "check": {
@@ -168,12 +225,19 @@
       "exempt_tag": false,
       "summary": "Never inflate In-progress checklist capacity with `1 + active_subagents` or `lead_agent_is_live`; working checklist count must strictly match active subagents 1:1.",
       "when": {
-        "events": ["pre_tool", "stop", "pre_commit", "ci"],
+        "events": [
+          "pre_tool",
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "system/server/**/*.rs"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["lead_agent_is_live"],
+        "added_literals": [
+          "lead_agent_is_live"
+        ],
         "added_regexes": [
           "1\\s*\\+\\s*(?:hive\\.|self\\.)?active_subagents",
           "(?:hive\\.|self\\.)?active_subagents\\w*\\([^)]*\\)\\s*\\+\\s*1",
@@ -187,7 +251,12 @@
       "exempt_tag": false,
       "summary": "Subagent liveness/staleness windows in scheduler and state API must never exceed 120_000 ms (120s).",
       "when": {
-        "events": ["pre_tool", "stop", "pre_commit", "ci"],
+        "events": [
+          "pre_tool",
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "system/server/hive/scheduler*.rs|system/server/api/state**"
       },
       "check": {
@@ -203,7 +272,10 @@
       "exempt_tag": false,
       "summary": "Enforce strict 1:1 active subagents == In-progress tasks across core server code, vitals auto-repair, and invariant tests.",
       "when": {
-        "events": ["pre_commit", "ci"],
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "system/server/**/*.rs|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
@@ -217,7 +289,10 @@
       "exempt_tag": false,
       "summary": "Enforce tangible, owner-viewable deliverables above <details> in core server completion gates and regression tests.",
       "when": {
-        "events": ["pre_commit", "ci"],
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "contracts/rules/**/*.rs|system/server/hive/**/*.rs|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
@@ -231,7 +306,10 @@
       "exempt_tag": false,
       "summary": "Enforce orphan/idle subagent escalation, outcome preservation on halt, non-stub outcomes, and canonical rule scopes.",
       "when": {
-        "events": ["pre_commit", "ci"],
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "contracts/rules/**/*.rs|system/server/**/*.rs|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
@@ -245,7 +323,10 @@
       "exempt_tag": false,
       "summary": "Enforce core structured-decision, raw-ID hygiene, and task-outcome alignment gates while keeping personal workflow rules decoupled from core server defaults.",
       "when": {
-        "events": ["pre_commit", "ci"],
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "system/server/hive/**/*.rs|harness/cli/harness/**|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
@@ -259,7 +340,10 @@
       "exempt_tag": false,
       "summary": "Keep rules.json strictly universal for all Hive users with zero personal workflow preferences, personal aesthetic rules, personal project names, or raw personal rule IDs.",
       "when": {
-        "events": ["pre_commit", "ci"],
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "rules.json|rules.schema.json|.hive/verify-rules.mjs"
       },
       "check": {
@@ -273,7 +357,10 @@
       "exempt_tag": false,
       "summary": "Keep Hive Tasks-first (no restored agent chat replies in Logs) and hide internal orchestrator messages from user-facing feeds.",
       "when": {
-        "events": ["pre_commit", "ci"],
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/mac/*.swift|apps/ui/web/**|system/server/api/**"
       },
       "check": {
@@ -287,7 +374,11 @@
       "exempt_tag": false,
       "summary": "Enforce graduated Hive Calm Rail static visual-clutter invariants across Web and Mac.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/**|apps/mac/*.swift|.hive/verify-rules.mjs"
       },
       "check": {
@@ -301,7 +392,11 @@
       "exempt_tag": true,
       "summary": "Keep UI surfaces free of nested floating modals, redundant row subtitles, and sprawling multi-line decision walls across changed UI files.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/**/*.{html,css,js}|apps/mac/*.swift"
       },
       "check": {
@@ -315,7 +410,11 @@
       "exempt_tag": false,
       "summary": "Validate the sanitized core harness evaluation suite schema and zero-PII hygiene.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": ".hive/evals/harness_eval_suite.json|scripts/harness-evals.py|.hive/verify-rules.mjs"
       },
       "check": {
@@ -327,14 +426,26 @@
       "id": "hive.no-primitive-disclosure-triangles",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Never render primitive default disclosure triangles (▸/▾/▶/▼/►/◄) or SwiftUI DisclosureGroup in Hive UI.",
+      "summary": "Never render primitive default disclosure triangles (\u25b8/\u25be/\u25b6/\u25bc/\u25ba/\u25c4) or SwiftUI DisclosureGroup in Hive UI.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/*.{html,css,js,ts,svelte}|apps/ui/web/**/*.{html,css,js,ts,svelte}|apps/ui/src/*.{html,css,js,ts,svelte}|apps/ui/src/**/*.{html,css,js,ts,svelte}|apps/mac/*.swift|apps/ios/ui/*.swift"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["▸", "▾", "▶", "▼", "►", "◄", "DisclosureGroup"]
+        "added_literals": [
+          "\u25b8",
+          "\u25be",
+          "\u25b6",
+          "\u25bc",
+          "\u25ba",
+          "\u25c4",
+          "DisclosureGroup"
+        ]
       }
     },
     {
@@ -343,12 +454,24 @@
       "exempt_tag": true,
       "summary": "Maintain ONE canonical Unified Calm Rail UI (3 tabs: Not started, In progress, Done); never reintroduce Unread tab, View unread, Your tasks, or Classic/Focus layout toggles.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/calm-rail*.{html,js}|apps/ui/src/**/*.{ts,svelte}|apps/mac/CalmRail*.swift"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["View unread", "Unread (", "Classic layout", "Switch to Classic", "FocusLayoutToggle", "Your tasks", "Owner tasks"]
+        "added_literals": [
+          "View unread",
+          "Unread (",
+          "Classic layout",
+          "Switch to Classic",
+          "FocusLayoutToggle",
+          "Your tasks",
+          "Owner tasks"
+        ]
       }
     },
     {
@@ -357,12 +480,19 @@
       "exempt_tag": true,
       "summary": "Keep Approval Cards minimal (no Always allow) and keep all file links inline inside Task Outcomes (no InteractiveDeliverablesBar).",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/mac/*.swift|apps/ui/web/calm-rail*.js|apps/ui/src/**/*.{ts,svelte}"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["Button(\"Always allow\")", "InteractiveDeliverablesBar"]
+        "added_literals": [
+          "Button(\"Always allow\")",
+          "InteractiveDeliverablesBar"
+        ]
       }
     },
     {
@@ -371,7 +501,11 @@
       "exempt_tag": false,
       "summary": "Keep system/prompts/worker.md under the 4500-byte Windows CRLF cap.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "system/prompts/worker.md"
       },
       "check": {
@@ -385,7 +519,11 @@
       "exempt_tag": true,
       "summary": "Never hardcode English word/phrase lists or rigid numbered taxonomy identifiers in verifiers, classifiers, or gates.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "contracts/rules/**|system/server/hive/**|harness/cli/harness/**"
       },
       "check": {
@@ -398,7 +536,11 @@
       "exempt_tag": true,
       "summary": "Never commit API keys (Anthropic, OpenAI, GitHub PAT, AWS access key) or US Social Security Numbers in diffs.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"]
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ]
       },
       "check": {
         "kind": "diff_ban",
@@ -417,12 +559,18 @@
       "exempt_tag": false,
       "summary": "Never hardcode an upstream GitHub repository slug in report_feedback; configure it via environment or user settings.",
       "when": {
-        "events": ["stop", "pre_commit", "ci"],
+        "events": [
+          "stop",
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "system/server/{db,hive}/ops**"
       },
       "check": {
         "kind": "diff_ban",
-        "added_literals": ["\"agenticaiuw/hive\""],
+        "added_literals": [
+          "\"agenticaiuw/hive\""
+        ],
         "added_regexes": [
           "\"--repo\"\\s*,\\s*\"[a-z0-9_.-]+/[a-z0-9_.-]+\""
         ]
@@ -434,7 +582,10 @@
       "exempt_tag": false,
       "summary": "Enforce durable Hive product invariants (offline outbox, voice WAV preservation, clean sender bubbles, sticky project nav tabs, Safari isolation/upload guard, safe atomic updater).",
       "when": {
-        "events": ["pre_commit", "ci"],
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
         "diff_glob": "apps/ui/web/**|apps/mac/**|apps/windows/**|harness/browser/*.js|.hive/verify-rules.mjs"
       },
       "check": {
@@ -448,7 +599,10 @@
       "exempt_tag": false,
       "summary": "Solve the general underlying problem class with composable primitives rather than hardcoded patches or keyword hacks.",
       "when": {
-        "events": ["session_start", "before_edit"],
+        "events": [
+          "session_start",
+          "before_edit"
+        ],
         "diff_glob": "contracts/**|system/**|harness/**|apps/**"
       },
       "check": {
@@ -457,6 +611,24 @@
           "Does this mechanism generalize across new files and domains without per-item special cases?",
           "Are concepts modeled as composable primitives instead of rigid numbered categories?"
         ]
+      }
+    },
+    {
+      "id": "hive.architecture-boundaries",
+      "spec_ref": "ARCHITECTURE.md",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Enforce strict 4-team workspace crate DAG, acyclic server layer DAG, and frontend contract boundary with zero tracked debt.",
+      "when": {
+        "events": [
+          "pre_commit",
+          "ci"
+        ],
+        "diff_glob": "Cargo.toml|contracts/**|system/server/**|harness/**|apps/ui/src/**|.hive/check-boundaries.mjs"
+      },
+      "check": {
+        "kind": "command",
+        "cmd": "node .hive/check-boundaries.mjs --strict"
       }
     }
   ]

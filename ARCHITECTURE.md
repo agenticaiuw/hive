@@ -1,6 +1,6 @@
 # Hive Architecture
 
-Hive is a local-first personal agent and coding harness platform spanning desktop, mobile, browser, and self-hosted server nodes. This document defines the target **4-team architecture**, strict acyclic dependency boundaries, file-size budgets, and the non-breaking phased migration roadmap from the current repository layout.
+Hive is a local-first personal agent and coding harness platform spanning desktop, mobile, browser, and self-hosted server nodes. This document defines Hive's **4-team architecture**, strict acyclic dependency boundaries, `<= 500` LOC production file-size budgets, and verification gates.
 
 ---
 
@@ -13,16 +13,16 @@ The workspace is partitioned into four ownership roots with a single shared UI a
 | **`contracts/`** | Shared protocol, typed schemas, TS codegen, zero-IO rule compiler & stateless verifiers | `cloud/{lib,p2p,phone,sync,audit,embeddings,process,build}.rs` (`hive-protocol`)<br>*(Phase 1 new)* `hive-contracts` + TS codegen<br>`cloud/rules/` | `contracts/protocol/` (`hive-protocol`)<br>`contracts/schemas/` (`hive-contracts`) + `contracts/ts/generated/`<br>`contracts/rules/` (`hive-rules`) |
 | **`system/`** | Always-on server, orchestrator/scheduler, SQLite state, built-in MDM/Santa/CRX3, prompts, edge workers, builder, VM | `cloud/server/` (`hive-server`)<br>`cloud/prompts/` (`worker.md`)<br>`cloud/cf-{edge,oauth-proxy,releases}/`<br>`cloud/builder/` (`hive-builder`)<br>`cloud/vm/` | `system/server/` (`hive-server`)<br>`system/prompts/`<br>`system/edge/`<br>`system/builder/`<br>`system/vm/` |
 | **`harness/`** | Local CLI, coding-agent hooks, MCP daemon, OS/browser/phone automation bridges | `automation/desktop/` Rust crate (`hive`)<br>`automation/browser/` (MV3 extension)<br>`automation/phone/` (`hive-phone`, `hive-phone-launcher`) | `harness/cli/` (`hive`)<br>`harness/browser/`<br>`harness/phone/` |
-| **`apps/`** | **One shared Svelte 5 + TypeScript UI** hosted inside thin native OS shells (Web, Mac, Windows, iOS, Android) + plugins | `product-design/app/` (+ `tokens.json`, `icon.png`, `inter.woff2`, `verify/`)<br>`automation/desktop/mac/` (+ `package.sh`, `ServerApp.swift`)<br>`automation/desktop/windows/`<br>`automation/phone/ios/` (Swift/Xcode)<br>`automation/phone/android/` (Kotlin)<br>`plugins/hive/` | `apps/ui/`<br>`apps/mac/`<br>`apps/windows/`<br>`apps/ios/`<br>`apps/android/`<br>`apps/plugins/` |
+| **`apps/`** | **One shared Svelte 5 + TypeScript UI** hosted inside thin native OS shells (Web, Mac, Windows, iOS, Android) + plugins | `product-design/app/` (+ `tokens.json`, `icon.png`, `inter.woff2`, `verify/`)<br>`apps/mac/` (+ `package.sh`, `ServerApp.swift`)<br>`apps/windows/`<br>`automation/phone/ios/` (Swift/Xcode)<br>`automation/phone/android/` (Kotlin)<br>`plugins/hive/` | `apps/ui/`<br>`apps/mac/`<br>`apps/windows/`<br>`apps/ios/`<br>`apps/android/`<br>`apps/plugins/` |
 
 ### Unified Shared UI Reality
 
-Hive maintains **one canonical Svelte 5 + TypeScript application** (`product-design/app/`, moving to `apps/ui/` in Phase 6). Today's platform shells converge on that single UI bundle:
+Hive maintains **one canonical Svelte 5 + TypeScript application** (`apps/ui/`). Every platform shell hosts that single UI bundle:
 
-- **Web:** `cloud/server/api/assets.rs` serves the compiled Svelte 5 `dist/` bundle directly (legacy dashboard files have been removed).
-- **macOS (`automation/desktop/mac/`):** Thin `WKWebView` + `hive-app://` scheme handler (`HiveWebShell.swift`, `WebBridge.swift`) hosting the shared Svelte 5 app; native Swift is reserved strictly for OS capabilities (`VoiceEngine`/`VoiceChunker` lossless WAV capture, `QuickBar` global hotkey, `DurableOutbox`, `RuntimeSync` atomic `replaceItemAt` updater, `AntigravityBridge`, Safari extension, menu bar).
-- **Windows (`automation/desktop/windows/`):** Thin C# WebView2 shell hosting the same Svelte 5 bundle; native C# handles system tray, global hotkey, local daemon spawn, and MSIX/WinGet packaging.
-- **iOS & Android (`automation/phone/{ios,android}/`):** Thin native WebView companion shells + OS bridge, pairing, and OTA updater.
+- **Web:** `system/server/api/assets.rs` serves the compiled Svelte 5 `dist/` bundle directly (legacy dashboard files have been removed).
+- **macOS (`apps/mac/`):** Thin `WKWebView` + `hive-app://` scheme handler (`HiveWebShell.swift`, `WebBridge.swift`) hosting the shared Svelte 5 app; native Swift is reserved strictly for OS capabilities (`VoiceEngine`/`VoiceChunker` lossless WAV capture, `QuickBar` global hotkey, `DurableOutbox`, `RuntimeSync` atomic `replaceItemAt` updater, `AntigravityBridge`, Safari extension, menu bar).
+- **Windows (`apps/windows/`):** Thin C# WebView2 shell hosting the same Svelte 5 bundle; native C# handles system tray, global hotkey, local daemon spawn, and MSIX/WinGet packaging.
+- **iOS & Android (`apps/{ios,android}/`):** Thin native WebView companion shells + OS bridge, pairing, and OTA updater.
 
 ---
 
@@ -44,7 +44,7 @@ All architectural boundaries are enforced mechanically by `node .hive/check-boun
 - `system/*` (`hive-server`, `hive-builder`) MUST NOT depend on `harness/*`.
 - **Zero tracked crate debt:** the legacy `hive-server -> hive-phone` exception is retired (phone wire/link/bootstrap/WDA protocol lives in `hive-protocol` behind the optional `phone` feature); `node .hive/check-boundaries.mjs --strict` passes with 0 tracked crate edges and any cross-team crate dependency fails CI immediately.
 
-### B. Internal Server Layer DAG (`cloud/server/` → `system/server/`)
+### B. Internal Server Layer DAG (`system/server/`)
 
 Server modules follow an 8-layer acyclic hierarchy where each layer may only import from layers above it (lower numbers):
 
@@ -63,10 +63,10 @@ Server modules follow an 8-layer acyclic hierarchy where each layer may only imp
 - **`db/` is persistence-only:** no imports from `api`, `hive`/`scheduler`, `routing`, `verifier`, `mdm`, `vm`, `edge`, `vitals`, `cred`, `http`, or `pairing`.
 - **Ratchet enforcement:** `.hive/check-boundaries.mjs` catalogs existing legacy circular references in an explicit allowlist. Existing debt can only shrink (down to zero in Phase 2); any **new** forbidden import fails CI immediately. Run with `--strict` to fail on all remaining legacy edges.
 
-### C. Frontend Boundary (`product-design/app/src/` → `apps/ui/src/`)
+### C. Frontend Boundary (`apps/ui/src/`)
 
-- Code inside `product-design/app/src/` MUST NOT import from `product-design/web/` or traverse outside `product-design/app/`.
-- The only allowed external relative targets are `product-design/tokens.json` (until moved into `apps/ui/` in Phase 6) and generated contract bindings under `contracts/ts/`.
+- Code inside `apps/ui/src/` MUST NOT import from legacy web templates (`apps/ui/web/` or `product-design/web/`) or traverse outside `apps/ui/`.
+- The only allowed external relative target is generated contract bindings under `contracts/ts/` (tokens live locally at `apps/ui/tokens.json`).
 
 ---
 
@@ -74,10 +74,10 @@ Server modules follow an 8-layer acyclic hierarchy where each layer may only imp
 
 | Policy | Current Enforcement | Target Ratchet (Phase 6) |
 |---|---|---|
-| Production file length | `<= 1,500` LOC hard cap (`> 1,000` LOC warn) via `rules.json` | **`<= 500` LOC** hard cap (`> 400` LOC warn) for all new files and completed monolith splits |
+| Production file length | **`<= 500` LOC** hard cap (`> 400` LOC warn; tests `<= 1,500` LOC) via `rules.json` | Enforced across all production & tooling files (completed Phase 6) |
 | Inline tests | Large `#[cfg(test)]` suites (`> 150` LOC) split into sibling `*_tests.rs` or `tests/` | Keeps production modules focused and fast to audit |
 | Lint suppressions | Banned: `#[allow(dead_code)]`, `eslint-disable`, `@ts-ignore`, `@ts-nocheck`, `# type: ignore`, `# noqa` | Unchanged (strictly blocked) |
-| Prompt CRLF cap | `cloud/prompts/worker.md` `< 4,500` CRLF bytes | Same cap at `system/prompts/worker.md` |
+| Prompt CRLF cap | `system/prompts/worker.md` `< 4,500` CRLF bytes | Enforced continuously in CI and `rules.json` |
 | Open-source core purity | Zero personal emails, home paths, private domains, org/project slugs, personal rule/task IDs, or maintainer taste defaults in core code/docs/`rules.json` | Enforced continuously by `.github/privacy.test.mjs` and `.hive/verify-rules.mjs` |
 
 ---

@@ -214,7 +214,7 @@ async function runDiffChecks(doc, eventName, diffData, opts = {}) {
     failures.push(...rev.failures);
     warnings.push(...rev.warnings);
     failures.push(...checkNoHardcodedPersonalRuleIds(diffData));
-    if (diffData.files.some(f => /^(?:product-design\/web\/|automation\/desktop\/mac\/)/.test(f))) failures.push(...checkVisualClutterInvariants());
+    if (diffData.files.some(f => /^(?:apps\/ui\/web\/|apps\/ui\/src\/|apps\/mac\/)/.test(f))) failures.push(...checkVisualClutterInvariants());
     if (diffData.files.some(f => f === '.hive/evals/harness_eval_suite.json')) failures.push(...checkEvalSuiteInvariants());
   }
   const timeoutMs = (doc.defaults?.command_timeout_secs || 30) * 1000;

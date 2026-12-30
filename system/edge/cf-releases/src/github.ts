@@ -48,7 +48,7 @@ export function classifyChangedFiles(
     isTagPush ||
     !hasList ||
     files.some((f) =>
-      /^(Cargo\.(toml|lock)|cloud\/|product-design\/|automation\/phone\/(Cargo\.toml|lib\.rs|provision\.rs|ios\/Cargo\.toml|ios\/launcher\.rs)|automation\/browser\/|scripts\/verify-ci|cloud\/cf-releases\/)/.test(f)
+      /^(Cargo\.(toml|lock)|contracts\/|system\/|apps\/ui\/|harness\/(cli|phone|browser)\/|scripts\/verify-ci)/.test(f)
     );
 
   const touchesMac =
@@ -57,8 +57,8 @@ export function classifyChangedFiles(
     !hasList ||
     files.some(
       (f) =>
-        !/^automation\/desktop\/windows\//.test(f) &&
-        /^(Cargo\.(toml|lock)|cloud\/|product-design\/|automation\/desktop\/|automation\/phone\/|automation\/browser\/|scripts\/verify-ci)/.test(f)
+        !/^apps\/windows\//.test(f) &&
+        /^(Cargo\.(toml|lock)|contracts\/|system\/|apps\/(ui|mac|ios)\/|harness\/|scripts\/verify-ci)/.test(f)
     );
 
   const touchesRelease =
@@ -67,15 +67,15 @@ export function classifyChangedFiles(
     !hasList ||
     files.some(
       (f) =>
-        !/(\.(test)\.(cjs|mjs|js|sh)$|^product-design\/verify\/|(^|\/)SPECS\.md$)/.test(f) &&
-        /^(Cargo\.(toml|lock)|cloud\/|automation\/desktop\/|automation\/phone\/(Cargo\.toml|lib\.rs)|automation\/browser\/|product-design\/)/.test(f)
+        !/(\.(test)\.(cjs|mjs|js|sh)$|^apps\/ui\/verify\/|(^|\/)SPECS\.md$)/.test(f) &&
+        /^(Cargo\.(toml|lock)|contracts\/|system\/|harness\/(cli|browser)\/|harness\/phone\/(Cargo\.toml|lib\.rs)|apps\/(ui|mac|windows)\/)/.test(f)
     );
 
   const touchesPhone =
     isManual ||
     !hasList ||
     files.some((f) =>
-      /^(automation\/browser\/([^/]+\.(js|html|png)|manifest\.json)|cloud\/p2p\.rs|automation\/phone\/ios\/.+|automation\/phone\/provision\.rs|product-design\/web\/chat\.js|product-design\/icon\.png)$/.test(f)
+      /^(harness\/browser\/([^/]+\.(js|html|png)|manifest\.json)|contracts\/protocol\/p2p\.rs|harness\/phone\/.+|apps\/ios\/.+|apps\/ui\/icon\.png)$/.test(f)
     );
 
   const out: Array<{ platform: Platform; runMode: RunMode }> = [];

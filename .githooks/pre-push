@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Mechanical pre-push CI gate: blocks pushing broken commits (including standalone automation/phone/ios/Cargo.toml & Apple-cfg drift) to origin/main.
+# Mechanical pre-push CI gate: blocks pushing broken commits (including standalone harness/phone/ios/Cargo.toml & Apple-cfg drift) to origin/main.
 set -eu
 if [ "${HIVE_SKIP_PRE_PUSH:-0}" = "1" ]; then
   exit 0
@@ -48,5 +48,5 @@ if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
   exit 0
 fi
 
-# Runs full workspace + standalone automation/phone/ios/Cargo.toml + Apple target_vendor="apple" compile guard.
+# Runs full workspace + standalone harness/phone/ios/Cargo.toml + Apple target_vendor="apple" compile guard.
 exec bash "$ROOT/scripts/verify-ci.sh" "$BASE_SHA"

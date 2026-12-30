@@ -116,12 +116,23 @@ pub fn check_repo_rules_json_scoped(repo_dir: &Path, base_ref: &str, scoped: &[S
                 }
             }
             "file_budget" => {
-                let max_loc = check["max_file_loc"].as_u64().unwrap_or(1500) as usize;
+                let base_max_loc = check["max_file_loc"].as_u64().unwrap_or(1500) as usize;
+                let test_max_loc = check["max_test_file_loc"].as_u64().map(|v| v as usize).unwrap_or(base_max_loc);
+                let is_test_file = |p: &str| {
+                    let norm = p.replace('\\', "/").to_ascii_lowercase();
+                    let base = norm.rsplit('/').next().unwrap_or(&norm);
+                    let stem = base.rsplit_once('.').map(|(st, _)| st).unwrap_or(base);
+                    norm.contains("/tests/") || norm.starts_with("tests/") || norm.contains("/__tests__/")
+                        || stem == "test" || stem == "tests" || stem.starts_with("tests_") || stem.starts_with("test_")
+                        || stem.ends_with("_test") || stem.ends_with("_tests")
+                        || stem.ends_with(".test") || stem.ends_with(".tests") || stem.ends_with(".spec")
+                };
                 let sups: Vec<&str> = check["ban_suppressions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 for f in &changed {
                     if !crate::glob_matches(diff_glob, f) && !diff_glob.strip_prefix("**/").is_some_and(|s| crate::glob_matches(s, f)) {
                         continue;
                     }
+                    let max_loc = if is_test_file(f) { test_max_loc } else { base_max_loc };
                     if let Ok(raw) = std::fs::read_to_string(repo_dir.join(f)) {
                         let loc = raw.lines().count();
                         if loc > max_loc && !raw.contains(&format!("@rule-exempt:{id}")) {

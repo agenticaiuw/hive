@@ -277,7 +277,7 @@ test('GitHub webhook verifies HMAC, enqueues linux+mac jobs, builder claims & po
     const pushPayload = JSON.stringify({
       ref: 'refs/heads/main',
       after: '11223344556677889900aabbccddeeff00112233',
-      commits: [{ modified: ['cloud/server/edge.rs', 'automation/desktop/mac/RuntimeSync.swift'], added: [], removed: [] }],
+      commits: [{ modified: ['system/server/edge.rs', 'apps/mac/RuntimeSync.swift'], added: [], removed: [] }],
       repository: { full_name: 'agenticaiuw/hive' },
     });
 
@@ -353,19 +353,19 @@ test('GitHub webhook verifies HMAC, enqueues linux+mac jobs, builder claims & po
 
 test('classifyChangedFiles marks fork PRs check-only and filters Windows-only paths cleanly', () => {
   assert.deepEqual(
-    classifyChangedFiles(['automation/desktop/windows/HiveIDE.cs'], 'pull_request', 'refs/pull/1/merge', true),
+    classifyChangedFiles(['apps/windows/HiveIDE.cs'], 'pull_request', 'refs/pull/1/merge', true),
     []
   );
   assert.deepEqual(
-    classifyChangedFiles(['cloud/server/edge.rs'], 'pull_request', 'refs/pull/2/merge', true),
+    classifyChangedFiles(['system/server/edge.rs'], 'pull_request', 'refs/pull/2/merge', true),
     [{ platform: 'linux', runMode: 'check' }, { platform: 'mac', runMode: 'check' }]
   );
   assert.deepEqual(
-    classifyChangedFiles(['automation/phone/ios/ui/App.swift'], 'push', 'refs/heads/main', false),
+    classifyChangedFiles(['apps/ios/ui/App.swift'], 'push', 'refs/heads/main', false),
     [{ platform: 'mac', runMode: 'phone' }]
   );
   assert.deepEqual(
-    classifyChangedFiles(['automation/phone/ios/launcher.rs'], 'push', 'refs/heads/main', false),
+    classifyChangedFiles(['harness/phone/ios/launcher.rs'], 'push', 'refs/heads/main', false),
     [{ platform: 'linux', runMode: 'check' }, { platform: 'mac', runMode: 'phone' }]
   );
 });

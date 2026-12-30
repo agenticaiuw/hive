@@ -28,6 +28,11 @@ test('core rules.json passes schema and core-vs-personal purity checks', () => {
   const secretRule = doc.rules.find(r => r.id === 'hive.no-secrets-or-ssn-in-diff');
   const fbRule = doc.rules.find(r => r.id === 'hive.no-hardcoded-feedback-repo');
   assert.ok(secretRule && fbRule, 'rules.json must include hive.no-secrets-or-ssn-in-diff and hive.no-hardcoded-feedback-repo');
+  const budgetRule = doc.rules.find(r => r.id === 'hive.file-size-and-suppression-budget');
+  assert.equal(budgetRule?.check?.max_file_loc, 500, 'production max_file_loc must stay ratcheted at 500');
+  assert.equal(budgetRule?.check?.warn_file_loc, 400, 'production warn_file_loc must stay ratcheted at 400');
+  assert.equal(budgetRule?.check?.max_test_file_loc, 1500, 'test max_test_file_loc must stay at 1500');
+  assert.ok(doc.rules.some(r => r.id === 'hive.architecture-boundaries'), 'rules.json must include hive.architecture-boundaries');
   const secRes = secretRule.check.added_regexes.map(r => new RegExp(r, 'i'));
   for (const leak of ['sk-ant-' + 'api03-' + 'A1b2C3d4E5f6G7h8I9j0', 'sk-' + 'proj-' + 'A1b2C3d4E5f6G7h8I9j0', 'gh' + 'p_' + 'a1B2c3D4e5F6g7H8i9J0k1L2', 'AK' + 'IA' + '1234567890ABCDEF', '123-' + '45-' + '6789']) {
     assert.ok(secRes.some(re => re.test(leak)), `secret/SSN regex must match synthetic leak`);

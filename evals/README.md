@@ -9,7 +9,7 @@ node evals/scoped-rules/run.mjs                                         # Suite 
 node evals/scoped-rules/run.mjs --json                                  # Suite 1 JSON report
 node evals/clarification/run.mjs --dry-run                              # Suite 2: validate 10-task 50/50 fixture & zero-API-key guard
 node evals/clarification/run.mjs --live --provider codex --max-tasks 10 # Optional capped subscription-CLI pilot
-node product-design/verify/ui-verify.mjs --klm                          # KLM-GOMS deterministic Workspace vs Chat speedup audit
+node apps/ui/verify/ui-verify.mjs --klm                          # KLM-GOMS deterministic Workspace vs Chat speedup audit
 node --test .github/privacy.test.mjs                                    # Verify zero personal details across repo
 ```
 

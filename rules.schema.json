@@ -53,6 +53,7 @@
               "added_regexes": { "type": "array", "items": { "type": "string" } },
               "added_literals": { "type": "array", "items": { "type": "string" } },
               "max_file_loc": { "type": "integer", "minimum": 50 },
+              "max_test_file_loc": { "type": "integer", "minimum": 50 },
               "warn_file_loc": { "type": "integer", "minimum": 50 },
               "ban_suppressions": { "type": "array", "items": { "type": "string" } },
               "cmd": { "type": "string" },

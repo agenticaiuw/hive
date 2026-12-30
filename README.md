@@ -10,15 +10,23 @@ Open-source personal agents across your computer, phone, and browser—local-fir
 - **Android (11+):** [Hive-Android.apk](https://hive-releases.pages.dev/latest/Hive-Android.apk)
 - **iPhone:** [Hive-Unsigned.ipa](https://hive-releases.pages.dev/latest/Hive-Unsigned.ipa) via [SideStore](https://sidestore.io/) (`https://hive-releases.pages.dev/source.json`)
 
+## Repository Layout
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for strict acyclic dependency rules and file-size budgets.
+
+- **`contracts/`** — Shared protocol (`contracts/protocol`), typed DTO schemas + TS codegen (`contracts/schemas`), and standalone zero-IO rule compiler/verifiers (`contracts/rules`).
+- **`system/`** — Always-on server (`system/server`), prompts (`system/prompts`), warm CI/release builder (`system/builder`), VM scripts (`system/vm`), and Cloudflare Edge/Releases workers (`system/edge`).
+- **`harness/`** — Local CLI, hooks & MCP daemon (`harness/cli`), MV3 browser extension (`harness/browser`), and phone driver/iOS launcher crates (`harness/phone`).
+- **`apps/`** — One shared Svelte 5 + TypeScript UI (`apps/ui`) hosted inside thin native OS shells (`apps/mac`, `apps/windows`, `apps/ios`, `apps/android`) plus IDE plugins (`apps/plugins`).
+
 ## Optional
 
 - **Connect coding agents** (Claude Code, Codex, Gemini CLI, Antigravity): `/Applications/Hive.app/Contents/MacOS/hive connect`
-- **24/7 always-on server** (spare laptop or Linux VM): `curl -fLo hive-server https://hive-releases.pages.dev/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server` (or `sudo cloud/vm/install.sh`; standalone [Mac](https://hive-releases.pages.dev/latest/Hive-Server.dmg) / [Windows](https://hive-releases.pages.dev/latest/hive-server-windows.exe))
+- **24/7 always-on server** (spare laptop or Linux VM): `curl -fLo hive-server https://hive-releases.pages.dev/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server` (or `sudo system/vm/install.sh`; standalone [Mac](https://hive-releases.pages.dev/latest/Hive-Server.dmg) / [Windows](https://hive-releases.pages.dev/latest/hive-server-windows.exe))
 
 ## Verify
 
 ```bash
-cargo clippy --workspace --all-targets -- -D dead_code
-cargo test --workspace
-node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs
+bash scripts/dev-setup.sh --check
+bash scripts/verify-ci.sh
 ```
