@@ -2,7 +2,7 @@ use super::cache::{NEED_CAP, WHY_CAP};
 use super::subagents::{
     agy_brain_dirs, agy_subagents_in, agy_transcript_file, claude_subagents_in, codex_subagents_in,
     is_generic_sub_summary, is_temp_sub_id, norm_sub_prompt, should_replace_prompt,
-    task_session_kind_thread,
+    task_session_kind_thread, transcript_subagents_for,
 };
 use crate::api::{s, task_device_label};
 use crate::{args, db::now, hive::{quotas::codex_homes, Hive}, http::Res, ops};
@@ -18,40 +18,47 @@ fn subagent_status_rank(v: &Value) -> u8 {
     }
 }
 
-fn sort_subagents(list: &mut [Value]) {
+pub(super) fn sort_subagents(list: &mut [Value]) {
     list.sort_by(|a, b| subagent_status_rank(a).cmp(&subagent_status_rank(b)).then_with(|| b["updated"].as_i64().unwrap_or(0).cmp(&a["updated"].as_i64().unwrap_or(0))).then_with(|| s(&a["id"]).cmp(&s(&b["id"]))));
+}
+
+pub(super) fn upsert_subagent(list: &mut Vec<Value>, idx: &mut std::collections::HashMap<String, usize>, e: Value, call_id: &str, protect_child: bool) {
+    let k = s(&e["id"]); if k.is_empty() { return; }
+    let (ep, e_tid, e_aid) = (norm_sub_prompt(&s(&e["prompt"])), e["task_id"].as_i64().unwrap_or(0), e["agent_id"].as_i64().unwrap_or(0));
+    let hit = idx.get(&k).copied().or_else(|| (!call_id.is_empty()).then(|| idx.get(call_id).copied()).flatten())
+        .or_else(|| (e_tid > 0).then(|| list.iter().position(|x| x["task_id"].as_i64() == Some(e_tid))).flatten())
+        .or_else(|| (!protect_child && e_aid > 0).then(|| list.iter().position(|x| x["agent_id"].as_i64() == Some(e_aid))).flatten())
+        .or_else(|| (ep.len() >= 16).then(|| list.iter().position(|x| (!protect_child || x["kind"] == "inner") && (is_temp_sub_id(&s(&x["id"])) || is_temp_sub_id(&k)) && norm_sub_prompt(&s(&x["prompt"])) == ep)).flatten());
+    if let Some(i) = hit {
+        if protect_child && list[i]["kind"] == "child_task" && e["kind"] != "child_task" {
+            for f in ["model", "effort"] { if s(&list[i][f]).is_empty() && !s(&e[f]).is_empty() { list[i][f] = e[f].clone(); } }
+            return;
+        }
+        if !is_temp_sub_id(&k) && is_temp_sub_id(&s(&list[i]["id"])) { list[i]["id"] = json!(k.clone()); }
+        idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); }
+        let (nn, cn, generic_n) = (s(&e["name"]), s(&list[i]["name"]), |n: &str| n.is_empty() || n == "Subagent" || n.starts_with("Subagent "));
+        if !generic_n(&nn) && generic_n(&cn) { list[i]["name"] = json!(nn.clone()); if list[i].get("title").is_some() { list[i]["title"] = json!(nn); } }
+        let (ns_st, cur_st, new_up, cur_up) = (s(&e["status"]), s(&list[i]["status"]), e["updated"].as_i64().unwrap_or(0), list[i]["updated"].as_i64().unwrap_or(0));
+        if !ns_st.is_empty() && (ns_st != "working" || !matches!(cur_st.as_str(), "done" | "error") || new_up > cur_up + 2_000) { list[i]["status"] = json!(ns_st.clone()); if protect_child && list[i]["kind"] == "inner" { list[i]["needs_is_error"] = json!(ns_st == "error"); } }
+        for f in ["model", "effort", "needs_kind", "why", "need", "project", "device"] { if !s(&e[f]).is_empty() && (s(&list[i][f]).is_empty() || matches!(f, "model" | "effort" | "needs_kind" | "why" | "need")) { list[i][f] = e[f].clone(); } }
+        if list[i]["parent_task_id"].as_i64().unwrap_or(0) <= 0 && e["parent_task_id"].as_i64().unwrap_or(0) > 0 { list[i]["parent_task_id"] = e["parent_task_id"].clone(); }
+        if e["needs_is_error"] == true { list[i]["needs_is_error"] = json!(true); }
+        if e["human_required"] == true { list[i]["human_required"] = json!(true); }
+        let (na, ns) = (s(&e["activity"]), s(&e["summary"]));
+        if !is_generic_sub_summary(&na) { list[i]["activity"] = json!(na); }
+        if !is_generic_sub_summary(&ns) { list[i]["summary"] = json!(ns); } else if is_generic_sub_summary(&s(&list[i]["summary"])) && !is_generic_sub_summary(&s(&list[i]["activity"])) { list[i]["summary"] = list[i]["activity"].clone(); }
+        if should_replace_prompt(&s(&list[i]["prompt"]), &s(&e["prompt"])) { list[i]["prompt"] = e["prompt"].clone(); }
+        if e["has_history"] == true { list[i]["has_history"] = json!(true); }
+        if let Some(first) = e["target_task_ids"].as_array().and_then(|a| a.iter().find(|v| v.as_i64().is_some_and(|n| n > 0))) { if list[i]["target_task_ids"].as_array().is_none_or(Vec::is_empty) { list[i]["target_task_ids"] = json!([first]); } }
+        for tk in ["started_at", "at"] { let (nv, cv) = (e[tk].as_i64().unwrap_or(0), list[i][tk].as_i64().unwrap_or(0)); if nv > 0 && (cv <= 0 || nv < cv) { list[i][tk] = json!(nv); } }
+        if new_up > cur_up { list[i]["updated"] = e["updated"].clone(); }
+    } else { let i = list.len(); idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); } list.push(e); }
 }
 
 pub(in crate::api) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], nodes: &[Value]) -> Vec<Value> {
     let (tid, device) = (task.and_then(|t| t["id"].as_i64()).unwrap_or(0), task.map(|t| task_device_label(t, nodes)).unwrap_or_default());
     let (mut list, mut idx): (Vec<Value>, std::collections::HashMap<String, usize>) = (vec![], Default::default());
-    let mut upsert = |e: Value, call_id: &str| {
-        let k = s(&e["id"]); if k.is_empty() { return; }
-        let (ep, e_tid, e_aid) = (norm_sub_prompt(&s(&e["prompt"])), e["task_id"].as_i64().unwrap_or(0), e["agent_id"].as_i64().unwrap_or(0));
-        let hit = idx.get(&k).copied().or_else(|| (!call_id.is_empty()).then(|| idx.get(call_id).copied()).flatten())
-            .or_else(|| (e_tid > 0).then(|| list.iter().position(|x| x["task_id"].as_i64() == Some(e_tid))).flatten())
-            .or_else(|| (e_aid > 0).then(|| list.iter().position(|x| x["agent_id"].as_i64() == Some(e_aid))).flatten())
-            .or_else(|| (ep.len() >= 16).then(|| list.iter().position(|x| (is_temp_sub_id(&s(&x["id"])) || is_temp_sub_id(&k)) && norm_sub_prompt(&s(&x["prompt"])) == ep)).flatten());
-        if let Some(i) = hit {
-            if !is_temp_sub_id(&k) && is_temp_sub_id(&s(&list[i]["id"])) { list[i]["id"] = json!(k.clone()); }
-            idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); }
-            let (nn, cn, generic_n) = (s(&e["name"]), s(&list[i]["name"]), |n: &str| n.is_empty() || n == "Subagent" || n.starts_with("Subagent "));
-            if !generic_n(&nn) && generic_n(&cn) { list[i]["name"] = json!(nn); }
-            let (ns_st, cur_st, new_up, cur_up) = (s(&e["status"]), s(&list[i]["status"]), e["updated"].as_i64().unwrap_or(0), list[i]["updated"].as_i64().unwrap_or(0));
-            if !ns_st.is_empty() && (ns_st != "working" || !matches!(cur_st.as_str(), "done" | "error") || new_up > cur_up + 2_000) { list[i]["status"] = json!(ns_st); }
-            for f in ["model", "effort", "needs_kind", "why", "need"] { if !s(&e[f]).is_empty() { list[i][f] = e[f].clone(); } }
-            if e["needs_is_error"] == true { list[i]["needs_is_error"] = json!(true); }
-            if e["human_required"] == true { list[i]["human_required"] = json!(true); }
-            let (na, ns) = (s(&e["activity"]), s(&e["summary"]));
-            if !is_generic_sub_summary(&na) { list[i]["activity"] = json!(na); }
-            if !is_generic_sub_summary(&ns) { list[i]["summary"] = json!(ns); } else if is_generic_sub_summary(&s(&list[i]["summary"])) && !is_generic_sub_summary(&s(&list[i]["activity"])) { list[i]["summary"] = list[i]["activity"].clone(); }
-            if should_replace_prompt(&s(&list[i]["prompt"]), &s(&e["prompt"])) { list[i]["prompt"] = e["prompt"].clone(); }
-            if e["has_history"] == true { list[i]["has_history"] = json!(true); }
-            if let Some(tids) = e["target_task_ids"].as_array().filter(|a| !a.is_empty()) { if list[i]["target_task_ids"].as_array().is_none_or(Vec::is_empty) { if let Some(first) = tids.iter().find(|v| v.as_i64().is_some_and(|n| n > 0)) { list[i]["target_task_ids"] = json!([first]); } } }
-            for tk in ["started_at", "at"] { let (nv, cv) = (e[tk].as_i64().unwrap_or(0), list[i][tk].as_i64().unwrap_or(0)); if nv > 0 && (cv <= 0 || nv < cv) { list[i][tk] = json!(nv); } }
-            if new_up > cur_up { list[i]["updated"] = e["updated"].clone(); }
-        } else { let i = list.len(); idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); } list.push(e); }
-    };
+    let mut upsert = |e: Value, call_id: &str| upsert_subagent(&mut list, &mut idx, e, call_id, false);
     let (parent_thread, parent_active) = (task.map(|t| task_session_kind_thread(t).1).unwrap_or_default(), task.is_some_and(|t| !matches!(s(&t["status"]).as_str(), "done" | "dropped")));
     for r in log.iter().filter(|r| s(&r["who"]) == "subagent") {
         let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
@@ -68,11 +75,7 @@ pub(in crate::api) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[V
     }
     if let Some(t) = task {
         let ((kind, thread), working) = (task_session_kind_thread(t), s(&t["status"]) == "working");
-        if !thread.is_empty() {
-            if kind == "codex" || s(&t["provider"]) == "codex" { for d in codex_homes(hive) { for (sub, _) in codex_subagents_in(&d, &thread, &device, working) { upsert(sub, ""); } } }
-            else if kind == "claude" { if let Ok(h) = std::env::var("HOME") { for (sub, _) in claude_subagents_in(std::path::Path::new(&h), &thread, &device, working) { upsert(sub, ""); } } }
-            else if kind == "antigravity" || kind == "agy" || s(&t["provider"]) == "antigravity" { for (sub, _) in agy_subagents_in(hive, &thread, &device, working) { upsert(sub, ""); } }
-        }
+        for (sub, _) in transcript_subagents_for(hive, &kind, &thread, &s(&t["provider"]), &device, working) { upsert(sub, ""); }
         let (aname, t_aid) = (s(&t["agent_name"]), t["agent_id"].as_i64().unwrap_or(0));
         for ch in hive.db.all("select t.id,t.agent_id,t.title,t.quote,t.nodes,t.project,coalesce(t.mode,'worker') as mode,case when t.status='working' and coalesce(t.agent_id,0)>0 and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and coalesce(t.agent_id,0)>0 and coalesce(a.status,'')!='working' then 'idle' else t.status end as status,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,coalesce(t.why,'') as why,coalesce(t.need,'') as need,t.progress,t.outcome,coalesce(t.at,0) as at,coalesce(t.started_at,0) as started_at,t.updated,t.request_id,coalesce(r.context,'') as req_ctx,coalesce(a.role,'') as agent_role,coalesce(a.name,'') as agent_name,coalesce(nullif(a.model,''),nullif(t.model,''),'') as model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as effort from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' and (coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0)=?1 or (?3>0 and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in (select pt.id from tasks pt where pt.agent_id=?3)) or (?2!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=?2)) order by t.updated desc limit 40", args!(tid, aname, t_aid)) {
             let (cid, caid, is_err) = (ch["id"].as_i64().unwrap_or(0), ch["agent_id"].as_i64().unwrap_or(0), ops::is_needs_error_row(&ch));

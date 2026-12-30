@@ -145,6 +145,14 @@ pub(super) fn agy_subagents_in(hive: &Hive, conv_id: &str, device: &str, working
     agy_subagents_in_dirs(&agy_brain_dirs(hive), conv_id, device, working)
 }
 
+pub(super) fn transcript_subagents_for(hive: &Hive, kind: &str, thread: &str, provider: &str, device: &str, working: bool) -> Vec<(Value, PathBuf)> {
+    if thread.is_empty() { return Vec::new(); }
+    if kind == "codex" || provider == "codex" { codex_homes(hive).into_iter().flat_map(|d| codex_subagents_in(&d, thread, device, working)).collect() }
+    else if kind == "claude" { std::env::var("HOME").ok().map(|h| claude_subagents_in(std::path::Path::new(&h), thread, device, working)).unwrap_or_default() }
+    else if kind == "antigravity" || kind == "agy" || provider == "antigravity" { agy_subagents_in(hive, thread, device, working) }
+    else { Vec::new() }
+}
+
 pub(crate) fn live_transcript_subagent_ids(hive: &Hive, aid: i64) -> Vec<String> {
     let Some(ag) = hive.db.get("select kind, name, thread, status from agents where id=?", args!(aid)) else { return Vec::new(); };
     if !hive.is_agent_running(aid) && s(&ag["status"]) != "working" { return Vec::new(); }

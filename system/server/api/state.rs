@@ -8,6 +8,7 @@ mod cache;
 mod enrich;
 mod mutations;
 mod project_counts;
+mod state_subagents;
 mod subagent_history;
 mod subagents;
 
@@ -194,6 +195,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let ts = now();
     enrich_tasks_timing_cached(hive, &mut tasks, ts, cacheable);
     roll_up_live_subagent_timing(&mut tasks);
+    let subagents = state_subagents::build_state_subagents(hive, &tasks, &projects_list, &archived_projects, ts);
     for task in &mut tasks { strip_empty_task_fields(task); }
     let mut agents = hive.db.all("select a.id,a.task_id,a.kind,a.role,a.name,a.status,a.at,a.updated,a.model,a.effort,a.usage,case when t.title is null then null else substr(t.title,1,256) end as title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session' and coalesce(real.assignee,'agent')!='owner')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and coalesce(q.assignee,'agent')!='owner' and q.status in ('queued','waiting_on'))) order by a.id desc", &[]);
     for a in &mut agents {
@@ -209,7 +211,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         "always_on_agents": always_on, "waiting_counts": Value::Object(waiting_counts_map), "home_waiting_count": home_waiting_count,
         "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
         "anti_slop_ui_verification": crate::hive::settings_catalog::anti_slop_ui_verification_enabled(hive),
-        "tasks": tasks, "approvals": pending_approvals, "auto_allows": objs("approval_allow", "open", 40, false), "approval_policies": ops::approval_policies(hive), "autonomy_mode": ops::autonomy_mode(hive),
+        "tasks": tasks, "subagents": subagents, "approvals": pending_approvals, "auto_allows": objs("approval_allow", "open", 40, false), "approval_policies": ops::approval_policies(hive), "autonomy_mode": ops::autonomy_mode(hive),
         "rules": rules_payload(hive, all_active_rules(hive), "", "", refs).into_iter().map(|r| compact_state_rule(r, dash, refs)).collect::<Vec<_>>(),
         "rules_review_counts": {"proposed": crate::hive::rule_proposals::count_proposed_rules(hive), "triage": crate::hive::rule_triage::count_triage_clusters(hive)},
         "objects": objs("", "", 60, full_objs), "nudges": objs("nudge", "open", 6, false), "object_kinds": ops::object_kinds_summary(hive), "apps": ops::list_apps(hive),
