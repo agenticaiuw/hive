@@ -2,15 +2,18 @@
   import { onMount } from 'svelte';
   import { fetchAddonsMarketplace } from './lib/api/client.js';
   import { hiveNative } from './lib/bridge.js';
-  import { hiveStore, type createHiveStore } from './lib/stores/hive.svelte.js';
+  import { hiveStore, isRowCloud, type createHiveStore } from './lib/stores/hive.svelte.js';
   import { rightPanelStore, supportsRightSidebar, type createRightPanelStore } from './lib/stores/rightPanel.svelte.js';
   import type { InlineQuotePayload } from './lib/types/composer.js';
+  import { isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread } from './lib/utils/format.js';
   import BottomDockComposer from './components/composer/BottomDockComposer.svelte';
   import TaskDetailView from './components/inspector/TaskDetailView.svelte';
   import RightPanel from './components/right-panel/RightPanel.svelte';
   import SettingsView from './components/settings/SettingsView.svelte';
   import ImageLightbox from './components/shared/ImageLightbox.svelte';
   import TaskContextMenu from './components/shared/TaskContextMenu.svelte';
+  import ApprovalsBanner from './components/shell/ApprovalsBanner.svelte';
+  import AuthGate from './components/shell/AuthGate.svelte';
   import CommandSearchModal from './components/shell/CommandSearchModal.svelte';
   import Sidebar from './components/shell/Sidebar.svelte';
   import TopBar from './components/shell/TopBar.svelte';
@@ -18,33 +21,50 @@
   import ProjectView from './components/views/ProjectView.svelte';
 
   let { store = hiveStore, rp = rightPanelStore, disablePolling = false }: { store?: ReturnType<typeof createHiveStore>; rp?: ReturnType<typeof createRightPanelStore>; disablePolling?: boolean } = $props();
-  let composerRef = $state<{ insertInlineQuote: (q: InlineQuotePayload) => void } | null>(null);
-  let lastQSeq = 0, addons = $state<Array<{ slug: string; title: string; installed?: boolean }>>([]), searchOpen = $state(false);
+  let composerRef = $state<{ insertInlineQuote: (q: InlineQuotePayload) => void; insertPlainText?: (t: string) => void } | null>(null);
+  let dockInnerEl = $state<HTMLDivElement | null>(null), lastQSeq = 0, addons = $state<Array<{ slug: string; title: string; installed?: boolean }>>([]), searchOpen = $state(false);
+  let mobileDrawerOpen = $state(false), ttsSpeaking = $state(false), updateAvailable = $state(false), updateVersion = $state(''), updateInstalling = $state(false), folderPrompt = $state<{ taskId: number; title: string; path: string } | null>(null);
+  const insertPlainTextIntoComposer = (raw: string): void => { const text = raw.trim(); if (!text) return; if (composerRef?.insertPlainText) { composerRef.insertPlainText(text); return; } const ed = dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'); if (!ed) return; ed.appendChild(ed.ownerDocument.createTextNode(`${ed.textContent && !/\s$/.test(ed.textContent) ? ' ' : ''}${text}`)); ed.dispatchEvent(new Event('input', { bubbles: true })); };
+  const flushLiveComposerDraft = (): void => { (dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'))?.dispatchEvent(new Event('input', { bubbles: true })); };
+  const syncViewportVars = (): void => { const vv = window.visualViewport, h = Math.round(vv?.height || window.innerHeight || 0), t = Math.max(0, Math.round(vv?.offsetTop || 0)); if (h > 0) document.documentElement.style.setProperty('--vv-h', `${h}px`); document.documentElement.style.setProperty('--vv-top', `${t}px`); };
 
   $effect(() => { const pq = store.pendingQuote; if (pq && pq.seq !== lastQSeq && composerRef) { lastQSeq = pq.seq; composerRef.insertInlineQuote(pq.quote); } });
   $effect(() => { if (store.route === 'addons') fetchAddonsMarketplace().then((r) => { addons = r.addons ?? []; }).catch(() => {}); });
   onMount(() => {
-    if (disablePolling) return;
-    void store.refreshState(true); void store.syncDevMode();
-    const poll = setInterval(() => { if (document.visibilityState === 'visible') void store.refreshState(); }, 4000);
-    const tick = setInterval(() => store.tickNow(), 1000);
-    const offNav = hiveNative.on('nav:open', (ev) => { if (ev.taskId) store.openTask(ev.taskId); else if (ev.project) store.openProject(ev.project); });
-    const offVoice = hiveNative.on('voice:transcript', (ev) => { if (ev.text) store.queueQuote({ id: `v-${Date.now()}`, kind: 'text', label: ev.text.slice(0, 28), text: ev.text }); });
-    return () => { clearInterval(poll); clearInterval(tick); offNav(); offVoice(); };
+    syncViewportVars();
+    const onResize = () => syncViewportVars(), onOnline = () => { void store.flushOutbox(); }, onHash = () => store.applyUrlDeepLink();
+    window.addEventListener('resize', onResize, { passive: true }); window.visualViewport?.addEventListener('resize', onResize, { passive: true }); window.visualViewport?.addEventListener('scroll', onResize, { passive: true }); window.addEventListener('online', onOnline); window.addEventListener('hashchange', onHash);
+    const offNav = hiveNative.on('nav:open', (ev) => { if (ev.taskId) store.openTask(ev.taskId); else if (ev.project) store.openProject(ev.project); else if (ev.route === 'home') store.route = 'home'; });
+    const offVoice = hiveNative.on('voice:transcript', (ev) => { if (ev.text) insertPlainTextIntoComposer(ev.text); });
+    const offFlush = hiveNative.on('app:flushDrafts', () => flushLiveComposerDraft());
+    const offTts = hiveNative.on('tts:state', (ev) => { ttsSpeaking = Boolean(ev.speaking); });
+    const offHost = hiveNative.on('host:status', (ev) => { updateAvailable = Boolean(ev.updateAvailable); updateVersion = ev.updateVersion ?? ''; });
+    let poll: ReturnType<typeof setInterval> | null = null, tick: ReturnType<typeof setInterval> | null = null;
+    if (!disablePolling) { void store.bootAuth(); poll = setInterval(() => { if (document.visibilityState === 'visible' && store.authStatus === 'authenticated') void store.refreshState(); }, 4000); tick = setInterval(() => store.tickNow(), 1000); }
+    return () => { if (poll) clearInterval(poll); if (tick) clearInterval(tick); window.removeEventListener('resize', onResize); window.visualViewport?.removeEventListener('resize', onResize); window.visualViewport?.removeEventListener('scroll', onResize); window.removeEventListener('online', onOnline); window.removeEventListener('hashchange', onHash); offNav(); offVoice(); offFlush(); offTts(); offHost(); };
   });
+  async function handleAssignFolder(taskId: number, title: string): Promise<void> { if (hiveNative.capabilities.folderPicker) { const p = await hiveNative.fs.pickFolder(`Assign folder for ${title}`); if (p) await store.assignFolderAction(taskId, p); return; } folderPrompt = { taskId, title, path: '' }; }
+  async function handleInstallUpdate(): Promise<void> { if (updateInstalling) return; updateInstalling = true; try { await hiveNative.update.install(); } finally { updateInstalling = false; } }
+  const notStartedCount = $derived(store.projectTasks.filter((t) => isTaskNotStarted(t) || t.status === 'needs').length), inProgressCount = $derived(store.projectTasks.filter(isTaskInProgress).length), unreadDoneCount = $derived(store.projectTasks.filter((t) => isTaskDone(t) && isTaskUnread(t)).length);
+  const activeRepTask = $derived(store.selectedTask ?? store.projectTasks.find((t) => t.status === 'working' || t.status === 'needs') ?? store.projectTasks[0] ?? null), activeIsCloud = $derived(isRowCloud(store.activeProject, store.projectTasks, store.vmConnected));
 
   const canShowRight = $derived(supportsRightSidebar(store.route, store.projectSlug));
   const rightOpen = $derived(canShowRight && rp.isOpen(store.route, store.projectSlug));
   const currentPanel = $derived(canShowRight ? rp.getState(store.projectSlug) : null);
 </script>
-<svelte:window onkeydown={(e) => { if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === '\\' && canShowRight) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
-<div class="app-shell">
-  <Sidebar route={store.route} projectSlug={store.projectSlug} projects={store.projects} tasks={store.visibleTasks} devMode={store.devMode} onhome={() => { store.route = 'home'; }} onproject={(s) => store.openProject(s)} onaddons={() => { store.route = 'addons'; }} onsettings={() => store.openSettings('general')} onsearch={() => { searchOpen = true; }} />
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape') { if (ttsSpeaking) { e.preventDefault(); void hiveNative.tts.stop(); ttsSpeaking = false; return; } if (folderPrompt) { folderPrompt = null; return; } if (mobileDrawerOpen) { mobileDrawerOpen = false; return; } } if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === '\\' && canShowRight) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
+{#if store.authStatus !== 'authenticated'}
+  <AuthGate checking={store.authStatus === 'checking'} error={store.authError} onlogin={(k) => store.login(k)} onretry={() => store.bootAuth()} />
+{:else}
+<div class={['app-shell', mobileDrawerOpen && 'drawer-open']}>
+  {#if mobileDrawerOpen}<button type="button" class="mob-scrim" aria-label="Close navigation" onclick={() => { mobileDrawerOpen = false; }}></button>{/if}
+  <Sidebar route={store.route} projectSlug={store.projectSlug} selectedTaskId={store.selectedTaskId} projects={store.projects} sessions={store.standaloneSessions} tasks={store.visibleTasks} projectWaitingBySlug={store.projectWaitingBySlug} homeWaitingCount={store.homeWaitingCount} vmConnected={store.vmConnected} devMode={store.devMode} {ttsSpeaking} {updateAvailable} {updateVersion} {updateInstalling} onhome={() => { store.route = 'home'; }} onproject={(s) => store.openProject(s)} onsession={(tid) => store.openTask(tid)} onaddons={() => { store.route = 'addons'; }} onsettings={() => store.openSettings('general')} onsearch={() => { searchOpen = true; }} onstoptts={() => { void hiveNative.tts.stop(); ttsSpeaking = false; }} oninstallupdate={() => void handleInstallUpdate()} onmarkallread={(sl) => void store.markAllReadAction(sl)} onpark={(tid) => void store.parkTaskAction(tid)} onresume={(tid) => void store.resumeTaskAction(tid)} onassignfolder={(tid, t) => void handleAssignFolder(tid, t)} ontransfer={(tid, tgt) => void store.transferSessionAction(tid, tgt)} oncopypath={(p) => void hiveNative.clipboard.writeText(p)} onarchiveproject={(sl) => void store.archiveProjectAction(sl)} onretiresession={(tid) => void store.retireSessionAction(tid)} onclosemobile={() => { mobileDrawerOpen = false; }} />
   <div class="main-col">
-    <TopBar route={store.route} projectSlug={store.projectSlug} projectTab={store.projectTab} {rightOpen} onselecttab={(t) => { store.projectTab = t; }} ontoggleright={() => { if (canShowRight) rp.toggleOpen(store.projectSlug); }} />
+    <TopBar route={store.route} projectSlug={store.projectSlug} projectTab={store.projectTab} {rightOpen} {notStartedCount} {inProgressCount} {unreadDoneCount} isCloud={activeIsCloud} canTransfer={Boolean(activeRepTask)} taskStepper={store.selectedTask ? store.taskStepper : null} onselecttab={(t) => { store.projectTab = t; }} ontoggleright={() => { if (canShowRight) rp.toggleOpen(store.projectSlug); }} onmarkallread={() => void store.markAllReadAction(store.projectSlug)} ontransfer={(tgt) => { if (activeRepTask) void store.transferSessionAction(activeRepTask.id, tgt); }} onsteptask={(d) => { store.stepTask(d); }} onopenmobile={() => { mobileDrawerOpen = !mobileDrawerOpen; }} />
     <main class="workspace-scroll">
+      {#if (store.route === 'home' || store.route === 'project') && store.approvals.length > 0}<div class="col-wrap"><ApprovalsBanner approvals={store.approvals} tasks={store.visibleTasks} projects={store.projects} onopentask={(id) => store.openTask(id)} onrespond={(id, dec, cmt) => store.respondApprovalAction(id, dec, cmt)} /></div>{/if}
       {#if store.route === 'home'}
-        <HomeView projects={store.projects} tasks={store.visibleTasks} now={store.now} onopenproject={(s) => store.openProject(s)} onopentask={(id) => store.openTask(id)} oncontextmenu={(m) => { store.contextMenu = m; }} />
+        <HomeView projects={store.projects} tasks={store.visibleTasks} now={store.now} homeWaitingCount={store.homeWaitingCount} onopenproject={(s) => store.openProject(s)} onopentask={(id) => store.openTask(id)} onpark={(id) => void store.parkTaskAction(id)} onmarkallread={() => void store.markAllReadAction()} oncontextmenu={(m) => { store.contextMenu = m; }} />
       {:else if store.route === 'project' && store.selectedTask}
         <TaskDetailView task={store.selectedTask} outcome={store.getOutcome(store.selectedTask.id)} loading={store.isOutcomeLoading(store.selectedTask.id)} devMode={store.devMode} now={store.now} onback={() => { store.selectedTaskId = null; }} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, taskId: o.taskId, inlineDiff: o.diff }); }} onopeninspector={(tid) => { if (store.projectSlug && store.devMode) rp.openInspector(store.projectSlug, tid); }} oneditsettings={(f) => store.openSettings('rules', f)} onlightbox={(img) => { store.lightbox = img; }} onquote={(q) => store.queueQuote(q)} />
       {:else if store.route === 'project'}
@@ -56,7 +76,10 @@
       {/if}
     </main>
     {#if store.route === 'home' || store.route === 'project'}
-      <div class="dock-wrap"><div class="dock-inner"><BottomDockComposer bind:this={composerRef} target={store.composerTarget} devMode={store.devMode} onsubmit={(p) => void store.handleComposerSubmit(p)} ondictate={() => void hiveNative.voice.toggle('composer')} /></div></div>
+      <div class="dock-wrap"><div class="dock-inner" bind:this={dockInnerEl}>
+        {#if store.outboxEntries.length > 0}<div class="outbox-bar" data-outbox-bar="1" role="status">{#each store.outboxEntries as e (e.id)}<div class="outbox-item" data-outbox-entry={e.id}><div class="outbox-info"><span class="outbox-status">Queued offline</span><span class="trunc">{e.text}</span></div><div class="outbox-acts"><button type="button" class="btn" data-outbox-retry={e.id} onclick={() => void store.flushOutbox()}>Retry</button><button type="button" class="btn ghost" data-outbox-discard={e.id} onclick={() => store.discardOutboxEntry(e.id)}>Discard</button></div></div>{/each}</div>{/if}
+        <BottomDockComposer bind:this={composerRef} target={store.composerTarget} devMode={store.devMode} canQueue={store.canQueueComposer} onsubmit={(p) => void store.handleComposerSubmit(p)} onqueue={(p) => void store.handleComposerSubmit(p, { queue: true })} ondictate={() => void hiveNative.voice.toggle('composer')} />
+      </div></div>
     {/if}
   </div>
   {#if rightOpen && currentPanel}
@@ -65,4 +88,6 @@
 </div>
 <TaskContextMenu menu={store.contextMenu} onopen={(id) => store.openTask(id)} ontoggleread={(id, markRead) => void store.toggleTaskRead(id, markRead)} onclose={() => { store.contextMenu = null; }} />
 <ImageLightbox image={store.lightbox} onclose={() => { store.lightbox = null; }} onquote={(img) => store.queueQuote({ id: `img-${Date.now()}`, kind: 'image', label: img.alt, src: img.src })} />
+{#if folderPrompt}<div class="folder-backdrop" role="presentation"><div class="folder-dialog" role="dialog" aria-modal="true" aria-label="Assign folder"><h2 class="sec-h">Assign folder to {folderPrompt.title}</h2><input type="text" class="in-field" placeholder="/path/to/project" aria-label="Folder path" bind:value={folderPrompt.path} /><div class="auth-acts"><button type="button" class="btn primary" disabled={!folderPrompt.path.trim()} onclick={() => { const fp = folderPrompt!; folderPrompt = null; void store.assignFolderAction(fp.taskId, fp.path.trim()); }}>Assign folder</button><button type="button" class="btn" onclick={() => { folderPrompt = null; }}>Cancel</button></div></div></div>{/if}
 <CommandSearchModal open={searchOpen} projects={store.projects} tasks={store.visibleTasks} activeProject={store.projectSlug} devMode={store.devMode} onclose={() => { searchOpen = false; }} onopenhome={() => { store.route = 'home'; }} onopenaddons={() => { store.route = 'addons'; }} onopenproject={(s, tab) => store.openProject(s, tab)} onopentask={(id, hint) => store.openTask(id, hint)} onopensettings={(t, f) => store.openSettings(t, f)} />
+{/if}
