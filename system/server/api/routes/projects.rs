@@ -59,6 +59,8 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         ("POST", ["api", "projects", slug, "terminal"]) => timeline::handle_project_terminal(hive, &crate::http::decode(slug), b),
         ("GET", ["api", "projects", slug, "files"]) => project_browser::handle_project_files(hive, slug),
         ("GET", ["api", "projects", slug, "changes"]) => project_browser::handle_project_changes(hive, slug, req),
+        ("GET", ["api", "projects", slug, "commits", sha]) => project_browser::handle_project_commit_diff(hive, &crate::http::decode(slug), sha),
+        ("GET", ["api", "commits", sha]) => project_browser::handle_commit_diff(hive, sha, req),
         ("GET", ["api", "projects", slug, "links"]) => project_browser::handle_get_project_links(hive, slug),
         ("POST", ["api", "projects", slug, "links"]) => project_browser::handle_post_project_link(hive, slug, b),
         ("DELETE", ["api", "projects", slug, "links", _]) => project_browser::handle_delete_project_link(hive, slug, part_id(parts, 4)),

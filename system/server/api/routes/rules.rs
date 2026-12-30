@@ -99,6 +99,20 @@ pub(in crate::api) fn rules_payload(hive: &Hive, rows: Vec<Value>, folder: &str,
     out
 }
 
+fn hydrate_memory_item(row: &Value) -> Value {
+    let m: Value = serde_json::from_str(&s(&row["meta"])).unwrap_or_else(|_| json!({}));
+    let (updated, archived_at) = (row["updated"].as_i64().unwrap_or(0), row["archived_at"].as_i64().unwrap_or(0));
+    let at = m["_origin"]["recorded_at"].as_i64().filter(|&x| x > 0).unwrap_or(updated);
+    json!({
+        "id": row["id"].as_i64().unwrap_or(0), "tier": s(&row["tier"]), "key": s(&row["key"]), "title": s(&row["title"]), "value": s(&row["value"]),
+        "category": s(&m["category"]), "org": s(&m["org"]), "email": s(&m["email"]), "phone": s(&m["phone"]), "selectors": s(&m["selectors"]),
+        "pinned": m["pinned"] == true, "hidden": m["hidden"] == true, "uses": row["uses"].as_i64().unwrap_or(0), "fails": row["fails"].as_i64().unwrap_or(0),
+        "acks": row["acks"].as_i64().unwrap_or(0), "exposures": row["exposures"].as_i64().unwrap_or(0), "verified_at": row["verified_at"].as_i64().unwrap_or(0),
+        "archived_at": archived_at, "superseded_by": row["superseded_by"].as_i64().unwrap_or(0), "status": if archived_at > 0 { "archived" } else { "active" },
+        "origin": m["_origin"], "at": at, "updated": updated,
+    })
+}
+
 pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &Value) -> Option<Res> {
     let id = |i: usize| part_id(parts, i);
     let res = match (m, parts) {
@@ -172,11 +186,32 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         ("GET", ["api", "telemetry", "usage"]) => Res::json(&ops::telemetry_usage(hive, req.q("kind"), req.q("id").parse::<i64>().unwrap_or(0))),
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &{ let k = { let x = req.q("kind"); if !x.is_empty() { x } else { req.q("tier") } }; if req.q("q").is_empty() { json!({"action":"get","kind":k,"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"kind":k,"mode":req.q("mode"),"project":req.q("project"),"folder":req.q("folder"),"include_personal":req.q("include_personal") == "1","limit":req.q("limit").parse::<i64>().unwrap_or(10)}) } }), 400),
         ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, b).inspect(|_| { if matches!(s(&b["action"]).as_str(), "save_profile" | "save_contact" | "save_playbook") { crate::hive::manager::emit_event(hive, "memory_saved", "", 0, &format!("{}: {}", s(&b["key"]), s(&b["value"]))); } }), 400),
+        ("GET", ["api", "memory", _]) => match hive.db.get("select * from memory where id=?", args!(id(2))) {
+            Some(r) => Res::json(&json!({"ok": true, "item": hydrate_memory_item(&r)})),
+            None => Res::err(404, "No such memory entry."),
+        },
+        ("PUT" | "PATCH", ["api", "memory", _]) => match crate::db::memory::update_entry(&hive.db, id(2), b) {
+            Ok(_) => { hive.bump(); match hive.db.get("select * from memory where id=?", args!(id(2))) { Some(r) => Res::json(&json!({"ok": true, "item": hydrate_memory_item(&r)})), None => Res::err(404, "No such memory entry.") } }
+            Err(e) => Res::err(if e.starts_with("No memory #") { 404 } else { 400 }, &e),
+        },
+        ("DELETE", ["api", "memory", _]) => match hive.db.get("select * from memory where id=?", args!(id(2))) {
+            None => Res::err(404, "No such memory entry."),
+            Some(row) if matches!(req.q("hard"), "1" | "true") => {
+                let (mid, tier) = (id(2), s(&row["tier"]));
+                let rid = if tier == "profile" { s(&row["key"]) } else { mid.to_string() };
+                hive.db.run("delete from memory where id=?", args!(mid));
+                hive.db.run("delete from memory_fts where tier=? and ref_id=?", args!(tier, rid));
+                crate::db::embeddings::delete_embedding(&hive.db, hive_protocol::embeddings::ENTITY_MEMORY, &format!("mem:{mid}"));
+                hive.bump();
+                Res::json(&json!({"ok": true, "id": mid, "deleted": true}))
+            }
+            Some(_) => ok_or(crate::db::memory::archive_row(&hive.db, id(2), 0, "owner archived").inspect(|_| hive.bump()), 400),
+        },
         ("GET", ["api", "context", "brief"]) => Res::json(&crate::hive::brief::compile_context_brief(hive, req.q("folder"), req.q("project"), req.q("max_tokens").parse().ok())),
         ("POST", ["api", "context", "brief"]) => ok_or(crate::hive::brief::save_config_or_override(hive, b), 400),
         ("GET", ["api", "objects"]) => Res::json(&json!({"objects": ops::list_objects(hive, req.q("kind"), req.q("scope"), req.q("status"), req.q("q"), req.q("limit").parse::<i64>().unwrap_or(80)), "kinds": ops::object_kinds_summary(hive)})),
         ("POST", ["api", "objects"]) => ok_or(ops::put_object(hive, b), 400),
-        ("GET", ["api", "objects", _]) => match hive.db.get("select * from objects where id=?", args!(id(2))) { Some(r) => Res::json(&r), None => Res::err(404, "No such object.") },
+        ("GET", ["api", "objects", _]) => match hive.db.get("select * from objects where id=?", args!(id(2))) { Some(r) => Res::json(&crate::db::objects::hydrate_object(r)), None => Res::err(404, "No such object.") },
         ("GET", ["api", "objects", _, "view"]) => match hive.db.get("select view_html from objects where id=?", args!(id(2))) {
             Some(r) if !s(&r["view_html"]).trim().is_empty() => Res::new(200, "text/html; charset=utf-8", s(&r["view_html"])).header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:"),
             _ => Res::err(404, "No HTML view for this object."),

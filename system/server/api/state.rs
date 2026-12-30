@@ -23,7 +23,7 @@ pub(super) use mutations::{
 };
 #[cfg(test)]
 pub(super) use subagent_history::subagent_history;
-pub(super) use subagent_history::{subagent_history_since, task_subagents};
+pub(super) use subagent_history::{direct_subagent_history, subagent_history_since, task_subagents};
 #[cfg(test)]
 pub(super) use subagents::{agy_subagents_in_dirs, subagent_tail_activity};
 

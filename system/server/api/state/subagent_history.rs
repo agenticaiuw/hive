@@ -111,14 +111,21 @@ pub(in crate::api) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> R
 }
 
 pub(in crate::api) fn subagent_history_since(hive: &Hive, tid: i64, sub_id: &str, raw_after: i64) -> Res {
+    match subagent_history_value(hive, tid, sub_id, raw_after) {
+        Ok(v) => Res::json(&v),
+        Err(res) => res,
+    }
+}
+
+fn subagent_history_value(hive: &Hive, tid: i64, sub_id: &str, raw_after: i64) -> Result<Value, Res> {
     let after = raw_after.max(0);
-    if sub_id.is_empty() || sub_id.contains(['/', '\\']) || sub_id.contains("..") { return Res::err(400, "Invalid subagent ID."); }
-    let Some(task) = hive.db.get("select t.*, coalesce(a.kind,'') as agent_kind, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid)) else { return Res::err(404, "No such task."); };
+    if sub_id.is_empty() || sub_id.contains(['/', '\\']) || sub_id.contains("..") { return Err(Res::err(400, "Invalid subagent ID.")); }
+    let Some(task) = hive.db.get("select t.*, coalesce(a.kind,'') as agent_kind, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid)) else { return Err(Res::err(404, "No such task.")); };
     if let Some(said) = sub_id.strip_prefix("agent-").and_then(|n| n.parse::<i64>().ok()) {
         let name = hive.db.get("select coalesce(nullif(trim(session_title),''), coalesce((select title from tasks where agent_id=?1 and status!='dropped' order by id asc limit 1),'')) as name from agents where id=?1", args!(said)).map(|r| s(&r["name"])).unwrap_or_default();
         let mut rows = crate::hive::project_lead::agent_subagent_logs(hive, said);
         let (cursor, has_more) = slice_cursor(&mut rows, after);
-        return Res::json(&json!({"id":sub_id,"agent_id":said,"subagent":{"id":sub_id,"kind":"project_subagent","agent_id":said,"name":name},"log":rows,"cursor":cursor,"has_more":has_more}));
+        return Ok(json!({"id":sub_id,"agent_id":said,"subagent":{"id":sub_id,"kind":"project_subagent","agent_id":said,"name":name},"log":rows,"cursor":cursor,"has_more":has_more}));
     }
     if let Some(cid) = sub_id.strip_prefix("task-").or_else(|| sub_id.strip_prefix("task:")).and_then(|n| n.parse::<i64>().ok()) {
         let parent_aid = task["agent_id"].as_i64().unwrap_or(0);
@@ -145,7 +152,7 @@ pub(in crate::api) fn subagent_history_since(hive: &Hive, tid: i64, sub_id: &str
             let raw_st = if s(&ct["status"]) == "working" && caid > 0 && s(&ct["agent_status"]) != "working" { "idle".to_string() } else { s(&ct["status"]) };
             sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid,"name":s(&ct["title"]),"status":if is_err { "error".into() } else { raw_st.clone() },"needs_is_error":is_err,"needs_kind":nk,"has_pending_approval":has_apr,"human_required":raw_st == "needs" && (has_apr || nk == "owner"),"why":s(&ct["why"]),"need":s(&ct["need"]),"prompt":p,"summary":ops::summary_text(&s(&ct["outcome"]))});
         }
-        return Res::json(&json!({"id":sub_id,"task_id":cid,"agent_id":caid,"subagent":sub_meta,"log":rows,"cursor":cursor,"has_more":has_more}));
+        return Ok(json!({"id":sub_id,"task_id":cid,"agent_id":caid,"subagent":sub_meta,"log":rows,"cursor":cursor,"has_more":has_more}));
     }
     let ((kind, thread), working, aid) = (task_session_kind_thread(&task), s(&task["status"]) == "working", task["agent_id"].as_i64().unwrap_or(0));
     let sub_logs = hive.db.all("select * from log where who='subagent' and (task_id=?1 or (?2>0 and task_id in (select id from tasks where agent_id=?2))) order by id limit 500", args!(tid, aid));
@@ -178,16 +185,16 @@ pub(in crate::api) fn subagent_history_since(hive: &Hive, tid: i64, sub_id: &str
         if after == 0 && !rows.iter().any(|r| matches!(s(&r["who"]).as_str(), "worker" | "agent")) { if let Some(last) = db_summaries.last() { let nid = rows.last().and_then(|r| r["id"].as_i64()).unwrap_or(0) + 1; rows.push(json!({"id": nid, "task_id": tid, "who": "agent", "text": last})); } }
         (rows, cursor, has_more)
     };
-    let parse_match = |k: &str, items: Vec<(Value, std::path::PathBuf)>| -> Option<Res> {
+    let parse_match = |k: &str, items: Vec<(Value, std::path::PathBuf)>| -> Option<Value> {
         let found = items.iter().find(|(sub, rp)| aliases.contains(&s(&sub["id"])) && rp.is_file())
             .or_else(|| (hint_np.len() >= 16).then(|| items.iter().find(|(sub, rp)| rp.is_file() && norm_sub_prompt(&s(&sub["prompt"])) == hint_np)).flatten())
             .or_else(|| (!hint_name.is_empty()).then(|| { let m: Vec<_> = items.iter().filter(|(sub, rp)| rp.is_file() && s(&sub["name"]) == hint_name).collect(); (m.len() == 1).then(|| m[0]) }).flatten());
-        found.map(|(sub, rp)| { let bp = if should_replace_prompt(&hint_prompt, &s(&sub["prompt"])) { s(&sub["prompt"]) } else { hint_prompt.clone() }; let (rows, cursor, has_more) = parse_rows(k, rp, &bp); Res::json(&json!({"id":sub_id,"resolved_id":s(&sub["id"]),"subagent":sub,"log":rows,"cursor":cursor,"has_more":has_more})) })
+        found.map(|(sub, rp)| { let bp = if should_replace_prompt(&hint_prompt, &s(&sub["prompt"])) { s(&sub["prompt"]) } else { hint_prompt.clone() }; let (rows, cursor, has_more) = parse_rows(k, rp, &bp); json!({"id":sub_id,"resolved_id":s(&sub["id"]),"subagent":sub,"log":rows,"cursor":cursor,"has_more":has_more}) })
     };
     if !thread.is_empty() {
-        for d in codex_homes(hive) { if let Some(res) = parse_match("codex", codex_subagents_in(&d, &thread, "", working)) { return res; } }
-        if let Ok(h) = std::env::var("HOME") { if let Some(res) = parse_match("claude", claude_subagents_in(std::path::Path::new(&h), &thread, "", working)) { return res; } }
-        if let Some(res) = parse_match("antigravity", agy_subagents_in(hive, &thread, "", working)) { return res; }
+        for d in codex_homes(hive) { if let Some(val) = parse_match("codex", codex_subagents_in(&d, &thread, "", working)) { return Ok(val); } }
+        if let Ok(h) = std::env::var("HOME") { if let Some(val) = parse_match("claude", claude_subagents_in(std::path::Path::new(&h), &thread, "", working)) { return Ok(val); } }
+        if let Some(val) = parse_match("antigravity", agy_subagents_in(hive, &thread, "", working)) { return Ok(val); }
     }
     let agy_dirs = agy_brain_dirs(hive);
     let mut homes: Vec<_> = std::env::var("HOME").ok().map(std::path::PathBuf::from).into_iter().collect();
@@ -197,13 +204,52 @@ pub(in crate::api) fn subagent_history_since(hive: &Hive, tid: i64, sub_id: &str
     let pref = if kind == "claude" { ["claude", "antigravity", "codex"] } else if kind == "codex" { ["codex", "antigravity", "claude"] } else { ["antigravity", "claude", "codex"] };
     for cid in aliases.iter().filter(|id| !is_temp_sub_id(id) && !id.starts_with("s-")) {
         for k in pref {
-            if k == "antigravity" { if let Some(rp) = agy_dirs.iter().map(|d| agy_transcript_file(d, cid)).find(|p| p.is_file()) { let (rows, cursor, has_more) = parse_rows("antigravity", &rp, &hint_prompt); return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more})); } }
-            else { for h in if k == "claude" { &claude_homes } else { &codex_homes_fb } { if let Some((tk, rp)) = hive_protocol::find_local_transcript(h, &format!("{k}:{cid}")) { let (rows, cursor, has_more) = parse_rows(tk, &rp, &hint_prompt); return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more})); } } }
+            if k == "antigravity" { if let Some(rp) = agy_dirs.iter().map(|d| agy_transcript_file(d, cid)).find(|p| p.is_file()) { let (rows, cursor, has_more) = parse_rows("antigravity", &rp, &hint_prompt); return Ok(json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more})); } }
+            else { for h in if k == "claude" { &claude_homes } else { &codex_homes_fb } { if let Some((tk, rp)) = hive_protocol::find_local_transcript(h, &format!("{k}:{cid}")) { let (rows, cursor, has_more) = parse_rows(tk, &rp, &hint_prompt); return Ok(json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more})); } } }
         }
     }
     let mut rows = vec![];
     if !hint_prompt.trim().is_empty() { rows.push(json!({"id": 1, "who": "owner", "text": hint_prompt})); }
     for sum in db_summaries { rows.push(json!({"id": rows.len() + 1, "who": "agent", "text": sum})); }
     let (cursor, has_more) = slice_cursor(&mut rows, after);
-    Res::json(&json!({"id":sub_id,"subagent":{"id":sub_id,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more}))
+    Ok(json!({"id":sub_id,"subagent":{"id":sub_id,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":rows,"cursor":cursor,"has_more":has_more}))
+}
+
+/// `GET /api/subagents/:sub_id?after=<cursor>` — resolves a subagent directly without `:tid`.
+pub(in crate::api) fn direct_subagent_history(hive: &Hive, raw_sub_id: &str, raw_after: i64) -> Res {
+    let (sub_id, after) = (raw_sub_id.trim(), raw_after.max(0));
+    if sub_id.is_empty() || sub_id.contains(['/', '\\']) || sub_id.contains("..") { return Res::err(400, "Invalid subagent ID."); }
+    if let Some(cid) = sub_id.strip_prefix("task-").or_else(|| sub_id.strip_prefix("task:")).or(Some(sub_id)).and_then(|n| n.parse::<i64>().ok()).filter(|&n| n > 0) {
+        let Some(row) = hive.db.get("select t.id, coalesce(t.project,'') as project, coalesce(nullif(t.model,''),nullif(a.model,''),'') as model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as effort, coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0),cast(json_extract(r.context,'$.monitor_task') as integer),0) as parent_task_id from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(cid)) else { return Res::err(404, "No such subagent."); };
+        let (parent_tid, mut project) = (row["parent_task_id"].as_i64().unwrap_or(0), s(&row["project"]));
+        let lookup_tid = (parent_tid > 0).then(|| hive.db.get("select id, coalesce(project,'') as project from tasks where id=?", args!(parent_tid))).flatten().map(|pt| { if project.trim().is_empty() { project = s(&pt["project"]); } parent_tid }).unwrap_or(cid);
+        let canon = if sub_id.starts_with("task-") || sub_id.starts_with("task:") { sub_id.to_string() } else { format!("task-{cid}") };
+        let mut val = match subagent_history_value(hive, lookup_tid, &canon, after) { Ok(v) => v, Err(r) => return r };
+        val["id"] = json!(sub_id); val["task_id"] = json!(cid); val["parent_task_id"] = json!(parent_tid); val["project"] = json!(project);
+        if let Some(sm) = val["subagent"].as_object_mut() {
+            for k in ["model", "effort"] { if sm.get(k).and_then(Value::as_str).unwrap_or("").is_empty() { sm.insert(k.into(), json!(s(&row[k]))); } }
+        }
+        return Res::json(&val);
+    }
+    if let Some(said) = sub_id.strip_prefix("agent-").and_then(|n| n.parse::<i64>().ok()).filter(|&n| n > 0) {
+        let Some(ag) = hive.db.get("select id, coalesce(nullif(trim(session_title),''),coalesce((select title from tasks where agent_id=?1 and status!='dropped' order by id asc limit 1),'')) as name, coalesce(status,'') as status, coalesce(model,'') as model, coalesce(effort,'') as effort from agents where id=?1", args!(said)) else { return Res::err(404, "No such subagent."); };
+        let lt = hive.db.get("select t.id, coalesce(t.project,'') as project, coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0),cast(json_extract(r.context,'$.monitor_task') as integer),0) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.agent_id=? order by t.id desc limit 1", args!(said));
+        let (tid, parent_tid) = (lt.as_ref().and_then(|t| t["id"].as_i64()).unwrap_or(0), lt.as_ref().and_then(|t| t["parent_task_id"].as_i64()).unwrap_or(0));
+        let project = lt.as_ref().map(|t| s(&t["project"])).filter(|p| !p.trim().is_empty()).or_else(|| hive.db.get("select slug from projects where lead_agent_id=? limit 1", args!(said)).map(|r| s(&r["slug"]))).unwrap_or_default();
+        let mut rows = crate::hive::project_lead::agent_subagent_logs(hive, said);
+        let (cursor, has_more) = slice_cursor(&mut rows, after);
+        return Res::json(&json!({"id": sub_id, "task_id": tid, "parent_task_id": parent_tid, "agent_id": said, "project": project, "subagent": {"id": sub_id, "kind": "project_subagent", "agent_id": said, "task_id": tid, "name": s(&ag["name"]), "status": s(&ag["status"]), "model": s(&ag["model"]), "effort": s(&ag["effort"])}, "log": rows, "cursor": cursor, "has_more": has_more}));
+    }
+    let log_hit = if let Some(lid) = sub_id.strip_prefix("s-").and_then(|n| n.parse::<i64>().ok()).filter(|&n| n > 0) {
+        hive.db.get("select task_id, agent_id from log where id=? and who='subagent'", args!(lid))
+    } else {
+        hive.db.all("select task_id, agent_id, text from log where who='subagent' and instr(text, ?1) > 0 order by id desc limit 20", args!(sub_id))
+            .into_iter().find(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok().is_some_and(|v| s(&v["id"]) == sub_id || s(&v["call_id"]) == sub_id))
+    };
+    let Some(hit) = log_hit else { return Res::err(404, "No such subagent."); };
+    let tid = hit["task_id"].as_i64().filter(|&n| n > 0).or_else(|| { let aid = hit["agent_id"].as_i64().unwrap_or(0); (aid > 0).then(|| hive.db.get("select id from tasks where agent_id=? order by id desc limit 1", args!(aid)).and_then(|r| r["id"].as_i64())).flatten() }).unwrap_or(0);
+    let Some(task_row) = (tid > 0).then(|| hive.db.get("select coalesce(project,'') as project from tasks where id=?", args!(tid))).flatten() else { return Res::err(404, "No such subagent."); };
+    let mut val = match subagent_history_value(hive, tid, sub_id, after) { Ok(v) => v, Err(r) => return r };
+    val["task_id"] = json!(tid); val["parent_task_id"] = json!(tid); val["project"] = json!(s(&task_row["project"]));
+    Res::json(&val)
 }

@@ -4,7 +4,7 @@ use crate::{
     api::{
         auth::{file_key, hydrated_nodes, id_q, ok_or, part_id, s, token, with_kit},
         done_tasks, inspector, is_external_session_row, local_session_transcript, session_sync,
-        state::{self, subagent_history_since, task_subagents},
+        state::{self, direct_subagent_history, subagent_history_since, task_subagents},
         timeline,
     },
     args,
@@ -188,6 +188,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         },
         ("GET", ["api", "tasks", _, "inspector"]) => inspector::handle_task_inspector(hive, id(2)),
         ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history_since(hive, id(2), sub_id, id_q(req, "after")),
+        ("GET", ["api", "subagents", sub_id]) => direct_subagent_history(hive, sub_id, id_q(req, "after")),
         // The agent's own page (plus automatic Session Summary / Decision Panel), locked down to Hive's files, font, and task state.
         ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select id, title, status, outcome, progress, why, need, coalesce(needs_is_error,0) as needs_is_error, project, agent_id, request_id, at, updated, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
             Some(r) if !s(&r["view_html"]).trim().is_empty() || (s(&r["status"]) == "needs" && !ops::is_needs_error_row(&r)) => {

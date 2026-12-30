@@ -4,13 +4,17 @@
 use crate::{args, hive::Hive, http::Res, ops::{self, Actor}};
 use serde_json::{json, Value};
 
+mod commit_diff;
 mod files;
 mod git_changes;
 mod links;
 mod proxy;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_deeplinks;
 
+pub(super) use commit_diff::{handle_commit_diff, handle_project_commit_diff};
 pub(super) use files::{handle_project_files, list_files_with_disk};
 pub(super) use git_changes::{handle_project_changes, working_tree_diff_for_file};
 pub(super) use links::{handle_delete_project_link, handle_get_project_links, handle_post_project_link};

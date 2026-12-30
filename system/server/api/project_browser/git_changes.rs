@@ -28,7 +28,7 @@ pub(super) struct GitChangesSnapshot {
     pub(super) untracked_set: HashSet<String>,
 }
 
-fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(super) fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut child = Command::new("git").current_dir(root).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("git spawn failed: {e}"))?;
     let (so, se, dl) = (child.stdout.take(), child.stderr.take(), Instant::now() + timeout);
     let out_t = std::thread::spawn(move || { let mut v = Vec::new(); if let Some(mut p) = so { let _ = p.read_to_end(&mut v); } v });
@@ -62,7 +62,7 @@ fn validate_safe_rel_path(raw: &str) -> Result<String, (u16, &'static str)> {
     Ok(norm)
 }
 
-fn unquote_git_path(raw: &str) -> String {
+pub(super) fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return trimmed.to_string(); };
     let (bytes, mut out, mut i) = (inner.as_bytes(), Vec::with_capacity(inner.len()), 0usize);
