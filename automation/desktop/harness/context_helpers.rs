@@ -1,7 +1,7 @@
 //! Shared context helpers: SeenCache, rule/brief/vitals formatting, inbox URLs, and workspace defaults.
 use super::hook_state::{self, conflict_notice, sync_transfer_flag};
 use super::{detect_agy_model_effort, mcp::Hive, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT, RULE_CAPTURE};
-use hive_protocol::rules::select_context_rules;
+use hive_rules::select_context_rules;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 

@@ -43,7 +43,7 @@ impl Hive {
             String::new()
         };
         let scoped_rules = ops::rules_for(self, nodes, site, app, folder, proj);
-        let (rules, rule_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 3200);
+        let (rules, rule_ids) = hive_rules::select_context_rules(&scoped_rules, "task_start", &target_path, &prompt_low, true, 3200);
         if !rule_ids.is_empty() {
             ops::record_rule_exposures(self, &rule_ids);
         }
@@ -51,7 +51,7 @@ impl Hive {
             *t += &format!("\nRules (disclose via structured `influences` ONLY when a rule actually shaped your decision — never mention raw `R<id>`/`M<id>`/`#<id>` in owner-facing text):\n{rules}\n");
         }
         if !is_subagent {
-            if let Some(cue) = hive_protocol::rules::verifiers::detect_durable_rule_cue(&s(&req["text"])) {
+            if let Some(cue) = hive_rules::verifiers::detect_durable_rule_cue(&s(&req["text"])) {
                 *t += &format!("Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) before finishing.\n");
             } else if let Some(hint) = self.recurring_workflow_preference_hint(&s(&req["text"]), aid_for_tasks, tid_for_subs, folder, proj) {
                 *t += &format!("{hint}\n");
@@ -73,7 +73,7 @@ impl Hive {
             }
         }
         if !is_subagent {
-            if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(&prompt_low, !target_path.is_empty()) {
+            if let Some(pf) = hive_rules::preflight_alignment_guidance(&prompt_low, !target_path.is_empty()) {
                 *t += &format!("\n{pf}\n");
             }
         }
@@ -175,14 +175,14 @@ impl Hive {
             String::new()
         };
         let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
-        let (_, matched_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "on_prompt", &target_path, &prompt_low, false, 900);
+        let (_, matched_ids) = hive_rules::select_context_rules(&scoped_rules, "on_prompt", &target_path, &prompt_low, false, 900);
         let edited_paths: Vec<String> = {
             let aid = task["agent_id"].as_i64().unwrap_or(0);
             if aid > 0 { self.current_evidence(aid).edited_files.into_iter().collect() } else { Vec::new() }
         };
         let jit_extra = if !edited_paths.is_empty() {
             let mut st = std::collections::HashSet::new();
-            hive_protocol::rules::match_native_jit_rules(&scoped_rules, &edited_paths, "edit_file", "", true, &mut st)
+            hive_rules::match_native_jit_rules(&scoped_rules, &edited_paths, "edit_file", "", true, &mut st)
         } else {
             Vec::new()
         };
@@ -207,7 +207,7 @@ impl Hive {
         let cue_note = is_owner_followup_turn(text)
             .then(|| {
                 let body = unwrap_owner_body(text, false).unwrap_or(text);
-                hive_protocol::rules::verifiers::detect_durable_rule_cue(body)
+                hive_rules::verifiers::detect_durable_rule_cue(body)
                     .map(|cue| format!("[Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) and confirm the saved R<id>.]"))
                     .or_else(|| self.recurring_workflow_preference_hint(body, task["agent_id"].as_i64().unwrap_or(0), task["id"].as_i64().unwrap_or(0), &folder, &proj).map(|h| format!("[{h}]")))
             })

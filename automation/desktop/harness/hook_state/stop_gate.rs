@@ -42,7 +42,7 @@ pub fn independent_workstream_count(tasks: &[Value]) -> usize {
         .map(|t| { let mut w = task_footprints(&t["writes"]); w.extend(task_footprints(&t["files"])); (w, task_footprints(&t["reads"])) })
         .collect();
     let n = fps.len(); if n < 2 { return n; }
-    let ov = |a: usize, b: usize| fps[a].0.iter().any(|x| fps[b].0.iter().chain(&fps[b].1).any(|y| hive_protocol::rules::verifiers::footprints_overlap(x, y))) || fps[b].0.iter().any(|x| fps[a].1.iter().any(|y| hive_protocol::rules::verifiers::footprints_overlap(x, y)));
+    let ov = |a: usize, b: usize| fps[a].0.iter().any(|x| fps[b].0.iter().chain(&fps[b].1).any(|y| hive_rules::verifiers::footprints_overlap(x, y))) || fps[b].0.iter().any(|x| fps[a].1.iter().any(|y| hive_rules::verifiers::footprints_overlap(x, y)));
     let (mut vis, mut count) = (vec![false; n], 0usize);
     for i in 0..n {
         if vis[i] { continue; }

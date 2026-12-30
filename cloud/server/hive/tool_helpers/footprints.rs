@@ -181,7 +181,7 @@ impl Hive {
         };
         let remote_dev_missing_dir = !s(&ctx["edit_on_device"]).trim().is_empty() && !ctx_folder.trim().is_empty() && !std::path::Path::new(ctx_folder.trim()).is_dir() && self.repo.is_none();
         if verify_cmd.is_empty() || remote_external_folder || remote_dev_missing_dir { return Ok(()); }
-        match hive_protocol::rules::run_check_cmd(&verify_cmd, cwd, 60) {
+        match hive_rules::run_check_cmd(&verify_cmd, cwd, 60) {
             Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: verify_cmd `{}`", short(&verify_cmd, 80))); Ok(()) }
             Err(err) => {
                 self.log(agent, task, 0, "check", &format!("fail: verify_cmd `{}`: {}", short(&verify_cmd, 80), short(&err, 240)));

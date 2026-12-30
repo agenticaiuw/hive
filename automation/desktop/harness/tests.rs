@@ -1,7 +1,7 @@
 use super::dispatch::{handle_with_seen, is_abs_path, touched_path};
 use super::hook_state;
 use super::pretool_util::write_payload_lines;
-use hive_protocol::rules::run_check_cmd;
+use hive_rules::run_check_cmd;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -54,7 +54,7 @@ fn antigravity_hooks_track_unified_tasks_emit_protojson_and_guard_stop() {
         std::fs::write(dir.join("base.ts"), "a\nb\nc\nd\ne\nf\n").unwrap();
         for a in [&["add", "base.ts"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]] { let _ = std::process::Command::new("git").args(["-C", &dir.to_string_lossy()]).args(a).status(); }
         std::fs::write(dir.join("base.ts"), "a\n").unwrap(); std::fs::write(dir.join("archive.ts"), &big).unwrap();
-        let rep = hive_protocol::rules::bloat_report(&dir.to_string_lossy()).expect("must flag untracked bloat despite deletions");
+        let rep = hive_rules::bloat_report(&dir.to_string_lossy()).expect("must flag untracked bloat despite deletions");
         assert!(rep.contains("archive.ts") && rep.contains("-5"));
         let _ = std::process::Command::new("git").args(["-C", &dir.to_string_lossy(), "add", "archive.ts"]).status();
         let blocked_commit = handle_with_seen(&json!({"hook_event_name":"PreToolUse","session_id":"conv-1","cwd":&dir.to_string_lossy(),"tool_name":"Bash","tool_input":{"command":"git commit -m bloat"}}), "claude", "PreToolUse", &hive, None).unwrap();

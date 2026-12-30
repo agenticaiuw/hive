@@ -67,7 +67,7 @@ pub fn call(method: &str, path: &str, body: Option<&Value>, secs: u64) -> Result
 }
 
 pub fn rules(rows: &Value) -> String {
-    hive_protocol::rules::format_rules_organized(rows.as_array().map(Vec::as_slice).unwrap_or(&[]))
+    hive_rules::format_rules_organized(rows.as_array().map(Vec::as_slice).unwrap_or(&[]))
 }
 
 pub(super) static SCHEMA_LISTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();

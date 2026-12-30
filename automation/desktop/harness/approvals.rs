@@ -1,6 +1,6 @@
 //! External-harness PreToolUse floating 1-click Approval HUD gate (`POST /api/approvals` + poll).
 use super::{hook::deny_pretool, hook_state, mcp::Hive, urlencode};
-use hive_protocol::rules::{classify_external_mcp_outbound, sha256_hex};
+use hive_rules::{classify_external_mcp_outbound, sha256_hex};
 use serde_json::{json, Value};
 use std::{path::Path, time::{Duration, Instant}};
 

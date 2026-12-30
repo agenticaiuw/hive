@@ -98,7 +98,7 @@ impl Hive {
         outcome_diff: &str,
         controls_json: &str,
     ) -> Result<(), String> {
-        if let Some(err) = hive_protocol::rules::verifiers::check_tangible_outcome_structure(
+        if let Some(err) = hive_rules::verifiers::check_tangible_outcome_structure(
             title,
             quote,
             outcome,
@@ -109,7 +109,7 @@ impl Hive {
             return Err(err);
         }
         if let Some(err) = check_diagnosis_follow_through(title, quote, outcome, outcome_diff) { return Err(err); }
-        if !hive_protocol::rules::verifiers::outcome_needs_semantic_deliverable_check(
+        if !hive_rules::verifiers::outcome_needs_semantic_deliverable_check(
             title,
             quote,
             outcome,

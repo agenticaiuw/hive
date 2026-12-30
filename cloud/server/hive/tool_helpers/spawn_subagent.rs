@@ -58,7 +58,7 @@ impl Hive {
         if let Some(dir) = (!folder_norm.is_empty() && std::path::Path::new(&folder_norm).is_dir()).then(|| std::path::PathBuf::from(&folder_norm))
             .or_else(|| self.db.get("select id, project, nodes from tasks where id=?", args!(task)).map(|r| self.cwd(&r)))
         {
-            for p in hive_protocol::rules::rationale::extract_repo_paths_from_text(&dir, prompt.trim()) {
+            for p in hive_rules::rationale::extract_repo_paths_from_text(&dir, prompt.trim()) {
                 if !sub_paths.iter().any(|x| x == &p) { sub_paths.push(p); }
             }
         }
@@ -140,8 +140,8 @@ impl Hive {
 
     pub(in crate::hive) fn snapshot_protected_files(cwd: &std::path::Path, base_ref: &str) -> std::collections::HashMap<String, Option<String>> {
         let mut snap = std::collections::HashMap::new();
-        for f in hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref) {
-            if hive_protocol::rules::is_protected_path(&f) {
+        for f in hive_rules::diff_files_from(&cwd.to_string_lossy(), base_ref) {
+            if hive_rules::is_protected_path(&f) {
                 snap.insert(f.clone(), Self::protected_file_hash(cwd, &f));
             }
         }

@@ -17,7 +17,7 @@ impl Hive {
                 .unwrap_or_else(|| self.state.clone());
             let (oid, cmd, title) = (o["id"].as_i64().unwrap_or(0), s(&o["check_cmd"]), s(&o["title"]));
             let mut data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or(json!({}));
-            match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 20) {
+            match hive_rules::run_check_cmd(&cmd, &cwd, 20) {
                 Ok(()) => {
                     data["last_status"] = json!("pass");
                     data["last_error"] = json!("");

@@ -38,10 +38,10 @@ impl Hive {
         let cwd_str = cwd.to_string_lossy().into_owned();
         let is_git = !remote_external_folder && cwd.is_dir() && Command::new("git").args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"]).output()
             .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
-        let diff_files = if is_git { hive_protocol::rules::diff_files_from(&cwd_str, base_ref) } else { vec![] };
+        let diff_files = if is_git { hive_rules::diff_files_from(&cwd_str, base_ref) } else { vec![] };
         if !is_external {
             let violated = diff_files.iter().find(|f| {
-                if !hive_protocol::rules::is_protected_path(f) { return false; }
+                if !hive_rules::is_protected_path(f) { return false; }
                 match &protected_baseline {
                     Some(base) => base.get(*f) != Some(&Self::protected_file_hash(&cwd, f)),
                     None => true,
@@ -58,9 +58,9 @@ impl Hive {
             for r in &rules_list {
                 let cmd = s(&r["check_cmd"]);
                 if cmd.trim().is_empty() { continue; }
-                if !hive_protocol::rules::when_matches(r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().chain(edited_files.iter()).any(|f| hive_protocol::rules::when_matches(r, "Stop", f, &prompt_low)) { continue; }
+                if !hive_rules::when_matches(r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().chain(edited_files.iter()).any(|f| hive_rules::when_matches(r, "Stop", f, &prompt_low)) { continue; }
                 let rid = r["id"].as_i64().unwrap_or(0);
-                match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
+                match hive_rules::run_check_cmd(&cmd, &cwd, 30) {
                     Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); ops::record_telemetry_event(self, task, agent, "check_cmd", "check", &[rid], &[], cmd.trim()); }
                     Err(err) => {
                         self.log(agent, task, 0, "check", &format!("fail: R{rid} `{}`: {}", short(cmd.trim(), 80), short(&err, 240)));
@@ -78,39 +78,39 @@ impl Hive {
         let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0;
         let bloat_scope: Vec<String> = edited_files.iter().map(|p| Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())).collect();
         if !remote_external_folder && (ever_edited || edited || is_external) && (!bloat_scope.is_empty() || (!is_subagent && is_git)) {
-            let comp_viols = hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope);
+            let comp_viols = hive_rules::evaluate_diff_checks(&hive_rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope);
             if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
         }
         let run_diff_gates = !remote_external_folder && is_git && (ever_edited || edited || is_external);
         if run_diff_gates {
             let repo_viols = if !bloat_scope.is_empty() {
-                hive_protocol::rules::verifiers::check_repo_rules_json_scoped(&cwd, base_ref, &bloat_scope)
+                hive_rules::verifiers::check_repo_rules_json_scoped(&cwd, base_ref, &bloat_scope)
             } else if is_subagent {
                 Vec::new()
             } else {
-                hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref)
+                hive_rules::verifiers::check_repo_rules_json(&cwd, base_ref)
             };
             if !repo_viols.is_empty() {
                 let msg = repo_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
                 return Err(("rules.json verifier failed", format!("Repo `rules.json` checks failed:\n{msg}\nFix these issues, verify, and end again.")));
             }
             let bloat_err = if !is_external && !bloat_scope.is_empty() {
-                hive_protocol::rules::bloat_report_scoped(&cwd_str, base_ref, &[], &bloat_scope)
+                hive_rules::bloat_report_scoped(&cwd_str, base_ref, &[], &bloat_scope)
             } else if !is_external && is_subagent {
                 None
             } else {
-                hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, &[])
+                hive_rules::bloat_report_from(&cwd_str, base_ref, &[])
             };
             if let Some(report) = bloat_err { return Err(("anti-bloat guard", report)); }
             let (review, stat, review_files) = if !is_external && is_subagent && bloat_scope.is_empty() {
                 (false, String::new(), Vec::new())
             } else if !is_external && !bloat_scope.is_empty() {
-                hive_protocol::rules::diff_needs_review_scoped(&cwd_str, base_ref, &bloat_scope)
+                hive_rules::diff_needs_review_scoped(&cwd_str, base_ref, &bloat_scope)
             } else {
-                hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref)
+                hive_rules::diff_needs_review_from(&cwd_str, base_ref)
             };
             diff_stat = stat; needs_review = review;
-            let only_human_specs = is_external && review_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
+            let only_human_specs = is_external && review_files.iter().all(|f| hive_rules::is_protected_path(f));
             need_diff_review = needs_review && !only_human_specs && !self.current_evidence(agent).verifier_done;
             if !is_external && !bloat_scope.is_empty() { verify_scope_owned = bloat_scope; }
             self.maybe_log_hardcode_hint(agent, task, &task_row, &cwd, base_ref);
@@ -178,19 +178,19 @@ impl Hive {
         self.check_end_turn_copy_gates(task, &outcome_txt, &s(&end["reply"]))?;
         self.check_compiled_prose_rules(task, &outcome_txt).and_then(|()| self.check_compiled_prose_rules(task, &s(&end["reply"])))?;
         let ctrl_json = end.get("setting_controls").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|a| serde_json::to_string(a).ok()).unwrap_or_else(|| s(&end["controls_json"]));
-        if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), &ctrl_json) { return Err(("tangible deliverable required", err)); }
+        if let Some(err) = hive_rules::verifiers::check_visible_outcome_surface(&outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), &ctrl_json) { return Err(("tangible deliverable required", err)); }
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
         if let Err(err) = self.check_recycled_outcome_images(task, &s(&task_row["title"]), &outcome_txt) { return Err(("recycled outcome image", err)); }
         let is_ck_wrapup = agent > 0 && s(&task_row["mode"]) != "checklist" && outcome_txt.split_whitespace().count() <= 12 && (all_assigned_done || self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some());
-        let hyg_err = if is_ck_wrapup { hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, self.has_registered_followup(agent, task, &outcome_txt)) };
+        let hyg_err = if is_ck_wrapup { hive_rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_rules::verifiers::check_outcome_hygiene_for_task_db(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, self.has_registered_followup(agent, task, &outcome_txt)) };
         if let Some(err) = hyg_err { return Err(("outcome hygiene", err)); }
-        if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&outcome_txt) {
+        if let Some(err) = hive_rules::verifiers::check_unmet_owner_prereq(&outcome_txt) {
             let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, task)).is_some();
             if !has_open_owner { return Err(("unmet owner prerequisite", err)); }
         }
         if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
         if !is_ck_wrapup {
-            if let Some(mut err) = hive_protocol::rules::verifiers::check_task_outcome_alignment_with_policy(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), self.has_before_after_screenshot_rule(&task_row)) {
+            if let Some(mut err) = hive_rules::verifiers::check_task_outcome_alignment_with_policy(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), self.has_before_after_screenshot_rule(&task_row)) {
                 if err.contains("visual proof") { err.push_str(" Capture a fresh screenshot specifically for this task — NEVER recycle a screenshot from another task, and only attach screenshots when the task genuinely requests visual/UI proof."); }
                 return Err(("task outcome alignment", err));
             }

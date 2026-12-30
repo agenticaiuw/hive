@@ -16,7 +16,7 @@ impl Hive {
         let title = if tid > 0 { self.db.get("select title from tasks where id=?", args!(tid)).map(|r| s(&r["title"])).unwrap_or_default() } else { String::new() };
         self.check_recycled_outcome_images(tid, &title, outcome)?;
         self.check_compiled_prose_rules(tid, outcome).map_err(|(_, e)| e)?;
-        let items = hive_protocol::rules::verifiers::extract_untracked_deferred_items(outcome);
+        let items = hive_rules::verifiers::extract_untracked_deferred_items(outcome);
         if items.is_empty() { return Ok(()); }
         let sig_tokens = |text: &str| -> std::collections::HashSet<String> {
             const STOP: &[&str] = &[
@@ -68,11 +68,11 @@ impl Hive {
             .is_some();
         let (new_trim, ex_trim, prompt_txt) = (new_out.trim(), existing.trim(), format!("{why}\n{need}"));
         if !new_trim.is_empty() {
-            if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(new_trim, "", false) { return Err(err); }
+            if let Some(err) = hive_rules::verifiers::check_dangling_review_pointer(new_trim, "", false) { return Err(err); }
         }
         let eff = if new_trim.is_empty() { ex_trim } else { new_trim };
         let has_saved_rich = has_rich_attachment || ex_rich || archived_rich || ex_trim.len() >= 400;
-        if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(eff, &prompt_txt, has_saved_rich) { return Err(err); }
+        if let Some(err) = hive_rules::verifiers::check_dangling_review_pointer(eff, &prompt_txt, has_saved_rich) { return Err(err); }
         self.check_compiled_prose_rules(tid, &format!("{new_trim}\n{prompt_txt}")).map_err(|(_, e)| e)?;
         Ok(new_trim.to_string())
     }
@@ -81,7 +81,7 @@ impl Hive {
     /// or when `browser_open` navigates to an auth URL with no matching vault login.
     pub(crate) fn auth_sso_browser_hint(&self, tool: &str, url: &str, raw_out: &str) -> Option<String> {
         if tool == "browser_read" {
-            let labels = hive_protocol::rules::verifiers::extract_sso_buttons_from_elements(raw_out);
+            let labels = hive_rules::verifiers::extract_sso_buttons_from_elements(raw_out);
             let low = raw_out.to_ascii_lowercase();
             let auth_surface = ["password", "email", "sign in", "signin", "log in", "login", "register", "sign up", "signup", "account", "oauth"].iter().any(|k| low.contains(k));
             if !labels.is_empty() && auth_surface {

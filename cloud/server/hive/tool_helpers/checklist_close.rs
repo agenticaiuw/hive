@@ -35,7 +35,7 @@ impl Hive {
             let fu = &item["follow_up"];
             let fq = s(&fu["question"]).trim().to_string();
             if fq.is_empty() { return Err("`follow_up.question` must be non-empty.".into()); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&fq) {
+            if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(&fq) {
                 return Err(format!("Task #{tid} follow_up.question rejected: {err}"));
             }
             let fwhy = s(&fu["why"]).trim().to_string();
@@ -47,7 +47,7 @@ impl Hive {
                 Self::normalize_ask_options(&fu["options"])?
             };
             for o in &fopts {
-                if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&s(&o["label"])) {
+                if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(&s(&o["label"])) {
                     return Err(format!("Task #{tid} follow_up option rejected: {err}"));
                 }
             }
@@ -55,25 +55,25 @@ impl Hive {
         } else { None };
         let (preserve_existing, engaged_or_followup) = self.should_preserve_existing_outcome(agent, tid, row, item, &out, &out_html, &out_diff, &controls_json);
         if preserve_existing {
-            if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&old_out, &old_html, &old_diff, &old_ctrl) {
+            if let Some(err) = hive_rules::verifiers::check_visible_outcome_surface(&old_out, &old_html, &old_diff, &old_ctrl) {
                 return Err(format!("Task #{tid} existing outcome cannot be preserved: {err}"));
             }
         } else {
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
-            if let Some(err) = hive_protocol::rules::verifiers::check_visible_outcome_surface(&out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_rules::verifiers::check_visible_outcome_surface(&out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if parsed_follow_up.is_none() {
-                if let Some(err) = hive_protocol::rules::verifiers::check_buried_decision_prose(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+                if let Some(err) = hive_rules::verifiers::check_buried_decision_prose(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             }
-            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene_for_task_db(&s(&row["title"]), &s(&row["quote"]), &out, parsed_follow_up.is_some() || self.has_registered_followup(agent, tid, &out)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
+            if let Some(err) = hive_rules::verifiers::check_outcome_hygiene_for_task_db(&s(&row["title"]), &s(&row["quote"]), &out, parsed_follow_up.is_some() || self.has_registered_followup(agent, tid, &out)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_rules::verifiers::check_unmet_owner_prereq(&out) {
                 if self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_none() {
                     return Err(format!("Task #{tid} outcome rejected: {err}"));
                 }
             }
             if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = self.check_deferred_work_tracked(agent, tid, &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment_with_policy(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, if !out_diff.trim().is_empty() { &out_diff } else { &controls_json }, self.has_before_after_screenshot_rule(row)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_rules::verifiers::check_task_outcome_alignment_with_policy(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, if !out_diff.trim().is_empty() { &out_diff } else { &controls_json }, self.has_before_after_screenshot_rule(row)) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = self.check_tangible_deliverable_gate(agent, tid, &s(&row["title"]), &s(&row["quote"]), &out, &out_html, &out_diff, &controls_json) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = Self::check_population_coverage_gate(&s(&row["title"]), &s(&row["quote"]), &out, &out_html, &out_diff) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Err(err) = Self::check_audit_recommendation_waiting_gate(&s(&row["title"]), &s(&row["quote"]), &out, parsed_follow_up.is_some()) { return Err(format!("Task #{tid} outcome rejected: {err}")); }

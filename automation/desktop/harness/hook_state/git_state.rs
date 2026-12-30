@@ -98,7 +98,7 @@ pub fn session_base_head(p: &Path, folder: &str, session: &str) -> String {
 }
 
 pub fn advance_base_head_if_clean(p: &Path, folder: &str, session: &str) {
-    if folder.is_empty() || session.trim().is_empty() || !Path::new(folder).is_dir() || !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) || hive_protocol::rules::git_merge_in_progress(folder) { return; }
+    if folder.is_empty() || session.trim().is_empty() || !Path::new(folder).is_dir() || !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) || hive_rules::git_merge_in_progress(folder) { return; }
     let clean = std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok()
         .is_some_and(|st| st.status.success() && String::from_utf8_lossy(&st.stdout).trim().is_empty());
     let Some(head) = clean.then(|| std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output().ok()
@@ -113,11 +113,11 @@ pub fn check_growth(folder: &str, session: &str) -> Result<(), String> {
     let path = default_path();
     let touched = touched_files(&path, session);
     if touched.is_empty() { return Ok(()); }
-    if let Some(reason) = hive_protocol::rules::bloat_report_scoped(folder, &session_base_head(&path, folder, session), &[], &touched) { return Err(reason); }
+    if let Some(reason) = hive_rules::bloat_report_scoped(folder, &session_base_head(&path, folder, session), &[], &touched) { return Err(reason); }
     for (key, base) in read_doc(&path)["sessions"][sid_key(session)].as_object().into_iter().flatten() {
         if let (Some(dir), Some(head)) = (key.strip_prefix("bh:"), base.as_str()) {
             if dir != folder {
-                if let Some(reason) = hive_protocol::rules::bloat_report_scoped(dir, head, &[], &touched) { return Err(reason); }
+                if let Some(reason) = hive_rules::bloat_report_scoped(dir, head, &[], &touched) { return Err(reason); }
             }
         }
     }

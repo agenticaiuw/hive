@@ -40,7 +40,7 @@ pub(super) fn normalize_mcp_end_item(item: &Value, top_status: &str) -> Result<V
     if let Some(opts) = out["options"].as_array() {
         for o in opts {
             let lbl = o.as_str().unwrap_or_else(|| o["label"].as_str().unwrap_or(""));
-            if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(lbl, o["detail"].as_str().unwrap_or("")) {
+            if let Some(err) = hive_rules::copy_verifiers::check_option_detail_concise(lbl, o["detail"].as_str().unwrap_or("")) {
                 return Err(err);
             }
         }
@@ -61,8 +61,8 @@ pub(super) fn normalize_mcp_fields(raw: &Value) -> Result<Vec<Value>, String> {
             let l = o.as_str().map(str::trim).unwrap_or_else(|| o["label"].as_str().unwrap_or("").trim());
             if l.is_empty() { continue; }
             let d = o["detail"].as_str().unwrap_or("").trim();
-            if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(l, d) { return Err(err); }
-            opts.push(json!({"label": hive_protocol::short(l, 180), "detail": hive_protocol::short(d, hive_protocol::rules::copy_verifiers::MAX_OPTION_DETAIL_CHARS), "recommended": o["recommended"] == true}));
+            if let Some(err) = hive_rules::copy_verifiers::check_option_detail_concise(l, d) { return Err(err); }
+            opts.push(json!({"label": hive_protocol::short(l, 180), "detail": hive_protocol::short(d, hive_rules::copy_verifiers::MAX_OPTION_DETAIL_CHARS), "recommended": o["recommended"] == true}));
         }
         let kind = match f["kind"].as_str().or(f["type"].as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str() {
             "choice" | "select" | "radio" => "choice",

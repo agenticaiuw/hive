@@ -1,6 +1,6 @@
 //! Fast deterministic PostToolUse file checks (<50ms) and structural scoped commit gate.
 use super::{canonical_folder, hook_state};
-use hive_protocol::rules::{is_source_file, is_test_source_file, read_text_file};
+use hive_rules::{is_source_file, is_test_source_file, read_text_file};
 use serde_json::Value;
 use std::path::Path;
 
@@ -41,7 +41,7 @@ pub(super) fn check_edited_files(folder: &str, files: &[String]) -> Vec<String> 
         seen.push(abs.clone());
         let rel = if !root.is_empty() { abs.strip_prefix(&root).map(|s| s.trim_start_matches('/')).unwrap_or(&abs) } else { abs.as_str() };
         let Some(txt) = read_text_file(Path::new(&abs)) else { continue };
-        for v in hive_protocol::rules::secret_guard::check_text_for_secrets(rel, &txt) { out.push(format!("Post-edit check ({}:{}): {}", v.file, v.line, v.message)); }
+        for v in hive_rules::secret_guard::check_text_for_secrets(rel, &txt) { out.push(format!("Post-edit check ({}:{}): {}", v.file, v.line, v.message)); }
         let (ext, test_f) = (Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase(), is_test_rel(rel));
         if is_source_file(rel) && txt.lines().count() > 1500 { out.push(format!("Post-edit check ({rel}): exceeds 1500 LOC budget ({} lines) — split into a focused module.", txt.lines().count())); }
         let mut ul_ln = 0;

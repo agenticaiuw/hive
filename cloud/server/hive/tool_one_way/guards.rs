@@ -42,9 +42,9 @@ impl Hive {
                 .map(|k| s(&a[*k]))
                 .find(|v| !v.is_empty())
                 .unwrap_or_default();
-            hive_protocol::rules::check_mac_background_window_cmd(&cmd)
+            hive_rules::check_mac_background_window_cmd(&cmd)
         } else {
-            hive_protocol::rules::check_mac_apple_foreground(a)
+            hive_rules::check_mac_apple_foreground(a)
         }
     }
 

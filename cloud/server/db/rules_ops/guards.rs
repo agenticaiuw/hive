@@ -104,7 +104,7 @@ fn collect_owner_prompt_corpus(db: &Db, task_id: i64, replaces: i64, include_glo
 
 pub(super) fn verify_rule_provenance(
     db: &Db,
-    prov: &hive_protocol::rules::NormalizedProvenance,
+    prov: &hive_rules::NormalizedProvenance,
     task_id: i64,
     replaces: i64,
 ) -> Result<(), String> {
@@ -114,9 +114,9 @@ pub(super) fn verify_rule_provenance(
     let local = collect_owner_prompt_corpus(db, task_id, replaces, false);
     let matches_corpus = |corpus: &[String]| {
         if prov.source_kind == "external_reference" {
-            hive_protocol::rules::external_reference_grounded_in_corpus(&prov.source_url, &prov.source_quote, corpus)
+            hive_rules::external_reference_grounded_in_corpus(&prov.source_url, &prov.source_quote, corpus)
         } else {
-            hive_protocol::rules::quote_grounded_in_corpus(&prov.source_quote, corpus)
+            hive_rules::quote_grounded_in_corpus(&prov.source_quote, corpus)
         }
     };
     if !local.is_empty() && matches_corpus(&local) {
@@ -138,7 +138,7 @@ pub(super) fn verify_rule_provenance(
 
 fn rule_polarity(text: &str) -> (bool, bool) {
     let low = format!(" {} ", text.to_ascii_lowercase());
-    let neg = hive_protocol::rules::infer_enforcement_mode(text, "") == "negative_guardrail"
+    let neg = hive_rules::infer_enforcement_mode(text, "") == "negative_guardrail"
         || ["never ", "do not ", "don't ", "ban ", "forbid", "prohibit", "stop ", "avoid ", "no "]
             .iter()
             .any(|p| low.contains(p));
@@ -160,7 +160,7 @@ pub(super) fn check_rule_reversal_conflict(
         "select id, text, coalesce(quote,'') as quote, coalesce(failure_mode,'') as failure_mode, coalesce(rationale,'') as rationale, active, coalesce(archived_at,0) as archived_at, coalesce(superseded_by,0) as superseded_by from rules where lower(scope)=lower(?) and (active=1 or coalesce(archived_at,0)>=?) order by id desc",
         args!(scope, cutoff),
     );
-    let new_toks = hive_protocol::rules::content_words(text);
+    let new_toks = hive_rules::content_words(text);
     let (new_neg, new_pos) = rule_polarity(text);
     let mut active_conflict: Option<i64> = None;
     for r in rows {
@@ -170,12 +170,12 @@ pub(super) fn check_rule_reversal_conflict(
         if is_act && replaces == 0 && is_duplicate_rule(&otext, text) {
             continue;
         }
-        let old_toks = hive_protocol::rules::content_words(&otext);
+        let old_toks = hive_rules::content_words(&otext);
         let inter = new_toks
             .iter()
             .filter(|w| {
                 old_toks.iter().any(|ow| {
-                    hive_protocol::rules::word_stem_eq(ow, w)
+                    hive_rules::word_stem_eq(ow, w)
                         || (ow.len().min(w.len()) >= 6 && ow.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count() >= 5)
                 })
             })
@@ -186,7 +186,7 @@ pub(super) fn check_rule_reversal_conflict(
         } else {
             0.46f32
         };
-        let topic_hit = hive_protocol::rules::prose_tokens_overlap(&new_toks, &old_toks)
+        let topic_hit = hive_rules::prose_tokens_overlap(&new_toks, &old_toks)
             || (min_l >= 3 && inter >= 3 && (inter as f64 / min_l as f64) >= 0.5)
             || crate::db::embeddings::text_similarity(db, text, &otext) >= sem_thresh;
         if !topic_hit && replaces != oid {

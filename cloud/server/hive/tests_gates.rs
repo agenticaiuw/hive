@@ -1285,7 +1285,7 @@ fn rule_rationale_jit_injection_writes_rationale_and_lead_subagent_split() {
     assert_eq!((rrow["rationale"].as_str(), rrow["origin_task_id"].as_i64(), rrow["failure_mode"].as_str(), rrow["tradeoff"].as_str()), (Some("Prompt budget"), Some(tid), Some("CRLF cap overflow"), Some("Compact wording")));
     let gr = s(&hive.tool_inner("get_rules", &json!({"folder": "/Users/you/hive"}), aid, tid).unwrap());
     assert!(gr.contains("(why: CRLF cap overflow)"), "get_rules must surface why: {gr}");
-    let baseline = hive_protocol::rules::compile_taste_manifesto(&[json!({"id": 1, "scope": "", "text": "Keep prompt short", "failure_mode": "CRLF cap overflow"})], "session_start", "/Users/you/hive", "", 1600);
+    let baseline = hive_rules::compile_taste_manifesto(&[json!({"id": 1, "scope": "", "text": "Keep prompt short", "failure_mode": "CRLF cap overflow"})], "session_start", "/Users/you/hive", "", 1600);
     assert!(!baseline.text.contains("(why:"), "baseline manifesto must stay bloat-free");
 
     // add_tasks with writes surfaces file_rationale once per session; start_tasks does not re-emit already-seen path.
@@ -1366,8 +1366,8 @@ fn browser_open_url_dedup_and_scoped_verifier_isolate_shared_checkouts() {
     // Sibling modifies sensitive auth.rs while this subagent only edits readme.txt.
     std::fs::write(repo.join("auth.rs"), "pub fn a() { /* changed */ }\n").unwrap();
     std::fs::write(repo.join("readme.txt"), "hello world\n").unwrap();
-    let (unscoped_rev, _, _) = hive_protocol::rules::diff_needs_review_from(&repo.to_string_lossy(), "HEAD");
-    let (scoped_rev, _, scoped_files) = hive_protocol::rules::diff_needs_review_scoped(&repo.to_string_lossy(), "HEAD", &["readme.txt".into()]);
+    let (unscoped_rev, _, _) = hive_rules::diff_needs_review_from(&repo.to_string_lossy(), "HEAD");
+    let (scoped_rev, _, scoped_files) = hive_rules::diff_needs_review_scoped(&repo.to_string_lossy(), "HEAD", &["readme.txt".into()]);
     assert!(unscoped_rev && !scoped_rev && scoped_files == vec!["readme.txt".to_string()]);
     let _ = std::fs::remove_dir_all(&state);
 }

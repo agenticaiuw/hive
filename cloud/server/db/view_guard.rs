@@ -73,7 +73,7 @@ pub fn is_clarify_only_view(html: &str) -> bool {
     !(m.editable_textareas > 0 || low.contains("<iframe") || low.contains("<audio") || low.contains("<video") || low.contains("<canvas"))
 }
 
-use hive_protocol::rules::verifiers::{check_html_surface_with_policy, HtmlSurfacePolicy};
+use hive_rules::verifiers::{check_html_surface_with_policy, HtmlSurfacePolicy};
 use serde_json::Value;
 
 pub fn validate_outcome_html(html: &str) -> Result<(), String> {

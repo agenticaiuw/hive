@@ -218,7 +218,7 @@
       "summary": "Enforce tangible, owner-viewable deliverables above <details> in core server completion gates and regression tests.",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "cloud/rules/**/*.rs|cloud/server/hive/**/*.rs|rules.json|.hive/verify-rules.mjs"
+        "diff_glob": "contracts/rules/**/*.rs|cloud/server/hive/**/*.rs|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",
@@ -232,7 +232,7 @@
       "summary": "Enforce orphan/idle subagent escalation, outcome preservation on halt, non-stub outcomes, and canonical rule scopes.",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "cloud/rules/**/*.rs|cloud/server/**/*.rs|rules.json|.hive/verify-rules.mjs"
+        "diff_glob": "contracts/rules/**/*.rs|cloud/server/**/*.rs|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",
@@ -386,7 +386,7 @@
       "summary": "Never hardcode English word/phrase lists or rigid numbered taxonomy identifiers in verifiers, classifiers, or gates.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "cloud/rules/**|cloud/server/hive/**|automation/desktop/harness/**"
+        "diff_glob": "contracts/rules/**|cloud/server/hive/**|automation/desktop/harness/**"
       },
       "check": {
         "kind": "ast_structure"

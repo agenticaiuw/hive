@@ -124,8 +124,8 @@ impl Hive {
         let (ok, mut text, images) = match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }) {
             Ok(v) => {
                 self.record_evidence_for_epoch(agent, call_epoch, is_remote_put, &ev_cmd, None);
-                if is_remote_shell && hive_protocol::rules::is_remote_shell_mutating(&ev_cmd) {
-                    if let Some(rfolder) = hive_protocol::rules::extract_remote_repo_folder(&ev_cmd, &self.task_folder(task)) {
+                if is_remote_shell && hive_rules::is_remote_shell_mutating(&ev_cmd) {
+                    if let Some(rfolder) = hive_rules::extract_remote_repo_folder(&ev_cmd, &self.task_folder(task)) {
                         self.record_evidence_for_epoch(agent, call_epoch, false, &format!("git -C \"{rfolder}\" apply"), None);
                         if agent > 0 && self.runner_epoch(agent) == call_epoch { self.with_evidence_mut(agent, |ev| { ev.edited_files.insert(rfolder); }); }
                     }

@@ -28,7 +28,7 @@ impl Hive {
                 if is_git_mutating_command(cmd) {
                     ev.ever_edited = true;
                 }
-                if hive_protocol::rules::is_verify_command(cmd) {
+                if hive_rules::is_verify_command(cmd) {
                     ev.last_failed = None;
                     ev.edited = false;
                 } else if !cmd.is_empty()
@@ -84,7 +84,7 @@ impl Hive {
             vec![]
         } else {
             self.with_evidence_mut(agent, |ev| {
-                hive_protocol::rules::match_native_jit_rules(
+                hive_rules::match_native_jit_rules(
                     &scoped,
                     &paths,
                     if edited { "edit_file" } else { "run_command" },
@@ -98,7 +98,7 @@ impl Hive {
         if !ids.is_empty() {
             ops::record_rule_exposures(self, &ids);
             ops::record_telemetry_event(self, tid, agent, "before_edit", "shown", &ids, &[], &short(cmd_or_paths.trim(), 120));
-            self.log(agent, tid, 0, "jit", &hits.iter().map(|r| hive_protocol::rules::format_rule_with_why(r)).collect::<Vec<_>>().join("\n"));
+            self.log(agent, tid, 0, "jit", &hits.iter().map(|r| hive_rules::format_rule_with_why(r)).collect::<Vec<_>>().join("\n"));
         }
         ids
     }

@@ -403,9 +403,9 @@ export function checkSubagentParityInvariants(root = ROOT) {
 
 export function checkTangibleOutcomeInvariants(root = ROOT) {
   const errs = [];
-  const ov = readRustModule(root, 'cloud/rules/outcome_verifiers');
+  const ov = readRustModule(root, 'contracts/rules/outcome_verifiers');
   if (!/pub fn check_visible_outcome_surface/.test(ov) || !/pub fn check_tangible_outcome_structure/.test(ov)) {
-    errs.push('[hive.tangible-outcomes] cloud/rules/outcome_verifiers: missing check_visible_outcome_surface or check_tangible_outcome_structure');
+    errs.push('[hive.tangible-outcomes] contracts/rules/outcome_verifiers: missing check_visible_outcome_surface or check_tangible_outcome_structure');
   }
   const og = readRustModule(root, 'cloud/server/hive/outcome_gate');
   if (!/fn check_tangible_deliverable_gate/.test(og) || !/verify_outcome_deliverable_semantically/.test(og)) {
@@ -419,10 +419,10 @@ export function checkTangibleOutcomeInvariants(root = ROOT) {
   if (!/check_visible_outcome_surface/.test(gates) || !/check_tangible_deliverable_gate/.test(gates)) {
     errs.push('[hive.tangible-outcomes] cloud/server/hive/gates: check_completion_gates must enforce visible surface and tangible deliverable gates');
   }
-  const rtests = readRustModule(root, 'cloud/rules/tests');
+  const rtests = readRustModule(root, 'contracts/rules/tests');
   const gtests = readRustModule(root, ['cloud/server/hive/tests_gates', 'cloud/server/hive/gates']);
   if (!/tangible_viewable_outcomes/.test(rtests) || !/tangible_deliverable_gate/.test(gtests)) {
-    errs.push('[hive.tangible-outcomes] missing regression tests in cloud/rules/tests or cloud/server/hive/tests_gates');
+    errs.push('[hive.tangible-outcomes] missing regression tests in contracts/rules/tests or cloud/server/hive/tests_gates');
   }
   return errs;
 }
@@ -434,11 +434,11 @@ export function checkSayItOnceInvariants(root = ROOT) {
   if (!/escalate_stranded_idle_subagent/.test(sched)) errs.push('[hive.say-it-once] scheduler: stranded idle subagent nudge cap must call escalate_stranded_idle_subagent');
   const life = readRustModule(root, 'cloud/server/hive/scheduler_lifecycle');
   if (!/fn halt_task_locked[\s\S]{0,2000}preserve_subagent_outcome_before_drop/.test(life)) errs.push('[hive.say-it-once] scheduler_lifecycle: halt_task_locked must preserve finished/substantive subagent outcomes before dropping');
-  const ver = readRustModule(root, 'cloud/rules/verifiers');
+  const ver = readRustModule(root, 'contracts/rules/verifiers');
   if (!/pub fn is_hollow_meta_stub/.test(ver) || !/pub fn check_research_outcome_actionability/.test(ver)) errs.push('[hive.say-it-once] verifiers: missing meta-stub or research dead-end verifier');
   const gates = readRustModule(root, 'cloud/server/hive/gates');
   if (!/check_outcome_hygiene_for_task_db[\s\S]{0,160}has_registered_followup/.test(gates)) errs.push('[hive.say-it-once] gates: completion gate missing DB-aware research follow-up check');
-  const compProd = readRustModule(root, 'cloud/rules/compiler', { prodOnly: true });
+  const compProd = readRustModule(root, 'contracts/rules/compiler', { prodOnly: true });
   if (/exps\s*>=\s*15\.0\s*&&\s*acks\s*<=\s*0\.0/.test(compProd)) errs.push('[hive.say-it-once] compiler: exposure-starvation pruning of standing rules must be removed');
   const rOps = readRustModule(root, 'cloud/server/db/rules_ops');
   if (!/canonicalize_scratch_folder/.test(rOps)) errs.push('[hive.say-it-once] rules_ops: missing ephemeral scratch scope canonicalization/rejection');
@@ -566,7 +566,7 @@ export function checkCoreGates(readOrRoot = ROOT) {
     errs.push('[hive.core-gates] automation/desktop/harness/mod.rs: personal is_worktree_cmd must not be hardcoded unconditionally; rely on compiled user cmd_guard rules');
   }
   const viewGuardProd = prodOnly('cloud/server/db/view_guard.rs');
-  const verifiersProd = prodOnly('cloud/rules/verifiers.rs');
+  const verifiersProd = prodOnly('contracts/rules/verifiers.rs');
   const htmlSurfaceBody = verifiersProd.match(/pub fn check_html_surface\b[\s\S]{0,4500}/)?.[0] || '';
   const unconditionalHtmlTaste = /\bcheck_html_surface\s*\(\s*[^,)]+\s*\)/.test(viewGuardProd)
     && /obsidian dark-mode only|prefers-color-scheme:\s*light|ban_yellow|hex_is_banned_yellow|hive\.no-native-dropdowns|hive\.no-middle-dot-ui/i.test(htmlSurfaceBody);
@@ -577,9 +577,9 @@ export function checkCoreGates(readOrRoot = ROOT) {
   if (/#eab354|#facc15|middle_dot_in_literal|avoid middle-dot|safeJSONData|JSONSerialization\.data\(withJSONObject:/i.test(postEditProd)) {
     errs.push('[hive.core-gates] automation/desktop/harness/post_edit.rs: personal taste or repo-specific checks (yellow hex, middle-dot, safeJSONData) must not be hardcoded in universal post-edit hooks');
   }
-  const guardsProd = prodOnly('cloud/rules/guards.rs');
+  const guardsProd = prodOnly('contracts/rules/guards.rs');
   if (/anthropic_api_key=|openai_api_key=|paid LLM API key|direct paid LLM HTTP API call/i.test(guardsProd)) {
-    errs.push('[hive.core-gates] cloud/rules/guards.rs: paid LLM API key ban must not be hardcoded in core guards; enforce via user cmd_guard rules instead');
+    errs.push('[hive.core-gates] contracts/rules/guards.rs: paid LLM API key ban must not be hardcoded in core guards; enforce via user cmd_guard rules instead');
   }
   const vitalsProd = prodOnly('cloud/server/vitals.rs');
   if (/tz_offset_mins[\s\S]{0,80}-360\b|unwrap_or\(\s*-360\s*\)/.test(vitalsProd)) {
@@ -667,14 +667,14 @@ export function checkUpgradePurity(readOrRoot = ROOT) {
       errs.push(`[hive.upgrade-purity] ${rel}: personal no_n_layer_prose/check_n_layer_framing gate must be removed from core server`);
     }
   }
-  if (/pub fn check_no_n_layer_prose\b/.test(prod('cloud/rules/copy_verifiers.rs'))) {
-    errs.push('[hive.upgrade-purity] cloud/rules/copy_verifiers.rs: personal check_no_n_layer_prose must be removed from core rules');
+  if (/pub fn check_no_n_layer_prose\b/.test(prod('contracts/rules/copy_verifiers.rs'))) {
+    errs.push('[hive.upgrade-purity] contracts/rules/copy_verifiers.rs: personal check_no_n_layer_prose must be removed from core rules');
   }
-  if (/\b(?:no_n_layer_prose|no_yellow_accent|no_middle_dot|ban_yellow_hex|is_worktree_cmd)\b/.test(prod('cloud/rules/compiler.rs'))) {
-    errs.push('[hive.upgrade-purity] cloud/rules/compiler.rs: bespoke personal verifier kinds must be removed from core rule compiler');
+  if (/\b(?:no_n_layer_prose|no_yellow_accent|no_middle_dot|ban_yellow_hex|is_worktree_cmd)\b/.test(prod('contracts/rules/compiler.rs'))) {
+    errs.push('[hive.upgrade-purity] contracts/rules/compiler.rs: bespoke personal verifier kinds must be removed from core rule compiler');
   }
-  if (/pub fn (?:is_worktree_cmd|hex_is_banned_yellow|check_n_layer_framing)\b/.test(prod('cloud/rules/verifiers.rs'))) {
-    errs.push('[hive.upgrade-purity] cloud/rules/verifiers.rs: personal worktree/yellow/n-layer primitives must be removed from core verifiers');
+  if (/pub fn (?:is_worktree_cmd|hex_is_banned_yellow|check_n_layer_framing)\b/.test(prod('contracts/rules/verifiers.rs'))) {
+    errs.push('[hive.upgrade-purity] contracts/rules/verifiers.rs: personal worktree/yellow/n-layer primitives must be removed from core verifiers');
   }
   return errs;
 }

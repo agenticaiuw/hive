@@ -149,7 +149,7 @@ pub(super) fn collect_pending_items(
         }
     }
     for (slug, dir) in repo_dirs {
-        for d in hive_protocol::rules::rationale::load_decisions_jsonl(dir) {
+        for d in hive_rules::rationale::load_decisions_jsonl(dir) {
             let did = s(&d["id"]);
             if did.trim().is_empty() { continue; }
             let files = d["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");

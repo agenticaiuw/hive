@@ -7,7 +7,7 @@ impl Hive {
     /// Reject broken/fabricated `/api/files/...` links or un-uploaded local markdown images in a task outcome before closing Done.
     pub(crate) fn check_outcome_file_refs(&self, outcome: &str) -> Result<(), String> {
         if !(outcome.contains("/api/files/") || outcome.contains("api/files/") || outcome.contains("![")) { return Ok(()); }
-        let stripped = hive_protocol::rules::verifiers::strip_markdown_code(outcome);
+        let stripped = hive_rules::verifiers::strip_markdown_code(outcome);
         let check_api_ref = |raw_url: &str, api_tail: &str| -> Result<(), String> {
             let clean = api_tail.split(['?', '#']).next().unwrap_or(api_tail).trim();
             let mut dec = Vec::with_capacity(clean.len());
@@ -69,7 +69,7 @@ impl Hive {
         if !(outcome.contains("/api/files/") || outcome.contains("api/files/")) { return Ok(()); }
         let is_img_ext = |name: &str| name.rsplit('.').next().is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"));
         let extract_refs = |txt: &str, check_kind: bool| -> Vec<(String, String, String, String)> {
-            let st = hive_protocol::rules::verifiers::strip_markdown_code(txt);
+            let st = hive_rules::verifiers::strip_markdown_code(txt);
             let (b, mut refs, mut pos) = (st.as_bytes(), Vec::new(), 0usize);
             let mut push_url = |alt: String, raw: String, is_img: bool| {
                 let u = raw.trim().strip_prefix('<').and_then(|x| x.strip_suffix('>')).unwrap_or(raw.trim()).trim().to_string();
@@ -127,7 +127,7 @@ impl Hive {
                 from += rel + "api/files/".len();
             }
         }
-        let ba_text = format!("{title}\n{}", hive_protocol::rules::verifiers::strip_markdown_code(outcome)).to_ascii_lowercase();
+        let ba_text = format!("{title}\n{}", hive_rules::verifiers::strip_markdown_code(outcome)).to_ascii_lowercase();
         let has_ba = { let (mut wb, mut wa) = (false, false); for w in ba_text.split(|c: char| !c.is_ascii_alphanumeric()) { if w == "before" { wb = true; } else if w == "after" { wa = true; } } wb && wa };
         for (idx, (key, alt, raw, fname)) in cur_refs.iter().enumerate() {
             if !used_keys.contains(key) || owner_keys.contains(key) { continue; }

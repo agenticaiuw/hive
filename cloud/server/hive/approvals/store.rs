@@ -49,7 +49,7 @@ fn hydrate_approval_row(mut r: Value, include_direct_exec: bool) -> Value {
         r["direct_exec_silent"] = json!(direct && exec.as_ref().is_some_and(|e| e["silent"] == true));
     }
     if s(&r["status"]) == "pending" {
-        let (ns, nd) = hive_protocol::rules::normalize_outbound_approval(&s(&r["tool"]), &s(&r["action"]), &s(&r["summary"]), &s(&r["detail"]), &s(&r["target_url"]));
+        let (ns, nd) = hive_rules::normalize_outbound_approval(&s(&r["tool"]), &s(&r["action"]), &s(&r["summary"]), &s(&r["detail"]), &s(&r["target_url"]));
         r["summary"] = json!(ns);
         r["detail"] = json!(nd);
     }
@@ -155,7 +155,7 @@ pub fn create_approval_full(hive: &Hive, ids: (i64, i64), what: (&str, &str), in
 #[allow(clippy::too_many_arguments)]
 pub fn create_approval_with_context(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str, exec_json: &str, ctx: (&str, &str, &str)) -> Value {
     let ((task_id, agent_id), (tool, action), (raw_summary, raw_detail, payload_hash), (target_app, target_url)) = (ids, what, info, target);
-    let (norm_summary, norm_detail) = hive_protocol::rules::normalize_outbound_approval(tool, action, raw_summary, raw_detail, target_url);
+    let (norm_summary, norm_detail) = hive_rules::normalize_outbound_approval(tool, action, raw_summary, raw_detail, target_url);
     let ((summary, detail), (project, folder, purpose), html, exec_s) = ((norm_summary.as_str(), norm_detail.as_str()), resolve_approval_context(hive, task_id, agent_id, ctx.0, ctx.1, ctx.2), short(preview_html.trim(), 48_000), exec_json.trim());
     if let Some(mut ex) = hive.db.get("select * from approvals where status='pending' and task_id=? and tool=? and payload_hash=? order by at desc limit 1", args!(task_id, tool, payload_hash)) {
         let mut dirty = false;

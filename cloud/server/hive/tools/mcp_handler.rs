@@ -90,7 +90,7 @@ impl Hive {
                 if let Some(arr) = norm["options"].as_array() {
                     for o in arr {
                         let lbl = o.as_str().unwrap_or_else(|| o["label"].as_str().unwrap_or(""));
-                        if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(lbl, &s(&o["detail"])) {
+                        if let Some(err) = hive_rules::copy_verifiers::check_option_detail_concise(lbl, &s(&o["detail"])) {
                             return (false, err, vec![]);
                         }
                     }

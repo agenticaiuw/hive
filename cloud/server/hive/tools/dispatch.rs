@@ -21,7 +21,7 @@ impl Hive {
                 if ops::has_pending_approval(self, agent, target_tid) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
-                if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&q) { return Err(format!("`ask_owner.question` rejected: {err}")); }
+                if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(&q) { return Err(format!("`ask_owner.question` rejected: {err}")); }
                 if self.is_subagent_task(agent, target_tid) {
                     let payload = json!({"done": false, "task": target_tid, "handled_by_ask_owner": true, "needs_kind": "parent", "reply": q, "why": grounded, "need": q, "human_required": false});
                     self.last.lock().unwrap().insert(agent, payload.to_string());
@@ -37,7 +37,7 @@ impl Hive {
                     vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
                 } else { Self::normalize_ask_options(&a["options"])? };
                 for o in &opts {
-                    if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&s(&o["label"])) { return Err(format!("`ask_owner` option label rejected: {err}")); }
+                    if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(&s(&o["label"])) { return Err(format!("`ask_owner` option label rejected: {err}")); }
                 }
                 Self::validate_waiting_for_owner_not_parked(&grounded, &q, &opts, &fields)?;
                 self.with_evidence_mut(agent, |ev| {
@@ -121,9 +121,9 @@ impl Hive {
                             let cwd = self.cwd(&trow);
                             if cwd.join(".git").exists() {
                                 let scope: Vec<String> = ev.edited_files.iter().map(|p| std::path::Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())).collect();
-                                let bloat = if !scope.is_empty() { hive_protocol::rules::bloat_report_scoped(&cwd.to_string_lossy(), &base_ref, &[], &scope) }
+                                let bloat = if !scope.is_empty() { hive_rules::bloat_report_scoped(&cwd.to_string_lossy(), &base_ref, &[], &scope) }
                                     else if self.is_subagent_task(agent, task) { None }
-                                    else { hive_protocol::rules::bloat_report_from(&cwd.to_string_lossy(), &base_ref, &[]) };
+                                    else { hive_rules::bloat_report_from(&cwd.to_string_lossy(), &base_ref, &[]) };
                                 if let Some(bloat) = bloat { msg.push_str(&format!("\n[Milestone diff-growth notice (0 tokens): {}]", short(&bloat, 260))); }
                             }
                         }

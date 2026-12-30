@@ -200,8 +200,8 @@ fn run_add_tasks(ctx: &ToolCtx<'_>) -> ToolResult {
             let (qctx, seen_p, mut out_ids) = (format!("{title} {quote}"), if cfg!(test) { hook_state::default_path().with_extension("seen") } else { hive_protocol::conf_path("hook-seen") }, Vec::new());
             let mut seen = super::super::hook::SeenCache::load(Some(&seen_p));
             let mut push_r = |r: &Value| { let id = r["id"].as_i64().unwrap_or(0); if id > 0 && !out_ids.contains(&id) && (sess_id.is_empty() || !seen.mark_once(&format!("toolrule:{sess_id}:{id}"))) { out_ids.push(id); msg.push_str(&format!("\n- R{id} {}", r["text"].as_str().unwrap_or(""))); } };
-            for r in hive_protocol::rules::workspace_pins(rows, &folder, "task_start", &qctx) { push_r(r); }
-            for id in hive_protocol::rules::select_context_rules(rows, "on_prompt", &folder, &qctx, false, 700).1 { if let Some(r) = rows.iter().find(|x| x["id"].as_i64() == Some(id)) { push_r(r); } }
+            for r in hive_rules::workspace_pins(rows, &folder, "task_start", &qctx) { push_r(r); }
+            for id in hive_rules::select_context_rules(rows, "on_prompt", &folder, &qctx, false, 700).1 { if let Some(r) = rows.iter().find(|x| x["id"].as_i64() == Some(id)) { push_r(r); } }
             if !out_ids.is_empty() { super::super::hook::send_telemetry(hive, &out_ids, "task_start", &sess_id, &folder, true); }
         } else { msg.push_str(" Rules unavailable. Call get_rules before editing."); }
     }

@@ -66,7 +66,7 @@ impl Hive {
     pub(crate) fn validate_field_option_details(fields: &[Value]) -> Result<(), String> {
         for f in fields {
             for o in f["options"].as_array().into_iter().flatten() {
-                if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(&s(&o["label"]), &s(&o["detail"])) {
+                if let Some(err) = hive_rules::copy_verifiers::check_option_detail_concise(&s(&o["label"]), &s(&o["detail"])) {
                     return Err(err);
                 }
             }

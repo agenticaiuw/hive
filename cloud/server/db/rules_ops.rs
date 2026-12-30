@@ -70,7 +70,7 @@ pub fn add_rule_in_folder_with_rationale(
     let (mut eff_scope, mut note) = resolve_rule_scope(scope, folder, quote, owner_confirmed_global);
     if eff_scope.is_empty() && scope.trim().is_empty() && !owner_confirmed_global && !quote_requests_global(quote) {
         if let Some(canon) = repo.map(|p| hive_protocol::canonical_folder(&p.to_string_lossy())).filter(|s| !s.is_empty()) {
-            eff_scope = hive_protocol::rules::canonical_project_scope_from_folder(&canon, &crate::db::project_paths(db))
+            eff_scope = hive_rules::canonical_project_scope_from_folder(&canon, &crate::db::project_paths(db))
                 .unwrap_or_else(|| format!("folder:{canon}"));
             note = Some(format!("Scoped to {eff_scope} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects."));
         }
@@ -93,19 +93,19 @@ pub fn add_rule_replacing_with_rationale(
     meta: RuleRationale<'_>,
 ) -> Result<i64, String> {
     let text = text.trim();
-    let prov = hive_protocol::rules::normalize_provenance(meta.source_kind, meta.source_url, quote, meta.source_quote, !meta.enforce_provenance)?;
+    let prov = hive_rules::normalize_provenance(meta.source_kind, meta.source_url, quote, meta.source_quote, !meta.enforce_provenance)?;
     let quote = prov.source_quote.as_str();
     if text.is_empty() {
         return Err("give the rule and the owner's exact words".into());
     }
-    let namespace = hive_protocol::rules::normalize_namespace(meta.namespace)?;
+    let namespace = hive_rules::normalize_namespace(meta.namespace)?;
     let scope = validate_scope(db, repo, scope)?;
     if meta.enforce_provenance {
         verify_rule_provenance(db, &prov, meta.origin_task_id, replaces)?;
     }
     let active_conflict = check_rule_reversal_conflict(db, &scope, text, replaces, meta.synthesis_note)?;
-    let mode = hive_protocol::rules::infer_enforcement_mode(text, "");
-    let (mut v_kind, mut v_cfg) = hive_protocol::rules::verifiers::compile_verifier_for_rule(text)
+    let mode = hive_rules::infer_enforcement_mode(text, "");
+    let (mut v_kind, mut v_cfg) = hive_rules::verifiers::compile_verifier_for_rule(text)
         .map(|(k, c)| (k.to_string(), c.to_string()))
         .unwrap_or_default();
     let eff_rat = {

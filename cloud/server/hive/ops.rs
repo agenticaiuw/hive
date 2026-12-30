@@ -29,7 +29,7 @@ pub(crate) use crate::db::ops::upstream_feedback_repo;
 pub use crate::db::rules_ops::{
     hydrate_rule, is_duplicate_rule, resolve_rule_scope, rule_is_noisy, RuleRationale,
 };
-pub use hive_protocol::rules::format_rules_organized;
+pub use hive_rules::format_rules_organized;
 
 pub use apps::{
     export_addon, import_addon, list_apps, publish_sanitized_workspace, save_app, update_app_meta,

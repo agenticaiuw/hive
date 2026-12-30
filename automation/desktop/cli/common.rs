@@ -129,7 +129,7 @@ pub fn run(tool: &str, a: &Value) -> Result<Value, String> {
                 );
             }
             #[cfg(target_os = "macos")]
-            if let Some(why) = hive_protocol::rules::check_mac_background_window_cmd_local(st("command")) {
+            if let Some(why) = hive_rules::check_mac_background_window_cmd_local(st("command")) {
                 return Err(why);
             }
             if os::blocks_automation_popup(st("command")) {

@@ -80,7 +80,7 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
       { file: 'cloud/server/api/tests_extra.rs', line: 952, text: `assert!(ok, "${p730}: omit lead replies");` },
       { file: 'automation/desktop/mac/TaskOutcomes.swift', line: 12, text: `// honor ${p1042}` },
       { file: 'scripts/harness-evals.py', line: 44, text: `# ${p113} scope filter` },
-      { file: 'cloud/rules/guards.rs', line: 623, text: `// ${hiveTag}` },
+      { file: 'contracts/rules/guards.rs', line: 623, text: `// ${hiveTag}` },
       { file: 'cloud/server/hive/scheduler_dispatch.rs', line: 1067, text: `// ${immTag}` },
       { file: 'automation/desktop/windows/HiveIDE.cs', line: 14, text: `// fix ${rawTask}` },
     ],
@@ -89,7 +89,7 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
 
   const ok = checkNoHardcodedPersonalRuleIds({
     added: [
-      { file: 'cloud/rules/copy_verifiers.rs', line: 208, text: 'assert!(check("Enforced R123 and [R12] and R99 and #1234 and DeepSeek R1 and Cloudflare R2").is_some());' },
+      { file: 'contracts/rules/copy_verifiers.rs', line: 208, text: 'assert!(check("Enforced R123 and [R12] and R99 and #1234 and DeepSeek R1 and Cloudflare R2").is_some());' },
       { file: 'product-design/web/app.css', line: 20, text: 'color: #2020;' },
       { file: '.hive/decisions.jsonl', line: 10, text: `{"note":"${p730} audit entry"}` },
       { file: 'cloud/server/api/tests_extra.rs', line: 952, text: 'assert!(ok, "Prompt Timeline must omit Lead prose replies");' },
@@ -104,9 +104,9 @@ test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_e
     'cloud/server/hive/tools.rs': 'fn run_shell() {}',
     'automation/desktop/harness/mod.rs': 'fn hook() {}',
     'cloud/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
-    'cloud/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { vec![] }',
+    'contracts/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { vec![] }',
     'automation/desktop/harness/post_edit.rs': 'fn check_edited_files() { raw_users_leak(line); }',
-    'cloud/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { None }',
+    'contracts/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { None }',
     'cloud/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(0);',
   };
   assert.deepEqual(checkCoreGates(rel => cleanFiles[rel] || ''), []);
@@ -114,9 +114,9 @@ test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_e
   const dirtyFiles = {
     ...cleanFiles,
     'cloud/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str) { check_html_surface(html); }',
-    'cloud/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { /* Hive is obsidian dark-mode only */ hex_is_banned_yellow("#facc15"); vec![] }',
+    'contracts/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { /* Hive is obsidian dark-mode only */ hex_is_banned_yellow("#facc15"); vec![] }',
     'automation/desktop/harness/post_edit.rs': 'fn check_edited_files() { if low.contains("#eab354") {} middle_dot_in_literal(line); }',
-    'cloud/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { if cmd.contains("anthropic_api_key=") { return Some("paid LLM API key"); } None }',
+    'contracts/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { if cmd.contains("anthropic_api_key=") { return Some("paid LLM API key"); } None }',
     'cloud/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(-360);',
   };
   const errs = checkCoreGates(rel => dirtyFiles[rel] || '');
@@ -131,18 +131,18 @@ test('checkUpgradePurity and checkProductInvariants catch regressions on mock fi
     'cloud/server/db/ops.rs': 'pub fn report_feedback() { let repo = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
     'cloud/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
     'cloud/server/hive/gates.rs': 'pub fn check_completion_gates() {}',
-    'cloud/rules/copy_verifiers.rs': 'pub fn check_raw_utc_timestamps() {}',
-    'cloud/rules/compiler.rs': 'pub const KINDS: &[&str] = &["cmd_guard", "diff_ban", "schema_eval"];',
-    'cloud/rules/verifiers.rs': 'pub fn check_html_surface() {}',
+    'contracts/rules/copy_verifiers.rs': 'pub fn check_raw_utc_timestamps() {}',
+    'contracts/rules/compiler.rs': 'pub const KINDS: &[&str] = &["cmd_guard", "diff_ban", "schema_eval"];',
+    'contracts/rules/verifiers.rs': 'pub fn check_html_surface() {}',
   };
   assert.deepEqual(checkUpgradePurity(rel => cleanUpgrade[rel] || ''), []);
   const dirtyUpgrade = {
     'cloud/server/db/ops.rs': 'args(["issue", "create", "--repo", "agenticaiuw/hive"])',
     'cloud/server/hive/tool_helpers.rs': 'if self.has_active_verifier_kind("no_n_layer_prose") { check_n_layer_framing(&out); }',
     'cloud/server/hive/gates.rs': 'check_no_n_layer_prose(text)',
-    'cloud/rules/copy_verifiers.rs': 'pub fn check_no_n_layer_prose(text: &str) -> Option<String> { None }',
-    'cloud/rules/compiler.rs': 'const KINDS: &[&str] = &["no_n_layer_prose", "no_yellow_accent", "no_middle_dot"];',
-    'cloud/rules/verifiers.rs': 'pub fn is_worktree_cmd() {} pub fn hex_is_banned_yellow() {} pub fn check_n_layer_framing() {}',
+    'contracts/rules/copy_verifiers.rs': 'pub fn check_no_n_layer_prose(text: &str) -> Option<String> { None }',
+    'contracts/rules/compiler.rs': 'const KINDS: &[&str] = &["no_n_layer_prose", "no_yellow_accent", "no_middle_dot"];',
+    'contracts/rules/verifiers.rs': 'pub fn is_worktree_cmd() {} pub fn hex_is_banned_yellow() {} pub fn check_n_layer_framing() {}',
   };
   const upErrs = checkUpgradePurity(rel => dirtyUpgrade[rel] || '');
   for (const needle of ['ops.rs', 'tool_helpers.rs', 'gates.rs', 'copy_verifiers.rs', 'compiler.rs', 'verifiers.rs']) {
@@ -198,18 +198,18 @@ test('readRustModule and directory-glob invariants pass when Rust modules are sp
       'cloud/server/db/view_guard/mod.rs': 'pub fn validate(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
       'cloud/server/tests/invariants/mod.rs': '#[test] fn subagent_parity_holds() {}',
       'cloud/server/tests/subagent_parity/mod.rs': '#[test] fn parity_regression() {}',
-      'cloud/rules/outcome_verifiers/mod.rs': 'pub fn check_visible_outcome_surface() {} pub fn check_tangible_outcome_structure() {}',
-      'cloud/rules/verifiers/mod.rs': 'mod hygiene; #[cfg(test)] mod t { fn check_html_surface() {} }',
-      'cloud/rules/verifiers/hygiene.rs': 'pub fn is_hollow_meta_stub() {} pub fn check_research_outcome_actionability() {} pub fn check_html_surface() {}',
-      'cloud/rules/compiler/mod.rs': 'mod prune; #[cfg(test)] mod t { fn f() { let _ = exps >= 15.0 && acks <= 0.0; } }',
-      'cloud/rules/compiler/prune.rs': 'pub fn compile() {}',
-      'cloud/rules/guards/mod.rs': 'pub fn is_one_way_shell() {}',
-      'cloud/rules/copy_verifiers/mod.rs': 'pub fn check_raw_utc_timestamps() {}',
-      'cloud/rules/tests/mod.rs': '#[test] fn tangible_viewable_outcomes_pass() {}',
+      'contracts/rules/outcome_verifiers/mod.rs': 'pub fn check_visible_outcome_surface() {} pub fn check_tangible_outcome_structure() {}',
+      'contracts/rules/verifiers/mod.rs': 'mod hygiene; #[cfg(test)] mod t { fn check_html_surface() {} }',
+      'contracts/rules/verifiers/hygiene.rs': 'pub fn is_hollow_meta_stub() {} pub fn check_research_outcome_actionability() {} pub fn check_html_surface() {}',
+      'contracts/rules/compiler/mod.rs': 'mod prune; #[cfg(test)] mod t { fn f() { let _ = exps >= 15.0 && acks <= 0.0; } }',
+      'contracts/rules/compiler/prune.rs': 'pub fn compile() {}',
+      'contracts/rules/guards/mod.rs': 'pub fn is_one_way_shell() {}',
+      'contracts/rules/copy_verifiers/mod.rs': 'pub fn check_raw_utc_timestamps() {}',
+      'contracts/rules/tests/mod.rs': '#[test] fn tangible_viewable_outcomes_pass() {}',
       'automation/desktop/harness/mod.rs': 'mod post_edit;',
       'automation/desktop/harness/post_edit.rs': 'pub fn check_edited_files() {}',
     });
-    assert.match(readRustModule(tmp, 'cloud/rules/verifiers', { prodOnly: true }), /check_research_outcome_actionability/);
+    assert.match(readRustModule(tmp, 'contracts/rules/verifiers', { prodOnly: true }), /check_research_outcome_actionability/);
     assert.deepEqual(checkSubagentParityInvariants(tmp), []);
     assert.deepEqual(checkTangibleOutcomeInvariants(tmp), []);
     assert.deepEqual(checkSayItOnceInvariants(tmp), []);
@@ -217,7 +217,7 @@ test('readRustModule and directory-glob invariants pass when Rust modules are sp
 
     writeFixtures(tmp, {
       'cloud/server/hive/tools/spawn.rs': 'fn spawn() { is_worktree_cmd("git worktree add"); }',
-      'cloud/rules/compiler/prune.rs': 'pub fn prune(exps: f64, acks: f64) -> bool { exps >= 15.0 && acks <= 0.0 }',
+      'contracts/rules/compiler/prune.rs': 'pub fn prune(exps: f64, acks: f64) -> bool { exps >= 15.0 && acks <= 0.0 }',
     });
     assert.ok(checkCoreGates(tmp).some(e => e.includes('is_worktree_cmd')));
     assert.ok(checkSayItOnceInvariants(tmp).some(e => e.includes('exposure-starvation')));
@@ -309,7 +309,7 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
     { line: 11, text: 'const WORDS: &[&str] = &["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"];' },
   ];
   for (const scopedFile of [
-    'cloud/rules/guards/shell.rs',
+    'contracts/rules/guards/shell.rs',
     'contracts/rules/verifiers/hygiene.rs',
     'cloud/server/hive/gates/completion.rs',
     'system/server/hive/gates/completion.rs',

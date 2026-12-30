@@ -3,7 +3,7 @@ use super::context::{inbox_texts, inbox_url, prompt_tracked_in_session, send_tel
 use super::dispatch::{first_str, root_session_id, HookCtx};
 use super::hook_state::{self, fnv1a, sync_transfer_flag};
 use super::{detect_agy_latest_reply, detect_agy_model_effort, detect_agy_subagent_origin, mcp::Hive, post_edit, preferences, subagent_owner, urlencode, DONE_INVARIANT};
-use hive_protocol::rules::{bloat_report_scoped, run_check_cmd, when_matches};
+use hive_rules::{bloat_report_scoped, run_check_cmd, when_matches};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -114,21 +114,21 @@ pub(super) fn handle_stop(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache) -
                 }
             }
             if !touched.is_empty() {
-                let cviols = hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(rv.as_array().map(Vec::as_slice).unwrap_or(&[])), Path::new(folder), base_head, &touched);
+                let cviols = hive_rules::evaluate_diff_checks(&hive_rules::compile_rule_checks(rv.as_array().map(Vec::as_slice).unwrap_or(&[])), Path::new(folder), base_head, &touched);
                 if !cviols.is_empty() { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Compiled Hive rule checks failed:\n{}\nFix before stopping.", cviols.iter().take(4).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n"))})); }
             }
         }
         if !touched.is_empty() {
             let repo_dir = Path::new(folder);
-            let scoped: Vec<String> = touched.iter().map(|p| hive_protocol::rules::rationale::normalize_repo_rel(repo_dir, p)).filter(|p| !p.is_empty()).collect();
-            let repo_viols = hive_protocol::rules::verifiers::check_repo_rules_json_scoped(repo_dir, base_head, &scoped);
+            let scoped: Vec<String> = touched.iter().map(|p| hive_rules::rationale::normalize_repo_rel(repo_dir, p)).filter(|p| !p.is_empty()).collect();
+            let repo_viols = hive_rules::verifiers::check_repo_rules_json_scoped(repo_dir, base_head, &scoped);
             if !repo_viols.is_empty() {
                 let msg = repo_viols.iter().take(4).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
                 return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Repo `rules.json` checks failed:\n{msg}\nFix before stopping.")}));
             }
         }
         if !touched.is_empty() { if let Some(msg) = bloat_report_scoped(folder, base_head, &[], &touched) { if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
-        if !touched.is_empty() { if let Some(w) = hive_protocol::rules::rationale::check_diff_reversal(Path::new(folder), &touched, base_head) { let msg = w.format_message(); if !seen.mark_once(&format!("diffrev:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
+        if !touched.is_empty() { if let Some(w) = hive_rules::rationale::check_diff_reversal(Path::new(folder), &touched, base_head) { let msg = w.format_message(); if !seen.mark_once(&format!("diffrev:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
         if let Some(reason) = post_edit::check_scoped_commit_stop(state_path, session, folder) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})); }
     }
     hook_state::set_flag_val(state_path, session, "edited", false);

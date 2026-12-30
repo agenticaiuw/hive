@@ -236,7 +236,7 @@ impl Hive {
         let is_git = cwd.is_dir() && Command::new("git").args(["-C", &cwd_str, "rev-parse", "--is-inside-work-tree"]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
         let base_ref = ev.base_head.as_deref().unwrap_or("HEAD");
         let scoped: Vec<String> = ev.edited_files.iter().map(|p| Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())).collect();
-        let also_review_diff = is_git && (ev.ever_edited || ev.edited) && !ev.verifier_done && if !scoped.is_empty() { hive_protocol::rules::diff_needs_review_scoped(&cwd_str, base_ref, &scoped).0 } else { hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref).0 };
+        let also_review_diff = is_git && (ev.ever_edited || ev.edited) && !ev.verifier_done && if !scoped.is_empty() { hive_rules::diff_needs_review_scoped(&cwd_str, base_ref, &scoped).0 } else { hive_rules::diff_needs_review_from(&cwd_str, base_ref).0 };
         let vreq = AcceptanceVerifyReq { agent: eff_aid, task: eff_tid, cwd: &cwd, base_ref, title: &s(&eff_row["title"]), quote: &s(&eff_row["quote"]), criteria: &criteria, outcome, outcome_diff, outcome_html, scoped_files: &scoped, is_git, also_review_diff };
         let detail = match self.verify_acceptance_independently(&vreq) {
             Ok((true, _)) => {

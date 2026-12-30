@@ -81,7 +81,7 @@ impl Hive {
                 let proj = s(&task_row["project"]);
                 let folder = self.cwd(&task_row).to_string_lossy().into_owned();
                 let scoped = ops::rules_for(self, &nodes, "", "", &folder, &proj);
-                if let Some(v) = hive_protocol::rules::evaluate_pretool_checks(&hive_protocol::rules::compile_rule_checks(&scoped), "", name, &cmd, "") {
+                if let Some(v) = hive_rules::evaluate_pretool_checks(&hive_rules::compile_rule_checks(&scoped), "", name, &cmd, "") {
                     return Err(format!("Blocked command by compiled rule [{}]: {}.", v.rule_id, v.message));
                 }
             }
@@ -131,7 +131,7 @@ impl Hive {
             let app = if !app_hint.is_empty() { app_hint.to_string() } else { s(&ctx["app"]) };
             let scoped = ops::rules_for(self, &nodes, &domain, &app, &folder, &s(&task_row["project"]));
             let jit: Vec<&Value> = {
-                let raw_jit = hive_protocol::rules::match_jit_rules(&scoped, &target_path, name, &cmd, &domain);
+                let raw_jit = hive_rules::match_jit_rules(&scoped, &target_path, name, &cmd, &domain);
                 self.with_evidence_mut(agent, |ev| {
                     raw_jit.into_iter().filter(|r| { let rid = r["id"].as_i64().unwrap_or(0); rid > 0 && ev.seen_jit_rules.insert(rid) }).collect()
                 })
@@ -140,7 +140,7 @@ impl Hive {
                 let ids: Vec<i64> = jit.iter().filter_map(|r| r["id"].as_i64()).collect();
                 ops::record_rule_exposures(self, &ids);
                 ops::record_telemetry_event(self, task, agent, "jit_tool", "shown", &ids, &[], name);
-                let note = jit.iter().map(|r| hive_protocol::rules::format_rule_with_why(r)).collect::<Vec<_>>().join("\n");
+                let note = jit.iter().map(|r| hive_rules::format_rule_with_why(r)).collect::<Vec<_>>().join("\n");
                 if let Ok(ref mut val) = res {
                     if let Some(txt) = val.as_str() { *val = json!(format!("{txt}\n\n[Matching JIT rules:\n{note}]")); }
                     else if let Some(obj) = val.as_object_mut() {

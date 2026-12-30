@@ -98,8 +98,8 @@ pub(super) fn run_ask_owner(ctx: &ToolCtx<'_>) -> ToolResult {
             if lbl.is_empty() { return Err("Each option needs a non-empty `label`.".into()); }
             let (det, tr) = (o["detail"].as_str().unwrap_or("").trim(), o["tradeoff"].as_str().unwrap_or("").trim());
             let detail = if det.is_empty() { tr.to_string() } else if tr.is_empty() { det.to_string() } else { format!("{det} — {tr}") };
-            if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(lbl, &detail) { return Err(err); }
-            out.push(json!({"label": hive_protocol::short(lbl, 180), "detail": hive_protocol::short(&detail, hive_protocol::rules::copy_verifiers::MAX_OPTION_DETAIL_CHARS), "recommended": o["recommended"] == true, "preference_key": o["preference_key"].as_str().unwrap_or("").trim(), "preference_value": o["preference_value"].as_str().unwrap_or("").trim()}));
+            if let Some(err) = hive_rules::copy_verifiers::check_option_detail_concise(lbl, &detail) { return Err(err); }
+            out.push(json!({"label": hive_protocol::short(lbl, 180), "detail": hive_protocol::short(&detail, hive_rules::copy_verifiers::MAX_OPTION_DETAIL_CHARS), "recommended": o["recommended"] == true, "preference_key": o["preference_key"].as_str().unwrap_or("").trim(), "preference_value": o["preference_value"].as_str().unwrap_or("").trim()}));
         }
         out
     };

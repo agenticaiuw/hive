@@ -97,7 +97,7 @@ pub(super) fn edits(e: &Value, folder: &str) -> Vec<(String, isize)> {
         if let Some((op @ ("*** Add File" | "*** Update File" | "*** Delete File" | "*** Move to"), path)) = line.split_once(": ") {
             let path = resolve_path(path.trim(), folder);
             let removed = if op == "*** Delete File" {
-                hive_protocol::rules::read_text_file(Path::new(&path)).map_or(0, |old| old.lines().count() as isize)
+                hive_rules::read_text_file(Path::new(&path)).map_or(0, |old| old.lines().count() as isize)
             } else { 0 };
             if op == "*** Move to" && !files.is_empty() { files.insert(files.len() - 1, (path, 0)); }
             else { files.push((path, -removed)); }

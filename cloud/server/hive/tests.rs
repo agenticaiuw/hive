@@ -780,7 +780,7 @@ fn interrupted_turn_cannot_idle_its_replacement_or_consume_its_completion() {
     assert!(s(&err_t["why"]).contains("429 quota"));
 
     // /goal tasks auto-queue on quota limits with structured resume_at column (no prose '(at:...)' encoding).
-    assert!(hive_protocol::rules::is_verify_command("lake build"));
+    assert!(hive_rules::is_verify_command("lake build"));
     hive.db.run("insert into agents(id,task_id,status) values(2,2,'working')", &[]);
     hive.db.run("insert into tasks(id,agent_id,title,quote,status) values(2,2,'/goal Solve P vs NP in Lean 4','/goal','working')", &[]);
     hive.after_turn(2, 2, "completed", Some("429 quota limit reached"));
@@ -915,7 +915,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let rcmd = Hive::remote_cli_resume_cmd("agy", &["--conversation".into(), "conv-1".into(), "--print".into(), "it's ok".into()], "/Users/owner/my proj");
     assert!(rcmd.contains("cd '/Users/owner/my proj'") && rcmd.contains("'agy' '--conversation' 'conv-1' '--print' 'it'\\''s ok'"));
     // One-way shell blocker catches cloud VM launches and outbound mailers while allowing normal CLI OAuth runs.
-    assert!(hive_protocol::rules::is_one_way_shell("oci compute instance launch --shape VM").is_some() && hive_protocol::rules::is_one_way_shell("sendmail user@example.com < msg.txt").is_some() && hive_protocol::rules::is_one_way_shell("curl https://api.resend.com/emails -d '{}'").is_some() && hive_protocol::rules::is_one_way_shell("claude --settings '{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://api.anthropic.com\"}}' --model claude-fable-5-2").is_none());
+    assert!(hive_rules::is_one_way_shell("oci compute instance launch --shape VM").is_some() && hive_rules::is_one_way_shell("sendmail user@example.com < msg.txt").is_some() && hive_rules::is_one_way_shell("curl https://api.resend.com/emails -d '{}'").is_some() && hive_rules::is_one_way_shell("claude --settings '{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://api.anthropic.com\"}}' --model claude-fable-5-2").is_none());
     // Multi-task dependencies: dedicated `waiting_on` status until ALL prerequisites finish + external provider/model/effort sync.
     let p1 = hive.add_task(0, &json!({"title":"Build backend","mode":"external","agent":"antigravity:dep-a","model":"gemini-4-neon","effort":"xhigh"}));
     let p1_r = hive.db.get("select provider, agent_id from tasks where id=?", args!(p1)).unwrap();

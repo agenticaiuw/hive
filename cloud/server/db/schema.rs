@@ -190,11 +190,11 @@ pub(super) fn run_open_migrations(c: &Connection) -> bool {
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))
             .ok().into_iter().flatten().flatten().collect();
         for (id, text, em, vk) in rows {
-            if em.trim().is_empty() && hive_protocol::rules::infer_enforcement_mode(&text, "") == "negative_guardrail" {
+            if em.trim().is_empty() && hive_rules::infer_enforcement_mode(&text, "") == "negative_guardrail" {
                 let _ = c.execute("update rules set enforcement_mode='negative_guardrail' where id=?", rusqlite::params![id]);
             }
             if vk.trim().is_empty() {
-                if let Some((kind, cfg)) = hive_protocol::rules::verifiers::compile_verifier_for_rule(&text) {
+                if let Some((kind, cfg)) = hive_rules::verifiers::compile_verifier_for_rule(&text) {
                     let _ = c.execute("update rules set verifier_kind=?, verifier_config=? where id=?", rusqlite::params![kind, cfg.to_string(), id]);
                 }
             }
@@ -210,7 +210,7 @@ pub(super) fn run_open_migrations(c: &Connection) -> bool {
             .ok().into_iter().flatten().flatten().collect();
         for (id, old_scope) in scoped_rows {
             if let Some(raw_f) = old_scope.trim().strip_prefix("folder:") {
-                if let Some(new_scope) = hive_protocol::rules::canonical_project_scope_from_folder(raw_f, &proj_rows) {
+                if let Some(new_scope) = hive_rules::canonical_project_scope_from_folder(raw_f, &proj_rows) {
                     if new_scope != old_scope {
                         let _ = c.execute("update rules set scope=? where id=?", rusqlite::params![new_scope, id]);
                     }

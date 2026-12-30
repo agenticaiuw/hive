@@ -144,8 +144,8 @@ impl Hive {
     }
 
     fn recurring_workflow_preference_hint_with_req(&self, prompt: &str, current_agent_id: i64, current_task_id: i64, current_request_id: i64, folder: &str, project: &str) -> Option<String> {
-        let verifiers_cue = hive_protocol::rules::verifiers::detect_implicit_workflow_preference(prompt);
-        let custom_stem = if verifiers_cue.is_none() { hive_protocol::rules::verifiers::extract_workflow_directive_stem(prompt) } else { None };
+        let verifiers_cue = hive_rules::verifiers::detect_implicit_workflow_preference(prompt);
+        let custom_stem = if verifiers_cue.is_none() { hive_rules::verifiers::extract_workflow_directive_stem(prompt) } else { None };
         if verifiers_cue.is_none() && custom_stem.is_none() { return None; }
 
         let tokens = |v: &str| v.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '-').map(|w| w.trim_matches('-')).filter(|w| w.len() >= 3).fold(Vec::<String>::new(), |mut a, w| { if !a.iter().any(|x| x == w) { a.push(w.into()); } a });
@@ -159,13 +159,13 @@ impl Hive {
             let rt = s(&r["text"]); if rt.trim().is_empty() { return false; }
             let r_toks = tokens(&rt);
             match verifiers_cue {
-                Some(c) => ops::is_duplicate_rule(&rt, c.suggested_rule) || hive_protocol::rules::verifiers::detect_implicit_workflow_preference(&rt).is_some_and(|rc| rc.kind == c.kind) || overlap(&tokens(c.label), &r_toks, false) >= 0.60,
+                Some(c) => ops::is_duplicate_rule(&rt, c.suggested_rule) || hive_rules::verifiers::detect_implicit_workflow_preference(&rt).is_some_and(|rc| rc.kind == c.kind) || overlap(&tokens(c.label), &r_toks, false) >= 0.60,
                 None => ops::is_duplicate_rule(&rt, custom_stem.as_deref().unwrap_or("")) || overlap(&stem_toks, &r_toks, false) >= 0.60,
             }
         }) { return None; }
         let mut excl_reqs: HashSet<i64> = (current_request_id > 0).then_some(current_request_id).into_iter().collect();
         if current_agent_id > 0 || current_task_id > 0 { excl_reqs.extend(self.db.all("select distinct request_id from tasks where request_id>0 and ((?>0 and agent_id=?) or (?>0 and id=?))", args!(current_agent_id, current_agent_id, current_task_id, current_task_id)).into_iter().filter_map(|r| r["request_id"].as_i64())); }
-        let matches = |txt: &str| match verifiers_cue { Some(c) => hive_protocol::rules::verifiers::detect_implicit_workflow_preference(txt).is_some_and(|m| m.kind == c.kind), None => hive_protocol::rules::verifiers::extract_workflow_directive_stem(txt).is_some_and(|o| overlap(&stem_toks, &tokens(&o), true) >= 0.60) };
+        let matches = |txt: &str| match verifiers_cue { Some(c) => hive_rules::verifiers::detect_implicit_workflow_preference(txt).is_some_and(|m| m.kind == c.kind), None => hive_rules::verifiers::extract_workflow_directive_stem(txt).is_some_and(|o| overlap(&stem_toks, &tokens(&o), true) >= 0.60) };
         let (cutoff, mut prior, mut matched_reqs, mut projects) = (now() - 30 * 86_400_000, HashSet::new(), HashSet::new(), HashSet::new());
         let eff_proj = ops::resolve_project(self, folder, project); if !eff_proj.trim().is_empty() { projects.insert(eff_proj); }
         for row in self.db.all("select l.agent_id, l.task_id, l.request_id, l.text, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who='owner' and l.at>=? order by l.id desc limit 240", args!(cutoff)) {

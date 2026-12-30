@@ -5,7 +5,7 @@ use super::dispatch::{root_session_id, shell_cmd, tool_domain, tool_name, tool_r
 use super::hook_state::{self, conflict_notice, fnv1a, sync_transfer_flag};
 use super::pretool_util::{can_run_before_add_tasks, edits, extract_task_meta, inner_mcp_tool, is_ask_owner, is_work_tool, task_tracking_call};
 use super::{approvals, detect_agy_latest_reply, live_sync, mcp::Hive, normalize_rel_path, post_edit, read_set, remember_session_at, subagent_owner, urlencode};
-use hive_protocol::rules::{bloat_report_scoped, git_commit_target, is_protected_path, match_jit_rules};
+use hive_rules::{bloat_report_scoped, git_commit_target, is_protected_path, match_jit_rules};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -110,7 +110,7 @@ pub(super) fn handle_pretool(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache
         let tracked = subagent_owner::observe_subagent_tool(hive, state_path, session, e, &tname, false);
         if matches!(base_t.as_str(), "schedule" | "swarm_wait") { hook_state::mark_waiting_bg(state_path, session); }
         else if matches!(base_t.as_str(), "invoke_subagent" | "run_workflow" | "spawn_subagent" | "spawn_agent" | "agent" | "swarm") { if !tracked { hook_state::track_subagent_start(state_path, session, &format!("sub-{base_t}-{:016x}", fnv1a(&e.to_string()))); } }
-        else if !can_run_before_add_tasks(e, &tname) && hive_protocol::rules::classify_tool_effect(&base_t, tool_roots(e).into_iter().find(|v| v.is_object()).unwrap_or(&Value::Null)) != hive_protocol::rules::EffectClass::ReadOnly && !shell_cmd(e).is_some_and(hook_state::is_read_only_shell_cmd) && (is_work_tool(e, &tname, is_edit) || base_t.starts_with("browser_")) {
+        else if !can_run_before_add_tasks(e, &tname) && hive_rules::classify_tool_effect(&base_t, tool_roots(e).into_iter().find(|v| v.is_object()).unwrap_or(&Value::Null)) != hive_rules::EffectClass::ReadOnly && !shell_cmd(e).is_some_and(hook_state::is_read_only_shell_cmd) && (is_work_tool(e, &tname, is_edit) || base_t.starts_with("browser_")) {
             let ot = hook_state::cached_get(state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
             if let Some(reason) = hook_state::parallel_subagent_gate(state_path, session, &base_t, ot.as_array().map(Vec::as_slice).unwrap_or(&[])) { return Some(deny_pretool(agy, reason)); }
         }
@@ -126,17 +126,17 @@ pub(super) fn handle_pretool(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache
         let raw_rs = hook_state::cached_get(state_path, &format!("rules:{folder}:{project}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None));
         let rows = raw_rs.as_array().map(Vec::as_slice).unwrap_or(&[]);
         let added_txt = if is_edit { hook_state::extract_added_edit_text(e, &tname) } else { String::new() };
-        if let Some(v) = hive_protocol::rules::evaluate_pretool_checks(&hive_protocol::rules::compile_rule_checks(rows), target, &tname, cmd_s, &added_txt) {
+        if let Some(v) = hive_rules::evaluate_pretool_checks(&hive_rules::compile_rule_checks(rows), target, &tname, cmd_s, &added_txt) {
             if let Ok(rid) = v.rule_id.trim_start_matches('R').parse::<i64>() { send_telemetry(hive, &[rid], "check", session, &v.message, false); }
             return Some(deny_pretool(agy, format!("Blocked by compiled rule [{}]: {}", v.rule_id, v.message)));
         }
         let (mut hits, mut rids, mut matched) = (Vec::new(), Vec::new(), match_jit_rules(rows, target, &tname, cmd_s, &dom_s));
-        if is_edit { matched.extend(hive_protocol::rules::workspace_pins(rows, if target.is_empty() { folder } else { target }, "before_edit", "")); }
+        if is_edit { matched.extend(hive_rules::workspace_pins(rows, if target.is_empty() { folder } else { target }, "before_edit", "")); }
         for r in matched {
             let rid = r["id"].as_i64().unwrap_or(0);
             if !session.is_empty() && seen.mark_once(&format!("toolrule:{session}:{rid}")) { continue; }
             if rid > 0 { rids.push(rid); }
-            hits.push(hive_protocol::rules::format_rule_with_why(r));
+            hits.push(hive_rules::format_rule_with_why(r));
         }
         if !hits.is_empty() {
             let ctx_lbl = if !target.is_empty() { target } else if !dom_s.is_empty() { dom_s.as_str() } else { tname.as_str() };
@@ -144,9 +144,9 @@ pub(super) fn handle_pretool(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache
             notes.push(format!("Hive rules for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
         }
     }
-    if is_edit && !target.is_empty() && !folder.is_empty() && !seen.mark_once(&format!("rationale:{session}:{}", hive_protocol::rules::rationale::normalize_repo_rel(Path::new(folder), target))) {
+    if is_edit && !target.is_empty() && !folder.is_empty() && !seen.mark_once(&format!("rationale:{session}:{}", hive_rules::rationale::normalize_repo_rel(Path::new(folder), target))) {
         let bcs = hook_state::cached_get(state_path, "bug_classes", PRETOOL_CACHE_TTL, || hive("GET", "/api/objects?kind=bug_class", None));
-        if let Some(rat) = hive_protocol::rules::rationale::build_file_rationale(Path::new(folder), target, bcs.as_array().map(Vec::as_slice).unwrap_or(&[])) { notes.push(rat); }
+        if let Some(rat) = hive_rules::rationale::build_file_rationale(Path::new(folder), target, bcs.as_array().map(Vec::as_slice).unwrap_or(&[])) { notes.push(rat); }
     }
     notes.extend(read_set::on_pre_tool(rs_path, session, folder, e, true));
     if ctx.delegated {

@@ -13,7 +13,7 @@ fn cap_bytes(s: &str, max: usize) -> String { if s.len() <= max { return s.into(
 fn is_abs(p: &str) -> bool { p.starts_with('/') || Path::new(p).is_absolute() || (p.len() >= 3 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' && matches!(p.as_bytes()[2], b'\\' | b'/')) || p.starts_with("\\\\") }
 fn resolve_path(raw: &str, folder: &str) -> String { let r = raw.trim(); if r.is_empty() { String::new() } else if is_abs(r) || folder.trim().is_empty() { canonical_folder(r) } else { canonical_folder(&format!("{}/{r}", folder.trim_end_matches(&['/', '\\'][..]))) } }
 fn rel_display(canon: &str, folder: &str) -> String { let f = canonical_folder(folder); if !f.is_empty() { if let Some(r) = canon.strip_prefix(&f).and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\'))) { return r.into(); } } Path::new(canon).file_name().and_then(|n| n.to_str()).unwrap_or(canon).into() }
-use hive_protocol::rules::sha256_hex;
+use hive_rules::sha256_hex;
 fn read_hashed(canon: &str) -> Option<(String, String)> {
     std::fs::metadata(canon).ok().filter(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)?;
     let bytes = std::fs::read(canon).ok().filter(|b| b.len() as u64 <= MAX_FILE_BYTES)?;

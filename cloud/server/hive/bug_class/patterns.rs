@@ -6,7 +6,7 @@ use serde_json::Value;
 
 impl Hive {
     pub(crate) fn augment_bug_class_schemas(tools: &mut [Value]) {
-        hive_protocol::rules::augment_bug_class_schemas(tools);
+        hive_rules::augment_bug_class_schemas(tools);
     }
 
     pub(crate) fn validate_bug_class_pattern(raw: &str) -> Option<String> {
@@ -42,7 +42,7 @@ impl Hive {
     }
 
     pub(crate) fn is_bug_fix_task_text(title: &str, quote: &str, outcome: &str) -> bool {
-        if hive_protocol::rules::verifiers::detect_single_instance_defect(title, quote).is_some() { return true; }
+        if hive_rules::verifiers::detect_single_instance_defect(title, quote).is_some() { return true; }
         let spec = format!("{title} {quote}").to_ascii_lowercase();
         let has_defect = |s: &str| s.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "bug"|"bugs"|"bugfix"|"hotfix"|"regression"|"crash"|"crashes"|"crashing"|"broken"|"flicker"|"flickering"|"bleed"|"bleeding"|"leak"|"leaking"|"race"|"deadlock"|"glitch"|"mismatch"|"desync"|"corrupt"|"corrupted"|"stuck"|"panic"|"panics"|"overflow"|"defect"|"defects"));
         let has_fix = |s: &str| s.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "fix"|"fixed"|"fixing"|"fixes"));
@@ -57,7 +57,7 @@ impl Hive {
         }
         let tl = title.trim().to_ascii_lowercase();
         if (tl.starts_with("summarize ") || tl.starts_with("rename ") || tl.starts_with("explain ") || tl.starts_with("document "))
-            && hive_protocol::rules::verifiers::detect_single_instance_defect(title, quote).is_none()
+            && hive_rules::verifiers::detect_single_instance_defect(title, quote).is_none()
             && !tl.contains("fix ")
         {
             return false;

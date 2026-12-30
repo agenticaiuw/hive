@@ -704,6 +704,7 @@ name = "hive"
 version = "0.1.0"
 dependencies = [
  "hive-protocol",
+ "hive-rules",
  "idevice",
  "objc2",
  "objc2-foundation",
@@ -770,11 +771,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-rules"
+version = "0.1.0"
+dependencies = [
+ "hive-protocol",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "hive-server"
 version = "0.1.0"
 dependencies = [
  "flate2",
  "hive-protocol",
+ "hive-rules",
  "proptest",
  "ring",
  "rusqlite",

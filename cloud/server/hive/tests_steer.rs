@@ -258,11 +258,11 @@ fn pause_task_stops_live_running_agent_on_done_representative_task_and_blocks_si
 fn deploy_approval_staging_preview_urls_not_flagged_as_browser_punt_and_unfinished_siblings_stay_non_error() {
     // Staging/preview deploy approval pauses must NOT be flagged as manual browser punts,
     // while genuine manual dashboard/sign-in punts remain blocked.
-    assert!(!hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(
+    assert!(!hive_rules::verifiers::check_manual_browser_punt_with_sso(
         "Staging preview https://demo-app.pages.dev is verified. Open https://demo-app.pages.dev to inspect and click Approve to deploy to production.",
         false
     ));
-    assert!(hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(
+    assert!(hive_rules::verifiers::check_manual_browser_punt_with_sso(
         "Please open https://dash.cloudflare.com and toggle the DNS setting manually.",
         false
     ));

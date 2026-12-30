@@ -14,9 +14,9 @@ impl Hive {
             .into_iter().filter(super::super::node_online)
             .map(|n| s(&n["name"])).filter(|n| !n.is_empty()).collect();
         if browsers.is_empty() { return Ok(()); }
-        let target_hosts = hive_protocol::rules::verifiers::extract_url_hosts(text);
+        let target_hosts = hive_rules::verifiers::extract_url_hosts(text);
         let host_ok = |h: &str| target_hosts.is_empty() || (!h.is_empty() && target_hosts.iter().any(|th| h == th || h.ends_with(&format!(".{th}")) || th.ends_with(&format!(".{h}"))));
-        let hosts_in = |raw: &str| hive_protocol::rules::verifiers::extract_url_hosts(raw);
+        let hosts_in = |raw: &str| hive_rules::verifiers::extract_url_hosts(raw);
         let cutoff = now() - 900_000;
         let (mut sso_labels, mut sso_host, mut last_sso_at, mut last_click_at, mut tried_target) = (Vec::<String>::new(), String::new(), 0i64, 0i64, false);
         let mut tab_hosts: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
@@ -30,7 +30,7 @@ impl Hive {
                 if !host_ok(&uh) { continue; }
                 let mut blob = format!("{excerpt}\n");
                 for (idx, (role, lbl)) in els { blob.push_str(&format!("[{idx}] {role} \"{lbl}\"\n")); }
-                for lbl in hive_protocol::rules::verifiers::extract_sso_buttons_from_elements(&blob) {
+                for lbl in hive_rules::verifiers::extract_sso_buttons_from_elements(&blob) {
                     if !sso_labels.iter().any(|x| x.eq_ignore_ascii_case(&lbl)) { sso_labels.push(lbl); }
                     if sso_host.is_empty() { sso_host = uh.clone(); }
                 }
@@ -48,7 +48,7 @@ impl Hive {
                 if let Some(t) = args_v["tab"].as_i64().filter(|&n| n > 0) { tab_hosts.insert(t, ev_host.clone()); }
             }
             if tool == "browser_read" && host_ok(&ev_host) {
-                let found = hive_protocol::rules::verifiers::extract_sso_buttons_from_elements(out_s);
+                let found = hive_rules::verifiers::extract_sso_buttons_from_elements(out_s);
                 if !found.is_empty() {
                     last_sso_at = last_sso_at.max(at);
                     if sso_host.is_empty() && !ev_host.is_empty() { sso_host = ev_host.clone(); }
@@ -78,11 +78,11 @@ impl Hive {
             }
         }
         let untried_sso = !sso_labels.is_empty() && (last_click_at == 0 || (last_sso_at > 0 && last_click_at < last_sso_at));
-        if untried_sso && hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(text, true) {
+        if untried_sso && hive_rules::verifiers::check_manual_browser_punt_with_sso(text, true) {
             let host_lbl = if !sso_host.is_empty() { sso_host } else { target_hosts.first().cloned().unwrap_or_else(|| "the page".into()) };
             return Err(format!("Do not ask the owner to sign in manually yet — a social SSO button ({}) was visible on {host_lbl} and you have not clicked it yet. Try clicking the SSO button first via browser_click using Safari's live signed-in session (and pick up routine email OTP/verification links from signed-in Gmail in a background tab) before treating email/password CAPTCHA or missing vault credentials as a human-only blocker.", sso_labels.join(", ")));
         }
-        if !hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(text, false) || tried_target { return Ok(()); }
+        if !hive_rules::verifiers::check_manual_browser_punt_with_sso(text, false) || tried_target { return Ok(()); }
         let auth_tail = if ops::is_always_allowed(self, "mac_input", "mac_authenticate") { "Signing into a platform is NOT a one-way door: complete Apple/platform sign-ins autonomously via `type_password`/`hive-cred`, Safari saved passwords/Passkey + `mac_input(action=\"authenticate\", enter=true)`, and Mac trusted-device 2FA popups (\"Allow\" + 6-digit code via `mac_screenshot` + `mac_input`). Only pause after genuinely trying and hitting a hard CAPTCHA, SMS/hardware-only gate, KYC/bank/SSN, or missing credentials." } else { "Only pause or assign to the owner after genuinely trying and hitting a hard human-only gate (CAPTCHA, 2FA/Passkey, KYC/bank/SSN, or missing vault login)." };
         Err(format!("Do not ask the owner to manually perform web dashboard/browser steps while Hive's browser extension is online ({}). Call `hive_hive:device(action=\"list\")` then `device(action=\"call\", tool=\"browser_open\", args={{\"url\":\"...\"}})` (plus `browser_read`/`browser_click`/`browser_type` and blind vault `type_password` if login is needed) to execute it directly yourself first. {auth_tail}", browsers.join(", ")))
     }

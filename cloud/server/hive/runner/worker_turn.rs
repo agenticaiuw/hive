@@ -94,7 +94,7 @@ impl Hive {
                         if ev.protected_baseline.is_none() {
                             let base_ref = ev.base_head.as_deref().unwrap_or(&sha);
                             ev.protected_baseline = Some(Self::snapshot_protected_files(&cwd, base_ref));
-                            ev.had_baseline_diff = !hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref).is_empty();
+                            ev.had_baseline_diff = !hive_rules::diff_files_from(&cwd.to_string_lossy(), base_ref).is_empty();
                         }
                     });
                 }

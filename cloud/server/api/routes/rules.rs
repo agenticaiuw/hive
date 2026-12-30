@@ -78,7 +78,7 @@ fn cached_scan_rule_refs(hive: &Hive, dir: &str, rules: &[Value]) -> crate::hive
     if let Some(hit) = hive.rule_refs_cache.lock().unwrap().get(&key).cloned() {
         return hit;
     }
-    let val = hive_protocol::rules::scan_rule_refs(dir, rules);
+    let val = hive_rules::scan_rule_refs(dir, rules);
     let mut g = hive.rule_refs_cache.lock().unwrap();
     if g.len() >= 32 { g.clear(); }
     g.insert(key, val.clone());

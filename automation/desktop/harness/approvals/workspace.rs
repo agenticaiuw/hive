@@ -1,6 +1,6 @@
 //! Workspace-safety checks, session-created file tracking, and shell command gate classification.
 use super::super::{canonical_folder, hook::PRETOOL_CACHE_TTL, hook_state, mcp::Hive};
-use hive_protocol::rules::{
+use hive_rules::{
     analyze_shell_paths, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell_in,
     is_production_deploy_shell_in, is_protected_path,
 };

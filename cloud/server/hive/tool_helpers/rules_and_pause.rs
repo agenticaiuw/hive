@@ -16,7 +16,7 @@ impl Hive {
     }
 
     pub(in crate::hive) fn collect_cited_ids_with_influences(outcome_txt: &str, end: &Value) -> (Vec<i64>, Vec<i64>) {
-        let (mut rules, mut mems) = (hive_protocol::rules::extract_rule_citations(outcome_txt), hive_protocol::rules::extract_memory_citations(outcome_txt));
+        let (mut rules, mut mems) = (hive_rules::extract_rule_citations(outcome_txt), hive_rules::extract_memory_citations(outcome_txt));
         for inf in end["influences"].as_array().into_iter().flatten() {
             let id = inf["id"].as_i64().unwrap_or(0);
             if id <= 0 { continue; }
@@ -28,10 +28,10 @@ impl Hive {
     pub(in crate::hive) fn check_end_turn_copy_gates(&self, task: i64, outcome_txt: &str, reply_txt: &str) -> Result<(), (&'static str, String)> {
         if let Err(err) = self.check_raw_utc_rule(outcome_txt) { return Err(("raw utc timestamp", err)); }
         if let Err(err) = self.check_raw_utc_rule(reply_txt) { return Err(("raw utc timestamp", err)); }
-        if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(outcome_txt) { return Err(("raw internal id", err)); }
-        if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(reply_txt) { return Err(("raw internal id", err)); }
+        if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(outcome_txt) { return Err(("raw internal id", err)); }
+        if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(reply_txt) { return Err(("raw internal id", err)); }
         if ops::open_clarify_for(self, task).is_null() {
-            if let Some(err) = hive_protocol::rules::verifiers::check_buried_decision_prose(outcome_txt) { return Err(("buried decision prose", err)); }
+            if let Some(err) = hive_rules::verifiers::check_buried_decision_prose(outcome_txt) { return Err(("buried decision prose", err)); }
         }
         Ok(())
     }
@@ -73,8 +73,8 @@ impl Hive {
             self.db.get("select id, project, nodes from tasks where id=?", args!(tid)).map(|r| self.cwd(&r)).filter(|d| d.is_dir())
         };
         if let Some(dir) = ws {
-            let dirty = hive_protocol::rules::verifiers::git_dirty_file_count(&dir);
-            if let Some(rem) = hive_protocol::rules::verifiers::format_commit_reminder(dirty, 6) {
+            let dirty = hive_rules::verifiers::git_dirty_file_count(&dir);
+            if let Some(rem) = hive_rules::verifiers::format_commit_reminder(dirty, 6) {
                 entry["commit_reminder"] = json!(rem);
             }
         }
@@ -82,9 +82,9 @@ impl Hive {
 
     pub(crate) fn check_dirty_commit_guard(&self, agent: i64, task: i64, cwd: &std::path::Path, edited_in_turn: bool, is_subagent: bool, is_external: bool) -> Option<(&'static str, String)> {
         if is_subagent || is_external { return None; }
-        let dirty = hive_protocol::rules::verifiers::git_dirty_file_count(cwd);
+        let dirty = hive_rules::verifiers::git_dirty_file_count(cwd);
         let thresh = if edited_in_turn { 6 } else { 15 };
-        let msg = hive_protocol::rules::verifiers::format_commit_reminder(dirty, thresh)?;
+        let msg = hive_rules::verifiers::format_commit_reminder(dirty, thresh)?;
         let since = crate::db::now().saturating_sub(600_000);
         if self.db.get("select 1 from log where ((?1>0 and agent_id=?1) or (?2>0 and task_id=?2)) and who='hint' and text='dirty workspace commit' and at>=?3 limit 1", args!(agent, task, since)).is_some() {
             return None;

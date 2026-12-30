@@ -15,7 +15,8 @@ serde_json = "1"
 flate2 = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 sha2 = "0.10"
-hive-protocol = { path = "..", features = ["p2p", "phone"] }
+hive-protocol = { path = "../../contracts/protocol", features = ["p2p", "phone"] }
+hive-rules = { path = "../../contracts/rules" }
 ureq = "2"
 ring = "0.17"
 

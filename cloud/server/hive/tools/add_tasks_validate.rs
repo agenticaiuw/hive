@@ -28,7 +28,7 @@ impl Hive {
         for spec in specs {
             let title = short(s(&spec["title"]).trim(), 160);
             if title.is_empty() { continue; }
-            if let Some(err) = hive_protocol::rules::verifiers::check_unexplained_internal_ids(&title) {
+            if let Some(err) = hive_rules::verifiers::check_unexplained_internal_ids(&title) {
                 return Err(format!("`add_tasks.title` rejected: {err}"));
             }
             let quote = s(&spec["quote"]).trim().to_string();

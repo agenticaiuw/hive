@@ -99,7 +99,7 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
         }
         if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; }
         if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
-        if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(prompt, in_ws) { out += &format!("{pf}\n"); }
+        if let Some(pf) = hive_rules::preflight_alignment_guidance(prompt, in_ws) { out += &format!("{pf}\n"); }
         let (prev_prompts, constraints) = hook_state::session_state(state_path, session);
         if need_full && !already_init { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
         if let Some(cn) = post_edit::pretool_scoped_commit_gate(state_path, session, folder, "") { out += &format!("{cn}\n"); }

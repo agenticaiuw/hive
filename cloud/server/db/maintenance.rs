@@ -60,7 +60,8 @@ pub fn project_paths(db: &Db) -> Vec<(String, String)> {
 }
 
 pub fn consolidate_rules(db: &Db, b: &Value) -> Value {
-    use hive_protocol::{rules::canonical_scope_with_projects, str_val as s};
+    use hive_protocol::str_val as s;
+    use hive_rules::canonical_scope_with_projects;
     let mut projects_cleaned = 0usize;
     if let Some(map) = b["project_paths"].as_object() {
         for (slug, path_v) in map {

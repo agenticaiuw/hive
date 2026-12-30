@@ -1,7 +1,8 @@
 //! Deterministic legacy rule & memory confirmation cluster triage (zero LLM, 100% reversible).
 // @synthesis: keyed triage cache on a lightweight (rules, memory, projects, triage_ack) DB fingerprint with singleflight guard, reused pre-computed semantic_embeddings vectors instead of synchronous ONNX forward passes, and pre-normalized O(N) text/scope keys before union-find clustering
 use crate::{args, db::{embeddings, now, rules_ops}, hive::{manager, Hive}, ops};
-use hive_protocol::{embeddings::{cosine_i8_unit, ENTITY_MEMORY, ENTITY_RULE}, rules::{content_words, prose_tokens_overlap}, short, str_val as s};
+use hive_protocol::{embeddings::{cosine_i8_unit, ENTITY_MEMORY, ENTITY_RULE}, short, str_val as s};
+use hive_rules::{content_words, prose_tokens_overlap};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
 

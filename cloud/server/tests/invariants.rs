@@ -1,6 +1,6 @@
 //! Formal DAG, scope-isolation, citation panic-freedom, bugfix-gate, and HTTP latency invariants.
 
-use hive_protocol::rules::{extract_rule_citations, is_protected_path};
+use hive_rules::{extract_rule_citations, is_protected_path};
 use hive_server::{api, db::{self, Db}, hive::{self, ops, Engine, Hive}, http};
 use proptest::prelude::*;
 use serde_json::{json, Value};

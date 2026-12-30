@@ -89,7 +89,7 @@ impl Hive {
             Self::validate_bug_class_completeness(&json!({"invariant": if inv.len() >= s(&prev_data["invariant"]).len() { inv } else { s(&prev_data["invariant"]) }, "category": eff_cat, "detection_pattern": eff_pat, "upstream_source": eff_up, "population_audit_cmd": eff_pop, "prevention_guard": eff_guard}), &eff_cmd)?;
             if touched && !preserve_existing {
                 let eff_diff = self.resolve_task_diff_for_hardcode_check(agent, caller_agent, tid, item);
-                if let Some(hc_msg) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
+                if let Some(hc_msg) = hive_rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
                     let has_sweep = !Self::merge_str_lists(&[&prev_data["sibling_sweep"], &spec["sibling_sweep"]], 24, 180, false).is_empty() && (!eff_guard.is_empty() || !eff_cmd.is_empty());
                     if Self::is_bug_fix_task_classification(&s(&row["title"]), &quote, out, item) && !has_sweep && !Self::diff_has_regression_guard(&eff_diff) {
                         return Err(format!("Single-item hardcode gate: {hc_msg} Sweep sibling occurrences (record non-empty `bug_class.sibling_sweep` + `prevention_guard`) and/or add a regression test in the diff — or explain why a one-off override is genuinely required via `not_a_bug_class_reason`."));
@@ -101,7 +101,7 @@ impl Hive {
         if !raw_no_bc.trim().is_empty() { Self::validate_not_a_bug_class_reason(&raw_no_bc)?; return Ok(()); }
         if !touched || preserve_existing || !Self::end_task_client_supports_field(item, "bug_class", Self::CURRENT_END_TASKS_SCHEMA_VER) { return Ok(()); }
         let eff_diff = self.resolve_task_diff_for_hardcode_check(agent, caller_agent, tid, item);
-        if let Some(hc_msg) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
+        if let Some(hc_msg) = hive_rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
             if Self::is_bug_fix_task_classification(&s(&row["title"]), &quote, out, item) && !Self::diff_has_regression_guard(&eff_diff) {
                 return Err(format!("Bug-fix generalization gate (Single-item hardcode gate): {hc_msg} Sweep sibling occurrences (provide `bug_class` with `sibling_sweep` + `prevention_guard`) and/or add a regression test in the diff — or pass a concrete `not_a_bug_class_reason` if genuinely one-off."));
             }
@@ -119,7 +119,7 @@ impl Hive {
         let (proj, folder) = self.task_project_and_folder(tid);
         if touched && entry["kept_outcome"] != true {
             let eff_diff = self.resolve_task_diff_for_hardcode_check(agent, caller_agent, tid, item);
-            if let Some(h) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
+            if let Some(h) = hive_rules::verifiers::check_single_item_hardcode_diff(&eff_diff) {
                 entry["generalization_warning"] = json!(h);
                 entry["generalization_hint"] = json!(h);
                 self.log(agent, tid, 0, "warning", &h);
@@ -143,7 +143,7 @@ impl Hive {
             return Ok(());
         }
         if touched && entry["kept_outcome"] != true && !already_recorded {
-            if let Some(h) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&s(&item["outcome_diff"])) {
+            if let Some(h) = hive_rules::verifiers::check_single_item_hardcode_diff(&s(&item["outcome_diff"])) {
                 entry["generalization_hint"] = json!(h);
             }
             if Self::is_bug_fix_task_classification(&s(&row["title"]), &quote, out, item) {

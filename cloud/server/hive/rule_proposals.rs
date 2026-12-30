@@ -1,6 +1,7 @@
 //! Non-blocking rule proposals, counterfactual dry-run evaluation, and Glass-Box activation.
 use crate::{args, db::{now, rules_ops}, hive::Hive, ops};
-use hive_protocol::{rules::{dry_run_rule, DryRunOptions}, short, str_val as s};
+use hive_protocol::{short, str_val as s};
+use hive_rules::{dry_run_rule, DryRunOptions};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -82,7 +83,7 @@ pub fn propose_rule(hive: &Hive, body: &Value) -> Result<Value, String> {
         return Ok(json!({"id": ex["id"], "status": "active", "already_active": true}));
     }
     let (ts, dr) = (now(), run_dry_run(hive, &json!({"text":text,"scope":scope,"check_cmd":cmd,"when_json":wj}), &scope, false, 20));
-    let (dr_s, mode) = (dr.to_string(), hive_protocol::rules::infer_enforcement_mode(text, ""));
+    let (dr_s, mode) = (dr.to_string(), hive_rules::infer_enforcement_mode(text, ""));
     if let Some(ex) = hive.db.all("select id, text from rules where active=0 and status='proposed' and coalesce(archived_at,0)=0 and lower(scope)=lower(?)", args!(scope.as_str())).into_iter().find(|r| rules_ops::is_duplicate_rule(&s(&r["text"]), text)) {
         let eid = ex["id"].as_i64().unwrap_or(0);
         hive.db.run("update rules set text=?, quote=case when ?!='' then ? else quote end, check_cmd=case when ?!='' then ? else check_cmd end, when_json=case when ?!='' then ? else when_json end, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, dry_run_json=?, at=? where id=?", args!(text, quote.as_str(), quote.as_str(), cmd.as_str(), cmd.as_str(), wj.as_str(), wj.as_str(), rat.as_str(), rat.as_str(), fm.as_str(), fm.as_str(), tr.as_str(), tr.as_str(), dr_s.as_str(), ts, eid));
@@ -141,8 +142,8 @@ pub fn confirm_rule_proposal(hive: &Hive, id: i64, patch: &Value) -> Result<Valu
         hive.db.run("update rules set dry_run_json=? where id=?", args!(dr.to_string(), id)); hive.bump();
         return Err(format!("Counterfactual dry-run blocked activation ({}). Refine the check/scope or pass acknowledge_hits=true to activate anyway.", s(&dr["summary"])));
     }
-    let (mode, w_val) = (hive_protocol::rules::infer_enforcement_mode(&text, &s(&row["enforcement_mode"])), serde_json::from_str::<Value>(&wj).unwrap_or(Value::Null));
-    let (vk, vc): (String, String) = w_val["check"].as_object().map(|c| (c.get("kind").and_then(Value::as_str).unwrap_or("").into(), Value::Object(c.clone()).to_string())).or_else(|| hive_protocol::rules::verifiers::compile_verifier_for_rule(&text).map(|(k, c)| (k.into(), c.to_string()))).unwrap_or_default();
+    let (mode, w_val) = (hive_rules::infer_enforcement_mode(&text, &s(&row["enforcement_mode"])), serde_json::from_str::<Value>(&wj).unwrap_or(Value::Null));
+    let (vk, vc): (String, String) = w_val["check"].as_object().map(|c| (c.get("kind").and_then(Value::as_str).unwrap_or("").into(), Value::Object(c.clone()).to_string())).or_else(|| hive_rules::verifiers::compile_verifier_for_rule(&text).map(|(k, c)| (k.into(), c.to_string()))).unwrap_or_default();
     hive.db.run("update rules set text=?, scope=?, check_cmd=?, when_json=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, dry_run_json=?, active=1, status='active', archived_at=0, at=? where id=?", args!(text.as_str(), scope.as_str(), cmd.as_str(), wj.as_str(), mode, vk.as_str(), vc.as_str(), dr.to_string(), now(), id));
     let act = hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(row);
     crate::db::embeddings::index_rule_row(&hive.db, &act);

@@ -33,7 +33,7 @@ impl Hive {
     }
 
     pub(crate) fn footprints_overlap(a: &str, b: &str) -> bool {
-        hive_protocol::rules::verifiers::footprints_overlap(a, b)
+        hive_rules::verifiers::footprints_overlap(a, b)
     }
 
     pub(crate) fn is_global_resource_footprint(tok: &str) -> bool {
@@ -101,10 +101,10 @@ impl Hive {
             if lbl.is_empty() { return Err(err.into()); }
             let (det, tr) = (s(&o["detail"]).trim().to_string(), s(&o["tradeoff"]).trim().to_string());
             let detail = if det.is_empty() { tr } else if tr.is_empty() { det } else { format!("{det} — {tr}") };
-            if let Some(err) = hive_protocol::rules::copy_verifiers::check_option_detail_concise(lbl, &detail) {
+            if let Some(err) = hive_rules::copy_verifiers::check_option_detail_concise(lbl, &detail) {
                 return Err(err);
             }
-            out.push(json!({"label": short(lbl, 180), "detail": short(&detail, hive_protocol::rules::copy_verifiers::MAX_OPTION_DETAIL_CHARS), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}));
+            out.push(json!({"label": short(lbl, 180), "detail": short(&detail, hive_rules::copy_verifiers::MAX_OPTION_DETAIL_CHARS), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}));
         }
         if auto_rec && !out.iter().any(|o| o["recommended"] == true) { out[0]["recommended"] = json!(true); }
         Ok(out)

@@ -1,5 +1,6 @@
 //! Outcome image extraction, local upload rewriting, and cross-task recycled-screenshot blocking.
-use hive_protocol::{canonical_folder, rules::verifiers::strip_markdown_code, write_private_atomic};
+use hive_protocol::{canonical_folder, write_private_atomic};
+use hive_rules::verifiers::strip_markdown_code;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ pub(crate) fn default_ledger_path() -> PathBuf {
 }
 fn ledger_lock() -> &'static Mutex<()> { static L: OnceLock<Mutex<()>> = OnceLock::new(); L.get_or_init(|| Mutex::new(())) }
 
-pub(crate) use hive_protocol::rules::sha256_hex;
+pub(crate) use hive_rules::sha256_hex;
 
 fn is_win_abs_path(s: &str) -> bool { let b = s.as_bytes(); (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')) || s.starts_with("\\\\") }
 fn percent_decode(s: &str) -> String {

@@ -43,7 +43,7 @@ pub(crate) fn infer_shared_compute_writes(writes: &[String], reads: &[String], t
 
 impl Hive {
     pub(crate) fn merge_inferred_shared_compute_writes(writes: &mut Vec<String>, reads: &[String], title: &str, quote: &str, is_readonly: bool) { *writes = infer_shared_compute_writes(writes, reads, title, quote, is_readonly); }
-    pub(crate) fn validate_waiting_for_owner_not_parked(why: &str, need: &str, opts: &[Value], fields: &[Value]) -> Result<(), String> { hive_protocol::rules::verifiers::check_passive_waiting_placeholder(why, need, opts, fields).map_or(Ok(()), Err) }
+    pub(crate) fn validate_waiting_for_owner_not_parked(why: &str, need: &str, opts: &[Value], fields: &[Value]) -> Result<(), String> { hive_rules::verifiers::check_passive_waiting_placeholder(why, need, opts, fields).map_or(Ok(()), Err) }
 
     pub(crate) fn shared_resource_wait_progress(&self, auto_deps: &[i64], overlap_paths: &[String], task_project: &str) -> Option<String> {
         let tags: Vec<&str> = overlap_paths.iter().map(String::as_str).filter(|p| Self::is_global_resource_footprint(p)).collect();

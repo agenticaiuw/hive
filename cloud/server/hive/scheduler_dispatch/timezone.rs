@@ -33,7 +33,7 @@ impl Hive {
 
     pub(crate) fn has_active_schema_eval_rule(&self, fn_name: &str) -> bool {
         self.db.get("select 1 from rules where active=1 and lower(coalesce(verifier_kind,''))='schema_eval' and instr(coalesce(verifier_config,''), ?)>0 limit 1", args!(fn_name)).is_some()
-            || self.db.all("select text from rules where active=1 and trim(coalesce(verifier_kind,''))=''", &[]).into_iter().any(|r| hive_protocol::rules::verifiers::compile_verifier_for_rule(&s(&r["text"])).is_some_and(|(k, c)| k == "schema_eval" && c["fn"].as_str() == Some(fn_name)))
+            || self.db.all("select text from rules where active=1 and trim(coalesce(verifier_kind,''))=''", &[]).into_iter().any(|r| hive_rules::verifiers::compile_verifier_for_rule(&s(&r["text"])).is_some_and(|(k, c)| k == "schema_eval" && c["fn"].as_str() == Some(fn_name)))
     }
 
     pub(crate) fn check_raw_utc_rule(&self, text: &str) -> Result<(), String> {
@@ -42,7 +42,7 @@ impl Hive {
         let default_on = tz.as_ref().is_some_and(|(_, o, _)| *o != 0) && crate::hive::settings_catalog::local_timezone_timestamps_enabled(self);
         if !default_on && !self.has_active_schema_eval_rule("check_raw_utc_timestamps") { return Ok(()); }
         let (lbl, off) = tz.as_ref().map_or((None, None), |(_, o, l)| (Some(l.as_str()), Some(*o)));
-        hive_protocol::rules::verifiers::eval_schema_check("check_raw_utc_timestamps", text, lbl, off).map_or(Ok(()), Err)
+        hive_rules::verifiers::eval_schema_check("check_raw_utc_timestamps", text, lbl, off).map_or(Ok(()), Err)
     }
 }
 

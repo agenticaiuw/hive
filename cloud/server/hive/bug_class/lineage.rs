@@ -48,7 +48,7 @@ impl Hive {
 
     pub(crate) fn attach_generalization_context(&self, proj: &str, folder: &str, pairs: &[(String, String)], resp: &mut Value) {
         let ctx: Vec<String> = pairs.iter().flat_map(|(t, q)| [t.clone(), q.clone()]).filter(|x| !x.trim().is_empty()).collect();
-        if let Some(cat) = pairs.iter().find_map(|(t, q)| hive_protocol::rules::verifiers::detect_single_instance_defect(t, q)) {
+        if let Some(cat) = pairs.iter().find_map(|(t, q)| hive_rules::verifiers::detect_single_instance_defect(t, q)) {
             resp["generalization_protocol"] = Self::build_generalization_protocol(cat);
         }
         let lin = self.matching_project_lineage(proj, folder, &ctx, 5);
@@ -75,13 +75,13 @@ impl Hive {
     }
 
     pub(crate) fn maybe_log_hardcode_hint(&self, agent: i64, task: i64, task_row: &Value, cwd: &std::path::Path, base_ref: &str) {
-        if hive_protocol::rules::verifiers::detect_single_instance_defect(&s(&task_row["title"]), &s(&task_row["quote"])).is_none() { return; }
+        if hive_rules::verifiers::detect_single_instance_defect(&s(&task_row["title"]), &s(&task_row["quote"])).is_none() { return; }
         let ev = self.current_evidence(agent);
         if self.db.all("select updated, data_json from objects where kind='bug_class' and status not in ('deleted','archived') order by updated desc limit 20", &[]).into_iter().any(|r| (ev.turn_started_at > 0 && r["updated"].as_i64().unwrap_or(0) >= ev.turn_started_at) || serde_json::from_str::<Value>(&s(&r["data_json"])).ok().and_then(|d| d["_origin"]["task_id"].as_i64()) == Some(task)) {
             return;
         }
         let diff = std::process::Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", "--unified=0", base_ref, "--"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        if let Some(hint) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&diff) {
+        if let Some(hint) = hive_rules::verifiers::check_single_item_hardcode_diff(&diff) {
             self.log(agent, task, 0, if Self::diff_has_regression_guard(&diff) { "hint" } else { "warning" }, &hint);
         }
     }
@@ -99,9 +99,9 @@ impl Hive {
         if !dir.is_dir() || paths.is_empty() { return vec![]; }
         let (bcs, mut out) = (self.matching_bug_classes_for_project(proj, folder, paths, 20), Vec::new());
         for raw in paths {
-            let rel = hive_protocol::rules::rationale::normalize_repo_rel(&dir, raw);
+            let rel = hive_rules::rationale::normalize_repo_rel(&dir, raw);
             if !rel.is_empty() && (agent <= 0 || self.with_evidence_mut(agent, |ev| ev.seen_rationale_paths.insert(rel.clone()))) {
-                if let Some(rat) = hive_protocol::rules::rationale::build_file_rationale(&dir, &rel, &bcs) {
+                if let Some(rat) = hive_rules::rationale::build_file_rationale(&dir, &rel, &bcs) {
                     out.push(rat);
                     if out.len() >= 3 { break; }
                 }
@@ -119,7 +119,7 @@ impl Hive {
         } else {
             return vec![];
         };
-        let mut paths = hive_protocol::rules::rationale::extract_repo_paths_from_text(&dir, prompt);
+        let mut paths = hive_rules::rationale::extract_repo_paths_from_text(&dir, prompt);
         for &ttid in target_tasks {
             if let Some(v) = self.db.get("select data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{ttid}"))).and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()) {
                 for w in v["writes"].as_array().into_iter().flatten().filter_map(Value::as_str) {

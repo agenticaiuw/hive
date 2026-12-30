@@ -46,9 +46,9 @@ impl Hive {
                 "windows_shell" => "Run on Windows",
                 _ => "Run on VM",
             };
-            let rm_targets = hive_protocol::rules::destructive_rm_targets(&cmd);
-            let push = hive_protocol::rules::git_push_target(&cmd);
-            let (drop_table, drop_db) = hive_protocol::rules::has_sql_drop(&cmd);
+            let rm_targets = hive_rules::destructive_rm_targets(&cmd);
+            let push = hive_rules::git_push_target(&cmd);
+            let (drop_table, drop_db) = hive_rules::has_sql_drop(&cmd);
             let mut effects = Vec::new();
             if !rm_targets.is_empty() {
                 effects.push(format!("Delete {} permanently (bypasses Trash).", short(&rm_targets.join(", "), 90)));
@@ -62,17 +62,17 @@ impl Hive {
             if drop_db {
                 effects.push("Drop a database. This deletes all its tables and records.".into());
             }
-            if let Some(why) = hive_protocol::rules::is_production_deploy_shell_in(&cmd, cwd) {
+            if let Some(why) = hive_rules::is_production_deploy_shell_in(&cmd, cwd) {
                 if effects.is_empty() {
                     return Some(("publish_action", format!("{where_lbl}: {why} (requires explicit owner approval).")));
                 }
                 effects.push(format!("{why} (requires explicit owner approval)."));
-            } else if let Some(why) = hive_protocol::rules::is_hive_restart_shell(&cmd) {
+            } else if let Some(why) = hive_rules::is_hive_restart_shell(&cmd) {
                 if effects.is_empty() {
                     return Some(("restart_hive", format!("{where_lbl}: {why}.")));
                 }
                 effects.push(format!("{why}."));
-            } else if let Some(why) = hive_protocol::rules::is_one_way_shell_in(&cmd, cwd) {
+            } else if let Some(why) = hive_rules::is_one_way_shell_in(&cmd, cwd) {
                 if why.starts_with("outbound email/message") && effects.is_empty() {
                     return Some(("outbound_message", format!("{where_lbl}: {why}.")));
                 }
@@ -87,14 +87,14 @@ impl Hive {
             }
         }
         if name == "browser_js" {
-            if let Some(summary) = hive_protocol::rules::classify_browser_js_publish(&s(&a["code"]), &s(&a["target_url"])) {
+            if let Some(summary) = hive_rules::classify_browser_js_publish(&s(&a["code"]), &s(&a["target_url"])) {
                 return Some(("publish_action", summary));
             }
         }
         if matches!(name, "send_email" | "reply_or_forward_email" | "schedule_email" | "phone_send_sms")
             || name.ends_with("_send_message")
         {
-            return Some(("outbound_message", hive_protocol::rules::format_outbound_tool_summary(name, a)));
+            return Some(("outbound_message", hive_rules::format_outbound_tool_summary(name, a)));
         }
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {
             return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
@@ -127,7 +127,7 @@ impl Hive {
                 .map(|(u, ex, _)| (u, ex))
                 .unwrap_or_else(|| (s(&a["target_url"]), String::new()));
             let typed = self.typed_fields_for_tab(&br, tab);
-            if let Some((summary, preview)) = hive_protocol::rules::format_browser_approval(
+            if let Some((summary, preview)) = hive_rules::format_browser_approval(
                 Some(&s(&a["code"])), "", "", &url, &excerpt, &typed, &s(&a["preview"]),
             ) {
                 return Some(("publish_action", summary, self.browser_target_app(a), url, preview, s(&a["preview_html"])));
@@ -188,7 +188,7 @@ impl Hive {
             if let Some((url, excerpt, els)) = self.cached_browser_tab(&br, tab) {
                 if let Some((role, label)) = els.get(&el_i) {
                     let typed = self.typed_fields_for_tab(&br, tab);
-                    if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, label, role, &url, &excerpt, &typed, &s(&a["preview"])) {
+                    if let Some((summary, detail)) = hive_rules::format_browser_approval(None, label, role, &url, &excerpt, &typed, &s(&a["preview"])) {
                         return Some(("publish_action", summary, self.browser_target_app(a), url, detail, s(&a["preview_html"])));
                     }
                 }
@@ -200,7 +200,7 @@ impl Hive {
                 let g = self.ui_elements.lock().unwrap();
                 if let Some((ctx, excerpt, els)) = g.get(&format!("mac:{}", app.to_ascii_lowercase())) {
                     if let Some((role, label)) = els.get(&el_i) {
-                        if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, label, role, ctx, excerpt, &[], &s(&a["preview"])) {
+                        if let Some((summary, detail)) = hive_rules::format_browser_approval(None, label, role, ctx, excerpt, &[], &s(&a["preview"])) {
                             return Some(("publish_action", summary, app, String::new(), detail, s(&a["preview_html"])));
                         }
                     }

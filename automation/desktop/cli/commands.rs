@@ -96,7 +96,7 @@ pub fn dispatch(args: &[String]) {
                 else if !args[i].starts_with('-') { dir = std::path::PathBuf::from(&args[i]); i += 1; }
                 else { i += 1; }
             }
-            match hive_protocol::rules::verifiers::run_cli_verify(&dir, &base) {
+            match hive_rules::verifiers::run_cli_verify(&dir, &base) {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => fail(e),
             }

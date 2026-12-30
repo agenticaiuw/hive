@@ -46,7 +46,7 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     assert!(hive.tool_inner("end_tasks", &json!({"task":s2_id,"done":true,"outcome":"Done\n![B](/api/files/proof-a.png)"}), nt_aid, nt_tid).unwrap_err().contains("Duplicate visual proof"));
     hive.tool_inner("end_tasks", &json!({"task":s2_id,"done":true,"outcome":"Done\n![B](/api/files/proof-b.png)"}), nt_aid, nt_tid).unwrap();
     let _ = std::fs::remove_file(fdir.join("proof-a.png")); let _ = std::fs::remove_file(fdir.join("proof-b.png"));
-    assert_eq!((hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "trash /tmp/foo"})), hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "rm -rf ~/Documents"}))), (hive_protocol::rules::EffectClass::ReversibleLocal, hive_protocol::rules::EffectClass::IrreversibleDestructive));
+    assert_eq!((hive_rules::classify_tool_effect("mac_shell", &json!({"command": "trash /tmp/foo"})), hive_rules::classify_tool_effect("mac_shell", &json!({"command": "rm -rf ~/Documents"}))), (hive_rules::EffectClass::ReversibleLocal, hive_rules::EffectClass::IrreversibleDestructive));
     hive.drop_task(f1_id); assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(f2_id)).unwrap()["status"])), ("dropped".into(), "dropped".into()));
 }
 #[test]

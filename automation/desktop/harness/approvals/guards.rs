@@ -1,6 +1,6 @@
 //! Mac foreground window guards and staged anti-bloat approval verification helpers.
 use super::super::{hook::{deny_pretool, PRETOOL_CACHE_TTL}, hook_state, mcp::Hive, urlencode};
-use hive_protocol::rules::{
+use hive_rules::{
     bloat_report_staged_with_resolver, check_mac_apple_foreground, check_mac_background_window_cmd,
     check_mac_background_window_cmd_local, is_valid_approval_id,
 };
