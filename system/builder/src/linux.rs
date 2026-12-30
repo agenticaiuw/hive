@@ -125,6 +125,6 @@ pub(crate) fn execute_linux_job(
     }
 
     *phase.lock().unwrap() = "upload-r2".into();
-    let uploaded = upload_out_dir(cfg, sha, &out, false, true, true, log_buf)?;
+    let uploaded = upload_out_dir(cfg, sha, &out, false, true, false, log_buf)?; // never advance Mac latest/version from Linux CI
     Ok((format!("Linux verify + release uploaded {} artifact(s)", uploaded.len()), uploaded))
 }

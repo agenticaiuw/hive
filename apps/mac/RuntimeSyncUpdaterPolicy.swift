@@ -129,19 +129,17 @@ extension IdeStore {
         return .none
     }
 
-    nonisolated static func fallbackRemoteReleaseSha(
-        forceLocalBuild: Bool, failedChoice: InstallSourceChoice, effectiveReadySha: String?, remoteSha: String?, remAncReady: Bool
-    ) -> String? {
-        guard !forceLocalBuild, failedChoice == .buildLocal,
-              let rem = validGitSha(remoteSha), !remAncReady,
-              !sameGitSha(effectiveReadySha, rem) else { return nil }
-        return rem
+    nonisolated static func fallbackRemoteReleaseSha(forceLocalBuild: Bool, failedChoice: InstallSourceChoice, effectiveReadySha: String?, remoteSha: String?, remAncReady: Bool) -> String? {
+        guard !forceLocalBuild, failedChoice == .buildLocal, let rem = validGitSha(remoteSha), !remAncReady, !sameGitSha(effectiveReadySha, rem) else { return nil }; return rem
     }
-
     nonisolated static func fallbackAfterLocalBuildFailure(forceLocalBuild: Bool, failedChoice: InstallSourceChoice, stagedPendingValidNewer: Bool, effectiveReadySha: String?, remoteSha: String?, remAncReady: Bool) -> BuildFailureFallback {
         guard !forceLocalBuild, failedChoice == .buildLocal else { return .none }
-        if stagedPendingValidNewer { return .staged }
-        return fallbackRemoteReleaseSha(forceLocalBuild: forceLocalBuild, failedChoice: failedChoice, effectiveReadySha: effectiveReadySha, remoteSha: remoteSha, remAncReady: remAncReady).map(BuildFailureFallback.downloadRemote) ?? .none
+        return stagedPendingValidNewer ? .staged : (fallbackRemoteReleaseSha(forceLocalBuild: forceLocalBuild, failedChoice: failedChoice, effectiveReadySha: effectiveReadySha, remoteSha: remoteSha, remAncReady: remAncReady).map(BuildFailureFallback.downloadRemote) ?? .none)
+    }
+    nonisolated static func downloadedReleaseRejection(unpackedSha: String?, unpackedVersion: String?, unpackedDate: Date?, installedSha: String?, installedVersion: String?, installedDate: Date?, runningSha: String? = nil, runningVersion: String? = nil, runningDate: Date? = nil, unpackedIsAncestorOfInstalled: Bool = false) -> String? {
+        if isStagedPendingNewerThanInstalled(pendingValid: true, pendingSha: unpackedSha, pendingVersion: unpackedVersion, pendingDate: unpackedDate, installedSha: installedSha, installedVersion: installedVersion, installedDate: installedDate, runningSha: runningSha, runningVersion: runningVersion, runningDate: runningDate, pendingIsAncestorOfInstalled: unpackedIsAncestorOfInstalled) { return nil }
+        let dl = [unpackedVersion, unpackedSha.map { String($0.prefix(7)) }].compactMap { $0 }.joined(separator: " / "), cur = [installedVersion ?? runningVersion, (validGitSha(installedSha) ?? validGitSha(runningSha)).map { String($0.prefix(7)) }].compactMap { $0 }.joined(separator: " / ")
+        return "Downloaded release (\(dl.isEmpty ? "unknown" : dl)) is not newer than installed Hive (\(cur.isEmpty ? "current" : cur)) — remote release archive is stale"
     }
 
     nonisolated static func isUpdateFailureDetail(_ detail: String) -> Bool {

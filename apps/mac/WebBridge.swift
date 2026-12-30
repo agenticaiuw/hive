@@ -91,7 +91,7 @@ final class HiveWebBridge: NSObject, WKScriptMessageHandler {
         return [
             "connected": connected, "mode": !connected ? "offline" : (s.isRemoteNode ? "cloud" : "local"), "baseUrl": s.node?.base ?? s.serverAddress,
             "appVersion": (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0", "gitSha": (Bundle.main.object(forInfoDictionaryKey: "HiveGitSha") as? String) ?? "",
-            "updateAvailable": s.macUpdateAvailable || s.macUpdateInstalling || s.macUpdateNeedsRestart, "updateVersion": updateVer, "tccMissing": tcc, "notice": notice,
+            "updateAvailable": s.macUpdateAvailable || s.macUpdateInstalling || s.macUpdateNeedsRestart, "updateVersion": updateVer, "updateInstalling": s.macUpdateInstalling, "updateDetail": s.macUpdateDetail, "tccMissing": tcc, "notice": notice,
         ]
     }
     func ttsStatusPayload() -> [String: Any] {

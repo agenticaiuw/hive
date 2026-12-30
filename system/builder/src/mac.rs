@@ -83,24 +83,21 @@ codesign -f -s "$id" -o runtime --timestamp out/hive-server-macos
 system/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
 mkdir -p out/s && cp -R out/hive-server-macos "out/Hive Server.app" out/s/ && ditto -c -k out/s out/server.zip
 notarize() {{
-  local attempt rc=1
+  local attempt rc=1 kf=""
+  if [ -n "${{HIVE_NOTARY_KEY_PATH:-}}" ] && [ -f "${{HIVE_NOTARY_KEY_PATH}}" ] && [ -n "${{ASC_KEY_ID:-}}" ] && [ -n "${{ASC_ISSUER_ID:-}}" ]; then kf="${{HIVE_NOTARY_KEY_PATH}}"
+  elif [ -n "${{ASC_KEY_P8:-}}" ] && [ -n "${{ASC_KEY_ID:-}}" ] && [ -n "${{ASC_ISSUER_ID:-}}" ]; then if [ -f "${{ASC_KEY_P8}}" ]; then kf="${{ASC_KEY_P8}}"; else kf="out/.notary-key.p8"; printf '%s\n' "${{ASC_KEY_P8}}" > "$kf" && chmod 600 "$kf"; fi; fi
   for attempt in 1 2 3; do
     rc=0
-    xcrun notarytool submit "$1" --keychain-profile "{np}" --wait >"$2" 2>&1 || rc=$?
+    if [ -n "$kf" ]; then xcrun notarytool submit "$1" --key "$kf" --key-id "${{ASC_KEY_ID}}" --issuer "${{ASC_ISSUER_ID}}" --wait >"$2" 2>&1 || rc=$?
+    else xcrun notarytool submit "$1" --keychain-profile "{np}" --wait >"$2" 2>&1 || rc=$?; if [ "$rc" -ne 0 ] && grep -q "No Keychain password item found" "$2" && [ -f "$HOME/Library/Keychains/login.keychain-db" ]; then rc=0; xcrun notarytool submit "$1" --keychain-profile "{np}" --keychain "$HOME/Library/Keychains/login.keychain-db" --wait >"$2" 2>&1 || rc=$?; fi; fi
     cat "$2"
-    if [ "$rc" -eq 0 ] && grep -q "status: Accepted" "$2"; then return 0; fi
+    if [ "$rc" -eq 0 ] && grep -q "status: Accepted" "$2"; then rm -f out/.notary-key.p8; return 0; fi
+    grep -q "No Keychain password item found" "$2" && echo "Hint: screen-locked Data Protection Keychain hides profile '{np}'; store in login.keychain-db or set HIVE_NOTARY_KEY_PATH+ASC_KEY_ID+ASC_ISSUER_ID." >&2 || true
     [ "$attempt" -lt 3 ] && sleep 10
   done
-  return 1
+  rm -f out/.notary-key.p8; return 1
 }}
-staple_retry() {{
-  local attempt
-  for attempt in 1 2 3 4; do
-    if xcrun stapler staple "$1"; then return 0; fi
-    [ "$attempt" -lt 4 ] && sleep 5
-  done
-  return 1
-}}
+staple_retry() {{ for a in 1 2 3 4; do xcrun stapler staple "$1" && return 0; [ "$a" -lt 4 ] && sleep 5; done; return 1; }}
 notarize out/app.zip out/notary-app.log & p1=$!
 notarize out/server.zip out/notary-server.log & p2=$!
 wait "$p1"

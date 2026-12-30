@@ -3,25 +3,25 @@ import Foundation
 // MARK: - Mac Update Download, Local Fast Build, Install & Restart Execution
 
 extension IdeStore {
-    nonisolated private static func downloadAndStageRemoteRelease(sha: String, to pending: String, minExeDate: Date) async -> String? {
-        let fm = FileManager.default
-        let dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)", zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
+    nonisolated private static func downloadAndStageRemoteRelease(sha: String, to pending: String, minExeDate: Date, installedPath: String = "/Applications/Hive.app", runningSha: String? = nil, runningVersion: String? = nil, runningDate: Date? = nil, repoDir: String = "", hasGit: Bool = false) async -> String? {
+        let fm = FileManager.default, dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)", zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
         defer { try? fm.removeItem(atPath: dlDir) }
         do {
             try fm.createDirectory(atPath: unpackDir, withIntermediateDirectories: true)
             var downloadedTempURL: URL? = nil
             for base in [latestReleaseZipURL, fallbackReleaseZipURL] {
                 if let (tempURL, resp) = try? await URLSession.shared.download(for: URLRequest(url: cacheBustedURL(base, key: "v", value: sha), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)),
-                   (resp as? HTTPURLResponse)?.statusCode == 200 {
-                    downloadedTempURL = tempURL
-                    break
-                }
+                   (resp as? HTTPURLResponse)?.statusCode == 200 { downloadedTempURL = tempURL; break }
             }
             guard let tempURL = downloadedTempURL else { throw NSError(domain: "HiveUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn’t download Hive release"]) }
             try fm.moveItem(at: tempURL, to: URL(fileURLWithPath: zipPath))
             guard try spawnTool("/usr/bin/ditto", ["-x", "-k", zipPath, unpackDir], wait: true) == 0 else { throw NSError(domain: "HiveUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn’t unpack downloaded Hive update"]) }
             let unpackedApp = unpackDir + "/Hive.app"
             guard fm.fileExists(atPath: unpackedApp) else { throw NSError(domain: "HiveUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Downloaded archive missing Hive.app"]) }
+            let exeDate: (String) -> Date? = { (try? fm.attributesOfItem(atPath: $0)[.modificationDate]) as? Date }
+            let uSha = bundleGitSha(at: unpackedApp), dSha = bundleGitSha(at: installedPath), baseSha = validGitSha(dSha) ?? validGitSha(runningSha)
+            let uAnc = hasGit && uSha != nil && baseSha != nil && !sameGitSha(uSha, baseSha) && gitIsAncestor(repoDir: repoDir, ancestor: uSha!, descendant: baseSha!)
+            if let staleErr = downloadedReleaseRejection(unpackedSha: uSha, unpackedVersion: bundleShortVersion(at: unpackedApp), unpackedDate: exeDate(unpackedApp + "/Contents/MacOS/HiveIDE"), installedSha: dSha, installedVersion: bundleShortVersion(at: installedPath), installedDate: exeDate(installedPath + "/Contents/MacOS/HiveIDE"), runningSha: runningSha, runningVersion: runningVersion, runningDate: runningDate, unpackedIsAncestorOfInstalled: uAnc) { return staleErr }
             return stageNotarizedApp(from: unpackedApp, to: pending, minExeDate: minExeDate, unnotarizedError: "Downloaded build failed notarization/stapler verification")
         } catch { return error.localizedDescription }
     }
@@ -123,13 +123,13 @@ extension IdeStore {
                     case .downloadRemote(let fallbackSha):
                         let note = "Local build failed — falling back to GitHub release \(fallbackSha.prefix(7))…"
                         await MainActor.run { [weak self] in self?.macUpdateDetail = note; self?.flash(note); NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
-                        if let dlErr = await Self.downloadAndStageRemoteRelease(sha: fallbackSha, to: pending, minExeDate: postMinDate) { errMsg = "\(buildErr); GitHub fallback failed: \(dlErr)" } else { fellBackToRemoteSha = fallbackSha }
+                        if let dlErr = await Self.downloadAndStageRemoteRelease(sha: fallbackSha, to: pending, minExeDate: postMinDate, installedPath: diskPath, runningSha: state.runSha, runningVersion: runVer, runningDate: state.runDate, repoDir: repoDir, hasGit: hasGit) { errMsg = "\(buildErr); GitHub fallback failed: \(dlErr)" } else { fellBackToRemoteSha = fallbackSha }
                     case .none: errMsg = buildErr
                     }
                 }
             case .stageLocalApp: errMsg = Self.stageNotarizedApp(from: source, to: pending, minExeDate: effectiveMinDate, unnotarizedError: "Can’t install unnotarized or unstapled build — run package.sh mac-fast or mac first")
             case .staged: Self.ensureMinExeDate(at: pending, minDate: effectiveMinDate)
-            case .downloadRemote(let rem): errMsg = await Self.downloadAndStageRemoteRelease(sha: rem, to: pending, minExeDate: effectiveMinDate)
+            case .downloadRemote(let rem): errMsg = await Self.downloadAndStageRemoteRelease(sha: rem, to: pending, minExeDate: effectiveMinDate, installedPath: diskPath, runningSha: state.runSha, runningVersion: runVer, runningDate: state.runDate, repoDir: repoDir, hasGit: hasGit)
             case .none: break
             }
             let repoDirtyFinal = localRepoDirty, errFinal = errMsg, remoteFallbackFinal = fellBackToRemoteSha, stagedFallbackFinal = fellBackToStaged

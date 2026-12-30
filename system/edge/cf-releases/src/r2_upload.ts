@@ -101,7 +101,7 @@ export async function handlePromoteRelease(req: Request, url: URL, env: Releases
     });
     promoted.push(dstKey);
   }
-  if (b.write_version !== false) {
+  if (b.write_version !== false && promoted.includes(`${tag}/Hive-Mac.zip`)) {
     const verKey = `${tag}/version`;
     await env.RELEASES.put(verKey, `${sha.slice(0, 12)}\n`, {
       httpMetadata: { contentType: 'text/plain; charset=utf-8' },

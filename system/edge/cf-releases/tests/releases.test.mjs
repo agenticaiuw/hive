@@ -369,3 +369,51 @@ test('classifyChangedFiles marks fork PRs check-only and filters Windows-only pa
     [{ platform: 'linux', runMode: 'check' }, { platform: 'mac', runMode: 'phone' }]
   );
 });
+
+test('promote never advances latest/version when Hive-Mac.zip is absent (Linux-only promotion)', async () => {
+  const { env } = createTestEnv();
+  const macSha = 'aaaa1111bbbb';
+  const linuxSha = 'cccc2222dddd';
+
+  // Seed latest/Hive-Mac.zip and latest/version at macSha
+  await handleReleasesRequest(
+    new Request(`https://hive-releases.pages.dev/api/upload/v/${macSha}/Hive-Mac.zip`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer builder-secret-123' },
+      body: 'MAC_ZIP_BYTES',
+    }),
+    env
+  );
+  const macPromo = await (await handleReleasesRequest(
+    new Request('https://hive-releases.pages.dev/api/releases/promote', {
+      method: 'POST',
+      headers: { authorization: 'Bearer builder-secret-123', 'content-type': 'application/json' },
+      body: JSON.stringify({ sha: macSha, tag: 'latest', assets: ['Hive-Mac.zip'], write_version: true }),
+    }),
+    env
+  )).json();
+  assert.ok(macPromo.promoted.includes('latest/version'));
+
+  // Promote Linux-only artifact at a newer SHA even if caller passes write_version: true
+  await handleReleasesRequest(
+    new Request(`https://hive-releases.pages.dev/api/upload/v/${linuxSha}/hive-server-linux-aarch64`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer builder-secret-123' },
+      body: 'LINUX_BIN',
+    }),
+    env
+  );
+  const linuxPromo = await (await handleReleasesRequest(
+    new Request('https://hive-releases.pages.dev/api/releases/promote', {
+      method: 'POST',
+      headers: { authorization: 'Bearer builder-secret-123', 'content-type': 'application/json' },
+      body: JSON.stringify({ sha: linuxSha, tag: 'latest', assets: ['hive-server-linux-aarch64'], write_version: true }),
+    }),
+    env
+  )).json();
+  assert.ok(linuxPromo.promoted.includes('latest/hive-server-linux-aarch64'));
+  assert.ok(!linuxPromo.promoted.includes('latest/version'), 'Linux-only promote must never overwrite latest/version');
+
+  const verRes = await handleReleasesRequest(new Request('https://hive-releases.pages.dev/latest/version'), env);
+  assert.equal((await verRes.text()).trim(), macSha);
+});

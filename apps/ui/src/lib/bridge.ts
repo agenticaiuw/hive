@@ -6,7 +6,7 @@ export interface NativeCapabilities {
 }
 export interface NativeHostStatus {
   connected: boolean; mode?: 'cloud' | 'local' | 'offline'; baseUrl?: string; appVersion?: string;
-  gitSha?: string; updateAvailable?: boolean; updateVersion?: string; tccMissing?: string[]; notice?: string;
+  gitSha?: string; updateAvailable?: boolean; updateVersion?: string; updateInstalling?: boolean; updateDetail?: string; tccMissing?: string[]; notice?: string;
 }
 export interface NativeTtsStatus { speaking: boolean; label: string; localInstalled: boolean; installing: boolean; }
 export interface NativeEventMap {
