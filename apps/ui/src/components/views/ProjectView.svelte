@@ -10,8 +10,8 @@
   type OlderRes = HiveTask[] | { tasks?: HiveTask[]; has_more?: boolean } | void;
   type RowItem = { t: ThreadTask; done: boolean; unread: boolean; elapsed: string; parked: boolean };
 
-  let { projectSlug, tab, tasks, prompts, now, unreadDoneCount = 0, hasMorePrompts, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, onopenhivelink, oncontextmenu, onmarkallread, onresume, onlightbox, onopensubagent, onquote }: {
-    projectSlug: string; tab: ProjectTab; tasks: HiveTask[]; prompts: TimelinePrompt[]; now: number; unreadDoneCount?: number; hasMorePrompts?: boolean;
+  let { projectSlug, tab, tasks, prompts, now, unreadDoneCount = 0, draftTaskIds, hasMorePrompts, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, onopenhivelink, oncontextmenu, onmarkallread, onresume, onlightbox, onopensubagent, onquote }: {
+    projectSlug: string; tab: ProjectTab; tasks: HiveTask[]; prompts: TimelinePrompt[]; now: number; unreadDoneCount?: number; draftTaskIds?: ReadonlySet<number>; hasMorePrompts?: boolean;
     onloadearlierprompts?: (beforeAt: number) => Promise<TimelinePrompt[] | { prompts?: TimelinePrompt[]; has_more?: boolean } | void> | void;
     onloadolderdone?: (opts: { beforeId: number; beforeUpdated: number }) => Promise<OlderRes> | OlderRes;
     onopentask: (id: number) => void; onopenfile: (opts: { path: string; commit?: string; diff?: string; line?: number }) => void; onopenhivelink?: (href: string) => void; oncontextmenu: (m: TaskContextMenuState) => void;
@@ -71,7 +71,7 @@
   <div class="pv-row-wrap">
     <button type="button" class={['flat-row pv-row-hit', r.done && !r.unread && 'is-read']} data-task-row={r.t.id} data-task-unread={r.unread ? '1' : '0'} onclick={() => onopentask(r.t.id)} oncontextmenu={(e) => openCtx(e, r.t)}>
       <span class="row-title">{cleanLabel(r.t.title)}</span>
-      <span class="row-end">{#if r.t.status === 'needs'}<span class="pill alert">Needs input</span>{:else if r.t.status === 'working'}<span class="pill accent tabular" data-wall-clock="1">{r.elapsed || 'Working'}</span>{:else if r.parked}<span class="pill" data-parked-label={r.t.id}>Parked</span>{:else if r.unread}<span class="dot" aria-label="Unread"></span>{/if}{#if r.done}<span class="tabular">{formatRelativeTime(taskDisplayTime(r.t), now)}</span>{:else if r.t.status !== 'working' && r.elapsed}<span class="tabular">{r.elapsed}</span>{/if}</span>
+      <span class="row-end">{#if draftTaskIds?.has(r.t.id)}<span class="pv-draft" data-task-draft={r.t.id} title="Unfinished draft"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg><span>Draft</span></span>{/if}{#if r.t.status === 'needs'}<span class="pill alert">Needs input</span>{:else if r.t.status === 'working'}<span class="pill accent tabular" data-wall-clock="1">{r.elapsed || 'Working'}</span>{:else if r.parked}<span class="pill" data-parked-label={r.t.id}>Parked</span>{:else if r.unread}<span class="dot" aria-label="Unread"></span>{/if}{#if r.done}<span class="tabular">{formatRelativeTime(taskDisplayTime(r.t), now)}</span>{:else if r.t.status !== 'working' && r.elapsed}<span class="tabular">{r.elapsed}</span>{/if}</span>
     </button>
     {#if r.parked}<button type="button" class="btn pv-act" data-resume-task={r.t.id} disabled={Boolean(resuming[r.t.id])} onclick={() => void handleResume(r.t.id)}>{resuming[r.t.id] ? 'Resuming…' : 'Resume'}</button>{/if}
     {#if childCount > 0}<button type="button" class="btn ghost pv-act tabular" data-thread-toggle={rootKey} aria-expanded={expanded} aria-label="Toggle follow-up thread" onclick={() => { threadToggles = { ...threadToggles, [rootKey]: !expanded }; }}><span>{childCount}</span><ChevronIcon rotated={expanded} size={12} /></button>{/if}
@@ -98,5 +98,6 @@
 </div>
 <style>
   .pv-row-wrap { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); } .pv-row-hit { flex: 1; min-width: 0; border-bottom: 0; }
+  .pv-draft { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-size: var(--t-meta); flex: none; }
   .pv-act { flex: none; padding: 4px 8px; } .pv-children { padding-left: 20px; } .pv-more-wrap { display: flex; justify-content: center; padding-top: 6px; }
 </style>

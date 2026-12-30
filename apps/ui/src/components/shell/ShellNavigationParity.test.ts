@@ -283,4 +283,184 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
       window.removeEventListener('hashchange', onHashChange);
     }
   });
+
+  it('preserves last active tab and selected task per project across Settings round-trips and returns Back to owning project (never Home)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const m = String(input).match(/\/api\/tasks\/(\d+)\/outcome$/);
+      if (m) return okJson({ id: Number(m[1]), title: `Task ${m[1]}`, project: 'alpha', status: 'done', outcome: 'Done' });
+      return okJson({ ok: true, prompts: [] });
+    });
+    const store = createHiveStore(), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
+      tasks: [
+        { id: 1, title: 'Alpha done task', project: 'alpha', status: 'done', updated: 3000 },
+        { id: 2, title: 'Alpha running task', project: 'alpha', status: 'working', updated: 2000 },
+        { id: 3, title: 'Beta task', project: 'beta', status: 'open', updated: 4000 },
+      ],
+      subagents: [], approvals: [],
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+
+    // 1. Project Alpha -> Done tab -> Task #1 -> Settings -> click Alpha in Sidebar -> restores Done + Task #1
+    host.querySelector<HTMLButtonElement>('[data-project-slug="alpha"]')!.click(); flushSync();
+    expect(window.location.hash).toBe('#project=alpha');
+    host.querySelector<HTMLButtonElement>('[data-project-tab="done"]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-task-row="1"]')!.click(); flushSync();
+    expect(store.selectedTaskId).toBe(1);
+    expect(store.projectTab).toBe('done');
+    expect(window.location.hash).toBe('#task=1');
+
+    store.openSettings('general'); flushSync();
+    expect(store.route).toBe('settings');
+    host.querySelector<HTMLButtonElement>('[data-project-slug="alpha"]')!.click(); flushSync();
+    expect(store.route).toBe('project');
+    expect(store.projectSlug).toBe('alpha');
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBe(1);
+
+    // 2. Clicking already-active Alpha in Sidebar while inside Task #1 returns to Done list tab (NOT Prompts, NOT Home)
+    host.querySelector<HTMLButtonElement>('[data-project-slug="alpha"]')!.click(); flushSync();
+    expect(store.route).toBe('project');
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBeNull();
+
+    // 3. In progress tab survives Settings round-trip with no task selected
+    host.querySelector<HTMLButtonElement>('[data-project-tab="in_progress"]')!.click(); flushSync();
+    store.openSettings('general'); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-project-slug="alpha"]')!.click(); flushSync();
+    expect(store.projectTab).toBe('in_progress');
+    expect(store.selectedTaskId).toBeNull();
+
+    // 4. In-app TopBar Back button returns from Task #1 directly to Alpha Done tab (never Home)
+    host.querySelector<HTMLButtonElement>('[data-project-tab="done"]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-task-row="1"]')!.click(); flushSync();
+    expect(window.location.hash).toBe('#task=1');
+    host.querySelector<HTMLButtonElement>('[data-topbar-back="1"]')!.click(); flushSync();
+    expect(store.route).toBe('project');
+    expect(store.projectSlug).toBe('alpha');
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBeNull();
+    expect(window.location.hash).toBe('#project=alpha');
+
+    // 5. Browser Back (popstate to #project=alpha) returns from Task #1 directly to Alpha Done tab (never Home)
+    host.querySelector<HTMLButtonElement>('[data-task-row="1"]')!.click(); flushSync();
+    expect(window.location.hash).toBe('#task=1');
+    window.history.replaceState(null, '', '/#project=alpha');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    flushSync();
+    expect(store.route).toBe('project');
+    expect(store.projectSlug).toBe('alpha');
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBeNull();
+
+    // 6. Opening Task #1 directly from Home and clicking TopBar Back returns to Alpha (never Home)
+    store.route = 'home'; flushSync();
+    store.openTask(1); flushSync();
+    expect(store.projectSlug).toBe('alpha');
+    host.querySelector<HTMLButtonElement>('[data-topbar-back="1"]')!.click(); flushSync();
+    expect(store.route).toBe('project');
+    expect(store.projectSlug).toBe('alpha');
+    expect(store.projectTab).toBe('done');
+
+    // 7. Dropping the remembered task cleanly falls back to Alpha's remembered tab without reopening the dropped task
+    store.openTask(1); flushSync();
+    store.openSettings('general'); flushSync();
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
+      tasks: [
+        { id: 1, title: 'Alpha done task', project: 'alpha', status: 'dropped', updated: 3000 },
+        { id: 2, title: 'Alpha running task', project: 'alpha', status: 'working', updated: 2000 },
+      ],
+      subagents: [], approvals: [],
+    });
+    host.querySelector<HTMLButtonElement>('[data-project-slug="alpha"]')!.click(); flushSync();
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBeNull();
+
+    unmount(app);
+  });
+
+  it('surfaces unfinished draft indicators across Sidebar project row, Tasks list row, and TopBar tabs/header and clears them immediately', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => okJson({ ok: true, id: 10, title: 'Done draft task', project: 'alpha', status: 'done', outcome: 'Done', prompts: [] }));
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
+      tasks: [
+        { id: 10, title: 'Done draft task', project: 'alpha', status: 'done', updated: 3000 },
+        { id: 11, title: 'Working clean task', project: 'alpha', status: 'working', updated: 2000 },
+      ],
+      subagents: [], approvals: [],
+    });
+    store.openProject('alpha', 'done');
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+
+    // Initially no draft indicators anywhere
+    expect(host.querySelector('[data-row-draft="1"]')).toBeNull();
+    expect(host.querySelector('[data-task-draft="10"]')).toBeNull();
+    expect(host.querySelector('[data-tab-draft]')).toBeNull();
+
+    // Whitespace/empty HTML draft does NOT trigger indicators
+    localStorage.setItem('hive:composer:draft:task:10', JSON.stringify({ html: '<div><br></div>', quotes: [] }));
+    window.dispatchEvent(new CustomEvent('hive:draft-change'));
+    flushSync();
+    expect(host.querySelector('[data-row-draft="1"]')).toBeNull();
+    expect(host.querySelector('[data-task-draft="10"]')).toBeNull();
+    expect(host.querySelector('[data-tab-draft]')).toBeNull();
+
+    // Real task-reply draft triggers Sidebar alpha row, Done tab, and Task #10 row (not beta, not other tabs, not Task #11)
+    localStorage.setItem('hive:composer:draft:task:10', JSON.stringify({ html: 'Half written reply', quotes: [] }));
+    window.dispatchEvent(new CustomEvent('hive:draft-change'));
+    flushSync();
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-draft="1"]')).not.toBeNull();
+    expect(host.querySelector('[data-project-slug="beta"] [data-row-draft="1"]')).toBeNull();
+    expect(host.querySelector('[data-task-draft="10"]')).not.toBeNull();
+    expect(host.querySelector('[data-tab-draft="done"]')).not.toBeNull();
+    expect(host.querySelector('[data-tab-draft="prompts"]')).toBeNull();
+    expect(host.querySelector('[data-tab-draft="in_progress"]')).toBeNull();
+    expect(host.querySelector('[data-tab-draft="not_started"]')).toBeNull();
+
+    // Opening Task #10 also shows quiet Draft indicator beside TopBar Back button without mutating Back button text
+    host.querySelector<HTMLButtonElement>('[data-task-row="10"]')!.click(); flushSync();
+    expect(host.querySelector('[data-topbar-back="1"]')?.textContent?.trim()).toBe('alpha');
+    expect(host.querySelector('[data-topbar-draft="1"]')).not.toBeNull();
+
+    // Clearing the composer draft removes all indicators immediately (both in Task Detail and after returning to Done list)
+    const ed = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    ed.innerHTML = '';
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+    await Promise.resolve();
+    flushSync();
+    expect(host.querySelector('[data-topbar-draft="1"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-topbar-back="1"]')!.click(); flushSync();
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-draft="1"]')).toBeNull();
+    expect(host.querySelector('[data-task-draft="10"]')).toBeNull();
+    expect(host.querySelector('[data-tab-draft]')).toBeNull();
+
+    // Storage event updates task draft indicator on project list view and clears cleanly
+    localStorage.setItem('hive:composer:draft:task:10', JSON.stringify({ html: 'Cross-tab reply', quotes: [] }));
+    window.dispatchEvent(new StorageEvent('storage', { key: 'hive:composer:draft:task:10' }));
+    flushSync();
+    expect(host.querySelector('[data-task-draft="10"]')).not.toBeNull();
+    expect(host.querySelector('[data-tab-draft="done"]')).not.toBeNull();
+    localStorage.removeItem('hive:composer:draft:task:10');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'hive:composer:draft:task:10' }));
+    flushSync();
+    expect(host.querySelector('[data-task-draft="10"]')).toBeNull();
+    expect(host.querySelector('[data-tab-draft="done"]')).toBeNull();
+
+    // Project composer draft lights up Prompts tab and Sidebar row only
+    localStorage.setItem('hive:composer:draft:project:alpha', JSON.stringify({ html: 'Project draft', quotes: [] }));
+    window.dispatchEvent(new CustomEvent('hive:draft-change'));
+    flushSync();
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-draft="1"]')).not.toBeNull();
+    expect(host.querySelector('[data-tab-draft="prompts"]')).not.toBeNull();
+    expect(host.querySelector('[data-tab-draft="done"]')).toBeNull();
+
+    unmount(app);
+  });
 });
