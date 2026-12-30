@@ -3,23 +3,27 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PKG="$ROOT/automation/desktop/package.sh"
-SYNC="$ROOT/automation/desktop/mac/RuntimeSync.swift"
+SYNC_POLICY="$ROOT/automation/desktop/mac/RuntimeSyncUpdaterPolicy.swift"
+SYNC_CHECK="$ROOT/automation/desktop/mac/RuntimeSyncUpdaterCheck.swift"
+SYNC_ALL=("$ROOT"/automation/desktop/mac/RuntimeSync*.swift)
 HUD="$ROOT/automation/desktop/mac/ApprovalsHUD.swift"
 
 pass=0
 ok() { pass=$((pass + 1)); echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-# 1. Static invariants in RuntimeSync.swift & package.sh
-lines=$(wc -l < "$SYNC" | tr -d ' ')
-[ "$lines" -le 1500 ] || fail "RuntimeSync.swift exceeded 1500 LOC ($lines)"
-grep -q 'func shouldPruneStalePending(' "$SYNC" || fail "RuntimeSync.swift missing shouldPruneStalePending"
-grep -q 'func readInstallMeta(' "$SYNC" || fail "RuntimeSync.swift missing readInstallMeta"
+# 1. Static invariants in RuntimeSync*.swift & package.sh
+for f in "${SYNC_ALL[@]}"; do
+  lines=$(wc -l < "$f" | tr -d ' ')
+  [ "$lines" -le 1500 ] || fail "$(basename "$f") exceeded 1500 LOC ($lines)"
+done
+grep -q 'func shouldPruneStalePending(' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing shouldPruneStalePending"
+grep -q 'func readInstallMeta(' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing readInstallMeta"
 grep -q 'last-install-meta' "$PKG" || fail "package.sh missing last-install-meta recording"
-grep -q 'last-install-meta' "$SYNC" || fail "RuntimeSync.swift standaloneInstallScript missing last-install-meta recording"
-! (awk '/private func evaluateLocalAndCachedUpdate/,/^    \}/' "$SYNC" | grep -q 'suppressLocalForStaged') || fail "evaluateLocalAndCachedUpdate must not suppress remote updates behind acceptedStagedWhileDirty"
-awk '/private func evaluateLocalAndCachedUpdate/,/^    \}/' "$SYNC" | grep -q '!repoDirty && Self\.isLocalCheckoutNewer' || fail "evaluateLocalAndCachedUpdate must not auto-trigger Install to Update from dirty mid-edit repo"
-ok "Static invariants verified (RuntimeSync.swift=$lines LOC)"
+grep -q 'last-install-meta' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift standaloneInstallScript missing last-install-meta recording"
+! (awk '/func evaluateLocalAndCachedUpdate/,/^    \}/' "$SYNC_CHECK" | grep -q 'suppressLocalForStaged') || fail "evaluateLocalAndCachedUpdate must not suppress remote updates behind acceptedStagedWhileDirty"
+awk '/func evaluateLocalAndCachedUpdate/,/^    \}/' "$SYNC_CHECK" | grep -q '!repoDirty && Self\.isLocalCheckoutNewer' || fail "evaluateLocalAndCachedUpdate must not auto-trigger Install to Update from dirty mid-edit repo"
+ok "Static invariants verified (RuntimeSync*.swift)"
 
 # 2. Behavioral package.sh mac-install cleanup + last-install-meta test (isolated HOME)
 TMP="$(mktemp -d)"
@@ -114,9 +118,9 @@ SWIFT_TEST="$TMP/updater_behavior_test.swift"
 {
   echo 'import Foundation'
   echo 'enum TestNS {'
-  awk '/enum MacUpdatePhase:/,/nonisolated static func effectiveReadySha/' "$SYNC" | sed '/nonisolated static func effectiveReadySha/d'
-  awk '/nonisolated static func effectiveReadySha/,/nonisolated static func isNotarizedAndStapled/' "$SYNC" | sed '/nonisolated static func isNotarizedAndStapled/d'
-  awk '/nonisolated private static func isCandidateNewer/,/nonisolated private static func cacheBustedURL/' "$SYNC" | sed '/nonisolated private static func cacheBustedURL/d'
+  awk '/enum MacUpdatePhase:/,/nonisolated static func effectiveReadySha/' "$SYNC_POLICY" | sed '/nonisolated static func effectiveReadySha/d'
+  awk '/nonisolated static func effectiveReadySha/,/nonisolated static func isNotarizedAndStapled/' "$SYNC_POLICY" | sed '/nonisolated static func isNotarizedAndStapled/d'
+  awk '/nonisolated private static func isCandidateNewer/,/nonisolated static func cacheBustedURL/' "$SYNC_POLICY" | sed '/nonisolated static func cacheBustedURL/d'
   echo '}'
   echo 'enum TestHUD {'
   awk '/nonisolated static func shouldAutoRelaunch/,/nonisolated static func transition/' "$HUD" | sed '/nonisolated static func transition/d'

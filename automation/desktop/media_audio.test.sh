@@ -7,53 +7,46 @@ for f in \
     automation/desktop/chat.test.sh \
     automation/desktop/media_audio.test.sh \
     automation/desktop/web_bridge.test.sh \
-    automation/desktop/mac/ApprovalsHUD.swift \
-    automation/desktop/mac/HiveIDE.swift \
-    automation/desktop/mac/HiveWebShell.swift \
-    automation/desktop/mac/QuickBar.swift \
-    automation/desktop/mac/RuntimeSync.swift \
-    automation/desktop/mac/VoiceChunker.swift \
-    automation/desktop/mac/VoiceEngine.swift \
-    automation/desktop/mac/WebBridge.swift; do
+    automation/desktop/mac/*.swift; do
     loc=$(wc -l < "$f" | tr -d ' ')
     [ "$loc" -le 1500 ] || { echo "FAIL: $f exceeds 1500 LOC budget ($loc)" >&2; exit 1; }
 done
 
-grep -qF 'static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()' automation/desktop/mac/ApprovalsHUD.swift
-grep -qF 'func normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD.swift
-grep -qF 'static let mediaScript =' automation/desktop/mac/ApprovalsHUD.swift
+grep -qF 'static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()' automation/desktop/mac/ApprovalsHUD*.swift
+grep -qF 'func normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD*.swift
+grep -qF 'static let mediaScript =' automation/desktop/mac/ApprovalsHUD*.swift
 grep -qF 'source: MediaSupport.mediaScript' automation/desktop/mac/HiveWebShell.swift
-grep -qF 'source: MediaSupport.mediaScript' automation/desktop/mac/QuickBar.swift
-grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/ApprovalsHUD.swift
-grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/ApprovalsHUD.swift
-grep -qF 'MediaSupport.normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD.swift
-grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/QuickBar.swift
-grep -qF 'MediaSupport.prepareMediaDoc(' automation/desktop/mac/QuickBar.swift
-! grep -qF 'loadHTMLString(' automation/desktop/mac/QuickBar.swift
+grep -qF 'source: MediaSupport.mediaScript' automation/desktop/mac/QuickBar*.swift
+grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/ApprovalsHUD*.swift
+grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/ApprovalsHUD*.swift
+grep -qF 'MediaSupport.normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD*.swift
+grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/QuickBar*.swift
+grep -qF 'MediaSupport.prepareMediaDoc(' automation/desktop/mac/QuickBar*.swift
+! grep -qF 'loadHTMLString(' automation/desktop/mac/QuickBar*.swift
 grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/HiveWebShell.swift
 grep -qF 'should_trade_key' cloud/server/api/mod.rs
 grep -qF 'preload="metadata"' product-design/app/src/components/right-panel/FullFileDiffViewer.svelte
 grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/app/src/components/inspector/TaskDetailView.svelte
 grep -qF 'upgradeOutcomeMedia' product-design/web/mcp-tasks.html
 grep -qF 'primeMedia' product-design/web/hive-kit.html
-grep -qF 'deadMicWatchdogDecision(' automation/desktop/mac/VoiceEngine.swift
-grep -qF 'currentInputDeviceInfo()' automation/desktop/mac/VoiceEngine.swift
-grep -qF 'deadMicNotice(' automation/desktop/mac/VoiceEngine.swift
-grep -qF 'playDeadMicAlert()' automation/desktop/mac/VoiceEngine.swift
-grep -qF 'enum VoiceChunker' automation/desktop/mac/VoiceChunker.swift
-grep -qF 'func planChunks(' automation/desktop/mac/VoiceChunker.swift
-grep -qF 'func stitchTranscripts(' automation/desktop/mac/VoiceChunker.swift
-grep -qF 'Darwin.read(' automation/desktop/mac/VoiceChunker.swift
-! grep -qF 'out.read(upToCount:' automation/desktop/mac/VoiceChunker.swift
-grep -qF 'transcribingProgress' automation/desktop/mac/VoiceEngine.swift
-grep -qF 'class WarmKokoroWorker' automation/desktop/mac/RuntimeSync.swift
-grep -qF 'Darwin.poll(' automation/desktop/mac/RuntimeSync.swift
-grep -qF 'Darwin.read(' automation/desktop/mac/RuntimeSync.swift
-! grep -qF '.read(upToCount:' automation/desktop/mac/RuntimeSync.swift
-grep -qF 'func stripSpeechMarkdown(' automation/desktop/mac/RuntimeSync.swift
-grep -qF 'func splitTtsChunks(' automation/desktop/mac/RuntimeSync.swift
-grep -qF 'func buildTaskOutcomeSpeechText(' automation/desktop/mac/RuntimeSync.swift
-grep -qF 'func validatePlayableWav(' automation/desktop/mac/RuntimeSync.swift
+grep -qF 'deadMicWatchdogDecision(' automation/desktop/mac/VoiceEngine*.swift
+grep -qF 'currentInputDeviceInfo()' automation/desktop/mac/VoiceEngine*.swift
+grep -qF 'deadMicNotice(' automation/desktop/mac/VoiceEngine*.swift
+grep -qF 'playDeadMicAlert()' automation/desktop/mac/VoiceEngine*.swift
+grep -qF 'enum VoiceChunker' automation/desktop/mac/VoiceChunker*.swift
+grep -qF 'func planChunks(' automation/desktop/mac/VoiceChunker*.swift
+grep -qF 'func stitchTranscripts(' automation/desktop/mac/VoiceChunker*.swift
+grep -qF 'Darwin.read(' automation/desktop/mac/VoiceChunker*.swift
+! grep -qF 'out.read(upToCount:' automation/desktop/mac/VoiceChunker*.swift
+grep -qF 'transcribingProgress' automation/desktop/mac/VoiceEngine*.swift
+grep -qF 'class WarmKokoroWorker' automation/desktop/mac/RuntimeSync*.swift
+grep -qF 'Darwin.poll(' automation/desktop/mac/RuntimeSync*.swift
+grep -qF 'Darwin.read(' automation/desktop/mac/RuntimeSync*.swift
+! grep -qF '.read(upToCount:' automation/desktop/mac/RuntimeSync*.swift
+grep -qF 'func stripSpeechMarkdown(' automation/desktop/mac/RuntimeSync*.swift
+grep -qF 'func splitTtsChunks(' automation/desktop/mac/RuntimeSync*.swift
+grep -qF 'func buildTaskOutcomeSpeechText(' automation/desktop/mac/RuntimeSync*.swift
+grep -qF 'func validatePlayableWav(' automation/desktop/mac/RuntimeSync*.swift
 
 if [ "$(uname -s)" != "Darwin" ]; then
     echo "PASS: static media/audio guards (skipped Darwin-only swiftc harness on $(uname -s))"

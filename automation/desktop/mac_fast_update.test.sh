@@ -3,8 +3,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PKG="$ROOT/automation/desktop/package.sh"
-SYNC="$ROOT/automation/desktop/mac/RuntimeSync.swift"
-IDE="$ROOT/automation/desktop/mac/HiveIDE.swift"
+SYNC_POLICY="$ROOT/automation/desktop/mac/RuntimeSyncUpdaterPolicy.swift"
+SYNC_CHECK="$ROOT/automation/desktop/mac/RuntimeSyncUpdaterCheck.swift"
+SYNC_UPDATER="$ROOT/automation/desktop/mac/RuntimeSyncUpdater.swift"
+SYNC_ALL=("$ROOT"/automation/desktop/mac/RuntimeSync*.swift)
+IDE_ALL=("$ROOT"/automation/desktop/mac/HiveIDE*.swift)
 REL="$ROOT/.github/workflows/release.yml"
 
 pass=0
@@ -96,54 +99,56 @@ set -e
 [ "$rc" = "2" ] || fail "expected HIVE_ALLOW_UNNOTARIZED=1 override to pass trust gate (exit 2), got exit $rc"
 ok "mac-install trust gate behavioral tests pass"
 
-# 3. RuntimeSync.swift, WebBridge.swift & HiveIDE.swift checks
-lines=$(wc -l < "$SYNC" | tr -d ' ')
-[ "$lines" -le 1500 ] || fail "RuntimeSync.swift exceeded 1500 LOC ($lines)"
-! grep -q 'JSONSerialization\.data(withJSONObject:' "$SYNC" || fail "RuntimeSync.swift contains raw JSONSerialization.data"
-! grep -qE 'HiveLocalFast|isTrustedLocalFastBundle|isAllowedLocalFastPath|allowLocalFast' "$SYNC" || fail "RuntimeSync.swift must NOT contain unnotarized local-fast bypasses"
-grep -q 'func isNotarizedAndStapled(at path: String) -> Bool' "$SYNC" || fail "RuntimeSync.swift missing isNotarizedAndStapled"
-grep -q '"stapler", "validate"' "$SYNC" || fail "RuntimeSync.swift missing xcrun stapler validate check"
-grep -q 'func stageNotarizedApp(from source: String, to pending: String, minExeDate: Date, unnotarizedError: String)' "$SYNC" || fail "RuntimeSync.swift altered stageNotarizedApp signature"
-grep -q 'func standaloneInstallScript(reopen: Bool)' "$SYNC" || fail "RuntimeSync.swift altered standaloneInstallScript signature"
-grep -q 'pluginkit -e use -i app.hive.mac.safari' "$SYNC" || fail "RuntimeSync.swift standaloneInstallScript missing pluginkit -e use"
-grep -q 'Hive.app.new' "$SYNC" || fail "RuntimeSync.swift standaloneInstallScript missing stale Hive.app.new cleanup"
-grep -q '"automation/browser", "automation/desktop/package.sh"' "$SYNC" || fail "RuntimeSync.swift missing Safari/package.sh dirty check"
-grep -q 'HiveInstance.registerSafariExtension()' "$SYNC" || fail "RuntimeSync.swift didWakeNotification missing registerSafariExtension"
-grep -q 'func buildLocalFastMacUpdate()' "$SYNC" || fail "RuntimeSync.swift missing buildLocalFastMacUpdate"
-grep -q 'func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSourceAvailable: Bool)' "$SYNC" || fail "RuntimeSync.swift altered macUpdatePhase signature"
-grep -q 'newerSourceAvailable ? \.available : ((staleOnDisk || stagedPending) ? \.readyToRestart : \.upToDate)' "$SYNC" || fail "RuntimeSync.swift macUpdatePhase must prioritize newerSourceAvailable over staleOnDisk/stagedPending"
-grep -q 'func effectiveReadySha(runningSha: String?, diskSha: String?, pendingSha: String?, staleOnDisk: Bool, stagedPending: Bool)' "$SYNC" || fail "RuntimeSync.swift missing effectiveReadySha"
-grep -q 'func selectNewestInstallSource(' "$SYNC" || fail "RuntimeSync.swift missing selectNewestInstallSource"
-grep -q 'func isStagedPendingNewerThanInstalled(' "$SYNC" || fail "RuntimeSync.swift missing isStagedPendingNewerThanInstalled"
-grep -q 'func fallbackRemoteReleaseSha(' "$SYNC" || fail "RuntimeSync.swift missing fallbackRemoteReleaseSha"
-grep -q 'func fallbackAfterLocalBuildFailure(' "$SYNC" || fail "RuntimeSync.swift missing fallbackAfterLocalBuildFailure"
-grep -q 'func extractBuildErrorLine(' "$SYNC" || fail "RuntimeSync.swift missing extractBuildErrorLine"
-grep -q 'last-update-build\.log' "$SYNC" || fail "RuntimeSync.swift missing last-update-build.log capture"
-grep -q 'lastInstallError' "$SYNC" || fail "RuntimeSync.swift missing persistent lastInstallError state"
-grep -q 'FileManager.default.fileExists(atPath: repoDir) ? repoDir : home' "$SYNC" || fail "RuntimeSync.swift runLocalFastBuild must run from repoDir"
+# 3. RuntimeSync*.swift, WebBridge.swift & HiveIDE*.swift checks
+for f in "${SYNC_ALL[@]}"; do
+  lines=$(wc -l < "$f" | tr -d ' ')
+  [ "$lines" -le 1500 ] || fail "$(basename "$f") exceeded 1500 LOC ($lines)"
+done
+! grep -q 'JSONSerialization\.data(withJSONObject:' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift contains raw JSONSerialization.data"
+! grep -qE 'HiveLocalFast|isTrustedLocalFastBundle|isAllowedLocalFastPath|allowLocalFast' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift must NOT contain unnotarized local-fast bypasses"
+grep -q 'func isNotarizedAndStapled(at path: String) -> Bool' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing isNotarizedAndStapled"
+grep -q '"stapler", "validate"' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing xcrun stapler validate check"
+grep -q 'func stageNotarizedApp(from source: String, to pending: String, minExeDate: Date, unnotarizedError: String)' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift altered stageNotarizedApp signature"
+grep -q 'func standaloneInstallScript(reopen: Bool)' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift altered standaloneInstallScript signature"
+grep -q 'pluginkit -e use -i app.hive.mac.safari' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift standaloneInstallScript missing pluginkit -e use"
+grep -q 'Hive.app.new' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift standaloneInstallScript missing stale Hive.app.new cleanup"
+grep -q '"automation/browser", "automation/desktop/package.sh"' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing Safari/package.sh dirty check"
+grep -q 'HiveInstance.registerSafariExtension()' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift didWakeNotification missing registerSafariExtension"
+grep -q 'func buildLocalFastMacUpdate()' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing buildLocalFastMacUpdate"
+grep -q 'func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSourceAvailable: Bool)' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift altered macUpdatePhase signature"
+grep -q 'newerSourceAvailable ? \.available : ((staleOnDisk || stagedPending) ? \.readyToRestart : \.upToDate)' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift macUpdatePhase must prioritize newerSourceAvailable over staleOnDisk/stagedPending"
+grep -q 'func effectiveReadySha(runningSha: String?, diskSha: String?, pendingSha: String?, staleOnDisk: Bool, stagedPending: Bool)' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing effectiveReadySha"
+grep -q 'func selectNewestInstallSource(' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing selectNewestInstallSource"
+grep -q 'func isStagedPendingNewerThanInstalled(' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing isStagedPendingNewerThanInstalled"
+grep -q 'func fallbackRemoteReleaseSha(' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing fallbackRemoteReleaseSha"
+grep -q 'func fallbackAfterLocalBuildFailure(' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing fallbackAfterLocalBuildFailure"
+grep -q 'func extractBuildErrorLine(' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing extractBuildErrorLine"
+grep -q 'last-update-build\.log' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing last-update-build.log capture"
+grep -q 'lastInstallError' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing persistent lastInstallError state"
+grep -q 'FileManager.default.fileExists(atPath: repoDir) ? repoDir : home' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift runLocalFastBuild must run from repoDir"
 BRIDGE="$ROOT/automation/desktop/mac/WebBridge.swift"
 SIDEBAR="$ROOT/product-design/app/src/components/shell/Sidebar.svelte"
 grep -q 's\.macUpdateAvailable || s\.macUpdateInstalling || s\.macUpdateNeedsRestart' "$BRIDGE" || fail "WebBridge.swift must publish updateAvailable for available, installing, and staged restart states"
 grep -q 'Restart to Update' "$SIDEBAR" || fail "Sidebar.svelte must render Restart to Update when staged update is ready"
-grep -q 'fetchLatestRemoteReleaseSha' "$SYNC" || fail "RuntimeSync.swift missing uncached fetchLatestRemoteReleaseSha"
-! (awk '/func isRemoteReleaseNewer\(/,/^    \}/' "$SYNC" | grep -qE 'guard !staleOnDisk|guard .*!stagedPending|!newerLocalSource') || fail "isRemoteReleaseNewer must not bail out when staleOnDisk, stagedPending, or newerLocalSource is true"
-! (awk '/func refreshMacUpdateAvailability\(/,/^    \}/' "$SYNC" | grep -q 'if local\.stale || local\.stagedPending') || fail "refreshMacUpdateAvailability must still check remote releases when stale/staged"
-awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'selectNewestInstallSource' || fail "installMacApp must call selectNewestInstallSource"
-awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'stagedPendingValidNewer' || fail "installMacApp must pass stagedPendingValidNewer dirty-repo guard"
-awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'fallbackAfterLocalBuildFailure' || fail "installMacApp must call fallbackAfterLocalBuildFailure"
-awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'fetchLatestRemoteReleaseSha' || fail "installMacApp must perform a fresh remote release check"
-! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -qE 'quitCompletely|NSApp\.terminate') || fail "installMacApp must never quit Hive"
-! (awk '/func standaloneInstallScript/,/^    \}/' "$SYNC" | grep -v '^[[:space:]]*//' | grep -q "'") || fail "standaloneInstallScript must not contain single quotes (embedded inside sh -c)"
+grep -q 'fetchLatestRemoteReleaseSha' "${SYNC_ALL[@]}" || fail "RuntimeSync*.swift missing uncached fetchLatestRemoteReleaseSha"
+! (awk '/func isRemoteReleaseNewer\(/,/^    \}/' "$SYNC_POLICY" | grep -qE 'guard !staleOnDisk|guard .*!stagedPending|!newerLocalSource') || fail "isRemoteReleaseNewer must not bail out when staleOnDisk, stagedPending, or newerLocalSource is true"
+! (awk '/func refreshMacUpdateAvailability\(/,/^    \}/' "$SYNC_CHECK" | grep -q 'if local\.stale || local\.stagedPending') || fail "refreshMacUpdateAvailability must still check remote releases when stale/staged"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC_UPDATER" | grep -q 'selectNewestInstallSource' || fail "installMacApp must call selectNewestInstallSource"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC_UPDATER" | grep -q 'stagedPendingValidNewer' || fail "installMacApp must pass stagedPendingValidNewer dirty-repo guard"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC_UPDATER" | grep -q 'fallbackAfterLocalBuildFailure' || fail "installMacApp must call fallbackAfterLocalBuildFailure"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC_UPDATER" | grep -q 'fetchLatestRemoteReleaseSha' || fail "installMacApp must perform a fresh remote release check"
+! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC_UPDATER" | grep -qE 'quitCompletely|NSApp\.terminate') || fail "installMacApp must never quit Hive"
+! (awk '/func standaloneInstallScript/,/^    \}/' "$SYNC_CHECK" | grep -v '^[[:space:]]*//' | grep -q "'") || fail "standaloneInstallScript must not contain single quotes (embedded inside sh -c)"
 HUD="$ROOT/automation/desktop/mac/ApprovalsHUD.swift"
 grep -q 'let updateVer = (s\.macUpdateAvailable || s\.macUpdateInstalling) ? "Update" : ""' "$BRIDGE" || fail "WebBridge.swift must prioritize macUpdateAvailable || macUpdateInstalling over macUpdateNeedsRestart"
 grep -q 'newerAvailable: Bool = false) -> Bool' "$HUD" || fail "ApprovalsHUD.swift shouldAutoRelaunch missing newerAvailable guard"
 grep -q 'Install to Update' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator missing Install to Update action"
 grep -q 'IdeStore\.shared\.installMacApp()' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator must trigger installMacApp"
 grep -q 'IdeStore\.shared\.restartToApplyMacUpdate()' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator must apply staged updates via restartToApplyMacUpdate"
-grep -q 'func staleSafariExtensionPaths(' "$IDE" || fail "HiveIDE.swift missing staleSafariExtensionPaths helper"
-grep -q 'pluginkit.*-e.*use.*app.hive.mac.safari' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing pluginkit -e use"
-grep -q 'lsregisterPath' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing lsregister"
-ok "RuntimeSync.swift ($lines LOC), WebBridge.swift, ApprovalsHUD.swift & HiveIDE.swift enforce notarization, newest-version install, and Install-over-Restart priority"
+grep -q 'func staleSafariExtensionPaths(' "${IDE_ALL[@]}" || fail "HiveIDE*.swift missing staleSafariExtensionPaths helper"
+grep -q 'pluginkit.*-e.*use.*app.hive.mac.safari' "${IDE_ALL[@]}" || fail "HiveIDE*.swift registerSafariExtension missing pluginkit -e use"
+grep -q 'lsregisterPath' "${IDE_ALL[@]}" || fail "HiveIDE*.swift registerSafariExtension missing lsregister"
+ok "RuntimeSync*.swift, WebBridge.swift, ApprovalsHUD.swift & HiveIDE*.swift enforce notarization, newest-version install, and Install-over-Restart priority"
 
 # 3b. Behavioral Swift unit tests for pure update-phase / version-selection / HUD helpers (when swiftc is available)
 if command -v swiftc >/dev/null 2>&1; then
@@ -151,9 +156,9 @@ if command -v swiftc >/dev/null 2>&1; then
   {
     echo 'import Foundation'
     echo 'enum TestNS {'
-    awk '/enum MacUpdatePhase:/,/nonisolated static func effectiveReadySha/' "$SYNC" | sed '/nonisolated static func effectiveReadySha/d'
-    awk '/nonisolated static func effectiveReadySha/,/nonisolated static func isNotarizedAndStapled/' "$SYNC" | sed '/nonisolated static func isNotarizedAndStapled/d'
-    awk '/nonisolated private static func isCandidateNewer/,/nonisolated private static func cacheBustedURL/' "$SYNC" | sed '/nonisolated private static func cacheBustedURL/d'
+    awk '/enum MacUpdatePhase:/,/nonisolated static func effectiveReadySha/' "$SYNC_POLICY" | sed '/nonisolated static func effectiveReadySha/d'
+    awk '/nonisolated static func effectiveReadySha/,/nonisolated static func isNotarizedAndStapled/' "$SYNC_POLICY" | sed '/nonisolated static func isNotarizedAndStapled/d'
+    awk '/nonisolated private static func isCandidateNewer/,/nonisolated static func cacheBustedURL/' "$SYNC_POLICY" | sed '/nonisolated static func cacheBustedURL/d'
     echo '}'
     echo 'enum TestHUD {'
     awk '/nonisolated static func shouldAutoRelaunch/,/nonisolated static func transition/' "$HUD" | sed '/nonisolated static func transition/d'

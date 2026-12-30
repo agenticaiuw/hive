@@ -23,18 +23,18 @@ for f in automation/desktop/mac/*.swift automation/desktop/chat.test.sh automati
 done
 
 # 3. Single-window Mac thin-WKWebView shell, MenuBar lifecycle, EventKit, and nav:open wiring
-grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift \
-    && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'HiveWebShellView()' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'setActivationPolicy(.accessory)' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'setActivationPolicy(.regular)' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'didExitFullScreenNotification' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'import UserNotifications' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'pendingTtsDownload' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'func runAppleEventKit(' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'func tagHiveAppleItem(' automation/desktop/mac/HiveIDE.swift \
-    && grep -q 'HiveWebBridge.shared.pushEvent("nav:open"' automation/desktop/mac/HiveIDE.swift \
-    || { echo "FAIL: HiveIDE.swift single-window WKWebView shell, lifecycle, EventKit, or nav:open guard failed" >&2; exit 1; }
+grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE*.swift \
+    && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'HiveWebShellView()' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'setActivationPolicy(.accessory)' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'setActivationPolicy(.regular)' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'didExitFullScreenNotification' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'import UserNotifications' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'pendingTtsDownload' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'func runAppleEventKit(' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'func tagHiveAppleItem(' automation/desktop/mac/HiveIDE*.swift \
+    && grep -q 'HiveWebBridge.shared.pushEvent("nav:open"' automation/desktop/mac/HiveIDE*.swift \
+    || { echo "FAIL: HiveIDE single-window WKWebView shell, lifecycle, EventKit, or nav:open guard failed" >&2; exit 1; }
 
 # 4. HiveWebShell + HiveWebBridge + Svelte 5 Mac shell & package.sh bundling
 grep -q 'class HiveAppSchemeHandler' automation/desktop/mac/HiveWebShell.swift \
@@ -60,7 +60,7 @@ grep -q 'class HiveAppSchemeHandler' automation/desktop/mac/HiveWebShell.swift \
     && ! grep -rnE '\.keyboardShortcut\("[^"]+",\s*modifiers:\s*\[\]\)' automation/desktop/mac/*.swift \
     && ! grep -qF 'DisclosureGroup' automation/desktop/mac/*.swift automation/phone/ios/ui/*.swift \
     && ! grep -rqE '[▸▾▶▼►◄]' automation/desktop/mac/*.swift automation/phone/ios/ui/*.swift product-design/app/src/components product-design/app/src/styles \
-    && ! grep -qE '"(sparkles|wand\.and\.stars)"' automation/desktop/mac/*.swift automation/phone/ios/ui/App.swift \
+    && ! grep -qE '"(sparkles|wand\.and\.stars)"' automation/desktop/mac/*.swift automation/phone/ios/ui/*.swift \
     && ! grep -qE '(active|on|selected) \? \.semibold : \.(medium|regular)' automation/desktop/mac/DesignSystem.swift \
     && ! grep -qF '0xEAB354' automation/desktop/mac/DesignSystem.swift \
     && grep -q 'metaFont' automation/desktop/mac/DesignSystem.swift \
@@ -85,52 +85,52 @@ fi
     || { echo "FAIL: Retired Mac symbol or /api/sessions guard failed" >&2; exit 1; }
 
 # 6. Native Mac Capabilities: ApprovalsHUD + MediaSupport, QuickBar, VoiceEngine + VoiceChunker, RuntimeSync + TTS, IdeStore background polling
-grep -qF 'static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'func normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'static let mediaScript =' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'MediaSupport.normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -q 'of \\(items.count) approvals' automation/desktop/mac/ApprovalsHUD.swift \
-    && ! grep -qF 'Button("Always allow")' automation/desktop/mac/ApprovalsHUD.swift \
-    && ! grep -qF 'Tag(text: "Ready for you"' automation/desktop/mac/ApprovalsHUD.swift \
-    && ! grep -qF 'showDetails' automation/desktop/mac/ApprovalsHUD.swift \
-    && ! grep -qF 'Technical details' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF '"Expand"' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'host.layoutSubtreeIfNeeded()' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 's.requestOpenTaskOverlay(a.taskId)' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'hud.expandedReview = false' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'a.cleanPurpose' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'ApprovalHUDPanel: QuickBarPanel, VoiceOverlayExemptPanel' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'UpdateIndicatorPanel: NSPanel, VoiceOverlayExemptPanel' automation/desktop/mac/ApprovalsHUD.swift \
-    && grep -qF 'MacControlPanel: NSPanel, VoiceOverlayExemptPanel' automation/desktop/mac/ApprovalsHUD.swift \
+grep -qF 'static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'func normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'static let mediaScript =' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'MediaSupport.normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -q 'of \\(items.count) approvals' automation/desktop/mac/ApprovalsHUD*.swift \
+    && ! grep -qF 'Button("Always allow")' automation/desktop/mac/ApprovalsHUD*.swift \
+    && ! grep -qF 'Tag(text: "Ready for you"' automation/desktop/mac/ApprovalsHUD*.swift \
+    && ! grep -qF 'showDetails' automation/desktop/mac/ApprovalsHUD*.swift \
+    && ! grep -qF 'Technical details' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF '"Expand"' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'host.layoutSubtreeIfNeeded()' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 's.requestOpenTaskOverlay(a.taskId)' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'hud.expandedReview = false' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'a.cleanPurpose' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'ApprovalHUDPanel: QuickBarPanel, VoiceOverlayExemptPanel' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'UpdateIndicatorPanel: NSPanel, VoiceOverlayExemptPanel' automation/desktop/mac/ApprovalsHUD*.swift \
+    && grep -qF 'MacControlPanel: NSPanel, VoiceOverlayExemptPanel' automation/desktop/mac/ApprovalsHUD*.swift \
     || { echo "FAIL: ApprovalsHUD / MediaSupport / VoiceOverlayExemptPanel guard failed" >&2; exit 1; }
 
-grep -qF 'isImmediateEscapeCancelActive' automation/desktop/mac/QuickBar.swift \
-    && grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/QuickBar.swift \
-    && grep -qF 'MediaSupport.prepareMediaDoc(' automation/desktop/mac/QuickBar.swift \
-    && ! grep -qF 'loadHTMLString(' automation/desktop/mac/QuickBar.swift \
-    && grep -qF 'tv.allowsUndo = true' automation/desktop/mac/QuickBar.swift \
-    && grep -qF 'func handleUndoRedoKey(' automation/desktop/mac/QuickBar.swift \
+grep -qF 'isImmediateEscapeCancelActive' automation/desktop/mac/QuickBar*.swift \
+    && grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/QuickBar*.swift \
+    && grep -qF 'MediaSupport.prepareMediaDoc(' automation/desktop/mac/QuickBar*.swift \
+    && ! grep -qF 'loadHTMLString(' automation/desktop/mac/QuickBar*.swift \
+    && grep -qF 'tv.allowsUndo = true' automation/desktop/mac/QuickBar*.swift \
+    && grep -qF 'func handleUndoRedoKey(' automation/desktop/mac/QuickBar*.swift \
     || { echo "FAIL: QuickBar native capabilities guard failed" >&2; exit 1; }
 
-grep -q 'installTap(onBus: 0, bufferSize: 1024, format: nil)' automation/desktop/mac/VoiceEngine.swift \
-    && ! grep -q 'Pasted · Copied' automation/desktop/mac/VoiceEngine.swift \
-    && grep -qF 'sessionGeneration' automation/desktop/mac/VoiceEngine.swift \
-    && grep -qF 'overallTranscriptionBudget' automation/desktop/mac/VoiceEngine.swift \
-    && grep -qF 'if warmRes != nil { return ("", false) }' automation/desktop/mac/VoiceEngine.swift \
-    && grep -qF 'noiseFloorRms' automation/desktop/mac/VoiceEngine.swift \
-    && grep -qF 'applyTranscriptionResultIfCurrent' automation/desktop/mac/VoiceEngine.swift \
-    && grep -qF 'recoverPendingRecordingIfAny' automation/desktop/mac/VoiceEngine.swift \
-    && grep -qF 'enum VoiceChunker' automation/desktop/mac/VoiceChunker.swift \
+grep -q 'installTap(onBus: 0, bufferSize: 1024, format: nil)' automation/desktop/mac/VoiceEngine*.swift \
+    && ! grep -q 'Pasted · Copied' automation/desktop/mac/VoiceEngine*.swift \
+    && grep -qF 'sessionGeneration' automation/desktop/mac/VoiceEngine*.swift \
+    && grep -qF 'overallTranscriptionBudget' automation/desktop/mac/VoiceEngine*.swift \
+    && grep -qF 'if warmRes != nil { return ("", false) }' automation/desktop/mac/VoiceEngine*.swift \
+    && grep -qF 'noiseFloorRms' automation/desktop/mac/VoiceEngine*.swift \
+    && grep -qF 'applyTranscriptionResultIfCurrent' automation/desktop/mac/VoiceEngine*.swift \
+    && grep -qF 'recoverPendingRecordingIfAny' automation/desktop/mac/VoiceEngine*.swift \
+    && grep -qF 'enum VoiceChunker' automation/desktop/mac/VoiceChunker*.swift \
     || { echo "FAIL: VoiceEngine / VoiceChunker native capabilities guard failed" >&2; exit 1; }
 
-grep -q 'class MacTtsPlaybackDelegate' automation/desktop/mac/RuntimeSync.swift \
-    && grep -q 'class WarmKokoroWorker' automation/desktop/mac/RuntimeSync.swift \
-    && grep -q 'flushAllDraftsSynchronously' automation/desktop/mac/RuntimeSync.swift \
-    && grep -q 'resolve-event' automation/desktop/mac/RuntimeSync.swift \
-    && grep -qF 'static func settingsUpdateSubtitle(' automation/desktop/mac/RuntimeSync.swift \
-    && ! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' automation/desktop/mac/RuntimeSync.swift | grep -qE 'quitCompletely|NSApp\.terminate') \
+grep -q 'class MacTtsPlaybackDelegate' automation/desktop/mac/RuntimeSync*.swift \
+    && grep -q 'class WarmKokoroWorker' automation/desktop/mac/RuntimeSync*.swift \
+    && grep -q 'flushAllDraftsSynchronously' automation/desktop/mac/RuntimeSync*.swift \
+    && grep -q 'resolve-event' automation/desktop/mac/RuntimeSync*.swift \
+    && grep -qF 'static func settingsUpdateSubtitle(' automation/desktop/mac/RuntimeSync*.swift \
+    && ! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' automation/desktop/mac/RuntimeSyncUpdater.swift | grep -qE 'quitCompletely|NSApp\.terminate') \
     || { echo "FAIL: RuntimeSync TTS / updater / flushDrafts guard failed" >&2; exit 1; }
 
 grep -q 'parseDashboardState' automation/desktop/mac/IdeStore.swift \
