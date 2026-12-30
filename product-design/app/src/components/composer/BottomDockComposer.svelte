@@ -22,7 +22,22 @@
   const isMobile = $derived(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px), (hover: none) and (pointer: coarse)').matches);
   const queueShortcut = $derived(typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '') ? '⌥↵' : 'Alt+↵');
   const placeholder = $derived(target.kind === 'home' ? 'Ask Hive anything...' : target.kind === 'project' ? `Ask in ${target.slug}...` : target.kind === 'task' ? (devMode ? `Follow up on #${target.taskId}...` : 'Follow up on this task...') : target.kind === 'decision' ? (devMode ? `Reply to decision #${target.taskId}...` : 'Reply to this decision...') : `Message ${target.name}...`);
-  const targetChip = $derived.by(() => target.kind === 'task' ? `Replying to ${cleanLabel(target.title) || `Task #${target.taskId}`}` : target.kind === 'decision' ? `Decision: ${cleanLabel(target.question) || `Task #${target.taskId}`}` : target.kind === 'subagent' ? `Subagent: ${cleanLabel(target.name)}` : '');
+  const targetChip = $derived.by(() => {
+    const proj = 'project' in target ? cleanLabel(target.project) : '';
+    if (target.kind === 'task') {
+      const title = cleanLabel(target.title) || `Task #${target.taskId}`;
+      return proj ? `Replying in ${proj}: ${title}` : `Replying to ${title}`;
+    }
+    if (target.kind === 'decision') {
+      const q = cleanLabel(target.question) || `Task #${target.taskId}`;
+      return proj ? `Decision in ${proj}: ${q}` : `Decision: ${q}`;
+    }
+    if (target.kind === 'subagent') {
+      const name = cleanLabel(target.name);
+      return proj ? `Subagent in ${proj}: ${name}` : `Subagent: ${name}`;
+    }
+    return '';
+  });
   const mentionResults = $derived.by(() => {
     if (!mentionMatch) return [] as ProjectFileEntry[];
     const q = mentionMatch.query.trim().toLowerCase();
@@ -139,7 +154,7 @@
   <form class={['dock-box', dragging && 'is-dragging']} data-composer-target={target.kind} data-can-queue={canQueue ? '1' : '0'} ondragover={(e) => { e.preventDefault(); dragging = true; }} ondragleave={() => { dragging = false; }} ondrop={onDrop} onsubmit={(e) => { e.preventDefault(); submit(false); }}>
     {#if targetChip || voiceActive}
       <div class="dock-meta-row">
-        {#if targetChip}<span class="dock-target-pill" data-composer-target-chip={target.kind}><span class="trunc">{targetChip}</span>{#if oncleartarget}<button type="button" class="dock-target-x" data-clear-target="1" aria-label="Clear target" onclick={oncleartarget}>×</button>{/if}</span>{/if}
+        {#if targetChip}<span class="dock-target-pill" data-composer-target-chip={target.kind} title={targetChip}><span class="trunc">{targetChip}</span>{#if oncleartarget}<button type="button" class="dock-target-x" data-clear-target="1" aria-label="Clear target" onclick={oncleartarget}>×</button>{/if}</span>{/if}
         {#if voiceActive && voiceState}<span class={['dock-voice-pill', voiceState.phase === 'error' && 'is-error']} role="status" data-voice-state={voiceState.phase}><span>{voiceState.phase === 'listening' ? 'Listening…' : voiceState.phase === 'transcribing' ? 'Transcribing…' : (voiceState.notice || 'Voice error')}</span>{#if !isMobile && (voiceState.phase === 'listening' || voiceState.phase === 'transcribing')}<span class="dock-voice-esc" data-voice-esc-hint="1"><kbd class="kbd-hint">Esc</kbd> cancel</span>{/if}</span>{/if}
       </div>
     {/if}

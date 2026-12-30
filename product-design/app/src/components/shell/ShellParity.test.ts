@@ -12,7 +12,7 @@ import ApprovalsBanner from './ApprovalsBanner.svelte';
 const okJson = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 
 describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project Stepper Parity', () => {
-  beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); resetStateEtag(); vi.restoreAllMocks(); });
+  beforeEach(() => { document.body.innerHTML = ''; localStorage.clear(); resetStateEtag(); vi.restoreAllMocks(); window.history.replaceState(null, '', '/'); });
 
   it('fixes all 4 P0 API contracts (raw file upload, developer_mode, queue+client_msg_id, park/resume fallbacks & helpers)', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -432,21 +432,29 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
     await vi.waitFor(() => { flushSync(); expect(host.querySelector('a[data-hive-href="hive://task/2"]')).not.toBeNull(); });
 
-    const prevHash = window.location.hash;
-    // 1. Click same-project hive://task/2 link -> directly calls store.openTask(2)
-    host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://task/2"]')!.click();
-    await vi.waitFor(() => { flushSync(); expect(store.selectedTaskId).toBe(2); expect(host.querySelector('[data-task-detail="2"]')).not.toBeNull(); });
-    expect(store.projectSlug).toBe('alpha');
-    expect(window.location.hash).toBe(prevHash);
+    const onHashChange = vi.fn();
+    window.addEventListener('hashchange', onHashChange);
+    try {
+      expect(window.location.hash).toBe('#task=1');
+      // 1. Click same-project hive://task/2 link -> directly calls store.openTask(2) and syncs URL via replaceState (zero hashchange fallback)
+      host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://task/2"]')!.click();
+      await vi.waitFor(() => { flushSync(); expect(store.selectedTaskId).toBe(2); expect(host.querySelector('[data-task-detail="2"]')).not.toBeNull(); });
+      expect(store.projectSlug).toBe('alpha');
+      expect(window.location.hash).toBe('#task=2');
+      expect(onHashChange).not.toHaveBeenCalled();
 
-    // 2. Click cross-project plural hive://tasks/3 link -> switches project context & Task Detail directly
-    await vi.waitFor(() => { flushSync(); expect(host.querySelector('a[data-hive-href="hive://tasks/3"]')).not.toBeNull(); });
-    host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://tasks/3"]')!.click();
-    await vi.waitFor(() => { flushSync(); expect(store.selectedTaskId).toBe(3); expect(host.querySelector('[data-task-detail="3"]')).not.toBeNull(); });
-    expect(store.projectSlug).toBe('beta');
-    expect(store.taskStepper?.ids).toEqual([3]);
-    expect(window.location.hash).toBe(prevHash);
-    unmount(app);
+      // 2. Click cross-project plural hive://tasks/3 link -> switches project context, updates URL via replaceState, zero hashchange fallback
+      await vi.waitFor(() => { flushSync(); expect(host.querySelector('a[data-hive-href="hive://tasks/3"]')).not.toBeNull(); });
+      host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://tasks/3"]')!.click();
+      await vi.waitFor(() => { flushSync(); expect(store.selectedTaskId).toBe(3); expect(host.querySelector('[data-task-detail="3"]')).not.toBeNull(); });
+      expect(store.projectSlug).toBe('beta');
+      expect(store.taskStepper?.ids).toEqual([3]);
+      expect(window.location.hash).toBe('#task=3');
+      expect(onHashChange).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('hashchange', onHashChange);
+      unmount(app);
+    }
   });
 
   it('wires Mac WKWebView shell: sets data-platform, handles extended nav:open menu routes, filters dictate voice target, and renders hairline Mac host banner', async () => {
@@ -540,5 +548,123 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
 
     unmount(app);
     delete document.documentElement.dataset.platform;
+  });
+
+  it('syncs URL hash across project/task/home navigation, prevents stale #task reload snap-back, enforces cross-project isolation, and shows project name in composer target chip', async () => {
+    const dashboardPayload = {
+      projects: [{ slug: 'alpha', name: 'Alpha' }, { slug: 'beta', name: 'Beta' }],
+      tasks: [
+        { id: 5385, title: 'Closed alpha task', project: 'alpha', status: 'done', updated: 3000 },
+        { id: 5386, title: 'Alpha decision task', project: 'alpha', status: 'needs', need: 'Confirm rollout?', updated: 3500 },
+        { id: 5401, title: 'Beta audio check', project: 'beta', status: 'working', updated: 4000 },
+      ],
+      subagents: [],
+      approvals: [],
+    };
+    const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = init?.body && typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+      calls.push({ url, body });
+      if (url === '/api/me') return okJson({ ok: true });
+      if (url === '/api/state?view=dashboard') return okJson(dashboardPayload);
+      if (url === '/api/tasks/5385/outcome') return okJson({ id: 5385, title: 'Closed alpha task', project: 'alpha', status: 'done', outcome: 'Done' });
+      if (url === '/api/tasks/5386/outcome') return okJson({ id: 5386, title: 'Alpha decision task', project: 'alpha', status: 'needs', need: 'Confirm rollout?' });
+      if (url.includes('/api/projects/beta/timeline') || url.includes('/api/projects/alpha/timeline')) return okJson({ prompts: [] });
+      if (url.includes('/api/projects/beta/files')) return okJson({ slug: 'beta', files: [{ path: 'src/audio.ts', name: 'audio.ts' }] });
+      return okJson({ ok: true, enabled: false });
+    });
+
+    const onHashChange = vi.fn();
+    window.addEventListener('hashchange', onHashChange);
+    try {
+      // 1. Deep link opens #task=5385 (alpha), then user navigates to beta -> URL updates to #project=beta without hashchange loop
+      window.history.replaceState(null, '', '/#task=5385');
+      const s1 = createHiveStore();
+      await s1.bootAuth();
+      expect(s1.route).toBe('project');
+      expect(s1.projectSlug).toBe('alpha');
+      expect(s1.selectedTaskId).toBe(5385);
+      expect(s1.composerTarget).toMatchObject({ kind: 'task', taskId: 5385, project: 'Alpha' });
+
+      // Render App while viewing #task=5385 to verify project-qualified targetChip + clear target button
+      const rp = createRightPanelStore(localStorage);
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const app = mount(App, { target: host, props: { store: s1, rp, disablePolling: true } });
+      flushSync();
+      const chip = host.querySelector('[data-composer-target-chip="task"]');
+      expect(chip?.textContent).toContain('Replying in Alpha: Closed alpha task');
+      expect(chip?.textContent).not.toContain('·');
+      expect(chip?.getAttribute('title')).toBe('Replying in Alpha: Closed alpha task');
+
+      // Clicking clear target (x) backs out of task detail to project list and updates URL hash to #project=alpha
+      host.querySelector<HTMLButtonElement>('[data-clear-target="1"]')!.click();
+      flushSync();
+      expect(s1.selectedTaskId).toBeNull();
+      expect(s1.projectSlug).toBe('alpha');
+      expect(window.location.hash).toBe('#project=alpha');
+
+      // Decision task also includes project name in targetChip
+      s1.openTask(5386);
+      flushSync();
+      expect(window.location.hash).toBe('#task=5386');
+      expect(host.querySelector('[data-composer-target-chip="decision"]')?.textContent).toContain('Decision in Alpha: Confirm rollout?');
+
+      // Navigate to project beta -> URL updates to #project=beta and clears selectedTask
+      s1.openProject('beta');
+      flushSync();
+      expect(window.location.hash).toBe('#project=beta');
+      expect(s1.selectedTaskId).toBeNull();
+      expect(s1.composerTarget).toMatchObject({ kind: 'project', slug: 'beta' });
+      expect(onHashChange).not.toHaveBeenCalled();
+
+      // Cross-project isolation guard: even if selectedTaskId points to an alpha task while viewing beta, selectedTask stays null and composer targets beta
+      s1.selectedTaskId = 5385;
+      flushSync();
+      expect(s1.selectedTask).toBeNull();
+      expect(s1.composerTarget).toMatchObject({ kind: 'project', slug: 'beta' });
+      expect(window.location.hash).toBe('#project=beta');
+
+      // 2. Simulate iOS/Web reload after switching to beta -> bootAuth stays on beta instead of snapping back to #task=5385!
+      const sReloadBeta = createHiveStore();
+      await sReloadBeta.bootAuth();
+      expect(sReloadBeta.route).toBe('project');
+      expect(sReloadBeta.projectSlug).toBe('beta');
+      expect(sReloadBeta.selectedTaskId).toBeNull();
+      expect(sReloadBeta.composerTarget).toMatchObject({ kind: 'project', slug: 'beta' });
+      await sReloadBeta.handleComposerSubmit({ target: sReloadBeta.composerTarget, text: 'No sound on reload check', inlineQuotes: [], attachments: [] });
+      expect(calls.some((c) => c.url === '/api/tasks/5401/message')).toBe(true);
+      expect(calls.some((c) => c.url === '/api/tasks/5385/message')).toBe(false);
+
+      // 3. Navigating from #task=5385 to Home clears URL hash, and reload stays on Home!
+      s1.openTask(5385);
+      expect(window.location.hash).toBe('#task=5385');
+      s1.route = 'home';
+      flushSync();
+      expect(window.location.hash).toBe('');
+      expect(s1.selectedTaskId).toBeNull();
+
+      const sReloadHome = createHiveStore();
+      await sReloadHome.bootAuth();
+      expect(sReloadHome.route).toBe('home');
+      expect(sReloadHome.selectedTaskId).toBeNull();
+      expect(sReloadHome.composerTarget).toEqual({ kind: 'home' });
+
+      // 4. Settings & Add-ons also clear stale #task= hash
+      s1.openTask(5385);
+      expect(window.location.hash).toBe('#task=5385');
+      s1.openSettings('general');
+      expect(window.location.hash).toBe('');
+
+      s1.openTask(5385);
+      expect(window.location.hash).toBe('#task=5385');
+      s1.route = 'addons';
+      expect(window.location.hash).toBe('');
+
+      unmount(app);
+    } finally {
+      window.removeEventListener('hashchange', onHashChange);
+    }
   });
 });

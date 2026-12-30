@@ -72,6 +72,8 @@
   const activeRepTask = $derived(store.selectedTask ?? store.projectTasks.find((t) => t.status === 'working' || t.status === 'needs') ?? store.projectTasks[0] ?? null), activeIsCloud = $derived(isRowCloud(store.activeProject, store.projectTasks, store.vmConnected));
   const inTaskDetail = $derived(store.route === 'project' && Boolean(store.selectedTask)), activeProjectLabel = $derived(store.projectLabelFor(store.projectSlug));
   const closeTaskDetail = (): void => { store.selectedTaskId = null; if (!store.projectSlug) store.route = 'home'; };
+  const canClearComposerTarget = $derived(Boolean(store.focusedSubagent) || (store.route === 'project' && Boolean(store.projectSlug) && Boolean(store.selectedTask)));
+  const clearComposerTarget = (): void => { if (store.focusedSubagent) { store.focusedSubagent = null; return; } closeTaskDetail(); };
 
   const canShowRight = $derived(supportsRightSidebar(store.route, store.projectSlug));
   const rightOpen = $derived(canShowRight && rp.isOpen(store.route, store.projectSlug));
@@ -140,7 +142,7 @@
     {#if store.route === 'home' || store.route === 'project'}
       <div class="dock-wrap"><div class="dock-inner" bind:this={dockInnerEl}>
         {#if store.outboxEntries.length > 0}<div class="outbox-bar" data-outbox-bar="1" role="status">{#each store.outboxEntries as e (e.id)}<div class="outbox-item" data-outbox-entry={e.id}><div class="outbox-info"><span class="outbox-status">Queued offline</span><span class="trunc">{e.text}</span></div><div class="outbox-acts"><button type="button" class="btn" data-outbox-retry={e.id} onclick={() => void store.flushOutbox()}>Retry</button><button type="button" class="btn ghost" data-outbox-discard={e.id} onclick={() => store.discardOutboxEntry(e.id)}>Discard</button></div></div>{/each}</div>{/if}
-        <BottomDockComposer bind:this={composerRef} target={store.composerTarget} devMode={store.devMode} canQueue={store.canQueueComposer} onsubmit={(p) => void store.handleComposerSubmit(p)} onqueue={(p) => void store.handleComposerSubmit(p, { queue: true })} ondictate={() => void nativeBridge.voice.toggle('composer')} />
+        <BottomDockComposer bind:this={composerRef} target={store.composerTarget} projectSlug={store.projectSlug} devMode={store.devMode} canQueue={store.canQueueComposer} oncleartarget={canClearComposerTarget ? clearComposerTarget : undefined} onsubmit={(p) => void store.handleComposerSubmit(p)} onqueue={(p) => void store.handleComposerSubmit(p, { queue: true })} ondictate={() => void nativeBridge.voice.toggle('composer')} />
       </div></div>
     {/if}
   </div>
