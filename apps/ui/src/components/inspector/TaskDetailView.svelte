@@ -16,13 +16,13 @@
   type OutcomeFile = { path: string; added?: number; removed?: number; diff?: string };
   type DetailOutcome = (TaskOutcome | ExtendedTaskOutcome) & { files?: OutcomeFile[]; setting_controls?: TaskSettingControl[]; controls?: TaskSettingControl[]; quote?: string; depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[]; needs_is_error?: boolean; provider?: string };
   export interface SameProjectStepper { index: number; total: number; canPrev: boolean; canNext: boolean; }
-  let { task, outcome, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onend, ontoggleread }: {
+  let { task, outcome, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onsubmitted, onend, ontoggleread }: {
     task: HiveTask; outcome: DetailOutcome | null; loading?: boolean; devMode: boolean; now: number; showInlineNav?: boolean; stepper?: SameProjectStepper | null;
     onback: () => void; onopenfile: (opts: { path: string; taskId?: number; commit?: string; diff?: string; line?: number }) => void;
     onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void; onopenhivelink?: (href: string) => void;
     onlightbox: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; onquote: (q: InlineQuotePayload) => void;
     onopentask?: (taskId: number) => void; onstep?: (delta: -1 | 1) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void;
-    onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
+    onsubmitted?: (taskId: number) => void; onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
   } = $props();
 
   let detailEl = $state<HTMLDivElement | null>(null), iframeEl = $state<HTMLIFrameElement | null>(null), lastTid = 0, baseSig = '';
@@ -56,7 +56,11 @@
       for (const n of Array.isArray(src) ? src : typeof src === 'number' ? [src] : []) { const id = Number(n); if (id > 0 && id !== task.id && !seen.has(id)) { seen.add(id); out.push({ id, title: cleanLabel(titles[out.length] || `Task #${id}`) }); } }
     return out;
   });
-  const activeClarify = $derived(effStatus === 'needs' ? (outcome?.clarify ?? task.clarify ?? null) : (effStatus === 'done' ? (outcome?.follow_up ?? task.follow_up ?? null) : null));
+  const activeClarify = $derived.by(() => {
+    if (effStatus === 'idle' || effStatus === 'dropped') return null;
+    if (effStatus === 'done') return outcome?.follow_up ?? task.follow_up ?? null;
+    return outcome?.clarify ?? task.clarify ?? outcome?.follow_up ?? task.follow_up ?? null;
+  });
   const elapsed = $derived(formatWallClockElapsed({ status: effStatus, started_at: outcome?.started_at ?? task.started_at, completed_at: outcome?.completed_at ?? task.completed_at, at: outcome?.at ?? task.at, updated: outcome?.updated ?? task.updated }, now));
   const stPill = $derived.by(() => effStatus === 'working' ? { label: 'Working', cls: 'accent' } : effStatus === 'needs' ? { label: (outcome?.needs_is_error ?? task.needs_is_error) ? 'Error' : 'Waiting on you', cls: 'alert' } : effStatus === 'idle' ? { label: 'Parked', cls: '' } : null);
 
@@ -66,8 +70,16 @@
   $effect(() => { const off = hiveNative.on('tts:state', (ev) => { speaking = Boolean(ev.speaking); }), onSel = () => { selPill = inspectSelection(); }; document.addEventListener('selectionchange', onSel); return () => { off(); document.removeEventListener('selectionchange', onSel); }; });
 
   const openTaskTarget = (id: number): void => { if (onopentask) onopentask(id); else if (typeof window !== 'undefined') window.location.hash = `#task=${id}`; };
+  function collectDetailGallery(clickedSrc: string, clickedAlt: string): Array<{ src: string; alt: string }> {
+    const out: Array<{ src: string; alt: string }> = [], seen = new Set<string>();
+    const add = (src: string, alt: string): void => { const s = src.trim(); if (!s || seen.has(s)) return; seen.add(s); out.push({ src: s, alt: alt || 'Image' }); };
+    if (detailEl) for (const a of detailEl.querySelectorAll<HTMLElement>('[data-hive-lightbox]')) add(a.dataset.hiveLightbox || '', a.dataset.hiveAlt || a.querySelector('img')?.getAttribute('alt') || 'Image');
+    for (const v of deliverable.visuals) add(v.src, v.alt);
+    add(clickedSrc, clickedAlt);
+    return out;
+  }
   function openHiveTarget(raw: string, el?: HTMLElement | null): void {
-    const lb = el?.dataset.hiveLightbox; if (lb) { onlightbox({ src: lb, alt: el?.dataset.hiveAlt || 'Image', items: deliverable.visuals.length ? deliverable.visuals : undefined }); return; }
+    const lb = el?.dataset.hiveLightbox; if (lb) { const alt = el?.dataset.hiveAlt || 'Image', items = collectDetailGallery(lb, alt); onlightbox({ src: lb, alt, items: items.length > 1 ? items : undefined }); return; }
     const href = raw.trim(), fp = el?.dataset.hiveFile;
     if (fp && !(href && /[?&](?:project|commit)=/i.test(href) && onopenhivelink)) { const ln = Number(el?.dataset.hiveLine || 0); onopenfile({ path: fp, taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); return; }
     if (!href) return;
@@ -178,7 +190,7 @@
       {#if !taskProgress && !origQuote}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
     {/if}
   </section>
-  {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
+  {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} {onsubmitted} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
   {#if codeFiles.length > 0}
     <section class="drawer" data-code-changes="1">
       <button type="button" class="drawer-toggle" data-code-changes-toggle="1" aria-expanded={showFiles} onclick={() => { showFiles = !showFiles; }}><span>Code Changes</span><span class="faint tabular">{codeFiles.length}</span><ChevronIcon rotated={showFiles} /></button>

@@ -1,49 +1,35 @@
 <script lang="ts">
+  import { fetchRuntimeCatalog } from '../../lib/api/client.js';
   import { fetchProjectFileList, uploadRawFile } from '../../lib/api/task-api.js';
   import { hiveNative, type NativeEventMap } from '../../lib/bridge.js';
-  import type { ComposerDraft, ComposerSubmitPayload, ComposerTarget, InlineQuotePayload } from '../../lib/types/composer.js';
-  import type { ProjectFileEntry } from '../../lib/types/hive.js';
+  import type { ComposerDraft, ComposerRuntimeCatalog, ComposerRuntimeSelection, ComposerSubmitPayload, ComposerTarget, InlineQuotePayload } from '../../lib/types/composer.js';
+  import type { HiveTask, ProjectFileEntry } from '../../lib/types/hive.js';
+  import { EMPTY_RUNTIME_CATALOG, EMPTY_RUNTIME_SELECTION, resolveComposerRuntime } from '../../lib/utils/composer-runtime.js';
   import { cleanLabel } from '../../lib/utils/format.js';
   import { classifyDroppedFiles, createEditorHistory, draftStorageKey, findAdjacentQuoteChip, findAtMentionQuery, insertPlainTextAtCaret, insertQuoteAtCaret, loadDraft, removeQuoteChip, replaceAtMention, saveDraft, serializeEditor, type AtMentionMatch } from '../../lib/utils/inline-quotes.js';
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
+  import ComposerRuntimePicker from './ComposerRuntimePicker.svelte';
 
-  interface Props { target: ComposerTarget; projectSlug?: string; devMode?: boolean; disabled?: boolean; canQueue?: boolean; onsubmit?: (p: ComposerSubmitPayload) => void; onqueue?: (p: ComposerSubmitPayload) => void; onquote?: () => InlineQuotePayload | null | void; ondictate?: () => void; oncleartarget?: () => void; }
-  const MODELS = ['auto', 'sonnet', 'opus'] as const, EFFORTS = ['auto', 'medium', 'high'] as const;
-  const MODEL_LABELS: Record<(typeof MODELS)[number], string> = { auto: 'Model: Auto', sonnet: 'Sonnet', opus: 'Opus' };
-  const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = { auto: 'Effort: Auto', medium: 'Effort: Med', high: 'Effort: High' };
-  let { target, projectSlug = '', devMode = false, disabled = false, canQueue = false, onsubmit, onqueue, onquote, ondictate, oncleartarget }: Props = $props();
+  interface Props { target: ComposerTarget; projectSlug?: string; devMode?: boolean; disabled?: boolean; canQueue?: boolean; activeTask?: HiveTask | null; folderLabel?: string; runtimeCatalog?: ComposerRuntimeCatalog | null; runtimeSelection?: ComposerRuntimeSelection | null; onsubmit?: (p: ComposerSubmitPayload) => void; onqueue?: (p: ComposerSubmitPayload) => void; onquote?: () => InlineQuotePayload | null | void; ondictate?: () => void; oncleartarget?: () => void; onpickfolder?: () => void; onopenruntime?: () => void; onselectprovider?: (id: string) => void; onselectmodel?: (m: string) => void; onselecteffort?: (e: string) => void; }
+  let { target, projectSlug = '', devMode = false, disabled = false, canQueue = false, activeTask = null, folderLabel = '', runtimeCatalog = null, runtimeSelection = null, onsubmit, onqueue, onquote, ondictate, oncleartarget, onpickfolder, onopenruntime, onselectprovider, onselectmodel, onselecteffort }: Props = $props();
   let editorEl = $state<HTMLDivElement | null>(null), fileInput = $state<HTMLInputElement | null>(null);
-  let hasContent = $state(false), modelIdx = $state(0), effortIdx = $state(0), dragging = $state(false);
-  let voiceState = $state<NativeEventMap['voice:state'] | null>(null);
+  let hasContent = $state(false), dragging = $state(false), voiceState = $state<NativeEventMap['voice:state'] | null>(null);
   let mentionMatch = $state<AtMentionMatch | null>(null), mentionFiles = $state<ProjectFileEntry[]>([]), mentionIdx = $state(0);
-  let savedRange: Range | null = null, lastKey = '', fetchedProj = '', seq = 0, imgSeq = 0;
+  let localCatalog = $state<ComposerRuntimeCatalog>(EMPTY_RUNTIME_CATALOG), localSelection = $state<ComposerRuntimeSelection>({ ...EMPTY_RUNTIME_SELECTION });
+  let savedRange: Range | null = null, lastKey = '', fetchedProj = '', fetchedCat = false, seq = 0, imgSeq = 0;
   const quoteMap = new Map<string, InlineQuotePayload>(), filesByQuote = new Map<string, File>(), history = createEditorHistory();
   const targetKey = $derived(draftStorageKey(target)), mentionProject = $derived(projectSlug.trim() || (target.kind === 'project' ? target.slug : ''));
   const isMobile = $derived(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px), (hover: none) and (pointer: coarse)').matches);
   const queueShortcut = $derived(typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '') ? '⌥↵' : 'Alt+↵');
   const placeholder = $derived(target.kind === 'home' ? 'Ask Hive anything...' : target.kind === 'project' ? `Ask in ${target.slug}...` : target.kind === 'task' ? (devMode ? `Follow up on #${target.taskId}...` : 'Follow up on this task...') : target.kind === 'decision' ? (devMode ? `Reply to decision #${target.taskId}...` : 'Reply to this decision...') : `Message ${target.name}...`);
-  const targetChip = $derived.by(() => {
-    const proj = 'project' in target ? cleanLabel(target.project) : '';
-    if (target.kind === 'task') {
-      const title = cleanLabel(target.title) || `Task #${target.taskId}`;
-      return proj ? `Replying in ${proj}: ${title}` : `Replying to ${title}`;
-    }
-    if (target.kind === 'decision') {
-      const q = cleanLabel(target.question) || `Task #${target.taskId}`;
-      return proj ? `Decision in ${proj}: ${q}` : `Decision: ${q}`;
-    }
-    if (target.kind === 'subagent') {
-      const name = cleanLabel(target.name);
-      return proj ? `Subagent in ${proj}: ${name}` : `Subagent: ${name}`;
-    }
-    return '';
-  });
+  const inlineSubagentChip = $derived(target.kind === 'subagent' ? ('project' in target && cleanLabel(target.project) ? `Subagent in ${cleanLabel(target.project)}: ${cleanLabel(target.name)}` : `Subagent: ${cleanLabel(target.name)}`) : '');
   const mentionResults = $derived.by(() => {
     if (!mentionMatch) return [] as ProjectFileEntry[];
     const q = mentionMatch.query.trim().toLowerCase();
     return (q ? mentionFiles.filter((f) => f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q)).sort((a, b) => Number(b.name.toLowerCase().startsWith(q)) - Number(a.name.toLowerCase().startsWith(q)) || a.path.length - b.path.length) : mentionFiles).slice(0, 8);
   });
   const voiceActive = $derived(Boolean(voiceState && voiceState.phase !== 'idle'));
+  const runtimeView = $derived(resolveComposerRuntime(runtimeCatalog ?? localCatalog, runtimeSelection ?? localSelection, activeTask, target.kind === 'project' && Boolean(target.folder)));
 
   $effect(() => hiveNative.on('voice:state', (ev) => { if (!ev.target || ev.target === 'composer') voiceState = ev; }));
   $effect(() => {
@@ -54,11 +40,14 @@
     hasContent = Boolean(editorEl.textContent?.trim() || editorEl.querySelector('.iq-chip'));
     history.reset({ html: hasContent ? editorEl.innerHTML : '', quotes: [...quoteMap.values()] });
   });
+  const handleOpenRuntime = (): void => { if (onopenruntime) { onopenruntime(); return; } if (!runtimeCatalog && !fetchedCat) { fetchedCat = true; void fetchRuntimeCatalog().then((c) => { localCatalog = c; }).catch(() => { fetchedCat = false; }); } };
+  const handlePickProvider = (id: string): void => { if (onselectprovider) { onselectprovider(id); return; } localSelection = { provider: id, model: '', effort: id !== 'codex' && localSelection.effort === 'ultra' ? 'max' : localSelection.effort }; };
+  const handlePickModel = (m: string): void => { if (onselectmodel) { onselectmodel(m); return; } localSelection = { ...localSelection, model: m === runtimeView.shownDefaultModel ? '' : m }; };
+  const handlePickEffort = (e: string): void => { if (onselecteffort) { onselecteffort(e); return; } localSelection = { ...localSelection, effort: e === runtimeView.shownDefaultEffort ? 'default' : e }; };
   const captureCaret = (): void => { const s = editorEl?.ownerDocument.defaultView?.getSelection?.(); if (editorEl && s?.rangeCount && editorEl.contains(s.getRangeAt(0).startContainer)) savedRange = s.getRangeAt(0).cloneRange(); };
   function refreshMention(): void {
     if (!editorEl || !mentionProject) { mentionMatch = null; return; }
-    const m = findAtMentionQuery(editorEl);
-    if (!m) { mentionMatch = null; return; }
+    const m = findAtMentionQuery(editorEl); if (!m) { mentionMatch = null; return; }
     if (mentionMatch?.query !== m.query) mentionIdx = 0;
     mentionMatch = m;
     if (fetchedProj !== mentionProject) { const slug = mentionProject; fetchedProj = slug; mentionFiles = []; void fetchProjectFileList(slug).then((list) => { if (fetchedProj === slug) mentionFiles = list; }).catch(() => { if (fetchedProj === slug) fetchedProj = ''; }); }
@@ -131,13 +120,13 @@
     if (!editorEl || disabled) return;
     const { text, inlineQuotes } = serializeEditor(editorEl, quoteMap), attachments = inlineQuotes.map((q) => filesByQuote.get(q.id)).filter((f): f is File => Boolean(f));
     if (!text && !inlineQuotes.length && !attachments.length) return;
-    const payload: ComposerSubmitPayload = { target, text, inlineQuotes, attachments, ...(devMode ? { model: MODELS[modelIdx], effort: EFFORTS[effortIdx] } : {}) };
+    const rt = devMode ? { ...(runtimeView.shownProviderId ? { provider: runtimeView.shownProviderId } : {}), ...(runtimeView.shownModel ? { model: runtimeView.shownModel } : {}), ...(runtimeView.shownEffort ? { effort: runtimeView.shownEffort } : {}) } : {};
+    const payload: ComposerSubmitPayload = { target, text, inlineQuotes, attachments, ...rt };
     if (queue && canQueue) { if (onqueue) onqueue(payload); else onsubmit?.(payload); } else onsubmit?.(payload);
     editorEl.innerHTML = ''; quoteMap.clear(); mentionMatch = null; hasContent = false;
     saveDraft(target, { html: '', quotes: [] }); history.push({ html: '', quotes: [] });
   }
 </script>
-
 <svelte:window onkeydown={onWinKey} />
 <div class="dock-shell" data-can-queue={canQueue ? '1' : '0'}>
   {#if mentionMatch && mentionResults.length > 0}
@@ -152,42 +141,41 @@
     </div>
   {/if}
   <form class={['dock-box', dragging && 'is-dragging']} data-composer-target={target.kind} data-can-queue={canQueue ? '1' : '0'} ondragover={(e) => { e.preventDefault(); dragging = true; }} ondragleave={() => { dragging = false; }} ondrop={onDrop} onsubmit={(e) => { e.preventDefault(); submit(false); }}>
-    {#if targetChip || voiceActive}
-      <div class="dock-meta-row">
-        {#if targetChip}<span class="dock-target-pill" data-composer-target-chip={target.kind} title={targetChip}><span class="trunc">{targetChip}</span>{#if oncleartarget}<button type="button" class="dock-target-x" data-clear-target="1" aria-label="Clear target" onclick={oncleartarget}>×</button>{/if}</span>{/if}
-        {#if voiceActive && voiceState}<span class={['dock-voice-pill', voiceState.phase === 'error' && 'is-error']} role="status" data-voice-state={voiceState.phase}><span>{voiceState.phase === 'listening' ? 'Listening…' : voiceState.phase === 'transcribing' ? 'Transcribing…' : (voiceState.notice || 'Voice error')}</span>{#if !isMobile && (voiceState.phase === 'listening' || voiceState.phase === 'transcribing')}<span class="dock-voice-esc" data-voice-esc-hint="1"><kbd class="kbd-hint">Esc</kbd> cancel</span>{/if}</span>{/if}
-      </div>
-    {/if}
-    <div bind:this={editorEl} class="dock-editor" contenteditable={!disabled} role="textbox" tabindex="0" aria-multiline="true" aria-label={placeholder} data-placeholder={placeholder} data-empty={hasContent ? '0' : '1'} enterkeyhint={isMobile ? 'enter' : 'send'} oninput={() => syncDraft(true)} onkeydown={onKey} onkeyup={() => { captureCaret(); refreshMention(); }} onmouseup={captureCaret} onblur={captureCaret} onpaste={onPaste} onclick={onClick}></div>
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="dock-input-wrap" data-composer-input-wrap="1" onclick={(e) => { if (e.target === e.currentTarget) editorEl?.focus(); }}>
+      {#if inlineSubagentChip}<span class="iq-chip dock-inline-target" data-composer-target-chip="subagent" title={inlineSubagentChip}><span class="iq-lbl trunc">{inlineSubagentChip}</span>{#if oncleartarget}<button type="button" class="iq-x" data-clear-target="1" aria-label="Clear target" onclick={(e) => { e.stopPropagation(); oncleartarget(); }}>×</button>{/if}</span>{/if}
+      <div bind:this={editorEl} class={['dock-editor', inlineSubagentChip && 'is-inline']} contenteditable={!disabled} role="textbox" tabindex="0" aria-multiline="true" aria-label={placeholder} data-placeholder={placeholder} data-empty={hasContent ? '0' : '1'} enterkeyhint={isMobile ? 'enter' : 'send'} oninput={() => syncDraft(true)} onkeydown={onKey} onkeyup={() => { captureCaret(); refreshMention(); }} onmouseup={captureCaret} onblur={captureCaret} onpaste={onPaste} onclick={onClick}></div>
+    </div>
     <div class="dock-foot">
       <div class="dock-tools">
         <input bind:this={fileInput} type="file" multiple hidden onchange={() => { if (fileInput?.files) { attachFiles(fileInput.files, false); fileInput.value = ''; } }} />
-        <button type="button" class="dock-btn" {disabled} aria-label="Attach files" onclick={() => fileInput?.click()}>+</button>
-        <button type="button" class={['dock-btn', voiceActive && 'is-active']} {disabled} aria-label="Dictate message" aria-pressed={voiceActive} onclick={() => ondictate?.()}>Mic</button>
-        {#if devMode}<button type="button" class="dock-btn" data-composer-model="1" aria-label="Cycle model" {disabled} onclick={() => { modelIdx = (modelIdx + 1) % MODELS.length; }}>{MODEL_LABELS[MODELS[modelIdx]!]}</button><button type="button" class="dock-btn" data-composer-effort="1" aria-label="Cycle effort" {disabled} onclick={() => { effortIdx = (effortIdx + 1) % EFFORTS.length; }}>{EFFORT_LABELS[EFFORTS[effortIdx]!]}</button>{/if}
+        <button type="button" class="dock-btn dock-icon-btn" {disabled} aria-label="Attach files" title="Attach images or files inline" onclick={() => fileInput?.click()}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+        <button type="button" class={['dock-btn dock-icon-btn', voiceActive && 'is-active']} {disabled} aria-label="Dictate message" aria-pressed={voiceActive} title="Dictate message" onclick={() => ondictate?.()}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/></svg></button>
+        {#if voiceActive && voiceState}<span class={['dock-voice-pill', voiceState.phase === 'error' && 'is-error']} role="status" data-voice-state={voiceState.phase}><span>{voiceState.phase === 'listening' ? 'Listening…' : voiceState.phase === 'transcribing' ? 'Transcribing…' : (voiceState.notice || 'Voice error')}</span>{#if !isMobile && (voiceState.phase === 'listening' || voiceState.phase === 'transcribing')}<span class="dock-voice-esc" data-voice-esc-hint="1"><kbd class="kbd-hint">Esc</kbd> cancel</span>{/if}</span>{/if}
+        {#if folderLabel || onpickfolder}<button type="button" class="dock-btn dock-folder-pill" data-composer-folder="1" disabled={disabled || !onpickfolder} title={folderLabel || 'Attach folder'} onclick={() => onpickfolder?.()}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span class="trunc">{folderLabel || 'Folder'}</span></button>{/if}
+        {#if devMode}<ComposerRuntimePicker runtime={runtimeView} {disabled} onopen={handleOpenRuntime} onselectprovider={handlePickProvider} onselectmodel={handlePickModel} onselecteffort={handlePickEffort} />{/if}
       </div>
       <div class="dock-send-wrap" data-can-queue={canQueue ? '1' : '0'}><button type="submit" class="dock-send" disabled={disabled || !hasContent}>Send</button></div>
     </div>
   </form>
 </div>
-
 <style>
   .dock-shell { position: relative; }
   .dock-box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); padding: 10px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
   .dock-box:focus-within, .dock-box.is-dragging { border-color: var(--accent); }
-  .dock-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .dock-target-pill, .dock-voice-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 8px; border-radius: 6px; font-size: var(--t-meta); background: var(--accent-bg); color: var(--link); }
+  .dock-input-wrap { min-height: 36px; max-height: 180px; overflow-y: auto; font-size: var(--t-body); line-height: 1.5; cursor: text; }
+  .dock-editor { min-height: 36px; outline: none; color: var(--text); font-size: var(--t-body); line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .dock-editor.is-inline { display: inline; min-height: 0; } .dock-editor[data-empty='1']::before { content: attr(data-placeholder); color: var(--faint); pointer-events: none; }
+  .dock-inline-target { margin-right: 6px; } .dock-voice-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 6px; font-size: var(--t-meta); background: var(--accent-bg); color: var(--link); }
   .dock-voice-pill.is-error { background: var(--alert-bg); color: var(--alert); } .dock-voice-esc { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
-  .dock-target-x { color: var(--muted); line-height: 1; padding: 0 2px; } .dock-target-x:hover { color: var(--text); }
-  .dock-editor { min-height: 36px; max-height: 180px; overflow-y: auto; outline: none; color: var(--text); font-size: var(--t-body); line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
-  .dock-editor[data-empty='1']::before { content: attr(data-placeholder); color: var(--faint); pointer-events: none; }
-  .dock-foot, .dock-tools { display: flex; align-items: center; gap: 6px; } .dock-foot { justify-content: space-between; }
-  .dock-btn { padding: 4px 8px; border-radius: var(--r-control); font-size: var(--t-meta); color: var(--muted); cursor: pointer; }
+  .dock-foot, .dock-tools { display: flex; align-items: center; gap: 4px; min-width: 0; } .dock-foot { justify-content: space-between; gap: 8px; } .dock-tools { flex-wrap: wrap; }
+  .dock-btn { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: var(--r-control); font-size: var(--t-meta); color: var(--muted); cursor: pointer; }
+  .dock-icon-btn { padding: 5px 7px; } .dock-folder-pill { max-width: 165px; background: var(--surface-2); border-radius: 999px; padding: 3px 9px; }
   .dock-btn:hover:not(:disabled), .dock-btn.is-active { background: var(--surface-2); color: var(--text); } .dock-btn.is-active { color: var(--accent); }
   .dock-send-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
   .dock-send { padding: 5px 12px; border-radius: var(--r-control); font-size: var(--t-meta); font-weight: 500; background: var(--accent); color: var(--on-accent); cursor: pointer; } .dock-send:hover:not(:disabled) { background: var(--accent-hover); }
   .dock-mention-menu { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 45; max-height: 220px; overflow-y: auto; padding: 4px; border-radius: var(--r-control); background: var(--surface-2); border: 1px solid var(--strong); display: flex; flex-direction: column; gap: 2px; }
-  .dock-mention-opt { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; text-align: left; font-size: var(--t-meta); color: var(--text); }
+  .dock-mention-opt { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; text-align: left; font-size: var(--t-meta); color: var(--text); cursor: pointer; }
   .dock-mention-opt:hover, .dock-mention-opt.is-active { background: var(--surface-3); } .dock-mention-name { font-weight: 500; flex: none; }
   .dock-send-menu { position: absolute; right: 12px; bottom: 42px; z-index: 40; min-width: 172px; padding: 4px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--strong); box-shadow: 0 12px 32px rgb(0 0 0 / 0.5); display: flex; flex-direction: column; gap: 1px; opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(3px); transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s ease; }
   .dock-send-menu::after { content: ''; position: absolute; left: 0; right: 0; top: 100%; height: 14px; }
@@ -198,7 +186,4 @@
   .dock-send-kbd { font: 10.5px/1 var(--mono); color: var(--faint); padding: 2px 5px; border-radius: 4px; background: var(--bg); border: 0; flex: none; }
   @media (hover: none), (pointer: coarse) { .dock-send-menu { display: none; } }
   .dock-btn:disabled, .dock-send:disabled { opacity: 0.4; cursor: default; }
-  .dock-editor :global(.iq-chip) { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: var(--t-meta); line-height: 1.4; vertical-align: baseline; user-select: none; }
-  .dock-editor :global(.iq-chip[data-quote-kind='image']), .dock-editor :global(.iq-chip[data-quote-kind='task']), .dock-editor :global(.iq-chip[data-quote-kind='decision']) { background: var(--accent-bg); color: var(--link); }
-  .dock-editor :global(.iq-x) { color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px; } .dock-editor :global(.iq-x:hover) { color: var(--text); }
 </style>

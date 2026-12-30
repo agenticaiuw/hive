@@ -109,6 +109,14 @@ impl Hive {
                     if prev.trim() != reply_txt.trim() { self.log(agent, pid, 0, "agent", reply_txt.trim()); }
                 }
             }
+            let open_cl = ops::open_clarify_for(self, pid);
+            if !open_cl.is_null() && open_cl["non_blocking"] != true {
+                let (cw, cq) = (s(&open_cl["why"]), s(&open_cl["question"]));
+                self.db.run(
+                    "update tasks set status='needs', needs_kind=case when trim(coalesce(needs_kind,''))='' then 'owner' else needs_kind end, why=case when trim(coalesce(why,''))='' then ?1 else why end, need=case when trim(coalesce(need,''))='' then ?2 else need end, updated=?3 where id=?4 and status in ('working','open')",
+                    args!(cw, cq, now(), pid),
+                );
+            }
             self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
             self.monitors.lock().unwrap().remove(&task); self.nudges.lock().unwrap().remove(&agent);
             self.rechecked.lock().unwrap().remove(&agent); self.evidence.lock().unwrap().remove(&agent);

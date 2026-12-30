@@ -139,25 +139,57 @@ describe('BottomDockComposer Antigravity hover Send/Queue selector', () => {
     unmount(comp);
   });
 
-  it('hides raw #taskId in placeholder when devMode is off and renders distinct Model/Effort labels in devMode', () => {
+  it('hides raw #taskId in placeholder when devMode is off and provides real Provider + Model + Effort popovers in devMode without hardcoded Opus', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const cTask = mount(BottomDockComposer, { target: host, props: { target: { kind: 'task', taskId: 42 }, devMode: false } });
     flushSync();
     expect(host.querySelector('.dock-editor')?.getAttribute('data-placeholder')).toBe('Follow up on this task...');
     expect(host.querySelector('[data-composer-model="1"]')).toBeNull();
+    expect(host.querySelector('.dock-meta-row')).toBeNull();
+    expect(host.querySelector('[data-composer-target-chip]')).toBeNull();
     unmount(cTask);
 
     const cDec = mount(BottomDockComposer, { target: host, props: { target: { kind: 'decision', taskId: 42, question: 'Ship?' }, devMode: false } });
     flushSync();
     expect(host.querySelector('.dock-editor')?.getAttribute('data-placeholder')).toBe('Reply to this decision...');
+    expect(host.querySelector('[data-composer-target-chip]')).toBeNull();
     unmount(cDec);
 
-    const cDev = mount(BottomDockComposer, { target: host, props: { target: { kind: 'task', taskId: 42 }, devMode: true } });
+    const sent: ComposerSubmitPayload[] = [];
+    const runtimeCatalog = {
+      accounts: [
+        { id: 'antigravity', label: 'Antigravity', signed_in: true, default: true, default_model: 'gemini-4-neon', default_effort: 'xhigh' },
+        { id: 'codex', label: 'Codex', signed_in: true, default: false, default_model: 'gpt-5.4', default_effort: 'high' },
+      ],
+      models: { antigravity: ['gemini-4-neon', 'gemini-4-helium'], codex: ['gpt-5.4', 'gpt-5.4-mini'] },
+      efforts: { antigravity: { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'], '*': ['low', 'medium', 'high'] }, codex: { '*': ['low', 'medium', 'high', 'xhigh'] } },
+    };
+    const cDev = mount(BottomDockComposer, { target: host, props: { target: { kind: 'home' }, devMode: true, runtimeCatalog, onsubmit: (p: ComposerSubmitPayload) => sent.push(p) } });
     flushSync();
-    expect(host.querySelector('.dock-editor')?.getAttribute('data-placeholder')).toBe('Follow up on #42...');
-    expect(host.querySelector('[data-composer-model="1"]')?.textContent).toBe('Model: Auto');
-    expect(host.querySelector('[data-composer-effort="1"]')?.textContent).toBe('Effort: Auto');
+    expect(host.querySelector('select')).toBeNull();
+    expect(host.textContent).not.toContain('Opus');
+    expect(host.querySelector('[data-composer-model="1"]')?.textContent?.trim()).toBe('Antigravity gemini-4-neon');
+    expect(host.querySelector('[data-composer-effort="1"]')?.textContent?.trim()).toBe('Extra high');
+
+    // Open Provider + Model popover, switch provider to Codex, then pick gpt-5.4-mini, then pick Medium effort
+    host.querySelector<HTMLButtonElement>('[data-composer-model="1"]')!.click(); flushSync();
+    expect(host.querySelector('[data-composer-model-popover="1"]')).not.toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-composer-provider-opt="codex"]')!.click(); flushSync();
+    expect(host.querySelector('[data-composer-model="1"]')?.textContent?.trim()).toBe('Codex gpt-5.4');
+    host.querySelector<HTMLButtonElement>('[data-composer-model="1"]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-composer-model-opt="gpt-5.4-mini"]')!.click(); flushSync();
+    expect(host.querySelector('[data-composer-model="1"]')?.textContent?.trim()).toBe('Codex gpt-5.4-mini');
+
+    host.querySelector<HTMLButtonElement>('[data-composer-effort="1"]')!.click(); flushSync();
+    expect(host.querySelector('[data-composer-effort-popover="1"]')).not.toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-composer-effort-opt="medium"]')!.click(); flushSync();
+    expect(host.querySelector('[data-composer-effort="1"]')?.textContent?.trim()).toBe('Medium');
+
+    const ed = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    ed.textContent = 'Run check'; ed.dispatchEvent(new Event('input', { bubbles: true })); flushSync();
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); flushSync();
+    expect(sent[0]).toMatchObject({ text: 'Run check', provider: 'codex', model: 'gpt-5.4-mini', effort: 'medium' });
     unmount(cDev);
   });
 });

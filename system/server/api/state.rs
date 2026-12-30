@@ -125,7 +125,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let pending_approvals = ops::list_approvals(hive, "pending");
     let pending_apr_tasks: std::collections::HashSet<i64> = pending_approvals.iter().filter_map(|a| a["task_id"].as_i64()).filter(|&id| id > 0).collect();
     let pending_apr_agents: std::collections::HashSet<i64> = pending_approvals.iter().filter(|a| a["task_id"].as_i64().unwrap_or(0) <= 0).filter_map(|a| a["agent_id"].as_i64()).filter(|&id| id > 0).collect();
-    let open_followups = ops::batch_open_non_blocking_followups(hive);
+    let open_clarifies = ops::batch_open_clarifications(hive);
     let proj_map: HashMap<String, String> = projects_list.iter().map(|p| (s(&p["slug"]).to_ascii_lowercase(), s(&p["title"]))).collect();
     let agent_canon_proj = canonical_agent_projects(&tasks);
     enrich_tasks_deps_batch(hive, &mut tasks);
@@ -162,7 +162,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         task["needs_is_error"] = json!(is_err); task["needs_kind"] = json!(eff_nk);
         task["human_required"] = json!(st_str == "needs" && (has_apr || eff_nk == "owner"));
         task["is_system_service"] = json!(is_system_service_task(task, &raw_st)); task["has_custom_view"] = json!(task["has_view"] == 1); task["has_pending_approval"] = json!(has_apr);
-        if s(&task["status"]) == "needs" {
+        if st_str == "needs" {
             if has_apr { task["clarify"] = Value::Null; task["workspace_decision"] = json!(false); } else {
                 task["clarify"] = ops::open_clarify_for(hive, tid);
                 if !is_err {
@@ -174,8 +174,12 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
                     }
                 }
             }
-        } else if s(&task["status"]) == "done" && !has_apr {
-            if let Some(fu) = open_followups.get(&tid) { task["follow_up"] = fu.clone(); }
+        } else if matches!(st_str.as_str(), "working" | "open" | "queued" | "waiting_on") && !has_apr {
+            if let Some(cl) = open_clarifies.get(&tid) {
+                if cl["non_blocking"] == true { task["follow_up"] = cl.clone(); } else { task["clarify"] = cl.clone(); }
+            }
+        } else if st_str == "done" && !has_apr {
+            if let Some(fu) = open_clarifies.get(&tid).filter(|c| c["non_blocking"] == true) { task["follow_up"] = fu.clone(); }
         }
         if s(&task["status"]) == "waiting_on" && s(&task["progress"]).to_ascii_lowercase().starts_with("waiting on #") {
             let deps = hive.task_deps(task);

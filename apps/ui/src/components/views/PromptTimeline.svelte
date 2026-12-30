@@ -51,36 +51,42 @@
   const fmtThought = (ms: number, live = false): string => { if (!(ms > 0)) return 'Thinking'; const s = Math.max(1, Math.round(ms / 1000)), d = s < 60 ? `${s}s` : s % 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 60)}m`; return live ? `Thinking… ${d}` : `Thought for ${d}`; };
   const subStatusLabel = (s: string): string => (/^(working|running|active|in_?progress)$/i.test(s) ? 'Running' : /^(error|failed)$/i.test(s) ? 'Failed' : s === 'needs' ? 'Waiting' : 'Done');
 
+  type InlinePart = { kind: 'fu'; title: string; taskId: number } | { kind: 'quote'; text: string } | { kind: 'img'; url: string; name: string; label: string } | { kind: 'file'; path: string; name: string } | { kind: 'text'; text: string };
   function parsePrompt(rawP: RichPrompt) {
-    const atts: Array<{ url: string; path: string; name: string; label: string; isImg: boolean }> = [], seen = new Set<string>(); let imgN = 0;
-    const addAtt = (item: RawAtt, forceImg = false): void => {
+    const parts: InlinePart[] = [], seen = new Set<string>(); let imgN = 0;
+    const mkAtt = (item: RawAtt, forceImg = false): InlinePart | null => {
       const o = typeof item === 'object' && item ? item : null, rawPath = String(o ? (o.path || o.url || o.preview || '') : item).trim(), normUrl = normalizeStoredFileUrl(String(o ? (o.preview || o.url || o.path || '') : item).trim());
-      if (!rawPath && !normUrl) return;
-      const key = (normUrl || rawPath).toLowerCase(); if (seen.has(key)) return; seen.add(key);
+      if (!rawPath && !normUrl) return null;
+      const key = (normUrl || rawPath).toLowerCase(); if (seen.has(key)) return null; seen.add(key);
       const base = (rawPath.split(/[\\/]/).pop() || normUrl.split(/[\\/]/).pop() || 'Attachment').replace(/^\d+-/, '') || 'Attachment', name = String(o?.name || base).trim() || 'Attachment';
       const isImg = Boolean(forceImg || o?.is_image || /^blob:|^data:image\//i.test(normUrl) || IMG_RE.test(normUrl) || IMG_RE.test(rawPath) || IMG_RE.test(name));
-      atts.push({ url: normUrl || rawPath, path: normUrl || rawPath, name, label: isImg ? `Image ${++imgN}` : name, isImg });
+      return isImg ? { kind: 'img', url: normUrl || rawPath, name, label: `Image ${++imgN}` } : { kind: 'file', path: normUrl || rawPath, name };
     };
-    if (Array.isArray(rawP.attachments)) rawP.attachments.forEach((a) => addAtt(a));
+    const preAtts: InlinePart[] = [];
+    if (Array.isArray(rawP.attachments)) rawP.attachments.forEach((a) => { const p = mkAtt(a); if (p) preAtts.push(p); });
     let rawText = String(rawP.text || '').replace(/\r\n/g, '\n').trim(), handoff: { sender: string; taskId: number } | null = null;
     if ((rawP.who && rawP.who !== 'owner') || rawP.sender_name || rawP.sender_project || Number(rawP.sender_task_id || 0) > 0) handoff = { sender: cleanLabel(rawP.sender_name || (rawP.sender_project ? `${rawP.sender_project} Lead` : 'Agent')), taskId: Number(rawP.sender_task_id || 0) };
     const hm = rawText.match(/^(?:Message from\s+([^:\n]+?)|\[handoff:[a-z0-9_-]+\s+from\s+(?:subagent|worker|agent)\s+#(\d+)(?:\s+\(([^)\n]+)\))?\]):\s*([\s\S]*)$/i);
     if (hm) { const who = (hm[3] || hm[1] || '').trim(); if (!/^owner\b/i.test(who)) { const tid = Number(hm[2] || who.match(/#(\d+)/)?.[1] || 0); handoff = handoff ?? { sender: cleanLabel(who || `Agent #${tid}`), taskId: tid }; } rawText = (hm[4] ?? '').trim(); }
     let fuTitle = cleanLabel(rawP.followup_task_title || '');
-    const blocks: Array<{ kind: 'text' | 'quote'; text: string }> = [], qBuf: string[] = [], tBuf: string[] = [];
-    const flQ = () => { if (qBuf.length) { blocks.push({ kind: 'quote', text: qBuf.join('\n') }); qBuf.length = 0; } }, flT = () => { const s = tBuf.join('\n').replace(/\n{3,}/g, '\n\n').trim(); if (s) blocks.push({ kind: 'text', text: s }); tBuf.length = 0; };
+    const qBuf: string[] = [], tBuf: string[] = [];
+    const flQ = () => { if (qBuf.length) { parts.push({ kind: 'quote', text: qBuf.join('\n') }); qBuf.length = 0; } }, flT = () => { const s = tBuf.join('\n').replace(/\n{3,}/g, '\n\n').trim(); if (s) parts.push({ kind: 'text', text: s }); tBuf.length = 0; };
     for (const line of rawText.split('\n')) {
       const tr = line.trim(), fuM = tr.match(/^>\s*Follow up on\s+[“"](.+?)[”"]\s*$/i);
-      if (fuM && !blocks.length && !tBuf.length && !qBuf.length) { if (!fuTitle) fuTitle = cleanLabel(fuM[1] ?? ''); continue; }
-      const attM = tr.match(/^Attachment:\s*(.+)$/i); if (attM?.[1]) { addAtt(attM[1]); continue; }
-      const imgM = tr.match(/^\[Image\s+\d+(?::\s*([^\]]+))?\]$/i); if (imgM) { if (imgM[1]?.trim()) addAtt(imgM[1].trim(), true); continue; }
-      const cleaned = line.replace(/!\[([^\]]*)\]\(((?:\/api\/files\/|\/var\/lib\/hive\/files\/|blob:|data:image\/|https?:\/\/)[^)\s]+)\)/gi, (_, alt: string, src: string) => { addAtt({ url: src, path: src, name: alt, is_image: true }, true); return ''; });
+      if (fuM && !parts.length && !tBuf.length && !qBuf.length) { if (!fuTitle) fuTitle = cleanLabel(fuM[1] ?? ''); continue; }
+      const attM = tr.match(/^Attachment:\s*(.+)$/i); if (attM?.[1]) { flQ(); flT(); const p = mkAtt(attM[1]); if (p) parts.push(p); continue; }
+      const imgM = tr.match(/^\[Image\s+\d+(?::\s*([^\]]+))?\]$/i); if (imgM) { flQ(); flT(); if (imgM[1]?.trim()) { const p = mkAtt(imgM[1].trim(), true); if (p) parts.push(p); } continue; }
+      const lfM = tr.match(/^\[File:\s*([^\](]+?)(?:\s*\(local [^:]+:\s*([^,)]+)[^)]*\))?\]$/i); if (lfM?.[1]) { flQ(); flT(); const p = mkAtt({ path: (lfM[2] || lfM[1]).trim(), name: lfM[1].trim() }); if (p) parts.push(p); continue; }
+      const inlineImgs: InlinePart[] = [];
+      const cleaned = line.replace(/!\[([^\]]*)\]\(((?:\/api\/files\/|\/var\/lib\/hive\/files\/|blob:|data:image\/|https?:\/\/)[^)\s]+)\)/gi, (_, alt: string, src: string) => { const p = mkAtt({ url: src, path: src, name: alt, is_image: true }, true); if (p) inlineImgs.push(p); return ''; });
       if (tr.startsWith('>')) { flT(); const q = tr.replace(/^>\s?/, '').trim(); if (q) qBuf.push(q); continue; }
-      flQ(); tBuf.push(cleaned);
+      flQ(); if (inlineImgs.length) { flT(); parts.push(...inlineImgs); } if (cleaned.trim() || tBuf.length) tBuf.push(cleaned);
     }
     flQ(); flT();
     const fuTaskId = Number(rawP.followup_task_id || 0) || (fuTitle ? (tasks.find((t) => cleanLabel(t.title).toLowerCase() === fuTitle.toLowerCase())?.id ?? 0) : 0);
-    return { handoff, fuTitle, fuTaskId, blocks, atts };
+    if (fuTitle) parts.unshift({ kind: 'fu', title: fuTitle, taskId: fuTaskId });
+    if (preAtts.length) parts.push(...preAtts);
+    return { handoff, parts };
   }
 
   const rows = $derived.by(() => {
@@ -159,11 +165,8 @@
   {#each rows as item (item.p.id)}
     <div class="prompt-group" data-prompt-id={item.p.id}>
       {#if item.parsed.handoff}<div class="tl-handoff" data-handoff-header="1"><span class="muted">Message from</span>{#if item.parsed.handoff.taskId > 0}<button type="button" class="tl-sender-btn" onclick={() => onopentask(item.parsed.handoff!.taskId)}>{item.parsed.handoff.sender}</button>{:else}<span class="tl-sender">{item.parsed.handoff.sender}</span>{/if}</div>{/if}
-      <div class={['owner-bubble', item.parsed.handoff && 'is-handoff']}>
-        {#if item.parsed.fuTitle}{#if item.parsed.fuTaskId > 0}<button type="button" class="tl-fu-chip" data-followup-chip={item.parsed.fuTaskId} onclick={() => onopentask(item.parsed.fuTaskId)}>Follow up on {item.parsed.fuTitle}</button>{:else}<span class="tl-fu-chip" data-followup-chip="0">Follow up on {item.parsed.fuTitle}</span>{/if}{/if}
-        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        {#each item.parsed.blocks as b, bi (bi)}{#if b.kind === 'quote'}<div class="tl-quote" data-prompt-quote="1" onclick={onBubbleClick}>{@html linkifyPlainText(b.text)}</div>{:else}<div class="tl-text" onclick={onBubbleClick}>{@html linkifyPlainText(b.text)}</div>{/if}{/each}
-        {#if item.parsed.atts.length}<div class="tl-chips">{#each item.parsed.atts as a (a.url)}{#if a.isImg}<button type="button" class="tl-chip is-img" data-prompt-image={a.url} onclick={() => openImg({ src: a.url, alt: a.name })}><img src={a.url} alt={a.name} class="tl-thumb" /><span>{a.label}</span></button>{:else}<button type="button" class="tl-chip" data-prompt-file={a.path} onclick={() => onopenfile({ path: a.path })}><FileTypeIcon path={a.path} size={12} /><span>{a.name}</span></button>{/if}{/each}</div>{/if}
+      <div class={['owner-bubble', item.parsed.handoff && 'is-handoff']} data-prompt-body="1">
+        {#each item.parsed.parts as pt, pi (pi)}{#if pi > 0}{' '}{/if}{#if pt.kind === 'fu'}{#if pt.taskId > 0}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="task" data-followup-chip={pt.taskId} onclick={() => onopentask(pt.taskId)}>Follow up on {pt.title}</button>{:else}<span class="iq-chip" data-quote-kind="task" data-followup-chip="0">Follow up on {pt.title}</span>{/if}{:else if pt.kind === 'quote'}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="iq-chip" data-quote-kind="text" data-prompt-quote="1" onclick={onBubbleClick}>{@html linkifyPlainText(pt.text)}</span>{:else if pt.kind === 'img'}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="image" data-prompt-image={pt.url} title={pt.name} onclick={() => openImg({ src: pt.url, alt: pt.name })}><span>{pt.label}</span></button>{:else if pt.kind === 'file'}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="file-line" data-prompt-file={pt.path} title={pt.path} onclick={() => onopenfile({ path: pt.path })}><FileTypeIcon path={pt.path} size={12} /><span>{pt.name}</span></button>{:else}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="tl-text" onclick={onBubbleClick}>{@html linkifyPlainText(pt.text)}</span>{/if}{/each}
       </div>
       {#if item.p.at > 0}<span class="owner-meta tabular">{formatRelativeTime(item.p.at, now)}</span>{/if}
       {#if item.tasks.length}
@@ -179,10 +182,8 @@
 {#if !onlightbox}<ImageLightbox image={previewImg} onclose={() => { previewImg = null; }} />{/if}
 <style>
   .tl-more-wrap { display: flex; justify-content: center; padding-bottom: 10px; } .tl-handoff { display: flex; align-items: center; gap: 6px; font-size: var(--t-meta); } .tl-sender-btn, .tl-sender { font-weight: 500; color: var(--link); } .tl-sender-btn:hover { text-decoration: underline; }
-  .owner-bubble { display: flex; flex-direction: column; gap: 6px; } .owner-bubble.is-handoff { align-self: flex-start; background: var(--surface); } .tl-text { white-space: pre-wrap; word-break: break-word; }
-  .tl-quote { padding: 5px 9px; border-radius: 7px; background: var(--surface-3); color: var(--muted); font-size: var(--t-meta); white-space: pre-wrap; } .tl-fu-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 7px; background: var(--accent-bg); color: var(--link); font-size: var(--t-meta); font-weight: 500; }
-  .tl-chips, .tl-subs { display: flex; flex-wrap: wrap; gap: 6px; } .tl-trace { display: flex; flex-direction: column; gap: 6px; } .tl-thumb { width: 20px; height: 20px; border-radius: 4px; object-fit: cover; display: block; }
-  .tl-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 7px; background: var(--surface-3); color: var(--text); font-size: var(--t-meta); } .tl-chip.is-img { background: var(--accent-bg); color: var(--link); } .tl-chip:hover { background: var(--strong); }
+  .owner-bubble.is-handoff { align-self: flex-start; background: var(--surface); } .tl-text { white-space: pre-wrap; word-break: break-word; }
+  .tl-subs { display: flex; flex-wrap: wrap; gap: 6px; } .tl-trace { display: flex; flex-direction: column; gap: 6px; }
   .tl-think-body { padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); font-size: var(--t-meta); white-space: pre-wrap; } .tl-sub-chip { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 5px 10px; border-radius: var(--r-control); background: var(--surface); color: var(--text); font-size: var(--t-meta); } .tl-sub-chip:hover { background: var(--surface-2); }
-  .tl-text :global(.hive-link), .tl-quote :global(.hive-link) { color: var(--link); text-decoration: none; } .tl-text :global(.hive-link:hover), .tl-quote :global(.hive-link:hover) { text-decoration: underline; }
+  .owner-bubble :global(.hive-link) { color: var(--link); text-decoration: none; } .owner-bubble :global(.hive-link:hover) { text-decoration: underline; }
 </style>

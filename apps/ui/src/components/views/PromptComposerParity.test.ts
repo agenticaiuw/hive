@@ -49,13 +49,20 @@ describe('Wave 2 Part B: PromptTimeline, ProjectView, and BottomDockComposer Mac
     });
     flushSync();
 
-    // Rich prompt parsing: zero raw Attachment/Image lines, zero "You", zero <details>, zero middle dots
+    // Rich prompt parsing: zero raw Attachment/Image lines, zero "You", zero <details>, zero middle dots, and strictly inline .iq-chip parity with composer!
     expect(scrollHost.textContent).not.toContain('Attachment:');
     expect(scrollHost.textContent).not.toContain('[Image 2:');
     expect(scrollHost.textContent).not.toMatch(/\bYou\b/);
     expect(scrollHost.textContent).not.toContain('·');
     expect(scrollHost.querySelector('details')).toBeNull();
+    expect(scrollHost.querySelector('.tl-chips')).toBeNull();
+    expect(scrollHost.querySelector('.tl-thumb')).toBeNull();
+    expect(scrollHost.querySelector('[data-prompt-quote="1"]')?.classList.contains('iq-chip')).toBe(true);
     expect(scrollHost.querySelector('[data-prompt-quote="1"]')?.textContent).toBe('Keep header minimal');
+    expect(scrollHost.querySelector('[data-followup-chip="55"]')?.classList.contains('iq-chip')).toBe(true);
+    expect(scrollHost.querySelector('[data-prompt-image="/api/files/12-shot.png"]')?.classList.contains('iq-chip')).toBe(true);
+    expect(scrollHost.querySelector('[data-prompt-image="/api/files/12-shot.png"]')?.textContent?.trim()).toBe('Image 1');
+    expect(scrollHost.querySelector('[data-prompt-file="/api/files/42-spec.pdf"]')?.classList.contains('iq-chip')).toBe(true);
     expect(scrollHost.querySelector('[data-handoff-header="1"]')?.textContent).toContain('Message from');
 
     // Follow-up chip, Image chips -> lightbox, File chip -> onopenfile, Handoff sender -> onopentask
@@ -146,24 +153,31 @@ describe('Wave 2 Part B: PromptTimeline, ProjectView, and BottomDockComposer Mac
     const host = document.createElement('div'); document.body.appendChild(host);
     const sent: ComposerSubmitPayload[] = [], queued: ComposerSubmitPayload[] = [], cleared = vi.fn();
 
-    // Home & project targets omit target chip; decision & subagent targets render compact target pills
-    for (const plainTarget of [{ kind: 'home' } as const, { kind: 'project', slug: 'hive' } as const]) {
+    // Zero stacked .dock-meta-row; home/project/task/decision omit auto target pills, while subagent target renders strictly inline inside input-wrap
+    for (const plainTarget of [{ kind: 'home' } as const, { kind: 'project', slug: 'hive' } as const, { kind: 'task', taskId: 42, title: 'Fix sidebar' } as const, { kind: 'decision', taskId: 42, question: 'Ship?' } as const]) {
       const c = mount(BottomDockComposer, { target: host, props: { target: plainTarget } }); flushSync();
-      expect(host.querySelector('[data-composer-target-chip]')).toBeNull(); unmount(c);
+      expect(host.querySelector('.dock-meta-row')).toBeNull();
+      expect(host.querySelector('[data-composer-target-chip]')).toBeNull();
+      unmount(c);
     }
-    const subComp = mount(BottomDockComposer, { target: host, props: { target: { kind: 'subagent', subagentId: 'sub-1', name: 'UI Reviewer' } } }); flushSync();
-    expect(host.querySelector('[data-composer-target-chip="subagent"]')?.textContent).toContain('UI Reviewer'); unmount(subComp);
+    const subComp = mount(BottomDockComposer, { target: host, props: { target: { kind: 'subagent', subagentId: 'sub-1', name: 'UI Reviewer' }, oncleartarget: cleared } }); flushSync();
+    const subChip = host.querySelector('[data-composer-target-chip="subagent"]')!;
+    expect(subChip.textContent).toContain('UI Reviewer');
+    expect(subChip.classList.contains('iq-chip')).toBe(true);
+    expect(host.querySelector('[data-composer-input-wrap="1"]')?.contains(subChip)).toBe(true);
+    expect(host.querySelector('.dock-meta-row')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-clear-target="1"]')!.click();
+    expect(cleared).toHaveBeenCalledTimes(1);
+    unmount(subComp);
 
-    // Task target shows target chip + clear button, @ mentions, drop, undo/redo, voice:state, insertPlainText, canQueue
+    // Task target: @ mentions, drop, undo/redo, voice:state (inline in footer, zero top bar), insertPlainText, canQueue
     const comp = mount(BottomDockComposer, {
       target: host,
-      props: { target: { kind: 'task', taskId: 42, title: 'Fix sidebar' }, projectSlug: 'hive', canQueue: true, onsubmit: (p: ComposerSubmitPayload) => sent.push(p), onqueue: (p: ComposerSubmitPayload) => queued.push(p), oncleartarget: cleared },
+      props: { target: { kind: 'task', taskId: 42, title: 'Fix sidebar' }, projectSlug: 'hive', canQueue: true, onsubmit: (p: ComposerSubmitPayload) => sent.push(p), onqueue: (p: ComposerSubmitPayload) => queued.push(p) },
     }) as { insertInlineQuote: (q: InlineQuotePayload) => void; insertPlainText: (t: string) => void };
     flushSync();
 
-    expect(host.querySelector('[data-composer-target-chip="task"]')?.textContent).toContain('Fix sidebar');
-    host.querySelector<HTMLButtonElement>('[data-clear-target="1"]')!.click();
-    expect(cleared).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-composer-target-chip]')).toBeNull();
 
     // @ file mention autocomplete: ArrowDown + Tab selection, and Escape dismissal
     const ed = host.querySelector<HTMLDivElement>('.dock-editor')!;

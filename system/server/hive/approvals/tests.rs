@@ -49,7 +49,7 @@ fn approvals_persist_and_surface_project_folder_task_agent_and_purpose() {
     assert!(st_aprs.iter().any(|a| s(&a["id"]) == s(&ext["id"]) && s(&a["project"]) == "beta-tool" && s(&a["purpose"]) == "Clear stale release cache"));
     assert!(st_aprs.iter().any(|a| s(&a["id"]) == int_id && s(&a["project"]) == "alpha-app" && s(&a["folder"]) == "/Users/owner/alpha-app" && s(&a["task_title"]) == "Rotate staging API key" && s(&a["agent_name"]) == "Alpha Lead"));
 
-    // 4. Free-text POST /api/tasks/:id/message keeps open structured clarification cards (options / fields / non_blocking) visible until explicitly answered.
+    // 4. Free-text POST /api/tasks/:id/message keeps open structured clarification cards (options / fields / non_blocking) visible across /api/state AND /api/tasks/:id/outcome until explicitly answered.
     hive.db.run("update approvals set status='denied', decided_at=? where status='pending'", args!(ts));
     let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:clar-keep','idle',?,?)", args!(ts, ts));
     let clar_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha-app','Pick deploy target','pick target','[]','normal','needs',?,'external',?,?)", args!(ext_aid, ts, ts));
@@ -58,12 +58,33 @@ fn approvals_persist_and_surface_project_folder_task_agent_and_purpose() {
     let msg_res = call("POST", &format!("/api/tasks/{clar_tid}/message"), serde_json::to_vec(&json!({"text": "Wait, also check memory limits first", "delivery": "desktop_ui"})).unwrap());
     assert_eq!(msg_res.status, 200);
     assert!(!open_clarify_for(&hive, clar_tid).is_null(), "free-text follow-up must keep structured clarification open");
+    // Verify BOTH /api/state and /api/tasks/:id/outcome STILL return the full open clarify card while task is working on the follow-up!
+    let st_after: Value = serde_json::from_slice(&call("GET", "/api/state", vec![]).body).unwrap();
+    let st_clar_task = st_after["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(clar_tid)).unwrap();
+    assert_eq!(s(&st_clar_task["status"]), "working");
+    assert_eq!(s(&st_clar_task["clarify"]["question"]), "Which target?");
+    assert_eq!(st_clar_task["clarify"]["fields"].as_array().map(Vec::len), Some(1));
+    assert_eq!(st_clar_task["clarify"]["options"].as_array().map(Vec::len), Some(2));
+    let out_after: Value = serde_json::from_slice(&call("GET", &format!("/api/tasks/{clar_tid}/outcome"), vec![]).body).unwrap();
+    assert_eq!(s(&out_after["clarify"]["question"]), "Which target?");
+    assert_eq!(out_after["clarify"]["fields"].as_array().map(Vec::len), Some(1));
+    assert_eq!(out_after["clarify"]["options"].as_array().map(Vec::len), Some(2));
+    // Legacy HTML decision banner must not auto-preselect option 0 before user clicks.
+    let dv = crate::hive::catchup_view::render_decision_view(clar_tid, "Pick deploy target", "Need target choice", "Which target?", &out_after["clarify"], false);
+    assert!(dv.contains("let sel=-1;") && !dv.contains("let sel=Math.max(0"));
+
     let fu_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha-app','Audit report','audit','[]','normal','done',?,'checklist',?,?)", args!(ext_aid, ts, ts));
     save_followup_clarification(&hive, fu_tid, "Optional follow-up", "Want me to optimize cache?", &json!([{"label":"Yes, optimize","recommended":true}]), &Value::Null);
     assert_eq!(call("POST", &format!("/api/tasks/{fu_tid}/message"), serde_json::to_vec(&json!({"text": "Thanks, noted", "delivery": "desktop_ui"})).unwrap()).status, 200);
     assert!(!open_clarify_for(&hive, fu_tid).is_null(), "free-text follow-up must keep non-blocking follow-up card open");
-    resolve_open_clarifications(&hive, clar_tid, 0, "answered");
+    let fu_out: Value = serde_json::from_slice(&call("GET", &format!("/api/tasks/{fu_tid}/outcome"), vec![]).body).unwrap();
+    assert_eq!(s(&fu_out["follow_up"]["question"]), "Want me to optimize cache?");
+    // Explicit clarify submission resolves the card across all surfaces.
+    let clar_res = call("POST", &format!("/api/tasks/{clar_tid}/clarify"), serde_json::to_vec(&json!({"choice": "Staging", "delivery": "desktop_ui"})).unwrap());
+    assert_eq!(clar_res.status, 200);
     assert!(open_clarify_for(&hive, clar_tid).is_null());
+    let out_resolved: Value = serde_json::from_slice(&call("GET", &format!("/api/tasks/{clar_tid}/outcome"), vec![]).body).unwrap();
+    assert!(out_resolved["clarify"].is_null());
     std::fs::remove_dir_all(&dir).ok();
 }
 

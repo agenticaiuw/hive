@@ -1,3 +1,4 @@
+import type { ComposerRuntimeAccount, ComposerRuntimeCatalog } from '../types/composer.js';
 import type { ActiveRuleItem, CommitDiffResponse, DevInspectorData, DirectSubagentResponse, FilePreviewResponse, HiveState, HiveTask, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
 
 export class HttpError extends Error { readonly status: number; constructor(message: string, status: number) { super(message); this.name = 'HttpError'; this.status = status; } }
@@ -56,8 +57,20 @@ export const fetchProjectFiles = (slug: string): Promise<ProjectFilesResponse> =
 export const runProjectTerminal = (slug: string, command: string): Promise<{ output?: string; stdout?: string; stderr?: string; exit_code?: number }> => post(`/api/projects/${encodeURIComponent(slug)}/terminal`, { command });
 export const markTaskReviewed = (taskId: number, reviewed: boolean): Promise<{ ok: boolean; reviewed_at?: number }> => post(`/api/tasks/${taskId}/review`, { reviewed });
 export const submitTaskClarify = (taskId: number, answer: string, choice?: string, clientMsgId?: string): Promise<unknown> => post(`/api/tasks/${taskId}/clarify`, { answer, choice: choice ?? answer, ...(clientMsgId ? { client_msg_id: clientMsgId } : {}) });
-export const sendTaskMessage = (taskId: number, body: { text: string; follows_up_task_id?: number; target_task_id?: number; queue?: boolean; client_msg_id?: string; attachment_ids?: string[]; model?: string; effort?: string; delivery?: string }): Promise<unknown> => post(`/api/tasks/${taskId}/message`, body);
-export const createSession = (body: { text: string; prompt?: string; project?: string; folder?: string; client_msg_id?: string; attachment_ids?: string[]; model?: string; effort?: string }): Promise<{ task_id?: number; id?: number }> => post('/api/sessions', body);
+export const sendTaskMessage = (taskId: number, body: { text: string; follows_up_task_id?: number; target_task_id?: number; queue?: boolean; client_msg_id?: string; attachment_ids?: string[]; provider?: string; model?: string; effort?: string; delivery?: string }): Promise<unknown> => post(`/api/tasks/${taskId}/message`, body);
+export const createSession = (body: { text: string; prompt?: string; project?: string; folder?: string; client_msg_id?: string; attachment_ids?: string[]; provider?: string; model?: string; effort?: string }): Promise<{ task_id?: number; id?: number }> => post('/api/sessions', body);
+export const updateTaskConfig = (taskId: number, patch: { provider?: string; model?: string; effort?: string; resume?: boolean }): Promise<{ ok?: boolean; provider?: string; model?: string; effort?: string; resumed?: boolean }> => post(`/api/tasks/${taskId}/config`, patch);
+export async function fetchRuntimeCatalog(): Promise<ComposerRuntimeCatalog> {
+  const [accRes, modRes] = await Promise.all([
+    reqJson<{ accounts?: ComposerRuntimeAccount[]; efforts?: Record<string, Record<string, string[]>> }>('/api/accounts').catch(() => ({ accounts: [] as ComposerRuntimeAccount[], efforts: {} as Record<string, Record<string, string[]>> })),
+    reqJson<Record<string, string[]>>('/api/models').catch(() => ({} as Record<string, string[]>)),
+  ]);
+  return {
+    accounts: Array.isArray(accRes?.accounts) ? accRes.accounts : [],
+    models: modRes && typeof modRes === 'object' && !Array.isArray(modRes) ? modRes : {},
+    efforts: accRes?.efforts && typeof accRes.efforts === 'object' ? accRes.efforts : {},
+  };
+}
 export const fetchDevMode = async (): Promise<{ enabled: boolean; developer_mode: boolean }> => { const r = await reqJson<{ enabled?: boolean; developer_mode?: boolean; dev_mode?: boolean }>('/api/dev-mode'); const v = Boolean(r.developer_mode ?? r.enabled ?? r.dev_mode); return { enabled: v, developer_mode: v }; };
 export const setDevMode = async (enabled: boolean): Promise<{ enabled: boolean; developer_mode: boolean }> => { const r = await post<{ enabled?: boolean; developer_mode?: boolean; dev_mode?: boolean }>('/api/dev-mode', { enabled, developer_mode: enabled }); const v = Boolean(r.developer_mode ?? r.enabled ?? r.dev_mode ?? enabled); return { enabled: v, developer_mode: v }; };
 export const fetchAutonomy = (): Promise<{ autonomy_mode: string; approval_policies: Array<{ tool: string; action: string; allow: boolean }> }> => reqJson('/api/autonomy');
@@ -75,7 +88,17 @@ export const dryRunRuleProposal = (id: number): Promise<{ clean?: boolean; summa
 export const fetchRuleTriage = (): Promise<{ clusters: TriageCluster[]; total: number }> => reqJson('/api/rules/triage');
 export const resolveTriageCluster = (body: { cluster_id: string; action: 'merge' | 'narrow' | 'keep' | 'archive'; member_ids: number[]; merged_text?: string; scope?: string; entity_kind?: 'rule' | 'memory' }): Promise<unknown> => post('/api/rules/triage/resolve', body);
 export const fetchAddonsMarketplace = (q = ''): Promise<{ addons?: Array<{ slug: string; title: string; description?: string; installed?: boolean }> }> => reqJson(`/api/addons/marketplace${q ? `?q=${encodeURIComponent(q)}` : ''}`);
-export const uploadAttachment = (file: File): Promise<{ id?: string; url?: string; path?: string }> => reqJson(`/api/files?name=${encodeURIComponent(file.name || 'upload')}&node=dashboard`, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+export async function uploadAttachment(file: File): Promise<{ id?: string; url?: string; path?: string }> {
+  const url = `/api/files?name=${encodeURIComponent(file.name || 'upload')}&node=dashboard`;
+  if (typeof window !== 'undefined' && window.location?.protocol === 'hive-app:') return reqJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ data: await fileToBase64(file) }) });
+  return reqJson(url, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+}
 export const uploadFile = uploadAttachment;
 export function searchWorkspace(q: string, project?: string, limit = 40, signal?: AbortSignal): Promise<{ query: string; results: WorkspaceSearchHit[] }> { const p = new URLSearchParams({ q, limit: String(limit) }); if (project) p.set('project', project); return reqJson(`/api/search?${p.toString()}`, signal ? { signal } : undefined); }
 export const checkAuthMe = (): Promise<{ ok: boolean; version?: string }> => reqJson('/api/me');

@@ -11,7 +11,7 @@ mod tests;
 
 pub use clarify_answer::{answer_clarification, answer_clarification_with_delivery};
 pub use clarify_schema::{
-    batch_open_non_blocking_followups, normalize_clarify_fields, open_clarify_for,
+    batch_open_clarifications, normalize_clarify_fields, open_clarify_for,
     resolve_open_clarifications, save_clarification, save_clarification_with_fields,
     save_followup_clarification,
 };

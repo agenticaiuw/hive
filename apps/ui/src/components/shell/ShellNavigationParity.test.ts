@@ -202,29 +202,30 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
       expect(s1.selectedTaskId).toBe(5385);
       expect(s1.composerTarget).toMatchObject({ kind: 'task', taskId: 5385, project: 'Alpha' });
 
-      // Render App while viewing #task=5385 to verify project-qualified targetChip + clear target button
+      // Render App while viewing #task=5385: ZERO stacked top bar or pre-selected chip above editor; footer shows project folder & TopBar back exits cleanly
       const rp = createRightPanelStore(localStorage);
       const host = document.createElement('div');
       document.body.appendChild(host);
       const app = mount(App, { target: host, props: { store: s1, rp, disablePolling: true } });
       flushSync();
-      const chip = host.querySelector('[data-composer-target-chip="task"]');
-      expect(chip?.textContent).toContain('Replying in Alpha: Closed alpha task');
-      expect(chip?.textContent).not.toContain('·');
-      expect(chip?.getAttribute('title')).toBe('Replying in Alpha: Closed alpha task');
+      expect(host.querySelector('.dock-meta-row')).toBeNull();
+      expect(host.querySelector('[data-composer-target-chip]')).toBeNull();
+      expect(host.querySelector('[data-composer-folder="1"]')?.textContent?.trim()).toBe('alpha');
 
-      // Clicking clear target (x) backs out of task detail to project list and updates URL hash to #project=alpha
-      host.querySelector<HTMLButtonElement>('[data-clear-target="1"]')!.click();
+      // Clicking TopBar Back exits task detail to project list and updates URL hash to #project=alpha
+      host.querySelector<HTMLButtonElement>('[data-topbar-back="1"]')!.click();
       flushSync();
       expect(s1.selectedTaskId).toBeNull();
       expect(s1.projectSlug).toBe('alpha');
       expect(window.location.hash).toBe('#project=alpha');
 
-      // Decision task also includes project name in targetChip
+      // Decision task scopes composer target without auto-preselecting or stacking a top bar above the text box
       s1.openTask(5386);
       flushSync();
       expect(window.location.hash).toBe('#task=5386');
-      expect(host.querySelector('[data-composer-target-chip="decision"]')?.textContent).toContain('Decision in Alpha: Confirm rollout?');
+      expect(s1.composerTarget).toMatchObject({ kind: 'decision', taskId: 5386, project: 'Alpha' });
+      expect(host.querySelector('.dock-meta-row')).toBeNull();
+      expect(host.querySelector('[data-composer-target-chip]')).toBeNull();
 
       // Navigate to project beta -> URL updates to #project=beta and clears selectedTask
       s1.openProject('beta');

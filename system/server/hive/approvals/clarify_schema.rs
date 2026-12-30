@@ -131,17 +131,18 @@ pub fn open_clarify_for(hive: &Hive, task_id: i64) -> Value {
     Value::Null
 }
 
-pub fn batch_open_non_blocking_followups(hive: &Hive) -> std::collections::HashMap<i64, Value> {
+pub fn batch_open_clarifications(hive: &Hive) -> std::collections::HashMap<i64, Value> {
     let mut out = std::collections::HashMap::new();
-    for row in hive.db.all("select id, scope, title, data_json from objects where kind='clarification_trajectory' and status='open' and json_extract(data_json,'$.non_blocking')=1 order by id desc limit 200", &[]) {
+    for row in hive.db.all("select id, scope, title, data_json from objects where kind='clarification_trajectory' and status='open' order by id desc limit 400", &[]) {
         let tid = s(&row["scope"]).strip_prefix("task:").and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
         if tid <= 0 || out.contains_key(&tid) { continue; }
         let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
         let (has_opts, has_fields) = (d["options"].as_array().is_some_and(|a| !a.is_empty()), d["fields"].as_array().is_some_and(|a| !a.is_empty()));
         if !has_opts && !has_fields { continue; }
         let full_q = { let q = s(&d["question"]); if !q.trim().is_empty() { q } else { s(&row["title"]) } };
-        let mut val = json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(tid), "question": full_q, "why": s(&d["why"]), "options": if has_opts { d["options"].clone() } else { json!([]) }, "non_blocking": true});
+        let mut val = json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(tid), "question": full_q, "why": s(&d["why"]), "options": if has_opts { d["options"].clone() } else { json!([]) }});
         if has_fields { val["fields"] = d["fields"].clone(); }
+        if d["non_blocking"] == true { val["non_blocking"] = json!(true); }
         out.insert(tid, val);
     }
     out

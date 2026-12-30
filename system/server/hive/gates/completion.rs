@@ -77,6 +77,7 @@ impl Hive {
         let mut verify_scope_owned: Vec<String> = Vec::new();
         let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0;
         let bloat_scope: Vec<String> = edited_files.iter().map(|p| Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())).collect();
+        let alignment_touched: Vec<String> = if !bloat_scope.is_empty() { bloat_scope.clone() } else if !is_subagent { diff_files.clone() } else { Vec::new() };
         if !remote_external_folder && (ever_edited || edited || is_external) && (!bloat_scope.is_empty() || (!is_subagent && is_git)) {
             let comp_viols = hive_rules::evaluate_diff_checks(&hive_rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope);
             if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
@@ -190,7 +191,7 @@ impl Hive {
         }
         if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
         if !is_ck_wrapup {
-            if let Some(mut err) = hive_rules::verifiers::check_task_outcome_alignment_with_policy(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), self.has_before_after_screenshot_rule(&task_row)) {
+            if let Some(mut err) = hive_rules::verifiers::check_task_outcome_alignment_with_policy_and_paths(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"]), &alignment_touched, self.has_before_after_screenshot_rule(&task_row)) {
                 if err.contains("visual proof") { err.push_str(" Capture a fresh screenshot specifically for this task — NEVER recycle a screenshot from another task, and only attach screenshots when the task genuinely requests visual/UI proof."); }
                 return Err(("task outcome alignment", err));
             }

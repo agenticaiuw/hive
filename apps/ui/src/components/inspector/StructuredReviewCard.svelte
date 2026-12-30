@@ -10,31 +10,49 @@
   } = $props();
 
   const isTrue = (v: unknown): boolean => ['true', 'yes', '1', 'on', 'confirmed'].includes(String(v ?? '').trim().toLowerCase());
-  const normOpts = (raw: unknown): ClarifyFieldOption[] => Array.isArray(raw) ? raw.map((o) => typeof o === 'string' ? { value: o, label: o } : { value: String((o as ClarifyFieldOption).value ?? (o as ClarifyFieldOption).label ?? ''), label: String((o as ClarifyFieldOption).label ?? (o as ClarifyFieldOption).value ?? ''), detail: (o as ClarifyFieldOption).detail, recommended: (o as ClarifyFieldOption).recommended }).filter((o) => o.label) : [];
+  const normOpts = (raw: unknown): ClarifyFieldOption[] => Array.isArray(raw) ? raw.map((o) => typeof o === 'string' ? { value: o, label: o } : { value: String((o as ClarifyFieldOption).value ?? (o as ClarifyFieldOption).label ?? ''), label: String((o as ClarifyFieldOption).label ?? (o as ClarifyFieldOption).value ?? ''), detail: (o as ClarifyFieldOption).detail, recommended: Boolean((o as ClarifyFieldOption).recommended) }).filter((o) => o.label) : [];
   const normField = (raw: Record<string, unknown>, i: number): ClarifyField => {
     const k = String(raw.kind ?? (raw.multiline ? 'textarea' : 'text')).toLowerCase();
     return { id: String(raw.id ?? `f${i}`), label: String(raw.label ?? raw.id ?? `Field ${i + 1}`), kind: (['choice', 'multi', 'text', 'textarea', 'toggle', 'confirm'].includes(k) ? k : 'text') as ClarifyField['kind'], options: normOpts(raw.options), default: raw.default, placeholder: raw.placeholder ? String(raw.placeholder) : '', hint: raw.hint ? String(raw.hint) : '', required: Boolean(raw.required), mono: Boolean(raw.mono) };
   };
-  const initVal = (f: ClarifyField): string => f.kind === 'toggle' || f.kind === 'confirm' ? (isTrue(f.default) ? 'true' : 'false') : f.kind === 'multi' ? (Array.isArray(f.default) ? f.default.map((x) => String(x).trim()).filter(Boolean).join(', ') : String(f.default ?? '').trim()) : (String(f.default ?? '').trim() || (f.kind === 'choice' && !f.required ? ((f.options?.[0] as ClarifyFieldOption | undefined)?.value ?? '') : ''));
+  const splitList = (raw: unknown): string[] => Array.isArray(raw) ? raw.map((x) => String(x).trim()).filter(Boolean) : String(raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const recommendedVal = (f: ClarifyField): string => {
+    const opts = normOpts(f.options);
+    if (f.kind === 'toggle' || f.kind === 'confirm') return f.default === undefined || f.default === null || f.default === '' ? '' : (isTrue(f.default) ? 'true' : 'false');
+    if (f.kind === 'multi') { const ex = opts.filter((o) => o.recommended).map((o) => o.value); return ex.length ? ex.join(', ') : splitList(f.default).join(', '); }
+    if (f.kind === 'choice') return (opts.find((o) => o.recommended)?.value ?? '') || String(f.default ?? '').trim();
+    return String(f.default ?? '').trim();
+  };
+  const isRecommendedOpt = (f: ClarifyField, o: ClarifyFieldOption): boolean => {
+    if (o.recommended) return true;
+    if (normOpts(f.options).some((x) => x.recommended)) return false;
+    const defs = f.kind === 'multi' ? splitList(f.default) : [String(f.default ?? '').trim()].filter(Boolean);
+    return defs.some((d) => d === o.value || d === o.label);
+  };
+  const emptyVal = (f: ClarifyField): string => (f.kind === 'confirm' ? 'false' : '');
 
   let vals = $state<Record<string, string>>({}), attempted = $state(false), busy = $state(false), err = $state(''), doneMsg = $state('');
   let localStatus = $state<'' | 'idle' | 'resumed'>(''), accounts = $state<ProviderAccountInfo[]>([]), lastKey = '';
 
   const fields = $derived<ClarifyField[]>((clarify?.fields ?? []).map((f, i) => normField(f as Record<string, unknown>, i)));
   const options = $derived<ClarifyOption[]>((clarify?.options ?? []).map((o) => (typeof o === 'string' ? { label: o, value: o } : o)));
-  const defaults = $derived<Record<string, string>>(Object.fromEntries(fields.map((f) => [f.id, initVal(f)])));
+  const emptyVals = $derived<Record<string, string>>(Object.fromEntries(fields.map((f) => [f.id, emptyVal(f)])));
+  const recVals = $derived<Record<string, string>>(Object.fromEntries(fields.map((f) => [f.id, recommendedVal(f)])));
   const effStatus = $derived(localStatus === 'idle' ? 'idle' : localStatus === 'resumed' ? 'working' : task.status);
   const showError = $derived(effStatus === 'needs' && (isError || Boolean(task.needs_is_error)));
-  const isModified = $derived(fields.some((f) => (vals[f.id] ?? '').trim() !== (defaults[f.id] ?? '').trim()));
-  const missingIds = $derived(new Set(fields.filter((f) => f.required && (f.kind === 'confirm' ? !isTrue(vals[f.id]) : !(vals[f.id] ?? '').trim())).map((f) => f.id)));
+  const hasAnyInput = $derived(fields.some((f) => (vals[f.id] ?? '').trim() !== (emptyVals[f.id] ?? '').trim()));
+  const missingFor = (src: Record<string, string>): Set<string> => new Set(fields.filter((f) => f.required && (f.kind === 'confirm' ? !isTrue(src[f.id]) : !(src[f.id] ?? '').trim())).map((f) => f.id));
+  const missingIds = $derived(missingFor(vals));
+  const canApproveRecommended = $derived(fields.some((f) => Boolean(recVals[f.id]?.trim())) && missingFor(recVals).size === 0);
   const promptText = $derived((clarify?.question || need || task.need || '').trim()), whyText = $derived((clarify?.why || why || task.why || '').trim());
   const showWhy = $derived(Boolean(whyText && (!promptText || !promptText.toLowerCase().includes(whyText.slice(0, 24).toLowerCase()))));
   const signedInAccounts = $derived(accounts.filter((a) => a.signed_in !== false));
 
   $effect(() => {
-    const key = `${task.id}:${task.status}:${fields.map((f) => `${f.id}=${defaults[f.id] ?? ''}`).join('&')}`;
-    if (key !== lastKey) { lastKey = key; vals = { ...defaults }; attempted = false; err = ''; doneMsg = ''; localStatus = ''; }
+    const key = `${task.id}:${String(clarify?.id ?? '')}:${promptText}:${fields.map((f) => f.id).join(',')}`;
+    if (key !== lastKey) { lastKey = key; vals = { ...emptyVals }; attempted = false; err = ''; doneMsg = ''; localStatus = ''; }
   });
+  $effect(() => { if (localStatus === 'resumed' && task.status === 'working') localStatus = ''; });
   $effect(() => { if (!showError) return; let ok = true; void fetchProviderAccounts().then((l) => { if (ok) accounts = l; }); return () => { ok = false; }; });
 
   const multiItems = (id: string): string[] => (vals[id] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -44,12 +62,13 @@
     if (busy) return; busy = true; err = '';
     try { await fn(); } catch (e) { err = e instanceof Error ? e.message : fallbackErr; } finally { busy = false; }
   }
-  const submitFields = (): Promise<void> => {
-    attempted = true; err = ''; if (missingIds.size > 0) return Promise.resolve();
-    const answers = Object.fromEntries(fields.map((f) => [f.id, (vals[f.id] ?? '').trim()]));
-    const answer = fields.map((f) => `- ${f.label}: ${f.kind === 'toggle' ? (isTrue(vals[f.id]) ? 'Yes' : 'No') : f.kind === 'confirm' ? (isTrue(vals[f.id]) ? 'Confirmed' : 'Not confirmed') : (answers[f.id] || '(blank)')}`).join('\n');
+  const submitMap = (src: Record<string, string>): Promise<void> => {
+    const answers = Object.fromEntries(fields.map((f) => [f.id, (src[f.id] ?? '').trim()]));
+    const answer = fields.map((f) => `- ${f.label}: ${f.kind === 'toggle' ? (answers[f.id] ? (isTrue(answers[f.id]) ? 'Yes' : 'No') : '(blank)') : f.kind === 'confirm' ? (isTrue(answers[f.id]) ? 'Confirmed' : 'Not confirmed') : (answers[f.id] || '(blank)')}`).join('\n');
     return runBusy(async () => { await submitStructuredClarify(task.id, { answers, answer }); doneMsg = 'Response submitted'; onsubmitted?.(task.id); }, 'Unable to submit response.');
   };
+  const submitFields = (): Promise<void> => { attempted = true; err = ''; if (missingIds.size > 0) return Promise.resolve(); if (!hasAnyInput) { err = 'Select an option or enter a response.'; return Promise.resolve(); } return submitMap(vals); };
+  const approveRecommended = (): Promise<void> => { if (!canApproveRecommended) return Promise.resolve(); vals = { ...recVals }; attempted = true; err = ''; return submitMap(recVals); };
   const pickOption = (opt: ClarifyOption, idx: number): Promise<void> => onchoose ? (onchoose(opt, idx), Promise.resolve()) : runBusy(async () => { await submitStructuredClarify(task.id, { choice: opt.value ?? opt.label, answer: opt.value ?? opt.label, detail: opt.detail, option_index: idx }); doneMsg = 'Choice submitted'; onsubmitted?.(task.id); }, 'Unable to send choice.');
   const handlePark = (): Promise<void> => runBusy(async () => { await parkTask(task.id); localStatus = 'idle'; onpark?.(task.id); }, 'Unable to park task.');
   const handleResume = (): Promise<void> => runBusy(async () => { await resumeTask(task.id); localStatus = 'resumed'; doneMsg = 'Task resumed'; onresume?.(task.id); }, 'Unable to resume task.');
@@ -75,30 +94,31 @@
 {:else if fields.length > 0 || options.length > 0 || (effStatus === 'needs' && (promptText || whyText))}
   <section class="sr-wrap" data-decision-card="1" data-structured-review={task.id}>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="sr-head"><div class="sr-q" onclick={onLinkClick}>{@html linkifyPlainText(promptText || 'Review details before continuing')}</div><div class="sr-acts">{#if fields.length > 0 && isModified}<button type="button" class="btn ghost" data-reset-defaults="1" disabled={busy} onclick={() => { vals = { ...defaults }; attempted = false; err = ''; }}>Reset</button>{/if}{#if effStatus === 'needs'}<button type="button" class="btn ghost" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div></div>
+    <div class="sr-head"><div class="sr-q" onclick={onLinkClick}>{@html linkifyPlainText(promptText || 'Review details before continuing')}</div><div class="sr-acts">{#if fields.length > 0 && hasAnyInput}<button type="button" class="btn ghost" data-reset-defaults="1" disabled={busy} onclick={() => { vals = { ...emptyVals }; attempted = false; err = ''; }}>Clear</button>{/if}{#if effStatus === 'needs'}<button type="button" class="btn ghost" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div></div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     {#if showWhy}<div class="muted" onclick={onLinkClick}>{@html linkifyPlainText(whyText)}</div>{/if}
+    {#if effStatus === 'working' && (fields.length > 0 || options.length > 0)}<div class="muted" data-followup-open-note="1">Answering your follow-up — decision stays open until you choose.</div>{/if}
     {#if fields.length > 0}
       <div class="sr-fields">
         {#each fields as f (f.id)}
           <div class="sr-field" data-field-id={f.id}>
             {#if f.kind === 'choice' || f.kind === 'multi'}
               <div class="sr-lbl">{f.label}{#if f.required}<span class="sr-alert-lbl">Required</span>{/if}</div>
-              <div class="sr-acts">{#each normOpts(f.options) as o (o.value)}<button type="button" class={['btn', isPicked(f, o.value) && 'sr-picked']} aria-pressed={isPicked(f, o.value)} data-field-opt={`${f.id}:${o.value}`} onclick={() => { if (f.kind === 'multi') toggleMulti(f.id, o.value); else vals = { ...vals, [f.id]: o.value }; }}>{o.label}</button>{/each}</div>
+              <div class="sr-acts">{#each normOpts(f.options) as o (o.value)}<button type="button" class={['btn sr-opt', isPicked(f, o.value) && 'sr-picked']} aria-pressed={isPicked(f, o.value)} data-field-opt={`${f.id}:${o.value}`} title={o.detail || undefined} onclick={() => { if (f.kind === 'multi') toggleMulti(f.id, o.value); else vals = { ...vals, [f.id]: vals[f.id] === o.value ? '' : o.value }; }}><span>{o.label}</span>{#if isRecommendedOpt(f, o)}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}</div>
             {:else if f.kind === 'toggle' || f.kind === 'confirm'}
-              <div class="sr-head"><span class="sr-lbl">{f.label}</span><button type="button" class={['btn', isTrue(vals[f.id]) && 'sr-picked']} role={f.kind === 'toggle' ? 'switch' : 'checkbox'} aria-checked={isTrue(vals[f.id])} data-field-toggle={f.id} onclick={() => { vals = { ...vals, [f.id]: isTrue(vals[f.id]) ? 'false' : 'true' }; }}>{f.kind === 'confirm' ? (isTrue(vals[f.id]) ? 'Confirmed' : 'Mark confirmed') : (isTrue(vals[f.id]) ? 'On' : 'Off')}</button></div>
+              <div class="sr-head"><span class="sr-lbl">{f.label}{#if f.kind === 'toggle' && recVals[f.id]}<span class="sr-rec-badge" data-recommended-badge="1">Recommended: {isTrue(recVals[f.id]) ? 'On' : 'Off'}</span>{/if}</span><button type="button" class={['btn sr-opt', isTrue(vals[f.id]) && 'sr-picked']} role={f.kind === 'toggle' ? 'switch' : 'checkbox'} aria-checked={isTrue(vals[f.id])} data-field-toggle={f.id} onclick={() => { vals = { ...vals, [f.id]: isTrue(vals[f.id]) ? 'false' : 'true' }; }}>{f.kind === 'confirm' ? (isTrue(vals[f.id]) ? 'Confirmed' : 'Mark confirmed') : (vals[f.id] === '' ? 'Not set' : isTrue(vals[f.id]) ? 'On' : 'Off')}</button></div>
             {:else if f.kind === 'textarea'}
-              <label class="sr-lbl" for={`sr-${task.id}-${f.id}`}>{f.label}</label><textarea id={`sr-${task.id}-${f.id}`} class="in-field sr-ta" rows={3} placeholder={f.placeholder || f.label} data-field-input={f.id} value={vals[f.id] ?? ''} oninput={(e) => { vals = { ...vals, [f.id]: (e.currentTarget as HTMLTextAreaElement).value }; }}></textarea>
+              <label class="sr-lbl" for={`sr-${task.id}-${f.id}`}>{f.label}</label><textarea id={`sr-${task.id}-${f.id}`} class="in-field sr-ta" rows={3} placeholder={f.placeholder || recVals[f.id] || f.label} data-field-input={f.id} value={vals[f.id] ?? ''} oninput={(e) => { vals = { ...vals, [f.id]: (e.currentTarget as HTMLTextAreaElement).value }; }}></textarea>
             {:else}
-              <label class="sr-lbl" for={`sr-${task.id}-${f.id}`}>{f.label}</label><input id={`sr-${task.id}-${f.id}`} type="text" class={['in-field', f.mono && 'sr-mono']} placeholder={f.placeholder || f.label} data-field-input={f.id} value={vals[f.id] ?? ''} oninput={(e) => { vals = { ...vals, [f.id]: (e.currentTarget as HTMLInputElement).value }; }} />
+              <label class="sr-lbl" for={`sr-${task.id}-${f.id}`}>{f.label}</label><input id={`sr-${task.id}-${f.id}`} type="text" class={['in-field', f.mono && 'sr-mono']} placeholder={f.placeholder || recVals[f.id] || f.label} data-field-input={f.id} value={vals[f.id] ?? ''} oninput={(e) => { vals = { ...vals, [f.id]: (e.currentTarget as HTMLInputElement).value }; }} />
             {/if}
             {#if attempted && missingIds.has(f.id)}<div class="sr-err-txt" role="alert">{f.kind === 'confirm' ? 'Confirmation required.' : 'This field is required.'}</div>{/if}
           </div>
         {/each}
       </div>
-      <div class="sr-acts"><button type="button" class="btn primary" data-submit-review="1" disabled={busy} onclick={() => void submitFields()}>{busy ? 'Submitting…' : isModified ? 'Submit response' : 'Approve defaults'}</button></div>
+      <div class="sr-acts"><button type="button" class="btn primary" data-submit-review="1" disabled={busy} onclick={() => void submitFields()}>{busy ? 'Submitting…' : 'Submit response'}</button>{#if canApproveRecommended}<button type="button" class="btn" data-approve-recommended="1" disabled={busy} onclick={() => void approveRecommended()}>Approve recommended</button>{/if}</div>
     {:else if options.length > 0}
-      <div class="sr-acts">{#each options as opt, i (opt.label)}<button type="button" class={['btn', opt.recommended && 'primary']} data-clarify-option={opt.value ?? opt.label} disabled={busy} onclick={() => void pickOption(opt, i)}>{opt.label}</button>{/each}</div>
+      <div class="sr-acts">{#each options as opt, i (opt.label)}<button type="button" class="btn sr-opt" data-clarify-option={opt.value ?? opt.label} title={opt.detail || undefined} disabled={busy} onclick={() => void pickOption(opt, i)}><span>{opt.label}</span>{#if opt.recommended}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}</div>
     {/if}
     {#if err}<div class="sr-err-txt" role="alert">{err}</div>{/if}
   </section>
@@ -111,6 +131,7 @@
   .sr-field { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
   .sr-lbl { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-meta); color: var(--muted); }
   .sr-alert-lbl, .sr-err-txt { font-size: var(--t-meta); color: var(--alert); } .sr-ok { font-size: var(--t-meta); color: var(--good); font-weight: 500; }
+  .sr-opt { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; } .sr-rec-badge { font-size: 11px; font-weight: 500; color: var(--muted); background: var(--surface-2); padding: 1px 6px; border-radius: 999px; line-height: 1.4; }
   .sr-picked { background: var(--accent-bg); color: var(--link); border-color: var(--accent); } .sr-ta { resize: vertical; min-height: 64px; } .sr-mono { font-family: var(--mono); }
   .sr-wrap :global(.hive-link) { color: var(--link); text-decoration: none; } .sr-wrap :global(.hive-link:hover) { text-decoration: underline; }
 </style>

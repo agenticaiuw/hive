@@ -37,28 +37,38 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(linkifyPlainText('Rule R7 in src/a.ts:9')).toContain('hive://rule/7');
   });
 
-  it('supports ImageLightbox gallery 1 / 2, prev/next navigation, zoom controls, and Quote image', () => {
+  it('supports ImageLightbox edge prev/next gallery arrows, keyboard navigation, backdrop close, Quote image, and zero zoom/Close button clutter', () => {
     const onclose = vi.fn(), onquote = vi.fn(), host = document.createElement('div'); document.body.appendChild(host);
     const items = [{ src: '/api/files/one.png', alt: 'First shot' }, { src: '/api/files/two.png', alt: 'Second shot' }];
     const lb = mount(ImageLightbox, { target: host, props: { image: items[0]!, images: items, onclose, onquote } });
     flushSync();
+    const prevBtn = host.querySelector<HTMLButtonElement>('[data-lb-prev]')!, nextBtn = host.querySelector<HTMLButtonElement>('[data-lb-next]')!;
+    expect(prevBtn.closest('.lb-frame')).toBeNull();
+    expect(nextBtn.closest('.lb-frame')).toBeNull();
+    expect(host.querySelector('[data-lb-fit]')).toBeNull();
+    expect(host.querySelector('[data-lb-in]')).toBeNull();
+    expect(host.querySelector('[data-lb-out]')).toBeNull();
+    expect(host.querySelector('[data-lb-native]')).toBeNull();
+    expect([...host.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Close')).toBe(false);
     expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('1 / 2');
-    host.querySelector<HTMLButtonElement>('[data-lb-next]')!.click(); flushSync();
+    nextBtn.click(); flushSync();
     expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('2 / 2');
     expect(host.querySelector<HTMLImageElement>('.lb-img')?.getAttribute('src')).toBe('/api/files/two.png');
-    host.querySelector<HTMLButtonElement>('[data-lb-prev]')!.click(); flushSync();
+    prevBtn.click(); flushSync();
     expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('1 / 2');
-    host.querySelector<HTMLButtonElement>('[data-lb-in]')!.click(); flushSync();
-    expect(Number(host.querySelector<HTMLImageElement>('.lb-img')?.dataset.lbZoom)).toBeGreaterThan(1);
-    host.querySelector<HTMLButtonElement>('[data-lb-fit]')!.click(); flushSync();
-    expect(host.querySelector<HTMLImageElement>('.lb-img')?.dataset.lbZoom).toBe('1.00');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' })); flushSync();
+    expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('2 / 2');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' })); flushSync();
+    expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('1 / 2');
     host.querySelector<HTMLButtonElement>('[data-lb-quote]')!.click(); flushSync();
     expect(onquote).toHaveBeenCalledWith(items[0]);
-    expect(onclose).toHaveBeenCalled();
+    expect(onclose).toHaveBeenCalledTimes(1);
+    host.querySelector<HTMLButtonElement>('.lb-scrim')!.click(); flushSync();
+    expect(onclose).toHaveBeenCalledTimes(2);
     unmount(lb);
   });
 
-  it('handles StructuredReviewCard multi-field submit, validation, 1-click Park for later, Resume on idle, and error retry', async () => {
+  it('handles StructuredReviewCard with zero pre-selection, Recommended hints, explicit Approve recommended, validation, Park/Resume, error retry, and follow-up persistence', async () => {
     const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input), body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
@@ -81,6 +91,12 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     const c1 = mount(StructuredReviewCard, { target: host, props: { task: { id: 55, title: 'Ship', status: 'needs' }, clarify, onpark, onresume, onsubmitted } });
     flushSync();
     expect(host.querySelector('select')).toBeNull();
+    // NEVER pre-select options, toggles, or confirmations before user clicks; show subtle Recommended badge instead
+    expect(host.querySelectorAll('.sr-picked').length).toBe(0);
+    expect(host.querySelectorAll('[aria-pressed="true"], [aria-checked="true"]').length).toBe(0);
+    expect(host.querySelector('[data-field-opt="env:staging"] [data-recommended-badge="1"]')?.textContent).toBe('Recommended');
+    expect(host.querySelector('[data-field-opt="tags:ui"] [data-recommended-badge="1"]')?.textContent).toBe('Recommended');
+    expect(host.querySelector('[data-approve-recommended="1"]')).toBeNull();
     host.querySelector<HTMLButtonElement>('[data-submit-review="1"]')!.click(); flushSync();
     expect(host.querySelectorAll('[role="alert"]').length).toBe(2);
     expect(calls.some((c) => c.url === '/api/tasks/55/clarify')).toBe(false);
@@ -89,17 +105,31 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     inp.value = 'Wave 2 parity'; inp.dispatchEvent(new Event('input', { bubbles: true }));
     host.querySelector<HTMLButtonElement>('[data-field-opt="env:prod"]')!.click();
     host.querySelector<HTMLButtonElement>('[data-field-opt="tags:api"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-field-toggle="dry"]')!.click();
     host.querySelector<HTMLButtonElement>('[data-field-toggle="ok"]')!.click(); flushSync();
     expect(host.querySelector('[data-reset-defaults="1"]')).not.toBeNull();
     host.querySelector<HTMLButtonElement>('[data-submit-review="1"]')!.click();
     await vi.waitFor(() => { expect(onsubmitted).toHaveBeenCalledWith(55); });
     const sub = calls.find((c) => c.url === '/api/tasks/55/clarify')!;
-    expect(sub.body?.answers).toMatchObject({ env: 'prod', tags: 'ui, api', note: 'Wave 2 parity', dry: 'true', ok: 'true' });
+    expect(sub.body?.answers).toMatchObject({ env: 'prod', tags: 'api', note: 'Wave 2 parity', dry: 'true', ok: 'true' });
     unmount(c1);
 
-    // 1-click Park for later on needs -> transitions to idle bar with 1-click Resume
-    const c2 = mount(StructuredReviewCard, { target: host, props: { task: { id: 56, title: 'Deferred', status: 'needs', need: 'Pick branch' }, clarify: { question: 'Pick branch', options: [{ label: 'main' }] }, onpark, onresume } });
+    // Multi-field card with recommended defaults covering all required fields: ZERO pre-selected pills, explicit 1-click Approve recommended works
+    const recClarify = { id: 9, question: 'Pick deploy mode', fields: [{ id: 'mode', label: 'Mode', kind: 'choice', options: [{ value: 'fast', label: 'Fast' }, { value: 'safe', label: 'Safe', recommended: true }], required: true }] };
+    const cRec = mount(StructuredReviewCard, { target: host, props: { task: { id: 59, title: 'Deploy', status: 'needs' }, clarify: recClarify, onsubmitted } });
     flushSync();
+    expect(host.querySelectorAll('.sr-picked').length).toBe(0);
+    expect(host.querySelector('[data-field-opt="mode:safe"] [data-recommended-badge="1"]')?.textContent).toBe('Recommended');
+    host.querySelector<HTMLButtonElement>('[data-approve-recommended="1"]')!.click();
+    await vi.waitFor(() => { expect(calls.some((c) => c.url === '/api/tasks/59/clarify' && (c.body?.answers as Record<string, string>)?.mode === 'safe')).toBe(true); });
+    unmount(cRec);
+
+    // Simple options render neutral (never .primary pre-highlighted) with subtle Recommended badge; 1-click Park -> Resume
+    const c2 = mount(StructuredReviewCard, { target: host, props: { task: { id: 56, title: 'Deferred', status: 'needs', need: 'Pick branch' }, clarify: { question: 'Pick branch', options: [{ label: 'main', recommended: true }, { label: 'dev' }] }, onpark, onresume } });
+    flushSync();
+    const optBtn = host.querySelector<HTMLButtonElement>('[data-clarify-option="main"]')!;
+    expect(optBtn.classList.contains('primary')).toBe(false);
+    expect(optBtn.querySelector('[data-recommended-badge="1"]')?.textContent).toBe('Recommended');
     host.querySelector<HTMLButtonElement>('[data-park-task="56"]')!.click();
     await vi.waitFor(() => { flushSync(); expect(onpark).toHaveBeenCalledWith(56); });
     expect(calls.some((c) => c.url === '/api/tasks/56/park')).toBe(true);
@@ -108,6 +138,20 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     await vi.waitFor(() => { flushSync(); expect(onresume).toHaveBeenCalledWith(56); });
     expect(calls.some((c) => c.url === '/api/tasks/56/resume')).toBe(true);
     unmount(c2);
+
+    // TaskDetailView keeps open decision card intact even while status is working during a free-text follow-up
+    const cFollowup = mount(TaskDetailView, {
+      target: host,
+      props: {
+        task: { id: 60, title: 'Review plan', status: 'working', clarify: recClarify },
+        outcome: { id: 60, title: 'Review plan', status: 'working', outcome: 'Plan details', clarify: recClarify },
+        devMode: false, now: 1_700_000_000_000, onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-structured-review="60"]')).not.toBeNull();
+    expect(host.querySelector('[data-followup-open-note="1"]')?.textContent).toContain('decision stays open');
+    unmount(cFollowup);
 
     // Idle task renders 1-click Resume immediately; error card shows provider switch + Park for later
     const c3 = mount(StructuredReviewCard, { target: host, props: { task: { id: 57, title: 'Parked', status: 'idle' }, onresume } });

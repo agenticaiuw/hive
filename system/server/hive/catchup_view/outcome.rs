@@ -165,8 +165,15 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
             if !clean.trim().is_empty() { row["outcome"] = json!(clean.trim()); break; }
         }
     }
-    if st == "needs" { row["clarify"] = ops::open_clarify_for(hive, tid); }
-    else if st == "done" {
+    if st == "needs" {
+        let cl = ops::open_clarify_for(hive, tid);
+        if cl["non_blocking"] == true { row["follow_up"] = cl; } else { row["clarify"] = cl; }
+    } else if matches!(st.as_str(), "working" | "open" | "queued" | "waiting_on") {
+        let cl = ops::open_clarify_for(hive, tid);
+        if !cl.is_null() {
+            if cl["non_blocking"] == true { row["follow_up"] = cl; } else { row["clarify"] = cl; }
+        }
+    } else if st == "done" {
         let fu = ops::open_clarify_for(hive, tid);
         if fu["non_blocking"] == true { row["follow_up"] = fu; }
     }

@@ -27,30 +27,28 @@
 {#if current}
   <div class="lb-backdrop" role="dialog" aria-modal="true" aria-label={current.alt} onwheel={(e) => { e.preventDefault(); setZoom(zoom * Math.exp(-e.deltaY * 0.0028)); }}>
     <button type="button" class="lb-scrim" aria-label="Close preview" onclick={onclose}></button>
+    {#if gallery.length > 1}<button type="button" class="lb-nav prev" data-lb-prev="1" aria-label="Previous image" onclick={(e) => { e.stopPropagation(); step(-1); }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>{/if}
+    {#if gallery.length > 1}<button type="button" class="lb-nav next" data-lb-next="1" aria-label="Next image" onclick={(e) => { e.stopPropagation(); step(1); }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>{/if}
     <div class="lb-stage">
       <div class="lb-frame" role="presentation" onpointerdown={(e) => { if (zoom <= 1.01) return; dragging = true; startX = e.clientX; startY = e.clientY; baseX = panX; baseY = panY; }} onpointermove={(e) => { if (!dragging) return; panX = baseX + (e.clientX - startX); panY = baseY + (e.clientY - startY); }} onpointerup={() => { dragging = false; }} onpointercancel={() => { dragging = false; }}>
-        {#if gallery.length > 1}<button type="button" class="lb-nav prev" data-lb-prev="1" aria-label="Previous image" onclick={() => step(-1)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>{/if}
-        <img src={current.src} alt={current.alt} class="lb-img" data-lb-zoom={zoom.toFixed(2)} style={`transform:translate3d(${panX}px,${panY}px,0) scale(${zoom});cursor:${zoom > 1.01 ? (dragging ? 'grabbing' : 'grab') : 'zoom-in'}`} />
-        {#if gallery.length > 1}<button type="button" class="lb-nav next" data-lb-next="1" aria-label="Next image" onclick={() => step(1)}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>{/if}
+        <img src={current.src} alt={current.alt} class="lb-img" data-lb-zoom={zoom.toFixed(2)} style={`transform:translate3d(${panX}px,${panY}px,0) scale(${zoom});cursor:${zoom > 1.01 ? (dragging ? 'grabbing' : 'grab') : 'default'}`} />
       </div>
-      <div class="lb-bar">
-        <span class="muted trunc">{current.alt}</span>
-        <div class="lb-controls">
-          {#if gallery.length > 1}<span class="pill tabular" data-lb-count="1">{idx + 1} / {gallery.length}</span>{/if}
-          <button type="button" class="btn" data-lb-out="1" aria-label="Zoom out" onclick={() => setZoom(zoom / 1.35)}>-</button>
-          <button type="button" class="btn tabular" data-lb-fit="1" onclick={resetView}>{zoom <= 1.01 ? 'Fit' : `${Math.round(zoom * 100)}%`}</button>
-          <button type="button" class="btn" data-lb-native="1" onclick={() => setZoom(zoom > 1.01 ? 1 : 2)}>1:1</button>
-          <button type="button" class="btn" data-lb-in="1" aria-label="Zoom in" onclick={() => setZoom(zoom * 1.35)}>+</button>
-          {#if onquote}<button type="button" class="btn" data-lb-quote="1" onclick={() => { onquote(current); onclose(); }}>Quote image</button>{/if}
-          <button type="button" class="btn" onclick={onclose}>Close</button>
+      {#if gallery.length > 1 || onquote}
+        <div class="lb-bar">
+          <span class="muted trunc">{current.alt}</span>
+          <div class="lb-controls">
+            {#if gallery.length > 1}<span class="pill tabular" data-lb-count="1">{idx + 1} / {gallery.length}</span>{/if}
+            {#if onquote}<button type="button" class="btn" data-lb-quote="1" onclick={() => { onquote(current); onclose(); }}>Quote image</button>{/if}
+          </div>
         </div>
-      </div>
+      {/if}
     </div>
   </div>
 {/if}
 <style>
   .lb-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: var(--r-control); }
-  .lb-nav { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; width: 34px; height: 34px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; background: rgb(14 15 18 / 0.8); color: var(--text); }
-  .lb-nav.prev { left: 10px; } .lb-nav.next { right: 10px; }
+  .lb-nav { position: fixed; top: 50%; transform: translateY(-50%); z-index: 4; width: 42px; height: 42px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; background: rgb(14 15 18 / 0.88); border: 1px solid var(--line); color: var(--text); cursor: pointer; }
+  .lb-nav:hover { background: var(--surface-2); border-color: var(--line-strong); }
+  .lb-nav.prev { left: 18px; } .lb-nav.next { right: 18px; }
   .lb-bar, .lb-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .lb-bar { justify-content: space-between; }
 </style>
