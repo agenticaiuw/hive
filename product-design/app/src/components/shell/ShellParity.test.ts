@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import App from '../../App.svelte';
 import { archiveProject, assignFolder, checkAuthMe, endTask, fetchDashboardState, fetchOlderDone, fetchTimeline, loginWithKey, markAllDoneRead, parkTask, resetStateEtag, respondApproval, resumeTask, retireSession, sendTaskMessage, setDevMode, transferSession, uploadAttachment } from '../../lib/api/client.js';
-import { hiveNative } from '../../lib/bridge.js';
+import { createHiveNativeBridge, hiveNative, type BridgeHostWindow } from '../../lib/bridge.js';
 import { createHiveStore } from '../../lib/stores/hive.svelte.js';
 import { createRightPanelStore } from '../../lib/stores/rightPanel.svelte.js';
 import ApprovalsBanner from './ApprovalsBanner.svelte';
@@ -430,5 +430,98 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     expect(store.taskStepper?.ids).toEqual([3]);
     expect(window.location.hash).toBe(prevHash);
     unmount(app);
+  });
+
+  it('wires Mac WKWebView shell: sets data-platform, handles extended nav:open menu routes, filters dictate voice target, and renders hairline Mac host banner', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(okJson({ ok: true, prompts: [], addons: [], rules: [], facts: [], devices: [] }));
+    const rpcCalls: Array<{ method: string; params?: unknown }> = [];
+    const mockWin: BridgeHostWindow = {
+      __hiveNativePlatform: 'mac',
+      webkit: {
+        messageHandlers: {
+          hiveBridge: {
+            postMessage(raw) {
+              const msg = raw as { id: number; method: string; params?: unknown };
+              rpcCalls.push({ method: msg.method, params: msg.params });
+              if (msg.method === 'host.status') {
+                mockWin.__hiveNativeResolve?.(msg.id, true, { connected: false, mode: 'offline', notice: 'Server unreachable', tccMissing: ['Microphone', 'Accessibility'] });
+              } else {
+                mockWin.__hiveNativeResolve?.(msg.id, true, { ok: true });
+              }
+            },
+          },
+        },
+      },
+    };
+    const macBridge = createHiveNativeBridge(mockWin);
+    const store = createHiveStore(), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [{ id: 1, title: 'Alpha task', project: 'alpha', status: 'working', updated: 3000 }],
+      subagents: [], approvals: [],
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, nativeBridge: macBridge, disablePolling: true } });
+    await vi.waitFor(() => { flushSync(); expect(host.querySelector('[data-mac-host-banner="1"]')).not.toBeNull(); });
+
+    // Mac platform attribute set cleanly without affecting Web
+    expect(document.documentElement.dataset.platform).toBe('mac');
+    const banner = host.querySelector('[data-mac-host-banner="1"]')!;
+    expect(banner.textContent).toContain('Server unreachable');
+    expect(banner.textContent).toContain('Permissions needed: Microphone, Accessibility');
+    expect(banner.textContent).not.toContain('·');
+
+    // Banner actions invoke host.* RPCs directly
+    host.querySelector<HTMLButtonElement>('[data-host-action="retry"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-host-action="run-local"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-host-action="restart"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-host-action="open-privacy"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-host-action="dismiss-tcc"]')!.click();
+
+    // Switching to local mode displays Reconnect to Cloud VM action
+    mockWin.__hiveNativeEvent?.('host:status', { connected: true, mode: 'local', tccMissing: [] });
+    flushSync();
+    expect(host.querySelector('[data-host-banner-kind="local"]')).not.toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-host-action="reconnect-vm"]')!.click();
+
+    // Connected cloud mode with empty TCC hides banner completely
+    mockWin.__hiveNativeEvent?.('host:status', { connected: true, mode: 'cloud', tccMissing: [], updateAvailable: true, updateVersion: '' });
+    flushSync();
+    expect(host.querySelector('[data-mac-host-banner="1"]')).toBeNull();
+    expect(host.querySelector('[data-install-update="1"]')?.textContent).toContain('Restart to Update');
+    host.querySelector<HTMLButtonElement>('[data-install-update="1"]')!.click();
+
+    expect(rpcCalls.map((c) => c.method)).toEqual(expect.arrayContaining([
+      'host.status', 'host.retryConnection', 'host.runLocally', 'host.restartApp',
+      'host.openPrivacySettings', 'host.dismissTcc', 'host.reconnectToCloudVm', 'update.restartToApply',
+    ]));
+
+    // Extended nav:open routes: settings, knowledge, addons, terminal, toggleRightPanel, home + focusComposer
+    mockWin.__hiveNativeEvent?.('nav:open', { route: 'settings' }); flushSync();
+    expect(store.route).toBe('settings'); expect(store.settingsTab).toBe('general');
+    mockWin.__hiveNativeEvent?.('nav:open', { route: 'knowledge' }); flushSync();
+    expect(store.route).toBe('settings'); expect(store.settingsTab).toBe('knowledge');
+    mockWin.__hiveNativeEvent?.('nav:open', { route: 'addons' }); flushSync();
+    expect(store.route).toBe('addons');
+    mockWin.__hiveNativeEvent?.('nav:open', { route: 'terminal' }); flushSync();
+    expect(store.route).toBe('project'); expect(store.projectSlug).toBe('alpha');
+    expect(rp.getState('alpha').open).toBe(true);
+    expect(rp.getState('alpha').tabs.some((t) => t.kind === 'terminal')).toBe(true);
+    mockWin.__hiveNativeEvent?.('nav:open', { route: 'toggleRightPanel' }); flushSync();
+    expect(rp.getState('alpha').open).toBe(false);
+    mockWin.__hiveNativeEvent?.('nav:open', { route: 'home', focusComposer: true }); flushSync();
+    expect(store.route).toBe('home');
+    await Promise.resolve();
+    const editor = host.querySelector<HTMLElement>('.dock-editor')!;
+    expect(document.activeElement).toBe(editor);
+
+    // voice:transcript target='dictate' must NOT inject into composer, whereas target='composer' does
+    mockWin.__hiveNativeEvent?.('voice:transcript', { target: 'dictate', text: 'External app dictation' }); flushSync();
+    expect(editor.textContent).not.toContain('External app dictation');
+    mockWin.__hiveNativeEvent?.('voice:transcript', { target: 'composer', text: 'Composer dictation' }); flushSync();
+    expect(editor.textContent).toContain('Composer dictation');
+
+    unmount(app);
+    delete document.documentElement.dataset.platform;
   });
 });

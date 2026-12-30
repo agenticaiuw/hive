@@ -432,7 +432,7 @@ extension IdeStore {
         guard FileManager.default.fileExists(atPath: repoDir + "/.git") else { return (nil, false, nil, false) }
         let headRes = runSync("/usr/bin/git", ["-C", repoDir, "rev-parse", "--short=12", "HEAD"], cwd: repoDir, pathEnv: "")
         let headSha = headRes.0 ? validGitSha(headRes.1) : nil
-        let dirtyRes = runSync("/usr/bin/git", ["-C", repoDir, "status", "--porcelain", "--", "automation/desktop/mac/*.swift", "automation/browser", "automation/desktop/package.sh"], cwd: repoDir, pathEnv: "")
+        let dirtyRes = runSync("/usr/bin/git", ["-C", repoDir, "status", "--porcelain", "--", "automation/desktop/mac/*.swift", "automation/browser", "automation/desktop/package.sh", "product-design/app/src"], cwd: repoDir, pathEnv: "")
         let dirtyNonEmpty = dirtyRes.0 && !dirtyRes.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let dirtyDates = dirtyRes.0 ? dirtyRes.1.split(whereSeparator: \.isNewline).compactMap { line -> Date? in
             guard line.count > 3 else { return nil }
@@ -587,9 +587,9 @@ extension IdeStore {
     }
 
     func flushAllDraftsSynchronously() {
-        let k = sessionDraftKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !k.isEmpty, !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { uiDrafts[k] = input; uiDraftTimestamps[k] = Int64(Date().timeIntervalSince1970 * 1000) }
-        persistDraftsToDefaultsNow(); persistDraftFiles(); DurableOutboxStore.shared.persist(); defaults.synchronize()
+        HiveWebBridge.shared.pushEvent("app:flushDrafts", payload: ["reason": "quit"])
+        DurableOutboxStore.shared.persist()
+        defaults.synchronize()
     }
 
     nonisolated private static func spawnTool(_ path: String, _ args: [String], extraEnv: [String: String] = [:], wait: Bool = false) throws -> Int32 {
@@ -1200,37 +1200,10 @@ extension IdeStore {
         }
     }
 
-    func speakTaskOutcome(_ item: TaskItem) {
-        if ttsSpeaking { stopReadAloud(); return }
-        let detail = taskOutcomes[item.id], body = (detail?.outcome.isEmpty == false ? detail!.outcome : item.outcome)
-        playSpokenText(Self.buildTaskOutcomeSpeechText(title: item.title, outcome: body, outcomeHtml: detail?.outcomeHtml ?? "", why: detail?.why ?? "", need: detail?.need.isEmpty == false ? detail!.need : item.need), label: item.title)
-    }
-
     func ensureDaemonOnWake() async {
         await Task.detached {
             let req = URLRequest(url: URL(string: "http://127.0.0.1:8793/health")!, timeoutInterval: 2.5)
             if (try? await URLSession.shared.data(for: req)) == nil { Self.kickstartDaemonSync(); try? await Task.sleep(for: .milliseconds(1000)) }
         }.value
-    }
-
-    func cancelQueuedMessage(_ msgId: Int) {
-        guard let tid = selectedChat else { return }
-        queuedMessages.removeAll { $0.id == msgId }
-        Task { [weak self] in
-            guard let self, let r = await self.api("DELETE", "/api/tasks/\(tid)/queue/\(msgId)", timeout: 10) as? [String: Any],
-                  let arr = r["queued_messages"] as? [[String: Any]], self.selectedChat == tid else { return }
-            self.queuedMessages = arr.map(QueuedMessageItem.init)
-        }
-    }
-
-    func sendQueuedMessageNow(_ msgId: Int) {
-        guard let tid = selectedChat else { return }
-        queuedMessages.removeAll { $0.id == msgId }
-        Task { [weak self] in
-            guard let self else { return }
-            if let r = await self.api("POST", "/api/tasks/\(tid)/queue/\(msgId)/send", body: [:], timeout: 15) as? [String: Any],
-               let arr = r["queued_messages"] as? [[String: Any]], self.selectedChat == tid { self.queuedMessages = arr.map(QueuedMessageItem.init) }
-            self.refreshState(); self.refreshChat()
-        }
     }
 }

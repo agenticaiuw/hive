@@ -1,28 +1,16 @@
 import Foundation
 
 struct ParsedDashboardState {
-    let rules: [RuleItem]?
     let projects: [ProjectItem]?
     let tasks: [TaskItem]?
     let approvals: [ApprovalItem]?
-    let approvalPolicies: [ApprovalPolicyItem]?
-    let autonomyMode: String?
-    let objects: [ObjectItem]?
-    let apps: [AppItem]?
     let nodes: [NodeItem]?
-    let planning: Bool
-    let planningFolders: Set<String>
-    let proposedRulesCount: Int?
-    let triageClustersCount: Int?
     let now: Int64
 }
 
 extension IdeStore {
-    nonisolated static func parseDashboardState(data: Data, prevTok: [Int: Int]) -> ParsedDashboardState? {
+    nonisolated static func parseDashboardState(data: Data) -> ParsedDashboardState? {
         guard let v = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        let rules: [RuleItem]? = (v["rules"] as? [[String: Any]]).map { rs in
-            rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map(RuleItem.parse)
-        }
         let projects: [ProjectItem]? = (v["projects"] as? [[String: Any]]).map { ps in
             ps.map {
                 let pPath = $0["path"] as? String ?? ""
@@ -49,92 +37,42 @@ extension IdeStore {
                 )
             }
         }
-        var agentMeta: [Int: (kind: String, model: String, effort: String)] = [:]
-        let usageMap = (v["agents"] as? [[String: Any]] ?? []).reduce(into: [Int: Int]()) { acc, a in
-            guard let aid = (a["id"] as? NSNumber)?.intValue, aid > 0 else { return }
-            agentMeta[aid] = (a["kind"] as? String ?? "", a["model"] as? String ?? "", a["effort"] as? String ?? "")
-            let sum = (a["tokens"] as? NSNumber)?.intValue ?? 0
-            if sum > 0 { acc[aid] = sum }
-        }
-        var tasks: [TaskItem]? = nil
-        if let ts = v["tasks"] as? [[String: Any]] {
-            var next = ts.map { r -> TaskItem in
+        let tasks: [TaskItem]? = (v["tasks"] as? [[String: Any]]).map { ts in
+            ts.map { r -> TaskItem in
                 func summary(_ key: String) -> String { Self.summary(r[key] as? String ?? "") }
-                let ci = (r["context_inject"] as? [String: Any])
-                    ?? ((r["context_inject"] as? String).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                    ?? [:]
-                let ciRules = ((ci["rule_ids"] ?? ci["rules"]) as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }.filter { $0 > 0 } ?? []
-                let tid = r["id"] as? Int ?? 0, aid = (r["agent_id"] as? NSNumber)?.intValue ?? 0
-                let rawTok = (r["tokens"] as? NSNumber)?.intValue
-                    ?? (r["total_tokens"] as? NSNumber)?.intValue
-                    ?? usageMap[aid] ?? 0
-                let tok = rawTok > 0 ? rawTok : (prevTok[tid] ?? 0)
-                var depIds: [Int] = []
-                for key in ["depends_on_ids", "blocked_by"] {
-                    for el in (r[key] as? [Any]) ?? [] {
-                        if let n = (el as? Int) ?? (el as? NSNumber)?.intValue, n > 0, !depIds.contains(n) { depIds.append(n) }
-                    }
-                }
-                if let d0 = (r["depends_on"] as? NSNumber)?.intValue, d0 > 0, !depIds.contains(d0) { depIds.insert(d0, at: 0) }
-                let cl = ClarifyPrompt.parse(r["clarify"])
+                let clarify = r["clarify"] as? [String: Any]
+                let question = (clarify?["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 return TaskItem(
-                    id: tid, title: r["title"] as? String ?? "",
-                    status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
-                    need: summary("need"), updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
+                    id: (r["id"] as? NSNumber)?.intValue ?? 0,
+                    title: r["title"] as? String ?? "",
+                    status: r["status"] as? String ?? "",
+                    project: r["project"] as? String ?? "",
+                    need: summary("need"),
+                    updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
                     sessionTitle: r["session_title"] as? String ?? "",
-                    why: summary("why"), quote: summary("quote"), outcome: summary("outcome"),
-                    progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
-                    lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "", device: r["device"] as? String ?? "",
-                    sourceNode: r["source_node"] as? String ?? "", origin: r["origin"] as? String ?? "",
+                    why: summary("why"),
+                    outcome: summary("outcome"),
+                    progress: summary("progress"),
+                    mode: r["mode"] as? String ?? "",
+                    device: r["device"] as? String ?? "",
                     hasView: ((r["has_custom_view"] ?? r["has_view"]) as? NSNumber)?.boolValue ?? false,
-                    workspaceDecision: r["workspace_decision"] as? Bool ?? false,
-                    question: cl?.question ?? "",
+                    question: question,
                     viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
                     parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
                     handoffFrom: r["handoff_from"] as? String ?? "",
-                    agentId: aid, agentRole: r["agent_role"] as? String ?? "",
-                    agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
-                    provider: (r["provider"] as? String) ?? "",
-                    agentModel: (r["agent_model"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.model ?? ""),
-                    agentEffort: (r["agent_effort"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.effort ?? ""),
-                    toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0, tokens: tok,
-                    checksPassed: (r["checks_passed"] as? NSNumber)?.intValue ?? 0, checksFailed: (r["checks_failed"] as? NSNumber)?.intValue ?? 0,
-                    diffStat: (r["diff_stat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                    contextInjectTrigger: ci["trigger"] as? String ?? "", contextInjectNote: ci["note"] as? String ?? "",
-                    contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0,
-                    clarifyOptions: cl?.options ?? [], clarifyTaskId: cl?.taskId ?? 0,
+                    agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0,
+                    agentRole: r["agent_role"] as? String ?? "",
+                    agentKind: r["agent_kind"] as? String ?? "",
+                    agentName: r["agent_name"] as? String ?? "",
+                    provider: r["provider"] as? String ?? "",
                     needsIsError: r["needs_is_error"] as? Bool,
                     hasPendingApproval: (r["has_pending_approval"] as? Bool) ?? ((r["has_pending_approval"] as? NSNumber)?.intValue == 1),
                     isSystemService: (r["is_system_service"] as? Bool) ?? false,
-                    isSessionRoot: (r["is_session_root"] as? Bool) ?? (((r["is_session_root"] as? NSNumber)?.intValue ?? 0) != 0),
-                    reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0,
-                    checkedAt: (r["checked_at"] as? NSNumber)?.int64Value ?? 0,
-                    checkedLogId: (r["checked_log_id"] as? NSNumber)?.intValue ?? 0,
-                    unreadUpdates: (r["unread_updates"] as? NSNumber)?.intValue ?? 0,
-                    pendingInboxCount: (r["pending_inbox_count"] as? NSNumber)?.intValue ?? 0,
-                    pinned: ((r["pinned"] as? NSNumber)?.intValue ?? 0) != 0 || (r["pinned"] as? Bool) == true,
-                    outcomeComplete: (r["outcome_complete"] as? Bool) == true,
-                    hasOutcomeHtml: ((r["has_outcome_html"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_html"] as? Bool) == true,
-                    hasOutcomeDiff: ((r["has_outcome_diff"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_diff"] as? Bool) == true,
-                    dependsOn: depIds,
-                    dependsOnTitles: (r["depends_on_titles"] as? [String]) ?? [],
-                    followsUpId: (r["follows_up_id"] as? NSNumber)?.intValue ?? 0,
-                    threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0,
-                    estimatedMins: (r["estimated_mins"] as? NSNumber)?.intValue ?? 0,
-                    startedAt: (r["started_at"] as? NSNumber)?.int64Value ?? 0,
-                    completedAt: (r["completed_at"] as? NSNumber)?.int64Value ?? 0,
                     assignee: (r["assignee"] as? String ?? "agent").lowercased(),
-                    dueAt: (r["due_at"] as? NSNumber)?.int64Value ?? 0,
-                    activeMins: (r["active_mins"] as? NSNumber)?.doubleValue ?? 0,
-                    humanWaitMins: (r["human_wait_mins"] as? NSNumber)?.doubleValue ?? 0,
-                    timingPaused: (r["timing_paused"] as? Bool) ?? ((r["timing_paused"] as? NSNumber)?.intValue == 1),
-                    clarifyId: cl?.id ?? 0, clarifyFields: cl?.fields ?? [], clarifySubmitLabel: cl?.submitLabel ?? "",
                     sessionIsExternal: (r["session_is_external"] as? Bool) ?? (((r["session_is_external"] as? NSNumber)?.intValue ?? 0) != 0),
                     executionTarget: (r["execution_target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                     needsKind: (r["needs_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                     subagentOwnerWaitingCount: (r["subagent_owner_waiting_count"] as? NSNumber)?.intValue ?? 0,
-                    subagentWaitingCount: (r["subagent_waiting_count"] as? NSNumber)?.intValue ?? 0,
-                    subagentErrorCount: (r["subagent_error_count"] as? NSNumber)?.intValue ?? 0,
                     waitingSubagentIds: (r["waiting_subagent_ids"] as? [Any] ?? []).compactMap { el in
                         if let s = el as? String, !s.isEmpty { return s }
                         if let n = el as? NSNumber { return n.stringValue }
@@ -144,55 +82,29 @@ extension IdeStore {
                     at: (r["at"] as? NSNumber)?.int64Value ?? 0
                 )
             }
-            if next.contains(where: { $0.codexThreadID != nil }) {
-                let names = Self.codexTitles()
-                for i in next.indices { next[i].applyChatName(from: names) }
-            }
-            tasks = next
         }
         let approvals: [ApprovalItem]? = (v["approvals"] as? [[String: Any]]).map { rows in
             let text = { (r: [String: Any], k: String) -> String in r[k] as? String ?? "" }
             let flag = { (r: [String: Any], k: String) -> Bool in (r[k] as? Bool) ?? ((r[k] as? NSNumber)?.intValue == 1) }
             return rows.map { r in
                 let canAlways = (r["can_always_allow"] as? Bool) ?? (r["can_always_allow"] as? NSNumber).map { $0.intValue != 0 }
-                return ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
-                                    summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
-                                    taskTitle: text(r, "task_title"), detail: r["detail"] as? String, previewHtml: text(r, "preview_html"), canAlwaysAllow: canAlways,
-                                    directExec: flag(r, "direct_exec"), directExecSilent: flag(r, "direct_exec_silent"),
-                                    project: text(r, "project"), folder: text(r, "folder"), agentName: text(r, "agent_name"), purpose: text(r, "purpose"))
+                return ApprovalItem(
+                    id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0,
+                    tool: text(r, "tool"), action: text(r, "action"), summary: text(r, "summary"),
+                    targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
+                    taskTitle: text(r, "task_title"), detail: r["detail"] as? String, previewHtml: text(r, "preview_html"),
+                    canAlwaysAllow: canAlways, directExec: flag(r, "direct_exec"), directExecSilent: flag(r, "direct_exec_silent"),
+                    project: text(r, "project"), folder: text(r, "folder"), agentName: text(r, "agent_name"), purpose: text(r, "purpose")
+                )
             }.filter { $0.status == "pending" }
         }
-        let approvalPolicies: [ApprovalPolicyItem]? = (v["approval_policies"] as? [[String: Any]]).map { $0.map(ApprovalPolicyItem.init) }
-        let autonomyMode = (v["autonomy_mode"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        let objects: [ObjectItem]? = (v["objects"] as? [[String: Any]]).map { $0.map(ObjectItem.init) }
-        let apps: [AppItem]? = (v["apps"] as? [[String: Any]]).map { $0.map(AppItem.init) }
         let nodes: [NodeItem]? = (v["nodes"] as? [[String: Any]]).map { ns in
             ns.map { d -> NodeItem in
                 let online: Bool? = (d["online"] as? Bool) ?? (d["online"] as? NSNumber).map { $0.intValue != 0 }
                 return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: d["engine"] as? String ?? "", online: online)
             }
         }
-        let planning = (v["planning"] as? Bool) ?? false
-        let planningFolders = Set((v["planning_folders"] as? [String]) ?? [])
-        let rrc = v["rules_review_counts"] as? [String: Any]
-        let proposedRulesCount = rrc.map { ($0["proposed"] as? NSNumber)?.intValue ?? 0 }
-        let triageClustersCount = rrc.map { ($0["triage"] as? NSNumber)?.intValue ?? 0 }
         let now = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
-        return ParsedDashboardState(
-            rules: rules,
-            projects: projects,
-            tasks: tasks,
-            approvals: approvals,
-            approvalPolicies: approvalPolicies,
-            autonomyMode: autonomyMode,
-            objects: objects,
-            apps: apps,
-            nodes: nodes,
-            planning: planning,
-            planningFolders: planningFolders,
-            proposedRulesCount: proposedRulesCount,
-            triageClustersCount: triageClustersCount,
-            now: now
-        )
+        return ParsedDashboardState(projects: projects, tasks: tasks, approvals: approvals, nodes: nodes, now: now)
     }
 }

@@ -2,6 +2,91 @@ import AppKit
 import Foundation
 import SwiftUI
 import WebKit
+
+// MARK: - Media Readiness Support (First-Play Audio/Video Normalization & Sandboxed Media Store)
+
+enum MediaSupport {
+    static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()
+    static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
+    static let appLock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
+    private static let keyedFileRegex = try? NSRegularExpression(pattern: #"^/api/files/[0-9a-fA-F]{64}/.+?"#)
+    private static let mediaAttrRegex = try? NSRegularExpression(pattern: #"(?i)\b(src|poster|href)\s*=\s*(["'])(/api/files/[^"']*)\2"#)
+    nonisolated private static let mediaTagRegex = try? NSRegularExpression(pattern: #"(?is)<(video|audio)(?=[\s>/])([^>]*)>"#)
+    nonisolated private static let preloadAttrRegex = try? NSRegularExpression(pattern: #"(?is)(?:^|\s)\bpreload(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?(?=$|\s)"#)
+
+    /// Upgrade `<video>`/`<audio>` tags to `preload="auto"` (+ `playsinline` on `<video>`) so WebKit builds the
+    /// AudioRenderPipeline/AudioQueue before the user clicks Play instead of racing cold session arbitration inside play().
+    nonisolated static func normalizeMediaHTML(_ html: String) -> String {
+        guard let re = mediaTagRegex else { return html }
+        let out = NSMutableString(string: html)
+        for m in re.matches(in: html, range: NSRange(location: 0, length: out.length)).reversed() {
+            let tag = out.substring(with: m.range(at: 1))
+            var attrs = out.substring(with: m.range(at: 2))
+            let selfClosed = attrs.hasSuffix("/")
+            if selfClosed { attrs.removeLast() }
+            if let pm = preloadAttrRegex?.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)) {
+                var val = ""
+                for gi in 1...3 {
+                    if let r = Range(pm.range(at: gi), in: attrs) { val = String(attrs[r]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); break }
+                }
+                if val.isEmpty || val == "metadata" || val == "none", let fullR = Range(pm.range, in: attrs) {
+                    let lead = attrs[fullR].first?.isWhitespace == true ? " " : ""
+                    attrs.replaceSubrange(fullR, with: "\(lead)preload=\"auto\"")
+                }
+            } else {
+                attrs += " preload=\"auto\""
+            }
+            if tag.lowercased() == "video" && attrs.range(of: #"(?is)\bplaysinline\b"#, options: .regularExpression) == nil {
+                attrs += " playsinline"
+            }
+            out.replaceCharacters(in: m.range, with: "<\(tag)\(attrs)\(selfClosed ? "/" : "")>")
+        }
+        return out as String
+    }
+
+    private static func exactOrigin(from serverBase: String) -> String {
+        guard let comps = URLComponents(string: serverBase.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = comps.host, !host.isEmpty else { return "" }
+        let hostFmt = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        if let port = comps.port { return "\(scheme)://\(hostFmt):\(port)" }
+        return "\(scheme)://\(hostFmt)"
+    }
+
+    /// Rewrite relative `/api/files/...` media/links to direct server URLs so AVFoundation can stream
+    /// `<video>`/`<audio>` natively over HTTP/HTTPS Range/206 instead of failing on custom schemes.
+    static func prepareMediaDoc(_ raw: Data, serverBase: String, token: String, appMode: Bool) -> Data {
+        var csp = appMode ? appLock : lock
+        let cleanBase = serverBase.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let origin = exactOrigin(from: cleanBase)
+        if !origin.isEmpty {
+            let allowFiles = "\(origin)/api/files/"
+            for directive in ["frame-src hive-view:", "img-src data: blob: https: hive-view:", "img-src data: blob: hive-view:", "media-src data: blob: https: hive-view:", "media-src data: blob: hive-view:"] {
+                if csp.contains(directive) {
+                    csp = csp.replacingOccurrences(of: directive, with: "\(directive) \(allowFiles)")
+                }
+            }
+        }
+        guard var html = String(data: raw, encoding: .utf8) else { return Data(csp.utf8) + raw }
+        html = normalizeMediaHTML(html)
+        if !cleanBase.isEmpty, let attrRe = mediaAttrRegex {
+            let matches = attrRe.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            for m in matches.reversed() {
+                guard let pathR = Range(m.range(at: 3), in: html) else { continue }
+                let rawPath = String(html[pathR])
+                let hasFileKey = keyedFileRegex?.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)) != nil
+                let replacement: String? = hasFileKey ? "\(cleanBase)\(rawPath)" : IdeStore.serverFileURL(for: rawPath, base: cleanBase, token: token)?.absoluteString
+                if let replacement { html.replaceSubrange(pathR, with: replacement) }
+            }
+        }
+        return Data((csp + html).utf8)
+    }
+
+    static let mediaScript = #"""
+    (()=>{if(window.__hiveMediaReady)return;window.__hiveMediaReady=1;const prime=el=>{if(!el||el.nodeType!==1)return;const t=el.tagName;if(t!=='VIDEO'&&t!=='AUDIO'){el.querySelectorAll?.('video,audio').forEach(prime);return;}const p=(el.getAttribute('preload')||'').toLowerCase();if(!p||p==='metadata'||p==='none'){el.setAttribute('preload','auto');el.preload='auto';if(el.readyState===0&&el.networkState===0&&(el.currentSrc||el.getAttribute('src')||el.querySelector('source')))try{el.load();}catch{}}if(t==='VIDEO'&&!el.hasAttribute('playsinline')){el.setAttribute('playsinline','');el.playsInline=true;}};const run=()=>document.querySelectorAll('video,audio').forEach(prime);if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run,{once:true});else run();new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)prime(n);}).observe(document.documentElement||document,{childList:true,subtree:true});document.addEventListener('play',e=>{const el=e.target;if(!el||(el.tagName!=='VIDEO'&&el.tagName!=='AUDIO'))return;if((el.getAttribute('preload')||'').toLowerCase()!=='auto'){el.setAttribute('preload','auto');el.preload='auto';}},true);})();
+    """#
+}
+
 // MARK: - Approvals (the floating guard, and Needs you)
 
 // Locked-down HTML renderer so outbound email/announcement/media approvals show playable media and clickable links.
@@ -9,7 +94,7 @@ struct ApprovalHTMLPreview: NSViewRepresentable {
     let html, base, token: String
     nonisolated static let csp = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;\"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}body>div,body>section,body>article,body>main,body>header,body>table{border:0!important;box-shadow:none!important;outline:0!important}body>div:only-child,body>section:only-child,body>article:only-child,body>main:only-child{background:transparent!important;padding:0!important;margin:0!important}img{max-width:100%;height:auto;border-radius:6px}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;display:block}video{background:#000}a{color:#5b9bf8}</style>"
     nonisolated static func rewriteHTML(_ html: String, base: String, token: String) -> String {
-        let normalized = TaskDashboard.normalizeMediaHTML(html)
+        let normalized = MediaSupport.normalizeMediaHTML(html)
         guard !base.isEmpty, let re = try? NSRegularExpression(pattern: #"(?i)\b(src|href|poster)\s*=\s*(["'])((?:/api/files/|/app/)[^"']*)\2"#) else { return normalized }
         let out = NSMutableString(string: normalized)
         for m in re.matches(in: normalized, range: NSRange(location: 0, length: out.length)).reversed() {
@@ -21,7 +106,7 @@ struct ApprovalHTMLPreview: NSViewRepresentable {
     }
     func makeCoordinator() -> NavBlock { NavBlock() }
     func makeNSView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = TaskDashboard.sharedMediaDataStore; cfg.mediaTypesRequiringUserActionForPlayback = []; cfg.defaultWebpagePreferences.allowsContentJavaScript = false; cfg.preferences.isElementFullscreenEnabled = true
+        let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = MediaSupport.sharedMediaDataStore; cfg.mediaTypesRequiringUserActionForPlayback = []; cfg.defaultWebpagePreferences.allowsContentJavaScript = false; cfg.preferences.isElementFullscreenEnabled = true
         let wv = WKWebView(frame: .zero, configuration: cfg); wv.navigationDelegate = context.coordinator; wv.uiDelegate = context.coordinator; wv.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12, *) { wv.underPageBackgroundColor = NSColor(Ink.bg) }
         return wv
@@ -93,9 +178,9 @@ struct ApprovalCard: View {
         let linkedTask = a.taskId > 0 ? s.allTasks.first(where: { $0.id == a.taskId }) : nil
         let explicitProj = a.project.trimmingCharacters(in: .whitespacesAndNewlines)
         let folderBase = a.folder.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? ""
-        let linkedProj = linkedTask.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) }.flatMap { CalmRailModel.isNamedProject($0) ? CalmRailModel.projectLabel(for: $0, projects: s.projects) : nil } ?? ""
+        let linkedProj = linkedTask.map { IdeStore.canonicalProjectSlug($0.project, projects: s.projects) }.flatMap { $0.isEmpty ? nil : IdeStore.projectLabel(for: $0, projects: s.projects) } ?? ""
         let projLbl = !explicitProj.isEmpty ? explicitProj : (!folderBase.isEmpty ? folderBase : (!linkedProj.isEmpty ? linkedProj : a.contextProjectLabel))
-        let rawSubj = !a.taskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? a.taskTitle.trimmingCharacters(in: .whitespacesAndNewlines) : (linkedTask.map { CalmRailModel.cleanTitle($0.title.isEmpty ? $0.displayTitle : $0.title) } ?? a.agentName.trimmingCharacters(in: .whitespacesAndNewlines))
+        let rawSubj = !a.taskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? a.taskTitle.trimmingCharacters(in: .whitespacesAndNewlines) : (linkedTask.map { IdeStore.cleanTaskTitle($0.title.isEmpty ? $0.displayTitle : $0.title) } ?? a.agentName.trimmingCharacters(in: .whitespacesAndNewlines))
         let subjLbl = (!rawSubj.isEmpty && rawSubj.caseInsensitiveCompare(projLbl) != .orderedSame && rawSubj.caseInsensitiveCompare(a.cleanSummary) != .orderedSame) ? rawSubj : ""
         let purposeText = a.cleanPurpose
         VStack(alignment: .leading, spacing: 10) {

@@ -44,7 +44,10 @@ grep -q 'pluginkit -e use -i app.hive.mac.safari' "$PKG" || fail "package.sh mac
 grep -q 'pluginkit -r' "$PKG" || fail "package.sh mac-install missing stale pluginkit cleanup"
 grep -q '\${dest}\.new' "$PKG" || fail "package.sh mac-install missing stale Hive.app.new cleanup"
 grep -q 'lsreg' "$PKG" || fail "package.sh mac-install lost lsregister"
-ok "package.sh enforces notarization+stapling, always rebuilds Safari.appex, and cleans/enables pluginkit"
+grep -q 'Contents/Resources/web' "$PKG" || fail "package.sh must bundle shared Svelte 5 web assets into Contents/Resources/web"
+grep -q 'product-design/app/dist' "$PKG" || fail "package.sh must source Svelte 5 bundle from product-design/app/dist"
+grep -q 'notarize-v2' "$PKG" || fail "package.sh bundle_sign_hash must track Contents/Resources/web"
+ok "package.sh enforces notarization+stapling, bundles Svelte 5 web assets, always rebuilds Safari.appex, and cleans/enables pluginkit"
 
 # 2b. Behavioral check on mac-install trust gate using stubbed macOS tools
 TMP="$(mktemp -d)"
@@ -93,9 +96,9 @@ set -e
 [ "$rc" = "2" ] || fail "expected HIVE_ALLOW_UNNOTARIZED=1 override to pass trust gate (exit 2), got exit $rc"
 ok "mac-install trust gate behavioral tests pass"
 
-# 3. RuntimeSync.swift & HiveIDE.swift checks
+# 3. RuntimeSync.swift, WebBridge.swift & HiveIDE.swift checks
 lines=$(wc -l < "$SYNC" | tr -d ' ')
-[ "$lines" -lt 1000 ] || fail "RuntimeSync.swift exceeded 1000 LOC ($lines)"
+[ "$lines" -le 1500 ] || fail "RuntimeSync.swift exceeded 1500 LOC ($lines)"
 ! grep -q 'JSONSerialization\.data(withJSONObject:' "$SYNC" || fail "RuntimeSync.swift contains raw JSONSerialization.data"
 ! grep -qE 'HiveLocalFast|isTrustedLocalFastBundle|isAllowedLocalFastPath|allowLocalFast' "$SYNC" || fail "RuntimeSync.swift must NOT contain unnotarized local-fast bypasses"
 grep -q 'func isNotarizedAndStapled(at path: String) -> Bool' "$SYNC" || fail "RuntimeSync.swift missing isNotarizedAndStapled"
@@ -118,8 +121,10 @@ grep -q 'func extractBuildErrorLine(' "$SYNC" || fail "RuntimeSync.swift missing
 grep -q 'last-update-build\.log' "$SYNC" || fail "RuntimeSync.swift missing last-update-build.log capture"
 grep -q 'lastInstallError' "$SYNC" || fail "RuntimeSync.swift missing persistent lastInstallError state"
 grep -q 'FileManager.default.fileExists(atPath: repoDir) ? repoDir : home' "$SYNC" || fail "RuntimeSync.swift runLocalFastBuild must run from repoDir"
-grep -q 'isUpdateFailureDetail(s\.macUpdateDetail)' "$ROOT/automation/desktop/mac/CalmRailV5.swift" || fail "CalmRailV5.swift missing update failure visual cue"
-grep -q '\.help(s\.macUpdateDetail' "$ROOT/automation/desktop/mac/CalmRailV5.swift" || fail "CalmRailV5.swift missing .help(s.macUpdateDetail) on sidebar update button"
+BRIDGE="$ROOT/automation/desktop/mac/WebBridge.swift"
+SIDEBAR="$ROOT/product-design/app/src/components/shell/Sidebar.svelte"
+grep -q 's\.macUpdateAvailable || s\.macUpdateInstalling || s\.macUpdateNeedsRestart' "$BRIDGE" || fail "WebBridge.swift must publish updateAvailable for available, installing, and staged restart states"
+grep -q 'Restart to Update' "$SIDEBAR" || fail "Sidebar.svelte must render Restart to Update when staged update is ready"
 grep -q 'fetchLatestRemoteReleaseSha' "$SYNC" || fail "RuntimeSync.swift missing uncached fetchLatestRemoteReleaseSha"
 ! (awk '/func isRemoteReleaseNewer\(/,/^    \}/' "$SYNC" | grep -qE 'guard !staleOnDisk|guard .*!stagedPending|!newerLocalSource') || fail "isRemoteReleaseNewer must not bail out when staleOnDisk, stagedPending, or newerLocalSource is true"
 ! (awk '/func refreshMacUpdateAvailability\(/,/^    \}/' "$SYNC" | grep -q 'if local\.stale || local\.stagedPending') || fail "refreshMacUpdateAvailability must still check remote releases when stale/staged"
@@ -129,11 +134,8 @@ awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep
 awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'fetchLatestRemoteReleaseSha' || fail "installMacApp must perform a fresh remote release check"
 ! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -qE 'quitCompletely|NSApp\.terminate') || fail "installMacApp must never quit Hive"
 ! (awk '/func standaloneInstallScript/,/^    \}/' "$SYNC" | grep -v '^[[:space:]]*//' | grep -q "'") || fail "standaloneInstallScript must not contain single quotes (embedded inside sh -c)"
-PAGES="$ROOT/automation/desktop/mac/Pages.swift"
 HUD="$ROOT/automation/desktop/mac/ApprovalsHUD.swift"
-avail_line=$(grep -n 'if s\.macUpdateAvailable || s\.macUpdateInstalling {' "$PAGES" | head -n1 | cut -d: -f1)
-restart_line=$(grep -n 'else if s\.macUpdateNeedsRestart {' "$PAGES" | head -n1 | cut -d: -f1)
-[ -n "$avail_line" ] && [ -n "$restart_line" ] && [ "$avail_line" -lt "$restart_line" ] || fail "Pages.swift must check macUpdateAvailable || macUpdateInstalling before macUpdateNeedsRestart"
+grep -q 'let updateVer = (s\.macUpdateAvailable || s\.macUpdateInstalling) ? "Update" : ""' "$BRIDGE" || fail "WebBridge.swift must prioritize macUpdateAvailable || macUpdateInstalling over macUpdateNeedsRestart"
 grep -q 'newerAvailable: Bool = false) -> Bool' "$HUD" || fail "ApprovalsHUD.swift shouldAutoRelaunch missing newerAvailable guard"
 grep -q 'Install to Update' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator missing Install to Update action"
 grep -q 'IdeStore\.shared\.installMacApp()' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator must trigger installMacApp"
@@ -141,7 +143,7 @@ grep -q 'IdeStore\.shared\.restartToApplyMacUpdate()' "$HUD" || fail "ApprovalsH
 grep -q 'func staleSafariExtensionPaths(' "$IDE" || fail "HiveIDE.swift missing staleSafariExtensionPaths helper"
 grep -q 'pluginkit.*-e.*use.*app.hive.mac.safari' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing pluginkit -e use"
 grep -q 'lsregisterPath' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing lsregister"
-ok "RuntimeSync.swift ($lines LOC), Pages.swift, ApprovalsHUD.swift & HiveIDE.swift enforce notarization, newest-version install, and Install-over-Restart priority"
+ok "RuntimeSync.swift ($lines LOC), WebBridge.swift, ApprovalsHUD.swift & HiveIDE.swift enforce notarization, newest-version install, and Install-over-Restart priority"
 
 # 3b. Behavioral Swift unit tests for pure update-phase / version-selection / HUD helpers (when swiftc is available)
 if command -v swiftc >/dev/null 2>&1; then

@@ -6,28 +6,31 @@ cd "$(dirname "$0")/../.."
 for f in \
     automation/desktop/chat.test.sh \
     automation/desktop/media_audio.test.sh \
-    automation/desktop/sidebar_state.test.sh \
+    automation/desktop/web_bridge.test.sh \
     automation/desktop/mac/ApprovalsHUD.swift \
-    automation/desktop/mac/FileViewer.swift \
-    automation/desktop/mac/InlineDiffView.swift \
+    automation/desktop/mac/HiveIDE.swift \
+    automation/desktop/mac/HiveWebShell.swift \
+    automation/desktop/mac/QuickBar.swift \
     automation/desktop/mac/RuntimeSync.swift \
     automation/desktop/mac/VoiceChunker.swift \
     automation/desktop/mac/VoiceEngine.swift \
-    automation/desktop/mac/Workspace.swift; do
+    automation/desktop/mac/WebBridge.swift; do
     loc=$(wc -l < "$f" | tr -d ' ')
     [ "$loc" -le 1500 ] || { echo "FAIL: $f exceeds 1500 LOC budget ($loc)" >&2; exit 1; }
 done
 
-grep -qF 'static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()' automation/desktop/mac/Workspace.swift
-grep -qF 'func normalizeMediaHTML(' automation/desktop/mac/Workspace.swift
-grep -qF 'static let mediaScript =' automation/desktop/mac/Workspace.swift
-grep -qF 'source: Self.mediaScript' automation/desktop/mac/Workspace.swift
-grep -qF 'TaskDashboard.sharedMediaDataStore' automation/desktop/mac/ApprovalsHUD.swift
+grep -qF 'static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()' automation/desktop/mac/ApprovalsHUD.swift
+grep -qF 'func normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD.swift
+grep -qF 'static let mediaScript =' automation/desktop/mac/ApprovalsHUD.swift
+grep -qF 'source: MediaSupport.mediaScript' automation/desktop/mac/HiveWebShell.swift
+grep -qF 'source: MediaSupport.mediaScript' automation/desktop/mac/QuickBar.swift
+grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/ApprovalsHUD.swift
 grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/ApprovalsHUD.swift
-grep -qF 'TaskDashboard.normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD.swift
-grep -qF 'TaskDashboard.sharedMediaDataStore' automation/desktop/mac/FileViewer.swift
-grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/FileViewer.swift
-grep -qF 'urlWithoutKeyQuery(' automation/desktop/mac/FileViewer.swift
+grep -qF 'MediaSupport.normalizeMediaHTML(' automation/desktop/mac/ApprovalsHUD.swift
+grep -qF 'MediaSupport.sharedMediaDataStore' automation/desktop/mac/QuickBar.swift
+grep -qF 'MediaSupport.prepareMediaDoc(' automation/desktop/mac/QuickBar.swift
+! grep -qF 'loadHTMLString(' automation/desktop/mac/QuickBar.swift
+grep -qF 'cfg.mediaTypesRequiringUserActionForPlayback = []' automation/desktop/mac/HiveWebShell.swift
 grep -qF 'should_trade_key' cloud/server/api/mod.rs
 grep -qF 'preload="metadata"' product-design/app/src/components/right-panel/FullFileDiffViewer.svelte
 grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/app/src/components/inspector/TaskDetailView.svelte
@@ -71,18 +74,18 @@ import WebKit
 struct MediaAudioTests {
     @MainActor static func main() {
         _ = NSApplication.shared
-        // Systemic first-play audio readiness across TaskDashboard & ApprovalHTMLPreview (100% headless)
-        let normVid = TaskDashboard.normalizeMediaHTML(#"<video controls preload="metadata" src="/api/files/product-demo-v2.mp4"></video>"#)
+        // Systemic first-play audio readiness across MediaSupport, QuickBarWidgetView & ApprovalHTMLPreview (100% headless)
+        let normVid = MediaSupport.normalizeMediaHTML(#"<video controls preload="metadata" src="/api/files/product-demo-v2.mp4"></video>"#)
         precondition(normVid.contains(#"preload="auto""#) && normVid.contains("playsinline") && !normVid.contains("metadata"), "normalizeMediaHTML must upgrade preload=metadata and add playsinline: \(normVid)")
-        let normNone = TaskDashboard.normalizeMediaHTML(#"<audio controls preload='none' src="/api/files/1"></audio><video preload src="/api/files/2"></video><video-card preload="metadata"></video-card>"#)
+        let normNone = MediaSupport.normalizeMediaHTML(#"<audio controls preload='none' src="/api/files/1"></audio><video preload src="/api/files/2"></video><video-card preload="metadata"></video-card>"#)
         precondition(normNone.components(separatedBy: #"preload="auto""#).count == 3 && normNone.contains(#"<video-card preload="metadata">"#), "normalizeMediaHTML must upgrade <audio>/bare <video preload> and skip custom tags: \(normNone)")
-        let normDoc = String(decoding: TaskDashboard.prepareMediaDoc(Data(#"<video controls preload="metadata"><source src="/api/files/product-demo-v2.mp4" type="video/mp4"></video>"#.utf8), serverBase: "https://hive.example.com", token: "tok123", appMode: true), as: UTF8.self)
+        let normDoc = String(decoding: MediaSupport.prepareMediaDoc(Data(#"<video controls preload="metadata"><source src="/api/files/product-demo-v2.mp4" type="video/mp4"></video>"#.utf8), serverBase: "https://hive.example.com", token: "tok123", appMode: true), as: UTF8.self)
         precondition(normDoc.contains(#"preload="auto""#) && normDoc.contains("playsinline") && normDoc.contains("https://hive.example.com/api/files/"), "prepareMediaDoc must rewrite /api/files/ and normalize preload=auto: \(normDoc)")
         let normApp = ApprovalHTMLPreview.rewriteHTML(#"<video controls preload="metadata" src="/api/files/demo.mp4"></video>"#, base: "https://hive.example.com", token: "tok123")
         precondition(normApp.contains(#"preload="auto""#) && normApp.contains("playsinline") && normApp.contains("https://hive.example.com/api/files/"), "ApprovalHTMLPreview.rewriteHTML must normalize preload=auto and rewrite /api/files/: \(normApp)")
-        let _ = TaskDashboard.sharedMediaDataStore
-        precondition(!TaskDashboard.sharedMediaDataStore.isPersistent, "sharedMediaDataStore must be nonPersistent")
-        precondition(TaskDashboard.mediaScript.contains("preload") && TaskDashboard.mediaScript.contains("playsInline"), "mediaScript must enforce preload and playsInline")
+        let _ = MediaSupport.sharedMediaDataStore
+        precondition(!MediaSupport.sharedMediaDataStore.isPersistent, "sharedMediaDataStore must be nonPersistent")
+        precondition(MediaSupport.mediaScript.contains("preload") && MediaSupport.mediaScript.contains("playsInline"), "mediaScript must enforce preload and playsInline")
         // Silent-mic early detection (1.0s), single transparent HAL reopen retry, +1.4s failure alert, CoreAudio device notices & audio preservation
         precondition(VoiceEngine.deadMicWatchdogDecision(ticks: 4, retried: false, maxPeakDB: -160, wavPeak: 0) == .ok, "Must not trigger before 1.0s (ticks == 5)")
         precondition(VoiceEngine.deadMicWatchdogDecision(ticks: 5, retried: false, maxPeakDB: -160, wavPeak: 0) == .retry, "Dead-zero at 1.0s (ticks == 5) must trigger single auto-recovery retry")

@@ -1,6 +1,6 @@
 export type MainRoute = 'home' | 'project' | 'addons' | 'settings';
 export type ProjectTab = 'prompts' | 'not_started' | 'in_progress' | 'done';
-export type SettingsTab = 'general' | 'proposals' | 'rules';
+export type SettingsTab = 'general' | 'devices' | 'ai' | 'voice' | 'proposals' | 'rules' | 'knowledge' | 'advanced';
 export type RightPanelTabKind = 'empty' | 'files' | 'file' | 'terminal' | 'browser' | 'subagents' | 'inspector';
 export type AuthStatus = 'checking' | 'authenticated' | 'unauthenticated';
 

@@ -289,7 +289,7 @@ final class VoiceEngine: ObservableObject {
         if stopping || (target != nil && (phase == .starting || phase == .transcribing || phase == .installing)) { return }
         cancelAll(); sessionGeneration &+= 1; let gen = sessionGeneration
         target = destination; phase = .starting; installEscMonitors()
-        composerDraftKey = (destination == .composer) ? IdeStore.shared.activeDraftKey : nil
+        composerDraftKey = nil
         if destination == .dictate { if pill == nil { pill = VoicePillPanel() }; pill?.show(for: .starting) }
         work = Task { await start(generation: gen) }
     }
@@ -711,10 +711,9 @@ final class VoiceEngine: ObservableObject {
         activeWavURL = nil; lastTranscript = words
         if persistHistory { saveTranscript(words, target: destination) }
         let submitQB = autoSubmitQuickBar; autoSubmitQuickBar = false
-        let destDraftKey = composerDraftKey; composerDraftKey = nil
+        composerDraftKey = nil
         switch destination {
-        case .composer: IdeStore.shared.appendDictatedText(words, forKey: destDraftKey); resetToIdle()
-        case .idea: Self.append(words, to: &IdeStore.shared.idea); resetToIdle()
+        case .composer, .idea: resetToIdle()
         case .quickBar: Self.append(words, to: &QuickBar.shared.text); resetToIdle(); if submitQB { QuickBar.shared.send() }
         case .dictate: deliver(words)
         }
@@ -785,7 +784,9 @@ final class VoiceEngine: ObservableObject {
 
     func openSettings() {
         guard IdeStore.shared.node != nil else { phase = .notice("Connect Hive Server"); return }
-        if target == .quickBar { QuickBar.shared.hide() } else { cancel() }; IdeStore.shared.openApp("parakeet-voice")
+        if target == .quickBar { QuickBar.shared.hide() } else { cancel() }
+        (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow()
+        HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "settings"])
     }
 
     func openMicSettings() {

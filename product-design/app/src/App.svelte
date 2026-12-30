@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { hiveNative } from './lib/bridge.js';
+  import { hiveNative, type HiveNativeBridge, type NativeHostStatus } from './lib/bridge.js';
   import { hiveStore, isRowCloud, type createHiveStore } from './lib/stores/hive.svelte.js';
   import { rightPanelStore, supportsRightSidebar, type createRightPanelStore } from './lib/stores/rightPanel.svelte.js';
   import type { InlineQuotePayload } from './lib/types/composer.js';
@@ -21,30 +21,53 @@
   import HomeView from './components/views/HomeView.svelte';
   import ProjectView from './components/views/ProjectView.svelte';
 
-  let { store = hiveStore, rp = rightPanelStore, disablePolling = false }: { store?: ReturnType<typeof createHiveStore>; rp?: ReturnType<typeof createRightPanelStore>; disablePolling?: boolean } = $props();
+  let { store = hiveStore, rp = rightPanelStore, nativeBridge = hiveNative, disablePolling = false }: { store?: ReturnType<typeof createHiveStore>; rp?: ReturnType<typeof createRightPanelStore>; nativeBridge?: HiveNativeBridge; disablePolling?: boolean } = $props();
   let composerRef = $state<{ insertInlineQuote: (q: InlineQuotePayload) => void; insertPlainText?: (t: string) => void } | null>(null);
   let dockInnerEl = $state<HTMLDivElement | null>(null), lastQSeq = 0, searchOpen = $state(false);
-  let mobileDrawerOpen = $state(false), ttsSpeaking = $state(false), updateAvailable = $state(false), updateVersion = $state(''), updateInstalling = $state(false), folderPrompt = $state<{ taskId: number; title: string; path: string } | null>(null);
+  let mobileDrawerOpen = $state(false), ttsSpeaking = $state(false), updateAvailable = $state(false), updateVersion = $state(''), updateInstalling = $state(false), hostStatus = $state<NativeHostStatus | null>(null), folderPrompt = $state<{ taskId: number; title: string; path: string } | null>(null);
+  const applyHostStatus = (st: NativeHostStatus | null | undefined): void => { if (!st) return; hostStatus = st; updateAvailable = Boolean(st.updateAvailable); updateVersion = st.updateVersion ?? ''; };
+  const focusComposerEditor = (): void => { queueMicrotask(() => (dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'))?.focus()); };
   const insertPlainTextIntoComposer = (raw: string): void => { const text = raw.trim(); if (!text) return; if (composerRef?.insertPlainText) { composerRef.insertPlainText(text); return; } const ed = dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'); if (!ed) return; ed.appendChild(ed.ownerDocument.createTextNode(`${ed.textContent && !/\s$/.test(ed.textContent) ? ' ' : ''}${text}`)); ed.dispatchEvent(new Event('input', { bubbles: true })); };
   const flushLiveComposerDraft = (): void => { (dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'))?.dispatchEvent(new Event('input', { bubbles: true })); };
   const syncViewportVars = (): void => { const vv = window.visualViewport, h = Math.round(vv?.height || window.innerHeight || 0), t = Math.max(0, Math.round(vv?.offsetTop || 0)); if (h > 0) document.documentElement.style.setProperty('--vv-h', `${h}px`); document.documentElement.style.setProperty('--vv-top', `${t}px`); };
 
   $effect(() => { const pq = store.pendingQuote; if (pq && pq.seq !== lastQSeq && composerRef) { lastQSeq = pq.seq; composerRef.insertInlineQuote(pq.quote); } });
   onMount(() => {
+    document.documentElement.dataset.platform = nativeBridge.platform;
     syncViewportVars();
+    if (nativeBridge.platform === 'mac') void nativeBridge.host.status().then(applyHostStatus).catch(() => {});
     const onResize = () => syncViewportVars(), onOnline = () => { void store.flushOutbox(); }, onHash = () => store.applyUrlDeepLink();
     window.addEventListener('resize', onResize, { passive: true }); window.visualViewport?.addEventListener('resize', onResize, { passive: true }); window.visualViewport?.addEventListener('scroll', onResize, { passive: true }); window.addEventListener('online', onOnline); window.addEventListener('hashchange', onHash);
-    const offNav = hiveNative.on('nav:open', (ev) => { if (ev.taskId) store.openTask(ev.taskId); else if (ev.project) store.openProject(ev.project); else if (ev.route === 'home') store.route = 'home'; });
-    const offVoice = hiveNative.on('voice:transcript', (ev) => { if (ev.text) insertPlainTextIntoComposer(ev.text); });
-    const offFlush = hiveNative.on('app:flushDrafts', () => flushLiveComposerDraft());
-    const offTts = hiveNative.on('tts:state', (ev) => { ttsSpeaking = Boolean(ev.speaking); });
-    const offHost = hiveNative.on('host:status', (ev) => { updateAvailable = Boolean(ev.updateAvailable); updateVersion = ev.updateVersion ?? ''; });
+    const offNav = nativeBridge.on('nav:open', (ev) => {
+      if (ev.taskId) store.openTask(ev.taskId);
+      else if (ev.project) store.openProject(ev.project);
+      else if (ev.route === 'home') { store.route = 'home'; store.selectedTaskId = null; }
+      else if (ev.route === 'settings') store.openSettings('general');
+      else if (ev.route === 'addons') store.route = 'addons';
+      else if (ev.route === 'knowledge') store.openSettings('knowledge');
+      else if (ev.route === 'terminal') {
+        const slug = store.projectSlug || store.projects[0]?.slug || '';
+        if (slug) {
+          if (store.route !== 'project' || store.projectSlug !== slug) store.openProject(slug);
+          rp.openTerminal(slug);
+        }
+      } else if (ev.route === 'toggleRightPanel') {
+        if (supportsRightSidebar(store.route, store.projectSlug)) rp.toggleOpen(store.projectSlug);
+      }
+      if (ev.focusComposer) focusComposerEditor();
+    });
+    const offVoice = nativeBridge.on('voice:transcript', (ev) => { if (ev.text && (!ev.target || ev.target === 'composer')) insertPlainTextIntoComposer(ev.text); });
+    const offFlush = nativeBridge.on('app:flushDrafts', () => flushLiveComposerDraft());
+    const offTts = nativeBridge.on('tts:state', (ev) => { ttsSpeaking = Boolean(ev.speaking); });
+    const offHost = nativeBridge.on('host:status', (ev) => applyHostStatus(ev));
     let poll: ReturnType<typeof setInterval> | null = null, tick: ReturnType<typeof setInterval> | null = null;
     if (!disablePolling) { void store.bootAuth(); poll = setInterval(() => { if (document.visibilityState === 'visible' && store.authStatus === 'authenticated') void store.refreshState(); }, 4000); tick = setInterval(() => store.tickNow(), 1000); }
     return () => { if (poll) clearInterval(poll); if (tick) clearInterval(tick); window.removeEventListener('resize', onResize); window.visualViewport?.removeEventListener('resize', onResize); window.visualViewport?.removeEventListener('scroll', onResize); window.removeEventListener('online', onOnline); window.removeEventListener('hashchange', onHash); offNav(); offVoice(); offFlush(); offTts(); offHost(); };
   });
-  async function handleAssignFolder(taskId: number, title: string): Promise<void> { if (hiveNative.capabilities.folderPicker) { const p = await hiveNative.fs.pickFolder(`Assign folder for ${title}`); if (p) await store.assignFolderAction(taskId, p); return; } folderPrompt = { taskId, title, path: '' }; }
-  async function handleInstallUpdate(): Promise<void> { if (updateInstalling) return; updateInstalling = true; try { await hiveNative.update.install(); } finally { updateInstalling = false; } }
+  async function handleAssignFolder(taskId: number, title: string): Promise<void> { if (nativeBridge.capabilities.folderPicker) { const p = await nativeBridge.fs.pickFolder(`Assign folder for ${title}`); if (p) await store.assignFolderAction(taskId, p); return; } folderPrompt = { taskId, title, path: '' }; }
+  async function handleInstallUpdate(): Promise<void> { if (updateInstalling) return; updateInstalling = true; try { if (updateAvailable && !updateVersion) await nativeBridge.update.restartToApply(); else await nativeBridge.update.install(); } finally { updateInstalling = false; } }
+  const macTccMissing = $derived(hostStatus?.tccMissing ?? []);
+  const showMacHostBanner = $derived(nativeBridge.platform === 'mac' && Boolean(hostStatus) && (!hostStatus!.connected || macTccMissing.length > 0 || hostStatus!.mode === 'local'));
   const notStartedCount = $derived(store.projectTasks.filter((t) => isTaskNotStarted(t) || t.status === 'needs').length), inProgressCount = $derived(store.projectTasks.filter(isTaskInProgress).length), unreadDoneCount = $derived(store.projectTasks.filter((t) => isTaskDone(t) && isTaskUnread(t)).length);
   const activeRepTask = $derived(store.selectedTask ?? store.projectTasks.find((t) => t.status === 'working' || t.status === 'needs') ?? store.projectTasks[0] ?? null), activeIsCloud = $derived(isRowCloud(store.activeProject, store.projectTasks, store.vmConnected));
 
@@ -59,15 +82,45 @@
     return false;
   };
 </script>
-<svelte:window onkeydown={(e) => { if (e.key === 'Escape') { if (ttsSpeaking) { e.preventDefault(); void hiveNative.tts.stop(); ttsSpeaking = false; return; } if (folderPrompt) { folderPrompt = null; return; } if (mobileDrawerOpen) { mobileDrawerOpen = false; return; } } if (store.authStatus !== 'authenticated' || e.isComposing) return; if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if (canShowRight && !searchOpen && !folderPrompt && !store.lightbox && isToggleRightPanelKey(e)) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape') { if (ttsSpeaking) { e.preventDefault(); void nativeBridge.tts.stop(); ttsSpeaking = false; return; } if (folderPrompt) { folderPrompt = null; return; } if (mobileDrawerOpen) { mobileDrawerOpen = false; return; } } if (store.authStatus !== 'authenticated' || e.isComposing) return; if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if (canShowRight && !searchOpen && !folderPrompt && !store.lightbox && isToggleRightPanelKey(e)) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
 {#if store.authStatus !== 'authenticated'}
   <AuthGate checking={store.authStatus === 'checking'} error={store.authError} onlogin={(k) => store.login(k)} onretry={() => store.bootAuth()} />
 {:else}
 <div class={['app-shell', mobileDrawerOpen && 'drawer-open']}>
   {#if mobileDrawerOpen}<button type="button" class="mob-scrim" aria-label="Close navigation" onclick={() => { mobileDrawerOpen = false; }}></button>{/if}
-  <Sidebar route={store.route} projectSlug={store.projectSlug} selectedTaskId={store.selectedTaskId} projects={store.projects} sessions={store.standaloneSessions} tasks={store.visibleTasks} projectWaitingBySlug={store.projectWaitingBySlug} homeWaitingCount={store.homeWaitingCount} vmConnected={store.vmConnected} devMode={store.devMode} {ttsSpeaking} {updateAvailable} {updateVersion} {updateInstalling} onhome={() => { store.route = 'home'; }} onproject={(s) => store.openProject(s)} onsession={(tid) => store.openTask(tid)} onaddons={() => { store.route = 'addons'; }} onsettings={() => store.openSettings('general')} onsearch={() => { searchOpen = true; }} onstoptts={() => { void hiveNative.tts.stop(); ttsSpeaking = false; }} oninstallupdate={() => void handleInstallUpdate()} onmarkallread={(sl) => void store.markAllReadAction(sl)} onpark={(tid) => void store.parkTaskAction(tid)} onresume={(tid) => void store.resumeTaskAction(tid)} onassignfolder={(tid, t) => void handleAssignFolder(tid, t)} ontransfer={(tid, tgt) => void store.transferSessionAction(tid, tgt)} oncopypath={(p) => void hiveNative.clipboard.writeText(p)} onarchiveproject={(sl) => void store.archiveProjectAction(sl)} onretiresession={(tid) => void store.retireSessionAction(tid)} onclosemobile={() => { mobileDrawerOpen = false; }} />
+  <Sidebar route={store.route} projectSlug={store.projectSlug} selectedTaskId={store.selectedTaskId} projects={store.projects} sessions={store.standaloneSessions} tasks={store.visibleTasks} projectWaitingBySlug={store.projectWaitingBySlug} homeWaitingCount={store.homeWaitingCount} vmConnected={store.vmConnected} devMode={store.devMode} {ttsSpeaking} {updateAvailable} {updateVersion} {updateInstalling} onhome={() => { store.route = 'home'; }} onproject={(s) => store.openProject(s)} onsession={(tid) => store.openTask(tid)} onaddons={() => { store.route = 'addons'; }} onsettings={() => store.openSettings('general')} onsearch={() => { searchOpen = true; }} onstoptts={() => { void nativeBridge.tts.stop(); ttsSpeaking = false; }} oninstallupdate={() => void handleInstallUpdate()} onmarkallread={(sl) => void store.markAllReadAction(sl)} onpark={(tid) => void store.parkTaskAction(tid)} onresume={(tid) => void store.resumeTaskAction(tid)} onassignfolder={(tid, t) => void handleAssignFolder(tid, t)} ontransfer={(tid, tgt) => void store.transferSessionAction(tid, tgt)} oncopypath={(p) => void nativeBridge.clipboard.writeText(p)} onarchiveproject={(sl) => void store.archiveProjectAction(sl)} onretiresession={(tid) => void store.retireSessionAction(tid)} onclosemobile={() => { mobileDrawerOpen = false; }} />
   <div class="main-col">
     <TopBar route={store.route} projectSlug={store.projectSlug} projectTab={store.projectTab} {rightOpen} {notStartedCount} {inProgressCount} {unreadDoneCount} isCloud={activeIsCloud} canTransfer={Boolean(activeRepTask)} taskStepper={store.selectedTask ? store.taskStepper : null} onselecttab={(t) => { store.projectTab = t; }} ontoggleright={() => { if (canShowRight) rp.toggleOpen(store.projectSlug); }} onmarkallread={() => void store.markAllReadAction(store.projectSlug)} ontransfer={(tgt) => { if (activeRepTask) void store.transferSessionAction(activeRepTask.id, tgt); }} onsteptask={(d) => { store.stepTask(d); }} onopenmobile={() => { mobileDrawerOpen = !mobileDrawerOpen; }} />
+    {#if showMacHostBanner && hostStatus}
+      <div class="host-banner" role="status" data-mac-host-banner="1">
+        {#if !hostStatus.connected}
+          <div class="host-banner-row" data-host-banner-kind="offline">
+            <span class="host-banner-msg">{hostStatus.notice || 'Unable to reach Hive server'}</span>
+            <div class="host-banner-acts">
+              <button type="button" class="btn" data-host-action="retry" onclick={() => void nativeBridge.host.retryConnection()}>Retry connection</button>
+              <button type="button" class="btn" data-host-action="run-local" onclick={() => void nativeBridge.host.runLocally()}>Run locally</button>
+              <button type="button" class="btn ghost" data-host-action="restart" onclick={() => void nativeBridge.host.restartApp()}>Restart Hive</button>
+            </div>
+          </div>
+        {:else if hostStatus.mode === 'local'}
+          <div class="host-banner-row" data-host-banner-kind="local">
+            <span class="host-banner-msg">{hostStatus.notice || 'Running locally on this Mac'}</span>
+            <div class="host-banner-acts">
+              <button type="button" class="btn" data-host-action="reconnect-vm" onclick={() => void nativeBridge.host.reconnectToCloudVm()}>Reconnect to Cloud VM</button>
+            </div>
+          </div>
+        {/if}
+        {#if macTccMissing.length > 0}
+          <div class="host-banner-row" data-host-banner-kind="tcc">
+            <span class="host-banner-msg">Permissions needed: {macTccMissing.join(', ')}</span>
+            <div class="host-banner-acts">
+              <button type="button" class="btn" data-host-action="open-privacy" onclick={() => void nativeBridge.host.openPrivacySettings()}>Open Privacy Settings</button>
+              <button type="button" class="btn ghost" data-host-action="dismiss-tcc" onclick={() => void nativeBridge.host.dismissTcc()}>Dismiss</button>
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
     <main class="workspace-scroll">
       {#if (store.route === 'home' || store.route === 'project') && store.approvals.length > 0}<div class="col-wrap"><ApprovalsBanner approvals={store.approvals} tasks={store.visibleTasks} projects={store.projects} onopentask={(id) => store.openTask(id)} onrespond={(id, dec, cmt) => store.respondApprovalAction(id, dec, cmt)} /></div>{/if}
       {#if store.route === 'home'}
@@ -85,7 +138,7 @@
     {#if store.route === 'home' || store.route === 'project'}
       <div class="dock-wrap"><div class="dock-inner" bind:this={dockInnerEl}>
         {#if store.outboxEntries.length > 0}<div class="outbox-bar" data-outbox-bar="1" role="status">{#each store.outboxEntries as e (e.id)}<div class="outbox-item" data-outbox-entry={e.id}><div class="outbox-info"><span class="outbox-status">Queued offline</span><span class="trunc">{e.text}</span></div><div class="outbox-acts"><button type="button" class="btn" data-outbox-retry={e.id} onclick={() => void store.flushOutbox()}>Retry</button><button type="button" class="btn ghost" data-outbox-discard={e.id} onclick={() => store.discardOutboxEntry(e.id)}>Discard</button></div></div>{/each}</div>{/if}
-        <BottomDockComposer bind:this={composerRef} target={store.composerTarget} devMode={store.devMode} canQueue={store.canQueueComposer} onsubmit={(p) => void store.handleComposerSubmit(p)} onqueue={(p) => void store.handleComposerSubmit(p, { queue: true })} ondictate={() => void hiveNative.voice.toggle('composer')} />
+        <BottomDockComposer bind:this={composerRef} target={store.composerTarget} devMode={store.devMode} canQueue={store.canQueueComposer} onsubmit={(p) => void store.handleComposerSubmit(p)} onqueue={(p) => void store.handleComposerSubmit(p, { queue: true })} ondictate={() => void nativeBridge.voice.toggle('composer')} />
       </div></div>
     {/if}
   </div>

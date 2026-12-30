@@ -1,5 +1,11 @@
 .app-shell{display:flex;height:100%;width:100%;background:var(--bg);color:var(--text);overflow:hidden}
 .sidebar{width:220px;flex:none;height:100%;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:12px 10px;gap:6px}
+:root[data-platform='mac'] .sidebar{padding-top:38px}
+.host-banner{flex:none;border-bottom:1px solid var(--line);background:var(--side);padding:0 20px}
+.host-banner-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 0}
+.host-banner-row+.host-banner-row{border-top:1px solid var(--line)}
+.host-banner-msg{font-size:var(--t-meta);color:var(--muted)}
+.host-banner-acts{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
 .sb-brand{display:flex;align-items:center;justify-content:space-between;padding:2px 8px 6px;font-size:var(--t-sub);font-weight:600} .sb-sec{padding:8px 8px 2px;font-size:11px;font-weight:500;color:var(--faint)}
 .sb-list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:2px} .sb-foot{padding-top:8px;border-top:1px solid var(--line)}
 .nav-row,.flat-row,.step-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left}

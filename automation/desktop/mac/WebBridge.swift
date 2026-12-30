@@ -65,6 +65,7 @@ final class HiveWebBridge: NSObject, WKScriptMessageHandler {
         Publishers.MergeMany([
             s.$serverOnline.map { _ in () }.eraseToAnyPublisher(), s.$serverAddress.map { _ in () }.eraseToAnyPublisher(),
             s.$macUpdateAvailable.map { _ in () }.eraseToAnyPublisher(), s.$macUpdateNeedsRestart.map { _ in () }.eraseToAnyPublisher(),
+            s.$macUpdateInstalling.map { _ in () }.eraseToAnyPublisher(), s.$macUpdateStaged.map { _ in () }.eraseToAnyPublisher(),
             s.$macUpdateDetail.map { _ in () }.eraseToAnyPublisher(), s.$tccMissing.map { _ in () }.eraseToAnyPublisher(),
             s.$tccStale.map { _ in () }.eraseToAnyPublisher(), s.$tccDismissed.map { _ in () }.eraseToAnyPublisher(), s.$statusNote.map { _ in () }.eraseToAnyPublisher(),
         ]).debounce(for: .milliseconds(50), scheduler: DispatchQueue.main)
@@ -85,10 +86,12 @@ final class HiveWebBridge: NSObject, WKScriptMessageHandler {
     func hostStatusPayload() -> [String: Any] {
         let s = IdeStore.shared, connected = s.serverOnline && s.node != nil; var tcc: [String] = []
         if s.tccNotice { if !s.tccAx { tcc.append("Accessibility") }; if !s.tccScreen { tcc.append("Screen Recording") }; if tcc.isEmpty && s.tccStale { tcc = ["Accessibility", "Screen Recording"] } }
+        let updateVer = (s.macUpdateAvailable || s.macUpdateInstalling) ? "Update" : ""
+        let notice = s.statusNote.isEmpty && IdeStore.isUpdateFailureDetail(s.macUpdateDetail) ? s.macUpdateDetail : s.statusNote
         return [
             "connected": connected, "mode": !connected ? "offline" : (s.isRemoteNode ? "cloud" : "local"), "baseUrl": s.node?.base ?? s.serverAddress,
             "appVersion": (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0", "gitSha": (Bundle.main.object(forInfoDictionaryKey: "HiveGitSha") as? String) ?? "",
-            "updateAvailable": s.macUpdateAvailable || s.macUpdateNeedsRestart, "updateVersion": s.macUpdateDetail, "tccMissing": tcc, "notice": s.statusNote,
+            "updateAvailable": s.macUpdateAvailable || s.macUpdateInstalling || s.macUpdateNeedsRestart, "updateVersion": updateVer, "tccMissing": tcc, "notice": notice,
         ]
     }
     func ttsStatusPayload() -> [String: Any] {

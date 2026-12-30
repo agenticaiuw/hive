@@ -5,7 +5,9 @@ import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
+
 // MARK: - Floating Quick Bar (`fn+Shift` voice-first toggle; `fn` tap dictates anywhere)
+
 extension IdeStore {
     func startQuickBarSession(_ prompt: String, frontApp: String) async -> (id: Int, title: String, error: String?) {
         let eff = effort == "default" ? "" : effort
@@ -16,6 +18,66 @@ extension IdeStore {
             return (0, "", statusNote.isEmpty ? "Can’t reach Hive." : statusNote)
         }
         return (id, (r["title"] as? String ?? "").isEmpty ? prompt : (r["title"] as? String ?? prompt), nil)
+    }
+}
+
+enum QuickBarAttachments {
+    static func directory() throws -> URL {
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Hive/Attachments", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    static func copy(_ source: URL) throws -> URL {
+        let scoped = source.startAccessingSecurityScopedResource(); defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let resolved = source.standardizedFileURL
+        let folder = try directory().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent(resolved.lastPathComponent.isEmpty ? source.lastPathComponent : resolved.lastPathComponent)
+        try FileManager.default.copyItem(at: resolved, to: target)
+        return target
+    }
+    static func save(_ data: Data, extension ext: String) throws -> URL {
+        let url = try directory().appendingPathComponent("Screenshot-\(UUID().uuidString).\(ext)")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+    static func attachFromItemProviders(_ providers: [NSItemProvider], attach: @escaping (URL) -> Void, failed: @escaping () -> Void) -> Bool {
+        var handled = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                handled = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let resolved: URL? = {
+                        if let u = item as? URL { return u }
+                        if let u = item as? NSURL { return u as URL }
+                        if let d = item as? Data { return URL(dataRepresentation: d, relativeTo: nil) ?? String(data: d, encoding: .utf8).flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) } }
+                        if let s = item as? String { return URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                        return nil
+                    }()
+                    if let url = resolved, url.isFileURL {
+                        var isDir: ObjCBool = false
+                        if url.hasDirectoryPath || (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue) {
+                            DispatchQueue.main.async { attach(url.standardizedFileURL) }; return
+                        }
+                        if let saved = try? copy(url) { DispatchQueue.main.async { attach(saved) }; return }
+                    }
+                    DispatchQueue.main.async { failed() }
+                }
+            } else if let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: { $0.conforms(to: .image) }) {
+                handled = true
+                provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+                    if let data, !data.isEmpty, let saved = try? save(data, extension: type.preferredFilenameExtension ?? "png") {
+                        DispatchQueue.main.async { attach(saved) }; return
+                    }
+                    provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
+                        if let url, let saved = try? copy(url) { DispatchQueue.main.async { attach(saved) } }
+                        else { DispatchQueue.main.async { failed() } }
+                    }
+                }
+            }
+        }
+        return handled
     }
 }
 
@@ -37,15 +99,8 @@ private final class QuickBarEventTapRunner: @unchecked Sendable {
     private var fnDown: TimeInterval = 0
     private var fnKeyHeld = false
     private var fnShiftChord = false
-    /// Zero-IPC in-memory check for hot local key monitors; avoids a Mach call to WindowServer on every keystroke.
-    var isAttached: Bool {
-        lock.lock(); let ok = _attached; lock.unlock()
-        return ok
-    }
-    var isEnabled: Bool {
-        lock.lock(); let t = _tap; lock.unlock()
-        return t.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
-    }
+    var isAttached: Bool { lock.lock(); let ok = _attached; lock.unlock(); return ok }
+    var isEnabled: Bool { lock.lock(); let t = _tap; lock.unlock(); return t.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
     func start(onFnTap: @escaping @Sendable () -> Void, onFnShift: @escaping @Sendable () -> Void, onEscape: @escaping @Sendable (TimeInterval) -> Bool) -> Bool {
         let sem = DispatchSemaphore(value: 0)
         final class Flag: @unchecked Sendable { var ok = false }
@@ -111,6 +166,193 @@ private final class QuickBarEventTapRunner: @unchecked Sendable {
     }
 }
 
+final class QuickBarTextView: NSTextView {
+    var submit: (String) -> Bool = { _ in false }
+    var attach: (URL) -> Void = { _ in }
+    var onEscape: (() -> Void)?
+    var onUserEdit: (() -> Void)?
+    var onMarkedChange: ((Bool) -> Void)?
+    private(set) lazy var editorUndoManager = UndoManager()
+    private var activeUndoManager: UndoManager { undoManager ?? editorUndoManager }
+
+    func handleUndoRedoKey(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let ch = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if mods == .command && ch == "z" {
+            if activeUndoManager.canUndo { activeUndoManager.undo(); didChangeText() }
+            return true
+        }
+        if (mods == [.command, .shift] && ch == "z") || (mods == .command && ch == "y") {
+            if activeUndoManager.canRedo { activeUndoManager.redo(); didChangeText() }
+            return true
+        }
+        return false
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleUndoRedoKey(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if handleUndoRedoKey(event) { return }
+        if VoiceEngine.isCancelKey(keyCode: event.keyCode, flags: event.modifierFlags) { onEscape?(); return }
+        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        if isReturn && !hasMarkedText() && event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty {
+            let live = string
+            if submit(live) { clearLiveText() }
+            return
+        }
+        onUserEdit?()
+        super.keyDown(with: event)
+        onMarkedChange?(hasMarkedText() || !string.isEmpty)
+    }
+
+    static func shouldAttachImage(from board: NSPasteboard) -> Bool {
+        let hasPng = (board.data(forType: .png)?.isEmpty == false)
+        let hasTiff = (board.data(forType: .tiff)?.isEmpty == false)
+        guard hasPng || hasTiff else { return false }
+        if hasPng { return true }
+        return board.data(forType: .rtf) == nil && board.string(forType: .string)?.isEmpty != false
+    }
+
+    override func paste(_ sender: Any?) {
+        let board = NSPasteboard.general
+        if Self.shouldAttachImage(from: board) {
+            if let png = board.data(forType: .png), !png.isEmpty, let saved = try? QuickBarAttachments.save(png, extension: "png") { attach(saved); return }
+            if let tiff = board.data(forType: .tiff), !tiff.isEmpty, let img = NSImage(data: tiff), let rep = img.tiffRepresentation, let png = NSBitmapImageRep(data: rep)?.representation(using: .png, properties: [:]), let saved = try? QuickBarAttachments.save(png, extension: "png") { attach(saved); return }
+        }
+        pasteAsPlainText(sender)
+    }
+
+    func clearLiveText() {
+        string = ""
+        didChangeText()
+        onMarkedChange?(false)
+    }
+}
+
+private struct QuickBarInputEditor: NSViewRepresentable {
+    @Binding var text: String
+    var onEscape: () -> Void
+    var onUserEdit: () -> Void
+    var onBind: (QuickBarTextView) -> Void
+    var onMarkedChange: (Bool) -> Void
+    var submit: (String) -> Bool
+    var attach: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false; scroll.hasVerticalScroller = false; scroll.borderType = .noBorder
+        let tv = QuickBarTextView()
+        tv.drawsBackground = false; tv.isRichText = false; tv.allowsUndo = true
+        tv.isAutomaticQuoteSubstitutionEnabled = false; tv.isAutomaticDashSubstitutionEnabled = false
+        tv.font = NSFont.systemFont(ofSize: 15.5); tv.textColor = NSColor(Ink.text); tv.insertionPointColor = NSColor(Ink.honey)
+        tv.textContainerInset = NSSize(width: 0, height: 3)
+        tv.isVerticallyResizable = true; tv.isHorizontallyResizable = false
+        tv.textContainer?.widthTracksTextView = true
+        tv.delegate = context.coordinator
+        tv.submit = submit; tv.attach = attach; tv.onEscape = onEscape; tv.onUserEdit = onUserEdit; tv.onMarkedChange = onMarkedChange
+        tv.string = text
+        scroll.documentView = tv
+        onBind(tv)
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = scroll.documentView as? QuickBarTextView else { return }
+        tv.submit = submit; tv.attach = attach; tv.onEscape = onEscape; tv.onUserEdit = onUserEdit; tv.onMarkedChange = onMarkedChange
+        if !tv.hasMarkedText(), tv.string != text {
+            tv.string = text
+            onMarkedChange(!text.isEmpty)
+        }
+    }
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: QuickBarInputEditor
+        init(parent: QuickBarInputEditor) { self.parent = parent }
+        func undoManager(for view: NSTextView) -> UndoManager? { (view as? QuickBarTextView)?.editorUndoManager }
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? QuickBarTextView else { return }
+            if parent.text != tv.string { parent.text = tv.string }
+            parent.onMarkedChange(tv.hasMarkedText() || !tv.string.isEmpty)
+        }
+    }
+}
+
+private struct QuickBarWidgetView: NSViewRepresentable {
+    let id: Int; let version: Int64; @Binding var loading: Bool; var onEmpty: (() -> Void)? = nil
+    func makeCoordinator() -> Coordinator { Coordinator(loading: $loading) }
+    func makeNSView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = MediaSupport.sharedMediaDataStore
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        if #available(macOS 12.3, *) { cfg.preferences.isElementFullscreenEnabled = true }
+        cfg.setURLSchemeHandler(context.coordinator, forURLScheme: "hive-view")
+        cfg.userContentController.add(context.coordinator, name: "hive")
+        cfg.userContentController.addUserScript(WKUserScript(source: MediaSupport.mediaScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .page))
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator; wv.setValue(false, forKey: "drawsBackground")
+        if #available(macOS 12, *) { wv.underPageBackgroundColor = NSColor(Ink.bg) }
+        return wv
+    }
+    func updateNSView(_ view: WKWebView, context: Context) {
+        context.coordinator.onEmpty = onEmpty
+        context.coordinator.show(id, version, in: view)
+    }
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.cancel(); view.stopLoading(); view.navigationDelegate = nil
+        view.configuration.userContentController.removeAllUserScripts()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "hive")
+    }
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKURLSchemeHandler {
+        private var shown = "", pendingDoc = Data(), docSeq = 0, taskId = 0, fetchTask: Task<Void, Never>?
+        private let loading: Binding<Bool>
+        var onEmpty: (() -> Void)?
+        init(loading: Binding<Bool>) { self.loading = loading }
+        func cancel() { shown = ""; fetchTask?.cancel(); fetchTask = nil }
+        func show(_ id: Int, _ version: Int64, in view: WKWebView) {
+            let key = "\(id).\(version)"; guard key != shown else { return }; shown = key; taskId = id
+            fetchTask?.cancel(); loading.wrappedValue = true
+            fetchTask = Task { [weak self, weak view] in
+                guard let data = await IdeStore.shared.apiData("GET", "/api/tasks/\(id)/view?composer=1"), !Task.isCancelled, let self, let view, self.shown == key else {
+                    await MainActor.run { [weak self] in self?.loading.wrappedValue = false; self?.onEmpty?() }; return
+                }
+                guard !data.isEmpty else { self.loading.wrappedValue = false; self.onEmpty?(); return }
+                self.docSeq += 1
+                let node = IdeStore.shared.node
+                self.pendingDoc = MediaSupport.prepareMediaDoc(data, serverBase: node?.base ?? "", token: node?.token ?? "", appMode: false)
+                if let url = URL(string: "hive-view://task/__doc/\(self.docSeq)") { view.load(URLRequest(url: url)) }
+            }
+        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loading.wrappedValue = false }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { loading.wrappedValue = false }
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "hive", let m = message.body as? [String: Any], taskId > 0 else { return }
+            let type = (m["type"] as? String) ?? "action", body = (m["body"] as? [String: Any]) ?? m
+            Task { _ = await IdeStore.shared.api("POST", "/api/tasks/\(self.taskId)/\(type == "state" ? "state" : "action")", body: body) }
+        }
+        func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+            guard let url = task.request.url else { task.didFailWithError(URLError(.badURL)); return }
+            if url.path.hasPrefix("/__doc/") {
+                let d = pendingDoc
+                if let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/html; charset=utf-8", "Content-Length": "\(d.count)"]) {
+                    task.didReceive(resp); task.didReceive(d); task.didFinish()
+                }
+                return
+            }
+            if url.path == "/inter.woff2", let u = Bundle.main.url(forResource: "inter", withExtension: "woff2"), let d = try? Data(contentsOf: u),
+               let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "font/woff2", "Content-Length": "\(d.count)"]) {
+                task.didReceive(resp); task.didReceive(d); task.didFinish(); return
+            }
+            if let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"]) {
+                task.didReceive(resp); task.didFinish()
+            }
+        }
+        func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+    }
+}
+
 @MainActor
 final class QuickBar: ObservableObject {
     static let shared = QuickBar()
@@ -129,17 +371,24 @@ final class QuickBar: ObservableObject {
     @Published var pendingAttachments: [PendingAttachmentItem] = []
     @Published var capturing = false
     private var attachSeq = 0
-    var hasInlineAttachment: Bool {
-        text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart)
-    }
+
+    var hasInlineAttachment: Bool { !pendingAttachments.isEmpty }
     func queueInlineAttachment(_ url: URL) {
         attachSeq += 1
         pendingAttachments.append(PendingAttachmentItem(id: attachSeq, url: url))
+        resize()
     }
+    func removeAttachment(_ id: Int) {
+        pendingAttachments.removeAll { $0.id == id }
+        resize()
+    }
+
+    static func inlineMarkdown(_ raw: String) -> AttributedString {
+        (try? AttributedString(markdown: raw, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(raw)
+    }
+
     var hasWidget: Bool { Self.shouldShowWidget(sessionId: sessionId, viewRev: viewRev, hasCustomView: hasCustomView) }
-    static func shouldShowWidget(sessionId: Int, viewRev: Int64, hasCustomView: Bool) -> Bool {
-        sessionId > 0 && viewRev > 0 && hasCustomView
-    }
+    static func shouldShowWidget(sessionId: Int, viewRev: Int64, hasCustomView: Bool) -> Bool { sessionId > 0 && viewRev > 0 && hasCustomView }
     func handleEmptyWidget() {
         guard hasCustomView else { return }
         hasCustomView = false; viewRev = 0
@@ -179,7 +428,7 @@ final class QuickBar: ObservableObject {
     }
     func clearReply() { resetPreviousReply(); resize(animated: true) }
 
-    weak var textField: ChatTextView?
+    weak var textField: QuickBarTextView?
     private var panel: EscapePanel?, host: NSHostingView<QuickBarView>?, fnDown: Date?, fnKeyHeld = false, fnShiftChord = false, pollTask: Task<Void, Never>?
     var isPanelVisible: Bool { panel?.isVisible == true }
     var panelWindow: NSWindow? { panel }
@@ -222,13 +471,9 @@ final class QuickBar: ObservableObject {
             onEscape: { ts in
                 final class SwallowBox: @unchecked Sendable { var value = false }
                 let box = SwallowBox(), sem = DispatchSemaphore(value: 0)
-                DispatchQueue.main.async {
-                    box.value = QuickBar.shared.handleEscapeOnly(local: false, timestamp: ts)
-                    sem.signal()
-                }
+                DispatchQueue.main.async { box.value = QuickBar.shared.handleEscapeOnly(local: false, timestamp: ts); sem.signal() }
                 if sem.wait(timeout: .now() + 0.08) == .timedOut, VoiceEngine.isImmediateEscapeCancelActive {
-                    VoiceEngine.abortInFlightFromEventTap()
-                    return true
+                    VoiceEngine.abortInFlightFromEventTap(); return true
                 }
                 return box.value
             }
@@ -250,7 +495,6 @@ final class QuickBar: ObservableObject {
     }
 
     func handleEscapeOnly(local: Bool, timestamp: TimeInterval?) -> Bool {
-        // Priority: always dismiss topmost floating overlay/popover/modal/QuickBar BEFORE cancelling active voice underneath.
         if OverlayEscapeStack.shared.dismissTopmostOverlay(
             quickBarVisible: panel?.isVisible == true, quickBarWindow: panel,
             dismissQuickBar: { self.hide() }, voiceTarget: VoiceEngine.shared.target,
@@ -270,7 +514,6 @@ final class QuickBar: ObservableObject {
             else if fnShiftChord { fnShiftChord = false; toggle() }
             else if fn && flags.contains(.function) { fnDown = Date() }
             else {
-                // Bare fn tap always toggles/stops dictation and NEVER hides QuickBar.
                 if fn, let start = fnDown, Date().timeIntervalSince(start) < 1.2 { VoiceEngine.shared.toggle(.dictate); fnDown = nil; return true }
                 fnDown = nil
             }
@@ -335,22 +578,15 @@ final class QuickBar: ObservableObject {
         installOutsideClickDismiss()
         if let f = textField { p.makeFirstResponder(f) }
         DispatchQueue.main.async { [weak self] in if let self, let f = self.textField { self.panel?.makeFirstResponder(f) } }
-        if q.isEmpty {
-            if !VoiceEngine.shared.isActive { VoiceEngine.shared.toggle(.quickBar) }
-        } else {
-            text = q
-            send()
-        }
+        if q.isEmpty { if !VoiceEngine.shared.isActive { VoiceEngine.shared.toggle(.quickBar) } }
+        else { text = q; send() }
     }
 
     private func installOutsideClickDismiss() {
         removeOutsideClickDismiss()
         outsideLocalMon = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] ev in
             guard let self, let p = self.panel, p.isVisible else { return ev }
-            if ev.window !== p && !(VoiceEngine.shared.target == .quickBar && VoiceEngine.shared.isActive) {
-                self.hide()
-                return nil
-            }
+            if ev.window !== p && !(VoiceEngine.shared.target == .quickBar && VoiceEngine.shared.isActive) { self.hide(); return nil }
             return ev
         }
         outsideGlobalMon = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -378,9 +614,9 @@ final class QuickBar: ObservableObject {
         removeOutsideClickDismiss()
         if VoiceEngine.shared.target == .quickBar { VoiceEngine.shared.cancel() }
         panel?.orderOut(nil)
-        // Preserve an active answer/widget briefly across accidental outside-click; stale ones (>2 min) clear on next open.
         if !sending && (!reply.isEmpty || hasWidget) && unseenFinishedAt == nil { unseenFinishedAt = Date() }
     }
+
     func captureScreen() {
         guard !capturing else { return }
         if !CGPreflightScreenCaptureAccess() {
@@ -400,25 +636,32 @@ final class QuickBar: ObservableObject {
             config.width = Int(ceil(display.frame.width * scale)); config.height = Int(ceil(display.frame.height * scale)); config.showsCursor = false
             guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
                   let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]),
-                  let saved = try? ChatAttachments.save(png, extension: "png") else { reply = "Couldn’t capture screen."; return }
+                  let saved = try? QuickBarAttachments.save(png, extension: "png") else { reply = "Couldn’t capture screen."; return }
             queueInlineAttachment(saved)
         }
     }
 
     @discardableResult
     func send(_ overrideText: String? = nil) -> Bool {
-        let raw = overrideText ?? textField?.encodedText ?? text
-        let parsed = Composer.extractInlineAttachments(raw)
-        let q = parsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!q.isEmpty || !parsed.files.isEmpty || parsed.folder != nil), !sending else { return false }
-        let label = q.isEmpty ? (parsed.files.first?.lastPathComponent ?? "Screenshot") : q
+        let raw = overrideText ?? textField?.string ?? text
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let batch = pendingAttachments
+        var files: [URL] = [], folder: String? = nil
+        for item in batch {
+            var isDir: ObjCBool = false
+            if item.url.hasDirectoryPath || (FileManager.default.fileExists(atPath: item.url.path, isDirectory: &isDir) && isDir.boolValue) {
+                folder = item.url.path
+            } else { files.append(item.url) }
+        }
+        guard (!q.isEmpty || !files.isEmpty || folder != nil), !sending else { return false }
+        let label = q.isEmpty ? (files.first?.lastPathComponent ?? "Screenshot") : q
         pollTask?.cancel(); pollTask = nil
-        text = ""; if overrideText == nil { textField?.clearLiveText() }
+        text = ""; pendingAttachments.removeAll(); if overrideText == nil { textField?.clearLiveText() }
         prompt = label; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; viewRev = 0; hasCustomView = false; sharing = false; shareNote = ""; sending = true; resize()
         pollTask = Task {
             var seed = q.isEmpty ? "Look at this attachment." : q
-            if let dir = parsed.folder, !dir.isEmpty { seed += "\n\nFolder: \(dir)" }
-            let resolved = await IdeStore.resolveAttachmentsForSend(draft: seed, files: parsed.files) { att, data in
+            if let dir = folder, !dir.isEmpty { seed += "\n\nFolder: \(dir)" }
+            let resolved = await IdeStore.resolveAttachmentsForSend(draft: seed, files: files) { att, data in
                 let safeName = att.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "attachment.png"
                 let uploaded = await IdeStore.shared.api("POST", "/api/files?node=quickbar&name=\(safeName)", body: ["data": data.base64EncodedString()], timeout: 120) as? [String: Any]
                 return uploaded?["path"] as? String
@@ -427,14 +670,11 @@ final class QuickBar: ObservableObject {
             switch resolved {
             case .resolved(let parts): body = parts.joined(separator: "\n\n")
             case .failed(_, let msg):
-                reply = msg
-                if text.isEmpty { text = raw }; sending = false; resize(); return
+                reply = msg; if text.isEmpty { text = raw }; pendingAttachments = batch; sending = false; resize(); return
             }
             let started = await IdeStore.shared.startQuickBarSession(body, frontApp: frontApp)
             guard started.id > 0 else {
-                reply = started.error ?? "Can’t reach Hive."
-                if text.isEmpty { text = raw }
-                sending = false; resize(); return
+                reply = started.error ?? "Can’t reach Hive."; if text.isEmpty { text = raw }; pendingAttachments = batch; sending = false; resize(); return
             }
             sessionId = started.id; tasks = [QuickTask(id: started.id, title: started.title, status: "working")]; resize()
             await pollSession(started.id)
@@ -503,7 +743,11 @@ final class QuickBar: ObservableObject {
         }
     }
 
-    func openTask(_ id: Int) { hide(); IdeStore.shared.open(task: id); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() }
+    func openTask(_ id: Int) {
+        hide()
+        HiveWebBridge.shared.pushEvent("nav:open", payload: ["taskId": id])
+        (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow()
+    }
 }
 
 private final class EscapePanel: QuickBarPanel {
@@ -511,7 +755,7 @@ private final class EscapePanel: QuickBarPanel {
     private var dragDown: NSPoint?, dragOrigin: NSPoint?, dragging = false
     override func cancelOperation(_ sender: Any?) { onEscape?() }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if let tv = firstResponder as? ChatTextView, tv.handleUndoRedoKey(event) { return true }
+        if let tv = firstResponder as? QuickBarTextView, tv.handleUndoRedoKey(event) { return true }
         return super.performKeyEquivalent(with: event)
     }
     override func keyDown(with event: NSEvent) {
@@ -549,16 +793,13 @@ struct QuickBarView: View {
     @ObservedObject private var wake = MacWakeWordListener.shared
     @State private var widgetLoading = false
     @State private var imeMarked = false
-    @State private var noQuote: (id: Int, text: String)? = nil
-    @State private var noElement: (id: Int, ref: WorkspaceElementRef)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Logo(size: 24)
-                ChatEditor(
-                    text: $b.text, pendingQuote: $noQuote, pendingElement: $noElement, pendingAttachments: $b.pendingAttachments,
-                    fontSize: 15.5,
+                QuickBarInputEditor(
+                    text: $b.text,
                     onEscape: { _ = b.handleEscapeOnly(local: true, timestamp: NSApp.currentEvent?.timestamp) },
                     onUserEdit: {
                         if VoiceEngine.shared.target == .quickBar, VoiceEngine.shared.isListening || VoiceEngine.shared.phase == .starting {
@@ -568,8 +809,7 @@ struct QuickBarView: View {
                     onBind: { b.textField = $0 },
                     onMarkedChange: { imeMarked = $0 },
                     submit: { b.send($0) },
-                    attach: { _ in },
-                    attachmentError: { b.reply = "Couldn’t read attachment." }
+                    attach: { b.queueInlineAttachment($0) }
                 )
                 .frame(height: 28)
                 .overlay(alignment: .topLeading) {
@@ -577,13 +817,13 @@ struct QuickBarView: View {
                         Text("Ask Hive anything…").font(inter(15.5)).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false)
                     }
                 }
-                IconButton(icon: "camera", help: "Take Screenshot (embeds inline)", on: b.hasInlineAttachment) { b.captureScreen() }
+                IconButton(icon: "camera", help: "Take Screenshot", on: b.hasInlineAttachment) { b.captureScreen() }
                 IconButton(icon: "waveform", help: wake.enabled ? "Wake word “Hive”: On (click to turn off)" : "Wake word “Hive”: Off (click to enable hands-free)", on: wake.enabled) { wake.setEnabled(!wake.enabled) }
                 VoiceMic(target: .quickBar)
                 if b.sending {
                     Spinner().padding(.horizontal, 6)
                 } else {
-                    let canSend = !b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let canSend = !b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !b.pendingAttachments.isEmpty
                     Button { _ = b.send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(canSend ? Ink.onHoney : Ink.faint)
                             .frame(width: 28, height: 28).background(canSend ? Ink.honey : Ink.on, in: Circle())
@@ -595,7 +835,24 @@ struct QuickBarView: View {
                 }.buttonStyle(HandPlain())
             }.padding(.horizontal, 16).padding(.vertical, b.hasWidget ? 12 : 14)
             .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { providers in
-                Composer.attachFromItemProviders(providers, attach: { b.queueInlineAttachment($0) }, failed: { b.reply = "Couldn’t read dropped file." })
+                QuickBarAttachments.attachFromItemProviders(providers, attach: { b.queueInlineAttachment($0) }, failed: { b.reply = "Couldn’t read dropped file." })
+            }
+            if !b.pendingAttachments.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(b.pendingAttachments) { item in
+                            HStack(spacing: 5) {
+                                Image(systemName: "paperclip").font(.system(size: 10.5, weight: .medium)).foregroundStyle(Ink.honey)
+                                Text(item.url.lastPathComponent).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                Button { b.removeAttachment(item.id) } label: {
+                                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.muted)
+                                }.buttonStyle(HandPlain()).help("Remove attachment")
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Ink.hover, in: RoundedRectangle(cornerRadius: 7))
+                        }
+                    }.padding(.horizontal, 16).padding(.bottom, 10)
+                }.scrollIndicators(.never)
             }
             VoiceStatus(target: .quickBar)
             if b.hasWidget {
@@ -624,7 +881,7 @@ struct QuickBarView: View {
                     Button("Clear") { b.clearReply() }.font(inter(11.5, .medium)).foregroundStyle(Ink.faint).buttonStyle(HandPlain())
                 }.padding(.horizontal, 14).padding(.vertical, 8)
                 Hair()
-                TaskDashboard(id: b.sessionId, version: b.viewRev, loading: $widgetLoading, onEmpty: { b.handleEmptyWidget() })
+                QuickBarWidgetView(id: b.sessionId, version: b.viewRev, loading: $widgetLoading, onEmpty: { b.handleEmptyWidget() })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Ink.bg)
             } else if b.sending || !b.reply.isEmpty || !b.tasks.isEmpty || b.sessionId > 0 {
@@ -660,7 +917,7 @@ struct QuickBarView: View {
                     if b.sessionId > 0 { Button("Open in Hive ↗") { b.openTask(b.sessionId) }.font(inter(12, .semibold)).foregroundStyle(Ink.honey).buttonStyle(HandPlain()) }
                 }
             }
-            if !b.reply.isEmpty { Text(Prose.inline(b.reply)).font(inter(14)).lineSpacing(3).textSelection(.enabled).tint(Ink.link) }
+            if !b.reply.isEmpty { Text(QuickBar.inlineMarkdown(b.reply)).font(inter(14)).lineSpacing(3).textSelection(.enabled).tint(Ink.link) }
             if !b.sending && (b.sessionId > 0 || !b.reply.isEmpty) {
                 HStack(spacing: 8) {
                     if b.sessionId > 0 {

@@ -1,10 +1,15 @@
 import AppKit
 import QuartzCore
 import SwiftUI
-// MARK: - Look
 
-// Hive's look, shared with the dashboard: obsidian surfaces, crisp neutral text, calm blue accent, Inter throughout. Dark only.
-extension Color { init(hex: UInt32) { self.init(.sRGB, red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255) } }
+// MARK: - Native Shell Design Tokens & Controls (QuickBar, ApprovalHUD, VoicePill, TTS Modal)
+
+extension Color {
+    init(hex: UInt32) {
+        self.init(.sRGB, red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255)
+    }
+}
+
 enum Ink {
     static let bg = Color(hex: 0x0E0F12), side = Color(hex: 0x121418), card = Color(hex: 0x15171C), hover = Color(hex: 0x1D2027), on = Color(hex: 0x262A34)
     static let text = Color(hex: 0xF3F4F6), muted = Color(hex: 0x9CA3AF), faint = Color(hex: 0x6B7280), line = Color(hex: 0x23262F), strong = Color(hex: 0x353A47)
@@ -17,6 +22,7 @@ enum Ink {
     static func subheadFont(_ weight: Font.Weight = .semibold) -> Font { inter(15, weight) }
     static func titleFont(_ weight: Font.Weight = .semibold) -> Font { inter(19, weight) }
 }
+
 func inter(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
     let name: String = switch weight {
     case .bold, .heavy, .black: "Inter-Bold"
@@ -26,12 +32,17 @@ func inter(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
     }
     return .custom(name, fixedSize: size)
 }
+
 func mono(_ size: CGFloat = 12) -> Font { .system(size: size, design: .monospaced) }
 
 struct Logo: View {
     let size: CGFloat
-    var body: some View { Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)) }
+    var body: some View {
+        Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+    }
 }
+
 struct Hair: View { var body: some View { Rectangle().fill(Ink.line).frame(height: 1) } }
 
 struct Spinner: View {
@@ -46,13 +57,16 @@ private final class LayerSpinnerView: NSView {
         wantsLayer = true; layerContentsRedrawPolicy = .never; setAccessibilityElement(false)
         let size: CGFloat = 12, inset: CGFloat = 1.5, scale = NSScreen.main?.backingScaleFactor ?? 2.0
         let path = CGPath(ellipseIn: CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2), transform: nil)
-        for sub in [track, ring] { sub.frame = CGRect(x: 0, y: 0, width: size, height: size); sub.path = path; sub.fillColor = nil; sub.lineWidth = 1.6; sub.contentsScale = scale; layer?.addSublayer(sub) }
+        for sub in [track, ring] {
+            sub.frame = CGRect(x: 0, y: 0, width: size, height: size); sub.path = path
+            sub.fillColor = nil; sub.lineWidth = 1.6; sub.contentsScale = scale; layer?.addSublayer(sub)
+        }
         ring.lineCap = .round; ring.strokeStart = 0; ring.strokeEnd = 0.65
         setAccent(accent); ensureSpinning()
     }
     required init?(coder: NSCoder) { nil }
     func setAccent(_ accent: Bool) {
-        let base = accent ? NSColor(srgbRed: 91/255, green: 155/255, blue: 248/255, alpha: 1) : NSColor(srgbRed: 156/255, green: 163/255, blue: 175/255, alpha: 1)
+        let base = accent ? NSColor(srgbRed: 91 / 255, green: 155 / 255, blue: 248 / 255, alpha: 1) : NSColor(srgbRed: 156 / 255, green: 163 / 255, blue: 175 / 255, alpha: 1)
         track.strokeColor = base.withAlphaComponent(accent ? 0.24 : 0.22).cgColor
         ring.strokeColor = base.withAlphaComponent(accent ? 0.98 : 0.85).cgColor
     }
@@ -76,71 +90,6 @@ private struct NativeSpinner: NSViewRepresentable {
     func updateNSView(_ view: LayerSpinnerView, context: Context) { view.setAccent(accent) }
 }
 
-enum TaskStatusGlyph: Equatable { case running, unreadDone, readDone, waiting, error, dependency, idle }
-
-struct TaskStatusIcon: View {
-    let kind: TaskStatusGlyph
-    init(_ kind: TaskStatusGlyph) { self.kind = kind }
-    init(task t: TaskItem) {
-        kind = t.status == "working" ? .running : (t.status == "needs" ? (t.effectiveNeedsIsError ? .error : .waiting) : (t.status == "done" ? (IdeStore.isPanelTaskUnread(t) ? .unreadDone : .readDone) : (t.status == "waiting_on" ? .dependency : .idle)))
-    }
-    var body: some View {
-        Group {
-            switch kind {
-            case .running: Spinner(accent: true).accessibilityLabel("Running")
-            case .unreadDone: Image(systemName: "checkmark.circle.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.good).accessibilityLabel("Completed, unread")
-            case .readDone: Image(systemName: "checkmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint.opacity(0.62)).accessibilityLabel("Completed")
-            case .waiting: Image(systemName: "exclamationmark.circle.fill").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Ink.warn).accessibilityLabel("Waiting on you")
-            case .error: Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Ink.alert).accessibilityLabel("Needs attention")
-            case .dependency: Image(systemName: "clock").font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.faint).accessibilityLabel("Waiting")
-            case .idle: Circle().strokeBorder(Ink.strong, lineWidth: 1.4).frame(width: 7.5, height: 7.5).accessibilityHidden(true)
-            }
-        }.frame(width: 14, height: 14)
-    }
-}
-
-struct Tag: View {
-    let text: String
-    var color = Ink.muted, fill = Ink.hover
-    var body: some View { Text(text).font(Ink.metaFont(.semibold)).foregroundStyle(color).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: Capsule()) }
-}
-
-struct SessionBadge: View {
-    let tag: SessionTag?
-    var size: CGFloat = 13.5
-    var body: some View {
-        if let tag {
-            HStack(spacing: 4) {
-                if tag.isFolder { Image(systemName: "folder.fill").font(.system(size: max(11, size - 2))).accessibilityHidden(true) }
-                Text(tag.name).font(inter(size, .semibold)).lineLimit(1).truncationMode(.middle)
-                Text("/").font(inter(size, .regular)).foregroundStyle(Ink.faint)
-            }
-            .foregroundStyle(Ink.link)
-            .fixedSize(horizontal: true, vertical: true)
-            .help(tag.detail).accessibilityElement(children: .ignore)
-            .accessibilityLabel(tag.isFolder ? "Folder \(tag.name)" : tag.name)
-        }
-    }
-}
-
-// The small search box at the top of a list (rules, the Marketplace).
-struct FilterField: View {
-    let prompt: String
-    @Binding var text: String
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Ink.faint)
-            TextField(prompt, text: $text).textFieldStyle(.plain).font(Ink.bodyFont)
-            if !text.isEmpty {
-                Button { text = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
-            }
-        }
-        .padding(.horizontal, 11).frame(width: 220, height: 30)
-        .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-    }
-}
-
-// Pointing-hand cursor for clickable interactive controls.
 struct HandCursorModifier: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
     @State private var pushed = false
@@ -183,119 +132,6 @@ struct IconButton: View {
     }
 }
 
-struct Badge: View {
-    let count: Int
-    var body: some View { Text("\(count)").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule()) }
-}
-
-struct SectionLabel: View {
-    let text: String
-    var count = 0
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(text).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint)
-            if count > 0 { Badge(count: count) }
-        }.padding(.horizontal, 10).padding(.top, 16).padding(.bottom, 5)
-    }
-}
-
-func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-        HStack(spacing: 6) {
-            Text(title).font(Ink.metaFont(.medium)).lineLimit(1)
-            if count > 0 {
-                Text("\(count)").font(Ink.metaFont).foregroundStyle(active ? Ink.text : Ink.faint)
-                    .padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule())
-            }
-        }
-        .foregroundStyle(active ? Ink.text : Ink.muted)
-        .padding(.horizontal, 11).frame(height: 28)
-        .background(active ? Ink.on : Ink.card, in: Capsule())
-        .overlay(Capsule().strokeBorder(active ? Ink.strong : Ink.line))
-        .contentShape(Capsule())
-    }.buttonStyle(HandPlain())
-}
-
-// Whisper-quiet borderless segmented switcher for task/agent filters (zero pill outlines, constant font weight).
-func quietFilterTab(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-        Text(title)
-            .font(Ink.metaFont(.medium).monospacedDigit())
-            .foregroundStyle(active ? Ink.text : Ink.muted)
-            .lineLimit(1)
-            .padding(.horizontal, 9).frame(height: 24)
-            .background(active ? Ink.on.opacity(0.9) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(RoundedRectangle(cornerRadius: 6))
-    }.buttonStyle(HandPlain()).handCursor()
-}
-
-func quietFilterTab(_ title: String, count: Int, active: Bool, hideZero: Bool = false, countColor: Color? = nil, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-        HStack(spacing: 5) {
-            Text(title)
-                .font(Ink.metaFont(.medium))
-                .foregroundStyle(active ? Ink.text : Ink.muted)
-            if !hideZero || count > 0 {
-                Text("\(count)")
-                    .font(Ink.metaFont(.medium).monospacedDigit())
-                    .foregroundStyle(countColor ?? (active ? Ink.muted : Ink.faint))
-            }
-        }
-        .lineLimit(1)
-        .padding(.horizontal, 9).frame(height: 26)
-        .background(active ? Ink.on.opacity(0.9) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-        .contentShape(RoundedRectangle(cornerRadius: 6))
-    }.buttonStyle(HandPlain()).handCursor()
-}
-
-// A top-bar tab; `count` is one quiet grey number (never an alert color) for what is waiting on you.
-func tabButton(_ title: String, on: Bool, count: Int = 0, urgent: Bool = false, tap: @escaping () -> Void) -> some View {
-    Button(action: tap) {
-        HStack(spacing: 5) {
-            Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted)
-            if count > 0 { Text("\(count)").font(Ink.metaFont(.semibold)).foregroundStyle(urgent ? Ink.honey : Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(urgent ? Ink.honeyBg : Ink.hover, in: Capsule()) }
-        }.padding(.horizontal, 11).frame(height: 28).background(on ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
-    }.buttonStyle(HandPlain())
-}
-
-struct FlatHairlineList<Content: View>: View {
-    @ViewBuilder let content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Hair()
-            content
-            Hair()
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-struct LazyFlatHairlineList<Content: View>: View {
-    @ViewBuilder let content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Hair()
-            LazyVStack(alignment: .leading, spacing: 0) { content }
-            Hair()
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-struct Card<Content: View>: View {
-    @ViewBuilder let content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: .infinity, alignment: .leading)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
-    }
-}
-
-struct LazyCard<Content: View>: View {
-    @ViewBuilder let content: Content
-    var body: some View {
-        LazyVStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: .infinity, alignment: .leading)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
-    }
-}
-
 struct Field: View {
     let prompt: String
     @Binding var text: String
@@ -306,21 +142,11 @@ struct Field: View {
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(focus ? Ink.honey : Ink.strong))
     }
 }
-struct TaskStatus: View {
-    let t: TaskItem
-    var body: some View {
-        if t.status == "needs" || t.status == "working" {
-            let isErr = t.status == "needs" && t.effectiveNeedsIsError
-            Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.hasPendingApproval ? "Approval" : (t.clarifyOptions.isEmpty ? "Waiting" : "Choose"))) : "Working",
-                color: isErr ? Ink.alert : Ink.honey,
-                fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize()
-        }
-    }
-}
-/// Marker protocol for the active dictation pill so Escape overlay-priority checks never treat the pill itself as an overlay above dictation.
+
+/// Marker protocol for passive floating HUDs/pills so Escape overlay-priority checks never treat them as overlays above dictation.
 protocol VoiceOverlayExemptPanel: AnyObject {}
 
-/// Centralized Escape priority stack: dismisses the topmost floating overlay/modal/popover/sheet/quick-panel first
+/// Centralized Escape priority stack: dismisses topmost floating overlay/modal/popover/sheet/quick-panel first
 /// and consumes the key event without cancelling active voice recording or transcription underneath.
 @MainActor
 final class OverlayEscapeStack {
@@ -376,11 +202,9 @@ final class OverlayEscapeStack {
             guard w.isVisible, !seen.contains(oid) else { return false }
             seen.append(oid); return true
         }
-        // 1. Popovers and sheets sit visually topmost above everything.
         if includeInAppModals, let top = candidates.first(where: { $0.isSheet || $0.sheetParent != nil || Self.isPopoverWindow($0) }) {
             Self.dismissWindow(top); markEventConsumed(eventTimestamp); return true
         }
-        // 2. Visible floating NSPanels (QuickBar when not the active voice host, lightboxes, previews, HUDs).
         for w in candidates {
             if w is VoiceOverlayExemptPanel { continue }
             if let qb = quickBarWindow, w === qb {
@@ -394,7 +218,6 @@ final class OverlayEscapeStack {
         if quickBarVisible && voiceTarget != .quickBar {
             dismissQuickBar(); markEventConsumed(eventTimestamp); return true
         }
-        // 3. Registered SwiftUI ModalBackdrop overlays (in-window modals).
         if includeInAppModals, let modal = modals.popLast() {
             modal.dismiss(); markEventConsumed(eventTimestamp); return true
         }
@@ -416,74 +239,18 @@ struct ModalBackdrop<Content: View>: View {
         .onDisappear { OverlayEscapeStack.shared.unregisterModal(id: modalId) }
     }
 }
-struct PageColumn<Content: View>: View {
-    var maxWidth: CGFloat = 720
-    @ViewBuilder let content: Content
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: maxWidth, alignment: .leading).padding(.horizontal, 28).padding(.top, 6).padding(.bottom, 30).frame(maxWidth: .infinity)
-        }.scrollIndicators(.never)
-    }
-}
-struct DarkPopoverRow: View {
-    let title: String
-    var icon: String = "", selected = false, destructive = false, disabled = false
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                if !icon.isEmpty {
-                    Image(systemName: icon).font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(destructive ? Ink.alert : (selected ? Ink.honey : Ink.muted)).frame(width: 14)
-                } else {
-                    Image(systemName: selected ? "checkmark" : "")
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.honey).frame(width: 14)
-                }
-                Text(title).font(Ink.metaFont(.medium))
-                    .foregroundStyle(disabled ? Ink.faint : (destructive ? Ink.alert : (selected ? Ink.text : Ink.muted))).lineLimit(1)
-                Spacer(minLength: 6)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(selected ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }.buttonStyle(HandPlain()).disabled(disabled).handCursor()
-    }
-}
 
-struct PendingAttachmentItem: Equatable {
+struct PendingAttachmentItem: Equatable, Identifiable {
     let id: Int
     let url: URL
 }
 
-struct OverflowMenuButton<MenuContent: View>: View {
-    var help: String = "More actions"
-    @ViewBuilder let menu: (@escaping () -> Void) -> MenuContent
-    @State private var open = false
-    @State private var hover = false
-    var body: some View {
-        Button { open.toggle() } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(open || hover ? Ink.text : Ink.muted)
-                .frame(width: 30, height: 30)
-                .background(open || hover ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HandPlain()).onHover { hover = $0 }.help(help)
-        .popover(isPresented: $open, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 3) {
-                menu { open = false }
-            }
-            .padding(6).frame(minWidth: 184).background(Ink.card).preferredColorScheme(.dark)
-        }
-    }
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }   // one click acts, even while another app is in front
-}
 class QuickBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-    override func noResponder(for eventSelector: Selector) {} // never trigger macOS alert beeps on floating panels
+    override func noResponder(for eventSelector: Selector) {}
 }

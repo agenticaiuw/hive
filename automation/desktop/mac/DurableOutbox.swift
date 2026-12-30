@@ -50,6 +50,11 @@ final class DurableOutboxStore {
 
     init(fileURL: URL = defaultFileURL) { self.fileURL = fileURL; reloadFromDisk() }
 
+    nonisolated static func mergeRestoredDraft(_ restored: String, current: String) -> String {
+        let r = restored.trimmingCharacters(in: .whitespacesAndNewlines), c = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.isEmpty { return current }; if c.isEmpty { return restored }; return "\(restored)\n\(current)"
+    }
+
     var hasPending: Bool { !entries.isEmpty }
     var hasInFlight: Bool { !inFlightIds.isEmpty || queues.hasInFlight }
     var inFlightSendCount: Int { max(inFlightIds.count, queues.inFlightCount) }
@@ -100,7 +105,7 @@ final class DurableOutboxStore {
 
     func stashedDrafts() -> [String: String] {
         var out: [String: String] = [:]
-        for s in draftSnapshots.values where !s.raw.isEmpty { let cur = out[s.draftKey] ?? ""; out[s.draftKey] = cur.isEmpty ? s.raw : Composer.mergeRestoredDraft(cur, current: s.raw) }
+        for s in draftSnapshots.values where !s.raw.isEmpty { let cur = out[s.draftKey] ?? ""; out[s.draftKey] = cur.isEmpty ? s.raw : Self.mergeRestoredDraft(cur, current: s.raw) }
         return out
     }
 
@@ -122,8 +127,8 @@ private struct OutboxSessBody: Encodable { let prompt, folder, project, provider
 @MainActor
 extension IdeStore {
     nonisolated static func shouldRetryTransientHTTPStatus(_ code: Int) -> Bool { code == 429 || code == 502 || code == 503 || code == 504 }
-    var inFlightSendCount: Int { max(DurableOutboxStore.shared.inFlightSendCount, pendingMessages.filter { !$0.sent }.count) }
-    var hasInFlightSends: Bool { DurableOutboxStore.shared.hasInFlight || pendingMessages.contains { !$0.sent } }
+    var inFlightSendCount: Int { DurableOutboxStore.shared.inFlightSendCount }
+    var hasInFlightSends: Bool { DurableOutboxStore.shared.hasInFlight }
 
     @discardableResult
     func waitForInFlightSends(maxWaitSeconds: TimeInterval = 4.0) async -> Bool {
@@ -139,24 +144,21 @@ extension IdeStore {
         defer { store.endDrain() }
         for entry in store.loadPending() where !store.isInFlight(entry.clientMsgId) {
             if entry.attempts >= maxAttempts {
-                let live = entry.attachmentPaths.filter { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
-                store.markDelivered(clientMsgId: entry.clientMsgId); restoreFailedDraft(entry.rawDraft ?? entry.text, forKey: entry.draftKey); restoreFailedFiles(live, forKey: entry.draftKey)
-                flash("Couldn’t send a saved message — restored to draft"); continue
+                store.markDelivered(clientMsgId: entry.clientMsgId)
+                flash("Couldn’t send a saved message after \(maxAttempts) retries"); continue
             }
             let res = await store.queues.enqueue(scope: entry.draftKey) { [weak self] in await self?.deliverOutboxEntry(entry) ?? 1 }.value
             if res == 0 {
                 store.markDelivered(clientMsgId: entry.clientMsgId)
-                let cur = uiDrafts[entry.draftKey] ?? ""; if cur.isEmpty || cur == entry.rawDraft || cur == entry.text { clearDraftNow(entry.draftKey) }
-                let sent = Set(entry.attachmentPaths); if !sent.isEmpty, var curFiles = draftFiles[entry.draftKey] { curFiles.removeAll { sent.contains($0.path) }; setDraftFiles(curFiles, forKey: entry.draftKey) }
-                flash("Sent saved message"); refreshState(); refreshChat(forceFollowUp: true)
+                flash("Sent saved message"); refreshState()
             } else if res == 2 {
-                let live = entry.attachmentPaths.filter { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
-                store.markDelivered(clientMsgId: entry.clientMsgId); restoreFailedDraft(entry.rawDraft ?? entry.text, forKey: entry.draftKey); restoreFailedFiles(live, forKey: entry.draftKey)
-                flash("Couldn’t send a saved message — restored to draft")
+                store.markDelivered(clientMsgId: entry.clientMsgId)
+                flash("Couldn’t send a saved message")
             }
         }
     }
-    /// Returns 0 = delivered, 1 = transient failure (keep persisted for reconnect drain), 2 = permanent failure (restore to draft).
+
+    /// Returns 0 = delivered, 1 = transient failure (keep persisted for reconnect drain), 2 = permanent failure.
     private func deliverOutboxEntry(_ entry: DurableOutboxEntry) async -> Int {
         let store = DurableOutboxStore.shared
         store.recordAttempt(clientMsgId: entry.clientMsgId); store.markInFlight(entry.clientMsgId, draftKey: entry.draftKey)
@@ -164,7 +166,10 @@ extension IdeStore {
         var parts = entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [entry.text]
         for path in entry.attachmentPaths where FileManager.default.fileExists(atPath: path) {
             let url = URL(fileURLWithPath: path)
-            guard let enc = await Task.detached(priority: .userInitiated, operation: { () -> String? in guard let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, sz <= 25 * 1024 * 1024, let d = try? Data(contentsOf: url) else { return nil }; return d.base64EncodedString() }).value else { return 2 }
+            guard let enc = await Task.detached(priority: .userInitiated, operation: { () -> String? in
+                guard let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, sz <= 25 * 1024 * 1024, let d = try? Data(contentsOf: url) else { return nil }
+                return d.base64EncodedString()
+            }).value else { return 2 }
             let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "attachment"
             let up = await postOutbox("/api/files?node=mac&name=\(name)", body: OutboxFileBody(data: enc), timeout: 60)
             guard up.ok, let d = up.data, let p = (try? JSONDecoder().decode(OutboxFileResp.self, from: d))?.path, !p.isEmpty else { return up.transient ? 1 : 2 }
@@ -172,13 +177,15 @@ extension IdeStore {
         }
         let text = parts.joined(separator: "\n\n"); guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
         let res: (ok: Bool, transient: Bool, data: Data?)
-        if let tid = entry.taskId, tid > 0 { res = await postOutbox("/api/tasks/\(tid)/message", body: OutboxMsgBody(text: text, client_msg_id: entry.clientMsgId, queue: entry.queue == true ? true : nil), timeout: 30) }
-        else {
-            let folder = entry.folder ?? "", onMac = vmConnected && !folder.isEmpty && transferredWorkspaces[folder] == nil
-            res = await postOutbox("/api/sessions", body: OutboxSessBody(prompt: text, folder: transferredWorkspaces[folder] ?? folder, project: entry.projectSlug, provider: provider, model: model, effort: effort == "default" ? "" : effort, node: "mac", client_msg_id: entry.clientMsgId, edit_on_device: onMac, workspace_transferred: transferredWorkspaces[folder] != nil, nodes: onMac ? ["vm", "mac"] : ["vm"]), timeout: 30)
+        if let tid = entry.taskId, tid > 0 {
+            res = await postOutbox("/api/tasks/\(tid)/message", body: OutboxMsgBody(text: text, client_msg_id: entry.clientMsgId, queue: entry.queue == true ? true : nil), timeout: 30)
+        } else {
+            let folder = entry.folder ?? "", onMac = vmConnected && !folder.isEmpty
+            res = await postOutbox("/api/sessions", body: OutboxSessBody(prompt: text, folder: folder, project: entry.projectSlug, provider: provider, model: model, effort: effort == "default" ? "" : effort, node: "mac", client_msg_id: entry.clientMsgId, edit_on_device: onMac, workspace_transferred: false, nodes: onMac ? ["vm", "mac"] : ["vm"]), timeout: 30)
         }
         return res.ok ? 0 : (res.transient ? 1 : 2)
     }
+
     private func postOutbox<T: Encodable>(_ path: String, body: T, timeout: TimeInterval) async -> (ok: Bool, transient: Bool, data: Data?) {
         guard var req = request("POST", path, timeout: timeout) else { return (false, true, nil) }
         guard let encoded = try? JSONEncoder().encode(body) else { return (false, false, nil) }

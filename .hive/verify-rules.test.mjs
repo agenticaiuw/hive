@@ -145,11 +145,12 @@ test('checkUpgradePurity and checkProductInvariants catch regressions on mock fi
     assert.ok(upErrs.some(e => e.includes(needle)), `expected checkUpgradePurity hit for ${needle}: ${upErrs}`);
   }
   const brokenProd = checkProductInvariants(rel => ({
-    'automation/desktop/mac/Chat.swift': 'Text("You")',
+    'product-design/app/src/components/views/PromptTimeline.svelte': '<span>You</span>',
+    'automation/desktop/mac/HiveIDE.swift': 'struct ContentView: View { var body: some View { EmptyView() } }',
     'automation/desktop/mac/RuntimeSync.swift': 'func installMacApp() { NSApp.terminate(nil) } func restartToApplyMacUpdate() {}',
     'automation/browser/worker.js': 'chrome.windows.update(1, { focused: true })',
   }[rel] || ''));
-  assert.ok(brokenProd.some(e => e.includes('DurableOutbox.swift')) && brokenProd.some(e => e.includes('Chat.swift')) && brokenProd.some(e => e.includes('RuntimeSync.swift')) && brokenProd.some(e => e.includes('worker.js')));
+  assert.ok(brokenProd.some(e => e.includes('DurableOutbox.swift')) && brokenProd.some(e => e.includes('PromptTimeline.svelte')) && brokenProd.some(e => e.includes('HiveIDE.swift')) && brokenProd.some(e => e.includes('RuntimeSync.swift')) && brokenProd.some(e => e.includes('worker.js')));
 });
 
 test('verify-rules CLI core invariant flags all exit 0 cleanly', () => {

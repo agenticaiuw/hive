@@ -165,6 +165,21 @@ final class HiveAppSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 }
 
+private final class HiveShellWebView: WKWebView {
+    override func mouseDown(with event: NSEvent) {
+        if let w = window, !w.styleMask.contains(.fullScreen) {
+            let loc = event.locationInWindow, topDist = w.frame.height - loc.y
+            let inSidebarDragGutter = loc.x >= 78 && loc.x < 220 && topDist >= 0 && topDist <= 36
+            let inTopEdgeStrip = loc.x >= 220 && topDist >= 0 && topDist <= 8
+            if inSidebarDragGutter || inTopEdgeStrip {
+                if event.clickCount == 2 { w.performZoom(nil) } else { w.performDrag(with: event) }
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+}
+
 struct HiveWebShellView: NSViewRepresentable {
     var bridge: HiveWebBridge = .shared
     var webRoot: URL? = nil
@@ -176,9 +191,10 @@ struct HiveWebShellView: NSViewRepresentable {
         cfg.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: HiveAppSchemeHandler.scheme)
         cfg.userContentController.add(bridge, name: HiveWebBridge.handlerName)
         cfg.userContentController.addUserScript(WKUserScript(source: HiveWebBridge.bootstrapScript(), injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        cfg.userContentController.addUserScript(WKUserScript(source: MediaSupport.mediaScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         cfg.mediaTypesRequiringUserActionForPlayback = []
         if #available(macOS 12.3, *) { cfg.preferences.isElementFullscreenEnabled = true }
-        let view = WKWebView(frame: .zero, configuration: cfg)
+        let view = HiveShellWebView(frame: .zero, configuration: cfg)
         view.navigationDelegate = context.coordinator; view.uiDelegate = context.coordinator
         view.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12, *) { view.underPageBackgroundColor = NSColor(srgbRed: 14.0 / 255.0, green: 15.0 / 255.0, blue: 18.0 / 255.0, alpha: 1) }

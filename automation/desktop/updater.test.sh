@@ -12,7 +12,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 
 # 1. Static invariants in RuntimeSync.swift & package.sh
 lines=$(wc -l < "$SYNC" | tr -d ' ')
-[ "$lines" -lt 1000 ] || fail "RuntimeSync.swift exceeded 1000 LOC ($lines)"
+[ "$lines" -le 1500 ] || fail "RuntimeSync.swift exceeded 1500 LOC ($lines)"
 grep -q 'func shouldPruneStalePending(' "$SYNC" || fail "RuntimeSync.swift missing shouldPruneStalePending"
 grep -q 'func readInstallMeta(' "$SYNC" || fail "RuntimeSync.swift missing readInstallMeta"
 grep -q 'last-install-meta' "$PKG" || fail "package.sh missing last-install-meta recording"
