@@ -1097,14 +1097,16 @@ fn bloat_waiver_requires_owner_approved_scoped_fresh_approval_and_never_waives_h
     assert!(base_err.contains("staged source lines") && base_err.contains("bloat_waiver") && base_err.contains("HIVE_BLOAT_APPROVAL="));
     let fp = staged_diff_fingerprint(&rs).expect("staged diff fingerprint");
     let now_ms: u64 = 1_760_000_000_000;
+    git_cmd(&root, &["remote", "add", "origin", "https://github.com/example/demo-remote.git"]);
 
-    // 1. Valid owner-approved bloat_waiver bound by project, folder, summary token, or staged fingerprint -> PASS.
+    // 1. Valid owner-approved bloat_waiver bound by project, origin remote repo name, folder, summary token, or staged fingerprint -> PASS.
     for valid in [
         json!({"id": "apr-ok1", "status": "approved", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 60_000}),
         json!({"id": "apr-ok2", "status": "approved", "action": "bloat_waiver", "folder": rs, "resolved_at": (now_ms / 1000) - 120}),
         json!({"id": "apr-ok3", "status": "approved", "action": "bloat_waiver", "summary": format!("Approve feature port in {repo_name}"), "updated": now_ms - 10_000}),
         json!({"id": "apr-ok4", "status": "approved", "action": "bloat_waiver", "detail": format!("staged_fingerprint:{fp}"), "decided_at": now_ms - 5_000}),
         json!({"id": "apr-ok5", "status": "approved", "action": "bloat_waiver", "payload_hash": fp, "decided_at": now_ms - 5_000}),
+        json!({"id": "apr-ok6", "status": "approved", "action": "bloat_waiver", "folder": rs, "project": "demo-remote", "decided_at": now_ms - 5_000}),
     ] {
         let aid = valid["id"].as_str().unwrap();
         assert_eq!(bloat_report_staged_with_waiver(&rs, Some(aid), Some(&valid), now_ms), None, "valid waiver must pass: {valid}");

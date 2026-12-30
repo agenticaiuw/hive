@@ -330,6 +330,15 @@ fn explicit_waiver_fingerprint(blob: &str) -> Option<String> {
     }
     None
 }
+fn git_origin_repo_name(repo_root: &str) -> String {
+    let r = repo_root.trim();
+    if r.is_empty() { return String::new(); }
+    let Ok(o) = Command::new("git").args(["-C", r, "remote", "get-url", "origin"]).output() else { return String::new(); };
+    if !o.status.success() { return String::new(); }
+    let url = String::from_utf8_lossy(&o.stdout).trim().trim_end_matches('/').to_string();
+    let tail = url.rsplit(['/', ':']).next().unwrap_or("").trim();
+    tail.strip_suffix(".git").unwrap_or(tail).trim().to_string()
+}
 pub fn verify_bloat_waiver_approval(approval: &serde_json::Value, expected_id: Option<&str>, folder: &str, staged_fingerprint: Option<&str>, now_ms: u64) -> Result<(), String> {
     if !approval.is_object() { return Err("approval record must be a JSON object".into()); }
     let s = |k: &str| approval[k].as_str().map(str::trim).unwrap_or("");
@@ -345,17 +354,17 @@ pub fn verify_bloat_waiver_approval(approval: &serde_json::Value, expected_id: O
     let f = folder.trim();
     let repo_root = (!f.is_empty()).then(|| Command::new("git").args(["-C", f, "rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())).flatten().filter(|v| !v.is_empty()).unwrap_or_else(|| f.to_string());
     let base = |p: &str| Path::new(p.trim_end_matches(&['/', '\\'][..])).file_name().and_then(|n| n.to_str()).unwrap_or("").trim().to_string();
-    let ((rn, fn_), (af, ap)) = ((base(&repo_root), base(f)), (s("folder"), s("project")));
+    let ((rn, fn_, on), (af, ap)) = ((base(&repo_root), base(f), git_origin_repo_name(&repo_root)), (s("folder"), s("project")));
     let f_ok = !af.is_empty() && (same_or_subdir(af, &repo_root) || same_or_subdir(af, f));
     if !af.is_empty() && !f_ok { return Err(format!("approval folder `{af}` does not match repository `{repo_root}`")); }
-    let p_ok = !ap.is_empty() && ((!rn.is_empty() && ap.eq_ignore_ascii_case(&rn)) || (!fn_.is_empty() && ap.eq_ignore_ascii_case(&fn_)));
+    let p_ok = !ap.is_empty() && ((!rn.is_empty() && ap.eq_ignore_ascii_case(&rn)) || (!fn_.is_empty() && ap.eq_ignore_ascii_case(&fn_)) || (!on.is_empty() && ap.eq_ignore_ascii_case(&on)));
     if !ap.is_empty() && !p_ok { return Err(format!("approval project `{ap}` does not match repository `{rn}`")); }
     let (blob, fp_norm) = (format!("{}\n{}", s("summary"), s("detail")), staged_fingerprint.map(str::trim).filter(|v| v.len() >= 12));
     let fp_eq = |c: &str| fp_norm.is_some_and(|fp| c.len() >= 12 && (fp.eq_ignore_ascii_case(c) || fp.to_ascii_lowercase().starts_with(&c.to_ascii_lowercase())));
     let explicit_fp = explicit_waiver_fingerprint(&blob);
     if explicit_fp.as_deref().is_some_and(|e| !fp_eq(e)) { return Err("approval staged diff fingerprint does not match current staged changes".into()); }
     let fp_bound = fp_norm.is_some_and(|fp| fp_eq(s("payload_hash")) || has_scoped_token(&blob, fp) || explicit_fp.as_deref().is_some_and(fp_eq));
-    if !(fp_bound || f_ok || p_ok || [repo_root.as_str(), f, &rn, &fn_].into_iter().any(|tok| has_scoped_token(&blob, tok))) { return Err("approval is not bound to this repository or staged diff scope".into()); }
+    if !(fp_bound || f_ok || p_ok || [repo_root.as_str(), f, &rn, &fn_, &on].into_iter().any(|tok| !tok.is_empty() && has_scoped_token(&blob, tok))) { return Err("approval is not bound to this repository or staged diff scope".into()); }
     Ok(())
 }
 pub fn bloat_report_staged_with_resolver(folder: &str, now_ms: u64, mut fetch_approval: impl FnMut() -> Option<Result<(String, serde_json::Value), String>>) -> Option<String> {

@@ -108,7 +108,7 @@ pub fn assemble_budgeted_diff(sections: Vec<String>) -> String {
             if need[i] > 0 && need[i] <= share { allocated[i] += need[i]; extra -= need[i]; need[i] = 0; settled = true; }
         }
         if !settled {
-            for i in 0..sections.len() { if need[i] > 0 { allocated[i] += share; extra -= share; need[i] -= share; } }
+            for i in 0..sections.len() { if need[i] > 0 { allocated[i] += share; } }
             break;
         }
     }
