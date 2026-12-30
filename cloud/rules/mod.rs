@@ -264,13 +264,15 @@ pub fn classify_tool_effect(tool: &str, args: &Value) -> EffectClass {
         "mac_apple" => if { let a = args["action"].as_str().unwrap_or("").to_ascii_lowercase(); a.contains("delete") || a.contains("remove") } { EffectClass::SystemConfig } else { EffectClass::ReversibleLocal },
         "mac_shell" | "run_command" | "windows_shell" | "vm_shell" => {
             let cmd = args["command"].as_str().or_else(|| args["CommandLine"].as_str()).unwrap_or("");
+            // @synthesis: preserve mandatory production-deploy gating while forwarding cwd for unspoofable staging-only wrangler --config inspection.
+            let cwd = ["cwd", "folder", "workdir", "working_dir", "Cwd"].iter().find_map(|k| args[*k].as_str().map(str::trim).filter(|v| !v.is_empty()));
             if is_destructive_shell(cmd).is_some() || git_push_target(cmd).is_some_and(|(f, _)| f) {
                 EffectClass::IrreversibleDestructive
-            } else if is_production_deploy_shell(cmd).is_some() {
+            } else if is_production_deploy_shell_in(cmd, cwd).is_some() {
                 EffectClass::ExternalOutbound
             } else if is_reversible_trash_cmd(cmd) {
                 EffectClass::ReversibleLocal
-            } else if git_push_target(cmd).is_some() || is_one_way_shell(cmd).is_some() {
+            } else if git_push_target(cmd).is_some() || is_one_way_shell_in(cmd, cwd).is_some() {
                 EffectClass::SystemConfig
             } else {
                 EffectClass::WorkspaceWrite
@@ -501,6 +503,7 @@ pub fn augment_bug_class_schemas(tools: &mut [Value]) {
 mod guards;
 mod bloat;
 mod outbound;
+mod wrangler;
 pub mod compiler;
 pub mod copy_verifiers;
 pub mod dry_run;

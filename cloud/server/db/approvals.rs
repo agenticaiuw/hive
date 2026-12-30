@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub const ASK_FIRST: &[&str] = &[
     "payment_card", "destructive_shell", "install_addon", "publish_addon",
-    "outbound_message", "publish_action", "one_way_door",
+    "outbound_message", "publish_action", "one_way_door", "bloat_waiver",
 ];
 
 pub fn autonomy_mode(hive: &Hive) -> String {

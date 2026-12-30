@@ -168,7 +168,7 @@ fn main() {
         },
         Some("check-bloat") => {
             let folder = std::env::current_dir().unwrap_or_else(|e| fail(e.to_string()));
-            if let Some(reason) = hive_protocol::rules::bloat_report_staged(&folder.to_string_lossy()) { fail(reason); }
+            if let Some(reason) = harness::approvals::check_bloat_staged_cli(&folder.to_string_lossy()) { fail(reason); }
         }
         Some("mcp") => mcp::serve(),
         Some("handoff-worker") => {

@@ -1347,3 +1347,20 @@ fn external_agy_seamless_wake_aliases_cli_thread_and_builds_seed_command() {
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
+
+#[test]
+fn server_one_way_door_respects_cwd_for_staging_wrangler_and_locks_bloat_waiver_in_ask_first() {
+    let dir = std::env::temp_dir().join(format!("hive-srv-wrangler-{}", now()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("wrangler.staging.toml"), "name = \"demo-api-staging\"\nmain = \"src/index.ts\"\n").unwrap();
+    std::fs::write(dir.join("wrangler.prod.toml"), "name = \"demo-api-staging\"\nroutes = [{ pattern = \"example.com/*\", custom_domain = true }]\n").unwrap();
+    let ds = dir.to_string_lossy().into_owned();
+    assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": "npx wrangler deploy --config wrangler.staging.toml", "cwd": ds})), None);
+    let gated = Hive::classify_one_way_door("mac_shell", &json!({"command": "npx wrangler deploy --config wrangler.prod.toml", "cwd": ds}));
+    assert!(gated.as_ref().is_some_and(|(a, _)| *a == "publish_action"), "prod routes must remain gated: {gated:?}");
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), String::new());
+    assert!(ops::ASK_FIRST.contains(&"bloat_waiver"));
+    assert!(ops::set_approval_policy(&hive, "mac_shell", "bloat_waiver", true).is_err());
+    assert!(!ops::is_always_allowed(&hive, "mac_shell", "bloat_waiver"));
+    std::fs::remove_dir_all(&dir).ok();
+}

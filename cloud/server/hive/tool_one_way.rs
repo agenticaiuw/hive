@@ -113,6 +113,7 @@ impl Hive {
         }
         if matches!(name, "mac_shell" | "windows_shell" | "vm_shell") {
             let cmd = s(&a["command"]);
+            let cwd = ["cwd", "folder", "workdir", "working_dir", "dir"].iter().find_map(|k| a[*k].as_str().map(str::trim).filter(|v| !v.is_empty()));
             let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
             let rm_targets = hive_protocol::rules::destructive_rm_targets(&cmd);
             let push = hive_protocol::rules::git_push_target(&cmd);
@@ -130,7 +131,7 @@ impl Hive {
             if drop_db {
                 effects.push("Drop a database. This deletes all its tables and records.".into());
             }
-            if let Some(why) = hive_protocol::rules::is_production_deploy_shell(&cmd) {
+            if let Some(why) = hive_protocol::rules::is_production_deploy_shell_in(&cmd, cwd) {
                 if effects.is_empty() {
                     return Some(("publish_action", format!("{where_lbl}: {why} (requires explicit owner approval).")));
                 }
@@ -140,7 +141,7 @@ impl Hive {
                     return Some(("restart_hive", format!("{where_lbl}: {why}.")));
                 }
                 effects.push(format!("{why}."));
-            } else if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
+            } else if let Some(why) = hive_protocol::rules::is_one_way_shell_in(&cmd, cwd) {
                 if why.starts_with("outbound email/message") && effects.is_empty() {
                     return Some(("outbound_message", format!("{where_lbl}: {why}.")));
                 }

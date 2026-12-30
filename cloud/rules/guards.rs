@@ -649,12 +649,12 @@ fn strip_shell_redirects(rest: &[String]) -> Vec<String> {
     if let Some(last) = out.last_mut() { *last = last.trim_end_matches(')').to_string(); }
     out
 }
-fn is_non_prod_name(val: &str) -> bool {
+pub(super) fn is_non_prod_name(val: &str) -> bool {
     let raw = val.trim().trim_matches(&['"', '\''][..]).to_ascii_lowercase();
     let v = raw.strip_suffix(".workers.dev").or_else(|| raw.strip_suffix(".pages.dev")).unwrap_or(&raw);
-    !v.is_empty() && v.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| matches!(p, "staging"|"stage"|"stg"|"preview"|"dev"|"development"|"test"|"testing"|"local"|"sandbox"|"qa"))
+    !v.is_empty() && v.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| matches!(p, "staging"|"stage"|"stg"|"preview"|"dev"|"development"|"canary"|"test"|"testing"|"local"|"sandbox"|"qa"))
 }
-fn flag_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
+pub(super) fn flag_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     let (mut found, mut i) = (None, 0usize);
     while i < args.len() && args[i] != "--" {
         let (a, low) = (args[i].as_str(), args[i].to_ascii_lowercase());
@@ -666,7 +666,7 @@ fn flag_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     }
     found
 }
-fn has_flag(args: &[String], names: &[&str]) -> bool {
+pub(super) fn has_flag(args: &[String], names: &[&str]) -> bool {
     args.iter().take_while(|a| a.as_str() != "--").any(|a| { let l = a.to_ascii_lowercase(); names.iter().any(|n| l == *n) })
 }
 fn is_dry_run_args(args: &[String]) -> bool { has_flag(args, &["--dry-run", "--dry-run=true", "--dry-run=1"]) }
@@ -715,23 +715,30 @@ fn extract_ssh_remote_cmd(args: &[String]) -> Option<String> {
     }
     (i + 1 < args.len()).then(|| args[i + 1..].join(" "))
 }
-fn check_production_deploy_cmd(mut base: String, mut args: Vec<String>, depth: usize) -> Option<&'static str> {
+fn refine_cwd(cur: Option<&str>, sub: Option<&str>) -> Option<String> {
+    let s = sub.map(str::trim).filter(|v| !v.is_empty())?;
+    if s.starts_with('/') || s.starts_with("~/") { Some(s.to_string()) } else { Some(cur.map_or_else(|| s.to_string(), |b| join_shell_path(b, s))) }
+}
+fn check_production_deploy_cmd(mut base: String, mut args: Vec<String>, cwd: Option<&str>, allow_local_cfg: bool, depth: usize) -> Option<&'static str> {
+    let mut eff_cwd = cwd.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     for _ in 0..6 {
         match base.as_str() {
-            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return extract_shell_c_arg(&args).and_then(|c| is_production_deploy_shell_inner(c, depth + 1)),
-            "ssh" => return extract_ssh_remote_cmd(&args).and_then(|c| is_production_deploy_shell_inner(&c, depth + 1)),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => return extract_shell_c_arg(&args).and_then(|c| is_production_deploy_shell_inner(c, eff_cwd.as_deref(), allow_local_cfg, depth + 1)),
+            "ssh" => return extract_ssh_remote_cmd(&args).and_then(|c| is_production_deploy_shell_inner(&c, None, false, depth + 1)),
             "npx" | "pnpx" | "bunx" => {
-                if let Some(c) = flag_value(&args, &["-c", "--call"]) { if let Some(w) = is_production_deploy_shell_inner(c, depth + 1) { return Some(w); } }
+                if let Some(d) = refine_cwd(eff_cwd.as_deref(), flag_value(&args, &["--prefix"])) { eff_cwd = Some(d); }
+                if let Some(c) = flag_value(&args, &["-c", "--call"]) { if let Some(w) = is_production_deploy_shell_inner(c, eff_cwd.as_deref(), allow_local_cfg, depth + 1) { return Some(w); } }
                 let i = skip_flags_to_cmd(&args, &["-p", "--package", "-c", "--call", "--prefix", "--userconfig", "--registry", "--cache", "--node-options"])?;
                 base = cmd_base_name(&args[i]); args = args[i + 1..].to_vec();
             }
             "npm" | "pnpm" | "yarn" | "bun" => {
+                if let Some(d) = refine_cwd(eff_cwd.as_deref(), flag_value(&args, &["--prefix", "--dir", "--cwd"])) { eff_cwd = Some(d); }
                 let mut i = skip_flags_to_cmd(&args, &["--prefix", "-c", "--dir", "--cwd", "-w", "--workspace", "-f", "--filter", "--filter-prod", "--userconfig", "--registry", "--env-file", "--config", "--workspace-concurrency", "--reporter"])?;
                 if base == "yarn" && args[i].eq_ignore_ascii_case("workspace") && i + 2 < args.len() { i += 2; }
                 let (sub, rem) = (args[i].to_ascii_lowercase(), &args[i + 1..]);
                 match sub.as_str() {
                     "dlx" | "exec" | "x" if !(base == "npm" && sub != "exec" || base == "bun" && sub != "x") => {
-                        if let Some(c) = flag_value(rem, &["-c", "--call"]) { if let Some(w) = is_production_deploy_shell_inner(c, depth + 1) { return Some(w); } }
+                        if let Some(c) = flag_value(rem, &["-c", "--call"]) { if let Some(w) = is_production_deploy_shell_inner(c, eff_cwd.as_deref(), allow_local_cfg, depth + 1) { return Some(w); } }
                         let ni = skip_flags_to_cmd(rem, &["-p", "--package", "-c", "--call", "-w", "--workspace"])?;
                         base = cmd_base_name(&rem[ni]); args = rem[ni + 1..].to_vec();
                     }
@@ -764,13 +771,13 @@ fn check_production_deploy_cmd(mut base: String, mut args: Vec<String>, depth: u
     }
     match base.as_str() {
         "wrangler" => {
-            let pos = positional_args(&args, &["-c", "--config", "-e", "--env", "--cwd", "--project-name", "--branch", "-b", "--name", "--outdir", "--var", "--compatibility-date", "--compatibility-flags", "--commit-hash", "--commit-message", "--commit-dirty", "--tag", "--message", "--percentage", "--file", "--command"]);
+            let pos = positional_args(&args, &["-c", "--config", "-e", "--env", "--cwd", "--project-name", "--branch", "-b", "--name", "--outdir", "--var", "--compatibility-date", "--compatibility-flags", "--commit-hash", "--commit-message", "--commit-dirty", "--tag", "--message", "--percentage", "--file", "--command", "--route", "--routes"]);
             let (p0, p1, p2) = (pos.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default(), pos.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default(), pos.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default());
-            let non_prod_env = flag_value(&args, &["--env", "-e"]).is_some_and(is_non_prod_name);
-            if matches!(p0.as_str(), "deploy" | "publish") || (p0 == "versions" && p1 == "deploy") { (!is_dry_run_args(&args) && !non_prod_env).then_some("Cloudflare Workers production deploy") }
-            else if p0 == "pages" && matches!(p1.as_str(), "deploy" | "publish") { (!is_dry_run_args(&args) && !non_prod_env && !flag_value(&args, &["--branch", "-b"]).is_some_and(is_non_prod_name)).then_some("Cloudflare Pages production deploy") }
+            let non_prod_target = super::wrangler::is_non_prod_wrangler_target(&args, eff_cwd.as_deref(), allow_local_cfg);
+            if matches!(p0.as_str(), "deploy" | "publish") || (p0 == "versions" && p1 == "deploy") { (!is_dry_run_args(&args) && !non_prod_target).then_some("Cloudflare Workers production deploy") }
+            else if p0 == "pages" && matches!(p1.as_str(), "deploy" | "publish") { (!is_dry_run_args(&args) && !flag_value(&args, &["--env", "-e"]).is_some_and(is_non_prod_name) && !flag_value(&args, &["--branch", "-b"]).is_some_and(is_non_prod_name)).then_some("Cloudflare Pages production deploy") }
             else if p0 == "d1" && p1 == "migrations" && p2 == "apply" { (has_flag(&args, &["--remote"]) && !is_dry_run_args(&args)).then_some("Cloudflare D1 remote schema migration") }
-            else if p0 == "secret" && matches!(p1.as_str(), "put" | "delete" | "bulk") { (!is_dry_run_args(&args) && !non_prod_env).then_some("Cloudflare Workers production secret mutation") }
+            else if p0 == "secret" && matches!(p1.as_str(), "put" | "delete" | "bulk") { (!is_dry_run_args(&args) && !non_prod_target).then_some("Cloudflare Workers production secret mutation") }
             else { None }
         }
         "cf" => (positional_args(&args, &["-c", "--config", "-e", "--env", "--cwd"]).first().is_some_and(|s| s.eq_ignore_ascii_case("deploy")) && !is_dry_run_args(&args) && !flag_value(&args, &["--env", "-e"]).is_some_and(is_non_prod_name)).then_some("Cloudflare Workers production deploy"),
@@ -809,23 +816,29 @@ fn check_production_deploy_cmd(mut base: String, mut args: Vec<String>, depth: u
         _ => None,
     }
 }
-fn is_production_deploy_shell_inner(cmd: &str, depth: usize) -> Option<&'static str> {
+fn is_production_deploy_shell_inner(cmd: &str, cwd: Option<&str>, allow_local_cfg: bool, depth: usize) -> Option<&'static str> {
     if depth >= 4 { return None; }
-    let mut temp_vars = HashSet::new();
+    let init_cwd = cwd.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let (mut temp_vars, mut vars, mut cur_cwd) = (HashSet::new(), HashMap::new(), init_cwd.clone());
     for seg in shell_segments(cmd) {
-        let Some((head_low, rest)) = seg_head(&seg, &mut temp_vars) else { continue };
+        let ends_subshell = seg.last().is_some_and(|t| t.ends_with(')'));
+        let Some((head_low, rest)) = seg_head_with_vars(&seg, &mut temp_vars, &mut vars) else { continue };
         let base = cmd_base_name(&head_low);
-        if is_readonly_inspect_seg(&base, rest) { continue; }
-        if let Some(why) = check_production_deploy_cmd(base, strip_shell_redirects(rest), depth) { return Some(why); }
+        if base == "cd" { update_cwd(&mut cur_cwd, rest, &vars, &temp_vars); if ends_subshell { cur_cwd = init_cwd.clone(); } continue; }
+        if !is_readonly_inspect_seg(&base, rest) {
+            if let Some(why) = check_production_deploy_cmd(base, strip_shell_redirects(rest), cur_cwd.as_deref(), allow_local_cfg, depth) { return Some(why); }
+        }
+        if ends_subshell { cur_cwd = init_cwd.clone(); }
     }
     None
 }
 // Deterministic production-deploy / public-publish shell gate across major deploy CLIs and scripts.
-pub fn is_production_deploy_shell(cmd: &str) -> Option<&'static str> { is_production_deploy_shell_inner(cmd, 0) }
+pub fn is_production_deploy_shell_in(cmd: &str, cwd: Option<&str>) -> Option<&'static str> { is_production_deploy_shell_inner(cmd, cwd, true, 0) }
+pub fn is_production_deploy_shell(cmd: &str) -> Option<&'static str> { is_production_deploy_shell_in(cmd, None) }
 
 // One-way-door shell gate (production deploys, paid cloud VM provisioning, app restarts, outbound sends).
-pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
-    if let Some(why) = is_production_deploy_shell(cmd) { return Some(why); }
+pub fn is_one_way_shell_in(cmd: &str, cwd: Option<&str>) -> Option<&'static str> {
+    if let Some(why) = is_production_deploy_shell_in(cmd, cwd) { return Some(why); }
     if let Some(why) = is_hive_restart_shell(cmd) {
         return Some(why);
     }
@@ -877,6 +890,7 @@ pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> {
     }
     None
 }
+pub fn is_one_way_shell(cmd: &str) -> Option<&'static str> { is_one_way_shell_in(cmd, None) }
 
 pub fn is_verify_command(cmd: &str) -> bool {
     cmd.split(&[';', '\n', '&', '|'][..]).any(|seg| {

@@ -46,7 +46,7 @@ pub(super) fn dirty_file_count(folder: &str) -> usize {
     std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok().filter(|o| o.status.success()).map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count())
 }
 pub mod hook_state;
-mod approvals;
+pub mod approvals;
 mod live_sync;
 mod post_edit;
 mod retention;
@@ -225,7 +225,7 @@ pub mod connect {
 
 pub mod hook {
     use super::{canonical_folder, detect_agy_model_effort, hook_state, infer_project, mcp::{call, Hive}, normalize_host, normalize_rel_path, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT, RULE_CAPTURE};
-    use hive_protocol::rules::{bloat_report_scoped, bloat_report_staged, git_commit_target, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
+    use hive_protocol::rules::{bloat_report_scoped, git_commit_target, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
     use serde_json::{json, Value};
     use std::io::Read;
     use std::path::{Path, PathBuf};
@@ -638,7 +638,7 @@ pub mod hook {
                 if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd, &super::approvals::extract_tool_purpose(e)) { return Some(deny); }
                 if let Some((dir, commit_all)) = git_commit_target(cmd, &folder) {
                     if !dir.is_empty() && Path::new(&dir).is_dir() {
-                        let msg = bloat_report_staged(&dir).or_else(|| {
+                        let msg = super::approvals::check_bloat_staged_for_cmd(hive, &dir, cmd).or_else(|| {
                             if !commit_all { return None; }
                             let bh = if dir == folder { base_head.clone() } else { hook_state::session_base_head(&state_path, &dir, session) };
                             bloat_report_scoped(&dir, &bh, &[], &hook_state::touched_files(&state_path, session))

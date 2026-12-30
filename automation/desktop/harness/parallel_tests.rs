@@ -262,3 +262,52 @@ fn hive_app_channel_tag_distinguishes_inbox_from_ide_prompts_and_delegated_subag
     assert!(from_sub && touched.len() == 2, "subagent direct lookup must resolve touched files: from_sub={from_sub} touched={touched:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn check_bloat_waiver_and_wrangler_staging_config_verify_via_live_harness_paths() {
+    let (_seen, st, dir) = tmp("bloat-wrangler");
+    let ds = dir.to_string_lossy().into_owned();
+    let repo_name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").args(["-C", &ds]).args(a).status().unwrap().success());
+    git(&["init", "-q"]);
+    for i in 0..3 {
+        std::fs::write(dir.join(format!("src/s{i}.rs")), format!("pub fn s{i}() {{}}\n")).unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", &format!("s{i}")]);
+    }
+    std::fs::write(dir.join("src/s0.rs"), "pub fn s0() {}\npub mod f;\n").unwrap();
+    std::fs::write(dir.join("src/f1.rs"), "pub fn a() {}\n".repeat(220)).unwrap();
+    std::fs::write(dir.join("src/f2.rs"), "pub fn b() {}\n".repeat(220)).unwrap();
+    git(&["add", "src/s0.rs", "src/f1.rs", "src/f2.rs"]);
+
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let mock_hive = |m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+        if m == "GET" && p == "/api/approvals/apr-ok" {
+            return Ok(json!({"id": "apr-ok", "status": "approved", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 5_000}));
+        }
+        if m == "GET" && p == "/api/approvals/apr-pend" {
+            return Ok(json!({"id": "apr-pend", "status": "pending", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 5_000}));
+        }
+        if m == "GET" && p == "/api/approvals/apr-wrong" {
+            return Ok(json!({"id": "apr-wrong", "status": "approved", "action": "publish_action", "project": repo_name, "decided_at": now_ms - 5_000}));
+        }
+        Err("404 not found".into())
+    };
+    assert!(super::approvals::check_bloat_staged_with_hive(&mock_hive, &ds, None).is_some());
+    assert!(super::approvals::check_bloat_staged_with_hive(&mock_hive, &ds, Some("apr-ok")).is_none());
+    assert!(super::approvals::check_bloat_staged_with_hive(&mock_hive, &ds, Some("apr-pend")).is_some());
+    assert!(super::approvals::check_bloat_staged_with_hive(&mock_hive, &ds, Some("apr-wrong")).is_some());
+    assert!(super::approvals::check_bloat_staged_with_hive(&mock_hive, &ds, Some("apr-missing")).is_some());
+    assert!(super::approvals::check_bloat_staged_for_cmd(&mock_hive, &ds, "HIVE_BLOAT_APPROVAL=apr-ok git commit -m 'port'").is_none());
+    assert!(super::approvals::check_bloat_staged_for_cmd(&mock_hive, &ds, "HIVE_BLOAT_APPROVAL=apr-pend git commit -m 'port'").is_some());
+    assert_eq!(super::approvals::extract_shell_env_var("git commit -m 'HIVE_BLOAT_APPROVAL=apr-ok'", "HIVE_BLOAT_APPROVAL"), None);
+
+    // Staging-only relative wrangler --config passes approval gate; prod-route config stays gated.
+    std::fs::write(dir.join("wrangler.staging.toml"), "name = \"demo-web-staging\"\nmain = \"src/index.ts\"\n").unwrap();
+    std::fs::write(dir.join("wrangler.prod.toml"), "name = \"demo-web-staging\"\nroutes = [{ pattern = \"example.com/*\" }]\n").unwrap();
+    let pend_hive = |_: &str, _: &str, _: Option<&Value>| Ok(json!({"id": "apr-w", "status": "pending"}));
+    assert!(super::approvals::gate_shell_command_with(&st, &pend_hive, true, ("antigravity", &["s-w1"], &ds), "npx wrangler deploy --config wrangler.staging.toml", "Deploy staging", (std::time::Duration::ZERO, std::time::Duration::ZERO, 1)).is_none());
+    assert_eq!(super::approvals::gate_shell_command_with(&st, &pend_hive, true, ("antigravity", &["s-w2"], &ds), "npx wrangler deploy --config wrangler.prod.toml", "Deploy prod", (std::time::Duration::ZERO, std::time::Duration::ZERO, 1)).unwrap()["decision"], "deny");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1044,6 +1044,168 @@ fn checkpoint_porcelain_parsing_remote_probe_and_subagent_filtering() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn schema_and_migration_sql_files_exempt_from_bloat_while_sql_drop_and_procedural_sql_stay_enforced() {
+    for exempt in [
+        "migrations/001_init.sql", "d1/migrations/002_add_users.sql", "apps/api/d1/seed.sql",
+        "schema.sql", "db/schema.sql", "db/users.schema.sql", "db/app_schema.sql",
+        "db/schema_v2.sql", "schema.toml", "d1/spec.toml", "apps/web/d1/spec.toml",
+    ] {
+        assert!(is_schema_or_migration_file(exempt), "expected schema/migration exempt: {exempt}");
+        assert!(!is_source_file(exempt), "schema/migration file must not count as procedural source: {exempt}");
+    }
+    for counted in ["src/queries/analytics.sql", "migrations/runner.rs", "d1/client.ts", "src/schema.rs"] {
+        assert!(!is_schema_or_migration_file(counted), "unexpected schema/migration exemption: {counted}");
+        assert!(is_source_file(counted), "expected counted source file: {counted}");
+    }
+    let root = mk_git_temp("sql-mig");
+    std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    git_cmd(&root, &["add", "."]);
+    git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    std::fs::create_dir_all(root.join("d1/migrations")).unwrap();
+    std::fs::write(root.join("d1/migrations/001_init.sql"), "CREATE TABLE t (id INT);\n".repeat(1650)).unwrap();
+    std::fs::write(root.join("schema.sql"), "CREATE INDEX idx ON t(id);\n".repeat(500)).unwrap();
+    git_cmd(&root, &["add", "d1/migrations/001_init.sql", "schema.sql"]);
+    let rs = root.to_string_lossy().into_owned();
+    assert!(bloat_report_staged(&rs).is_none(), "atomic SQL migrations and schema.sql must not trip staged bloat or 1500 LOC cap");
+    assert!(bloat_report(&rs).is_none(), "atomic SQL migrations and schema.sql must not trip uncommitted bloat");
+    assert!(bloat_report_scoped(&rs, "HEAD", &[("d1/migrations/001_init.sql".into(), 600)], &[]).is_none());
+    // Destructive SQL DROP shell checks remain 100% enforced.
+    assert_eq!(has_sql_drop("sqlite3 app.db 'DROP TABLE users;'"), (true, false));
+    assert_eq!(has_sql_drop("psql -c 'DROP DATABASE demo;'"), (false, true));
+    assert!(is_destructive_shell("sqlite3 app.db 'DROP TABLE users;'").is_some());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn bloat_waiver_requires_owner_approved_scoped_fresh_approval_and_never_waives_hacks_or_caps() {
+    let root = mk_git_temp("bloat-waiver");
+    let repo_name = root.file_name().unwrap().to_string_lossy().into_owned();
+    let rs = root.to_string_lossy().into_owned();
+    for i in 0..3 {
+        std::fs::write(root.join(format!("src/seed{i}.rs")), format!("pub fn s{i}() {{}}\n")).unwrap();
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", &format!("seed{i}")]);
+    }
+    // Stage a >300-line multi-file feature port touching an existing file + new files (triggers staged line-count budget).
+    std::fs::write(root.join("src/seed0.rs"), "pub fn s0() {}\npub mod port;\n").unwrap();
+    std::fs::write(root.join("src/port_a.rs"), "pub fn a() {}\n".repeat(220)).unwrap();
+    std::fs::write(root.join("src/port_b.rs"), "pub fn b() {}\n".repeat(220)).unwrap();
+    git_cmd(&root, &["add", "src/seed0.rs", "src/port_a.rs", "src/port_b.rs"]);
+
+    let base_err = bloat_report_staged(&rs).expect("over-budget feature port without waiver must block");
+    assert!(base_err.contains("staged source lines") && base_err.contains("bloat_waiver") && base_err.contains("HIVE_BLOAT_APPROVAL="));
+    let fp = staged_diff_fingerprint(&rs).expect("staged diff fingerprint");
+    let now_ms: u64 = 1_760_000_000_000;
+
+    // 1. Valid owner-approved bloat_waiver bound by project, folder, summary token, or staged fingerprint -> PASS.
+    for valid in [
+        json!({"id": "apr-ok1", "status": "approved", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 60_000}),
+        json!({"id": "apr-ok2", "status": "approved", "action": "bloat_waiver", "folder": rs, "resolved_at": (now_ms / 1000) - 120}),
+        json!({"id": "apr-ok3", "status": "approved", "action": "bloat_waiver", "summary": format!("Approve feature port in {repo_name}"), "updated": now_ms - 10_000}),
+        json!({"id": "apr-ok4", "status": "approved", "action": "bloat_waiver", "detail": format!("staged_fingerprint:{fp}"), "decided_at": now_ms - 5_000}),
+        json!({"id": "apr-ok5", "status": "approved", "action": "bloat_waiver", "payload_hash": fp, "decided_at": now_ms - 5_000}),
+    ] {
+        let aid = valid["id"].as_str().unwrap();
+        assert_eq!(bloat_report_staged_with_waiver(&rs, Some(aid), Some(&valid), now_ms), None, "valid waiver must pass: {valid}");
+    }
+
+    // 2. Invalid approvals MUST stay blocked (pending, denied, used, wrong action, wrong repo, parent folder, unbound, stale >24h, auto-allowed, wrong fingerprint, wrong id).
+    for bad in [
+        json!({"id": "apr-b1", "status": "pending", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b2", "status": "denied", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b3", "status": "used", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b4", "status": "approved", "action": "publish_action", "project": repo_name, "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b5", "status": "approved", "action": "bloat_waiver", "project": "other-repo", "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b6", "status": "approved", "action": "bloat_waiver", "folder": "/tmp", "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b7", "status": "approved", "action": "bloat_waiver", "summary": "approved bloat", "detail": "ok", "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b8", "status": "approved", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - BLOAT_WAIVER_MAX_AGE_MS - 60_000}),
+        json!({"id": "apr-b9", "status": "approved", "action": "bloat_waiver", "project": repo_name}),
+        json!({"id": "apr-b10", "status": "approved", "action": "bloat_waiver", "project": repo_name, "always_allowed": true, "decided_at": now_ms - 1000}),
+        json!({"id": "apr-b11", "status": "approved", "action": "bloat_waiver", "project": repo_name, "detail": "fingerprint:0000000000000000", "decided_at": now_ms - 1000}),
+    ] {
+        let aid = bad["id"].as_str().unwrap();
+        assert!(bloat_report_staged_with_waiver(&rs, Some(aid), Some(&bad), now_ms).is_some(), "invalid waiver must block: {bad}");
+    }
+    let valid_ok = json!({"id": "apr-valid", "status": "approved", "action": "bloat_waiver", "project": repo_name, "decided_at": now_ms - 1000});
+    assert!(bloat_report_staged_with_waiver(&rs, Some("apr-other"), Some(&valid_ok), now_ms).is_some(), "mismatched approval id must block");
+    assert!(!is_valid_approval_id("../apr-1") && !is_valid_approval_id("apr 1") && is_valid_approval_id("apr-12ab_CD"));
+
+    // 3. Suppression hacks & >1500 LOC file caps MUST NEVER be waived even with a valid approved bloat_waiver!
+    std::fs::write(root.join("src/port_a.rs"), format!("{}\npub fn a() {{}}\n", concat!("#[allow(", "dead_", "code)]"))).unwrap();
+    git_cmd(&root, &["add", "src/port_a.rs"]);
+    assert!(bloat_report_staged_with_waiver(&rs, Some("apr-valid"), Some(&valid_ok), now_ms).unwrap().contains("dead-code suppression"));
+    std::fs::write(root.join("src/port_a.rs"), "pub fn a() {}\n".repeat(1510)).unwrap();
+    git_cmd(&root, &["add", "src/port_a.rs"]);
+    assert!(bloat_report_staged_with_waiver(&rs, Some("apr-valid"), Some(&valid_ok), now_ms).unwrap().contains("1,500"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn wrangler_config_staging_verification_is_unspoofable_and_fail_closed() {
+    let dir = std::env::temp_dir().join(format!("hive-wrangler-cfg-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let staging_dir = dir.join("staging");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+
+    // 1. Clean staging-only wrangler.toml -> ALLOWED.
+    let stg_toml = dir.join("wrangler.staging.toml");
+    std::fs::write(&stg_toml, "name = \"demo-web-staging\" # preview worker\nmain = \"src/index.ts\"\nworkers_dev = true\n# routes = [{ pattern = \"example.com/*\", custom_domain = true }]\n[vars]\nPUBLIC_URL = \"https://demo-web-staging.workers.dev\"\n").unwrap();
+    let cmd_stg = format!("npx wrangler deploy --config {}", stg_toml.display());
+    assert_eq!(is_production_deploy_shell(&cmd_stg), None);
+    assert_eq!(is_one_way_shell(&cmd_stg), None);
+    assert_eq!(is_production_deploy_shell(&format!("wrangler secret put API_KEY -c {}", stg_toml.display())), None);
+    assert_eq!(is_production_deploy_shell(&format!("wrangler versions deploy --config={}", stg_toml.display())), None);
+
+    // 2. Relative --config resolved via cwd OR `cd <dir> && ...` -> ALLOWED.
+    assert_eq!(is_production_deploy_shell_in("npx wrangler deploy --config wrangler.staging.toml", Some(&dir.to_string_lossy())), None);
+    assert_eq!(is_one_way_shell_in("npx wrangler deploy --config wrangler.staging.toml", Some(&dir.to_string_lossy())), None);
+    assert_eq!(is_production_deploy_shell(&format!("cd {} && npx wrangler deploy --config wrangler.staging.toml", dir.display())), None);
+    // Relative --config without cwd -> FAIL-CLOSED (BLOCKED).
+    assert_eq!(is_production_deploy_shell("npx wrangler deploy --config wrangler.staging.toml"), Some("Cloudflare Workers production deploy"));
+
+    // 3. Staging name WITH routes / route / [[routes]] / custom_domain / zone_name -> BLOCKED.
+    for (fname, body) in [
+        ("with_routes.toml", "name = \"demo-web-staging\"\nroutes = [{ pattern = \"example.com/*\" }]\n"),
+        ("with_route.toml", "name = \"demo-web-staging\"\nroute = \"example.com/*\"\n"),
+        ("with_arr_table.toml", "name = \"demo-web-staging\"\n[[routes]]\npattern = \"example.com/*\"\n"),
+        ("with_custom_domain.toml", "name = \"demo-web-staging\"\ncustom_domain = true\n"),
+        ("with_zone.toml", "name = \"demo-web-staging\"\nzone_name = \"example.com\"\n"),
+    ] {
+        let p = dir.join(fname);
+        std::fs::write(&p, body).unwrap();
+        assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {}", p.display())), Some("Cloudflare Workers production deploy"), "must block {fname}");
+    }
+
+    // 4. Spoofed staging path with prod worker name, OR prod root + [env.staging] without --env staging -> BLOCKED.
+    let spoof_path = staging_dir.join("wrangler.toml");
+    std::fs::write(&spoof_path, "name = \"demo-web\"\nmain = \"src/index.ts\"\n").unwrap();
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {}", spoof_path.display())), Some("Cloudflare Workers production deploy"));
+    let env_hijack = dir.join("env_hijack.toml");
+    std::fs::write(&env_hijack, "name = \"demo-web\"\n[env.staging]\nname = \"demo-web-staging\"\n").unwrap();
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {}", env_hijack.display())), Some("Cloudflare Workers production deploy"));
+
+    // 5. Missing config file -> BLOCKED (fail-closed).
+    assert_eq!(is_production_deploy_shell("wrangler deploy --config /nonexistent/staging/wrangler.toml"), Some("Cloudflare Workers production deploy"));
+
+    // 6. JSONC with commented-out routes -> ALLOWED; with active routes -> BLOCKED.
+    let ok_jsonc = dir.join("wrangler.preview.jsonc");
+    std::fs::write(&ok_jsonc, "{\n  // \"routes\": [{ \"pattern\": \"example.com/*\" }],\n  /* \"custom_domain\": true */\n  \"name\": \"api-preview\",\n  \"vars\": { \"URL\": \"https://api-preview.workers.dev\" },\n}\n").unwrap();
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {}", ok_jsonc.display())), None);
+    let bad_jsonc = dir.join("wrangler.bad.jsonc");
+    std::fs::write(&bad_jsonc, "{\n  \"name\": \"api-preview\",\n  \"routes\": [{ \"pattern\": \"example.com/*\", \"custom_domain\": true }]\n}\n").unwrap();
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {}", bad_jsonc.display())), Some("Cloudflare Workers production deploy"));
+
+    // 7. --name override rules, CLI --route/--env production, SSH remote isolation, and plain `wrangler deploy`.
+    assert_eq!(is_production_deploy_shell("wrangler deploy --name demo-web-staging"), None);
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --name demo-web-staging --config {}", dir.join("with_routes.toml").display())), Some("Cloudflare Workers production deploy"));
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {} --route example.com/*", stg_toml.display())), Some("Cloudflare Workers production deploy"));
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {} --env production", stg_toml.display())), Some("Cloudflare Workers production deploy"));
+    assert_eq!(is_production_deploy_shell(&format!("wrangler deploy --config {} --name demo-web", stg_toml.display())), Some("Cloudflare Workers production deploy"));
+    assert_eq!(is_production_deploy_shell(&format!("ssh prod-vm 'wrangler deploy --config {}'", stg_toml.display())), Some("Cloudflare Workers production deploy"));
+    assert_eq!(is_production_deploy_shell("wrangler deploy"), Some("Cloudflare Workers production deploy"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]
