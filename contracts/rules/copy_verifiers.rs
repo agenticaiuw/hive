@@ -246,6 +246,7 @@ mod tests {
     fn buried_decision_prose_catches_inline_forks_and_passes_answers() {
         assert!(check_buried_decision_prose("Root cause fixed. Which layout would you prefer?\n- Option A: Compact\n- Option B: Detailed").is_some());
         assert!(check_buried_decision_prose("How should we scope this rule?\n1. Project-only\n2. Global").is_some());
+        assert!(check_buried_decision_prose("### Concrete Simplification Options\n1. Collapse Task + Subagent.\n2. Collapse tabs 4 to 2.\n\nTell me which numbered items (e.g. 1 + 2) you want built.").is_some());
         assert!(check_buried_decision_prose("Root cause: stale cache key.\n\nFix:\n- Updated key\n- Added test").is_none());
         assert!(check_buried_decision_prose("```md\nWhich option?\n- A\n- B\n```").is_none());
     }

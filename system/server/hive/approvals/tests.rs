@@ -116,4 +116,14 @@ fn resolve_clarify_deduplicates_structured_answers_when_answer_echoes_fields() {
     let text = s(&row["text"]);
     assert_eq!(text.matches("Profile IDs: 123, 456").count(), 1, "must not duplicate structured answers: {text}");
     assert_eq!(text.matches("Scope: Staging").count(), 1, "must not duplicate structured answers: {text}");
+
+    // Custom "What to do instead" alternative bypasses preset options, records custom=true, and sends unmistakable wake copy.
+    let alt_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Audit gaps','audit gaps','[]','normal','needs',?,'direct',?,?)", args!(aid, ts, ts));
+    save_clarification_with_fields(&hive, alt_tid, "Found gaps", "What should I do next?", &json!([{"label":"Fix gaps now","recommended":true},{"label":"Not now — keep report"}]), &Value::Null);
+    let alt_res = answer_clarification_with_delivery(&hive, alt_tid, &json!({"choice":"Add DATA_LINEAGE.md first, skip floor plans","answer":"Add DATA_LINEAGE.md first, skip floor plans","custom":true,"option_index":null}), true).unwrap();
+    assert_eq!((alt_res["custom"].as_bool(), s(&alt_res["choice"]).as_str()), (Some(true), "Add DATA_LINEAGE.md first, skip floor plans"));
+    let alt_log = s(&hive.db.get("select text from log where task_id=? and who='owner' order by id desc limit 1", args!(alt_tid)).unwrap()["text"]);
+    assert!(alt_log.contains("custom instruction — do this instead") && alt_log.contains("Add DATA_LINEAGE.md first"), "unexpected custom log: {alt_log}");
+    let traj: Value = serde_json::from_str(&s(&hive.db.get("select data_json from objects where kind='clarification_trajectory' and scope=? order by id desc limit 1", args!(format!("task:{alt_tid}"))).unwrap()["data_json"])).unwrap();
+    assert_eq!((traj["custom"].as_bool(), traj["recommended"].as_bool()), (Some(true), Some(false)));
 }

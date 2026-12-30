@@ -76,7 +76,8 @@ pub fn answer_clarification_with_delivery(hive: &Arc<Hive>, task_id: i64, b: &Va
         let val = if pv.trim().is_empty() { choice.trim().to_string() } else { pv.trim().to_string() };
         saved_pref = crate::memory::save_profile_with_origin(&hive.db, &key, &val, &json!({"category": "operating_style", "task_id": task_id, "source": "Clarification decision", "context": short(&question, 220)})).is_ok();
     }
-    let mut resolved = json!({"task_id": task_id, "question": question, "options": open_data["options"], "chosen": choice.trim(), "answer": answer_text.trim(), "detail": detail.trim(), "option_index": idx, "recommended": opt["recommended"] == true, "saved_preference": saved_pref, "answered_at": now()});
+    let is_custom = b["custom"] == true || (idx.is_none() && resolved_answers.is_none() && open_data["options"].as_array().is_some_and(|a| !a.is_empty()) && !explicit_choice.is_empty());
+    let mut resolved = json!({"task_id": task_id, "question": question, "options": open_data["options"], "chosen": choice.trim(), "answer": answer_text.trim(), "detail": detail.trim(), "option_index": idx, "custom": is_custom, "recommended": !is_custom && opt["recommended"] == true, "saved_preference": saved_pref, "answered_at": now()});
     if open_data["fields"].as_array().is_some_and(|a| !a.is_empty()) { resolved["fields"] = open_data["fields"].clone(); }
     if let Some(ref ans_obj) = resolved_answers { resolved["answers"] = Value::Object(ans_obj.clone()); }
     if let Some(oid) = open.and_then(|r| r["id"].as_i64()) {
@@ -100,7 +101,8 @@ pub fn answer_clarification_with_delivery(hive: &Arc<Hive>, task_id: i64, b: &Va
         if explicit_choice.is_empty() || choice_redundant_with_summary { format!("Clarification selected:\n{structured_summary}") }
         else if detail.trim().is_empty() { format!("Clarification selected: {explicit_choice}\n{structured_summary}") }
         else { format!("Clarification selected: {explicit_choice} — {}\n{structured_summary}", detail.trim()) }
-    } else if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) }
+    } else if is_custom { format!("Clarification selected (custom instruction — do this instead): {}", choice.trim()) }
+    else if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) }
     else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
     if !note.trim().is_empty() && !note.trim().eq_ignore_ascii_case(choice.trim()) {
         reply.push_str(&format!("\nAdditional owner note: {}", note.trim()));
@@ -115,7 +117,7 @@ pub fn answer_clarification_with_delivery(hive: &Arc<Hive>, task_id: i64, b: &Va
     }
     hive.message_task_with_delivery(task_id, 0, &reply, "owner", 0, desktop_delivered)?;
     hive.bump();
-    let mut resp = json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "answer": answer_text.trim(), "saved_preference": saved_pref});
+    let mut resp = json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "answer": answer_text.trim(), "custom": is_custom, "saved_preference": saved_pref});
     if let Some(ans_obj) = resolved_answers { resp["answers"] = Value::Object(ans_obj); }
     Ok(resp)
 }

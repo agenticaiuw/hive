@@ -168,6 +168,40 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     host.querySelector<HTMLButtonElement>('[data-retry-provider="claude"]')!.click();
     await vi.waitFor(() => { expect(calls.some((c) => c.url === '/api/tasks/58/config' && c.body?.provider === 'claude')).toBe(true); });
     unmount(c4);
+
+    // "What to do instead" custom alternative works on options-only cards (Escape collapses, empty validates, sends custom:true + option_index:null)
+    const cAlt = mount(StructuredReviewCard, { target: host, props: { task: { id: 61, title: 'Audit gaps', status: 'needs', need: 'What next?' }, clarify: { question: 'What next?', options: [{ label: 'Fix now', recommended: true }, { label: 'Not now' }] }, onsubmitted } });
+    flushSync();
+    const toggleBtn = host.querySelector<HTMLButtonElement>('[data-clarify-custom-toggle="1"]')!;
+    expect(toggleBtn.textContent?.trim()).toBe('What to do instead');
+    expect(host.querySelector('[data-clarify-custom-form="1"]')).toBeNull();
+    toggleBtn.click(); flushSync();
+    const altInp = host.querySelector<HTMLInputElement>('[data-clarify-custom-input="1"]')!;
+    altInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); flushSync();
+    expect(host.querySelector('[data-clarify-custom-form="1"]')).toBeNull();
+    toggleBtn.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-clarify-custom-submit="1"]')!.click(); flushSync();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('what to do instead');
+    const altInp2 = host.querySelector<HTMLInputElement>('[data-clarify-custom-input="1"]')!;
+    altInp2.value = 'Document data lineage first'; altInp2.dispatchEvent(new Event('input', { bubbles: true }));
+    host.querySelector<HTMLButtonElement>('[data-clarify-custom-submit="1"]')!.click();
+    await vi.waitFor(() => { expect(calls.some((c) => c.url === '/api/tasks/61/clarify' && c.body?.custom === true && c.body?.option_index === null && c.body?.choice === 'Document data lineage first')).toBe(true); });
+    unmount(cAlt);
+
+    // Multi-field card also exposes "What to do instead" bypassing required fields; option-less needs card renders input open directly
+    const cMultiAlt = mount(StructuredReviewCard, { target: host, props: { task: { id: 62, title: 'Deploy', status: 'needs' }, clarify: { question: 'Configure', fields: [{ id: 'token', label: 'Token', kind: 'text', required: true }] }, onsubmitted } });
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-clarify-custom-toggle="1"]')!.click(); flushSync();
+    const mInp = host.querySelector<HTMLInputElement>('[data-clarify-custom-input="1"]')!;
+    mInp.value = 'Skip deploy and archive branch'; mInp.dispatchEvent(new Event('input', { bubbles: true }));
+    host.querySelector<HTMLButtonElement>('[data-clarify-custom-submit="1"]')!.click();
+    await vi.waitFor(() => { expect(calls.some((c) => c.url === '/api/tasks/62/clarify' && c.body?.custom === true && c.body?.choice === 'Skip deploy and archive branch')).toBe(true); });
+    unmount(cMultiAlt);
+
+    const cBare = mount(StructuredReviewCard, { target: host, props: { task: { id: 63, title: 'Open Q', status: 'needs', need: 'How should we proceed?' }, onsubmitted } });
+    flushSync();
+    expect(host.querySelector('[data-clarify-custom-input="1"]')).not.toBeNull();
+    unmount(cBare);
   });
 
   it('wires TaskDetailView rule/task link delegation, Listen/Mark done, selection-only Quote pill, collapsible sections, iframe bridge, and same-project stepper', async () => {

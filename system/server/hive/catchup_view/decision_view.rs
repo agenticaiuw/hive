@@ -10,7 +10,7 @@ pub fn render_decision_view(tid: i64, title: &str, why: &str, need: &str, clarif
     let prompt = if !cq.trim().is_empty() { cq.trim() } else if !need.trim().is_empty() { need.trim() } else { why.trim() };
     let has_opts = !opts.is_empty();
     let badge = if has_opts { "Choose an option" } else { "Needs your reply" };
-    let ph = if has_opts { "Optional details or custom answer…" } else { "Type your reply…" };
+    let ph = if has_opts { "What to do instead…" } else { "Type your reply…" };
     let init = serde_json::to_string(&json!({"tid":tid,"title":title,"prompt":prompt,"options":opts,"has_custom":has_custom})).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
     format!(
         r#"<section id="hive-decision" style="margin:0 0 14px;padding:16px 18px;border-radius:14px;background:var(--surface,#191714);border:1px solid rgb(235 184 82 / .38)"><div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hive-tag" style="background:var(--honey-surface);color:var(--honey)">{badge}</span><strong style="font-size:14.5px;flex:1" id="hd-q"></strong>{toggle}</div><div id="hd-viz" style="margin:0 0 12px"></div><div id="hd-opts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px"></div><div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap"><input id="hd-note" data-draft="decision:{tid}" type="text" placeholder="{ph}" style="flex:1;min-width:200px"><button type="button" class="primary" id="hd-go">Choose &amp; continue</button></div><div id="hd-msg" style="margin-top:8px;font-size:12.5px;color:var(--good);display:none"></div></section>
