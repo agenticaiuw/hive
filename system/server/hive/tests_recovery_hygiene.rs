@@ -134,11 +134,11 @@ fn core_vs_personal_rule_separation_gates_personal_worktree_and_utc_rules_by_act
 
 #[test]
 fn cross_project_wildcard_footprints_never_auto_wire_unrelated_projects_while_same_project_and_global_tags_serialize() {
-    for tag in ["gpu:colab", "colab:a100", "deploy:prod", "lock:db", "device:mac", "phone:iphone", "mac:studio", "vm:builder", "browser:safari"] {
+    for tag in ["gpu:colab", "compute:a100", "deploy:prod", "lock:db", "device:mac", "phone:iphone", "mac:studio", "vm:builder", "browser:safari"] {
         assert!(Hive::is_global_resource_footprint(tag), "expected global resource tag: {tag}");
         assert!(!Hive::footprints_overlap("**", tag) && !Hive::footprints_overlap("*", tag) && !Hive::footprints_overlap(".", tag), "wildcard must never overlap global tag {tag}");
     }
-    for local in ["**", "*", ".", "./", "/tmp/proj-a/**", "src/app.rs", "gpu:.", "deploy:/etc"] {
+    for local in ["**", "*", ".", "./", "/tmp/proj-a/**", "src/app.rs", "gpu:.", "deploy:/etc", "colab:a100"] {
         assert!(!Hive::is_global_resource_footprint(local), "expected local footprint: {local}");
     }
     let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());

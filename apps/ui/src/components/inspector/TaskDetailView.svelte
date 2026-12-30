@@ -151,7 +151,7 @@
       return;
     }
     if (/^https?:\/\//i.test(href)) { void hiveNative.fs.openExternal(href); return; }
-    const pm = href.match(/^([^:\s][^:]*?)(?::(\d+))?$/); if (pm?.[1]) { const ln = Number(pm[2] || 0); onopenfile({ path: pm[1], taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); }
+    const pm = href.match(/^([^:\s][^:]*?)(?::L?(\d+)(?:(?:-L?\d+)?(?:,\s*L?\d+(?:-L?\d+)?)*|:\d+)?)?$/i); if (pm?.[1]) { const ln = Number(pm[2] || 0); onopenfile({ path: pm[1], taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); }
   }
   const handleRichClick = (e: MouseEvent): void => { const a = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href], a[data-hive-href], a[data-hive-file], a[data-hive-lightbox]'); if (!a) return; const h = a.dataset.hiveHref || a.getAttribute('href') || ''; if (a.dataset.hiveLightbox || a.dataset.hiveFile || /^(?:hive:|https?:)/i.test(h)) { e.preventDefault(); openHiveTarget(h, a); } };
   const handleActClick = (e: MouseEvent): void => { const hiveHref = extractClickedHiveHref(e.target); if (hiveHref) { e.preventDefault(); openHiveTarget(hiveHref, (e.target as Element | null)?.closest<HTMLElement>('a')); return; } const a = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href]'); const h = a?.getAttribute('href') || ''; if (/^https?:\/\//i.test(h)) { e.preventDefault(); openHiveTarget(h, a); } };

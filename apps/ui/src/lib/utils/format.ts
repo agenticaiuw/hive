@@ -116,13 +116,17 @@ function maskMath(text: string, tokens: string[]): string {
 
 export interface OutcomeVisual { src: string; alt: string; }
 const F_EXT = 'md|markdown|mdx|txt|pdf|html|htm|sh|bash|zsh|rs|swift|py|js|mjs|cjs|ts|tsx|jsx|svelte|json|toml|yaml|yml|css|scss|sql|lean|c|h|cpp|go|java|kt|csv|tsv|xml|png|jpg|jpeg|webp|svg|tex';
-const CODE_F_RE = new RegExp(`^(?:~\\/|\\.\\.?\\/|\\/)?(?:[A-Za-z0-9_.-]+\\/)*[A-Za-z0-9_.-]+\\.(?:${F_EXT})(?::\\d+(?:-\\d+)?)?$`, 'i');
-const PROSE_F_RE = new RegExp(`https?:\\/\\/[^\\s<>"')]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|(?<![A-Za-z0-9_@/.:-])((?:~\\/|\\.\\.?\\/|\\/)?(?:[A-Za-z0-9_.-]+\\/)*[A-Za-z0-9_.-]+\\.(?:${F_EXT})(?::\\d+(?:-\\d+)?)?)(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])`, 'gi');
+const F_PATH = `(?:~\\/|\\.\\.?\\/|\\/)?(?:[A-Za-z0-9_.-]+\\/)*[A-Za-z0-9_.-]+\\.(?:${F_EXT})`;
+const F_LINE_CODE = ':L?\\d+(?:(?:-L?\\d+)?(?:,\\s*L?\\d+(?:-L?\\d+)?)*|:\\d+)';
+const F_LINE_PROSE = ':L?\\d+(?:(?:-L?\\d+)?(?:,L?\\d+(?:-L?\\d+)?)*|:\\d+)';
+const CODE_F_RE = new RegExp(`^${F_PATH}(?:${F_LINE_CODE})?$`, 'i');
+const PROSE_F_RE = new RegExp(`https?:\\/\\/[^\\s<>"')]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|(?<![A-Za-z0-9_@/.:-])(${F_PATH}(?:${F_LINE_PROSE})?)(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])`, 'gi');
+const FILE_LOC_RE = /^(.*?):L?(\d+)(?:(?:-L?\d+)?(?:,\s*L?\d+(?:-L?\d+)?)*|:\d+)$/i;
 const ROUTE_RE = /(?<![A-Za-z0-9_@:/-])(?:(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})|\/api\/tasks\/(\d+)\/view)(?![A-Za-z0-9_/-])/gi;
 const RULE_RE = /https?:\/\/[^\s<>"')]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?<![A-Za-z0-9_/:.-])R(\d{1,5})(?![A-Za-z0-9_-])/g;
 const IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|heic)(?:[?#]|$)/i;
 const CHEV_SVG = '<svg class="md-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25 8 9.75l3.5-3.5"/></svg>';
-const fileLink = (raw: string, inner: string): string => { const m = raw.match(/^(.*):(\d+)(?:-\d+)?$/), p = (m?.[1] ?? raw).replace(/^\.\//, ''), ln = m?.[2] ?? '', h = `hive://file?path=${encodeURIComponent(p)}${ln ? `#L${ln}` : ''}`; return `<a href="${escapeHtml(h)}" class="hive-link hive-file-link" data-hive-file="${escapeHtml(p)}"${ln ? ` data-hive-line="${escapeHtml(ln)}"` : ''} data-hive-href="${escapeHtml(h)}" title="${escapeHtml(raw)}">${inner}</a>`; };
+const fileLink = (raw: string, inner: string): string => { const m = raw.match(FILE_LOC_RE), p = (m?.[1] ?? raw).replace(/^\.\//, ''), ln = m?.[2] && Number(m[2]) > 0 ? String(Number(m[2])) : '', h = `hive://file?path=${encodeURIComponent(p)}${ln ? `#L${ln}` : ''}`; return `<a href="${escapeHtml(h)}" class="hive-link hive-file-link" data-hive-file="${escapeHtml(p)}"${ln ? ` data-hive-line="${escapeHtml(ln)}"` : ''} data-hive-href="${escapeHtml(h)}" title="${escapeHtml(raw)}">${inner}</a>`; };
 const hiveLink = (h: string, inner: string, title?: string): string => { const fm = h.match(/^hive:\/\/file\?([^#]+)/i), p = fm?.[1] ? (new URLSearchParams(fm[1]).get('path') ?? '') : '', ln = h.match(/#L(\d+)/i)?.[1] ?? ''; return `<a href="${escapeHtml(h)}" class="hive-link" data-hive-href="${escapeHtml(h)}"${p ? ` data-hive-file="${escapeHtml(p)}"` : ''}${ln ? ` data-hive-line="${escapeHtml(ln)}"` : ''}${title ? ` title="${escapeHtml(title)}"` : ''}>${inner}</a>`; };
 function linkifyBareHive(seg: string, stash: (h: string) => string): string {
   return seg.replace(BARE_HIVE_LINK_RE, (rawEsc) => {

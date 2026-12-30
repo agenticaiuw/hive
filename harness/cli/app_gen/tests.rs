@@ -34,9 +34,10 @@ fn generates_wkwebview_shell_ui_bundle_hot_reload_and_cli_scaffold() {
     assert_eq!((spec.name.as_str(), spec.bundle_id.as_str()), ("Focus Timer", "app.hive.generated.focus-timer"));
     let paths = write_app_scaffold(&tmp, &spec).expect("scaffold");
     assert!(paths.plist_path.exists() && paths.source_path.exists());
-    for f in ["index.html", "style.css", "app.js", "tokens.json", "inter.woff2"] {
+    for f in ["index.html", "style.css", "app.js", "tokens.json"] {
         assert!(paths.ui_dir.join(f).exists(), "missing ui/{f}");
     }
+    assert!(!paths.ui_dir.join("inter.woff2").exists(), "inter.woff2 must not be bundled unless requested");
     let plist = std::fs::read_to_string(&paths.plist_path).unwrap();
     assert!(plist.contains("app.hive.generated.focus-timer") && plist.contains("<string>Focus Timer</string>"));
     let swift = std::fs::read_to_string(&paths.source_path).unwrap();
@@ -50,9 +51,10 @@ fn generates_wkwebview_shell_ui_bundle_hot_reload_and_cli_scaffold() {
     assert!(swift.contains("HiveAppStateStore") && swift.contains("\"--cli\"") && swift.contains("state.json") && swift.contains("\"ui_dir\""));
     assert!(!swift.contains("0xEB") && !swift.contains("honey"));
     let html = std::fs::read_to_string(paths.ui_dir.join("index.html")).unwrap();
-    assert!(html.contains("style.css") && html.contains("app.js") && html.contains("data-template=\"timer\""));
+    assert!(html.contains("style.css") && html.contains("app.js") && html.contains("data-template=\"timer\"") && html.contains("content=\"light dark\""));
     let css = std::fs::read_to_string(paths.ui_dir.join("style.css")).unwrap();
-    assert!(css.contains("color-scheme: dark") && css.contains("#0e0f12") && css.contains("#5b9bf8") && css.contains("Inter"));
+    assert!(css.contains("color-scheme: light dark") && css.contains("@media (prefers-color-scheme: dark)") && css.contains("#0e0f12") && css.contains("#5b9bf8") && css.contains("system-ui, -apple-system, BlinkMacSystemFont, sans-serif"));
+    assert!(!css.contains("inter.woff2") && !css.contains("font-family: \"Inter\""));
     assert!(css.contains("14px") && css.contains("10px") && css.contains("999px"));
     assert!(!css.to_ascii_lowercase().contains("#ebb852") && !css.to_ascii_lowercase().contains("#f0b43a"));
     let js = std::fs::read_to_string(paths.ui_dir.join("app.js")).unwrap();
@@ -78,5 +80,9 @@ fn supports_templates_overrides_and_build_result_schema() {
     assert_eq!(std::fs::read_to_string(ui_dir.join("index.html")).unwrap(), "<!doctype html><html><body>custom</body></html>");
     assert!(std::fs::read_to_string(ui_dir.join("style.css")).unwrap().contains("--accent: #5b9bf8"));
     assert_eq!(std::fs::read_to_string(ui_dir.join("app.js")).unwrap(), "console.log('ok');");
+    let with_inter = AppSpec::from_json(&json!({ "name": "Inter App", "font": "Inter", "launch": false })).expect("inter spec");
+    let inter_paths = write_app_scaffold(&tmp, &with_inter).expect("inter scaffold");
+    assert!(inter_paths.ui_dir.join("inter.woff2").exists());
+    assert!(std::fs::read_to_string(inter_paths.ui_dir.join("style.css")).unwrap().contains("url(\"inter.woff2\")"));
     let _ = std::fs::remove_dir_all(&tmp);
 }

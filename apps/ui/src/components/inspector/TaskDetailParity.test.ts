@@ -473,4 +473,70 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(host.querySelector('[data-step-time="1"]')?.textContent?.trim()).toBe('3m');
     unmount(timeView);
   });
+
+  it('linkifies file:line and multi-range inline code/prose references without false positives and opens the Right Panel viewer at the first line', () => {
+    const md = [
+      'Inline code: `file.rs:42`, `file.rs:1,21-42`, `file.svelte:15-16,169`, `system/server/hive/parking.rs:1,21-42`, `apps/ui/verify/deslop-dom.mjs:278`, `harness/cli/app_gen/ui.rs:15-16,169`, `src/app.ts:42:7`, `src/app.ts:L10-L20`, `src/app.ts:1, 21-42`, `src/app.ts:0`, and `src/bare.ts`.',
+      'Plain prose: file.rs:42, file.rs:1,21-42, and file.svelte:15-16,169.',
+      'Ignored: 17:03, `17:03`, `foo:bar`, `key:123`, `{"path":"a.rs:1"}`, `json`, https://example.com/file.rs:42, http://127.0.0.1:8790/apps/ui/a.ts:12, and `https://example.com/a.rs:42`.',
+      '```rs',
+      'system/server/hive/parking.rs:1,21-42',
+      'file.rs:42',
+      '```',
+    ].join('\n');
+    const html = renderRichMarkdown(md);
+    const wrap = document.createElement('div');
+    wrap.innerHTML = html;
+
+    const links = [...wrap.querySelectorAll<HTMLAnchorElement>('a[data-hive-file]')].map((a) => ({
+      path: a.dataset.hiveFile,
+      line: a.dataset.hiveLine ?? null,
+      text: a.textContent,
+      inCode: Boolean(a.querySelector('code.md-code')),
+    }));
+    expect(links).toEqual([
+      { path: 'file.rs', line: '42', text: 'file.rs:42', inCode: true },
+      { path: 'file.rs', line: '1', text: 'file.rs:1,21-42', inCode: true },
+      { path: 'file.svelte', line: '15', text: 'file.svelte:15-16,169', inCode: true },
+      { path: 'system/server/hive/parking.rs', line: '1', text: 'system/server/hive/parking.rs:1,21-42', inCode: true },
+      { path: 'apps/ui/verify/deslop-dom.mjs', line: '278', text: 'apps/ui/verify/deslop-dom.mjs:278', inCode: true },
+      { path: 'harness/cli/app_gen/ui.rs', line: '15', text: 'harness/cli/app_gen/ui.rs:15-16,169', inCode: true },
+      { path: 'src/app.ts', line: '42', text: 'src/app.ts:42:7', inCode: true },
+      { path: 'src/app.ts', line: '10', text: 'src/app.ts:L10-L20', inCode: true },
+      { path: 'src/app.ts', line: '1', text: 'src/app.ts:1, 21-42', inCode: true },
+      { path: 'src/app.ts', line: null, text: 'src/app.ts:0', inCode: true },
+      { path: 'src/bare.ts', line: null, text: 'src/bare.ts', inCode: true },
+      { path: 'file.rs', line: '42', text: 'file.rs:42', inCode: false },
+      { path: 'file.rs', line: '1', text: 'file.rs:1,21-42', inCode: false },
+      { path: 'file.svelte', line: '15', text: 'file.svelte:15-16,169', inCode: false },
+    ]);
+    const pre = wrap.querySelector('pre.md-pre code');
+    expect(pre?.querySelectorAll('a').length).toBe(0);
+    expect(pre?.textContent).toContain('system/server/hive/parking.rs:1,21-42');
+
+    const plain = linkifyPlainText('At 17:03 checked file.rs:1,21-42 and https://example.com/a.rs:42');
+    expect(plain).toContain('data-hive-file="file.rs" data-hive-line="1"');
+    expect(plain).not.toContain('17:03</a>');
+    expect(plain).not.toContain('data-hive-file="a.rs"');
+
+    const onopenfile = vi.fn(), host = document.createElement('div');
+    document.body.appendChild(host);
+    const view = mount(TaskDetailView, {
+      target: host,
+      props: {
+        task: { id: 81, title: 'File refs', status: 'done' },
+        outcome: { id: 81, title: 'File refs', status: 'done', outcome: 'Updated `system/server/hive/parking.rs:1,21-42` and `harness/cli/app_gen/ui.rs:15-16,169`.' },
+        devMode: false, now: 1_700_000_000_000,
+        onback: vi.fn(), onopenfile, onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    host.querySelector<HTMLElement>('a[data-hive-file="system/server/hive/parking.rs"] code')!.click();
+    expect(onopenfile).toHaveBeenNthCalledWith(1, { path: 'system/server/hive/parking.rs', taskId: 81, line: 1 });
+    host.querySelector<HTMLElement>('a[data-hive-file="harness/cli/app_gen/ui.rs"] code')!.click();
+    expect(onopenfile).toHaveBeenNthCalledWith(2, { path: 'harness/cli/app_gen/ui.rs', taskId: 81, line: 15 });
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:openNative', body: { target: 'apps/ui/verify/deslop-dom.mjs:278' } } }));
+    expect(onopenfile).toHaveBeenNthCalledWith(3, { path: 'apps/ui/verify/deslop-dom.mjs', taskId: 81, line: 278 });
+    unmount(view);
+  });
 });

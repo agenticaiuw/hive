@@ -46,7 +46,7 @@ impl Hive {
         matches!(
             prefix,
             "gpu" | "compute" | "resource" | "quota" | "provider" | "device" | "account" | "deploy" | "env" | "service" | "lock"
-                | "colab" | "phone" | "mac" | "vm" | "browser"
+                | "phone" | "mac" | "vm" | "browser"
         )
     }
 

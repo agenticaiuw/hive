@@ -11,6 +11,7 @@ import {
   auditStaticSource,
   CHECK_GROUPS,
   parseGitDiffAddedLines,
+  resolveProfile,
   STYLE_PACKS,
 } from './deslop-verify.mjs';
 import { findChrome } from './headless-browser.mjs';
@@ -23,7 +24,17 @@ const CUSTOM_PROFILE = Object.freeze({
   ban_middle_dot: true, ban_native_select: true, ban_uppercase_eyebrows: true, ban_gradients: true,
   ban_glows: true, ban_emoji_sparkles: true, ban_curved_charts: true, ban_button_arrows: true,
   ban_zero_padded_markers: true, max_primary_buttons: 1, max_font_sizes: 5, ban_mono_nav: true, ban_unstyled_scrollbars: true,
+  ban_left_accent_bars: true, ban_bare_confirm_buttons: true, ban_row_inline_delete_x: true,
+  ban_ai_buzzwords: true, ban_redundant_filler_subtitles: true, max_decision_option_words: 24,
+  max_card_words: 90, max_static_card_words: 110, max_section_words: 140, max_card_elements: 18,
+  max_card_pills: 4, max_viewport_controls: 45, max_card_bordered_boxes: 5, max_row_lines: 3,
+  routine_badge_ratio_threshold: 0.5,
 });
+const TASTE_AND_BUDGET_CODES = [
+  'colored-left-border', 'bare-confirm-label', 'repeated-row-delete', 'ai-buzzword-copy',
+  'redundant-row-subtitle', 'sprawling-decision-options', 'card-word-bloat', 'card-element-bloat',
+  'excessive-pills', 'viewport-control-bloat', 'border-clutter-density', 'row-line-clutter', 'routine-badge-ratio',
+];
 
 const SLOP_HTML = `<!doctype html>
 <html lang="en">
@@ -290,12 +301,18 @@ test('universal anti-slop static audit runs ON BY DEFAULT on light & dark UIs wi
   // Real structural AI slop is caught ON BY DEFAULT
   const slopDefault = auditStaticSource(SLOP_HTML, 'slop.html');
   const defaultCodes = new Set(slopDefault.violations.map(v => v.code));
-  for (const expected of ['nested-border-depth', 'colored-left-border', 'card-word-bloat', 'card-element-bloat', 'excessive-pills', 'duplicate-adjacent-content', 'nested-modals']) {
+  for (const expected of ['nested-border-depth', 'duplicate-adjacent-content', 'nested-modals']) {
     assert.ok(defaultCodes.has(expected), `expected universal anti-slop violation "${expected}", got: ${[...defaultCodes].join(', ')}`);
   }
-  // Style-pack taste checks MUST stay OFF by default!
-  for (const styleOnly of ['bg-luminance-cap', 'banned-color-hue', 'raw-select', 'middle-dot-separator', 'decorative-gradient', 'grid-background', 'sparkle-icon', 'emoji-icon', 'uppercase-eyebrow', 'curved-or-gradient-chart']) {
+  // Style-pack taste & density-budget checks MUST stay OFF by default!
+  for (const styleOnly of ['bg-luminance-cap', 'banned-color-hue', 'raw-select', 'middle-dot-separator', 'decorative-gradient', 'grid-background', 'sparkle-icon', 'emoji-icon', 'uppercase-eyebrow', 'curved-or-gradient-chart', ...TASTE_AND_BUDGET_CODES]) {
     assert.ok(!defaultCodes.has(styleOnly), `style-pack check "${styleOnly}" must be OFF by default`);
+  }
+  // Opt-in profile catches moved taste & density-budget checks in static HTML
+  const slopStrict = auditStaticSource(SLOP_HTML, 'slop.html', { profile: CUSTOM_PROFILE });
+  const strictCodes = new Set(slopStrict.violations.map(v => v.code));
+  for (const expected of ['colored-left-border', 'card-word-bloat', 'card-element-bloat', 'excessive-pills']) {
+    assert.ok(strictCodes.has(expected), `expected profile static violation "${expected}", got: ${[...strictCodes].join(', ')}`);
   }
 });
 
@@ -318,16 +335,16 @@ test('Swift static checks catch universal SwiftUI slop by default and style-pack
 
   const slopSwift = auditStaticSource(SLOP_SWIFT, 'SlopPanel.swift');
   const codes = new Set(slopSwift.violations.map(v => v.code));
-  for (const expected of ['nested-border-depth', 'colored-left-border', 'excessive-pills', 'duplicate-adjacent-content', 'scroll-fade-trap', 'nested-modals']) {
+  for (const expected of ['nested-border-depth', 'duplicate-adjacent-content', 'scroll-fade-trap', 'nested-modals']) {
     assert.ok(codes.has(expected), `expected universal Swift violation "${expected}", got: ${[...codes].join(', ')}`);
   }
-  for (const styleOnly of ['bg-luminance-cap', 'banned-color-hue', 'middle-dot-separator', 'decorative-gradient', 'chromatic-glow', 'sparkle-icon', 'emoji-icon']) {
+  for (const styleOnly of ['bg-luminance-cap', 'banned-color-hue', 'middle-dot-separator', 'decorative-gradient', 'chromatic-glow', 'sparkle-icon', 'emoji-icon', 'colored-left-border', 'excessive-pills']) {
     assert.ok(!codes.has(styleOnly), `Swift style-pack check "${styleOnly}" must be OFF by default`);
   }
 
   const strictSwift = auditStaticSource(SLOP_SWIFT, 'SlopPanel.swift', { profile: CUSTOM_PROFILE });
   const strictCodes = new Set(strictSwift.violations.map(v => v.code));
-  for (const expected of ['bg-luminance-cap', 'banned-color-hue', 'middle-dot-separator', 'decorative-gradient', 'chromatic-glow', 'sparkle-icon', 'emoji-icon']) {
+  for (const expected of ['bg-luminance-cap', 'banned-color-hue', 'middle-dot-separator', 'decorative-gradient', 'chromatic-glow', 'sparkle-icon', 'emoji-icon', 'colored-left-border', 'excessive-pills']) {
     assert.ok(strictCodes.has(expected), `expected Swift style-pack violation "${expected}", got: ${[...strictCodes].join(', ')}`);
   }
 });
@@ -375,20 +392,21 @@ test('DOM/CSS geometry audit verifies universal checks on light & dark UIs and o
     assert.deepEqual((await auditDeslopUrl(cleanDarkPath, { chromePath: chrome })).violations, []);
     assert.deepEqual((await auditDeslopUrl(cleanLightPath, { chromePath: chrome })).violations, []);
 
-    // 2. Default universal DOM checks catch structural slop (including overflow, overlap, clipped text, duplicates, pills)
+    // 2. Default universal DOM checks catch structural slop (including overflow, overlap, clipped text, duplicates)
     const slopDefault = await auditDeslopUrl(slopPath, { chromePath: chrome });
     const defCodes = new Set(slopDefault.violations.map(v => v.code));
     for (const expected of [
-      'nested-border-depth', 'colored-left-border', 'concentric-corners',
-      'card-word-bloat', 'card-element-bloat', 'excessive-pills', 'input-multi-label', 'routine-badge-ratio', 'duplicate-adjacent-content',
+      'nested-border-depth', 'concentric-corners', 'input-multi-label', 'duplicate-adjacent-content',
       'horizontal-overflow', 'severe-overlap', 'clipped-text', 'ragged-alignment', 'unaligned-numbers', 'weight-shift-selection', 'scroll-fade-trap',
       'nested-modals', 'stacked-toasts', 'non-clickable-row',
     ]) {
       assert.ok(defCodes.has(expected), `expected universal DOM violation "${expected}", got: ${[...defCodes].join(', ')}`);
     }
-    assert.ok(!defCodes.has('raw-select') && !defCodes.has('decorative-gradient') && !defCodes.has('banned-color-hue'), 'style-pack checks must not fire by default');
+    for (const styleOnly of ['raw-select', 'decorative-gradient', 'banned-color-hue', ...TASTE_AND_BUDGET_CODES]) {
+      assert.ok(!defCodes.has(styleOnly), `style-pack DOM check "${styleOnly}" must not fire by default`);
+    }
 
-    // 3. Opt-in JSON profile activates style-pack checks on both slop and light UIs
+    // 3. Opt-in JSON profile activates style-pack & moved taste/budget checks on both slop and light UIs
     const slopStrict = await auditDeslopUrl(slopPath, { chromePath: chrome, profile: CUSTOM_PROFILE });
     const strictCodes = new Set(slopStrict.violations.map(v => v.code));
     for (const expected of [
@@ -396,6 +414,7 @@ test('DOM/CSS geometry audit verifies universal checks on light & dark UIs and o
       'decorative-gradient', 'grid-background', 'chromatic-glow', 'bezel-chrome', 'pulsing-dot',
       'emoji-icon', 'sparkle-icon', 'curved-or-gradient-chart', 'button-arrow',
       'zero-padded-marker', 'multiple-primary-buttons', 'font-size-budget', 'mono-nav-control', 'unstyled-scrollbar',
+      'colored-left-border', 'card-word-bloat', 'card-element-bloat', 'excessive-pills', 'routine-badge-ratio',
     ]) {
       assert.ok(strictCodes.has(expected), `expected style-pack DOM violation "${expected}", got: ${[...strictCodes].join(', ')}`);
     }
@@ -423,7 +442,7 @@ test('static audit excludes visually-hidden controls and reports accurate CSS li
     '  <select id="visible-raw"><option>c</option></select>',
     '</body></html>',
   ].join('\n');
-  const res = auditStaticSource(html, 'mixed.html', { profile: { ban_native_select: true } });
+  const res = auditStaticSource(html, 'mixed.html', { profile: { ban_native_select: true, ban_left_accent_bars: true } });
   const stripe = res.violations.find(v => v.code === 'colored-left-border');
   const fade = res.violations.filter(v => v.code === 'scroll-fade-trap');
   const rawSel = res.violations.filter(v => v.code === 'raw-select');
@@ -487,12 +506,12 @@ test('diff mode flags only newly added (+) lines across HTML and Swift and exits
   }
 });
 
-test('universal anti-clutter catches redundant row subtitles, sprawling decision options, and nested v5-modal dialogs', async t => {
+test('nested modals stay universal; redundant row subtitles, sprawling decision options, and profile row_selectors are opt-in', async t => {
   const clutteredHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
     body { margin:0; background:#0e0f12; color:#f3f4f6; font:14px system-ui,sans-serif; }
     .row { display:flex; align-items:center; justify-content:space-between; padding:10px; }
     .pill { padding:2px 8px; border-radius:999px; background:#17251b; color:#8fc79a; }
-    .v5-modal { position:fixed; inset:20px; background:#15171c; }
+    .modal { position:fixed; inset:20px; background:#15171c; }
     .decision-options button { display:block; width:260px; padding:12px; text-align:left; }
   </style></head><body>
     <div class="row"><span>iPhone App<small>v1.0 — Up to date</small></span><i class="pill">Up to date</i></div>
@@ -505,10 +524,18 @@ test('universal anti-clutter catches redundant row subtitles, sprawling decision
         <small>Third line of redundant helper copy.</small>
       </button>
     </div>
-    <div class="v5-modal" role="dialog"><dialog open>Nested floating modal</dialog></div>
+    <div class="modal" role="dialog"><dialog open>Nested floating modal</dialog></div>
   </body></html>`;
-  const staticRes = auditStaticSource(clutteredHtml, 'cluttered.html');
-  const staticCodes = new Set(staticRes.violations.map(v => v.code));
+  const customRowHtml = `<!doctype html><html><body><div class="v5-srow"><strong>Alpha title</strong><small>Alpha title</small></div></body></html>`;
+
+  const defaultCodes = new Set(auditStaticSource(clutteredHtml, 'cluttered.html').violations.map(v => v.code));
+  assert.ok(defaultCodes.has('nested-modals'), `expected nested-modals, got: ${[...defaultCodes].join(', ')}`);
+  assert.ok(!defaultCodes.has('redundant-row-subtitle'), 'redundant-row-subtitle must be OFF by default');
+  assert.ok(!defaultCodes.has('sprawling-decision-options'), 'sprawling-decision-options must be OFF by default');
+  assert.deepEqual(auditStaticSource(customRowHtml, 'custom-row.html', { profile: { ban_redundant_filler_subtitles: true } }).violations, [], 'hardcoded .v5-srow must not match unless supplied via row_selectors');
+  assert.deepEqual(auditStaticSource(customRowHtml, 'custom-row.html', { profile: { ban_redundant_filler_subtitles: true, row_selectors: ['.v5-srow'] } }).violations.map(v => v.code), ['redundant-row-subtitle']);
+
+  const staticCodes = new Set(auditStaticSource(clutteredHtml, 'cluttered.html', { profile: CUSTOM_PROFILE }).violations.map(v => v.code));
   assert.ok(staticCodes.has('redundant-row-subtitle'), `expected redundant-row-subtitle, got: ${[...staticCodes].join(', ')}`);
   assert.ok(staticCodes.has('sprawling-decision-options'), `expected sprawling-decision-options, got: ${[...staticCodes].join(', ')}`);
   assert.ok(staticCodes.has('nested-modals'), `expected nested-modals, got: ${[...staticCodes].join(', ')}`);
@@ -524,27 +551,32 @@ test('universal anti-clutter catches redundant row subtitles, sprawling decision
       <button type="button" data-option="0"><span class="dec-opt-head"><b>Canary 10%</b></span><small>Roll out to 10% first</small></button>
     </div>
   </body></html>`;
-  assert.deepEqual(auditStaticSource(cleanHtml, 'clean.html').violations, []);
+  assert.deepEqual(auditStaticSource(cleanHtml, 'clean.html', { profile: CUSTOM_PROFILE }).violations, []);
 
   const chrome = findChrome();
   if (!chrome) return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-clutter-dom-'));
   try {
-    const badPath = path.join(tmp, 'bad.html'), okPath = path.join(tmp, 'ok.html');
+    const badPath = path.join(tmp, 'bad.html'), okPath = path.join(tmp, 'ok.html'), rowPath = path.join(tmp, 'row.html');
     fs.writeFileSync(badPath, clutteredHtml);
     fs.writeFileSync(okPath, cleanHtml);
-    const badDom = await auditDeslopUrl(badPath, { chromePath: chrome });
-    const domCodes = new Set(badDom.violations.map(v => v.code));
+    fs.writeFileSync(rowPath, customRowHtml);
+    const defDomCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome })).violations.map(v => v.code));
+    assert.ok(defDomCodes.has('nested-modals'));
+    assert.ok(!defDomCodes.has('redundant-row-subtitle') && !defDomCodes.has('sprawling-decision-options'));
+    const domCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome, profile: CUSTOM_PROFILE })).violations.map(v => v.code));
     assert.ok(domCodes.has('redundant-row-subtitle'), `expected DOM redundant-row-subtitle, got: ${[...domCodes].join(', ')}`);
     assert.ok(domCodes.has('sprawling-decision-options'), `expected DOM sprawling-decision-options, got: ${[...domCodes].join(', ')}`);
     assert.ok(domCodes.has('nested-modals'), `expected DOM nested-modals, got: ${[...domCodes].join(', ')}`);
-    assert.deepEqual((await auditDeslopUrl(okPath, { chromePath: chrome })).violations, []);
+    assert.deepEqual((await auditDeslopUrl(rowPath, { chromePath: chrome, profile: { ban_redundant_filler_subtitles: true } })).violations, []);
+    assert.deepEqual((await auditDeslopUrl(rowPath, { chromePath: chrome, profile: { ban_redundant_filler_subtitles: true, row_selectors: ['.v5-srow'] } })).violations.map(v => v.code), ['redundant-row-subtitle']);
+    assert.deepEqual((await auditDeslopUrl(okPath, { chromePath: chrome, profile: CUSTOM_PROFILE })).violations, []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('6 universal light/dark UX checks catch bare confirms, repeated row deletes, transparent modals, disabled pointer cursors, mobile kbd hints, raw JSON & AI buzzwords', async t => {
+test('universal UX checks stay ON while bare-confirm, repeated-row-delete, and AI buzzwords are profile-gated', async t => {
   const badUxHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
     body { margin:0; background:#fff; color:#0f172a; font:14px system-ui,sans-serif; }
     .modal-backdrop { position:fixed; inset:0; background:transparent; }
@@ -576,19 +608,37 @@ test('6 universal light/dark UX checks catch bare confirms, repeated row deletes
   </main></body></html>`;
   const exemptHtml = `<!doctype html><html><head><style>\n/* @rule-exempt */\nbutton:disabled { cursor:pointer; }\n</style></head><body>\n<!-- @rule-exempt -->\n<p>Let us delve into this game-changing fixture.</p>\n<!-- @rule-exempt -->\n<div>{"a": 1, "b": 2}</div>\n<dialog open style="background:#fff">\n<!-- @rule-exempt -->\n<button type="button">OK</button></dialog></body></html>`;
 
-  const stCodes = new Set(auditStaticSource(badUxHtml, 'bad-ux.html').violations.map(v => v.code));
-  for (const code of ['bare-confirm-label', 'repeated-row-delete', 'transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(stCodes.has(code), `missing static ${code}: ${[...stCodes]}`);
-  assert.deepEqual(auditStaticSource(cleanLightUxHtml, 'clean-light-ux.html').violations, []);
-  assert.deepEqual(auditStaticSource(exemptHtml, 'exempt-ux.html').violations, []);
+  const defStCodes = new Set(auditStaticSource(badUxHtml, 'bad-ux.html').violations.map(v => v.code));
+  for (const code of ['transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui']) assert.ok(defStCodes.has(code), `missing default static ${code}: ${[...defStCodes]}`);
+  for (const code of ['bare-confirm-label', 'repeated-row-delete', 'ai-buzzword-copy']) assert.ok(!defStCodes.has(code), `taste check ${code} must be OFF by default`);
+  const stCodes = new Set(auditStaticSource(badUxHtml, 'bad-ux.html', { profile: CUSTOM_PROFILE }).violations.map(v => v.code));
+  for (const code of ['bare-confirm-label', 'repeated-row-delete', 'transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(stCodes.has(code), `missing profiled static ${code}: ${[...stCodes]}`);
+  const uxTasteProfile = { ...CUSTOM_PROFILE, max_bg_luminance: null };
+  assert.deepEqual(auditStaticSource(cleanLightUxHtml, 'clean-light-ux.html', { profile: uxTasteProfile }).violations, []);
+  assert.deepEqual(auditStaticSource(exemptHtml, 'exempt-ux.html', { profile: uxTasteProfile }).violations, []);
   assert.equal(auditStaticSource(badUxHtml, 'bad-ux.html', { disableAntiSlop: true }).skipped, true);
   const prevEnv = process.env.HIVE_ANTI_SLOP;
   try { process.env.HIVE_ANTI_SLOP = '0'; assert.equal(auditStaticSource(badUxHtml, 'bad-ux.html').skipped, true); } finally { if (prevEnv === undefined) delete process.env.HIVE_ANTI_SLOP; else process.env.HIVE_ANTI_SLOP = prevEnv; }
 
   const badSwift = `import SwiftUI\nstruct ConfirmDialogView: View {\n@State var show = true\nvar body: some View {\nVStack { Text("Unlock the power of your workspace"); Text("{\\"status\\": \\"ok\\", \\"count\\": 2}") }\n.alert("Delete item?", isPresented: $show) { Button("OK") { } }\n}}`;
   const cleanSwift = `import SwiftUI\nstruct InlineAuthRow: View {\nvar body: some View {\nHStack { Text("Paste sign-in code"); Button("Submit") { } }\n.alert("Delete item?", isPresented: .constant(false)) { Button("Delete item") { } }\n}}`;
-  const swBadCodes = new Set(auditStaticSource(badSwift, 'ConfirmDialogView.swift').violations.map(v => v.code));
-  for (const code of ['bare-confirm-label', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(swBadCodes.has(code), `missing Swift ${code}: ${[...swBadCodes]}`);
-  assert.deepEqual(auditStaticSource(cleanSwift, 'InlineAuthRow.swift').violations, []);
+  const swDefCodes = new Set(auditStaticSource(badSwift, 'ConfirmDialogView.swift').violations.map(v => v.code));
+  assert.ok(swDefCodes.has('raw-json-in-ui'));
+  assert.ok(!swDefCodes.has('bare-confirm-label') && !swDefCodes.has('ai-buzzword-copy'));
+  const swBadCodes = new Set(auditStaticSource(badSwift, 'ConfirmDialogView.swift', { profile: CUSTOM_PROFILE }).violations.map(v => v.code));
+  for (const code of ['bare-confirm-label', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(swBadCodes.has(code), `missing profiled Swift ${code}: ${[...swBadCodes]}`);
+  assert.deepEqual(auditStaticSource(cleanSwift, 'InlineAuthRow.swift', { profile: CUSTOM_PROFILE }).violations, []);
+
+  // Nested DesignPackData schema (matching evan-style-pack.json) flattens into active verifier knobs
+  const resolved = resolveProfile({ profile: { borders_and_layout: { ban_left_accent_bars: true, max_card_bordered_boxes: 5 }, controls_and_interaction: { ban_row_inline_delete_x: true }, ornamentation_and_copy: { ban_bare_confirm_buttons: true, ban_redundant_filler_subtitles: true, ban_ai_buzzwords: true }, density: { max_card_words: 90, max_section_words: 140, max_card_elements: 18, max_viewport_controls: 45, max_row_lines: 3 } } });
+  assert.equal(resolved.ban_left_accent_bars, true);
+  assert.equal(resolved.ban_bare_confirm_buttons, true);
+  assert.equal(resolved.ban_row_inline_delete_x, true);
+  assert.equal(resolved.ban_ai_buzzwords, true);
+  assert.equal(resolved.ban_redundant_filler_subtitles, true);
+  assert.equal(resolved.max_card_words, 90);
+  assert.equal(resolved.max_card_bordered_boxes, 5);
+  assert.equal(resolved.max_row_lines, 3);
 
   const chrome = findChrome();
   if (!chrome) return t.skip('headless Chromium not installed');
@@ -596,12 +646,15 @@ test('6 universal light/dark UX checks catch bare confirms, repeated row deletes
   try {
     const badPath = path.join(tmp, 'bad-ux.html'), cleanPath = path.join(tmp, 'clean-light-ux.html');
     fs.writeFileSync(badPath, badUxHtml); fs.writeFileSync(cleanPath, cleanLightUxHtml);
-    const deskCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome, width: 1280, height: 800 })).violations.map(v => v.code));
-    for (const code of ['bare-confirm-label', 'repeated-row-delete', 'transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(deskCodes.has(code), `missing desktop DOM ${code}: ${[...deskCodes]}`);
+    const defDeskCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome, width: 1280, height: 800 })).violations.map(v => v.code));
+    for (const code of ['transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui']) assert.ok(defDeskCodes.has(code), `missing default desktop DOM ${code}: ${[...defDeskCodes]}`);
+    for (const code of ['bare-confirm-label', 'repeated-row-delete', 'ai-buzzword-copy']) assert.ok(!defDeskCodes.has(code), `taste DOM check ${code} must be OFF by default`);
+    const deskCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome, width: 1280, height: 800, profile: CUSTOM_PROFILE })).violations.map(v => v.code));
+    for (const code of ['bare-confirm-label', 'repeated-row-delete', 'transparent-modal-backdrop', 'disabled-pointer-cursor', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(deskCodes.has(code), `missing profiled desktop DOM ${code}: ${[...deskCodes]}`);
     assert.ok(!deskCodes.has('mobile-keyboard-hint'));
     const mobCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome, width: 390, height: 844, mobile: true })).violations.map(v => v.code));
     assert.ok(mobCodes.has('mobile-keyboard-hint'), `missing mobile-keyboard-hint: ${[...mobCodes]}`);
-    assert.deepEqual((await auditDeslopUrl(cleanPath, { chromePath: chrome, width: 1280, height: 800 })).violations, []);
-    assert.deepEqual((await auditDeslopUrl(cleanPath, { chromePath: chrome, width: 390, height: 844, mobile: true })).violations, []);
+    assert.deepEqual((await auditDeslopUrl(cleanPath, { chromePath: chrome, width: 1280, height: 800, profile: uxTasteProfile })).violations, []);
+    assert.deepEqual((await auditDeslopUrl(cleanPath, { chromePath: chrome, width: 390, height: 844, mobile: true, profile: uxTasteProfile })).violations, []);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });

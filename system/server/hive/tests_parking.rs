@@ -1,4 +1,4 @@
-use super::parking::{infer_shared_compute_writes, PARKED_PROGRESS};
+use super::parking::{infer_shared_compute_writes_with_config, PARKED_PROGRESS};
 use super::{Engine, Hive};
 use crate::{api, args, db::{now, Db}, http, ops};
 use hive_protocol::str_val as s;
@@ -43,7 +43,7 @@ fn passive_waiting_placeholders_blocked_while_legitimate_prompts_and_status_park
         json!({"task": t_defer, "status": "waiting_for_owner", "why": "Nothing needed right now — holding this task for later", "need": "Click to unpark when ready", "options": [{"label": "Start later", "recommended": true}]}),
     ] {
         let err = hive.tool_inner("end_tasks", &payload, aid, root).unwrap_err();
-        assert!(err.contains("status=\"parked\"") && err.contains("gpu:colab") && err.contains("depends_on"), "unexpected error: {err}");
+        assert!(err.contains("status=\"parked\"") && err.contains("gpu:<name>") && err.contains("depends_on"), "unexpected error: {err}");
     }
     let ask_err = hive.tool_inner("ask_owner", &json!({"task": t_colab, "question": "Click below once Colab is free to start training", "grounded_in": "Colab GPU is busy running another project", "options": [{"label": "Colab is free"}]}), aid, root).unwrap_err();
     assert!(ask_err.contains("status=\"parked\""), "ask_owner error: {ask_err}");
@@ -126,7 +126,7 @@ fn park_and_resume_api_clears_waiting_badges_preserves_history_and_respects_deps
 
 #[test]
 fn auto_cross_project_colab_gpu_inference_serialization_and_unblock_on_park_or_done() {
-    // 1. Positive & strict-negative footprint inference unit checks.
+    // 1. Core default is strictly OFF; opt-in HIVE_PERSONAL_GATES=1 and generic HIVE_SHARED_RESOURCE_RULES work cleanly.
     for (title, quote) in [
         ("Train classifier v2 on Colab A100", "train classifier v2 on colab a100"),
         ("Fine-tune voice model in Colab notebook (10 epochs)", "fine-tune in colab"),
@@ -135,10 +135,14 @@ fn auto_cross_project_colab_gpu_inference_serialization_and_unblock_on_park_or_d
         ("Kick off Colab G4 training run", "colab g4 training"),
         ("Execute eval.ipynb on Colab T4", "run eval.ipynb on colab t4"),
     ] {
-        assert!(infer_shared_compute_writes(&[], &[], title, quote, false).contains(&"gpu:colab".to_string()), "expected gpu:colab for {title}");
+        assert!(infer_shared_compute_writes_with_config(&[], &[], title, quote, false, false, "").is_empty(), "core default must not auto-inject gpu:colab for {title}");
+        assert!(infer_shared_compute_writes_with_config(&[], &[], title, quote, false, true, "").contains(&"gpu:colab".to_string()), "expected gpu:colab when HIVE_PERSONAL_GATES=1 for {title}");
     }
-    assert!(infer_shared_compute_writes(&["colab:a100".into()], &[], "Any title", "", false).contains(&"gpu:colab".to_string()));
-    assert!(infer_shared_compute_writes(&["gpu:h100".into()], &[], "Any title", "", false).contains(&"gpu:colab".to_string()));
+    assert_eq!(infer_shared_compute_writes_with_config(&["gpu:h100".into()], &[], "Any title", "", false, false, ""), vec!["gpu:h100".to_string()]);
+    assert!(infer_shared_compute_writes_with_config(&["colab:a100".into()], &[], "Any title", "", false, true, "").contains(&"gpu:colab".to_string()));
+    assert!(infer_shared_compute_writes_with_config(&["gpu:h100".into()], &[], "Any title", "", false, true, "").contains(&"gpu:colab".to_string()));
+    assert!(infer_shared_compute_writes_with_config(&[], &[], "Run job on lab rig", "", false, false, "gpu:cluster-a=h100|a100,device:lab=lab rig").contains(&"device:lab".to_string()));
+    assert!(infer_shared_compute_writes_with_config(&[], &[], "Eval on H100", "", false, false, "gpu:cluster-a=h100|a100").contains(&"gpu:cluster-a".to_string()));
     for (title, quote, ro) in [
         ("Check Colab training status", "check colab training status", false),
         ("Audit Colab notebook cells for leaks", "audit colab notebook", false),
@@ -150,23 +154,23 @@ fn auto_cross_project_colab_gpu_inference_serialization_and_unblock_on_park_or_d
         ("Edit src/trainer.py", "edit trainer", false),
         ("Inspect Colab H100 training run", "inspect colab h100 training", true),
     ] {
-        assert!(!infer_shared_compute_writes(&[], &[], title, quote, ro).contains(&"gpu:colab".to_string()), "must NOT infer gpu:colab for {title}");
+        assert!(!infer_shared_compute_writes_with_config(&[], &[], title, quote, ro, true, "").contains(&"gpu:colab".to_string()), "must NOT infer gpu:colab for {title}");
     }
-    assert!(infer_shared_compute_writes(&[], &["gpu:colab".into()], "Train on Colab A100", "", false).is_empty());
+    assert!(infer_shared_compute_writes_with_config(&[], &["gpu:colab".into()], "Train on Colab A100", "", false, true, "").is_empty());
 
-    // 2. Cross-project automatic deferral WITHOUT manual `writes: ["gpu:colab"]`.
+    // 2. Cross-project automatic deferral using user-supplied dynamic `gpu:<name>` tags (zero hardcoded ML inference).
     let (hive, auth) = make_hive();
-    let (_, aid_a, root_a) = seed_session(&hive, "proj-a", "Worker A", "Train classifier v1 on Colab A100 and write report");
-    let (_, aid_b, root_b) = seed_session(&hive, "proj-b", "Worker B", "Fine-tune encoder v2 on Colab H100, check Colab training status, and run local Mac CPU tests");
+    let (_, aid_a, root_a) = seed_session(&hive, "proj-a", "Worker A", "Train classifier v1 on shared GPU and write report");
+    let (_, aid_b, root_b) = seed_session(&hive, "proj-b", "Worker B", "Fine-tune encoder v2 on shared GPU, check GPU status, and run local Mac CPU tests");
 
-    let add_a: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Train classifier v1 on Colab A100", "quote": "Train classifier v1 on Colab A100", "estimated_mins": 20}), aid_a, root_a).unwrap())).unwrap();
+    let add_a: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Train classifier v1", "quote": "Train classifier v1 on shared GPU", "estimated_mins": 20, "writes": ["gpu:shared-a"]}), aid_a, root_a).unwrap())).unwrap();
     let tid_a = add_a["tasks"][0]["id"].as_i64().unwrap();
-    assert!(add_a["tasks"][0]["writes"].as_array().unwrap().contains(&json!("gpu:colab")));
+    assert!(add_a["tasks"][0]["writes"].as_array().unwrap().contains(&json!("gpu:shared-a")));
 
-    // Project B's Colab fine-tune auto-defers into waiting_on (zero Waiting-on-you badge!) while read-only status check & local Mac CPU tests stay open!
+    // Project B's writer auto-defers into waiting_on (zero Waiting-on-you badge!) while unrelated status check & local Mac CPU tests stay open!
     let add_b: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [
-        {"title": "Fine-tune encoder v2 on Colab H100", "quote": "Fine-tune encoder v2 on Colab H100", "estimated_mins": 30},
-        {"title": "Check Colab training status", "quote": "check Colab training status", "estimated_mins": 3},
+        {"title": "Fine-tune encoder v2", "quote": "Fine-tune encoder v2 on shared GPU", "estimated_mins": 30, "writes": ["gpu:shared-a"]},
+        {"title": "Check GPU status", "quote": "check GPU status", "estimated_mins": 3},
         {"title": "Run local Mac CPU tests", "quote": "run local Mac CPU tests", "estimated_mins": 5}
     ]}), aid_b, root_b).unwrap())).unwrap();
     let (tid_b, tid_ro, tid_mac) = (add_b["tasks"][0]["id"].as_i64().unwrap(), add_b["tasks"][1]["id"].as_i64().unwrap(), add_b["tasks"][2]["id"].as_i64().unwrap());
@@ -174,12 +178,12 @@ fn auto_cross_project_colab_gpu_inference_serialization_and_unblock_on_park_or_d
     assert_eq!((s(&add_b["tasks"][1]["status"]).as_str(), add_b["tasks"][1].get("auto_depends_on")), ("open", None));
     assert_eq!((s(&add_b["tasks"][2]["status"]).as_str(), add_b["tasks"][2].get("auto_depends_on")), ("open", None));
     let prog_b = s(&hive.db.get("select progress from tasks where id=?", args!(tid_b)).unwrap()["progress"]);
-    assert!(prog_b.contains("[proj-a]") && prog_b.contains("gpu:colab"), "prog_b: {prog_b}");
+    assert!(prog_b.contains("[proj-a]") && prog_b.contains("gpu:shared-a"), "prog_b: {prog_b}");
     let (_, st0) = call_api(&hive, &auth, "GET", "/api/state", Value::Null);
     assert_eq!((st0["waiting_counts"]["proj-b"].as_i64(), st0["home_waiting_count"].as_i64()), (Some(0), Some(0)));
 
     // Project C direct session via start_direct_session auto-defers into waiting_on behind [tid_a, tid_b]!
-    let c_res = hive.start_direct_session(&json!({"title": "Run Colab L4 training run", "prompt": "Train model v3 on Colab L4 GPU", "project": "proj-c"})).unwrap();
+    let c_res = hive.start_direct_session(&json!({"title": "Run eval job", "prompt": "Eval model v3 on shared GPU", "project": "proj-c", "writes": ["gpu:shared-a"]})).unwrap();
     let tid_c = c_res["id"].as_i64().unwrap();
     assert_eq!(s(&c_res["status"]), "waiting_on");
 
@@ -196,13 +200,13 @@ fn auto_cross_project_colab_gpu_inference_serialization_and_unblock_on_park_or_d
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_c)).unwrap()["status"]), "waiting_on");
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_manual)).unwrap()["status"]), "waiting_on");
 
-    // 4. Resuming tid_a while tid_b holds gpu:colab queues tid_a cleanly into waiting_on (zero collision)!
+    // 4. Resuming tid_a while tid_b holds gpu:shared-a queues tid_a cleanly into waiting_on (zero collision)!
     let (cr, rr) = call_api(&hive, &auth, "POST", &format!("/api/tasks/{tid_a}/resume"), json!({}));
     assert_eq!((cr, rr["status"].as_str()), (200, Some("waiting_on")));
     assert!(rr["waiting_on"].as_array().unwrap().contains(&json!(tid_b)));
 
     // 5. Completing tid_b unblocks tid_c cleanly!
-    hive.tool_inner("end_tasks", &json!({"task": tid_b, "done": true, "outcome": "Fine-tuned encoder v2 on Colab H100 (val loss 0.14)."}), aid_b, root_b).unwrap();
+    hive.tool_inner("end_tasks", &json!({"task": tid_b, "done": true, "outcome": "Fine-tuned encoder v2 on shared GPU (val loss 0.14)."}), aid_b, root_b).unwrap();
     assert_ne!(s(&hive.db.get("select status from tasks where id=?", args!(tid_c)).unwrap()["status"]), "waiting_on");
     let _ = (tid_ro, tid_mac);
 }

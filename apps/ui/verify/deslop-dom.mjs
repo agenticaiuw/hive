@@ -7,9 +7,30 @@ import { hasActiveStyleKnobs, normGrp, resolveProfile } from './deslop-profile.m
 
 export function buildDeslopDomExpression(opts = {}) {
   const profile = resolveProfile(opts);
-  const cfg = { maxCardWords: opts.maxCardWords ?? 90, maxSectionWords: opts.maxSectionWords ?? 140, maxCardElements: opts.maxCardElements ?? 18, maxCardPills: opts.maxCardPills ?? 4, maxViewportControls: opts.maxViewportControls ?? 45, maxCardBorderedBoxes: opts.maxCardBorderedBoxes ?? 5, maxRowLines: opts.maxRowLines ?? 3, badgeRatioThreshold: opts.badgeRatioThreshold ?? 0.5, viewportWidth: opts.width ?? null, profile };
+  const cfg = {
+    maxCardWords: opts.maxCardWords ?? profile.max_card_words ?? null,
+    maxSectionWords: opts.maxSectionWords ?? profile.max_section_words ?? null,
+    maxCardElements: opts.maxCardElements ?? profile.max_card_elements ?? null,
+    maxCardPills: opts.maxCardPills ?? profile.max_card_pills ?? null,
+    maxViewportControls: opts.maxViewportControls ?? profile.max_viewport_controls ?? null,
+    maxCardBorderedBoxes: opts.maxCardBorderedBoxes ?? profile.max_card_bordered_boxes ?? null,
+    maxRowLines: opts.maxRowLines ?? profile.max_row_lines ?? null,
+    badgeRatioThreshold: opts.badgeRatioThreshold ?? profile.routine_badge_ratio_threshold ?? null,
+    maxDecisionOptionWords: opts.maxDecisionOptionWords ?? profile.max_decision_option_words ?? (profile.ban_sprawling_decision_options ? 24 : null),
+    rowSelectors: Array.isArray(profile.row_selectors) ? profile.row_selectors : [],
+    listSelectors: Array.isArray(profile.list_selectors) ? profile.list_selectors : [],
+    modalSelectors: Array.isArray(profile.modal_selectors) ? profile.modal_selectors : [],
+    viewportWidth: opts.width ?? null,
+    profile,
+  };
   return `(() => {
     const CFG = ${JSON.stringify(cfg)}, PROF = CFG.profile || {};
+    const ROW_SEL = ['.row', '.app-row', '.list-row', 'li', ...(CFG.rowSelectors || [])].join(',');
+    const DEL_ROW_SEL = ['li', 'tr', '.row', '.list-row', '.item', '[role=listitem]', '[role=row]', 'div', ...(CFG.rowSelectors || [])].join(',');
+    const LIST_SEL = ['ul', 'ol', 'tbody', '.list', '.rows', '[role=list]', 'table', ...(CFG.listSelectors || [])].join(',');
+    const MODAL_BASE = ['dialog[open]', '[role=dialog]', '[role=alertdialog]', '[aria-modal="true"]', '.modal', '.confirm-card', '.confirm-modal', '.confirm-dialog', ...(CFG.modalSelectors || [])].join(',');
+    const VIS_MODAL_SEL = ['dialog[open]', '[role=dialog]', '.modal', ...(CFG.modalSelectors || [])].join(',');
+    const CONF_SCOPE = [MODAL_BASE, '.confirm-acts', '.modal-actions', '[data-confirm-modal]'].join(',');
     const parseRgb = c => { const m = String(c || '').match(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
     const relLum = ([r, g, b]) => { const f = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
     const isChromatic = c => !!c && c[3] >= 0.05 && (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2])) >= 25;
@@ -31,7 +52,7 @@ export function buildDeslopDomExpression(opts = {}) {
       for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) if (borderedSet.has(p)) { depth++; chain.unshift(tagCls(p)); }
       if (depth >= 1) nestedBorders.push({ depth: depth + 1, chain: chain.join(' > ') });
     }
-    const borderClutterCards = els.filter(el => el.matches('article,section,dialog,[role=dialog],.card,.panel,[data-card],.approval-card,.modal') && el !== document.body)
+    const borderClutterCards = CFG.maxCardBorderedBoxes == null ? [] : els.filter(el => el.matches('article,section,dialog,[role=dialog],.card,.panel,[data-card],.approval-card,.modal') && el !== document.body)
       .map(c => ({ el: tagCls(c), borderedBoxes: borderedEls.filter(b => b !== c && c.contains(b)).length })).filter(x => x.borderedBoxes > CFG.maxCardBorderedBoxes);
     const coloredLeftBorders = [], cornerMismatches = [];
     for (const el of els) {
@@ -57,12 +78,16 @@ export function buildDeslopDomExpression(opts = {}) {
     const checkedCards = els.filter(el => el.matches('article,.card,.panel,[data-card],.approval-card,dialog,[role=dialog],.popover,.tooltip,header,.banner') && el !== document.body);
     for (const c of checkedCards) {
       if (checkedCards.some(o => o !== c && c.contains(o))) continue;
-      const words = visWords(c), limit = c.matches('section,main') ? CFG.maxSectionWords : CFG.maxCardWords;
-      if (words > limit) denseCards.push({ el: tagCls(c), words, limit });
-      const leafEls = [...c.querySelectorAll('*')].filter(e => visOpaque(e) && !e.closest('svg') && (e.matches('button,a,input,select,textarea,img,svg') || [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()))).length;
-      if (leafEls > CFG.maxCardElements) crowdedCards.push({ el: tagCls(c), elements: leafEls, limit: CFG.maxCardElements });
-      const pillCount = [...c.querySelectorAll('.badge,.pill,.tag,.chip,[data-badge],span')].filter(isPillLike).length;
-      if (pillCount > CFG.maxCardPills) excessivePillContainers.push({ el: tagCls(c), pills: pillCount, limit: CFG.maxCardPills });
+      const limit = c.matches('section,main') ? CFG.maxSectionWords : CFG.maxCardWords;
+      if (limit != null) { const words = visWords(c); if (words > limit) denseCards.push({ el: tagCls(c), words, limit }); }
+      if (CFG.maxCardElements != null) {
+        const leafEls = [...c.querySelectorAll('*')].filter(e => visOpaque(e) && !e.closest('svg') && (e.matches('button,a,input,select,textarea,img,svg') || [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()))).length;
+        if (leafEls > CFG.maxCardElements) crowdedCards.push({ el: tagCls(c), elements: leafEls, limit: CFG.maxCardElements });
+      }
+      if (CFG.maxCardPills != null) {
+        const pillCount = [...c.querySelectorAll('.badge,.pill,.tag,.chip,[data-badge],span')].filter(isPillLike).length;
+        if (pillCount > CFG.maxCardPills) excessivePillContainers.push({ el: tagCls(c), pills: pillCount, limit: CFG.maxCardPills });
+      }
     }
     const viewportControls = els.filter(el => el.matches('button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=tab]') && (() => { const r = el.getBoundingClientRect(); return r.top < innerHeight && r.bottom > 0 && r.left < innerWidth && r.right > 0; })()).length;
     const multiLabelInputs = [];
@@ -72,12 +97,12 @@ export function buildDeslopDomExpression(opts = {}) {
       const lbls = [...grp.children].filter(ch => ch !== inputs[0] && visOpaque(ch) && !ch.matches('button,svg,input,select,textarea,.error,.field-error,[data-error]') && ch.getAttribute('role') !== 'alert' && (ch.innerText || '').trim().length > 0);
       if (lbls.length > 1) multiLabelInputs.push({ el: tagCls(grp), labels: lbls.length });
     }
-    const rowClutter = els.filter(el => el.matches('li,.row,.list-row,.rail-task,.agent,.session')).map(row => {
+    const rowClutter = CFG.maxRowLines == null ? [] : els.filter(el => el.matches('li,.row,.list-row,.rail-task,.agent,.session')).map(row => {
       const lines = new Set([...row.querySelectorAll('div,p,small,span,h3,h4,strong')].filter(e => visOpaque(e) && [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())).map(e => Math.round(e.getBoundingClientRect().top / 6))).size;
       return lines > CFG.maxRowLines ? { el: tagCls(row), lines } : null;
     }).filter(Boolean);
     const routineBadgeLists = [];
-    for (const lg of els.filter(el => el.matches('ul,ol,tbody,.list,.rows,[role=list]'))) {
+    if (CFG.badgeRatioThreshold != null) for (const lg of els.filter(el => el.matches('ul,ol,tbody,.list,.rows,[role=list]'))) {
       const rows = [...lg.children].filter(visOpaque);
       if (rows.length < 3) continue;
       const badged = rows.filter(r => [...r.querySelectorAll('.badge,.pill,.tag,.chip,[data-badge],span')].some(isPillLike)).length;
@@ -94,7 +119,7 @@ export function buildDeslopDomExpression(opts = {}) {
     }
     const tokSet = s => new Set(normTxt(s).replace(/[^a-z0-9\\s]+/g, ' ').split(/\\s+/).filter(w => w.length >= 3));
     const redundantRowSubtitles = [];
-    for (const row of els.filter(el => el.matches('.row,.app-row,.list-row,.v5-srow,li'))) {
+    if (PROF.ban_redundant_filler_subtitles) for (const row of els.filter(el => el.matches(ROW_SEL))) {
       const subs = [...row.querySelectorAll('small,.subtitle,.sub')].filter(s => visOpaque(s) && !s.closest('button.btn,.acts,.ov-menu'));
       if (!subs.length) continue;
       const titleEl = row.querySelector('strong,b,.app-row-body > strong') || row.querySelector(':scope > span');
@@ -118,11 +143,11 @@ export function buildDeslopDomExpression(opts = {}) {
       }
     }
     const sprawlingDecisionOptions = [];
-    for (const opt of els.filter(el => el.matches('.decision-options button,.inline-decision [data-option],.sr-opt'))) {
+    if (CFG.maxDecisionOptionWords != null) for (const opt of els.filter(el => el.matches('.decision-options button,.inline-decision [data-option],.sr-opt'))) {
       const words = normTxt(opt.innerText).split(/\\s+/).filter(Boolean).length;
       const r = opt.getBoundingClientRect();
       const lines = new Set([...opt.querySelectorAll('div,p,small,span,strong,b')].filter(e => visOpaque(e) && [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())).map(e => Math.round(e.getBoundingClientRect().top / 8))).size;
-      if (words > 24 || r.height > 88 || lines > 2) sprawlingDecisionOptions.push({ el: tagCls(opt), words, height: Math.round(r.height), lines });
+      if (words > CFG.maxDecisionOptionWords || r.height > 88 || lines > 2) sprawlingDecisionOptions.push({ el: tagCls(opt), words, height: Math.round(r.height), lines });
     }
 
     const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
@@ -165,7 +190,7 @@ export function buildDeslopDomExpression(opts = {}) {
       if (on.length && off.length && Math.abs(Math.round(parseFloat(getComputedStyle(on[0]).fontWeight)) - Math.round(parseFloat(getComputedStyle(off[0]).fontWeight))) > 1) weightShifts.push(tagCls(nav));
     }
     const fadeTraps = allVis.filter(el => !el.matches('script,style,meta,link,input,select,textarea,option,[hidden],[aria-hidden="true"],.sr-only,.visually-hidden,.tooltip,[role=tooltip],.popover,[role=menu]') && getComputedStyle(el).pointerEvents !== 'none' && (() => { const s = getComputedStyle(el), r = el.getBoundingClientRect(); return r.width >= 40 && r.height >= 16 && parseFloat(s.opacity) === 0 && (el.innerText || '').trim().length > 0 && /opacity/i.test(s.transitionProperty || s.transition || ''); })()).map(tagCls);
-    const visibleModals = els.filter(el => el.matches('dialog[open],[role=dialog],.modal,.v5-modal')).length, stackedToasts = els.filter(el => el.matches('.toast,[role=status].toast,[data-toast]')).length, nonClickableRows = [];
+    const visibleModals = els.filter(el => el.matches(VIS_MODAL_SEL)).length, stackedToasts = els.filter(el => el.matches('.toast,[role=status].toast,[data-toast]')).length, nonClickableRows = [];
     for (const row of els.filter(el => el.matches('li,.row,.list-row'))) {
       if (row.matches('a,button') || getComputedStyle(row).cursor === 'pointer' || row.hasAttribute('onclick')) continue;
       const acts = [...row.querySelectorAll('a,button')].filter(visOpaque);
@@ -173,16 +198,15 @@ export function buildDeslopDomExpression(opts = {}) {
     }
     const isDomExempt = el => { if (!el) return false; if (el.closest?.('[data-rule-exempt]')) return true; for (let s = el.previousSibling; s; s = s.previousSibling) { if (s.nodeType === 8 && /@rule-exempt\\b/i.test(s.nodeValue || '')) return true; if (s.nodeType === 1 || (s.nodeType === 3 && s.textContent.trim())) break; } return false; };
     const BARE_CONF_DOM_RE = /^(?:ok|confirm|proceed|yes|submit)$/i, ROW_DEL_DOM_RE = /^(?:[×✕✖]|delete|remove)$/i;
-    const CONF_SCOPE = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal="true"],.modal,.v5-modal,.confirm-card,.confirm-modal,.confirm-dialog,.confirm-acts,.modal-actions,[data-confirm-modal]';
-    const bareConfirmLabels = els.filter(el => !isDomExempt(el) && el.matches('button,[role=button],input[type=submit],input[type=button]') && (el.closest(CONF_SCOPE) || el.matches('[data-confirm],[data-act="go"],.confirm-btn'))).map(btn => ({ el: tagCls(btn), label: (btn.tagName === 'INPUT' ? (btn.value || '') : (btn.innerText || btn.textContent || '')).replace(/\\s+/g, ' ').trim() })).filter(x => BARE_CONF_DOM_RE.test(x.label));
+    const bareConfirmLabels = !PROF.ban_bare_confirm_buttons ? [] : els.filter(el => !isDomExempt(el) && el.matches('button,[role=button],input[type=submit],input[type=button]') && (el.closest(CONF_SCOPE) || el.matches('[data-confirm],[data-act="go"],.confirm-btn'))).map(btn => ({ el: tagCls(btn), label: (btn.tagName === 'INPUT' ? (btn.value || '') : (btn.innerText || btn.textContent || '')).replace(/\\s+/g, ' ').trim() })).filter(x => BARE_CONF_DOM_RE.test(x.label));
     const repeatedRowDeletes = [];
-    for (const lg of els.filter(el => !isDomExempt(el) && el.matches('ul,ol,tbody,.list,.rows,[role=list],.v5-flat-list,table') && !(el.tagName === 'TABLE' && el.querySelector('tbody')))) {
-      const rows = [...lg.children].filter(ch => visOpaque(ch) && ch.matches('li,tr,.row,.list-row,.v5-srow,.item,[role=listitem],[role=row],div'));
+    if (PROF.ban_row_inline_delete_x) for (const lg of els.filter(el => !isDomExempt(el) && el.matches(LIST_SEL) && !(el.tagName === 'TABLE' && el.querySelector('tbody')))) {
+      const rows = [...lg.children].filter(ch => visOpaque(ch) && ch.matches(DEL_ROW_SEL));
       const delRows = rows.length >= 3 ? rows.filter(r => !isDomExempt(r) && [...r.querySelectorAll('button,[role=button]')].some(b => { if (!visOpaque(b) || b.closest('[role=menu],.ov-pop')) return false; const txt = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim(), aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').trim(); return ROW_DEL_DOM_RE.test(txt) || (/^(?:delete|remove)\\b/i.test(aria) && (!txt || /^[×✕✖🗑]$/.test(txt))); })).length : 0;
       if (delRows >= 3) repeatedRowDeletes.push({ el: tagCls(lg), count: delRows, total: rows.length });
     }
     const elIdCls = el => (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''), transparentModals = [];
-    for (const el of els.filter(el => !isDomExempt(el) && el.matches('dialog[open],[role=dialog],[role=alertdialog],[aria-modal="true"],.modal,.v5-modal,.confirm-card,.confirm-modal,.confirm-dialog') && !/lightbox|\\blb\\b/i.test(elIdCls(el)))) {
+    for (const el of els.filter(el => !isDomExempt(el) && el.matches(MODAL_BASE) && !/lightbox|\\blb\\b/i.test(elIdCls(el)))) {
       const s = getComputedStyle(el), bg = parseRgb(s.backgroundColor), alpha = bg ? bg[3] : 0;
       if (alpha < 0.85 && (!s.backgroundImage || s.backgroundImage === 'none')) {
         const r = el.getBoundingClientRect(), hasOpaqueChild = r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.9 && [...el.children].some(ch => { if (!visOpaque(ch)) return false; const cb = parseRgb(getComputedStyle(ch).backgroundColor); return cb && cb[3] >= 0.85; });
@@ -190,7 +214,7 @@ export function buildDeslopDomExpression(opts = {}) {
         else if (alpha < 0.15 && (!s.backdropFilter || s.backdropFilter === 'none')) transparentModals.push({ el: tagCls(el), alpha: +alpha.toFixed(2), reason: 'scrim' });
       }
     }
-    for (const el of els.filter(el => !isDomExempt(el) && el.matches('.backdrop,.v5-backdrop,.modal-backdrop,.confirm-scrim,.dialog-backdrop,.scrim,.v5-scrim,[data-backdrop],[data-scrim]') && !/ctx|context-?menu|menu-scrim|popover-scrim/i.test(elIdCls(el)))) {
+    for (const el of els.filter(el => !isDomExempt(el) && el.matches('.backdrop,.modal-backdrop,.confirm-scrim,.dialog-backdrop,.scrim,[data-backdrop],[data-scrim]') && !/ctx|context-?menu|menu-scrim|popover-scrim/i.test(elIdCls(el)))) {
       const s = getComputedStyle(el), r = el.getBoundingClientRect(), bg = parseRgb(s.backgroundColor), alpha = bg ? bg[3] : 0;
       if ((s.position === 'fixed' || s.position === 'absolute') && r.width >= innerWidth * 0.7 && r.height >= innerHeight * 0.7 && alpha < 0.15 && (!s.backdropFilter || s.backdropFilter === 'none')) transparentModals.push({ el: tagCls(el), alpha: +alpha.toFixed(2), reason: 'scrim' });
     }
@@ -258,26 +282,14 @@ export function buildDeslopDomExpression(opts = {}) {
 }
 
 export function collectDomViolations(m, group = 'all', opts = {}) {
-  const gSel = normGrp(group), p = resolveProfile({ ...opts, profile: opts.profile ?? m?.cfg?.profile }), v = [];
+  const gSel = normGrp(group), p = resolveProfile({ ...opts, profile: opts.profile ?? m?.cfg?.profile }), cfg = m?.cfg || {}, v = [];
   const add = (source, grp, code, msg) => { if (gSel === 'all' || gSel === grp) v.push({ source, group: grp, code, message: msg }); };
   if (p.anti_slop) {
     if (m.nestedBorders?.length) add('anti-slop', 'nested-borders', 'nested-border-depth', `${m.nestedBorders.length} nested bordered container(s): ${m.nestedBorders.slice(0, 4).map(x => `depth=${x.depth} [${x.chain}]`).join('; ')}`);
-    if (m.borderClutterCards?.length) add('anti-slop', 'nested-borders', 'border-clutter-density', `excessive bordered boxes: ${m.borderClutterCards.map(x => `${x.el}(${x.borderedBoxes})`).join(', ')}`);
-    if (m.coloredLeftBorders?.length) add('anti-slop', 'nested-borders', 'colored-left-border', `left-border accent bar(s): ${m.coloredLeftBorders.join(', ')}`);
     if (m.cornerMismatches?.length) add('anti-slop', 'nested-borders', 'concentric-corners', `non-concentric nested radii: ${m.cornerMismatches.map(x => `${x.parent}>${x.child}`).join('; ')}`);
-    if (m.denseCards?.length) add('anti-slop', 'density', 'card-word-bloat', `word budget exceeded: ${m.denseCards.map(x => `${x.el}(${x.words}w>${x.limit}w)`).join(', ')}`);
-    if (m.crowdedCards?.length) add('anti-slop', 'density', 'card-element-bloat', `element count exceeded: ${m.crowdedCards.map(x => `${x.el}(${x.elements}>${x.limit})`).join(', ')}`);
-    if (m.excessivePillContainers?.length) add('anti-slop', 'density', 'excessive-pills', `excessive pills: ${m.excessivePillContainers.map(x => `${x.el}(${x.pills}>${x.limit})`).join(', ')}`);
-    if (m.viewportControls > (m.cfg?.maxViewportControls ?? 45)) add('anti-slop', 'density', 'viewport-control-bloat', `${m.viewportControls} interactive controls above fold`);
     if (m.multiLabelInputs?.length) add('anti-slop', 'density', 'input-multi-label', `multi-label inputs: ${m.multiLabelInputs.map(x => x.el).join(', ')}`);
-    if (m.rowClutter?.length) add('anti-slop', 'density', 'row-line-clutter', `list row lines exceeded: ${m.rowClutter.map(x => `${x.el}(${x.lines})`).join(', ')}`);
-    if (m.routineBadgeLists?.length) add('anti-slop', 'density', 'routine-badge-ratio', `badges on >=50% of rows: ${m.routineBadgeLists.map(x => `${x.el}(${x.badgedRows}/${x.totalRows})`).join(', ')}`);
     if (m.duplicateAdjacent?.length) add('anti-slop', 'density', 'duplicate-adjacent-content', `duplicate adjacent headings/metrics: ${m.duplicateAdjacent.slice(0, 4).map(x => `"${x.text}"`).join(', ')}`);
-    if (m.redundantRowSubtitles?.length) add('anti-slop', 'density', 'redundant-row-subtitle', `redundant row subtitle(s): ${m.redundantRowSubtitles.slice(0, 4).map(x => `${x.el}(${x.reason}:"${x.text}")`).join(', ')}`);
-    if (m.sprawlingDecisionOptions?.length) add('anti-slop', 'density', 'sprawling-decision-options', `sprawling multi-line decision option(s): ${m.sprawlingDecisionOptions.slice(0, 4).map(x => `${x.el}(${x.words}w,${x.height}px,${x.lines}L)`).join(', ')}`);
-    if (m.repeatedRowDeletes?.length) add('anti-slop', 'density', 'repeated-row-delete', `repeated inline row delete buttons (>=3 rows): ${m.repeatedRowDeletes.slice(0, 4).map(x => `${x.el}(${x.count}/${x.total})`).join(', ')}`);
     if (m.rawJsonInUi?.length) add('anti-slop', 'density', 'raw-json-in-ui', `raw JSON object rendered outside <pre>/<code>: ${m.rawJsonInUi.slice(0, 4).join(', ')}`);
-    if (m.aiBuzzwordCopy?.length) add('anti-slop', 'density', 'ai-buzzword-copy', `AI-slop marketing buzzword in UI copy: ${m.aiBuzzwordCopy.slice(0, 4).join(', ')}`);
     if (m.overflow > 1) add('anti-slop', 'layout-geometry', 'horizontal-overflow', `horizontal viewport overflow ${m.overflow}px`);
     if (m.severeOverlaps?.length) add('anti-slop', 'layout-geometry', 'severe-overlap', `severe element overlap(s): ${m.severeOverlaps.slice(0, 4).join('; ')}`);
     if (m.clippedTexts?.length) add('anti-slop', 'layout-geometry', 'clipped-text', `off-screen/clipped text: ${m.clippedTexts.slice(0, 4).join(', ')}`);
@@ -288,11 +300,23 @@ export function collectDomViolations(m, group = 'all', opts = {}) {
     if (m.nestedModals) add('anti-slop', 'interaction', 'nested-modals', `${m.visibleModals} modal dialogs open simultaneously`);
     if (m.stackedToasts >= 2) add('anti-slop', 'interaction', 'stacked-toasts', `${m.stackedToasts} simultaneous toast notifications stacked`);
     if (m.nonClickableRows?.length) add('anti-slop', 'interaction', 'non-clickable-row', `non-clickable list row(s): ${m.nonClickableRows.slice(0, 4).join(', ')}`);
-    if (m.bareConfirmLabels?.length) add('anti-slop', 'interaction', 'bare-confirm-label', `bare confirm button label without Verb+Target: ${m.bareConfirmLabels.slice(0, 4).map(x => `${x.el}("${x.label}")`).join(', ')}`);
     if (m.transparentModals?.length) add('anti-slop', 'interaction', 'transparent-modal-backdrop', `transparent/low-alpha modal surface or scrim: ${m.transparentModals.slice(0, 4).map(x => `${x.el}(${x.reason},a=${x.alpha})`).join(', ')}`);
     if (m.disabledPointerCursors?.length) add('anti-slop', 'interaction', 'disabled-pointer-cursor', `disabled control using cursor:pointer: ${m.disabledPointerCursors.slice(0, 4).join(', ')}`);
     if (m.mobileKeyboardHints?.length) add('anti-slop', 'interaction', 'mobile-keyboard-hint', `desktop keyboard shortcut hint visible on mobile viewport (<=768px): ${m.mobileKeyboardHints.slice(0, 4).join(', ')}`);
   }
+  if (cfg.maxCardBorderedBoxes != null && m.borderClutterCards?.length) add('style-pack', 'style-pack', 'border-clutter-density', `excessive bordered boxes: ${m.borderClutterCards.map(x => `${x.el}(${x.borderedBoxes})`).join(', ')}`);
+  if (p.ban_left_accent_bars && m.coloredLeftBorders?.length) add('style-pack', 'style-pack', 'colored-left-border', `left-border accent bar(s): ${m.coloredLeftBorders.join(', ')}`);
+  if ((cfg.maxCardWords != null || cfg.maxSectionWords != null) && m.denseCards?.length) add('style-pack', 'style-pack', 'card-word-bloat', `word budget exceeded: ${m.denseCards.map(x => `${x.el}(${x.words}w>${x.limit}w)`).join(', ')}`);
+  if (cfg.maxCardElements != null && m.crowdedCards?.length) add('style-pack', 'style-pack', 'card-element-bloat', `element count exceeded: ${m.crowdedCards.map(x => `${x.el}(${x.elements}>${x.limit})`).join(', ')}`);
+  if (cfg.maxCardPills != null && m.excessivePillContainers?.length) add('style-pack', 'style-pack', 'excessive-pills', `excessive pills: ${m.excessivePillContainers.map(x => `${x.el}(${x.pills}>${x.limit})`).join(', ')}`);
+  if (cfg.maxViewportControls != null && m.viewportControls > cfg.maxViewportControls) add('style-pack', 'style-pack', 'viewport-control-bloat', `${m.viewportControls} interactive controls above fold`);
+  if (cfg.maxRowLines != null && m.rowClutter?.length) add('style-pack', 'style-pack', 'row-line-clutter', `list row lines exceeded: ${m.rowClutter.map(x => `${x.el}(${x.lines})`).join(', ')}`);
+  if (cfg.badgeRatioThreshold != null && m.routineBadgeLists?.length) add('style-pack', 'style-pack', 'routine-badge-ratio', `badges on >=${Math.round(cfg.badgeRatioThreshold * 100)}% of rows: ${m.routineBadgeLists.map(x => `${x.el}(${x.badgedRows}/${x.totalRows})`).join(', ')}`);
+  if (p.ban_redundant_filler_subtitles && m.redundantRowSubtitles?.length) add('style-pack', 'style-pack', 'redundant-row-subtitle', `redundant row subtitle(s): ${m.redundantRowSubtitles.slice(0, 4).map(x => `${x.el}(${x.reason}:"${x.text}")`).join(', ')}`);
+  if (cfg.maxDecisionOptionWords != null && m.sprawlingDecisionOptions?.length) add('style-pack', 'style-pack', 'sprawling-decision-options', `sprawling multi-line decision option(s): ${m.sprawlingDecisionOptions.slice(0, 4).map(x => `${x.el}(${x.words}w,${x.height}px,${x.lines}L)`).join(', ')}`);
+  if (p.ban_row_inline_delete_x && m.repeatedRowDeletes?.length) add('style-pack', 'style-pack', 'repeated-row-delete', `repeated inline row delete buttons (>=3 rows): ${m.repeatedRowDeletes.slice(0, 4).map(x => `${x.el}(${x.count}/${x.total})`).join(', ')}`);
+  if (p.ban_ai_buzzwords && m.aiBuzzwordCopy?.length) add('style-pack', 'style-pack', 'ai-buzzword-copy', `AI-slop marketing buzzword in UI copy: ${m.aiBuzzwordCopy.slice(0, 4).join(', ')}`);
+  if (p.ban_bare_confirm_buttons && m.bareConfirmLabels?.length) add('style-pack', 'style-pack', 'bare-confirm-label', `bare confirm button label without Verb+Target: ${m.bareConfirmLabels.slice(0, 4).map(x => `${x.el}("${x.label}")`).join(', ')}`);
   if (p.max_bg_luminance != null && m.bgLum > p.max_bg_luminance) add('style-pack', 'style-pack', 'bg-luminance-cap', `bg luminance ${m.bgLum} > ${p.max_bg_luminance}`);
   if (p.banned_hue_bands?.length && m.bannedHueHits?.length) add('style-pack', 'style-pack', 'banned-color-hue', `banned hue color(s): ${m.bannedHueHits.slice(0, 5).join(', ')}`);
   if (p.ban_middle_dot && m.unusualGlyphs?.length) add('style-pack', 'style-pack', 'middle-dot-separator', `banned separator glyph: ${m.unusualGlyphs.slice(0, 4).join(', ')}`);

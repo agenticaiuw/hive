@@ -1,4 +1,4 @@
-//! UI bundle generation (dark-mode tokens CSS, default HTML/CSS/JS shell) for generated Mac apps.
+//! UI bundle generation (adaptive light/dark tokens CSS, default HTML/CSS/JS shell) for generated Mac apps.
 use super::{design_tokens, html_escape, slugify, tok_num, tok_str, AppSpec};
 use serde_json::Value;
 
@@ -9,28 +9,41 @@ pub struct UiBundle {
     pub app_js: String,
 }
 
+const LIGHT_COLORS: &[(&str, &str)] = &[
+    ("--bg", "#ffffff"), ("--side", "#f6f7f9"), ("--surface", "#f9fafb"), ("--surface2", "#f1f3f5"),
+    ("--surface3", "#e5e7eb"), ("--text", "#111827"), ("--muted", "#4b5563"), ("--faint", "#6b7280"),
+    ("--line", "#e5e7eb"), ("--strong", "#d1d5db"), ("--accent", "#2563eb"), ("--accent-hover", "#1d4ed8"),
+    ("--on-accent", "#ffffff"), ("--accent-bg", "#eff6ff"), ("--link", "#1d4ed8"), ("--good", "#166534"),
+    ("--good-bg", "#f0fdf4"), ("--alert", "#c2410c"), ("--alert-bg", "#fff7ed"), ("--alert-line", "#fed7aa"),
+];
+
+const COLOR_KEYS: &[(&str, &str)] = &[
+    ("bg", "--bg"), ("side", "--side"), ("surface", "--surface"), ("surface2", "--surface2"),
+    ("surface3", "--surface3"), ("text", "--text"), ("muted", "--muted"), ("faint", "--faint"),
+    ("line", "--line"), ("strong", "--strong"), ("accent", "--accent"), ("accentHover", "--accent-hover"),
+    ("onAccent", "--on-accent"), ("accentBg", "--accent-bg"), ("link", "--link"), ("good", "--good"),
+    ("goodBg", "--good-bg"), ("alert", "--alert"), ("alertBg", "--alert-bg"), ("alertLine", "--alert-line"),
+];
+
 pub fn render_tokens_css(tokens: &Value) -> String {
-    let (sans, mono) = (tok_str(tokens, "typography", "sans"), tok_str(tokens, "typography", "mono"));
-    let mut css = format!(
-        "@font-face {{ font-family: \"{sans}\"; src: local(\"{sans}\"), url(\"inter.woff2\") format(\"woff2\"); font-weight: 100 900; font-display: swap; }}\n\
-         :root {{\n  color-scheme: dark;\n"
-    );
-    for (k, var) in [
-        ("bg", "--bg"), ("side", "--side"), ("surface", "--surface"), ("surface2", "--surface2"),
-        ("surface3", "--surface3"), ("text", "--text"), ("muted", "--muted"), ("faint", "--faint"),
-        ("line", "--line"), ("strong", "--strong"), ("accent", "--accent"), ("accentHover", "--accent-hover"),
-        ("onAccent", "--on-accent"), ("accentBg", "--accent-bg"), ("link", "--link"), ("good", "--good"),
-        ("goodBg", "--good-bg"), ("alert", "--alert"), ("alertBg", "--alert-bg"), ("alertLine", "--alert-line"),
-    ] {
-        css.push_str(&format!("  {var}: {};\n", tok_str(tokens, "colors", k)));
+    let mono = tok_str(tokens, "typography", "mono");
+    let mono = if mono.is_empty() { "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" } else { mono };
+    let mut css = String::from(":root {\n  color-scheme: light dark;\n");
+    for (var, val) in LIGHT_COLORS {
+        css.push_str(&format!("  {var}: {val};\n"));
     }
     css.push_str(&format!(
-        "  --sans: \"{sans}\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;\n  \
-           --mono: {mono};\n  --radius-card: {}px;\n  --radius-control: {}px;\n  --radius-pill: {}px;\n}}\n",
+        "  --sans: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;\n  \
+           --mono: {mono};\n  --radius-card: {}px;\n  --radius-control: {}px;\n  --radius-pill: {}px;\n}}\n\
+         @media (prefers-color-scheme: dark) {{\n  :root {{\n",
         tok_num(tokens, "radii", "card", 14),
         tok_num(tokens, "radii", "control", 10),
         tok_num(tokens, "radii", "pill", 999),
     ));
+    for (k, var) in COLOR_KEYS {
+        css.push_str(&format!("    {var}: {};\n", tok_str(tokens, "colors", k)));
+    }
+    css.push_str("  }\n}\n");
     css
 }
 
@@ -156,7 +169,13 @@ const DEFAULT_APP_JS: &str = r##"(() => {
 "##;
 
 pub fn render_ui_bundle(spec: &AppSpec) -> UiBundle {
-    let tokens_css = render_tokens_css(&design_tokens());
+    let mut tokens_css = render_tokens_css(&design_tokens());
+    if spec.bundle_inter {
+        tokens_css = format!(
+            "@font-face {{ font-family: \"Inter\"; src: local(\"Inter\"), url(\"inter.woff2\") format(\"woff2\"); font-weight: 100 900; font-display: swap; }}\n\
+             {tokens_css}:root {{ --sans: \"Inter\", system-ui, -apple-system, BlinkMacSystemFont, sans-serif; }}\n"
+        );
+    }
     let slug = slugify(&spec.name);
     let (h_title, h_slug, h_tmpl) = (html_escape(&spec.name), html_escape(&slug), html_escape(&spec.template));
     let summary_html = if spec.summary.is_empty() { String::new() } else { format!("\n        <p class=\"summary\">{}</p>", html_escape(&spec.summary)) };
@@ -166,7 +185,7 @@ pub fn render_ui_bundle(spec: &AppSpec) -> UiBundle {
         format!(
             "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  \
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n  \
-             <meta name=\"color-scheme\" content=\"dark\">\n  <title>{h_title}</title>\n  \
+             <meta name=\"color-scheme\" content=\"light dark\">\n  <title>{h_title}</title>\n  \
              <link id=\"hive-style-link\" rel=\"stylesheet\" href=\"style.css\">\n</head>\n\
              <body data-template=\"{h_tmpl}\" data-slug=\"{h_slug}\" data-title=\"{h_title}\">\n  \
              <div class=\"shell\">\n    <header class=\"topbar\">\n      <div>\n        \

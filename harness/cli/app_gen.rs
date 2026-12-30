@@ -1,6 +1,6 @@
-//! On-demand native macOS `.app` generator: compiles a thin dark-mode AppKit + `WKWebView` shell
-//! into `~/Applications/` via `swiftc`, writes a live hot-reloading `ui/` bundle styled from
-//! `product-design/tokens.json`, bridges native IPC (`window.webkit.messageHandlers.hiveNative`),
+//! On-demand native macOS `.app` generator: compiles a thin AppKit + `WKWebView` shell
+//! into `~/Applications/` via `swiftc`, writes a live hot-reloading adaptive light/dark `ui/` bundle,
+//! bridges native IPC (`window.webkit.messageHandlers.hiveNative`),
 //! and preserves the `--cli` interface, deterministic `state.json`, and `~/.local/bin/hive-app-<slug>`.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ pub struct AppSpec {
     pub bundle_id: String,
     pub initial_state: Value,
     pub launch: bool,
+    pub bundle_inter: bool,
 }
 
 impl AppSpec {
@@ -41,17 +42,22 @@ impl AppSpec {
             .map(String::from)
             .unwrap_or_else(|| format!("app.hive.generated.{slug}"));
         let initial_state = if v["initial_state"].is_object() { v["initial_state"].clone() } else { json!({}) };
+        let ui_css = v["ui_css"].as_str().unwrap_or("").to_string();
+        let bundle_inter = v["bundle_inter"].as_bool().unwrap_or(false)
+            || v["font"].as_str().is_some_and(|f| f.trim().eq_ignore_ascii_case("inter"))
+            || ui_css.to_ascii_lowercase().contains("inter.woff2");
         Ok(Self {
             name,
             summary: v["summary"].as_str().or_else(|| v["prompt"].as_str()).unwrap_or("").trim().to_string(),
             template: v["template"].as_str().unwrap_or("utility").trim().to_ascii_lowercase(),
             swift_source: v["swift_source"].as_str().unwrap_or("").to_string(),
             ui_html: v["ui_html"].as_str().unwrap_or("").to_string(),
-            ui_css: v["ui_css"].as_str().unwrap_or("").to_string(),
+            ui_css,
             ui_js: v["ui_js"].as_str().unwrap_or("").to_string(),
             bundle_id,
             initial_state,
             launch: v["launch"].as_bool().unwrap_or(true),
+            bundle_inter,
         })
     }
 }
@@ -103,16 +109,18 @@ pub struct ScaffoldPaths {
     pub ui_dir: PathBuf,
 }
 
-fn write_ui_dir(ui_dir: &Path, ui: &UiBundle) -> Result<(), String> {
+fn write_ui_dir(ui_dir: &Path, ui: &UiBundle, bundle_inter: bool) -> Result<(), String> {
     std::fs::create_dir_all(ui_dir).map_err(|e| e.to_string())?;
     for (name, bytes) in [
         ("index.html", ui.index_html.as_bytes()),
         ("style.css", ui.style_css.as_bytes()),
         ("app.js", ui.app_js.as_bytes()),
         ("tokens.json", DESIGN_TOKENS_JSON.as_bytes()),
-        ("inter.woff2", INTER_WOFF2),
     ] {
         std::fs::write(ui_dir.join(name), bytes).map_err(|e| e.to_string())?;
+    }
+    if bundle_inter {
+        std::fs::write(ui_dir.join("inter.woff2"), INTER_WOFF2).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -128,7 +136,7 @@ pub fn write_app_scaffold(base_dir: &Path, spec: &AppSpec) -> Result<ScaffoldPat
     let (plist_path, source_path, exec_path) = (app_dir.join("Contents/Info.plist"), res_dir.join("App.swift"), macos_dir.join(&exec_name));
     std::fs::write(&plist_path, render_info_plist(&spec.name, &spec.bundle_id, &exec_name)).map_err(|e| e.to_string())?;
     std::fs::write(&source_path, render_swift_source(spec)).map_err(|e| e.to_string())?;
-    write_ui_dir(&ui_dir, &render_ui_bundle(spec))?;
+    write_ui_dir(&ui_dir, &render_ui_bundle(spec), spec.bundle_inter)?;
     Ok(ScaffoldPaths { app_dir, exec_path, plist_path, source_path, ui_dir })
 }
 
@@ -166,7 +174,7 @@ pub fn build_and_sign(spec: &AppSpec, base_dir_override: Option<&Path>) -> Resul
         let _ = std::os::unix::fs::symlink(&paths.exec_path, &cli_link);
     }
     let support_dir = PathBuf::from(&home).join("Library/Application Support/HiveApps").join(&slug);
-    let ui_out = if base_dir_override.is_none() { let d = support_dir.join("ui"); write_ui_dir(&d, &render_ui_bundle(spec))?; d } else { paths.ui_dir.clone() };
+    let ui_out = if base_dir_override.is_none() { let d = support_dir.join("ui"); write_ui_dir(&d, &render_ui_bundle(spec), spec.bundle_inter)?; d } else { paths.ui_dir.clone() };
     let state_file = support_dir.join("state.json");
     if spec.launch { let _ = Command::new("open").arg(&paths.app_dir).status(); }
     Ok(json!({

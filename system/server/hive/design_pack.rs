@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const DEFAULT_NAME: &str = "default-design-style-pack";
 const DEFAULT_DESC: &str = "Default open-source design style pack for Hive UI craft verification.";
 const DESIGN_KEYWORDS: &[&str] = &[
-    "design", "border", "subtitle", "clutter", "middle dot", "middle-dot",
+    "design", "border", "subtitle", "clutter",
     "typography", "palette", "contrast", "spacing", "layout",
 ];
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -23,31 +23,31 @@ pub fn default_pack() -> Value {
             "ban_yellow_accents": {"enabled": false}
         },
         "typography": {
-            "primary_font": "Inter", "max_font_sizes": 5, "target_font_sizes": 4,
+            "primary_font": "system-ui", "max_font_sizes": 8, "target_font_sizes": 5,
             "ban_uppercase_eyebrows": false, "ban_mono_nav_controls": false,
-            "require_tabular_nums_on_numeric": true, "text_wrap_balance_on_subtitles": true
+            "require_tabular_nums_on_numeric": false, "text_wrap_balance_on_subtitles": false
         },
         "borders_and_layout": {
-            "max_nested_border_depth": 1, "max_card_bordered_boxes": 5,
-            "ban_left_accent_bars": true, "concentric_corner_radii": true, "ban_nested_modals": true
+            "max_nested_border_depth": 2, "max_card_bordered_boxes": 10,
+            "ban_left_accent_bars": false, "concentric_corner_radii": false, "ban_nested_modals": false
         },
         "controls_and_interaction": {
             "ban_native_select": false, "ban_native_macos_dropdowns": false, "ban_swiftui_sheet_modals": false,
-            "ban_scroll_fade_traps": true, "max_primary_buttons_per_view": 1, "max_stacked_toasts": 1,
-            "pointing_hand_cursor": true, "ban_lightbox_chrome": false, "ban_row_inline_delete_x": false,
-            "require_mobile_composer_enterkeyhint": true, "require_overlay_scrim_and_consume": true
+            "ban_scroll_fade_traps": false, "max_primary_buttons_per_view": 3, "max_stacked_toasts": 3,
+            "pointing_hand_cursor": false, "ban_lightbox_chrome": false, "ban_row_inline_delete_x": false,
+            "require_mobile_composer_enterkeyhint": false, "require_overlay_scrim_and_consume": false
         },
         "ornamentation_and_copy": {
-            "ban_middle_dot_separators": false, "ban_pipe_separators": false, "ban_sparkle_and_wand_icons": true,
-            "ban_emoji_ui_icons": false, "ban_decorative_gradients": true, "ban_grid_backgrounds": true,
-            "ban_pulsing_dots": true, "ban_button_arrows": false, "ban_raw_utc_timestamps": true,
-            "ban_duplicate_adjacent_headings_metrics": true, "ban_bare_confirm_buttons": true,
-            "ban_performative_privacy_copy": true, "ban_raw_json_or_epoch_dumps": true, "ban_ai_buzzwords": true
+            "ban_middle_dot_separators": false, "ban_pipe_separators": false, "ban_sparkle_and_wand_icons": false,
+            "ban_emoji_ui_icons": false, "ban_decorative_gradients": false, "ban_grid_backgrounds": false,
+            "ban_pulsing_dots": false, "ban_button_arrows": false, "ban_raw_utc_timestamps": false,
+            "ban_duplicate_adjacent_headings_metrics": false, "ban_bare_confirm_buttons": false,
+            "ban_performative_privacy_copy": false, "ban_raw_json_or_epoch_dumps": false, "ban_ai_buzzwords": false
         },
         "density": {
-            "max_card_words": 90, "max_static_card_words": 110, "max_section_words": 140,
-            "max_card_elements": 18, "max_viewport_controls": 45, "max_row_lines": 3,
-            "routine_badge_ratio_threshold": 0.5
+            "max_card_words": 200, "max_static_card_words": 250, "max_section_words": 300,
+            "max_card_elements": 40, "max_viewport_controls": 80, "max_row_lines": 6,
+            "routine_badge_ratio_threshold": 0.9
         },
         "project_overrides": {}
     })
@@ -81,19 +81,25 @@ fn discover_pack(dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn is_design_rule(row: &Value) -> bool {
+fn is_design_rule(row: &Value, match_middle_dot: bool) -> bool {
     if let Ok(w) = serde_json::from_str::<Value>(&s(&row["when_json"])) {
         if w["category"].as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("ui")) { return true; }
         if w["categories"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("ui")))) { return true; }
     }
     let low = s(&row["text"]).to_ascii_lowercase();
     DESIGN_KEYWORDS.iter().any(|kw| low.contains(kw))
+        || (match_middle_dot && (low.contains("middle dot") || low.contains("middle-dot")))
+}
+
+fn active_design_rules_for(hive: &Hive, pack: &Value) -> Vec<Value> {
+    let match_middle_dot = pack["ornamentation_and_copy"]["ban_middle_dot_separators"].as_bool().unwrap_or(false);
+    hive.db
+        .all("select * from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id desc", &[])
+        .into_iter().filter(|r| is_design_rule(r, match_middle_dot)).map(rules_ops::hydrate_rule).collect()
 }
 
 pub fn active_design_rules(hive: &Hive) -> Vec<Value> {
-    hive.db
-        .all("select * from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id desc", &[])
-        .into_iter().filter(is_design_rule).map(rules_ops::hydrate_rule).collect()
+    active_design_rules_for(hive, &default_pack())
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -127,7 +133,7 @@ fn get_design_pack_in(hive: &Hive, dirs: &[PathBuf]) -> Value {
     json!({
         "found": found, "path": path, "name": name, "description": description,
         "anti_slop_enabled": crate::hive::settings_catalog::anti_slop_ui_verification_enabled(hive),
-        "pack": pack, "design_rules": active_design_rules(hive),
+        "pack": pack, "design_rules": active_design_rules_for(hive, &pack),
     })
 }
 
@@ -182,6 +188,16 @@ mod tests {
         for k in ["palette", "typography", "borders_and_layout", "controls_and_interaction", "ornamentation_and_copy", "density", "project_overrides"] {
             assert!(miss["pack"][k].is_object(), "missing default section {k}");
         }
+        assert_eq!(miss["pack"]["typography"]["primary_font"].as_str(), Some("system-ui"));
+        assert_eq!(miss["pack"]["controls_and_interaction"]["pointing_hand_cursor"].as_bool(), Some(false));
+        for sec in ["palette", "typography", "borders_and_layout", "controls_and_interaction", "ornamentation_and_copy"] {
+            for (k, v) in miss["pack"][sec].as_object().unwrap() {
+                if k.starts_with("ban_") {
+                    let flag = v.as_bool().or_else(|| v["enabled"].as_bool());
+                    assert_eq!(flag, Some(false), "Core default {sec}.{k} must be false");
+                }
+            }
+        }
         let created = save_design_pack_in(&hive, &dirs, &json!({"pack":{"name":"created-pack","palette":{"primary_accent":"#102030"}}})).unwrap();
         let default_path = st.join("rules").join("design").join("style-pack.json");
         assert_eq!((created["ok"].as_bool(), created["found"].as_bool(), created["path"].as_str()), (Some(true), Some(true), Some(default_path.to_string_lossy().as_ref())));
@@ -199,10 +215,11 @@ mod tests {
         let pri_v: Value = serde_json::from_str(&std::fs::read_to_string(&pri_file).unwrap()).unwrap();
         let sec_v: Value = serde_json::from_str(&std::fs::read_to_string(&sec_file).unwrap()).unwrap();
         assert_eq!((pri_v["palette"]["primary_accent"].as_str(), sec_v["palette"]["primary_accent"].as_str()), (Some("#44AA99"), Some("#44AA99")));
-        hive.db.run("insert into rules(text,quote,scope,when_json,at,active,status) values('Avoid nested borders on cards','q','','',1,1,'active'),('Keep subtle typography and contrast','q','','',2,1,'active'),('Enforce visual craft','q','','{\"category\":\"ui\"}',3,1,'active'),('Retry network calls with backoff','q','','',4,1,'active'),('Archived layout rule','q','','',5,0,'archived')", &[]);
+        hive.db.run("insert into rules(text,quote,scope,when_json,at,active,status) values('Avoid nested borders on cards','q','','',1,1,'active'),('Keep subtle typography and contrast','q','','',2,1,'active'),('Enforce visual craft','q','','{\"category\":\"ui\"}',3,1,'active'),('Retry network calls with backoff','q','','',4,1,'active'),('Archived layout rule','q','','',5,0,'archived'),('Avoid middle dot separators','q','','',6,1,'active')", &[]);
         let rules = active_design_rules(&hive);
         assert_eq!(rules.len(), 3);
-        assert!(rules.iter().all(|r| !s(&r["text"]).contains("network") && !s(&r["text"]).contains("Archived")));
+        assert!(rules.iter().all(|r| !s(&r["text"]).contains("network") && !s(&r["text"]).contains("Archived") && !s(&r["text"]).contains("middle dot")));
+        assert_eq!(active_design_rules_for(&hive, &json!({"ornamentation_and_copy":{"ban_middle_dot_separators":true}})).len(), 4);
         hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash("tok"), "t", now()));
         let call = |m: &str, body: Option<Value>| crate::api::handle(&hive, crate::http::Req { method: m.into(), path: "/api/settings/design-pack".into(), query: Default::default(), headers: [("authorization".into(), "Bearer tok".into()), ("host".into(), "127.0.0.1:8790".into())].into(), body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(), peer: "127.0.0.1:1".into() });
         let g = call("GET", None);

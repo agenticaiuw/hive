@@ -266,6 +266,7 @@ fn passive_waiting_ml_keywords_are_opt_in_only() {
     }
     assert!(check_passive_waiting_placeholder_with_config("Waiting on epoch 3", "Wait until epoch 3 completes", &opt, &[], false, "a100, epoch").is_some());
     assert!(check_passive_waiting_placeholder_with_config("Waiting on Colab", "Wait until Colab is free", &opt, &[], false, "colab").is_some());
+    assert!(check_passive_waiting_placeholder_with_config("Waiting on Colab", "Wait until Colab is free", &opt, &[], false, "colab").unwrap().contains("gpu:<name>"));
     assert!(check_passive_waiting_placeholder_with_config("Waiting on compute pod", "Wait until compute pod is ready", &opt, &[], false, "compute pod").is_some());
     assert!(check_passive_waiting_placeholder_with_config("Waiting on epoch 3", "Wait until epoch 3 completes", &opt, &[], false, "tpu").is_none());
 }

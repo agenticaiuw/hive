@@ -1,4 +1,4 @@
-//! First-class task Parking / Resuming and cross-project shared-compute (`gpu:colab`) deferral.
+//! First-class task Parking / Resuming and cross-project shared-resource (`gpu:<name>` / `device:<name>`) deferral.
 use super::Hive;
 use crate::{args, db::now, ops};
 use hive_protocol::{short, str_val as s};
@@ -18,17 +18,35 @@ fn has_word_ci(low: &str, word: &str) -> bool {
     false
 }
 
-/// Infers `"gpu:colab"` when a non-readonly task declares a shared `gpu:*`/`colab:*` write tag
-/// or its title/quote clearly runs a shared Colab GPU workload (excluding read-only checks & local CPU/Mac tasks).
+/// Applies opt-in shared-resource inference (OFF by default in Core).
+/// Set `HIVE_SHARED_RESOURCE_RULES="gpu:rig=h100|a100,device:lab=lab rig"` for generic keyword rules,
+/// or `HIVE_PERSONAL_GATES=1` for legacy Colab ML-keyword inference into `"gpu:colab"`.
 pub(crate) fn infer_shared_compute_writes(writes: &[String], reads: &[String], title: &str, quote: &str, is_readonly: bool) -> Vec<String> {
+    let personal = std::env::var("HIVE_PERSONAL_GATES").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let rules_spec = std::env::var("HIVE_SHARED_RESOURCE_RULES").unwrap_or_default();
+    infer_shared_compute_writes_with_config(writes, reads, title, quote, is_readonly, personal, &rules_spec)
+}
+
+pub(super) fn infer_shared_compute_writes_with_config(writes: &[String], reads: &[String], title: &str, quote: &str, is_readonly: bool, personal: bool, rules_spec: &str) -> Vec<String> {
     let mut out = writes.to_vec();
-    if is_readonly || out.iter().any(|w| w.eq_ignore_ascii_case("gpu:colab")) { return out; }
-    if out.iter().any(|w| { let wl = w.trim().to_ascii_lowercase(); (wl.starts_with("colab:") && Hive::is_global_resource_footprint(&wl)) || wl.strip_prefix("gpu:").is_some_and(|r| !matches!(r, "local" | "mac" | "mps" | "metal" | "apple" | "cpu") && Hive::is_global_resource_footprint(&wl)) }) {
+    if is_readonly || (!personal && rules_spec.trim().is_empty()) { return out; }
+    let (title_l, quote_l) = (title.trim().to_ascii_lowercase(), quote.trim().to_ascii_lowercase());
+    let comb = if quote_l.is_empty() { title_l.clone() } else { format!("{title_l} {quote_l}") };
+    for entry in rules_spec.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+        let (raw_tag, kw_part) = entry.split_once('=').unwrap_or((entry, entry.split_once(':').map_or(entry, |(_, r)| r)));
+        let tag = raw_tag.trim().to_ascii_lowercase();
+        if !Hive::is_global_resource_footprint(&tag) || out.iter().any(|w| w.eq_ignore_ascii_case(&tag)) { continue; }
+        let pfx = tag.split_once(':').map(|(p, _)| format!("{p}:"));
+        if out.is_empty() && reads.iter().any(|r| { let rl = r.trim().to_ascii_lowercase(); rl == tag || pfx.as_deref().is_some_and(|p| rl.starts_with(p)) }) { continue; }
+        if kw_part.split('|').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).any(|k| if k.contains([' ', '.', '-']) { comb.contains(&k) } else { has_word_ci(&comb, &k) }) {
+            out.push(tag);
+        }
+    }
+    if !personal || out.iter().any(|w| w.eq_ignore_ascii_case("gpu:colab")) { return out; }
+    if out.iter().any(|w| { let wl = w.trim().to_ascii_lowercase(); wl.strip_prefix("colab:").is_some_and(|r| !r.is_empty() && !matches!(r, "." | "..") && !r.starts_with('/') && !r.starts_with('\\')) || wl.strip_prefix("gpu:").is_some_and(|r| !matches!(r, "local" | "mac" | "mps" | "metal" | "apple" | "cpu") && Hive::is_global_resource_footprint(&wl)) }) {
         out.push("gpu:colab".into()); return out;
     }
     if out.is_empty() && reads.iter().any(|r| { let rl = r.trim().to_ascii_lowercase(); rl.starts_with("gpu:") || rl.starts_with("colab:") }) { return out; }
-    let (title_l, quote_l) = (title.trim().to_ascii_lowercase(), quote.trim().to_ascii_lowercase());
-    let comb = if quote_l.is_empty() { title_l.clone() } else { format!("{title_l} {quote_l}") };
     if !(has_word_ci(&comb, "colab") || comb.contains("colab.research.google.com")) || ["without colab", "no colab", "not on colab", "instead of colab", "move off colab", "switch off colab", "migrate off colab", "replace colab", "avoid colab"].iter().any(|p| comb.contains(p)) { return out; }
     let ro = (["check ", "audit ", "inspect ", "monitor ", "status ", "read ", "review ", "summarize ", "explain ", "list ", "compare ", "view ", "query ", "report ", "download ", "fetch ", "sync ", "diagnose ", "watch ", "poll ", "how many "].iter().any(|p| title_l.starts_with(p))
         || ["status check", "check status", "training status", "check colab", "audit colab", "inspect colab", "monitor colab", "read colab", "colab status", "colab logs", "compute units remaining", "balance check"].iter().any(|p| comb.contains(p)))

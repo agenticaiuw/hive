@@ -171,6 +171,9 @@ describe('SettingsView 5-tab hub parity', () => {
     await vi.waitFor(() => { expect(host.querySelector('[data-design-override="studio"]')).not.toBeNull(); });
 
     expect(host.querySelector('[data-settings-tab="design"]')).toBeNull();
+    expect(host.querySelector('[data-design-pack-name="1"]')?.textContent?.trim()).toBe('studio-pack');
+    expect(host.querySelector<HTMLInputElement>('[data-design-accent="1"]')?.value).toBe('#5B9BF8');
+    expect(host.querySelector<HTMLInputElement>('[data-design-font="1"]')?.value).toBe('Inter');
     expect(host.querySelector('[data-settings-tab="rules"]')?.getAttribute('aria-selected')).toBe('true');
     expect(host.querySelector('[data-rules-design-toggle="1"]')?.getAttribute('aria-expanded')).toBe('true');
     expect(host.querySelectorAll('textarea, select, details').length).toBe(0);
@@ -210,6 +213,23 @@ describe('SettingsView 5-tab hub parity', () => {
     expect(hostAdv.querySelector('[data-crx-ext-id]')).toBeNull();
     unmount(appAdv);
     unmount(app);
+
+    // Neutral defaults when no user style pack is loaded (no hardcoded Inter/#5B9BF8 or taste bans enabled)
+    fetchSpy.mockImplementation(async (input) => {
+      if (String(input) === '/api/settings/design-pack') return jsonRes({ ok: true, found: false, anti_slop_enabled: true, pack: {}, design_rules: [] });
+      return jsonRes({ ok: true });
+    });
+    const hostNeutral = document.createElement('div'); document.body.appendChild(hostNeutral);
+    const appNeutral = mount(SettingsView, { target: hostNeutral, props: { tab: 'design', devMode: false, ontab: () => {}, ondevmode: () => {} } });
+    await vi.waitFor(() => { expect(hostNeutral.querySelector('[data-design-pack-name="1"]')).not.toBeNull(); });
+    expect(hostNeutral.querySelector('[data-design-pack-name="1"]')?.textContent?.trim()).toBe('None');
+    expect(hostNeutral.querySelector<HTMLInputElement>('[data-design-accent="1"]')?.value).toBe('');
+    expect(hostNeutral.querySelector<HTMLInputElement>('[data-design-font="1"]')?.value).toBe('system-ui');
+    for (const id of ['ban_left_accent_bars', 'ban_ai_buzzwords', 'ban_decor', 'ban_icons']) {
+      expect(hostNeutral.querySelector(`[data-design-toggle="${id}"]`)?.getAttribute('aria-checked')).toBe('false');
+    }
+    expect(hostNeutral.querySelector('[data-design-stepper="max_card_words"] .step-val')?.textContent?.trim()).toBe('Off');
+    unmount(appNeutral);
   });
 });
 

@@ -201,7 +201,7 @@ pub(super) fn check_passive_waiting_placeholder_with_config(why: &str, need: &st
         || (personal && opt_l.contains("colab free"))
         || (matches!(opt_l.trim(), "resume" | "resume now" | "ready") && passive_wait);
     if explicit_park || (!human_blocker && (passive_cta || (passive_wait && compute_or_window))) {
-        return Some("Rejected passive Waiting-on-you placeholder: `Waiting on you` is strictly for active owner decisions or genuine human-only actions right now (never a parking lot or 'click when ready' reminder). Either park this task silently with `end_tasks(status=\"parked\", ...)` (sets `idle` with zero `Waiting on you` badge and zero owner notification), or declare a shared resource dependency (`writes: [\"gpu:colab\"]`) / `depends_on` so Hive defers it in `waiting_on` and auto-wakes silently when the upstream task finishes.".into());
+        return Some("Rejected passive Waiting-on-you placeholder: `Waiting on you` is strictly for active owner decisions or genuine human-only actions right now (never a parking lot or 'click when ready' reminder). Either park this task silently with `end_tasks(status=\"parked\", ...)` (sets `idle` with zero `Waiting on you` badge and zero owner notification), or declare a shared resource dependency (`writes: [\"gpu:<name>\"]` / `device:<name>`) / `depends_on` so Hive defers it in `waiting_on` and auto-wakes silently when the upstream task finishes.".into());
     }
     None
 }
