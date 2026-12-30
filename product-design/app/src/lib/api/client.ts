@@ -1,18 +1,22 @@
-import type { ActiveRuleItem, DevInspectorData, FilePreviewResponse, HiveState, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
+import type { ActiveRuleItem, DevInspectorData, FilePreviewResponse, HiveState, HiveTask, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
 
+export class HttpError extends Error { readonly status: number; constructor(message: string, status: number) { super(message); this.name = 'HttpError'; this.status = status; } }
 let stateEtag = '';
+export const resetStateEtag = (): void => { stateEtag = ''; };
+const isBinary = (b: BodyInit | null | undefined): boolean => Boolean(b && ((typeof Blob !== 'undefined' && b instanceof Blob) || (typeof FormData !== 'undefined' && b instanceof FormData) || b instanceof ArrayBuffer || ArrayBuffer.isView(b)));
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
-  if (init?.body && !headers.has('Content-Type') && !(init.body instanceof FormData)) headers.set('Content-Type', 'application/json');
+  if (init?.body && !headers.has('Content-Type') && !isBinary(init.body)) headers.set('Content-Type', 'application/json');
   const res = await fetch(url, { credentials: 'same-origin', ...init, headers });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try { const e = (await res.json()) as { error?: string; message?: string }; msg = e.error ?? e.message ?? msg; } catch {}
-    throw new Error(msg);
+    throw new HttpError(msg, res.status);
   }
   return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
 }
 const post = <T>(url: string, body: unknown = {}): Promise<T> => reqJson<T>(url, { method: 'POST', body: JSON.stringify(body) });
+const postFb = async (a: string, b: string): Promise<unknown> => { try { return await post(a, {}); } catch (e) { if (e instanceof HttpError && (e.status === 404 || e.status === 405)) return post(b, {}); throw e; } };
 
 export async function fetchDashboardState(force = false): Promise<{ changed: boolean; state?: HiveState }> {
   const headers: Record<string, string> = { 'X-Hive-Tz-Offset': String(-new Date().getTimezoneOffset()) };
@@ -21,14 +25,17 @@ export async function fetchDashboardState(force = false): Promise<{ changed: boo
   if (!force && stateEtag) headers['If-None-Match'] = stateEtag;
   const res = await fetch('/api/state?view=dashboard', { credentials: 'same-origin', headers });
   if (res.status === 304) return { changed: false };
-  if (!res.ok) throw new Error(`Failed to load state (${res.status})`);
+  if (!res.ok) throw new HttpError(`Failed to load state (${res.status})`, res.status);
   const nextEtag = res.headers.get('etag'); if (nextEtag) stateEtag = nextEtag;
-  const raw = (await res.json()) as Partial<HiveState>;
-  return { changed: true, state: { projects: raw.projects ?? [], tasks: raw.tasks ?? [], subagents: raw.subagents ?? [], approvals: raw.approvals ?? [], dev_mode: raw.dev_mode } };
+  const raw = (await res.json()) as Partial<HiveState> & { developer_mode?: boolean; dev_mode?: boolean };
+  const devFlag = raw.developer_mode ?? raw.dev_mode;
+  return { changed: true, state: { projects: raw.projects ?? [], tasks: raw.tasks ?? [], subagents: raw.subagents ?? [], approvals: raw.approvals ?? [], nodes: raw.nodes ?? [], developer_mode: devFlag, dev_mode: devFlag, now: raw.now, home_waiting_count: raw.home_waiting_count, waiting_counts: raw.waiting_counts } };
 }
 export const fetchTaskOutcome = (taskId: number): Promise<TaskOutcome> => reqJson(`/api/tasks/${taskId}/outcome`);
 export const fetchTaskInspector = (taskId: number): Promise<DevInspectorData> => reqJson(`/api/tasks/${taskId}/inspector`);
-export const fetchProjectTimeline = (slug: string): Promise<{ prompts: TimelinePrompt[]; has_more?: boolean }> => reqJson(`/api/projects/${encodeURIComponent(slug)}/timeline`);
+export const fetchTimeline = (project: string, beforeAt?: number, limit = 40): Promise<{ prompts: TimelinePrompt[]; has_more?: boolean }> => { const q = new URLSearchParams(); if (limit > 0) q.set('limit', String(limit)); if (beforeAt && beforeAt > 0) q.set('before_at', String(beforeAt)); return reqJson(`/api/projects/${encodeURIComponent(project)}/timeline${q.toString() ? `?${q}` : ''}`); };
+export const fetchProjectTimeline = (slug: string, beforeAt?: number): Promise<{ prompts: TimelinePrompt[]; has_more?: boolean }> => fetchTimeline(slug, beforeAt);
+export const fetchOlderDone = (project: string, beforeId?: number, beforeUpdated?: number, limit = 30): Promise<{ project: string; tasks: HiveTask[]; has_more?: boolean; next_before_id?: number; next_before_updated?: number; total_done?: number }> => { const q = new URLSearchParams({ limit: String(limit) }); if (beforeId && beforeId > 0) q.set('before_id', String(beforeId)); if (beforeUpdated && beforeUpdated > 0) q.set('before_updated', String(beforeUpdated)); return reqJson(`/api/projects/${encodeURIComponent(project)}/done?${q}`); };
 export const fetchPromptTrace = (promptId: string): Promise<{ thinking?: unknown[]; steps?: Record<string, unknown>[]; subagents?: Record<string, unknown>[] }> => reqJson(`/api/prompts/${encodeURIComponent(promptId)}/trace`);
 export const fetchSubagentHistory = (taskId: number, subId: string, after = 0): Promise<{ id: string; subagent?: Record<string, unknown>; log: Array<Record<string, unknown>>; cursor: number; has_more?: boolean }> =>
   reqJson(`/api/tasks/${taskId}/subagent/${encodeURIComponent(subId)}${after > 0 ? `?after=${after}` : ''}`);
@@ -41,12 +48,12 @@ export function fetchFilePreview(o: { path: string; project?: string; baseDir?: 
 }
 export const fetchProjectFiles = (slug: string): Promise<ProjectFilesResponse> => reqJson(`/api/projects/${encodeURIComponent(slug)}/files`);
 export const runProjectTerminal = (slug: string, command: string): Promise<{ output?: string; stdout?: string; stderr?: string; exit_code?: number }> => post(`/api/projects/${encodeURIComponent(slug)}/terminal`, { command });
-export const markTaskReviewed = (taskId: number, reviewed: boolean): Promise<{ ok: boolean }> => post(`/api/tasks/${taskId}/review`, { reviewed });
-export const submitTaskClarify = (taskId: number, answer: string, choice?: string): Promise<unknown> => post(`/api/tasks/${taskId}/clarify`, { answer, choice: choice ?? answer });
-export const sendTaskMessage = (taskId: number, body: { text: string; follows_up_task_id?: number; model?: string; effort?: string }): Promise<unknown> => post(`/api/tasks/${taskId}/message`, body);
-export const createSession = (body: { text: string; project?: string; model?: string; effort?: string }): Promise<{ task_id?: number }> => post('/api/sessions', body);
-export const fetchDevMode = (): Promise<{ enabled: boolean }> => reqJson('/api/dev-mode');
-export const setDevMode = (enabled: boolean): Promise<{ enabled: boolean }> => post('/api/dev-mode', { enabled });
+export const markTaskReviewed = (taskId: number, reviewed: boolean): Promise<{ ok: boolean; reviewed_at?: number }> => post(`/api/tasks/${taskId}/review`, { reviewed });
+export const submitTaskClarify = (taskId: number, answer: string, choice?: string, clientMsgId?: string): Promise<unknown> => post(`/api/tasks/${taskId}/clarify`, { answer, choice: choice ?? answer, ...(clientMsgId ? { client_msg_id: clientMsgId } : {}) });
+export const sendTaskMessage = (taskId: number, body: { text: string; follows_up_task_id?: number; target_task_id?: number; queue?: boolean; client_msg_id?: string; attachment_ids?: string[]; model?: string; effort?: string; delivery?: string }): Promise<unknown> => post(`/api/tasks/${taskId}/message`, body);
+export const createSession = (body: { text: string; prompt?: string; project?: string; folder?: string; client_msg_id?: string; attachment_ids?: string[]; model?: string; effort?: string }): Promise<{ task_id?: number; id?: number }> => post('/api/sessions', body);
+export const fetchDevMode = async (): Promise<{ enabled: boolean; developer_mode: boolean }> => { const r = await reqJson<{ enabled?: boolean; developer_mode?: boolean; dev_mode?: boolean }>('/api/dev-mode'); const v = Boolean(r.developer_mode ?? r.enabled ?? r.dev_mode); return { enabled: v, developer_mode: v }; };
+export const setDevMode = async (enabled: boolean): Promise<{ enabled: boolean; developer_mode: boolean }> => { const r = await post<{ enabled?: boolean; developer_mode?: boolean; dev_mode?: boolean }>('/api/dev-mode', { enabled, developer_mode: enabled }); const v = Boolean(r.developer_mode ?? r.enabled ?? r.dev_mode ?? enabled); return { enabled: v, developer_mode: v }; };
 export const fetchAutonomy = (): Promise<{ autonomy_mode: string; approval_policies: Array<{ tool: string; action: string; allow: boolean }> }> => reqJson('/api/autonomy');
 export const setAutonomyMode = (mode: string): Promise<unknown> => post('/api/autonomy', { mode });
 export const setApprovalPolicy = (tool: string, action: string, allow: boolean): Promise<unknown> => post('/api/approvals/policy', { tool, action, allow });
@@ -62,5 +69,18 @@ export const dryRunRuleProposal = (id: number): Promise<{ clean?: boolean; summa
 export const fetchRuleTriage = (): Promise<{ clusters: TriageCluster[]; total: number }> => reqJson('/api/rules/triage');
 export const resolveTriageCluster = (body: { cluster_id: string; action: 'merge' | 'narrow' | 'keep' | 'archive'; member_ids: number[]; merged_text?: string; scope?: string; entity_kind?: 'rule' | 'memory' }): Promise<unknown> => post('/api/rules/triage/resolve', body);
 export const fetchAddonsMarketplace = (q = ''): Promise<{ addons?: Array<{ slug: string; title: string; description?: string; installed?: boolean }> }> => reqJson(`/api/addons/marketplace${q ? `?q=${encodeURIComponent(q)}` : ''}`);
-export function uploadAttachment(file: File): Promise<{ id?: string; url?: string; path?: string }> { const fd = new FormData(); fd.append('file', file, file.name); return reqJson('/api/files', { method: 'POST', body: fd }); }
+export const uploadAttachment = (file: File): Promise<{ id?: string; url?: string; path?: string }> => reqJson(`/api/files?name=${encodeURIComponent(file.name || 'upload')}&node=dashboard`, { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+export const uploadFile = uploadAttachment;
 export function searchWorkspace(q: string, project?: string, limit = 40, signal?: AbortSignal): Promise<{ query: string; results: WorkspaceSearchHit[] }> { const p = new URLSearchParams({ q, limit: String(limit) }); if (project) p.set('project', project); return reqJson(`/api/search?${p.toString()}`, signal ? { signal } : undefined); }
+export const checkAuthMe = (): Promise<{ ok: boolean; version?: string }> => reqJson('/api/me');
+export const loginWithKey = (key = ''): Promise<{ ok: boolean }> => { const k = key.trim(); return post('/api/login', k ? { token: k, key: k } : {}); };
+export const parkTask = (id: number): Promise<unknown> => postFb(`/api/tasks/${id}/park`, `/api/tasks/${id}/pause`);
+export const resumeTask = (id: number): Promise<unknown> => postFb(`/api/tasks/${id}/resume`, `/api/tasks/${id}/start`);
+export const endTask = (id: number, outcome = 'Completed from Hive'): Promise<unknown> => post(`/api/tasks/${id}/end`, { done: true, manual: true, outcome });
+export const markAllDoneRead = (project?: string, agentId?: number): Promise<{ ok?: boolean; updated?: number }> => post('/api/tasks/mark-all-read', { ...(project ? { project } : {}), ...(agentId && agentId > 0 ? { agent_id: agentId } : {}) });
+export const transferSession = (taskId: number, targetNode: string, reason = ''): Promise<unknown> => post(`/api/tasks/${taskId}/handoff-node`, { target: targetNode, ...(reason ? { reason } : {}) });
+export const assignFolder = (taskId: number, folder: string, node = 'mac'): Promise<unknown> => post(`/api/tasks/${taskId}/assign-folder`, { folder, path: folder, node });
+export const archiveProject = (slug: string): Promise<unknown> => post(`/api/projects/${encodeURIComponent(slug)}/archive`, { slug });
+export const retireSession = (taskId: number): Promise<unknown> => post(`/api/tasks/${taskId}/drop`, {});
+export const pinTask = (taskId: number, pinned: boolean): Promise<unknown> => post(`/api/tasks/${taskId}/pin`, { pinned });
+export const respondApproval = (id: string, decision: 'approve' | 'comment' | 'ignore', comment = ''): Promise<unknown> => post(`/api/approvals/${encodeURIComponent(id)}/decide`, { action: decision, decision, approved: decision === 'approve', comment });

@@ -1,0 +1,8 @@
+<script lang="ts">
+  interface Props { checking?: boolean; error?: string; onlogin: (key: string) => Promise<boolean> | void; onretry: () => Promise<boolean> | void; }
+  let { checking = false, error = '', onlogin, onretry }: Props = $props();
+  let key = $state(''), busy = $state(false), revealed = $state(false);
+  const submitKey = async (e: Event): Promise<void> => { e.preventDefault(); const t = key.trim(); if (!t || busy) return; busy = true; try { await onlogin(t); } finally { busy = false; } };
+  const retry = async (): Promise<void> => { if (busy) return; busy = true; try { await onretry(); } finally { busy = false; } };
+</script>
+<div class="auth-gate" data-auth-gate="1"><div class="auth-card" role="region" aria-label="Sign in to Hive"><h1 class="auth-title">Connect to Hive</h1>{#if checking}<p class="auth-sub">Checking connection…</p>{:else}<p class="auth-sub">Paste your Hive pairing key to sign in on this browser, or open Hive directly on your server.</p><form class="auth-form" onsubmit={submitKey}><input class="auth-input" type={revealed ? 'text' : 'password'} autocomplete="current-password" placeholder="Paste pairing key" aria-label="Pairing key" data-auth-key-input="1" bind:value={key} disabled={busy} />{#if error}<div class="ap-error" role="alert">{error}</div>{/if}<div class="auth-acts"><button type="submit" class="btn primary" data-auth-submit="1" disabled={busy || !key.trim()}>{busy ? 'Connecting…' : 'Connect'}</button><button type="button" class="btn" data-auth-retry="1" disabled={busy} onclick={() => void retry()}>Retry connection</button><button type="button" class="btn ghost" onclick={() => { revealed = !revealed; }}>{revealed ? 'Hide' : 'Reveal'}</button></div></form>{/if}</div></div>
