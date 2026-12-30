@@ -26,7 +26,7 @@ pub(super) fn serve(req: &Req, method: &str, parts: &[&str]) -> Option<Res> {
         ["assets", "style.css"] => cached("text/css; charset=utf-8", STYLE_CSS.as_bytes(), "no-cache"),
         ["assets", "inter.woff2"] | ["inter.woff2"] => cached("font/woff2", INTER_WOFF2, "public, max-age=604800")
             .header("Access-Control-Allow-Origin", "*"),
-        ["icon.png"] | ["favicon.ico"] => cached("image/png", ICON, "public, max-age=86400"),
+        ["assets", "icon.png"] | ["icon.png"] | ["favicon.ico"] => cached("image/png", ICON, "public, max-age=86400"),
         ["manifest.json"] => cached("application/manifest+json", MANIFEST.as_bytes(), "public, max-age=3600"),
         _ => return None,
     })
