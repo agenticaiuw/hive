@@ -114,7 +114,7 @@ pub(super) fn handle_pretool(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache
             let ot = hook_state::cached_get(state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
             if let Some(reason) = hook_state::parallel_subagent_gate(state_path, session, &base_t, ot.as_array().map(Vec::as_slice).unwrap_or(&[])) { return Some(deny_pretool(agy, reason)); }
         }
-    } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(state_path, root_session_id(e), sub_sid, &tname, target, shell_cmd(e).unwrap_or(""), 20) {
+    } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(state_path, ctx.parent_sid, sub_sid, &tname, target, shell_cmd(e).unwrap_or(""), 20) {
         let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()})));
     }
     let (cmd_s, dom_s) = (shell_cmd(e).unwrap_or(""), tool_domain(e));
@@ -151,7 +151,7 @@ pub(super) fn handle_pretool(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache
     notes.extend(read_set::on_pre_tool(rs_path, session, folder, e, true));
     if ctx.delegated {
         let fpaths: Vec<String> = files.iter().map(|(p, _)| p.clone()).filter(|p| !p.is_empty()).collect();
-        live_sync::emit_subagent_tool_step(state_path, root_session_id(e), sub_sid, (&base_t, &fpaths, folder, cmd_s), false, hive);
+        live_sync::emit_subagent_tool_step(state_path, ctx.parent_sid, sub_sid, (&base_t, &fpaths, folder, cmd_s), false, hive);
     } else if ctx.primary && !session.is_empty() && live_sync::classify_lead_step(&base_t, target, folder, cmd_s).is_some() && live_sync::lead_heartbeat_due(state_path, session, live_sync::LEAD_HEARTBEAT_SECS) {
         let ot = hook_state::cached_get(state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
         let open_slice = ot.as_array().map(Vec::as_slice).unwrap_or(&[]);

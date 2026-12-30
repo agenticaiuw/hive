@@ -1,6 +1,6 @@
 //! Stop hook handler: delegated subagent completion, reply sync, stop-gate evaluation, rule/diff/bloat checks, and inbox wake.
 use super::context::{inbox_texts, inbox_url, prompt_tracked_in_session, send_telemetry, SeenCache};
-use super::dispatch::{first_str, root_session_id, HookCtx};
+use super::dispatch::{first_str, HookCtx};
 use super::hook_state::{self, fnv1a, sync_transfer_flag};
 use super::{detect_agy_latest_reply, detect_agy_model_effort, detect_agy_subagent_origin, mcp::Hive, post_edit, preferences, subagent_owner, urlencode, DONE_INVARIANT};
 use hive_rules::{bloat_report_scoped, run_check_cmd, when_matches};
@@ -59,7 +59,7 @@ pub(super) fn handle_stop(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache) -
     if ctx.delegated {
         if e["continuationActive"] != true && e["stop_hook_active"] != true && (reason.is_empty() || matches!(reason, "NO_TOOL_CALL" | "ERROR")) && !raw_sid.is_empty() {
             let (orig_p, prompt) = if agy { detect_agy_subagent_origin(raw_sid).unwrap_or_default() } else { (String::new(), String::new()) };
-            let parent = if root_session_id(e) != raw_sid { root_session_id(e) } else { orig_p.as_str() };
+            let parent = if ctx.parent_sid != raw_sid && !ctx.parent_sid.is_empty() { ctx.parent_sid } else { orig_p.as_str() };
             if !parent.is_empty() && parent != raw_sid {
                 let is_err = reason == "ERROR" || e["error"].as_str().is_some_and(|s| !s.trim().is_empty());
                 if !is_err { if let Some(msg) = subagent_owner::check_delegated_stop(state_path, hive, parent, raw_sid) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } }

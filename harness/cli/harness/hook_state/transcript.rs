@@ -77,10 +77,8 @@ pub(crate) fn extract_subagent_cid(v: &Value, parent: &str) -> String {
     if let Some(id) = KEYS.iter().filter_map(|k| v[*k].as_str().map(str::trim)).find(|s| !s.is_empty() && *s != parent) { return id.into(); }
     let from_txt = |t: &str| {
         let s = t.find('{')?;
-        let e = t[s..].find('}')?;
-        serde_json::from_str::<Value>(&t[s..=s + e]).ok().and_then(|o| {
-            KEYS.iter().filter_map(|k| o[*k].as_str().map(str::trim)).find(|x| !x.is_empty() && *x != parent).map(String::from)
-        })
+        let parse = |sl: &str| serde_json::from_str::<Value>(sl).ok().and_then(|o| KEYS.iter().filter_map(|k| o[*k].as_str().map(str::trim)).find(|x| !x.is_empty() && *x != parent).map(String::from));
+        t[s..].find('}').and_then(|e| parse(&t[s..=s + e])).or_else(|| t[s..].rfind('}').and_then(|e| parse(&t[s..=s + e])))
     };
     if let Some(id) = v.as_str().and_then(from_txt) { return id; }
     for k in ["text", "content", "output", "response", "message"] {

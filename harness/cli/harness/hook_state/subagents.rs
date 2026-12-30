@@ -41,35 +41,38 @@ pub fn track_subagent_rekey(p: &Path, session: &str, old_id: &str, new_id: &str)
         m.insert(nk.into(), json!(ts));
         if let Some(pr) = (!ok.is_empty()).then(|| s.get("subagent_tasks").and_then(|v| v.get(ok)).cloned()).flatten().filter(|v| v["tid"].as_i64().unwrap_or(0) > 0) {
             if let Some(tm) = s.entry("subagent_tasks").or_insert_with(|| json!({})).as_object_mut() {
-                tm.insert(nk.into(), json!({"tid": pr["tid"], "name": pr["name"].as_str().unwrap_or(""), "at": now, "hb_at": pr["hb_at"].as_u64().unwrap_or(0)}));
+                tm.insert(nk.into(), json!({"tid": pr["tid"], "name": pr["name"].as_str().unwrap_or(""), "at": now, "hb_at": pr["hb_at"].as_u64().unwrap_or(0), "owned": pr["owned"].as_bool().unwrap_or(true)}));
             }
         }
     });
 }
 
-pub fn remember_subagent_task(p: &Path, session: &str, ids: &[&str], tid: i64, name: &str) {
+pub fn remember_subagent_task(p: &Path, session: &str, ids: &[&str], tid: i64, name: &str) { remember_subagent_task_mode(p, session, ids, tid, name, true); }
+pub fn remember_subagent_task_mode(p: &Path, session: &str, ids: &[&str], tid: i64, name: &str, owned: bool) {
     let (ks, nm): (Vec<String>, String) = (ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect(), name.trim().into());
     if !session.trim().is_empty() && tid > 0 && !ks.is_empty() {
         mutate(p, session, |s, now| {
             let Some(m) = s.entry("subagent_tasks").or_insert_with(|| json!({})).as_object_mut() else { return };
             m.retain(|_, v| v["at"].as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) <= 86_400));
             for k in ks {
-                let (pn, ph) = (m.get(&k).and_then(|v| v["name"].as_str()).unwrap_or("").to_string(), m.get(&k).and_then(|v| v["hb_at"].as_u64()).unwrap_or(0));
-                m.insert(k, json!({"tid": tid, "name": if !nm.is_empty() { nm.as_str() } else { pn.as_str() }, "at": now, "hb_at": ph}));
+                let prev = m.get(&k);
+                let (pn, ph) = (prev.and_then(|v| v["name"].as_str()).unwrap_or("").to_string(), prev.and_then(|v| v["hb_at"].as_u64()).unwrap_or(0));
+                let eff_owned = if prev.and_then(|v| v["tid"].as_i64()) == Some(tid) { prev.and_then(|v| v["owned"].as_bool()).unwrap_or(owned) || owned } else { owned };
+                m.insert(k, json!({"tid": tid, "name": if !nm.is_empty() { nm.as_str() } else { pn.as_str() }, "at": now, "hb_at": ph, "owned": eff_owned}));
             }
-            if m.len() > 64 {
-                let mut all: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect();
-                all.sort_by_key(|(_, ts)| *ts);
-                for (k, _) in all.into_iter().take(m.len() - 64) { m.remove(&k); }
-            }
+            if m.len() > 64 { let mut all: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect(); all.sort_by_key(|(_, ts)| *ts); for (k, _) in all.into_iter().take(m.len() - 64) { m.remove(&k); } }
         });
     }
 }
-
-pub fn subagent_task(p: &Path, session: &str, ids: &[&str]) -> Option<(i64, String)> {
+fn find_subagent_task(p: &Path, session: &str, ids: &[&str], owned_only: bool) -> Option<(i64, String)> {
     let m = (!session.trim().is_empty()).then(|| read_doc(p))?["sessions"][sid_key(session)]["subagent_tasks"].as_object()?.clone();
-    ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty())
-        .find_map(|k| m.get(k).and_then(|v| v["tid"].as_i64().filter(|&n| n > 0).map(|tid| (tid, v["name"].as_str().unwrap_or("").into()))))
+    ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).find_map(|k| m.get(k).filter(|v| !owned_only || v["owned"].as_bool().unwrap_or(true)).and_then(|v| v["tid"].as_i64().filter(|&n| n > 0).map(|tid| (tid, v["name"].as_str().unwrap_or("").into()))))
+}
+pub fn subagent_task(p: &Path, session: &str, ids: &[&str]) -> Option<(i64, String)> { find_subagent_task(p, session, ids, false) }
+pub fn owned_subagent_task(p: &Path, session: &str, ids: &[&str]) -> Option<(i64, String)> { find_subagent_task(p, session, ids, true) }
+pub fn active_subagent_ids(p: &Path, session: &str) -> Vec<String> {
+    let now = now_secs();
+    if session.trim().is_empty() { Vec::new() } else { read_doc(p)["sessions"][sid_key(session)]["active_subagents"].as_object().into_iter().flatten().filter(|(_, v)| v.as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) <= SUBAGENT_TTL)).map(|(k, _)| k.clone()).collect() }
 }
 
 pub fn resolve_subagent_task(p: &Path, session: &str, payload: &Value, tasks: &[Value]) -> Option<(i64, String)> {
@@ -103,15 +106,15 @@ pub fn subagent_heartbeat_payload(p: &Path, parent_hint: &str, sub_id: &str, tna
     Some((tid, json!({"id": sid, "name": nm, "status": "working", "heartbeat": true, "summary": sum})))
 }
 
-pub fn sync_subagents_list(p: &Path, session: &str, resp: &[&Value]) {
-    if session.trim().is_empty() { return; }
+pub fn sync_subagents_list(p: &Path, session: &str, resp: &[&Value]) -> (Vec<String>, Vec<String>) {
+    if session.trim().is_empty() { return (Vec::new(), Vec::new()); }
     let mut raw = String::new();
     for v in resp {
         if let Some(s) = v.as_str() { raw = s.into(); break; }
         if let Some(s) = v["output"].as_str().or(v["text"].as_str()).or(v["content"].as_str()) { raw = s.into(); break; }
     }
-    let (Some(si), Some(ei)) = (raw.find('['), raw.rfind(']')) else { return };
-    let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw[si..=ei]) else { return };
+    let (Some(si), Some(ei)) = (raw.find('['), raw.rfind(']')) else { return (Vec::new(), Vec::new()) };
+    let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw[si..=ei]) else { return (Vec::new(), Vec::new()) };
     let (mut live, mut idle) = (Vec::<String>::new(), Vec::<String>::new());
     for item in arr {
         let Some(cid) = item["conversationId"].as_str().or(item["conversation_id"].as_str()).map(str::trim).filter(|s| !s.is_empty() && *s != session) else { continue };
@@ -121,7 +124,7 @@ pub fn sync_subagents_list(p: &Path, session: &str, resp: &[&Value]) {
             _ => {}
         }
     }
-    if live.is_empty() && idle.is_empty() { return; }
+    if live.is_empty() && idle.is_empty() { return (live, idle); }
     mutate(p, session, |s, now| {
         if !s.get("active_subagents").is_some_and(Value::is_object) { s.insert("active_subagents".into(), json!({})); }
         let empty = s.get_mut("active_subagents").and_then(Value::as_object_mut).is_none_or(|m| {
@@ -132,6 +135,7 @@ pub fn sync_subagents_list(p: &Path, session: &str, resp: &[&Value]) {
         });
         if !live.is_empty() { s.remove("stop_blocks"); } else if empty { s.remove("active_subagents"); }
     });
+    (live, idle)
 }
 
 pub fn clear_active_subagents(p: &Path, session: &str) {

@@ -15,6 +15,7 @@ pub(super) struct HookCtx<'a> {
     pub(super) prompt_sid: &'a str,
     pub(super) primary: bool,
     pub(super) delegated: bool,
+    pub(super) parent_sid: &'a str,
     pub(super) env_override: bool,
     pub(super) rt_ctx: (&'a str, bool, &'static str, bool),
     pub(super) harness: &'a str,
@@ -129,9 +130,12 @@ pub(super) fn handle_with_override(e: &Value, cli_harness: &str, cli_event: &str
     let mut seen = SeenCache::load(seen_file);
     let state_path = seen_file.map(|p| p.with_file_name("hook-state.json")).unwrap_or_else(hook_state::default_path);
     let rs_path = read_set::path_for(seen_file);
-    let delegated = root_session_id(e) != raw_sid || e["is_subagent"] == true
+    let root_sid = root_session_id(e);
+    let known_parent = (!raw_sid.is_empty() && root_sid == raw_sid && e["is_subagent"] != true).then(|| hook_state::resolve_subagent_owner_task(&state_path, "", raw_sid).map(|(p, _, _)| p).filter(|p| p != raw_sid)).flatten();
+    let delegated = root_sid != raw_sid || e["is_subagent"] == true || known_parent.is_some()
         || e["agent_id"].as_str().is_some_and(|id| !id.is_empty() && id != raw_sid)
         || e["agent_type"].as_str().is_some_and(|t| !t.is_empty());
+    let parent_sid = if root_sid != raw_sid { root_sid } else { known_parent.as_deref().unwrap_or(root_sid) };
     let env_sid = (!delegated).then_some(ov).flatten().map(hook_state::strip_session_id).filter(|s| !s.is_empty());
     if !delegated && env_sid.is_none() && !raw_sid.is_empty() {
         if let Some(al) = hook_state::detect_continuation_alias(e, &norm_tool_base(e, &tool_name(e).to_ascii_lowercase()), shell_cmd(e)) {
@@ -145,7 +149,7 @@ pub(super) fn handle_with_override(e: &Value, cli_harness: &str, cli_event: &str
     let rt_ctx = (raw_sid, primary, hook_state::detect_runtime_kind(agy, raw_sid, env_sid.is_some(), agy_home().as_deref()), alias_sid.is_some());
     let folder = if delegated {
         if !raw_folder.is_empty() { raw_folder } else {
-            hook_state::session_folder(&state_path, root_session_id(e))
+            hook_state::session_folder(&state_path, parent_sid)
                 .or_else(|| hook_state::session_folder(&state_path, session))
                 .or_else(|| if agy { detect_agy_subagent_origin(raw_sid).and_then(|(p, _)| hook_state::session_folder(&state_path, &p)) } else { None })
                 .unwrap_or_default()
@@ -166,7 +170,7 @@ pub(super) fn handle_with_override(e: &Value, cli_harness: &str, cli_event: &str
     preferences::observe(&state_path, session, event, e, &folder);
     let out_event = e["hook_event_name"].as_str().or(e["hookEventName"].as_str()).unwrap_or(event);
     let base_head = if !folder.is_empty() { hook_state::session_base_head(&state_path, &folder, session) } else { String::new() };
-    let ctx = HookCtx { e, agy, raw_sid, session, prompt_sid, primary, delegated, env_override: env_sid.is_some(), rt_ctx, harness, folder: &folder, project: &project, event, out_event, base_head: &base_head, seen_file, state_path: &state_path, rs_path: &rs_path };
+    let ctx = HookCtx { e, agy, raw_sid, session, prompt_sid, primary, delegated, parent_sid, env_override: env_sid.is_some(), rt_ctx, harness, folder: &folder, project: &project, event, out_event, base_head: &base_head, seen_file, state_path: &state_path, rs_path: &rs_path };
     match event {
         "PreToolUse" => handle_pretool(&ctx, hive, &mut seen),
         "PostToolUse" => handle_posttool(&ctx, hive, &mut seen),
@@ -187,11 +191,11 @@ fn handle_posttool(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache) -> Optio
     } else {
         let (pt_cmd, pt_files) = (shell_cmd(e).unwrap_or(""), post_edit::post_edit_paths(e, tname, folder));
         let pt_target = pt_files.first().cloned().unwrap_or_else(|| touched_path(e, folder));
-        if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(state_path, root_session_id(e), sub_sid, tname, &pt_target, pt_cmd, 20) {
+        if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(state_path, ctx.parent_sid, sub_sid, tname, &pt_target, pt_cmd, 20) {
             let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()})));
         }
         let step_files = if !pt_files.is_empty() { pt_files } else if !pt_target.is_empty() { vec![pt_target] } else { Vec::new() };
-        live_sync::emit_subagent_tool_step(state_path, root_session_id(e), sub_sid, (&norm_tool_base(e, tname), &step_files, folder, pt_cmd), !ok, hive);
+        live_sync::emit_subagent_tool_step(state_path, ctx.parent_sid, sub_sid, (&norm_tool_base(e, tname), &step_files, folder, pt_cmd), !ok, hive);
     }
     if ok && post_edit::is_post_edit_tool(&tname.to_ascii_lowercase()) {
         let pe_files = post_edit::post_edit_paths(e, tname, folder);

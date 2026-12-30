@@ -4,7 +4,7 @@ pub(super) use super::context_helpers::{
     read_cached_vitals, send_telemetry, vitals_alert_lines, SeenCache,
 };
 use super::context_helpers::{append_bullets, append_open_tasks, fetch_scope, inject_brief, inject_rules, ws_defaults};
-use super::dispatch::{first_str, root_session_id, HookCtx};
+use super::dispatch::{first_str, HookCtx};
 use super::hook_state::{self, conflict_notice, fnv1a, sync_transfer_flag};
 use super::{detect_agy_latest_reply, live_sync, mcp::Hive, post_edit, read_set, subagent_owner, DONE_INVARIANT};
 use serde_json::{json, Value};
@@ -21,9 +21,12 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
         let c = read_set::format_contracts(rs_path, folder, 900);
         if !c.is_empty() { out += &format!("{c}\n"); }
         if ctx.delegated {
-            let par = root_session_id(e);
-            let nm = first_str(&[e], &["role", "Role", "agent_type"]);
+            let (par, nm) = (ctx.parent_sid, first_str(&[e], &["role", "Role", "agent_type"]));
             if let Some(dir) = subagent_owner::delegated_ownership_directive(state_path, hive, par, raw_sid, &nm, ss_prompt) { out += &format!("{dir}\n"); }
+            if !par.is_empty() && !raw_sid.is_empty() && par != raw_sid {
+                hook_state::track_subagent_start(state_path, par, raw_sid);
+                if hook_state::subagent_task(state_path, par, &[raw_sid]).is_some() { subagent_owner::post_subagent(hive, state_path, par, json!({"id": raw_sid, "name": nm, "status": "working", "heartbeat": true, "prompt": hive_protocol::short(ss_prompt, 4000)})); }
+            }
             return emit(agy, out_event, &out);
         }
         if reachable && !session.is_empty() {

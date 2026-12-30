@@ -59,10 +59,11 @@ pub use subagent_match::{
     best_matching_task_id, select_reply_sync_target, uncovered_working_warning,
 };
 pub use subagents::{
-    active_pinned_task_ids, active_subagent_count, clear_active_subagents, mark_waiting_bg,
-    remember_subagent_task, resolve_subagent_owner_task, resolve_subagent_task,
-    subagent_heartbeat_payload, subagent_task, sync_subagents_list, touch_subagent_active,
-    track_subagent_end, track_subagent_rekey, track_subagent_start,
+    active_pinned_task_ids, active_subagent_count, active_subagent_ids, clear_active_subagents,
+    mark_waiting_bg, owned_subagent_task, remember_subagent_task, remember_subagent_task_mode,
+    resolve_subagent_owner_task, resolve_subagent_task, subagent_heartbeat_payload, subagent_task,
+    sync_subagents_list, touch_subagent_active, track_subagent_end, track_subagent_rekey,
+    track_subagent_start,
 };
 pub(super) use transcript::{
     agy_home, detect_agy_latest_reply, detect_agy_model_effort, detect_agy_subagent_origin,

@@ -311,3 +311,34 @@ fn check_bloat_waiver_and_wrangler_staging_config_verify_via_live_harness_paths(
     assert_eq!(super::approvals::gate_shell_command_with(&st, &pend_hive, true, ("antigravity", &["s-w2"], &ds), "npx wrangler deploy --config wrangler.prod.toml", "Deploy prod", (std::time::Duration::ZERO, std::time::Duration::ZERO, 1)).unwrap()["decision"], "deny");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn external_subagent_hooks_report_pinned_fallback_rekey_manage_list_kill_all_and_rootless_stop() {
+    let (seen, st, dir) = tmp("ext-sub-report");
+    let (dir_s, posts) = (dir.to_string_lossy().to_string(), std::cell::RefCell::new(Vec::<(String, Value)>::new()));
+    let tasks = vec![json!({"id":55,"status":"working","title":"Ship state projection"})];
+    let hive = |m: &str, p: &str, b: Option<&Value>| {
+        if m == "POST" { posts.borrow_mut().push((p.into(), b.cloned().unwrap_or(Value::Null))); }
+        Ok(if m == "GET" && p.starts_with("/api/tasks?") { json!(tasks) } else { json!({"messages":[],"tasks":[]}) })
+    };
+    // 1. Subagent 1 owns #55 (no call_id -> PostToolUse rekeys using pre_id as call_id & emits target_task_ids=[55]).
+    assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"lead-x","workspacePaths":[&dir_s],"toolCall":{"name":"invoke_subagent","args":{"Role":"Server Fixer","Prompt":"Fix #55"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"lead-x","workspacePaths":[&dir_s],"toolCall":{"name":"invoke_subagent","args":{"Role":"Server Fixer","Prompt":"Fix #55"}},"toolResponse":{"text":"Created the following subagent: {\"conversationId\":\"uuid-s1\",\"meta\":{\"ok\":true}}"}}), "antigravity", "PostToolUse", &hive, Some(&seen)).is_none());
+    // 2. Subagent 2 launches while #55 is pinned -> STILL posts who='subagent' (non-owned fallback) and stops cleanly without rootConversationId!
+    assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"lead-x","workspacePaths":[&dir_s],"toolCall":{"id":"c-ro","name":"invoke_subagent","args":{"Role":"Researcher","Prompt":"Inspect logs"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"lead-x","workspacePaths":[&dir_s],"toolCall":{"id":"c-ro","name":"invoke_subagent","args":{"Role":"Researcher","Prompt":"Inspect logs"}},"result":{"conversationId":"uuid-s2"}}), "antigravity", "PostToolUse", &hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"uuid-s2","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &hive, Some(&seen)).is_none());
+    // 3. manage_subagents(list) posts heartbeat for running uuid-s1 and done for newly idle uuid-s3; kill_all posts done for remaining active subagents.
+    hook_state::track_subagent_start(&st, "lead-x", "uuid-s3");
+    hook_state::remember_subagent_task(&st, "lead-x", &["uuid-s3"], 55, "Helper 3");
+    assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"lead-x","workspacePaths":[&dir_s],"toolCall":{"name":"manage_subagents","args":{"Action":"list"}},"tool_response":{"output":"[{\"conversationId\":\"uuid-s1\",\"state\":\"running\"},{\"conversationId\":\"uuid-s3\",\"state\":\"idle\"}]"}}), "antigravity", "PostToolUse", &hive, Some(&seen)).is_none());
+    assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"lead-x","workspacePaths":[&dir_s],"toolCall":{"name":"manage_subagents","args":{"Action":"kill_all"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
+    let payloads: Vec<Value> = posts.borrow().iter().filter(|(p, b)| p == "/api/tasks/55/progress" && b["who"] == "subagent").map(|(_, b)| serde_json::from_str(b["text"].as_str().unwrap()).unwrap()).collect();
+    assert!(payloads.iter().any(|v| v["id"] == "uuid-s1" && v["call_id"].as_str().is_some_and(|c| c.starts_with("sub-")) && v["target_task_ids"] == json!([55])), "payloads={payloads:?}");
+    assert!(payloads.iter().any(|v| v["id"] == "uuid-s2" && v["status"] == "working" && v.get("target_task_ids").is_none()), "payloads={payloads:?}");
+    assert!(payloads.iter().any(|v| v["id"] == "uuid-s2" && v["status"] == "done"), "payloads={payloads:?}");
+    assert!(payloads.iter().any(|v| v["id"] == "uuid-s3" && v["status"] == "done"), "payloads={payloads:?}");
+    assert!(payloads.iter().any(|v| v["id"] == "uuid-s1" && v["heartbeat"] == true && v["status"] == "working"), "payloads={payloads:?}");
+    assert!(payloads.iter().any(|v| v["id"] == "uuid-s1" && v["status"] == "done" && v["summary"] == "Stopped"), "payloads={payloads:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
