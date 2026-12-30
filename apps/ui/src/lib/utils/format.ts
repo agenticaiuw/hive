@@ -144,6 +144,7 @@ function inlineRich(raw: string, onVisual?: (v: OutcomeVisual) => void): string 
     const h = rh.replace(/&amp;/g, '&').trim(), lbl = expCode(rl), plain = lbl.replace(/<[^>]+>/g, '').trim();
     if (bang && /^(?:\/api\/files\/|https?:\/\/|data:image\/|blob:)/i.test(h)) { onVisual?.({ src: h, alt: plain || 'Visual output' }); return ''; }
     if (/^hive:\/\//i.test(h)) return stash(hiveLink(h, lbl || escapeHtml(h)));
+    if (/^file:\/\//i.test(h)) { let fp = h.slice(7); try { fp = decodeURIComponent(fp); } catch {} return stash(fileLink(fp.replace(/#L(\d+)(?:-L?\d+)?$/i, ':$1'), lbl || escapeHtml(fp))); }
     if (/^\/app\/[a-z0-9._-]+/i.test(h)) return stash(hiveLink(`hive://app/${h.slice(5)}`, lbl || escapeHtml(h)));
     const tv = h.match(/^\/api\/tasks\/(\d+)\/view$/i); if (tv?.[1]) return stash(hiveLink(`hive://task-view/${tv[1]}`, lbl || escapeHtml(h)));
     if (/^\/api\/files\//i.test(h)) { if (IMG_EXT_RE.test(h) || IMG_EXT_RE.test(plain)) { onVisual?.({ src: h, alt: plain || 'Image' }); return stash(`<a href="${escapeHtml(h)}" class="hive-link" data-hive-lightbox="${escapeHtml(h)}" data-hive-alt="${escapeHtml(plain || 'Image')}">${lbl || 'Image'}</a>`); } return stash(fileLink(h, lbl || escapeHtml(h))); }

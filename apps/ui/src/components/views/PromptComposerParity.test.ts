@@ -145,6 +145,8 @@ describe('Wave 2 Part B: PromptTimeline, ProjectView, and BottomDockComposer Mac
       { id: 101, title: 'Queued follow-up', status: 'open', thread_root_id: 100, follows_up_id: 100, updated: now - 4000 },
       { id: 200, title: 'Completed thread root', status: 'done', thread_root_id: 200, updated: now - 3000, reviewed_at: now },
       { id: 201, title: 'Completed thread child', status: 'done', thread_root_id: 200, follows_up_id: 200, updated: now - 2000, reviewed_at: now },
+      { id: 210, title: 'Read parent with unread sibling', status: 'done', thread_root_id: 210, updated: now - 2500, reviewed_at: now },
+      { id: 211, title: 'Unread completed sibling', status: 'done', thread_root_id: 210, follows_up_id: 210, updated: now - 1500, reviewed_at: 0 },
       ...doneBatch,
     ];
 
@@ -159,10 +161,11 @@ describe('Wave 2 Part B: PromptTimeline, ProjectView, and BottomDockComposer Mac
     expect(fetchSpy).toHaveBeenCalledWith('/api/tasks/100/resume', expect.objectContaining({ method: 'POST' }));
     unmount(ns);
 
-    // 2. Done tab: all-done thread starts collapsed, expands on toggle, and Load older completed tasks fetches page
+    // 2. Done tab: all-read thread starts collapsed, unread child thread auto-expands, and Load older completed tasks fetches page
     const dn = mount(ProjectView, { target: host, props: { projectSlug: 'hive', tab: 'done', tasks, prompts: [], now, onopentask: vi.fn(), onopenfile: vi.fn(), oncontextmenu: vi.fn() } });
     flushSync();
     expect(host.querySelector('[data-thread-children="200"]')).toBeNull();
+    expect(host.querySelector('[data-thread-children="210"] [data-task-row="211"]')).not.toBeNull();
     host.querySelector<HTMLButtonElement>('[data-thread-toggle="200"]')!.click(); flushSync();
     expect(host.querySelector('[data-thread-children="200"] [data-task-row="201"]')).not.toBeNull();
     const olderBtn = host.querySelector<HTMLButtonElement>('[data-load-older-done="1"]')!;

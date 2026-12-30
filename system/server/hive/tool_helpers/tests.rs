@@ -107,3 +107,31 @@ fn supersede_replaced_checklist_preserves_deliverable_outcomes_and_drops_empty_s
     assert!(stub_after["outcome"].as_str().unwrap_or("").contains(&format!("hive://task/{new_stub_id}")));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn multi_ask_followup_does_not_bury_unrelated_sibling_in_parent_thread() {
+    let dir = std::env::temp_dir().join(format!("hive-multiask-fu-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = crate::db::now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','lead','working',?,?)", args!(ts, ts));
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,at,updated) values(0,'demo','Root','refine sidebar ranking order and map campus floorplans walking route','[]','normal','working',?,'direct',1,?,?)", args!(aid, ts, ts));
+    let parent_ia = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Rank sidebar navigation items','rank sidebar navigation','[]','normal','done',?,'checklist',?,?)", args!(aid, ts - 10_000, ts - 10_000));
+    hive.db.run("insert into log(at,agent_id,task_id,who,text) values(?,?,?,'owner','refine sidebar ranking order and map campus floorplans walking route')", args!(ts, aid, root));
+    hive.with_evidence_mut(aid, |ev| ev.pending_follows_up = parent_ia);
+    let raw = hive.tool_inner("add_tasks", &json!({"tasks": [
+        {"title": "Refine sidebar ranking order", "quote": "refine sidebar ranking order", "estimated_mins": 5},
+        {"title": "Map campus floorplans walking route", "quote": "map campus floorplans walking route", "estimated_mins": 10}
+    ]}), aid, root).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    let related_id = parsed["tasks"][0]["id"].as_i64().unwrap();
+    let sibling_id = parsed["tasks"][1]["id"].as_i64().unwrap();
+    let rel = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(related_id)).unwrap();
+    let sib = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(sibling_id)).unwrap();
+    assert_eq!(rel["follows_up_id"].as_i64(), Some(parent_ia));
+    assert_eq!(rel["thread_root_id"].as_i64(), Some(parent_ia));
+    assert_eq!(sib["follows_up_id"].as_i64(), Some(0));
+    assert_eq!(sib["thread_root_id"].as_i64(), Some(0));
+    std::fs::remove_dir_all(&dir).ok();
+}

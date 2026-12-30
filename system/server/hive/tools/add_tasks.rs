@@ -39,7 +39,7 @@ impl Hive {
             && matches!(parent_status.as_str(), "open" | "working")
             && (parent_refined == 0 || (!has_req_checklist && parent_outcome_empty));
         self.prevalidate_add_tasks_quotes(agent, task, parent_req_id, adopt_root_available, &specs)?;
-        let pending_fu = self.current_evidence(agent).pending_follows_up;
+        let (pending_fu, multi_ask_batch) = (self.current_evidence(agent).pending_follows_up, specs.len() > 1);
         let (parent_proj, folder_norm) = (s(&parent["project"]), hive_protocol::normalize_rel_path(&folder).to_ascii_lowercase());
         self.check_add_tasks_discipline(agent, &parent_proj, &folder_norm, a, &specs)?;
         let (mut active_fps_det, mut batch_fps, mut warnings, ts) = (self.active_footprints_detailed(agent, &parent_proj, &folder_norm), HashMap::new(), Vec::new(), now());
@@ -74,7 +74,7 @@ impl Hive {
             let explicit_none = spec.get("follows_up_id").and_then(Value::as_i64) == Some(0);
             let mut follows_up_id = self.validate_follows_up_task_id(agent, req_id_p, &parent_proj, spec["follows_up_id"].as_i64().unwrap_or(0));
             if follows_up_id <= 0 && !explicit_none { follows_up_id = self.validate_follows_up_task_id(agent, req_id_p, &parent_proj, self.resolve_followup_task_id(req_id_p, agent, &quote)); }
-            if follows_up_id <= 0 && !explicit_none && pending_fu > 0 { follows_up_id = self.validate_follows_up_task_id(agent, req_id_p, &parent_proj, pending_fu); }
+            if follows_up_id <= 0 && !explicit_none && self.should_inherit_pending_followup(pending_fu, multi_ask_batch, &title, &quote) { follows_up_id = self.validate_follows_up_task_id(agent, req_id_p, &parent_proj, pending_fu); }
             let thread_root_id = self.resolve_thread_root_id(follows_up_id);
             let assignee = Self::normalize_assignee(&spec["assignee"]);
             let init_why = s(&spec["why"]).trim().to_string();

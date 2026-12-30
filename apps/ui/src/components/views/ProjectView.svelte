@@ -41,7 +41,7 @@
       const asc = [...members].sort((a, b) => a.id - b.id), parent = members.find((m) => m.id === rk) ?? asc[0]!;
       const children = asc.filter((m) => m.id !== parent.id).map(toRow);
       const hasActive = members.some((m) => !isTaskDone(m)) || mergedTasks.some((x) => (x.id === rk || Number(x.thread_root_id || 0) === rk) && !isTaskDone(x));
-      return { rootKey: rk, parent: toRow(parent), children, expanded: threadToggles[rk] ?? hasActive };
+      return { rootKey: rk, parent: toRow(parent), children, expanded: threadToggles[rk] ?? (hasActive || children.some((c) => c.unread)) };
     });
   });
 

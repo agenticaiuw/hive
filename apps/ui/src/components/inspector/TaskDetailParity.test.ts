@@ -21,7 +21,7 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
       '| --- | --- |',
       '| Diff | `src/app.ts:42` |',
       '',
-      'See src/index.ts:12 and [Follow-up](hive://task/99).',
+      'See src/index.ts:12, [notes.md](file:///workspace/docs/notes.md#L10-L20), and [Follow-up](hive://task/99).',
     ].join('\n');
     const html = renderRichMarkdown(md);
     expect(html).toContain('href="hive://rule/42"');
@@ -33,6 +33,9 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(html).toContain('<table class="md-table">');
     expect(html).toContain('data-hive-file="src/app.ts" data-hive-line="42"');
     expect(html).toContain('data-hive-file="src/index.ts" data-hive-line="12"');
+    expect(html).toContain('data-hive-file="/workspace/docs/notes.md" data-hive-line="10"');
+    expect(html).toContain('>notes.md</a>');
+    expect(html).not.toContain('](file:///');
     expect(html).toContain('data-hive-href="hive://task/99"');
     expect(linkifyPlainText('Rule R7 in src/a.ts:9')).toContain('hive://rule/7');
   });

@@ -16,48 +16,33 @@ impl Hive {
     pub(crate) fn resolve_followup_task_id(&self, request_id: i64, agent_id: i64, text: &str) -> i64 {
         // Match ONLY explicit quoted `> Follow up on “<Title>”` / `> Follow up on "<Title>"` lines;
         // never fuzzily match prose mentions, generic blockquotes, or version tags.
-        let mut quoted_titles: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let Some(after_gt) = line.trim().strip_prefix('>') else { continue; };
-            let inner = after_gt.trim();
-            let Some(pfx) = inner.get(.."follow up on ".len()) else { continue; };
-            if !pfx.eq_ignore_ascii_case("follow up on ") { continue; }
-            let rest = inner["follow up on ".len()..].trim();
-            let extracted = rest
-                .strip_prefix('“').and_then(|r| r.strip_suffix('”'))
-                .or_else(|| rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
-                .map(|r| r.trim().to_ascii_lowercase());
-            if let Some(t) = extracted.filter(|t| !t.is_empty()) {
-                quoted_titles.push(t);
-            }
-        }
+        let quoted_titles: Vec<String> = text.lines().filter_map(|line| {
+            let inner = line.trim().strip_prefix('>')?.trim();
+            let rest = inner.get(.."follow up on ".len()).filter(|p| p.eq_ignore_ascii_case("follow up on ")).map(|_| inner["follow up on ".len()..].trim())?;
+            rest.strip_prefix('“').and_then(|r| r.strip_suffix('”')).or_else(|| rest.strip_prefix('"').and_then(|r| r.strip_suffix('"'))).map(|r| r.trim().to_ascii_lowercase()).filter(|t| !t.is_empty())
+        }).collect();
         if quoted_titles.is_empty() { return 0; }
-        let rows = if agent_id > 0 {
-            self.db.all(
-                "select id, title from tasks where (agent_id=? or (request_id=? and request_id>0)) and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
-                args!(agent_id, request_id),
-            )
-        } else if request_id > 0 {
-            self.db.all(
-                "select id, title from tasks where request_id=? and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
-                args!(request_id),
-            )
-        } else {
-            return 0;
-        };
+        let rows = if agent_id > 0 { self.db.all("select id, title from tasks where (agent_id=? or (request_id=? and request_id>0)) and mode in ('checklist','external') and status!='dropped' order by id desc limit 60", args!(agent_id, request_id)) }
+        else if request_id > 0 { self.db.all("select id, title from tasks where request_id=? and mode in ('checklist','external') and status!='dropped' order by id desc limit 60", args!(request_id)) }
+        else { return 0; };
         if rows.is_empty() { return 0; }
         for raw_t in &quoted_titles {
-            if let Some(hit) = rows.iter().find(|r| s(&r["title"]).trim().to_ascii_lowercase() == *raw_t) {
-                return hit["id"].as_i64().unwrap_or(0);
-            }
-            let trunc = raw_t.strip_suffix('…').or_else(|| raw_t.strip_suffix("...")).map(str::trim);
-            if let Some(pfx) = trunc.filter(|p| p.chars().count() >= 12) {
-                if let Some(hit) = rows.iter().find(|r| s(&r["title"]).trim().to_ascii_lowercase().starts_with(pfx)) {
-                    return hit["id"].as_i64().unwrap_or(0);
-                }
+            if let Some(hit) = rows.iter().find(|r| s(&r["title"]).trim().to_ascii_lowercase() == *raw_t) { return hit["id"].as_i64().unwrap_or(0); }
+            if let Some(pfx) = raw_t.strip_suffix('…').or_else(|| raw_t.strip_suffix("...")).map(str::trim).filter(|p| p.chars().count() >= 12) {
+                if let Some(hit) = rows.iter().find(|r| s(&r["title"]).trim().to_ascii_lowercase().starts_with(pfx)) { return hit["id"].as_i64().unwrap_or(0); }
             }
         }
         0
+    }
+
+    pub(crate) fn should_inherit_pending_followup(&self, pending_fu: i64, multi_ask_batch: bool, title: &str, quote: &str) -> bool {
+        if pending_fu <= 0 { return false; }
+        if !multi_ask_batch { return true; }
+        const STOP: &[&str] = &["about", "after", "also", "audit", "before", "been", "change", "check", "could", "explain", "follow", "from", "have", "here", "hive", "instead", "into", "just", "like", "look", "make", "more", "need", "only", "other", "page", "plan", "please", "project", "prompt", "prompts", "report", "same", "should", "show", "some", "still", "task", "tasks", "that", "their", "them", "then", "there", "these", "they", "this", "update", "want", "were", "what", "when", "where", "which", "will", "with", "work", "working", "would", "your"];
+        let toks = |t: &str| t.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_ascii_lowercase).filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str())).collect::<std::collections::HashSet<_>>();
+        let Some(r) = self.db.get("select coalesce(title,'') as title, coalesce(quote,'') as quote from tasks where id=?", args!(pending_fu)) else { return false; };
+        let parent_toks = toks(&format!("{} {}", s(&r["title"]), s(&r["quote"])));
+        !parent_toks.is_empty() && toks(&format!("{title} {quote}")).iter().any(|tok| parent_toks.contains(tok))
     }
 
     pub(crate) fn is_agent_running(&self, agent: i64) -> bool {
