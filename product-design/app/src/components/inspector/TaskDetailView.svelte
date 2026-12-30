@@ -1,72 +1,207 @@
 <script lang="ts">
+  import { applyTaskSetting, endTask, markTaskReviewStatus, type ExtendedOutcomeRevision, type ExtendedTaskOutcome, type TaskSettingControl } from '../../lib/api/task-api.js';
+  import { hiveNative } from '../../lib/bridge.js';
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
-  import type { ClarifyOption, HiveTask, TaskOutcome } from '../../lib/types/hive.js';
-  import { parseDiffFileSummaries } from '../../lib/utils/diff.js';
-  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, parseOutcomeDeliverable } from '../../lib/utils/format.js';
+  import type { HiveTask, TaskOutcome } from '../../lib/types/hive.js';
+  import { parseDiffFileSummaries, type DiffFileSummary } from '../../lib/utils/diff.js';
+  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, parseOutcomeDeliverable, renderRichMarkdown } from '../../lib/utils/format.js';
   import { normalizeActivitySteps } from '../../lib/utils/steps.js';
+  import ChevronIcon from '../shared/ChevronIcon.svelte';
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
   import ActivityTimeline from './ActivityTimeline.svelte';
   import InfluenceDrawer from './InfluenceDrawer.svelte';
+  import StructuredReviewCard from './StructuredReviewCard.svelte';
 
-  let { task, outcome, loading = false, devMode, now, onback, onopenfile, onopeninspector, oneditsettings, onlightbox, onquote }: {
-    task: HiveTask; outcome: TaskOutcome | null; loading?: boolean; devMode: boolean; now: number; onback: () => void;
-    onopenfile: (opts: { path: string; taskId?: number; diff?: string }) => void; onopeninspector: (tid: number) => void;
-    oneditsettings: (focus: string) => void; onlightbox: (img: { src: string; alt: string }) => void; onquote: (q: InlineQuotePayload) => void;
+  type OutcomeFile = { path: string; added?: number; removed?: number; diff?: string };
+  type DetailOutcome = (TaskOutcome | ExtendedTaskOutcome) & { files?: OutcomeFile[]; setting_controls?: TaskSettingControl[]; controls?: TaskSettingControl[]; quote?: string; depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[]; needs_is_error?: boolean; provider?: string };
+  export interface SameProjectStepper { index: number; total: number; canPrev: boolean; canNext: boolean; }
+  let { task, outcome, loading = false, devMode, now, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onlightbox, onquote, onopentask, onstep, onpark, onresume, onend, ontoggleread }: {
+    task: HiveTask; outcome: DetailOutcome | null; loading?: boolean; devMode: boolean; now: number; stepper?: SameProjectStepper | null;
+    onback: () => void; onopenfile: (opts: { path: string; taskId?: number; diff?: string; line?: number }) => void;
+    onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void;
+    onlightbox: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; onquote: (q: InlineQuotePayload) => void;
+    onopentask?: (taskId: number) => void; onstep?: (delta: -1 | 1) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void;
+    onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
   } = $props();
-  let showInf = $state(false), lastTid = 0;
-  $effect(() => { if (task.id !== lastTid) { lastTid = task.id; showInf = false; } });
-  const influences = $derived(outcome?.influences ?? outcome?.recalled ?? []);
-  const steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, outcome?.steps));
-  const deliverable = $derived(parseOutcomeDeliverable(outcome?.outcome || task.outcome || ''));
-  const editedFiles = $derived(parseDiffFileSummaries(outcome?.outcome_diff || task.outcome_diff));
-  const elapsed = $derived(formatWallClockElapsed({ status: outcome?.status ?? task.status, started_at: outcome?.started_at ?? task.started_at, completed_at: outcome?.completed_at ?? task.completed_at, at: outcome?.at ?? task.at, updated: outcome?.updated ?? task.updated }, now));
-  const stPill = $derived.by(() => { const s = outcome?.status ?? task.status; return s === 'working' ? { label: 'Working', cls: 'accent' } : s === 'needs' ? { label: task.needs_is_error ? 'Error' : 'Needs input', cls: 'alert' } : null; });
-  const clarifyOpts = $derived<ClarifyOption[]>((outcome?.clarify?.options ?? []).map((o) => (typeof o === 'string' ? { label: o, value: o } : o)));
+
+  let detailEl = $state<HTMLDivElement | null>(null), iframeEl = $state<HTMLIFrameElement | null>(null), lastTid = 0, baseSig = '';
+  let showInf = $state(false), showFiles = $state(false), showEarlier = $state(false), showQuote = $state(false), showControls = $state(false), showPrereqs = $state(false);
+  let speaking = $state(false), markedDone = $state(false), markedUnread = $state(false), busyAct = $state(false), pinnedRev = $state<number | null>(null), hasNewUpdate = $state(false);
+  let appliedCtrl = $state<Record<string, boolean>>({}), selPill = $state<{ x: number; y: number; text: string; fromIframe?: boolean } | null>(null);
+
+  const history = $derived<ExtendedOutcomeRevision[]>((outcome?.outcome_history ?? []) as ExtendedOutcomeRevision[]);
+  const latestRev = $derived(history.length ? history[history.length - 1] ?? null : null);
+  const viewingRev = $derived(pinnedRev != null ? (history.find((r) => r.rev === pinnedRev) ?? null) : null);
+  const earlierRevs = $derived(history.filter((r) => !latestRev || r.rev < latestRev.rev));
+  const effStatus = $derived(markedDone ? 'done' : (outcome?.status ?? task.status));
+  const shownOutcome = $derived(viewingRev ? viewingRev.outcome : (outcome?.outcome || task.outcome || ''));
+  const shownHtml = $derived(viewingRev ? (viewingRev.outcome_html ?? '') : (outcome?.outcome_html ?? ''));
+  const shownDiff = $derived(viewingRev ? (viewingRev.outcome_diff ?? '') : (outcome?.outcome_diff || task.outcome_diff || ''));
+  const iframeSrc = $derived(viewingRev?.id ? `/api/tasks/${task.id}/outcome/view?rev=${viewingRev.id}` : `/api/tasks/${task.id}/outcome/view`);
+  const deliverable = $derived(parseOutcomeDeliverable(shownOutcome));
+  const codeFiles = $derived.by<DiffFileSummary[]>(() => {
+    const byPath = new Map(parseDiffFileSummaries(shownDiff).map((f) => [f.path, f]));
+    for (const f of outcome?.files ?? []) if (f?.path && !byPath.has(f.path)) byPath.set(f.path, { path: f.path, added: Number(f.added ?? 0), removed: Number(f.removed ?? 0), diff: f.diff ?? '' });
+    return [...byPath.values()];
+  });
+  const influences = $derived(outcome?.influences ?? outcome?.recalled ?? []), steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, outcome?.steps));
+  const origQuote = $derived((outcome?.quote || task.quote || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
+  const prereqs = $derived.by<Array<{ id: number; title: string }>>(() => {
+    const t = task as HiveTask & { depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[] };
+    const titles = outcome?.depends_on_titles ?? t.depends_on_titles ?? [], seen = new Set<number>(), out: Array<{ id: number; title: string }> = [];
+    for (const src of [outcome?.depends_on_ids, outcome?.depends_on, outcome?.blocked_by, t.depends_on_ids, t.depends_on, t.blocked_by])
+      for (const n of Array.isArray(src) ? src : typeof src === 'number' ? [src] : []) { const id = Number(n); if (id > 0 && id !== task.id && !seen.has(id)) { seen.add(id); out.push({ id, title: cleanLabel(titles[out.length] || `Task #${id}`) }); } }
+    return out;
+  });
+  const activeClarify = $derived(effStatus === 'needs' ? (outcome?.clarify ?? task.clarify ?? null) : (effStatus === 'done' ? (outcome?.follow_up ?? task.follow_up ?? null) : null));
+  const elapsed = $derived(formatWallClockElapsed({ status: effStatus, started_at: outcome?.started_at ?? task.started_at, completed_at: outcome?.completed_at ?? task.completed_at, at: outcome?.at ?? task.at, updated: outcome?.updated ?? task.updated }, now));
+  const stPill = $derived.by(() => effStatus === 'working' ? { label: 'Working', cls: 'accent' } : effStatus === 'needs' ? { label: (outcome?.needs_is_error ?? task.needs_is_error) ? 'Error' : 'Waiting on you', cls: 'alert' } : effStatus === 'idle' ? { label: 'Parked', cls: '' } : null);
+
+  $effect(() => { if (task.id !== lastTid) { lastTid = task.id; showInf = showFiles = showEarlier = showQuote = showControls = showPrereqs = markedDone = markedUnread = hasNewUpdate = false; pinnedRev = null; baseSig = ''; selPill = null; appliedCtrl = {}; if (speaking) { void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); speaking = false; } } });
+  $effect(() => { if (!outcome) return; const sig = `${latestRev?.rev ?? 0}:${outcome.updated ?? 0}:${(outcome.outcome ?? '').length}`; if (!baseSig) baseSig = sig; else if (sig !== baseSig) hasNewUpdate = true; });
+  $effect(() => { const off = hiveNative.on('tts:state', (ev) => { speaking = Boolean(ev.speaking); }), onSel = () => { selPill = inspectSelection(); }; document.addEventListener('selectionchange', onSel); return () => { off(); document.removeEventListener('selectionchange', onSel); }; });
+
+  const openTaskTarget = (id: number): void => { if (onopentask) onopentask(id); else if (typeof window !== 'undefined') window.location.hash = `#task=${id}`; };
+  function openHiveTarget(raw: string, el?: HTMLElement | null): void {
+    const lb = el?.dataset.hiveLightbox; if (lb) { onlightbox({ src: lb, alt: el?.dataset.hiveAlt || 'Image', items: deliverable.visuals.length ? deliverable.visuals : undefined }); return; }
+    const fp = el?.dataset.hiveFile; if (fp) { const ln = Number(el?.dataset.hiveLine || 0); onopenfile({ path: fp, taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); return; }
+    const href = raw.trim(); if (!href) return;
+    const rm = href.match(/^hive:\/\/rules?\/(\d+)/i); if (rm?.[1]) { oneditsettings(`r:${rm[1]}`); return; }
+    const tm = href.match(/^hive:\/\/(?:tasks?|task-view)\/(\d+)/i); if (tm?.[1]) { openTaskTarget(Number(tm[1])); return; }
+    const fm = href.match(/^hive:\/\/file\?([^#]+)/i); if (fm?.[1]) { const p = new URLSearchParams(fm[1]).get('path'), ln = Number(href.match(/#L(\d+)/i)?.[1] || 0); if (p) onopenfile({ path: p, taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); return; }
+    if (/^https?:\/\//i.test(href)) { void hiveNative.fs.openExternal(href); return; }
+    const pm = href.match(/^([^:\s][^:]*?)(?::(\d+))?$/); if (pm?.[1]) { const ln = Number(pm[2] || 0); onopenfile({ path: pm[1], taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); }
+  }
+  const handleRichClick = (e: MouseEvent): void => { const a = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href], a[data-hive-href], a[data-hive-file], a[data-hive-lightbox]'); if (!a) return; const h = a.dataset.hiveHref || a.getAttribute('href') || ''; if (a.dataset.hiveLightbox || a.dataset.hiveFile || /^(?:hive:|https?:)/i.test(h)) { e.preventDefault(); openHiveTarget(h, a); } };
+  const handleActClick = (e: MouseEvent): void => { const a = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href], a[data-hive-href]'); if (!a) return; const h = a.dataset.hiveHref || a.getAttribute('href') || ''; if (/^(?:hive:\/\/(?:tasks?|task-view)\/|https?:\/\/)/i.test(h)) { e.preventDefault(); openHiveTarget(h, a); } };
+  function inspectSelection(): { x: number; y: number; text: string } | null {
+    if (!detailEl) return null;
+    const sel = window.getSelection?.(); if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const range = sel.getRangeAt(0), text = sel.toString().trim(); if (!text || !detailEl.contains(range.commonAncestorContainer)) return null;
+    const node = range.startContainer.nodeType === 1 ? (range.startContainer as Element) : range.startContainer.parentElement;
+    if (node?.closest('input,textarea,[contenteditable="true"],button')) return null;
+    const r = typeof range.getBoundingClientRect === 'function' ? range.getBoundingClientRect() : null, box = detailEl.getBoundingClientRect();
+    const cx = r && r.width > 0 ? r.left + r.width / 2 : box.left + 80, topY = r && r.height > 0 ? (r.top > 44 ? r.top - 34 : r.bottom + 6) : box.top + 8;
+    return { text: text.slice(0, 400), x: Math.min(Math.max(56, Math.round(cx)), Math.max(56, window.innerWidth - 64)), y: Math.max(8, Math.round(topY)) };
+  }
+  function commitSelectionQuote(): boolean {
+    const info = selPill ?? inspectSelection(); if (!info) return false;
+    onquote({ id: `sel-${task.id}-${Date.now()}`, kind: 'text', label: info.text.slice(0, 36), text: info.text, taskId: task.id });
+    if (selPill?.fromIframe) iframeEl?.contentWindow?.postMessage({ type: 'hive:clearSelection' }, '*'); else window.getSelection?.()?.removeAllRanges();
+    selPill = null; return true;
+  }
+  function toggleListen(): void {
+    if (speaking) { speaking = false; void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); return; }
+    const plain = (shownOutcome || task.title || '').replace(/```[\s\S]*?```/g, ' ').replace(/<[^>]+>/g, ' ').replace(/[#*_`>\[\]()]/g, ' ').replace(/\s+/g, ' ').trim(); if (!plain) return;
+    speaking = true;
+    if (!hiveNative.capabilities.localTts && typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined') { try { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(plain); u.onend = () => { speaking = false; }; u.onerror = () => { speaking = false; }; window.speechSynthesis.speak(u); return; } catch {} }
+    void hiveNative.tts.speak(plain, cleanLabel(outcome?.title || task.title));
+  }
+  const handleMarkDone = async (): Promise<void> => { if (busyAct) return; busyAct = true; try { if (onend) onend(task.id); else await endTask(task.id); markedDone = true; } finally { busyAct = false; } };
+  const handleToggleUnread = async (): Promise<void> => { if (busyAct) return; busyAct = true; const nxt = !markedUnread; try { if (ontoggleread) ontoggleread(task.id, !nxt); else await markTaskReviewStatus(task.id, !nxt); markedUnread = nxt; } finally { busyAct = false; } };
+  const isCtrlOn = (c: TaskSettingControl): boolean => appliedCtrl[`${c.key}:${c.target_value ?? ''}`] ?? Boolean(c.active);
+  async function toggleControl(c: TaskSettingControl): Promise<void> { const k = `${c.key}:${c.target_value ?? ''}`, nxt = !isCtrlOn(c); let extra = c.extra; if (extra == null && c.extra_json) try { extra = JSON.parse(c.extra_json); } catch {} await applyTaskSetting(c.key, nxt ? (c.target_value ?? true) : (c.undo_value ?? false), extra, task.id); appliedCtrl = { ...appliedCtrl, [k]: nxt }; }
+  function handleFrameMessage(e: MessageEvent): void {
+    const rawType = String((e.data as { type?: string } | null)?.type || ''); if (!rawType.startsWith('hive:')) return;
+    if (iframeEl && e.source && e.source !== iframeEl.contentWindow) return;
+    const type = rawType.slice(5), b = (e.data as { body?: Record<string, unknown> })?.body ?? {};
+    if (type === 'clearSelection') { selPill = null; return; }
+    if (type === 'selection') { const txt = String(b.text ?? '').trim(), r = b.rect as { left?: number; top?: number; width?: number; height?: number } | null; if (!txt || !r || (!r.width && !r.height)) { selPill = null; return; } const fr = iframeEl?.getBoundingClientRect() ?? { left: 0, top: 0 }; selPill = { text: txt.slice(0, 400), x: Math.max(56, Math.round(fr.left + Number(r.left || 0) + Number(r.width || 0) / 2)), y: Math.max(8, Math.round(fr.top + Number(r.top || 0) - 34)), fromIframe: true }; return; }
+    if (type === 'quote') { const txt = String(b.text ?? '').trim(); if (txt) onquote({ id: `fq-${task.id}-${Date.now()}`, kind: 'text', label: txt.slice(0, 36), text: txt, taskId: task.id }); selPill = null; return; }
+    if (type === 'pointPick') { const src = String(b.src ?? '').trim(), label = String(b.label || b.selector || b.tag || 'Element').trim(); onquote({ id: `pt-${task.id}-${Date.now()}`, kind: src ? 'image' : 'element', label: label.slice(0, 36), selector: String(b.selector || b.tag || 'element'), text: String(b.text ?? '').slice(0, 180), ...(src ? { src } : {}), taskId: task.id }); return; }
+    if (type === 'applySetting' && b.key) void applyTaskSetting(String(b.key), b.value, b.extra ?? null, task.id);
+    else if (type === 'openNative' && b.target) openHiveTarget(String(b.target));
+  }
+  function handleKeydown(e: KeyboardEvent): void {
+    const el = e.target instanceof HTMLElement ? e.target : null, inEdit = Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable));
+    if (e.key === 'Escape' && selPill) { selPill = null; return; }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'e' && commitSelectionQuote()) { e.preventDefault(); return; }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'l' && !inEdit) { e.preventDefault(); toggleListen(); return; }
+    if (!stepper || stepper.total < 2 || !onstep) return;
+    if (((e.metaKey || e.ctrlKey) && !e.altKey && e.key === '[') || (e.altKey && !e.metaKey && !e.ctrlKey && !inEdit && e.key === 'ArrowLeft')) { if (stepper.canPrev) { e.preventDefault(); onstep(-1); } }
+    else if (((e.metaKey || e.ctrlKey) && !e.altKey && e.key === ']') || (e.altKey && !e.metaKey && !e.ctrlKey && !inEdit && e.key === 'ArrowRight')) { if (stepper.canNext) { e.preventDefault(); onstep(1); } }
+  }
 </script>
-<div class="col-wrap" data-task-detail={task.id}>
-  <div style="display:flex;flex-direction:column;gap:8px">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <div style="display:flex;align-items:center;gap:8px;min-width:0">
-        <button type="button" class="btn ghost" onclick={onback}>Back</button>
-        <h1 class="page-h trunc">{cleanLabel(outcome?.title || task.title)}</h1>
-        {#if stPill}<span class={['pill', stPill.cls]}>{stPill.label}</span>{/if}
+<svelte:window onkeydown={handleKeydown} onmessage={handleFrameMessage} />
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="col-wrap" bind:this={detailEl} data-task-detail={task.id} onmouseup={() => { selPill = inspectSelection(); }} onkeyup={() => { selPill = inspectSelection(); }}>
+  <div class="td-head">
+    <div class="td-row">
+      <div class="td-left"><button type="button" class="btn ghost" onclick={onback}>Back</button><h1 class="page-h trunc">{cleanLabel(outcome?.title || task.title)}</h1>{#if stPill}<span class={['pill', stPill.cls]}>{stPill.label}</span>{/if}</div>
+      <div class="td-acts">
+        {#if stepper && stepper.total > 1}<div class="td-acts" data-detail-stepper="1"><span class="muted tabular">{stepper.index + 1} / {stepper.total}</span><button type="button" class="icon-btn" aria-label="Previous task in project" data-detail-step-prev="1" disabled={!stepper.canPrev} onclick={() => stepper.canPrev && onstep?.(-1)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button><button type="button" class="icon-btn" aria-label="Next task in project" data-detail-step-next="1" disabled={!stepper.canNext} onclick={() => stepper.canNext && onstep?.(1)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button></div>{/if}
+        <button type="button" class={['btn', speaking && 'accent-on']} data-listen-toggle="1" aria-pressed={speaking} title="Listen (⌘L)" onclick={toggleListen}><span>{speaking ? 'Stop' : 'Listen'}</span><span class="kbd-hint">⌘L</span></button>
+        {#if effStatus !== 'done'}<button type="button" class="btn" data-mark-done="1" disabled={busyAct} onclick={() => void handleMarkDone()}>Mark done</button>{:else}<button type="button" class="btn ghost" data-mark-unread="1" disabled={busyAct} onclick={() => void handleToggleUnread()}>{markedUnread ? 'Mark read' : 'Mark unread'}</button>{/if}
+        {#if devMode}<button type="button" class="btn" data-open-dev-inspector="1" onclick={() => onopeninspector(task.id)}>Inspect</button>{/if}
       </div>
-      {#if devMode}<button type="button" class="btn" data-open-dev-inspector="1" onclick={() => onopeninspector(task.id)}>Inspect</button>{/if}
     </div>
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+    <div class="td-acts">
       {#if elapsed}<span class="muted tabular" data-wall-clock="1">{elapsed}</span>{/if}
       {#if outcome?.updated || task.updated}<span class="faint tabular">{formatRelativeTime(outcome?.updated ?? task.updated, now)}</span>{/if}
-      {#if influences.length > 0}
-        <button type="button" class="pill accent" data-influence-chip="1" aria-expanded={showInf} onclick={() => { showInf = !showInf; }}>
-          Adjusted by {influences.length} {influences.length === 1 ? 'rule & memory' : 'rules & memories'}
-        </button>
-      {/if}
+      {#if viewingRev}<button type="button" class="btn ghost" data-return-latest="1" onclick={() => { pinnedRev = null; }}>Viewing v{viewingRev.rev} — Show latest</button>{/if}
+      {#if influences.length > 0}<button type="button" class="pill accent" data-influence-chip="1" aria-expanded={showInf} onclick={() => { showInf = !showInf; }}>Adjusted by {influences.length} {influences.length === 1 ? 'rule & memory' : 'rules & memories'}</button>{/if}
     </div>
   </div>
-  {#if showInf && influences.length > 0}<InfluenceDrawer {influences} {oneditsettings} />{/if}
+  {#if hasNewUpdate}<div class="td-banner" data-new-update-banner="1" role="status"><span>New update available</span><button type="button" class="btn" data-apply-latest="1" onclick={() => { pinnedRev = null; hasNewUpdate = false; baseSig = `${latestRev?.rev ?? 0}:${outcome?.updated ?? 0}:${(outcome?.outcome ?? '').length}`; }}>View latest</button></div>{/if}
+  {#if showInf && influences.length > 0}<InfluenceDrawer {influences} oneditsettings={(k) => oneditsettings(k.replace(/^rule:/i, 'r:'))} />{/if}
   <section class="outcome-card" data-outcome-card="1">
     {#if loading && !outcome}<div class="muted">Loading deliverable…</div>
-    {:else if outcome?.outcome_html}<iframe title={cleanLabel(task.title)} src={`/api/tasks/${task.id}/outcome/view`} sandbox="allow-scripts allow-popups" style="width:100%;min-height:320px;border:0;border-radius:8px;background:var(--bg)"></iframe>
+    {:else if shownHtml}<iframe bind:this={iframeEl} class="outcome-frame" title={cleanLabel(task.title)} src={iframeSrc} sandbox="allow-scripts allow-popups" allow="autoplay; fullscreen" allowfullscreen></iframe>
     {:else}
-      {#if deliverable.summaryHtml}<div>{@html deliverable.summaryHtml}</div>{:else}<div class="muted">{task.status === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
-      {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v (v.src)}<button type="button" onclick={() => onlightbox(v)}><img src={v.src} alt={v.alt} class="visual-thumb" /></button>{/each}</div>{/if}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      {#if deliverable.summaryHtml}<div class="rich-md" onclick={handleRichClick}>{@html deliverable.summaryHtml}</div>{:else}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
+      {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v (v.src)}<button type="button" onclick={() => onlightbox({ ...v, items: deliverable.visuals })}><img src={v.src} alt={v.alt} class="visual-thumb" /></button>{/each}</div>{/if}
     {/if}
   </section>
-  {#if editedFiles.length > 0}
-    <section class="flat-list" data-edited-files="1">
-      {#each editedFiles as f (f.path)}
-        <button type="button" class="flat-row" data-open-edited-file={f.path} onclick={() => onopenfile({ path: f.path, taskId: task.id, diff: f.diff })}>
-          <span class="step-main"><FileTypeIcon path={f.path} /><code class="step-path">{f.path}</code></span>
-          <span class="row-end tabular"><span class="diff-add">+{f.added}</span><span class="diff-del">-{f.removed}</span></span>
-        </button>
-      {/each}
+  {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} />{/if}
+  {#if codeFiles.length > 0}
+    <section class="drawer" data-code-changes="1">
+      <button type="button" class="drawer-toggle" data-code-changes-toggle="1" aria-expanded={showFiles} onclick={() => { showFiles = !showFiles; }}><span>Code Changes</span><span class="faint tabular">{codeFiles.length}</span><ChevronIcon rotated={showFiles} /></button>
+      <div class="coll-body" data-code-changes-body="1" hidden={!showFiles}><div class="flat-list" data-edited-files="1">{#each codeFiles as f (f.path)}<button type="button" class="flat-row" data-open-edited-file={f.path} onclick={() => onopenfile({ path: f.path, taskId: task.id, diff: f.diff })}><span class="step-main"><FileTypeIcon path={f.path} /><code class="step-path">{f.path}</code></span><span class="row-end tabular"><span class="diff-add">+{f.added}</span><span class="diff-del">-{f.removed}</span></span></button>{/each}</div></div>
     </section>
   {/if}
-  {#if task.status === 'needs' && (outcome?.clarify || task.need)}
-    <section class="outcome-card" data-decision-card="1">
-      <div style="font-weight:500">{outcome?.clarify?.question || task.need}</div>
-      {#if clarifyOpts.length > 0}<div style="display:flex;gap:8px;flex-wrap:wrap">{#each clarifyOpts as opt (opt.label)}<button type="button" class={['btn', opt.recommended && 'primary']} onclick={() => onquote({ id: `dec-${task.id}-${opt.label}`, kind: 'decision', label: opt.label, text: opt.value ?? opt.label, taskId: task.id })}>{opt.label}</button>{/each}</div>{/if}
+  {#if controls.length > 0}
+    <section class="drawer" data-setting-controls="1">
+      <button type="button" class="drawer-toggle" data-setting-controls-toggle="1" aria-expanded={showControls} onclick={() => { showControls = !showControls; }}><span>Quick Settings</span><span class="faint tabular">{controls.length}</span><ChevronIcon rotated={showControls} /></button>
+      {#if showControls}<div class="flat-list">{#each controls as c (`${c.key}:${c.target_value ?? ''}`)}<div class="flat-row" data-setting-control={c.key}><div class="td-ctrl"><span class="row-title">{c.title}</span>{#if c.detail || c.current_text}<span class="muted">{c.detail || c.current_text}</span>{/if}</div><button type="button" class={['btn', isCtrlOn(c) && 'accent-on']} data-apply-setting={c.key} onclick={() => void toggleControl(c)}>{isCtrlOn(c) ? 'Undo' : (c.button_label || 'Apply setting')}</button></div>{/each}</div>{/if}
     </section>
   {/if}
-  <ActivityTimeline {steps} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} />
+  {#if prereqs.length > 0}
+    <section class="drawer" data-prereqs="1">
+      <button type="button" class="drawer-toggle" data-prereqs-toggle="1" aria-expanded={showPrereqs} onclick={() => { showPrereqs = !showPrereqs; }}><span>Waiting on prerequisites</span><span class="faint tabular">{prereqs.length}</span><ChevronIcon rotated={showPrereqs} /></button>
+      {#if showPrereqs}<div class="td-acts">{#each prereqs as dep (dep.id)}<button type="button" class="btn" data-prereq-task={dep.id} onclick={() => openTaskTarget(dep.id)}>{dep.title}</button>{/each}</div>{/if}
+    </section>
+  {/if}
+  {#if earlierRevs.length > 0}
+    <section class="drawer" data-earlier-updates="1">
+      <button type="button" class="drawer-toggle" data-earlier-updates-toggle="1" aria-expanded={showEarlier} onclick={() => { showEarlier = !showEarlier; }}><span>Earlier updates</span><span class="faint tabular">{earlierRevs.length}</span><ChevronIcon rotated={showEarlier} /></button>
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      {#if showEarlier}<div class="flat-list">{#each earlierRevs as rev (rev.id || rev.rev)}<div class="flat-row td-rev" data-earlier-rev={rev.rev}><div class="td-acts"><button type="button" class="btn ghost" onclick={() => { pinnedRev = rev.rev; }}>v{rev.rev}</button><span class="faint tabular">{formatRelativeTime(rev.at, now)}</span></div>{#if rev.outcome}<div class="rich-md muted" onclick={handleRichClick}>{@html renderRichMarkdown(rev.outcome, { stripDiffs: true })}</div>{/if}</div>{/each}</div>{/if}
+    </section>
+  {/if}
+  {#if origQuote}
+    <section class="drawer" data-original-instruction="1">
+      <button type="button" class="drawer-toggle" data-original-instruction-toggle="1" aria-expanded={showQuote} onclick={() => { showQuote = !showQuote; }}><span>Original instruction</span><ChevronIcon rotated={showQuote} /></button>
+      {#if showQuote}<div class="td-orig" data-original-instruction-body="1">{origQuote}</div>{/if}
+    </section>
+  {/if}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+  <div onclick={handleActClick}><ActivityTimeline {steps} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} oneditsettings={(f) => oneditsettings(f.replace(/^rule:/i, 'r:'))} /></div>
 </div>
+{#if selPill}<button type="button" class="sel-quote-pill" data-selection-quote-pill="1" style={`left:${selPill.x}px;top:${selPill.y}px`} onmousedown={(e) => e.preventDefault()} onclick={() => { commitSelectionQuote(); }}><span>Quote</span><span class="sel-quote-kbd">⌘E</span></button>{/if}
+<style>
+  .td-head, .td-ctrl { display: flex; flex-direction: column; gap: 6px; min-width: 0; } .td-row, .td-left, .td-acts, .td-banner { display: flex; align-items: center; gap: 8px; }
+  .td-row, .td-banner { justify-content: space-between; flex-wrap: wrap; } .td-left { min-width: 0; flex: 1; } .td-acts { flex-wrap: wrap; }
+  .td-banner { padding: 8px 12px; border-radius: var(--r-control); background: var(--accent-bg); color: var(--link); font-size: var(--t-meta); }
+  .outcome-frame { width: 100%; min-height: 360px; border: 0; border-radius: 8px; background: var(--bg); display: block; } .coll-body[hidden] { display: none; }
+  .td-rev { flex-direction: column; align-items: stretch; gap: 6px; } .accent-on { background: var(--accent-bg); color: var(--link); border-color: var(--accent); }
+  .td-orig { padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); white-space: pre-wrap; font-size: var(--t-meta); }
+  .rich-md :global(.hive-link) { color: var(--link); text-decoration: none; } .rich-md :global(.hive-link:hover) { text-decoration: underline; }
+  .rich-md :global(.md-pre) { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--bg); overflow-x: auto; font-family: var(--mono); font-size: 12px; }
+  .rich-md :global(.md-table-wrap), .rich-md :global(.md-math-block) { margin: 8px 0; overflow-x: auto; }
+  .rich-md :global(.md-table) { width: 100%; border-collapse: collapse; font-size: var(--t-meta); }
+  .rich-md :global(.md-table th), .rich-md :global(.md-table td) { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+  .rich-md :global(.md-quote) { margin: 8px 0; padding: 6px 10px; border-radius: 6px; background: var(--surface-2); color: var(--muted); }
+  .rich-md :global(.md-summary) { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--t-meta); }
+  .rich-md :global(.md-details[open] .md-chev) { transform: rotate(180deg); }
+</style>

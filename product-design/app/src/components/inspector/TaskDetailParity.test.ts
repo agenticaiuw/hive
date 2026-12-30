@@ -1,0 +1,252 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { hiveNative } from '../../lib/bridge.js';
+import { linkifyPlainText, renderRichMarkdown } from '../../lib/utils/format.js';
+import ImageLightbox from '../shared/ImageLightbox.svelte';
+import StructuredReviewCard from './StructuredReviewCard.svelte';
+import TaskDetailView from './TaskDetailView.svelte';
+
+const okJson = (data: unknown = { ok: true }) => new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and TaskDetailView Parity', () => {
+  beforeEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks(); });
+
+  it('renders rich Markdown tables, native MathML without corrupting $100, auto-linked [R<id>], and file :line links', () => {
+    const md = [
+      'Enforced [R42] for $x^2 + y^2$ while keeping price $100 to $200 intact.',
+      '',
+      '$$\\frac{a}{b}$$',
+      '',
+      '| Metric | Value |',
+      '| --- | --- |',
+      '| Diff | `src/app.ts:42` |',
+      '',
+      'See src/index.ts:12 and [Follow-up](hive://task/99).',
+    ].join('\n');
+    const html = renderRichMarkdown(md);
+    expect(html).toContain('href="hive://rule/42"');
+    expect(html).toContain('>R42</a>');
+    expect(html).toContain('[');
+    expect(html).toContain('<math xmlns="http://www.w3.org/1998/Math/MathML"');
+    expect(html).toContain('<mfrac>');
+    expect(html).toContain('$100 to $200');
+    expect(html).toContain('<table class="md-table">');
+    expect(html).toContain('data-hive-file="src/app.ts" data-hive-line="42"');
+    expect(html).toContain('data-hive-file="src/index.ts" data-hive-line="12"');
+    expect(html).toContain('data-hive-href="hive://task/99"');
+    expect(linkifyPlainText('Rule R7 in src/a.ts:9')).toContain('hive://rule/7');
+  });
+
+  it('supports ImageLightbox gallery 1 / 2, prev/next navigation, zoom controls, and Quote image', () => {
+    const onclose = vi.fn(), onquote = vi.fn(), host = document.createElement('div'); document.body.appendChild(host);
+    const items = [{ src: '/api/files/one.png', alt: 'First shot' }, { src: '/api/files/two.png', alt: 'Second shot' }];
+    const lb = mount(ImageLightbox, { target: host, props: { image: items[0]!, images: items, onclose, onquote } });
+    flushSync();
+    expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('1 / 2');
+    host.querySelector<HTMLButtonElement>('[data-lb-next]')!.click(); flushSync();
+    expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('2 / 2');
+    expect(host.querySelector<HTMLImageElement>('.lb-img')?.getAttribute('src')).toBe('/api/files/two.png');
+    host.querySelector<HTMLButtonElement>('[data-lb-prev]')!.click(); flushSync();
+    expect(host.querySelector('[data-lb-count]')?.textContent?.trim()).toBe('1 / 2');
+    host.querySelector<HTMLButtonElement>('[data-lb-in]')!.click(); flushSync();
+    expect(Number(host.querySelector<HTMLImageElement>('.lb-img')?.dataset.lbZoom)).toBeGreaterThan(1);
+    host.querySelector<HTMLButtonElement>('[data-lb-fit]')!.click(); flushSync();
+    expect(host.querySelector<HTMLImageElement>('.lb-img')?.dataset.lbZoom).toBe('1.00');
+    host.querySelector<HTMLButtonElement>('[data-lb-quote]')!.click(); flushSync();
+    expect(onquote).toHaveBeenCalledWith(items[0]);
+    expect(onclose).toHaveBeenCalled();
+    unmount(lb);
+  });
+
+  it('handles StructuredReviewCard multi-field submit, validation, 1-click Park for later, Resume on idle, and error retry', async () => {
+    const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input), body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+      calls.push({ url, body });
+      if (url === '/api/accounts') return okJson({ accounts: [{ id: 'codex', label: 'Codex', signed_in: true }, { id: 'claude', label: 'Claude', signed_in: true }] });
+      return okJson({ ok: true });
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const onpark = vi.fn(), onresume = vi.fn(), onsubmitted = vi.fn();
+    const clarify = {
+      question: 'Confirm release settings',
+      fields: [
+        { id: 'env', label: 'Target', kind: 'choice', options: ['staging', 'prod'], default: 'staging' },
+        { id: 'tags', label: 'Tags', kind: 'multi', options: ['ui', 'api'], default: ['ui'] },
+        { id: 'note', label: 'Release note', kind: 'text', default: '', required: true },
+        { id: 'dry', label: 'Dry run', kind: 'toggle', default: true },
+        { id: 'ok', label: 'Ready to ship', kind: 'confirm', default: false, required: true },
+      ],
+    };
+    const c1 = mount(StructuredReviewCard, { target: host, props: { task: { id: 55, title: 'Ship', status: 'needs' }, clarify, onpark, onresume, onsubmitted } });
+    flushSync();
+    expect(host.querySelector('select')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-submit-review="1"]')!.click(); flushSync();
+    expect(host.querySelectorAll('[role="alert"]').length).toBe(2);
+    expect(calls.some((c) => c.url === '/api/tasks/55/clarify')).toBe(false);
+
+    const inp = host.querySelector<HTMLInputElement>('[data-field-input="note"]')!;
+    inp.value = 'Wave 2 parity'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+    host.querySelector<HTMLButtonElement>('[data-field-opt="env:prod"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-field-opt="tags:api"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-field-toggle="ok"]')!.click(); flushSync();
+    expect(host.querySelector('[data-reset-defaults="1"]')).not.toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-submit-review="1"]')!.click();
+    await vi.waitFor(() => { expect(onsubmitted).toHaveBeenCalledWith(55); });
+    const sub = calls.find((c) => c.url === '/api/tasks/55/clarify')!;
+    expect(sub.body?.answers).toMatchObject({ env: 'prod', tags: 'ui, api', note: 'Wave 2 parity', dry: 'true', ok: 'true' });
+    unmount(c1);
+
+    // 1-click Park for later on needs -> transitions to idle bar with 1-click Resume
+    const c2 = mount(StructuredReviewCard, { target: host, props: { task: { id: 56, title: 'Deferred', status: 'needs', need: 'Pick branch' }, clarify: { question: 'Pick branch', options: [{ label: 'main' }] }, onpark, onresume } });
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-park-task="56"]')!.click();
+    await vi.waitFor(() => { flushSync(); expect(onpark).toHaveBeenCalledWith(56); });
+    expect(calls.some((c) => c.url === '/api/tasks/56/park')).toBe(true);
+    expect(host.querySelector('[data-parked-bar="56"]')).not.toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-resume-task="56"]')!.click();
+    await vi.waitFor(() => { flushSync(); expect(onresume).toHaveBeenCalledWith(56); });
+    expect(calls.some((c) => c.url === '/api/tasks/56/resume')).toBe(true);
+    unmount(c2);
+
+    // Idle task renders 1-click Resume immediately; error card shows provider switch + Park for later
+    const c3 = mount(StructuredReviewCard, { target: host, props: { task: { id: 57, title: 'Parked', status: 'idle' }, onresume } });
+    flushSync();
+    expect(host.querySelector('[data-resume-task="57"]')).not.toBeNull();
+    unmount(c3);
+
+    const c4 = mount(StructuredReviewCard, { target: host, props: { task: { id: 58, title: 'Quota err', status: 'needs', needs_is_error: true, why: 'Quota hit' }, isError: true, provider: 'codex', onpark, onresume } });
+    await vi.waitFor(() => { flushSync(); expect(host.querySelector('[data-retry-provider="claude"]')).not.toBeNull(); });
+    expect(host.querySelector('[data-park-task="58"]')).not.toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-retry-provider="claude"]')!.click();
+    await vi.waitFor(() => { expect(calls.some((c) => c.url === '/api/tasks/58/config' && c.body?.provider === 'claude')).toBe(true); });
+    unmount(c4);
+  });
+
+  it('wires TaskDetailView rule/task link delegation, Listen/Mark done, selection-only Quote pill, collapsible sections, iframe bridge, and same-project stepper', async () => {
+    const fetchCalls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      fetchCalls.push({ url: String(input), body: typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined });
+      return okJson({ ok: true });
+    });
+    const speakSpy = vi.spyOn(hiveNative.tts, 'speak').mockResolvedValue(undefined);
+    const stopSpy = vi.spyOn(hiveNative.tts, 'stop').mockResolvedValue(undefined);
+    const extSpy = vi.spyOn(hiveNative.fs, 'openExternal').mockResolvedValue(undefined);
+
+    const oneditsettings = vi.fn(), onopentask = vi.fn(), onopenfile = vi.fn(), onquote = vi.fn(), onstep = vi.fn();
+    const now = 1_700_000_600_000;
+    const outcome = {
+      id: 70, title: 'Parity deliverable', status: 'working', updated: now, quote: 'Implement Wave 2 Part A cleanly',
+      outcome: 'Applied [R42] and linked [Next step](hive://task/99) plus src/foo.ts:18 and [Docs](https://example.com).',
+      files: [{ path: 'src/foo.ts', added: 12, removed: 3, diff: '@@ -1 +1 @@\n-a\n+b' }],
+      influences: [{ kind: 'rule' as const, id: 42, title: 'Obsidian dark', default_action: 'Light', changed_to: 'Dark' }],
+      setting_controls: [{ key: 'autonomy_mode', title: 'Autonomy mode', target_value: 'high', undo_value: 'standard' }],
+      depends_on: [88], depends_on_titles: ['Finish Wave 1'],
+      outcome_history: [{ id: 1, rev: 1, at: now - 60_000, status: 'working', outcome: 'Draft v1' }, { id: 2, rev: 2, at: now, status: 'working', outcome: 'Current v2', is_current: true }],
+    };
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const props = {
+      task: { id: 70, title: 'Parity deliverable', status: 'working', quote: 'Implement Wave 2 Part A cleanly' },
+      outcome, devMode: false, now, stepper: { index: 0, total: 2, canPrev: false, canNext: true },
+      onback: vi.fn(), onopenfile, onopeninspector: vi.fn(), oneditsettings, onlightbox: vi.fn(), onquote, onopentask, onstep,
+    };
+    const view = mount(TaskDetailView, { target: host, props }); flushSync();
+
+    // ZERO native <details> in template chrome
+    expect(host.querySelector('details')).toBeNull();
+    // Click delegation: hive://rule/42 -> r:42, hive://task/99 -> 99, file:line -> openfile, https -> openExternal
+    host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://rule/42"]')!.click();
+    expect(oneditsettings).toHaveBeenCalledWith('r:42');
+    host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://task/99"]')!.click();
+    expect(onopentask).toHaveBeenCalledWith(99);
+    host.querySelector<HTMLAnchorElement>('a[data-hive-file="src/foo.ts"]')!.click();
+    expect(onopenfile).toHaveBeenCalledWith({ path: 'src/foo.ts', taskId: 70, line: 18 });
+    host.querySelector<HTMLAnchorElement>('a[data-hive-external="1"]')!.click();
+    expect(extSpy).toHaveBeenCalledWith('https://example.com');
+
+    // InfluenceDrawer passes r:42 for rule items
+    host.querySelector<HTMLButtonElement>('[data-influence-chip]')!.click(); flushSync();
+    const editBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-influence-drawer] button')].find((b) => b.textContent?.includes('Edit in Settings'))!;
+    editBtn.click();
+    expect(oneditsettings).toHaveBeenLastCalledWith('r:42');
+
+    // Listen toggle + Mark done
+    const listenBtn = host.querySelector<HTMLButtonElement>('[data-listen-toggle="1"]')!;
+    listenBtn.click(); flushSync();
+    expect(speakSpy).toHaveBeenCalled();
+    listenBtn.click(); flushSync();
+    expect(stopSpy).toHaveBeenCalled();
+    host.querySelector<HTMLButtonElement>('[data-mark-done="1"]')!.click();
+    await vi.waitFor(() => { expect(fetchCalls.some((c) => c.url === '/api/tasks/70/end')).toBe(true); });
+
+    // Strictly same-project stepper buttons & keyboard shortcuts
+    expect(host.querySelector('[data-detail-stepper="1"]')?.textContent).toContain('1 / 2');
+    expect(host.querySelector<HTMLButtonElement>('[data-detail-step-prev="1"]')!.disabled).toBe(true);
+    host.querySelector<HTMLButtonElement>('[data-detail-step-next="1"]')!.click();
+    expect(onstep).toHaveBeenCalledWith(1);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true }));
+    expect(onstep).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', metaKey: true }));
+    expect(onstep).toHaveBeenCalledTimes(2);
+
+    // Selection-only floating Quote pill (absent before selection, shown ONLY on non-empty selection)
+    expect(host.querySelector('[data-selection-quote-pill="1"]')).toBeNull();
+    const rich = host.querySelector<HTMLElement>('.rich-md')!;
+    const range = document.createRange(); range.selectNodeContents(rich);
+    vi.spyOn(window, 'getSelection').mockReturnValue({ isCollapsed: false, rangeCount: 1, getRangeAt: () => range, toString: () => 'Applied R42', removeAllRanges: vi.fn() } as unknown as Selection);
+    document.dispatchEvent(new Event('selectionchange')); flushSync();
+    const pill = host.querySelector<HTMLButtonElement>('[data-selection-quote-pill="1"]')!;
+    expect(pill.textContent).toContain('Quote');
+    pill.click(); flushSync();
+    expect(onquote).toHaveBeenCalledWith(expect.objectContaining({ kind: 'text', text: 'Applied R42', taskId: 70 }));
+    expect(host.querySelector('[data-selection-quote-pill="1"]')).toBeNull();
+
+    // Collapsible sections (collapsed by default -> expand cleanly)
+    expect(host.querySelector<HTMLElement>('[data-code-changes-body="1"]')!.hidden).toBe(true);
+    host.querySelector<HTMLButtonElement>('[data-code-changes-toggle="1"]')!.click(); flushSync();
+    expect(host.querySelector<HTMLElement>('[data-code-changes-body="1"]')!.hidden).toBe(false);
+    host.querySelector<HTMLButtonElement>('[data-open-edited-file="src/foo.ts"]')!.click();
+    expect(onopenfile).toHaveBeenLastCalledWith({ path: 'src/foo.ts', taskId: 70, diff: '@@ -1 +1 @@\n-a\n+b' });
+
+    expect(host.querySelector('[data-earlier-rev="1"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-earlier-updates-toggle="1"]')!.click(); flushSync();
+    expect(host.querySelector('[data-earlier-rev="1"]')?.textContent).toContain('Draft v1');
+
+    expect(host.querySelector('[data-original-instruction-body="1"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-original-instruction-toggle="1"]')!.click(); flushSync();
+    expect(host.querySelector('[data-original-instruction-body="1"]')?.textContent).toContain('Implement Wave 2 Part A cleanly');
+
+    host.querySelector<HTMLButtonElement>('[data-setting-controls-toggle="1"]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-apply-setting="autonomy_mode"]')!.click();
+    await vi.waitFor(() => { expect(fetchCalls.some((c) => c.url === '/api/settings/apply' && c.body?.key === 'autonomy_mode')).toBe(true); });
+
+    host.querySelector<HTMLButtonElement>('[data-prereqs-toggle="1"]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-prereq-task="88"]')!.click();
+    expect(onopentask).toHaveBeenCalledWith(88);
+    unmount(view);
+
+    // Outcome HTML iframe + window message bridge (openNative, applySetting, pointPick, quote, selection, clearSelection)
+    const htmlView = mount(TaskDetailView, {
+      target: host,
+      props: { ...props, outcome: { id: 71, title: 'Widget', status: 'done', outcome: '', outcome_html: '<div>hi</div>' }, task: { id: 71, title: 'Widget', status: 'done' } },
+    });
+    flushSync();
+    const frame = host.querySelector<HTMLIFrameElement>('iframe.outcome-frame')!;
+    expect(frame.getAttribute('src')).toBe('/api/tasks/71/outcome/view');
+    expect(frame.getAttribute('allow')).toBe('autoplay; fullscreen');
+    expect(frame.hasAttribute('allowfullscreen')).toBe(true);
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:openNative', body: { target: 'hive://task/123' } } }));
+    expect(onopentask).toHaveBeenCalledWith(123);
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:openNative', body: { target: 'hive://rule/19' } } }));
+    expect(oneditsettings).toHaveBeenCalledWith('r:19');
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:applySetting', body: { key: 'dev_mode', value: true } } }));
+    await vi.waitFor(() => { expect(fetchCalls.some((c) => c.url === '/api/settings/apply' && c.body?.key === 'dev_mode')).toBe(true); });
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:pointPick', body: { label: 'Chart', selector: '.chart', text: 'Q4' } } }));
+    expect(onquote).toHaveBeenCalledWith(expect.objectContaining({ kind: 'element', selector: '.chart', taskId: 71 }));
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:selection', body: { text: 'From iframe', rect: { left: 10, top: 60, width: 80, height: 18 } } } })); flushSync();
+    expect(host.querySelector('[data-selection-quote-pill="1"]')).not.toBeNull();
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:clearSelection' } })); flushSync();
+    expect(host.querySelector('[data-selection-quote-pill="1"]')).toBeNull();
+    unmount(htmlView);
+  });
+});
