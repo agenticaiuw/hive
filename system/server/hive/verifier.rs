@@ -445,7 +445,8 @@ mod tests {
         assert!(!cands.contains(&"codex") && cands.first().copied() == Some("antigravity"), "cands={cands:?}");
         let vreq = AcceptanceVerifyReq { agent: sub_a, task: sub_t, cwd: &dir, base_ref: "HEAD", title: "Sub", quote: "Work", criteria: &["Unit test passes".into()], outcome: "Verified.", outcome_diff: "", outcome_html: "", scoped_files: &[], is_git: false, also_review_diff: false };
         let (ok, sum) = hive.verify_acceptance_independently(&vreq).expect("healthy Antigravity Gemini must succeed");
-        assert!(ok && sum.contains("Verified on Gemini") && !codex_hits.exists() && std::fs::read_to_string(&agy_hits).unwrap().contains("gemini-helium-medium"));
+        let ah = std::fs::read_to_string(&agy_hits).unwrap_or_default();
+        assert!(ok && sum.contains("Verified on Gemini") && !codex_hits.exists() && ah.contains("gemini-helium-medium"), "ok={ok} sum={sum:?} codex={} agy_hits={ah:?}", codex_hits.exists());
         // Mid-call failover when Codex starts marked healthy, then 0%-quota bucket exclusion even with healthy provider_health.
         crate::hive::router::record_provider_healthy(&hive, "codex");
         let (ok2, sum2) = hive.verify_acceptance_independently(&vreq).expect("mid-call failover should succeed on Antigravity");

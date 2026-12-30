@@ -19,7 +19,7 @@ fn ranked_available_verifier_models(hive: &Hive, prov: &str, quotas: &Value, db_
         seen.push(fl.clone());
         let q_pen: u16 = match scoped_model_quota_status(hive, prov, &fam, quotas, db_drops) { router::ModelQuotaState::Exhausted { .. } => continue, router::ModelQuotaState::LowQuota { .. } => 100, router::ModelQuotaState::Healthy { .. } => 0 };
         let tp_pen = if prov == "antigravity" && is_third_party_model_slug(&fl) { 50 } else { 0 };
-        let tier_pen: u16 = if q_pen == 0 && fast_tier_rank(prov, &fam).is_some() { fast_tier_rank(prov, &fam).unwrap() as u16 }
+        let tier_pen: u16 = if let Some(rank) = fast_tier_rank(prov, &fam) { rank as u16 }
             else if !def_fam.is_empty() && fl == def_fam { 10 } else if fl.contains("carbon") || fl.contains("sonnet") { 11 }
             else if fl.contains("neon") || fl.contains("pro") || fl.contains("opus") { 12 } else { 14 };
         ranked.push((q_pen + tp_pen + tier_pen, idx, fam));
