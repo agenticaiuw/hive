@@ -616,7 +616,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
           ? `<button type="button" class="v5-step-file-btn" ${stepDiffAttrs(info, esc(fp), true)} title="${esc(`Open ${fp}`)}">${fileTypeIconSvg(fp)}<span>${esc(info.label)}</span></button>`
           : `<span>${esc(info.label)}</span>`;
         if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}">${lblHtml}${srcLbl}${bdg}${stat}${when}</div></div>`;
-        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none">${lblHtml}${srcLbl}${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
+        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none">${lblHtml}${srcLbl}${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc, mdOpts)}</details>`;
       }).join('')}</div></details>`
     : '';
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
@@ -792,8 +792,11 @@ export function resolveHiveTarget(target, { go, openSettingsSubView, openSingleK
     if (openSingleKbDialog) return void openSingleKbDialog('rules', 'Agent Rules', focus);
     setSettingsTab?.('rules'); return void go('devices');
   }
-  const tm = t.match(/^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/);
-  if (tm) return void go('chat', +tm[1], tm[2] ? 'chat' : 'dashboard');
+  const tm = t.match(/^hive:\/\/tasks?\/(\d+)\/?(?:\?([^#]*))?(?:#.*)?$/i);
+  if (tm && +tm[1] > 0) {
+    const lm = tm[2]?.match(/(?:^|&)log=(\d+)(?:&|$)/i);
+    return void go('chat', +tm[1], lm ? 'chat' : 'dashboard');
+  }
   const appM = t.match(/^(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})$/i);
   if (appM) { const u = `/app/${appM[1]}`; return void (typeof openBrowserUrl === 'function' ? openBrowserUrl(u) : open(u, '_blank', 'noopener')); }
   const tvM = t.match(/^(?:hive:\/\/task-view\/|\/api\/tasks\/)(\d+)(?:\/view)?$/i);

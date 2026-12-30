@@ -11,6 +11,7 @@ enum UnifiedMarkdownBuilder {
     private static let blockBg = NSColor(Ink.card), headBg = NSColor(Ink.hover), borderColor = NSColor(Ink.line)
     private static let ruleCiteRe = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_/:.-])R(\d{1,5})(?![A-Za-z0-9_-])"#)
     private static let ruleCodeRe = try? NSRegularExpression(pattern: #"^\[?R(\d{1,5})\]?$"#)
+    private static let taskUrlRe = try? NSRegularExpression(pattern: #"hive://tasks?/(\d+)/?(?:\?log=\d+)?"#, options: [.caseInsensitive])
     private static func isTableRow(_ line: String) -> Bool {
         let t = line.trimmingCharacters(in: .whitespaces)
         return t.hasPrefix("|") && t.hasSuffix("|") && t.filter({ $0 == "|" }).count >= 2
@@ -70,15 +71,22 @@ enum UnifiedMarkdownBuilder {
         }
     }
     private static func matchRuleCodeSpan(_ rawCode: String) -> URL? {
+        if let p = IdeStore.parseHiveTaskTarget(rawCode) { return URL(string: "hive://task/\(p.taskId)\(p.logId > 0 ? "?log=\(p.logId)" : "")") }
         let t = rawCode.trimmingCharacters(in: .whitespacesAndNewlines), ns = t as NSString
         guard let m = ruleCodeRe?.firstMatch(in: t, range: NSRange(location: 0, length: ns.length)), m.range(at: 1).location != NSNotFound,
               let rid = Int(ns.substring(with: m.range(at: 1))), rid > 0 else { return nil }
         return URL(string: "hive://rule/\(rid)")
     }
     private static func linkifyRules(in attr: NSMutableAttributedString) {
-        guard let re = ruleCiteRe, attr.length > 0 else { return }
-        let str = attr.string, ns = str as NSString
-        for m in re.matches(in: str, range: NSRange(location: 0, length: ns.length)) {
+        guard attr.length > 0 else { return }
+        let str = attr.string, ns = str as NSString, full = NSRange(location: 0, length: ns.length)
+        if let tre = taskUrlRe {
+            for m in tre.matches(in: str, range: full) where attr.attribute(.link, at: m.range.location, effectiveRange: nil) == nil {
+                if let u = URL(string: ns.substring(with: m.range)) { attr.addAttribute(.link, value: u, range: m.range) }
+            }
+        }
+        guard let re = ruleCiteRe else { return }
+        for m in re.matches(in: str, range: full) {
             guard attr.attribute(.link, at: m.range.location, effectiveRange: nil) == nil, m.range(at: 1).location != NSNotFound,
                   let rid = Int(ns.substring(with: m.range(at: 1))), rid > 0, let url = URL(string: "hive://rule/\(rid)") else { continue }
             var tokStart = m.range.location
@@ -1246,7 +1254,7 @@ struct TaskOutcomeWorkspaceView: View {
                     Text("Waiting on").font(Ink.metaFont).foregroundStyle(Ink.faint)
                     ForEach(Array(blockingDeps.enumerated()), id: \.element.id) { idx, dep in
                         Button {
-                            if let onSelectTask, sessionTasks.contains(where: { $0.id == dep.id }) { onSelectTask(dep.id) } else { s.open(task: dep.id) }
+                            if let onSelectTask, sessionTasks.contains(where: { $0.id == dep.id }) { onSelectTask(dep.id) } else { s.openHiveTarget("hive://task/\(dep.id)") }
                         } label: {
                             Text(idx + 1 < blockingDeps.count ? "\(dep.label)," : dep.label)
                                 .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).underline().lineLimit(1)

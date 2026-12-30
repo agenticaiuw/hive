@@ -388,4 +388,47 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
 
     unmount(app);
   });
+
+  it('opens linked hive://task/<id> and hive://tasks/<id> links directly inside TaskDetailView across same & different projects without hash fallback', async () => {
+    const outcomes: Record<number, Record<string, unknown>> = {
+      1: { id: 1, title: 'Alpha One', project: 'alpha', status: 'done', outcome: 'See [Alpha Two](hive://task/2) and [Beta One](hive://tasks/3).', depends_on_ids: [2], depends_on_titles: ['Alpha Two'] },
+      2: { id: 2, title: 'Alpha Two', project: 'alpha', status: 'done', outcome: 'Back to [Beta One](hive://tasks/3).', steps: [{ id: 10, who: 'agent', text: 'Next: [Beta One](hive://task/3)' }] },
+      3: { id: 3, title: 'Beta One', project: 'beta', status: 'done', outcome: 'Arrived in Beta.' },
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const m = String(input).match(/\/api\/tasks\/(\d+)\/outcome$/);
+      if (m && outcomes[Number(m[1])]) return okJson(outcomes[Number(m[1])]);
+      return okJson({ ok: true, prompts: [] });
+    });
+    const store = createHiveStore(), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
+      tasks: [
+        { id: 1, title: 'Alpha One', project: 'alpha', status: 'done', updated: 3000 },
+        { id: 2, title: 'Alpha Two', project: 'alpha', status: 'done', updated: 2000 },
+        { id: 3, title: 'Beta One', project: 'beta', status: 'done', updated: 4000 },
+      ],
+      subagents: [], approvals: [],
+    });
+    store.openTask(1);
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    await vi.waitFor(() => { flushSync(); expect(host.querySelector('a[data-hive-href="hive://task/2"]')).not.toBeNull(); });
+
+    const prevHash = window.location.hash;
+    // 1. Click same-project hive://task/2 link -> directly calls store.openTask(2)
+    host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://task/2"]')!.click();
+    await vi.waitFor(() => { flushSync(); expect(store.selectedTaskId).toBe(2); expect(host.querySelector('[data-task-detail="2"]')).not.toBeNull(); });
+    expect(store.projectSlug).toBe('alpha');
+    expect(window.location.hash).toBe(prevHash);
+
+    // 2. Click cross-project plural hive://tasks/3 link -> switches project context & Task Detail directly
+    await vi.waitFor(() => { flushSync(); expect(host.querySelector('a[data-hive-href="hive://tasks/3"]')).not.toBeNull(); });
+    host.querySelector<HTMLAnchorElement>('a[data-hive-href="hive://tasks/3"]')!.click();
+    await vi.waitFor(() => { flushSync(); expect(store.selectedTaskId).toBe(3); expect(host.querySelector('[data-task-detail="3"]')).not.toBeNull(); });
+    expect(store.projectSlug).toBe('beta');
+    expect(store.taskStepper?.ids).toEqual([3]);
+    expect(window.location.hash).toBe(prevHash);
+    unmount(app);
+  });
 });

@@ -166,6 +166,23 @@ extension IdeStore {
             if taskId > 0 { fetchTaskOutcome(taskId, force: true) }
         }
     }
+    nonisolated static func parseHiveTaskTarget(_ raw: String) -> (taskId: Int, logId: Int)? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), low = t.lowercased()
+        let prefixLen: Int
+        if low.hasPrefix("hive://task/") { prefixLen = "hive://task/".count }
+        else if low.hasPrefix("hive://tasks/") { prefixLen = "hive://tasks/".count }
+        else { return nil }
+        let tail = String(t.dropFirst(prefixLen))
+        let noFrag = String(tail.split(separator: "#", maxSplits: 1).first ?? tail[...])
+        let parts = noFrag.split(separator: "?", maxSplits: 1)
+        let idStr = String(parts.first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let tid = Int(idStr), tid > 0 else { return nil }
+        var lid = 0
+        if parts.count > 1, let q = parts[1].split(separator: "&").first(where: { $0.lowercased().hasPrefix("log=") }) {
+            lid = max(0, Int(q.dropFirst(4)) ?? 0)
+        }
+        return (tid, lid)
+    }
     func openHiveTarget(_ target: String, projectSlug: String? = nil, baseDir: String? = nil) {
         if target == "hive://apps" { show(.apps); return }
         if target.hasPrefix("hive://rule/") || target.hasPrefix("hive://rules/") {
@@ -199,16 +216,8 @@ extension IdeStore {
             }
             show(.knowledge); return
         }
-        if target.hasPrefix("hive://task/") {
-            let tail = String(target.dropFirst("hive://task/".count))
-            let parts = tail.split(separator: "?", maxSplits: 1)
-            if let tid = Int(parts.first ?? ""), tid > 0 {
-                var lid = 0
-                if parts.count > 1, let q = parts[1].split(separator: "&").first(where: { $0.hasPrefix("log=") }) {
-                    lid = Int(q.dropFirst(4)) ?? 0
-                }
-                open(task: tid, focusLogId: lid); return
-            }
+        if let parsed = Self.parseHiveTaskTarget(target) {
+            openFromNotification(taskId: parsed.taskId, focusLogId: parsed.logId); return
         }
         if RichOutcomeParser.isImageLink(isBang: false, label: "", href: target) { ImageLightboxPanel.shared.openSource(target); return }
         if let url = URL(string: target), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url); return }

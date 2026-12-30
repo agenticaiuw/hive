@@ -1004,11 +1004,11 @@ final class IdeStore: ObservableObject {
         }
     }
 
-    func openFromNotification(taskId: Int, subagentId: String = "") {
+    func openFromNotification(taskId: Int, subagentId: String = "", focusLogId: Int = 0) {
         notificationNavTaskId = taskId
         notificationNavSubagentId = subagentId
         if !subagentId.isEmpty { pendingInspectSubagentId = subagentId }
-        if taskId > 0 { open(task: taskId) }
+        if taskId > 0 { open(task: taskId, focusLogId: focusLogId) }
         notificationNavSeq += 1
     }
 

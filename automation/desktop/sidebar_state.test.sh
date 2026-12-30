@@ -255,7 +255,25 @@ struct SidebarStateTests {
         precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 11, characters: "b", modifiers: [.command, .shift]), "⌘⇧B must not toggle right panel")
         precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 42, characters: "\\", modifiers: []), "Bare \\ must not toggle right panel")
         precondition(CalmRailModel.showsRightPanel(for: .project("hive"), overlayTaskId: nil) && CalmRailModel.showsRightPanel(for: .agent("a10", 1), overlayTaskId: nil) && CalmRailModel.showsRightPanel(for: .task(1), overlayTaskId: nil) && CalmRailModel.showsRightPanel(for: .home, overlayTaskId: 1) && !CalmRailModel.showsRightPanel(for: .home, overlayTaskId: nil) && !CalmRailModel.showsRightPanel(for: .addons, overlayTaskId: nil), "Right panel shortcuts must only activate on project/session/task/overlay routes, never Home or Add-ons")
-        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty project, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions, right-panel fromNewTab, same-project task stepper isolation, right-panel shortcuts)")
+        // Linked task URLs (hive://task/<id> & hive://tasks/<id>): parsing, markdown linking, overlay nav trigger, and cross-project unread re-scoping
+        precondition(IdeStore.parseHiveTaskTarget("hive://task/123")?.taskId == 123 && IdeStore.parseHiveTaskTarget("hive://task/123")?.logId == 0)
+        precondition(IdeStore.parseHiveTaskTarget("hive://tasks/456/")?.taskId == 456 && IdeStore.parseHiveTaskTarget("hive://tasks/456/?foo=1&log=9#top")?.logId == 9)
+        precondition(IdeStore.parseHiveTaskTarget("HIVE://TASKS/789#sec")?.taskId == 789 && IdeStore.parseHiveTaskTarget("hive://task/0") == nil && IdeStore.parseHiveTaskTarget("hive://task-view/123") == nil)
+        let taskLinkStore = IdeStore(defaults: defaults, startPolling: false)
+        taskLinkStore.openHiveTarget("hive://task/123")
+        precondition(taskLinkStore.notificationNavSeq == 1 && taskLinkStore.notificationNavTaskId == 123 && taskLinkStore.notificationNavSubagentId.isEmpty && taskLinkStore.selectedChat == 123 && taskLinkStore.focusLogId == 0, "openHiveTarget hive://task/<id> must trigger Task Detail overlay nav")
+        taskLinkStore.openHiveTarget("hive://tasks/456?log=9")
+        precondition(taskLinkStore.notificationNavSeq == 2 && taskLinkStore.notificationNavTaskId == 456 && taskLinkStore.selectedChat == 456 && taskLinkStore.focusLogId == 9, "openHiveTarget hive://tasks/<id>?log= must trigger Task Detail overlay nav and preserve log focus")
+        taskLinkStore.openHiveTarget("hive://task/456/")
+        precondition(taskLinkStore.notificationNavSeq == 3 && taskLinkStore.notificationNavTaskId == 456 && taskLinkStore.focusLogId == 0, "re-clicking same task link must still increment notificationNavSeq")
+        let mdTaskAttr = UnifiedMarkdownBuilder.build("See [Alpha](hive://task/123), [Beta](hive://tasks/456), `hive://tasks/789`, and hive://task/321.", baseDir: "/tmp", projectSlug: "hive")
+        var mdTaskLinks: [String] = []
+        mdTaskAttr.enumerateAttribute(.link, in: NSRange(location: 0, length: mdTaskAttr.length)) { val, _, _ in if let u = (val as? URL)?.absoluteString { mdTaskLinks.append(u) } }
+        precondition(mdTaskLinks == ["hive://task/123", "hive://tasks/456", "hive://task/789", "hive://task/321"], "UnifiedMarkdownBuilder must link markdown, code, and bare hive://task(s)/<id> targets: \(mdTaskLinks)")
+        unav.reset(); unav.open(6102, tasks: navTasks, projects: navProjs, project: "hive")
+        unav.open(6110, tasks: navTasks, projects: navProjs, project: "alpha")
+        precondition(unav.queue == [6199, 6110, 6111], "Switching overlay task across projects must re-scope unread stepper strictly to target project")
+        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty project, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions, right-panel fromNewTab, same-project task stepper isolation, right-panel shortcuts, linked task navigation)")
     }
 }
 SWIFT

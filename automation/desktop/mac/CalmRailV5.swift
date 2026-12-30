@@ -357,15 +357,11 @@ struct CalmRailV5RootView: View {
         }
     }
 
-    func openTask(_ id: Int, keepUnreadSnapshot: Bool = false) {
+    func openTask(_ id: Int, keepUnreadSnapshot: Bool = false, focusLogId: Int = 0) {
         if !keepUnreadSnapshot || !unreadNav.active {
             let target = s.allTasks.first(where: { $0.id == id }) ?? (s.loadedTask?.id == id ? s.loadedTask : nil) ?? s.olderDoneTask(id: id)
-            let targetSlug = target.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) } ?? (route == .home ? "" : (activeProjectSlug ?? ""))
-            let prefA: String = {
-                if let t = target { return CalmRailModel.isNamedProject(targetSlug) ? "" : t.groupKey }
-                if case .agent(let k, _) = route { return k }
-                return ""
-            }()
+            let targetSlug = target.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) } ?? ""
+            let prefA = target.map { CalmRailModel.isNamedProject(targetSlug) ? "" : $0.groupKey } ?? ""
             unreadNav.open(id, tasks: s.allTasks, projects: s.projects, project: targetSlug, agentKey: prefA)
         } else { unreadNav.sync(s.allTasks, s.projects) }
         if let prevId = overlayTaskId, prevId != id {
@@ -375,7 +371,28 @@ struct CalmRailV5RootView: View {
         }
         keepUnreadIds.remove(id); if markedReadVisitTaskId == id { markedReadVisitTaskId = nil }
         overlayTaskId = id; s.setActiveTaskDraft(id); s.inspectedSubagent = nil
-        s.open(task: id); s.activeOutcomeTaskId = id; s.sessionTab = .tasks; s.fetchTaskOutcome(id); markOpenedTaskReadIfNeeded(id)
+        s.open(task: id, focusLogId: focusLogId); s.activeOutcomeTaskId = id; s.sessionTab = .tasks; s.fetchTaskOutcome(id); markOpenedTaskReadIfNeeded(id)
+    }
+
+    func openTaskOverlayFromNav(_ tid: Int, focusLogId: Int = 0) {
+        guard tid > 0 else { return }
+        showSettingsModal = false
+        if s.page != .chat { s.page = .chat }
+        let target = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) ?? s.olderDoneTask(id: tid)
+        if let t = target {
+            let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
+            if CalmRailModel.isNamedProject(sl) {
+                if route != .project(sl) {
+                    route = .project(sl)
+                    agentTaskFilter = CalmRailModel.savedTaskFilter(for: "proj:\(sl.lowercased())")
+                }
+            } else if !t.isOwnerTask, route != .agent(t.groupKey, tid) {
+                route = .agent(t.groupKey, tid)
+                agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(t.groupKey)")
+            }
+        }
+        openTask(tid, focusLogId: focusLogId)
+        if target == nil { s.refreshChat() }
     }
 
     func stepUnread(_ delta: Int) {
@@ -686,47 +703,28 @@ struct CalmRailV5RootView: View {
             let tid = s.notificationNavTaskId
             guard tid > 0 else { return }
             let subId = s.notificationNavSubagentId
-            if let t = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) {
+            if !subId.isEmpty, let t = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) {
                 let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
-                if !subId.isEmpty {
-                    s.pendingInspectSubagentId = subId
-                    closeTaskOverlay(restoreSession: false)
-                    if CalmRailModel.isNamedProject(sl) { route = .project(sl); s.setRightPanelScope("proj:\(sl)", projectSlug: sl) }
-                    else { route = .agent(t.groupKey, tid); s.setRightPanelScope("sess:\(t.groupKey)", projectSlug: "") }
-                    s.rightPanelOpen = true
-                    s.rightPanelTab = .subagents
-                    if let hit = SubagentItem.resolveWaiting(id: subId, in: s.subagents) {
-                        s.pendingInspectSubagentId = nil
-                        _ = s.openSubagentTab(subId: hit.id, title: hit.name, taskId: tid, projectSlug: CalmRailModel.isNamedProject(sl) ? sl : "")
-                    } else {
-                        s.refreshChat()
-                    }
-                    return
+                showSettingsModal = false
+                s.pendingInspectSubagentId = subId
+                closeTaskOverlay(restoreSession: false)
+                if CalmRailModel.isNamedProject(sl) { route = .project(sl); s.setRightPanelScope("proj:\(sl)", projectSlug: sl) }
+                else { route = .agent(t.groupKey, tid); s.setRightPanelScope("sess:\(t.groupKey)", projectSlug: "") }
+                s.rightPanelOpen = true
+                s.rightPanelTab = .subagents
+                if let hit = SubagentItem.resolveWaiting(id: subId, in: s.subagents) {
+                    s.pendingInspectSubagentId = nil
+                    _ = s.openSubagentTab(subId: hit.id, title: hit.name, taskId: tid, projectSlug: CalmRailModel.isNamedProject(sl) ? sl : "")
+                } else {
+                    s.refreshChat()
                 }
+                return
             }
-            openTask(tid)
+            openTaskOverlayFromNav(tid, focusLogId: s.focusLogId)
         }
         .onChange(of: s.agentNavSeq) { _, _ in navigateToAgent(taskId: s.agentNavTaskId) }
         .onChange(of: s.openTaskOverlaySeq) { _, _ in
-            let tid = s.openTaskOverlayId
-            guard tid > 0 else { return }
-            showSettingsModal = false
-            if s.page != .chat { s.page = .chat }
-            let target = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil)
-            if let t = target {
-                let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
-                if CalmRailModel.isNamedProject(sl) {
-                    if route != .project(sl) {
-                        route = .project(sl)
-                        agentTaskFilter = CalmRailModel.savedTaskFilter(for: "proj:\(sl.lowercased())")
-                    }
-                } else if !t.isOwnerTask, route != .agent(t.groupKey, tid) {
-                    route = .agent(t.groupKey, tid)
-                    agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(t.groupKey)")
-                }
-            }
-            openTask(tid)
-            if target == nil { s.refreshChat() }
+            openTaskOverlayFromNav(s.openTaskOverlayId)
         }
         .onChange(of: s.archivedProjectSeq) { _, _ in
             let archived = s.lastArchivedProjectSlug

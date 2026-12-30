@@ -1377,4 +1377,64 @@ test('Subagent step coalescer merges truncated running+completed command twins a
   assert.equal(settled.find(b => b.steps).steps.filter(x => x.badge === 'running').length, 0, 'inactive subagent must have 0 running badges');
 });
 
+test('Linked task URLs (hive://task/<id> & hive://tasks/<id>) resolve cleanly and switch Task Detail overlay across same & different projects', async () => {
+  const mdHtml = renderRichOutcomeHtml('See [Alpha](hive://task/123) and [Beta](hive://tasks/456?log=9).', esc);
+  assert.ok(mdHtml.includes(`href="hive://task/123"`) && mdHtml.includes(`openHiveTarget('hive://task/123')`));
+  assert.ok(mdHtml.includes(`href="hive://tasks/456?log=9"`) && mdHtml.includes(`openHiveTarget('hive://tasks/456?log=9')`));
+
+  const calls = [], browserUrls = [];
+  const deps = { go: (...a) => calls.push(a), openBrowserUrl: u => browserUrls.push(u) };
+  resolveHiveTarget('hive://task/123', deps);
+  resolveHiveTarget('hive://tasks/456/', deps);
+  resolveHiveTarget('HIVE://TASKS/789?foo=1&log=4#sec', deps);
+  resolveHiveTarget('hive://task/0', deps);
+  resolveHiveTarget('hive://task-view/99', deps);
+  assert.deepEqual(calls, [['chat', 123, 'dashboard'], ['chat', 456, 'dashboard'], ['chat', 789, 'chat']]);
+  assert.deepEqual(browserUrls, ['/api/tasks/99/view']);
+
+  const { createCalmRailV5Controller } = await import('./calm-rail-v5.js');
+  const now = 1_777_100_000_000;
+  const projects = [
+    { slug: 'alpha', name: 'Alpha', path: '/tmp/alpha', has_folder: true, lead_agent_id: 10, lead_task_id: 101 },
+    { slug: 'beta', name: 'Beta', path: '/tmp/beta', has_folder: true, lead_agent_id: 20, lead_task_id: 201 },
+  ];
+  const tasks = [
+    { id: 101, agent_id: 10, project: 'alpha', title: 'Alpha One', status: 'done', updated: now - 2000, reviewed_at: 0 },
+    { id: 102, agent_id: 10, project: 'alpha', title: 'Alpha Two', status: 'done', updated: now - 1000, reviewed_at: 0 },
+    { id: 201, agent_id: 20, project: 'beta', title: 'Beta One', status: 'done', updated: now - 1500, reviewed_at: 0 },
+    { id: 202, agent_id: 20, project: 'beta', title: 'Beta Two', status: 'done', updated: now - 500, reviewed_at: 0 },
+    { id: 301, agent_id: 30, project: '', title: 'Solo Task', status: 'done', updated: now - 300, reviewed_at: 0 },
+  ];
+  const st = { now, projects, tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+  const byId = new Map(tasks.map(t => [t.id, t])), fetched = [], rl = new Map();
+  let html = '';
+  const root = { id: 'v5-root', hidden: false, get innerHTML() { return html; }, set innerHTML(v) { html = v; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [], addEventListener: (t, f) => (rl.get(t) || rl.set(t, []).get(t)).push(f) };
+  const od = globalThis.document, oh = globalThis.history, ol = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? root : null), querySelector: () => null, addEventListener() {} };
+  globalThis.history = { replaceState() {} }; globalThis.location = { hash: '' };
+  try {
+    const ctl = createCalmRailV5Controller({
+      api: async () => ({ ok: true, log: [], subagents: [], prompts: [] }), esc, byId: () => byId, getState: () => st,
+      fetchOutcome: id => fetched.push(id), markTaskRead: id => { const x = byId.get(id); if (x) x.reviewed_at = now; },
+      renderSessionLogs: () => '', renderTaskOutcome: t => `<div>Outcome ${t?.id}</div>`, renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('alpha'); ctl.openTask(101);
+    assert.equal(ctl.getTaskId(), 101); assert.equal(ctl.getActiveProject(), 'alpha');
+    // Switch to same-project task while already inside Task Detail overlay
+    resolveHiveTarget('hive://task/102', { go: (v, id) => { if (v === 'chat' && id) ctl.openTask(id); } });
+    assert.equal(ctl.getTaskId(), 102); assert.equal(ctl.getActiveProject(), 'alpha');
+    assert.ok(html.includes('data-v5-task-canvas="102"') && html.includes('Outcome 102'));
+    // Switch to cross-project task via plural hive://tasks/201 -> updates overlay, project context, back label, and unread stepper
+    resolveHiveTarget('hive://tasks/201', { go: (v, id) => { if (v === 'chat' && id) ctl.openTask(id); } });
+    assert.equal(ctl.getTaskId(), 201); assert.equal(ctl.getActiveProject(), 'beta');
+    assert.ok(html.includes('data-v5-task-canvas="201"') && html.includes('Outcome 201') && html.includes('Back to beta'));
+    // Delegated click on bare <a href="hive://tasks/301"> inside root switches to standalone session task
+    let prevented = false;
+    for (const f of rl.get('click') || []) await f({ defaultPrevented: false, preventDefault() { prevented = true; }, stopPropagation() {}, target: { closest: sel => (sel === 'a[href]' ? { getAttribute: () => 'hive://tasks/301' } : null) } });
+    assert.equal(prevented, true); assert.equal(ctl.getTaskId(), 301); assert.equal(ctl.getActiveProject(), '');
+    assert.ok(html.includes('data-v5-task-canvas="301"') && fetched.includes(102) && fetched.includes(201) && fetched.includes(301));
+  } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; }
+});
+
+
 
