@@ -90,8 +90,9 @@ impl Hive {
             let t = line.trim();
             if t.starts_with("```") { in_fence = !in_fence; continue; }
             if in_fence { continue; }
-            let clean = t.trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '>' | ' ' | '\t')).trim_end_matches(|c: char| matches!(c, '*' | '_' | ':' | ' ' | '\t')).to_ascii_lowercase();
-            let hdr_like = t.starts_with('#') || t.starts_with("**") || t.ends_with(':') || (t.starts_with("__") && t.ends_with("__"));
+            let h = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("• ")).unwrap_or(t).trim_start();
+            let clean = h.trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '>' | ' ' | '\t')).trim_end_matches(|c: char| matches!(c, '*' | '_' | ':' | ' ' | '\t')).to_ascii_lowercase();
+            let hdr_like = h.starts_with('#') || h.starts_with("**") || h.ends_with(':') || h.ends_with(":**") || h.ends_with(":__") || (h.starts_with("__") && h.ends_with("__"));
             if hdr_like && SEC_HDRS.iter().any(|h| clean == *h || clean.starts_with(&format!("{h} ")) || clean.contains(&format!(" {h}"))) { in_rec = true; continue; }
             if in_rec {
                 if t.starts_with('#') { in_rec = false; continue; }

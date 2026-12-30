@@ -135,3 +135,26 @@ fn multi_ask_followup_does_not_bury_unrelated_sibling_in_parent_thread() {
     assert_eq!(sib["thread_root_id"].as_i64(), Some(0));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn unrelated_sibling_does_not_waive_audit_or_proposal_followup_gates() {
+    let dir = std::env::temp_dir().join(format!("hive-audit-fu-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = crate::db::now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','lead','working',?,?)", args!(ts, ts));
+    let _root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Root','audit coverage and propose simplifications','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    let audit_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Audit office coverage and dataset provenance','audit office coverage','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
+    let unrelated = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Export campus photos','export photos','[]','normal','working',?,'checklist',?,?)", args!(aid, ts + 5, ts + 5));
+    let linked = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,follows_up_id,at,updated) values(0,'demo','Add lineage doc','add lineage doc','[]','normal','open',?,'checklist',?,?,?)", args!(aid, audit_tid, ts + 6, ts + 6));
+    assert!(!hive.has_registered_followup(aid, unrelated, "Summary without any link."));
+    assert!(hive.has_registered_followup(aid, audit_tid, "Summary without inline link."));
+    assert!(hive.has_registered_followup(aid, unrelated, &format!("Tracked in [Lineage](hive://task/{linked}).")));
+    let gaps_out = "Found 197 exact matches across 6,877 rows.\n\n### Concrete gaps:\n- No README.md or DATA_LINEAGE.md at repo root.\n- 209 faculty rooms missing from floor plans.";
+    assert!(Hive::check_audit_recommendation_waiting_gate("Audit office coverage", "audit office coverage", gaps_out, false).is_err());
+    assert!(Hive::check_audit_recommendation_waiting_gate("Audit office coverage", "audit office coverage", gaps_out, true).is_ok());
+    assert!(hive_rules::verifiers::check_outcome_hygiene_for_task("Propose dramatic simplification of tabs", "simplify navigation tabs", "We can cut chrome almost in half across five areas.").is_some());
+    assert!(Hive::check_audit_recommendation_waiting_gate("Propose dramatic simplification of tabs", "simplify navigation tabs", "### Concrete Simplification Options\n1. Merge surfaces\n2. Reduce tabs", false).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
