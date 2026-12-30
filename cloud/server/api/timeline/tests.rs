@@ -1,0 +1,148 @@
+use super::coalesce::is_running_step_status;
+use super::handler::{handle_project_timeline, handle_prompt_trace, TIMELINE_BUILD_COUNT};
+use crate::api::s;
+use crate::{args, db::Db, hive::{Engine, Hive}, http::Req};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+static TIMELINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn system_recovery_messages_never_render_as_owner_and_timeline_cache_invalidates_on_bump() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-cache-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (ts, tok) = (crate::db::now(), "t".repeat(48));
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:tl-test','idle',?,?)", args!(ts, ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'cache-proj','Main Session','Initial owner prompt','[\"mac\"]','normal','working',?,'external',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('cache-proj','Cache Proj','active',?,?,?)", args!(aid, tid, ts));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','URGENT RECOVERY: session stalled, resume immediately')", args!(ts + 100, aid, tid));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','RECOVERY (timeout): restart worker loop')", args!(ts + 200, aid, tid));
+    let post_msg = |body: Value| crate::api::handle(&hive, Req { method: "POST".into(), path: format!("/api/tasks/{tid}/message"), query: HashMap::new(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: serde_json::to_vec(&body).unwrap(), peer: "127.0.0.1".into() });
+    assert_eq!(post_msg(json!({"text": "Automated recovery nudge", "sender": "system", "delivery": "desktop_ui"})).status, 200);
+    assert_eq!(post_msg(json!({"text": "Hive watchdog heartbeat", "sender": "hive", "delivery": "desktop_ui"})).status, 200);
+    assert_eq!(post_msg(json!({"text": "Real human prompt here", "delivery": "desktop_ui"})).status, 200);
+    let get_tl = |inm: Option<&str>| { let mut h: HashMap<String, String> = [("authorization".into(), format!("Bearer {tok}"))].into(); if let Some(et) = inm { h.insert("if-none-match".into(), et.into()); } handle_project_timeline(&hive, "cache-proj", &Req { method: "GET".into(), path: "/api/projects/cache-proj/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: h, body: vec![], peer: "127.0.0.1".into() }) };
+    let b0 = TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+    let r1 = get_tl(None);
+    let b1 = TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((r1.status, b1), (200, b0 + 1));
+    let etag1 = r1.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("etag")).unwrap().1.clone();
+    let owner_texts: Vec<String> = serde_json::from_slice::<Value>(&r1.body).unwrap()["prompts"].as_array().unwrap().iter().filter(|p| s(&p["who"]) == "owner").map(|p| s(&p["text"])).collect();
+    assert!(owner_texts.iter().any(|t| t.contains("Real human prompt here")) && !owner_texts.iter().any(|t| t.contains("URGENT RECOVERY") || t.contains("RECOVERY (") || t.contains("Automated recovery") || t.contains("Hive watchdog")), "owner_texts={owner_texts:?}");
+    let r2 = get_tl(None);
+    assert_eq!((r2.status, TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst), r2.body == r1.body, get_tl(Some(&etag1)).status), (200, b1, true, 304));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Second real prompt after bump')", args!(ts + 5000, aid, tid));
+    hive.bump();
+    let r3 = get_tl(Some(&etag1));
+    assert_eq!((r3.status, TIMELINE_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst)), (200, b1 + 1));
+    assert!(serde_json::from_slice::<Value>(&r3.body).unwrap()["prompts"].as_array().unwrap().iter().any(|p| s(&p["text"]).contains("Second real prompt after bump")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn derived_add_tasks_never_synthesize_fake_owner_prompts_and_attach_to_preceding_prompt() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-no-fake-you-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (ts, tok) = (crate::db::now(), "t".repeat(48));
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','DemoLead','working',?,?)", args!(ts, ts));
+    let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Ship v2 onboarding flow',?,'direct','demo-onboard')", args!(ts - 1_800_000, json!({"project":"demo-onboard"}).to_string()));
+    let root_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-onboard','Onboarding session','Ship v2 onboarding flow','[\"vm\"]','normal','working',?,'direct',?,?)", args!(req1, aid, ts - 1_800_000, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root_t, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('demo-onboard','Demo Onboard','active',?,?,?)", args!(aid, root_t, ts));
+    let t_a = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-onboard','Add welcome modal','Add welcome modal; Wire analytics events','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(aid, ts - 300_000, ts - 300_000));
+    let t_b = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-onboard','Wire analytics events','Add welcome modal; Wire analytics events','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(aid, ts - 200_000, ts - 200_000));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Add welcome modal; Wire analytics events')", args!(ts - 299_000, aid, t_a));
+    let res = handle_project_timeline(&hive, "demo-onboard", &Req { method: "GET".into(), path: "/api/projects/demo-onboard/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res.status, 200);
+    let prompts = serde_json::from_slice::<Value>(&res.body).unwrap()["prompts"].as_array().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "must not synthesize fake owner prompts from joined add_tasks titles: {prompts:?}");
+    assert_eq!(s(&prompts[0]["text"]), "Ship v2 onboarding flow");
+    let attached: Vec<i64> = prompts[0]["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_i64()).collect();
+    assert!(attached.contains(&t_a) && attached.contains(&t_b), "derived tasks must attach under preceding real owner prompt: {attached:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn external_agent_handoff_renders_as_handoff_not_owner() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-ext-handoff-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (ts, tok) = (crate::db::now(), "t".repeat(48));
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','AlphaLead','working',?,?)", args!(ts, ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'alpha','Alpha session','Real owner request','[\"mac\"]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('alpha','Alpha','active',?,?,?)", args!(aid, tid, ts));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','External agent claude sends on the owner''s behalf: Message Hive task #42: Please verify staging build')", args!(ts + 1000, aid, tid));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Direct owner follow up')", args!(ts + 2000, aid, tid));
+    let res = handle_project_timeline(&hive, "alpha", &Req { method: "GET".into(), path: "/api/projects/alpha/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res.status, 200);
+    let prompts = serde_json::from_slice::<Value>(&res.body).unwrap()["prompts"].as_array().unwrap().clone();
+    let ext = prompts.iter().find(|p| s(&p["text"]).contains("Please verify staging build")).expect("handoff prompt present");
+    assert_eq!((s(&ext["who"]).as_str(), s(&ext["sender_name"]).as_str()), ("handoff", "claude"));
+    assert!(!s(&ext["text"]).contains("Message Hive task #42:"));
+    assert!(prompts.iter().any(|p| s(&p["who"]) == "owner" && s(&p["text"]).contains("Direct owner follow up")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn legacy_trace_attachment_paths_normalize_to_api_files() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-att-trace-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (ts, tok) = (crate::db::now(), "t".repeat(48));
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','TraceLead','working',?,?)", args!(ts, ts));
+    let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Check attached screenshot',?,'direct','trace-proj')", args!(ts, json!({"project":"trace-proj"}).to_string()));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'trace-proj','Inspect screenshot','Check attached screenshot','[\"mac\"]','normal','working',?,'direct',?,?)", args!(req1, aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('trace-proj','Trace Proj','active',?,?,?)", args!(aid, tid, ts));
+    for (off, step) in [(100, json!({"tool":"read","label":"read attachments/9912-Screenshot 2026-01-01.png","path":"attachments/9912-Screenshot 2026-01-01.png","status":"completed"})), (200, json!({"tool":"read","label":"read /Users/you/.config/hive/attachments/9913-Diagram.png","path":"/Users/you/.config/hive/attachments/9913-Diagram.png","status":"completed"})), (300, json!({"tool":"read","label":"read /var/lib/hive/files/9914-Clip.mp4","path":"/var/lib/hive/files/9914-Clip.mp4","status":"completed"})), (400, json!({"tool":"read","label":"read attachments/logo.png","path":"attachments/logo.png","status":"completed"}))] {
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'tool-item',?)", args!(ts + off, aid, tid, req1, step.to_string()));
+    }
+    let res = handle_prompt_trace(&hive, &format!("req:{req1}"), &Req { method: "GET".into(), path: format!("/api/prompts/req:{req1}/trace"), query: [("project".into(), "trace-proj".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res.status, 200);
+    let steps = serde_json::from_slice::<Value>(&res.body).unwrap()["steps"].as_array().unwrap().clone();
+    assert_eq!((steps.len(), s(&steps[0]["path"]).as_str(), s(&steps[0]["label"]).as_str(), s(&steps[1]["path"]).as_str(), s(&steps[2]["path"]).as_str(), s(&steps[3]["path"]).as_str()), (4, "/api/files/9912-Screenshot 2026-01-01.png", "read 9912-Screenshot 2026-01-01.png", "/api/files/9913-Diagram.png", "/api/files/9914-Clip.mp4", "attachments/logo.png"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn run_command_coalesces_truncated_twins_and_clears_stale_running() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let long_cmd = "ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec_name /tmp/demo/clip.mp4";
+    let mut sp = crate::hive::runner::StreamParser::default();
+    let pti = |evs: Vec<crate::hive::runner::Ev>| evs.into_iter().find_map(|e| match e { crate::hive::runner::Ev::Log("tool-item", r) => serde_json::from_str::<Value>(&r).ok(), _ => None }).unwrap();
+    let st_v = pti(sp.parse(&json!({"event":"step_update","step_update":{"step_id":"cmd-1","step_type":"TOOL","state":"RUNNING","tool_info":{"name":"run_command","parameters":{"CommandLine":long_cmd}}}})));
+    let dn_v = pti(sp.parse(&json!({"event":"step_update","step_update":{"step_id":"cmd-1","step_type":"TOOL","state":"DONE","tool_info":{"name":"run_command","parameters":{"CommandLine":long_cmd},"output":"ok"}}})));
+    assert_eq!((s(&st_v["id"]).as_str(), s(&dn_v["id"]).as_str(), s(&st_v["status"]).as_str(), s(&dn_v["status"]).as_str()), ("cmd-1", "cmd-1", "inProgress", "completed"));
+    assert_eq!(s(&st_v["arguments"]["command"]), s(&dn_v["arguments"]["command"]));
+    let dir = std::env::temp_dir().join(format!("hive-tl-coalesce-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (ts, tok) = (crate::db::now(), "t".repeat(48));
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','MediaWorker','working',?,?)", args!(ts, ts));
+    let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Probe clip',?,'direct','media-proj')", args!(ts, json!({"project":"media-proj"}).to_string()));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'media-proj','Probe clip','Probe clip','[\"vm\"]','normal','working',?,'direct',?,?)", args!(req1, aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('media-proj','Media','active',?,?,?)", args!(aid, tid, ts));
+    for (off, who, text) in [(100, "tool-item", json!({"tool":"run_command","label":"$ ffprobe -v error -show_entries format=duration,size,bit_rat...","status":"running"}).to_string()), (65_000, "tool-item", json!({"tool":"run_command","label":"$ ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec","status":"completed","output":"h264"}).to_string()), (66_000, "tool-item", json!({"tool":"run_command","label":"$ ls -la /tmp/workspace/output/work /tmp/workspace...","status":"inProgress"}).to_string()), (67_000, "command", "$ ls -la /tmp/workspace/output/work /tmp/workspace/output/final\nok".into()), (68_000, "tool-item", json!({"tool":"run_command","label":"$ ffprobe -v error -select_streams v:0 -read_intervals 38.6%3...","status":"running"}).to_string()), (69_000, "tool-item", json!({"tool":"read_file","label":"Read output/report.json","status":"completed"}).to_string()), (70_000, "tool-item", json!({"tool":"read_file","label":"Read output/a.json","status":"inProgress"}).to_string()), (70_500, "tool-item", json!({"tool":"read_file","label":"Read output/b.json","status":"inProgress"}).to_string())] {
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,?,?)", args!(ts + off, aid, tid, req1, who, text));
+    }
+    let get_tr = || serde_json::from_slice::<Value>(&handle_prompt_trace(&hive, &format!("req:{req1}"), &Req { method: "GET".into(), path: format!("/api/prompts/req:{req1}/trace"), query: [("project".into(), "media-proj".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() }).body).unwrap()["steps"].as_array().unwrap().clone();
+    let steps = get_tr();
+    assert_eq!((steps.len(), s(&steps[0]["label"]).contains("stream=codec"), is_running_step_status(&s(&steps[0]["status"])), is_running_step_status(&s(&steps[1]["status"])), is_running_step_status(&s(&steps[2]["status"])), is_running_step_status(&s(&steps[4]["status"])), is_running_step_status(&s(&steps[5]["status"]))), (6, true, false, false, false, true, true));
+    hive.db.run("update tasks set status='done' where id=?", args!(tid));
+    assert!(get_tr().iter().all(|st| !is_running_step_status(&s(&st["status"]))));
+    std::fs::remove_dir_all(&dir).ok();
+}
