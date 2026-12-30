@@ -6,7 +6,7 @@ import AddonsView from '../views/AddonsView.svelte';
 
 const jsonRes = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status });
 
-describe('SettingsView 7-tab hub parity', () => {
+describe('SettingsView 8-tab hub parity', () => {
   beforeEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks(); });
 
   it('renders General & Devices with custom policy popover, catalog toggles, pairing QR, and native bridge calls', async () => {
@@ -27,8 +27,9 @@ describe('SettingsView 7-tab hub parity', () => {
 
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(SettingsView, { target: host, props: { tab: 'general', devMode: false, ontab: () => {}, ondevmode } });
-    expect(host.querySelectorAll('[role="tab"]').length).toBe(7);
+    expect(host.querySelectorAll('[role="tab"]').length).toBe(8);
     expect(host.querySelectorAll('select').length).toBe(0);
+    expect(host.querySelectorAll('.btn.primary').length).toBeLessThanOrEqual(1);
 
     await vi.waitFor(() => { expect(host.querySelector('[data-policy-trigger="mac_shell:git_push"]')).not.toBeNull(); });
     host.querySelector<HTMLButtonElement>('[data-dev-mode-toggle="1"]')!.click();
@@ -132,6 +133,66 @@ describe('SettingsView 7-tab hub parity', () => {
     await vi.waitFor(() => { expect(host.textContent).toContain('crx-demo'); });
     host.querySelector<HTMLButtonElement>('[data-dl-macos="1"]')!.click();
     expect(dlSpy).toHaveBeenCalledWith('macos', 'Hive-Autopilot-macOS.mobileconfig', true);
+    unmount(app);
+  });
+
+  it('renders Design tab controls with zero raw JSON and saves toggles via PUT /api/settings/design-pack', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input), method = String(init?.method || 'GET').toUpperCase();
+      if (url === '/api/settings/design-pack' && method === 'GET') {
+        return jsonRes({
+          found: true,
+          anti_slop_enabled: true,
+          pack: {
+            schema_version: '1.0.0',
+            name: 'studio-pack',
+            palette: { dark_mode_default: true, enforce_dark_canvas: false, primary_accent: '#5B9BF8', ban_yellow_accents: { enabled: true, h_min: 36 } },
+            typography: { primary_font: 'Inter', max_font_sizes: 5, ban_uppercase_eyebrows: true, ban_mono_nav_controls: true, require_tabular_nums_on_numeric: true, text_wrap_balance_on_subtitles: true },
+            borders_and_layout: { max_nested_border_depth: 1, ban_left_accent_bars: true, concentric_corner_radii: true, ban_nested_modals: true },
+            controls_and_interaction: { max_primary_buttons_per_view: 1, ban_native_select: true, pointing_hand_cursor: true, ban_lightbox_chrome: true, ban_row_inline_delete_x: true },
+            ornamentation_and_copy: { ban_middle_dot_separators: true, ban_pipe_separators: true, ban_sparkle_and_wand_icons: true, ban_emoji_ui_icons: true, ban_decorative_gradients: true, ban_grid_backgrounds: true, ban_pulsing_dots: true, ban_raw_json_or_epoch_dumps: true, ban_ai_buzzwords: true },
+            project_overrides: { studio: { dark_mode_only: true, primary_font: 'Inter' } },
+          },
+          design_rules: [{ id: 41, text: 'Keep border depth at most 1', scope: 'project:studio' }],
+        });
+      }
+      if (url === '/api/settings/design-pack' && method === 'PUT') return jsonRes({ ok: true, ...JSON.parse(String(init?.body || '{}')) });
+      if (url === '/api/mdm/status') return jsonRes({ enabled: true, rootd_installed: true, devices: [], crx: { ext_id: 'crx-hidden' } });
+      return jsonRes({ ok: true });
+    });
+
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(SettingsView, { target: host, props: { tab: 'design', devMode: false, ontab: () => {}, ondevmode: () => {} } });
+    await vi.waitFor(() => { expect(host.querySelector('[data-design-override="studio"]')).not.toBeNull(); });
+
+    expect(host.querySelectorAll('textarea, select, details').length).toBe(0);
+    expect(host.querySelectorAll('.btn.primary').length).toBe(0);
+    expect(host.textContent).not.toContain('·');
+    expect(host.textContent).not.toContain('|');
+    expect(host.textContent).not.toContain('R41');
+    expect(host.querySelector('[data-design-rule="41"]')?.textContent).toContain('studio');
+
+    host.querySelector<HTMLButtonElement>('[data-design-toggle="enforce_dark_canvas"]')!.click();
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith('/api/settings/design-pack', expect.objectContaining({ method: 'PUT' }));
+    });
+    const packPut = fetchSpy.mock.calls.find(([u, i]) => u === '/api/settings/design-pack' && String(i?.method).toUpperCase() === 'PUT');
+    expect(JSON.parse(String(packPut![1]?.body)).pack.palette.enforce_dark_canvas).toBe(true);
+
+    host.querySelector<HTMLButtonElement>('[data-design-toggle="anti_slop_enabled"]')!.click();
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith('/api/settings/design-pack', expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ anti_slop_enabled: false }),
+      }));
+    });
+
+    // Consumer mode hides CRX3 Extension ID on Advanced tab.
+    host.querySelector<HTMLButtonElement>('[data-settings-tab="advanced"]')!.click();
+    flushSync();
+    await vi.waitFor(() => { expect(host.querySelector('[data-settings-section="advanced"]')).not.toBeNull(); });
+    expect(host.textContent).not.toContain('crx-hidden');
+    expect(host.querySelector('[data-crx-ext-id]')).toBeNull();
     unmount(app);
   });
 });

@@ -1,5 +1,5 @@
-import type { HiveNode } from '../types/hive.js';
-export type FullSettingsTab = 'general' | 'devices' | 'ai' | 'voice' | 'rules' | 'knowledge' | 'advanced';
+import type { ActiveRuleItem, HiveNode } from '../types/hive.js';
+export type FullSettingsTab = 'general' | 'devices' | 'ai' | 'voice' | 'design' | 'rules' | 'knowledge' | 'advanced';
 export interface CatalogSetting { key: string; title: string; summary?: string; section?: string; kind?: string; current?: unknown; }
 export interface ApprovalPolicyItem { tool: string; action: string; label?: string; detail?: string; allow?: boolean; allowed?: boolean; configurable?: boolean; }
 export interface AiQuotaBucket { label: string; remaining_pct?: number; used?: number; limit?: number; }
@@ -16,6 +16,26 @@ export interface VitalsNodeEntry { id: string; kind?: string; name?: string; see
 export interface VitalsSnapshot { collected_at?: number; pressure?: string; brief?: string; alerts?: VitalsAlert[]; vm?: Pick<VitalsNodeEntry, 'disk' | 'ram' | 'cpu' | 'heavy_jobs'> & { active_workers?: number; agy_home_count?: number }; nodes?: VitalsNodeEntry[]; }
 export interface MdmStatusData { enabled?: boolean; rootd_installed?: boolean; devices?: unknown[]; crx?: { ext_id?: string }; config?: { santa_enabled?: boolean }; }
 export interface AddonItem { slug: string; title: string; description?: string; kind?: string; installed?: boolean; }
+export interface DesignProjectOverride { dark_mode_only?: boolean; adaptive_theme?: boolean; primary_font?: string; primary_accent?: string; preserve_original_logo?: boolean; [k: string]: unknown; }
+export interface DesignPackData { schema_version?: string; name?: string; description?: string; palette?: Record<string, unknown> & { dark_mode_default?: boolean; enforce_dark_canvas?: boolean; primary_accent?: string; ban_yellow_accents?: boolean | { enabled?: boolean; [k: string]: unknown } }; typography?: Record<string, unknown> & { primary_font?: string; max_font_sizes?: number }; borders_and_layout?: Record<string, unknown> & { max_nested_border_depth?: number }; controls_and_interaction?: Record<string, unknown> & { max_primary_buttons_per_view?: number }; ornamentation_and_copy?: Record<string, unknown>; density?: Record<string, unknown>; project_overrides?: Record<string, DesignProjectOverride>; [k: string]: unknown; }
+export interface DesignPackResponse { ok?: boolean; found?: boolean; path?: string; name?: string; description?: string; anti_slop_enabled?: boolean; pack?: DesignPackData; design_rules?: ActiveRuleItem[]; }
+export const DEFAULT_DESIGN_PACK: DesignPackData = {
+  schema_version: '1.0.0', name: 'default-design-style-pack', description: 'Default open-source design style pack for Hive UI craft verification.',
+  palette: { dark_mode_default: true, enforce_dark_canvas: false, primary_accent: '#5B9BF8', ban_yellow_accents: { enabled: false, h_min: 36, h_max: 68, s_min: 0.35, l_min: 0.25, l_max: 0.82 } },
+  typography: { primary_font: 'Inter', max_font_sizes: 5, target_font_sizes: 4, ban_uppercase_eyebrows: false, ban_mono_nav_controls: false, require_tabular_nums_on_numeric: true, text_wrap_balance_on_subtitles: true },
+  borders_and_layout: { max_nested_border_depth: 1, max_card_bordered_boxes: 5, ban_left_accent_bars: true, concentric_corner_radii: true, ban_nested_modals: true },
+  controls_and_interaction: { max_primary_buttons_per_view: 1, ban_native_select: false, pointing_hand_cursor: true, ban_lightbox_chrome: false, ban_row_inline_delete_x: false },
+  ornamentation_and_copy: { ban_middle_dot_separators: false, ban_pipe_separators: false, ban_sparkle_and_wand_icons: true, ban_emoji_ui_icons: false, ban_decorative_gradients: true, ban_grid_backgrounds: true, ban_pulsing_dots: true, ban_raw_json_or_epoch_dumps: true, ban_ai_buzzwords: true },
+  project_overrides: {},
+};
+export function formatScopeLabel(scope?: string): { key: string; label: string } {
+  const raw = String(scope || '').trim(), low = raw.toLowerCase();
+  if (!raw || low === 'global') return { key: 'global', label: 'Global' };
+  if (low.startsWith('project:')) { const n = raw.slice(8).trim(); return n ? { key: n.toLowerCase(), label: n } : { key: 'global', label: 'Global' }; }
+  if (low.startsWith('folder:') || raw.startsWith('/') || /^[a-z]:[\\/]/i.test(raw)) { const seg = (low.startsWith('folder:') ? raw.slice(7) : raw).replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || raw; return { key: seg.toLowerCase(), label: seg }; }
+  const m = raw.match(/^(?:site|app|node):(.+)$/i);
+  return m?.[1]?.trim() ? { key: low, label: m[1].trim() } : { key: low, label: raw };
+}
 export const scrollSettingsFocus = (attr: string, val: string): void => { queueMicrotask(() => { const el = document.querySelector<HTMLElement>(`[${attr}="${val.replace(/["\\]/g, '\\$&')}"]`); if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }); };
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -57,6 +77,8 @@ const normObj = (raw: unknown): DataObjectItem | null => {
 
 export const fetchSettingsCatalog = async (): Promise<CatalogSetting[]> => listOf(await req('/api/settings/catalog'), 'settings');
 export const applyCatalogSetting = (key: string, value: unknown): Promise<{ ok?: boolean; value?: unknown }> => post('/api/settings/apply', { key, value });
+export const fetchDesignPack = (): Promise<DesignPackResponse> => req('/api/settings/design-pack');
+export const saveDesignPack = (patch: { anti_slop_enabled?: boolean; pack?: DesignPackData }): Promise<DesignPackResponse> => req('/api/settings/design-pack', { method: 'PUT', body: JSON.stringify(patch) });
 export const fetchAutonomySettings = (): Promise<{ autonomy_mode?: string; approval_policies?: ApprovalPolicyItem[] }> => req('/api/autonomy');
 export const saveAutonomyMode = (mode: string): Promise<{ autonomy_mode?: string; approval_policies?: ApprovalPolicyItem[] }> => post('/api/autonomy', { mode });
 export const saveApprovalPolicy = (tool: string, action: string, allow: boolean): Promise<{ approval_policies?: ApprovalPolicyItem[] }> => post('/api/approvals/policy', { tool, action, allow });

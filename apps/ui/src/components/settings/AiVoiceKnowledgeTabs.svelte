@@ -3,7 +3,7 @@
   import { hiveNative } from '../../lib/bridge.js';
   import KnowledgeTab from './KnowledgeTab.svelte';
   const VMODES = [['local', 'Local'], ['vm', 'Server'], ['auto', 'Auto']] as const;
-  let { tab, focus = '' }: { tab: 'ai' | 'voice' | 'knowledge' | 'advanced'; focus?: string } = $props();
+  let { tab, focus = '', devMode = false }: { tab: 'ai' | 'voice' | 'knowledge' | 'advanced'; focus?: string; devMode?: boolean } = $props();
   let accounts = $state<AiAccountItem[]>([]), quotas = $state<Record<string, { buckets?: AiQuotaBucket[] }>>({});
   let voice = $state<VoiceStatusData | null>(null), tts = $state<TtsStatusData | null>(null), wakeWord = $state(false), transcripts = $state<VoiceTranscriptItem[]>([]), ttsBusy = $state(false);
   let mdm = $state<MdmStatusData | null>(null);
@@ -35,20 +35,23 @@
     <div class="flat-row"><span>Wake Word</span><button type="button" role="switch" aria-checked={wakeWord} class={['btn', wakeWord && 'active-ctl']} data-wake-word="1" onclick={() => { wakeWord = !wakeWord; void hiveNative.voice.setWakeWord(wakeWord); }}>{wakeWord ? 'On' : 'Off'}</button></div>
     <div class="flat-row"><span>Kokoro TTS</span><div class="seg"><span class={['pill', tts?.vm_installed && 'good']}>{tts?.vm_installed ? 'Ready' : 'Not installed'}</span>{#if tts?.vm_installed}<button type="button" class="btn" data-tts-test="1" onclick={() => void hiveNative.tts.speak('Hive voice is ready.', 'Test')}>Test voice</button><button type="button" class="btn ghost" onclick={() => void hiveNative.tts.stop()}>Stop</button>{:else}<button type="button" class="btn primary" disabled={ttsBusy} onclick={() => void installTts()}>{ttsBusy ? 'Installing...' : `Download (~${tts?.size_mb || 310} MB)`}</button>{/if}</div></div>
     <div class="flat-row"><span>Privacy &amp; Permissions</span><div class="seg"><button type="button" class="btn" data-mic-settings="1" onclick={() => void hiveNative.voice.openMicSettings()}>Mic Settings</button><button type="button" class="btn" data-input-settings="1" onclick={() => void hiveNative.voice.openInputSettings()}>Input Monitoring</button></div></div>
-    {#each transcripts.slice(0, 12) as tr, i (tr.id ?? i)}<div class="flat-row" data-voice-transcript={i}><span class="trunc">{tr.text}</span><span class="muted">{tr.engine || 'parakeet'}</span></div>{:else}<div class="muted pad">No recent voice transcripts.</div>{/each}
   </section>
+  <section class="av-sec"><h2 class="sec-h">Recent Transcripts</h2><div class="flat-list">
+    {#each transcripts.slice(0, 12) as tr, i (tr.id ?? i)}<div class="flat-row" data-voice-transcript={i}><span class="trunc">{tr.text}</span><span class="muted">{tr.engine || 'parakeet'}</span></div>{:else}<div class="muted pad">No recent voice transcripts.</div>{/each}
+  </div></section>
 {:else if tab === 'knowledge'}
-  <KnowledgeTab {focus} />
+  <KnowledgeTab {focus} {devMode} />
 {:else}
   <section class="flat-list" data-settings-section="advanced">
     <div class="flat-row"><span>Autopilot &amp; MDM Profiles</span><div class="seg"><button type="button" class="btn primary" data-dl-macos="1" onclick={() => void hiveNative.fs.downloadAutopilotProfile('macos', 'Hive-Autopilot-macOS.mobileconfig', true)}>Mac Profile</button><button type="button" class="btn" data-dl-ios="1" onclick={() => void hiveNative.fs.downloadAutopilotProfile('ios', 'Hive-Autopilot-iOS.mobileconfig', true)}>iOS Profile</button><button type="button" class="btn" data-dl-win="1" onclick={() => void hiveNative.fs.downloadAutopilotProfile('windows', 'Hive-Browser-Extension-Policy.ps1', false)}>Windows Policy</button></div></div>
     <div class="flat-row"><span>Enrolled Devices</span><span class="tabular muted">{mdm?.devices?.length ?? 0}</span></div>
     <div class="flat-row"><span>Root Helper</span><span class={['pill', mdm?.rootd_installed && 'good']}>{mdm?.rootd_installed ? 'Active' : 'Optional'}</span></div>
-    <div class="flat-row"><span>CRX3 Extension ID</span><span class="muted">{mdm?.crx?.ext_id || 'ready'}</span></div>
+    {#if devMode}<div class="flat-row" data-crx-ext-id="1"><span>CRX3 Extension ID</span><span class="muted">{mdm?.crx?.ext_id || 'ready'}</span></div>{/if}
     <div class="flat-row"><span>Platform</span><span class="muted">{hiveNative.platform}</span></div>
   </section>
 {/if}
 <style>
+  .av-sec{display:flex;flex-direction:column;gap:8px}
   .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .stack{flex-direction:column;align-items:stretch;gap:8px} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
   .q-item{display:flex;flex-direction:column;gap:3px} .q-track{height:5px;border-radius:var(--r-pill);background:var(--surface-2);overflow:hidden} .q-fill{height:100%;border-radius:var(--r-pill)}
   .active-ctl{background:var(--accent-bg);border-color:var(--accent);color:var(--link)} .pad{padding:8px 4px}

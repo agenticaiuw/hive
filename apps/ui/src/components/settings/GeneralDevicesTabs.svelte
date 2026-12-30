@@ -5,7 +5,7 @@
   import type { HiveNode } from '../../lib/types/hive.js';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
   const MODES = [['standard', 'Standard'], ['high', 'High'], ['autopilot', 'Autopilot']] as const;
-  const SKIP = new Set(['autonomy_mode', 'developer_mode', 'autopilot_enabled', 'autopilot_browser_forcelist', 'autopilot_santa_enabled', 'autopilot_ios_supervision']);
+  const SKIP = new Set(['autonomy_mode', 'developer_mode', 'anti_slop_ui_verification', 'autopilot_enabled', 'autopilot_browser_forcelist', 'autopilot_santa_enabled', 'autopilot_ios_supervision']);
   const normMode = (v?: string): string => { const l = String(v || '').toLowerCase(); return l === 'high' ? 'high' : (l === 'autopilot' || l === 'full' || l === 'autonomous' ? 'autopilot' : 'standard'); };
   const qrCells = (txt: string): Array<[number, number]> => {
     const out: Array<[number, number]> = [], f = (ox: number, oy: number) => { for (let y = 0; y < 5; y++) for (let x = 0; x < 5; x++) if (!x || x === 4 || !y || y === 4 || (x === 2 && y === 2)) out.push([ox + x, oy + y]); };
@@ -57,20 +57,24 @@
 </script>
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape' && openPolicy) openPolicy = ''; }} onclick={(e) => { if (openPolicy && !(e.target as Element | null)?.closest?.('.pop-wrap')) openPolicy = ''; }} />
 {#if tab === 'general'}
-  <section class="flat-list" data-settings-section="general">
-    <div class="flat-row"><span>Developer Mode</span><button type="button" class={['btn', devMode && 'primary']} data-dev-mode-toggle="1" aria-pressed={devMode} onclick={() => ondevmode(!devMode)}>{devMode ? 'Enabled' : 'Disabled'}</button></div>
-    <div class="flat-row"><span>Autonomy Mode</span><div class="seg">{#each MODES as [v, l] (v)}<button type="button" class={['btn', autonomy === v && 'primary']} data-autonomy-mode={v} onclick={() => void setMode(v)}>{l}</button>{/each}</div></div>
+  <section class="gd-sec" data-settings-section="general">
+    <h2 class="sec-h">Mode &amp; Approvals</h2>
+    <div class="flat-list">
+    <div class="flat-row"><span>Developer Mode</span><button type="button" class={['btn', devMode && 'active-ctl']} data-dev-mode-toggle="1" aria-pressed={devMode} onclick={() => ondevmode(!devMode)}>{devMode ? 'Enabled' : 'Disabled'}</button></div>
+    <div class="flat-row"><span>Autonomy Mode</span><div class="seg">{#each MODES as [v, l] (v)}<button type="button" class={['btn', autonomy === v && 'active-ctl']} data-autonomy-mode={v} aria-pressed={autonomy === v} onclick={() => void setMode(v)}>{l}</button>{/each}</div></div>
     {#each policies as p (polId(p))}
       <div class="flat-row" data-policy-row={polId(p)}><span class="trunc">{p.label || `${p.tool} ${p.action}`}</span>{#if p.configurable === false}<span class="pill">Always asks</span>{:else}<div class="pop-wrap"><button type="button" class={['btn', allowed(p) && 'active-ctl']} data-policy-trigger={polId(p)} aria-expanded={openPolicy === polId(p)} onclick={() => { openPolicy = openPolicy === polId(p) ? '' : polId(p); }}>{allowed(p) ? 'Auto-allow' : 'Ask first'}</button>{#if openPolicy === polId(p)}<div class="pop-menu" role="menu" data-policy-menu={polId(p)}><button type="button" role="menuitem" class="ctx-item" data-policy-opt="allow" onclick={() => void setPolicy(p, true)}>Auto-allow</button><button type="button" role="menuitem" class="ctx-item" data-policy-opt="ask" onclick={() => void setPolicy(p, false)}>Ask first</button></div>{/if}</div>{/if}</div>
     {/each}
     {#each catalog as s (s.key)}<div class="flat-row" data-setting-key={s.key}><span class="trunc">{s.title || s.key}</span><button type="button" role="switch" aria-checked={isOn(s)} class={['btn', isOn(s) && 'active-ctl']} onclick={() => void toggleCat(s)}>{isOn(s) ? 'On' : 'Off'}</button></div>{/each}
     <div class="flat-row"><span>Updates</span><div class="seg"><button type="button" class="btn" data-update-check="1" onclick={() => void hiveNative.update.check()}>Check</button><button type="button" class="btn" data-update-install="1" onclick={() => void hiveNative.update.install()}>Install</button><button type="button" class="btn" data-update-restart="1" onclick={() => void hiveNative.update.restartToApply()}>Restart</button></div></div>
     <div class="flat-row"><span>Share &amp; Migrate Setup</span><div class="seg"><button type="button" class="btn" data-setup-export="1" onclick={() => void hiveNative.fs.exportSetup()}>Export Setup</button><button type="button" class="btn" data-setup-import="1" onclick={() => void hiveNative.fs.importSetup()}>Import Setup</button></div></div>
+    </div>
   </section>
 {:else}
   {#if host?.tccMissing?.length}<section class="flat-list" data-tcc-banner="1"><div class="flat-row"><span>Permissions needed: {host.tccMissing.join(', ')}</span><div class="seg"><button type="button" class="btn primary" onclick={() => void hiveNative.host.openPrivacySettings()}>Open Privacy</button><button type="button" class="btn ghost" onclick={() => { host = host ? { ...host, tccMissing: [] } : null; void hiveNative.host.dismissTcc(); }}>Dismiss</button></div></div></section>{/if}
-  <section class="flat-list" data-settings-section="devices">
-    <div class="flat-row"><span class="sec-h">Devices &amp; Vitals</span><button type="button" class="btn" data-vitals-refresh="1" onclick={() => void fetchVitals(true).then((v) => { vitals = v; }).catch(() => {})}>Refresh vitals</button></div>
+  <section class="gd-sec" data-settings-section="devices">
+    <div class="bar-row"><h2 class="sec-h">Devices &amp; Vitals</h2><button type="button" class="btn" data-vitals-refresh="1" onclick={() => void fetchVitals(true).then((v) => { vitals = v; }).catch(() => {})}>Refresh vitals</button></div>
+    <div class="flat-list">
     {#each deviceRows as { d, open, cells, dAlerts, jobs } (d.id)}
       <div class={['flat-row', 'dev-card', focusedDevice?.id === d.id && 'is-hit']} data-device-node={d.id} data-device-id={d.id}>
         <button type="button" class="dev-hd" aria-expanded={open} data-device-toggle={d.id} onclick={() => toggleDev(d.id)}><span class="dev-l"><ChevronIcon size={12} rotated={open} /><span class="trunc row-title">{d.name}</span></span><span class="row-end"><span class="muted">{d.kind}</span>{#if dAlerts.length > 0}<span class="pill alert">{dAlerts.length} alert{dAlerts.length === 1 ? '' : 's'}</span>{/if}<span class={['pill', d.online && 'good']}>{d.online ? 'Connected' : 'Offline'}</span></span></button>
@@ -82,9 +86,11 @@
     {#if showQr && pairLink}<div class="flat-row qr-row" data-pairing-qr="1"><svg class="qr-svg" width="132" height="132" viewBox="0 0 21 21" shape-rendering="crispEdges" role="img" aria-label="Pairing QR code"><rect width="21" height="21" fill="#ffffff" />{#each qrCells(pairLink) as [x, y], i (i)}<rect {x} {y} width="1" height="1" fill="#0e0f12" />{/each}</svg><span class="muted">Scan with Hive on iPhone</span></div>{/if}
     <div class="flat-row"><span>Browser Extensions</span><button type="button" class="btn" onclick={() => void hiveNative.fs.openExternal('https://hive-releases.pages.dev/latest/Hive-Browser.zip')}>Hive-Browser.zip</button></div>
     {#if note}<div class="muted pad">{note}</div>{/if}
+    </div>
   </section>
 {/if}
 <style>
+  .gd-sec{display:flex;flex-direction:column;gap:8px} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
   .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .pop-wrap{position:relative}
   .pop-menu{position:absolute;right:0;top:calc(100% + 4px);z-index:30;min-width:136px;padding:4px;border-radius:var(--r-control);background:var(--surface);border:1px solid var(--strong);display:flex;flex-direction:column;gap:2px}
   .active-ctl{background:var(--accent-bg);border-color:var(--accent);color:var(--link)} .qr-row{justify-content:flex-start;gap:14px} .qr-svg{border-radius:8px;flex:none} .pad{padding:8px 4px} .dev-card{flex-direction:column;align-items:stretch;gap:8px} .dev-hd{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left} .dev-l{display:inline-flex;align-items:center;gap:6px;min-width:0}
