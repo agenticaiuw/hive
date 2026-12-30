@@ -735,7 +735,7 @@ fn say_it_once_bans_meta_stubs_research_dead_ends_and_standing_rule_starvation()
 #[test]
 fn compiled_verifiers_all_have_runtime_handlers_and_purge_bespoke_personal_kinds() {
     let extract = |src: &str, needle: &str| -> Vec<String> { let (mut out, mut p) = (Vec::new(), 0); while let Some(i) = src[p..].find(needle) { let s = p + i + needle.len(); if let Some(e) = src[s..].find('"') { let v = &src[s..s + e]; if !out.iter().any(|x| x == v) { out.push(v.into()); } p = s + e + 1; } else { break; } } out };
-    let (v_src, c_src) = (include_str!("verifiers.rs"), include_str!("compiler.rs"));
+    let (v_src, c_src) = (include_str!("verifiers/repo_rules.rs"), include_str!("compiler.rs"));
     let v_body = &v_src[v_src.find("pub fn compile_verifier_for_rule").unwrap()..v_src.find("pub fn load_rules_json").unwrap()];
     let c_body = &c_src[c_src.find("pub fn compile_verifier_metadata").unwrap()..c_src.find("pub const IMPLEMENTED_VERIFIER_KINDS").unwrap()];
     let (kinds, fns) = ([extract(v_body, "Some((\""), extract(c_body, "Some((\"")].concat(), [extract(v_body, "\"fn\": \""), extract(c_body, "\"fn\": \"")].concat());
