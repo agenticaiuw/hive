@@ -9,6 +9,7 @@ for f in \
     automation/desktop/mac/ApprovalsHUD.swift \
     automation/desktop/mac/FileViewer.swift \
     automation/desktop/mac/InlineDiffView.swift \
+    automation/desktop/mac/RuntimeSync.swift \
     automation/desktop/mac/VoiceChunker.swift \
     automation/desktop/mac/VoiceEngine.swift \
     automation/desktop/mac/Workspace.swift; do
@@ -41,6 +42,14 @@ grep -qF 'func stitchTranscripts(' automation/desktop/mac/VoiceChunker.swift
 grep -qF 'Darwin.read(' automation/desktop/mac/VoiceChunker.swift
 ! grep -qF 'out.read(upToCount:' automation/desktop/mac/VoiceChunker.swift
 grep -qF 'transcribingProgress' automation/desktop/mac/VoiceEngine.swift
+grep -qF 'class WarmKokoroWorker' automation/desktop/mac/RuntimeSync.swift
+grep -qF 'Darwin.poll(' automation/desktop/mac/RuntimeSync.swift
+grep -qF 'Darwin.read(' automation/desktop/mac/RuntimeSync.swift
+! grep -qF '.read(upToCount:' automation/desktop/mac/RuntimeSync.swift
+grep -qF 'func stripSpeechMarkdown(' automation/desktop/mac/RuntimeSync.swift
+grep -qF 'func splitTtsChunks(' automation/desktop/mac/RuntimeSync.swift
+grep -qF 'func buildTaskOutcomeSpeechText(' automation/desktop/mac/RuntimeSync.swift
+grep -qF 'func validatePlayableWav(' automation/desktop/mac/RuntimeSync.swift
 
 if [ "$(uname -s)" != "Darwin" ]; then
     echo "PASS: static media/audio guards (skipped Darwin-only swiftc harness on $(uname -s))"
@@ -291,7 +300,102 @@ struct MediaAudioTests {
         }
         while !doneFlaky && Date() < Date().addingTimeInterval(12.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         precondition(doneFlaky && flaky.seenChunk2 && veRetryOk.phase == .idle && veRetryOk.lastTranscript.contains("Chunk 1 decoded") && veRetryOk.lastTranscript.contains("Chunk 3 decoded"), "Transient chunk failure must auto-retry and recover full transcript: phase=\(veRetryOk.phase) text=\(veRetryOk.lastTranscript)")
-        print("PASS: media_audio.test.sh (first-play audio readiness + silent-mic recovery + >5m/30m streaming chunk-and-stitch + post-failure recovery)")
+        // Read Aloud (TTS): markdown/URL cleaning, fast first-chunk splitting, WAV validation, warm worker timeout/cancel, and fail-safe fallback
+        let ttsRaw = "# **Summary**\n\nShipped the fix — see [Release notes](https://example.com/pr/42) &amp; https://raw.example.org/secret/path?k=1.\n```swift\nlet hiddenCode = 123\n```\n<details><summary>Trace</summary>omit secret</details>\n\u{25b8} Fast start. " + String(repeating: "Another clear spoken sentence follows steadily. ", count: 10)
+        let ttsClean = IdeStore.stripSpeechMarkdown(ttsRaw)
+        precondition(!ttsClean.isEmpty && !ttsClean.contains("https://") && !ttsClean.contains("hiddenCode") && !ttsClean.contains("omit secret") && !ttsClean.contains("**") && !ttsClean.contains("\u{25b8}") && ttsClean.contains("Release notes") && ttsClean.contains("and"), "stripSpeechMarkdown must produce clean spoken prose with no raw URLs/markdown/code/details: \(ttsClean)")
+        let ttsChunks = IdeStore.splitTtsChunks(ttsRaw)
+        precondition(ttsChunks.count >= 3 && ttsChunks[0].count <= 110 && ttsChunks.allSatisfy { !$0.isEmpty && $0.count <= 260 }, "splitTtsChunks must emit a short first chunk (<=110) and bounded follow-ups (<=260): \(ttsChunks.map(\.count))")
+        let htmlFallbackSpeech = IdeStore.buildTaskOutcomeSpeechText(title: "Deploy check", outcome: "```bash\necho ok\n```", outcomeHtml: "<style>.x{color:red}</style><p>All checks passed.</p>")
+        precondition(htmlFallbackSpeech.contains("Deploy check") && htmlFallbackSpeech.contains("All checks passed"), "buildTaskOutcomeSpeechText must fall back to outcomeHtml when markdown outcome strips empty: \(htmlFallbackSpeech)")
+        let needsFallbackSpeech = IdeStore.buildTaskOutcomeSpeechText(title: "Approve build", outcome: "", why: "Tests are green", need: "Confirm release")
+        precondition(needsFallbackSpeech.contains("Tests are green") && needsFallbackSpeech.contains("Confirm release"), "buildTaskOutcomeSpeechText must include why/need when outcome is empty: \(needsFallbackSpeech)")
+        let validWavData = (try? Data(contentsOf: speechWav)) ?? Data()
+        let silentWavData = (try? Data(contentsOf: deadWav)) ?? Data()
+        let vOk = IdeStore.validatePlayableWav(validWavData), vSilent = IdeStore.validatePlayableWav(silentWavData), vEmpty = IdeStore.validatePlayableWav(Data(repeating: 0, count: 44))
+        precondition(vOk.ok && vOk.peak > 1000 && vOk.duration >= 0.9, "validatePlayableWav must accept non-silent PCM16 WAV: \(vOk)")
+        precondition(!vSilent.ok && vSilent.reason == "silent audio", "validatePlayableWav must reject all-zero silent WAV: \(vSilent)")
+        precondition(!vEmpty.ok && vEmpty.reason == "empty audio", "validatePlayableWav must reject empty/header-only WAV: \(vEmpty)")
+        // WarmKokoroWorker: persistent PID reuse without pipe buffering, strict timeout on stall, and immediate cancellation
+        let mockKokoroPy = """
+        import json, os, shutil, sys
+        src = sys.argv[1]
+        print("READY", flush=True)
+        for line in sys.stdin:
+            if not line.strip(): continue
+            r = json.loads(line)
+            shutil.copyfile(src, r["out"])
+            print(json.dumps({"ok": True, "out": r["out"], "pid": os.getpid()}), flush=True)
+        """
+        let fastTtsWorker = WarmKokoroWorker(executable: "/usr/bin/python3", arguments: ["-u", "-c", mockKokoroPy, speechWav.path], idleShutdownSeconds: 0)
+        defer { fastTtsWorker.shutdown() }
+        var wkDone = false, wkOk = 0
+        Task {
+            for i in 0..<3 {
+                let out = NSTemporaryDirectory() + "hive-wk-test-\(i)-\(UUID().uuidString.prefix(6)).wav"
+                if case .wav(let d) = await fastTtsWorker.synthesize("Chunk \(i)", outWav: out, timeoutSeconds: 2.0), IdeStore.validatePlayableWav(d).ok { wkOk += 1 }
+            }
+            wkDone = true
+        }
+        while !wkDone && Date() < Date().addingTimeInterval(4.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(wkDone && wkOk == 3, "WarmKokoroWorker must serve repeated chunks immediately via POSIX poll/read: done=\(wkDone) ok=\(wkOk)")
+        let hangTtsWorker = WarmKokoroWorker(executable: "/usr/bin/python3", arguments: ["-u", "-c", "import sys, time\nprint('READY', flush=True)\nfor _ in sys.stdin:\n    time.sleep(10)\n"], idleShutdownSeconds: 0)
+        defer { hangTtsWorker.shutdown() }
+        var toDone = false, toTimedOut = false, toDt = 0.0
+        Task {
+            let t0 = ProcessInfo.processInfo.systemUptime
+            let r = await hangTtsWorker.synthesize("Stall test", outWav: NSTemporaryDirectory() + "hive-wk-to.wav", timeoutSeconds: 0.4)
+            toDt = ProcessInfo.processInfo.systemUptime - t0
+            if case .timedOut = r { toTimedOut = true }
+            toDone = true
+        }
+        while !toDone && Date() < Date().addingTimeInterval(3.0) { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(toDone && toTimedOut && toDt < 1.5, "WarmKokoroWorker stall must time out quickly without hanging: done=\(toDone) timedOut=\(toTimedOut) dt=\(toDt)s")
+        // IdeStore.playSpokenText: Kokoro timeout -> system fallback; silent WAV -> system fallback; total failure -> clears ttsSpeaking; Stop/Esc -> immediate reset
+        let store = IdeStore.shared
+        defer {
+            store.stopReadAloud()
+            IdeStore.ttsLocalWorkerOverride = nil; IdeStore.ttsLocalSynthOverride = nil; IdeStore.ttsAudioPlayerOverride = nil
+            IdeStore.ttsSystemVoiceOverride = nil; IdeStore.ttsForceLocalInstalledOverride = nil; IdeStore.ttsFirstChunkTimeoutSeconds = 12.0
+        }
+        IdeStore.ttsForceLocalInstalledOverride = true; IdeStore.ttsFirstChunkTimeoutSeconds = 0.4
+        var sysFallbackSpoken: [String] = []
+        IdeStore.ttsLocalWorkerOverride = hangTtsWorker
+        IdeStore.ttsSystemVoiceOverride = { text, _ in sysFallbackSpoken.append(text); return true }
+        store.playSpokenText("**Outcome:** Kokoro stalled here. Fallback must speak cleanly.", label: "Stall case")
+        precondition(store.ttsSpeaking, "playSpokenText must enter ttsSpeaking while active")
+        let waitStallEnd = Date().addingTimeInterval(3.0)
+        while store.ttsSpeaking && Date() < waitStallEnd { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!store.ttsSpeaking && sysFallbackSpoken.count == 1 && sysFallbackSpoken[0].contains("Fallback must speak cleanly") && store.statusNote.contains("timed out"), "Kokoro stall must fall back to system voice and reset ttsSpeaking=false: speaking=\(store.ttsSpeaking) sys=\(sysFallbackSpoken) note=\(store.statusNote)")
+        IdeStore.ttsLocalWorkerOverride = nil
+        sysFallbackSpoken.removeAll()
+        IdeStore.ttsLocalSynthOverride = { _, _, _ in .wav(silentWavData) }
+        store.playSpokenText("Silent wav must never freeze Listen.", label: "Silent case")
+        let waitSilentEnd = Date().addingTimeInterval(2.0)
+        while store.ttsSpeaking && Date() < waitSilentEnd { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!store.ttsSpeaking && sysFallbackSpoken.count == 1 && store.statusNote.contains("silent audio"), "Empty/silent Kokoro WAV must trigger system voice fallback and clear ttsSpeaking: speaking=\(store.ttsSpeaking) note=\(store.statusNote)")
+        IdeStore.ttsLocalSynthOverride = { _, _, _ in .failed("broken venv") }
+        IdeStore.ttsSystemVoiceOverride = { _, _ in false }
+        store.playSpokenText("Even if audio output fails, UI must never stay stuck.", label: "Failure case")
+        let waitFailEnd = Date().addingTimeInterval(2.0)
+        while store.ttsSpeaking && Date() < waitFailEnd { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!store.ttsSpeaking && store.statusNote.contains("Sound output"), "Total TTS failure must clear ttsSpeaking=false and surface recovery notice: speaking=\(store.ttsSpeaking) note=\(store.statusNote)")
+        var playedChunks = 0
+        IdeStore.ttsLocalSynthOverride = { _, _, _ in .wav(validWavData) }
+        IdeStore.ttsAudioPlayerOverride = { data, _ in playedChunks += 1; return IdeStore.validatePlayableWav(data).ok }
+        store.playSpokenText("Short opening sentence. " + String(repeating: "Second chunk plays cleanly in sequence. ", count: 6), label: "Multi-chunk")
+        let waitMultiEnd = Date().addingTimeInterval(2.0)
+        while store.ttsSpeaking && Date() < waitMultiEnd { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!store.ttsSpeaking && playedChunks >= 2, "Pipelined Kokoro happy path must play all chunks and clear ttsSpeaking=false: speaking=\(store.ttsSpeaking) played=\(playedChunks)")
+        var delegateResumed = 0
+        IdeStore.ttsAudioPlayerOverride = { _, _ in try? await Task.sleep(for: .seconds(5)); return true }
+        store.playSpokenText("Long sentence cancelled immediately by Stop or Escape.", label: "Cancel test")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let dummyPlayer = NSObject(); MacTtsPlaybackDelegate.shared.bind(dummyPlayer, session: 99, onFinish: { _ in delegateResumed += 1 })
+        precondition(store.ttsSpeaking && delegateResumed == 0, "Expected active playback before Stop/Esc")
+        store.stopReadAloud()
+        precondition(!store.ttsSpeaking && store.ttsLabel.isEmpty && delegateResumed == 1, "Stop/Esc must immediately clear ttsSpeaking/ttsLabel and resume pending delegate continuations: speaking=\(store.ttsSpeaking) label=\(store.ttsLabel) resumed=\(delegateResumed)")
+        print("PASS: media_audio.test.sh (first-play audio readiness + silent-mic recovery + >5m/30m streaming chunk-and-stitch + post-failure recovery + Read Aloud TTS fail-safe pipeline)")
     }
 }
 SWIFT

@@ -1,21 +1,193 @@
 import AppKit
 import AVFoundation
+import Darwin
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
-final class MacTtsPlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate, NSSoundDelegate {
+final class MacTtsPlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate, NSSoundDelegate {
     static let shared = MacTtsPlaybackDelegate()
-    var activeSession: Int = 0
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in IdeStore.shared.finishTtsPlayback(session: Self.shared.activeSession) }
+    private struct Entry { let session: Int; let onStart: (() -> Void)?; let onFinish: ((Bool) -> Void)? }
+    private var entries: [ObjectIdentifier: Entry] = [:]
+    func bind(_ obj: AnyObject, session: Int, onStart: (() -> Void)? = nil, onFinish: ((Bool) -> Void)? = nil) { entries[ObjectIdentifier(obj)] = Entry(session: session, onStart: onStart, onFinish: onFinish) }
+    func unbind(_ obj: AnyObject) { entries.removeValue(forKey: ObjectIdentifier(obj)) }
+    func clearAll() { let cbs = entries.values.compactMap(\.onFinish); entries.removeAll(); cbs.forEach { $0(false) } }
+    private func started(_ obj: AnyObject) { entries[ObjectIdentifier(obj)]?.onStart?() }
+    private func complete(_ obj: AnyObject, ok: Bool) {
+        guard let e = entries.removeValue(forKey: ObjectIdentifier(obj)) else { return }
+        if let cb = e.onFinish { cb(ok) } else { IdeStore.shared.finishTtsPlayback(session: e.session) }
     }
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in IdeStore.shared.finishTtsPlayback(session: Self.shared.activeSession) }
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) { Task { @MainActor in Self.shared.started(utterance) } }
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { Task { @MainActor in Self.shared.complete(utterance, ok: true) } }
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { Task { @MainActor in Self.shared.complete(utterance, ok: false) } }
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) { Task { @MainActor in Self.shared.complete(player, ok: flag) } }
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) { Task { @MainActor in Self.shared.complete(player, ok: false) } }
+    nonisolated func sound(_ sound: NSSound, didFinishPlaying flag: Bool) { Task { @MainActor in Self.shared.complete(sound, ok: flag) } }
+}
+
+/// Persistent warm Kokoro ONNX worker using POSIX poll/read, strict per-chunk deadlines, and immediate cancellation.
+final class WarmKokoroWorker: @unchecked Sendable {
+    static let shared = WarmKokoroWorker()
+    enum SynthResult: Sendable { case wav(Data), failed(String), timedOut, cancelled, unavailable }
+    private enum ReadLineStatus { case line(String), timedOut, cancelled, eof }
+    private let queue = DispatchQueue(label: "hive.tts.kokoro.warm", qos: .userInitiated), stateLock = NSLock()
+    private let customCommand: (executable: String, arguments: [String])?, idleShutdownSeconds: Double
+    private var proc: Process?, activeProc: Process?, stdinHandle: FileHandle?, stdoutHandle: FileHandle?, errFilePath: String?
+    private var buffer = Data(), ready = false, inFlightSeq: UInt64 = 0, inFlightFinish: ((SynthResult) -> Void)?, idleWork: DispatchWorkItem?
+
+    init(executable: String? = nil, arguments: [String] = [], idleShutdownSeconds: Double = 180.0) {
+        self.customCommand = executable.map { ($0, arguments) }; self.idleShutdownSeconds = idleShutdownSeconds
     }
-    nonisolated func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
-        Task { @MainActor in IdeStore.shared.finishTtsPlayback(session: Self.shared.activeSession) }
+    deinit { WarmParakeetWorker.killProcess(proc); if let p = errFilePath { try? FileManager.default.removeItem(atPath: p) } }
+
+    static let serveScript = """
+    import array, json, os, re, sys, wave, sherpa_onnx
+    d, th = sys.argv[1], (int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else 4)
+    O = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split()
+    T = '  twenty thirty forty fifty sixty seventy eighty ninety'.split(' '); U = {'mo':'month','yr':'year','hr':'hour','wk':'week','day':'day'}
+    def iw(n):
+        if n < 0: return 'minus ' + iw(-n)
+        if n < 20: return O[n]
+        if n < 100: return T[n//10] + ('' if n%10==0 else ' ' + O[n%10])
+        if n < 1000: return O[n//100] + ' hundred' + ('' if n%100==0 else ' ' + iw(n%100))
+        for sc, nm in ((10**9,'billion'),(10**6,'million'),(10**3,'thousand')):
+            if n >= sc: return iw(n//sc) + ' ' + nm + ('' if n%sc==0 else ' ' + iw(n%sc))
+        return ' '.join(O[int(c)] for c in str(n))
+    def ns(m):
+        raw, s = m.group(0), m.group(0).replace(',', '')
+        if '.' in s: a, b = s.split('.', 1); return iw(int(a)) + ' point ' + ' '.join(O[int(c)] for c in b if c.isdigit())
+        v = int(s)
+        if ',' not in raw and len(s) == 4 and 1900 <= v <= 2099 and not (2000 <= v <= 2009):
+            hi, lo = v//100, v%100; return iw(hi) + (' hundred' if lo==0 else (' oh ' if lo<10 else ' ') + iw(lo))
+        return iw(v) if v < 10**12 else ' '.join(O[int(c)] for c in s)
+    def norm(t):
+        for a, b in (('\\u2019',"'"),('\\u2018',"'"),('\\u201c','"'),('\\u201d','"')): t = t.replace(a, b)
+        num = r'([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]+)?)'
+        t = re.sub(r'\\$' + num + r'\\s*/\\s*(mo|yr|hr|wk|day)\\b', lambda m: f"{m.group(1)} dollars a {U[m.group(2).lower()]}", t, flags=re.I)
+        t = re.sub(r'\\$' + num, lambda m: f"{m.group(1)} {'dollar' if m.group(1)=='1' else 'dollars'}", t)
+        t = re.sub(num + r'%', lambda m: f'{m.group(1)} percent', t)
+        t = re.sub(r'\\b([0-9]{1,2}):([0-9]{2})(?:\\s*(am|pm))?\\b', lambda m: ' '.join(x for x in (iw(int(m.group(1))), ('oh ' + iw(int(m.group(2))) if 0<int(m.group(2))<10 else ('' if int(m.group(2))==0 else iw(int(m.group(2))))), m.group(3) or '') if x), t, flags=re.I)
+        t = re.sub(r'\\b[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?\\b|\\b[0-9]+(?:\\.[0-9]+)?\\b', ns, t)
+        for k, v in (('&',' and '),('+',' plus '),('=',' equals '),('\\u2014',', '),('\\u2013',', '),('(',', '),(')',', '),('/',' ')): t = t.replace(k, v)
+        return re.sub(r'\\s+', ' ', t).strip(' ,')
+    kw = dict(model=f'{d}/model.onnx', voices=f'{d}/voices.bin', tokens=f'{d}/tokens.txt', data_dir=f'{d}/espeak-ng-data')
+    if os.path.exists(f'{d}/lexicon-en-us.txt'): kw['lexicon'] = f'{d}/lexicon-en-us.txt'
+    tts = sherpa_onnx.OfflineTts(sherpa_onnx.OfflineTtsConfig(model=sherpa_onnx.OfflineTtsModelConfig(kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(**kw), num_threads=th, provider='cpu'), max_num_sentences=1))
+    print('READY', flush=True)
+    for line in sys.stdin:
+        if not line.strip(): continue
+        try:
+            r = json.loads(line); out_wav = str(r.get('out', '')); text = norm(str(r.get('text', '')).strip())
+            if not text or not out_wav: print(json.dumps({'ok': False, 'error': 'nothing to speak'}), flush=True); continue
+            a = tts.generate(text, sid=int(r.get('sid', 0)), speed=float(r.get('speed', 1.05)))
+            if not a.samples or a.sample_rate <= 0: print(json.dumps({'ok': False, 'error': 'kokoro generated empty audio'}), flush=True); continue
+            if max(abs(min(a.samples)), abs(max(a.samples))) < 1e-4: print(json.dumps({'ok': False, 'error': 'kokoro generated silent audio'}), flush=True); continue
+            pcm = array.array('h', (max(-32767, min(32767, int(s * 32767.0))) for s in a.samples)); tmp = out_wav + '.tmp'
+            with wave.open(tmp, 'wb') as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(a.sample_rate); w.writeframes(pcm.tobytes())
+            os.replace(tmp, out_wav); print(json.dumps({'ok': True, 'out': out_wav, 'pid': os.getpid()}), flush=True)
+        except Exception as e: print(json.dumps({'ok': False, 'error': str(e)}), flush=True)
+    """
+
+    func cancelInFlight() {
+        stateLock.lock(); inFlightSeq &+= 1; let finish = inFlightFinish; inFlightFinish = nil
+        let p = (finish != nil) ? activeProc : nil; if finish != nil { activeProc = nil }; stateLock.unlock()
+        if let p { WarmParakeetWorker.killProcess(p) }; finish?(.cancelled)
+    }
+    func shutdown() {
+        cancelInFlight(); stateLock.lock(); let p = activeProc; activeProc = nil; let iw = idleWork; idleWork = nil; stateLock.unlock()
+        iw?.cancel(); WarmParakeetWorker.killProcess(p); queue.async { [weak self] in self?.resetLocked() }
+    }
+    private func bumpIdleTimer() {
+        guard idleShutdownSeconds > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in self?.stateLock.lock(); let busy = self?.inFlightFinish != nil; self?.stateLock.unlock(); if !busy { self?.shutdown() } }
+        stateLock.lock(); idleWork?.cancel(); idleWork = work; stateLock.unlock(); DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + idleShutdownSeconds, execute: work)
+    }
+
+    func synthesize(_ text: String, outWav: String, sid: Int = 0, speed: Double = 1.05, timeoutSeconds: Double = 12.0) async -> SynthResult {
+        if Task.isCancelled { return .cancelled }
+        let t0 = ProcessInfo.processInfo.systemUptime, first = await synthesizeOnce(text, outWav: outWav, sid: sid, speed: speed, timeoutSeconds: timeoutSeconds)
+        if case .failed = first, !Task.isCancelled, (ProcessInfo.processInfo.systemUptime - t0) < min(2.0, timeoutSeconds * 0.4) {
+            return await synthesizeOnce(text, outWav: outWav, sid: sid, speed: speed, timeoutSeconds: max(2.0, timeoutSeconds - (ProcessInfo.processInfo.systemUptime - t0)))
+        }
+        return first
+    }
+
+    private func synthesizeOnce(_ text: String, outWav: String, sid: Int, speed: Double, timeoutSeconds: Double) async -> SynthResult {
+        if Task.isCancelled { return .cancelled }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                stateLock.lock(); let early = Task.isCancelled; inFlightSeq &+= 1; let seq = inFlightSeq; stateLock.unlock()
+                if early { cont.resume(returning: .cancelled); return }
+                let resumeLock = NSLock(); var resumed = false
+                let finish: (SynthResult) -> Void = { [weak self] val in
+                    resumeLock.lock(); let go = !resumed; resumed = true; resumeLock.unlock()
+                    if let self { self.stateLock.lock(); if self.inFlightSeq == seq { self.inFlightFinish = nil }; self.stateLock.unlock() }
+                    if go { cont.resume(returning: val) }
+                }
+                stateLock.lock(); if Task.isCancelled || inFlightSeq != seq { stateLock.unlock(); finish(.cancelled); return }; inFlightFinish = finish; stateLock.unlock()
+                let deadline = ProcessInfo.processInfo.systemUptime + max(0.3, timeoutSeconds)
+                queue.async { [weak self] in
+                    guard let self else { finish(.failed("worker deallocated")); return }
+                    let alive: () -> Bool = { self.stateLock.lock(); defer { self.stateLock.unlock() }; return self.inFlightSeq == seq && self.inFlightFinish != nil }
+                    if let fail = self.ensureReadyLocked(deadline: deadline, alive: alive) { if case .unavailable = fail {} else { self.resetLocked() }; finish(fail); return }
+                    guard alive(), let input = self.stdinHandle, let payload = safeJSONData(["text": text, "out": outWav, "sid": sid, "speed": speed]) else { self.resetLocked(); finish(alive() ? .failed("invalid tts request") : .cancelled); return }
+                    do { try input.write(contentsOf: payload + Data([0x0A])) } catch { let tail = self.readStderrTailLocked(); self.resetLocked(); finish(alive() ? .failed(tail.isEmpty ? "worker stdin closed" : tail) : .cancelled); return }
+                    switch self.readLineLocked(deadline: deadline, alive: alive) {
+                    case .line(let raw):
+                        guard alive() else { try? FileManager.default.removeItem(atPath: outWav); finish(.cancelled); return }
+                        let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]; self.bumpIdleTimer()
+                        if obj?["ok"] as? Bool == true, let wav = try? Data(contentsOf: URL(fileURLWithPath: outWav)), !wav.isEmpty { try? FileManager.default.removeItem(atPath: outWav); finish(.wav(wav)) }
+                        else { try? FileManager.default.removeItem(atPath: outWav); finish(.failed((obj?["error"] as? String) ?? "synthesis failed")) }
+                    case .timedOut: self.resetLocked(); try? FileManager.default.removeItem(atPath: outWav); finish(.timedOut)
+                    case .cancelled: self.resetLocked(); try? FileManager.default.removeItem(atPath: outWav); finish(.cancelled)
+                    case .eof: let tail = self.readStderrTailLocked(); self.resetLocked(); try? FileManager.default.removeItem(atPath: outWav); finish(alive() ? .failed(tail.isEmpty ? "worker exited unexpectedly" : tail) : .cancelled)
+                    }
+                }
+            }
+        } onCancel: { self.cancelInFlight() }
+    }
+
+    private func readStderrTailLocked() -> String {
+        guard let p = errFilePath, let data = try? Data(contentsOf: URL(fileURLWithPath: p)), !data.isEmpty else { return "" }
+        return IdeStore.summarizeTtsError(String(decoding: data.suffix(2048), as: UTF8.self), exitCode: proc?.isRunning == false ? (proc?.terminationStatus ?? 1) : 1)
+    }
+    private func resetLocked() {
+        try? stdinHandle?.close(); try? stdoutHandle?.close(); WarmParakeetWorker.killProcess(proc); stateLock.lock(); activeProc = nil; stateLock.unlock()
+        if let p = errFilePath { try? FileManager.default.removeItem(atPath: p); errFilePath = nil }; proc = nil; stdinHandle = nil; stdoutHandle = nil; buffer.removeAll(); ready = false
+    }
+    private func readLineLocked(deadline: TimeInterval, alive: () -> Bool) -> ReadLineStatus {
+        guard let fd = stdoutHandle?.fileDescriptor, fd >= 0 else { return .eof }; var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            if let nl = buffer.firstIndex(of: 0x0a) { let lineData = buffer.subdata(in: buffer.startIndex..<nl); buffer.removeSubrange(buffer.startIndex...nl); return .line(String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if !alive() { return .cancelled }; let rem = deadline - ProcessInfo.processInfo.systemUptime; if rem <= 0 { return .timedOut }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0); let rc = Darwin.poll(&pfd, 1, Int32(max(10, min(100, Int(rem * 1000.0)))))
+            if rc == 0 { continue }; if rc < 0 { if errno == EINTR { continue }; return .eof }
+            if (pfd.revents & Int16(POLLIN)) != 0 { var n: ssize_t = 0; repeat { n = Darwin.read(fd, &chunk, chunk.count) } while n < 0 && errno == EINTR; if n > 0 { buffer.append(chunk, count: Int(n)); continue }; return .eof }
+            if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 { return .eof }
+        }
+    }
+    private func ensureReadyLocked(deadline: TimeInterval, alive: () -> Bool) -> SynthResult? {
+        if ready, let p = proc, p.isRunning { return nil }; resetLocked(); let fm = FileManager.default, p = Process()
+        if let custom = customCommand { p.executableURL = URL(fileURLWithPath: custom.executable); p.arguments = custom.arguments }
+        else if IdeStore.localTtsSupportsServe() { p.executableURL = URL(fileURLWithPath: IdeStore.localTtsCmdPath); p.arguments = ["--serve"] }
+        else if fm.isExecutableFile(atPath: IdeStore.localTtsVenvPythonPath), fm.fileExists(atPath: IdeStore.localTtsModelPath), fm.fileExists(atPath: IdeStore.localTtsVoicesPath), fm.fileExists(atPath: IdeStore.localTtsTokensPath) {
+            p.executableURL = URL(fileURLWithPath: IdeStore.localTtsVenvPythonPath); p.arguments = ["-u", "-c", Self.serveScript, IdeStore.localTtsModelDir, "\(min(6, max(2, ProcessInfo.processInfo.activeProcessorCount - 2)))"]
+        } else { return .unavailable }
+        let inPipe = Pipe(), outPipe = Pipe(), errPath = NSTemporaryDirectory() + "hive-mac-tts-worker-\(UUID().uuidString.prefix(8)).err"
+        fm.createFile(atPath: errPath, contents: nil); let errH = FileHandle(forWritingAtPath: errPath)
+        p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errH ?? FileHandle.nullDevice; p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        do { try p.run() } catch { try? errH?.close(); try? fm.removeItem(atPath: errPath); return .failed(error.localizedDescription) }
+        try? errH?.close(); let inH = inPipe.fileHandleForWriting, outH = outPipe.fileHandleForReading
+        if inH.fileDescriptor >= 0 { _ = fcntl(inH.fileDescriptor, F_SETNOSIGPIPE, 1) }
+        proc = p; stdinHandle = inH; stdoutHandle = outH; errFilePath = errPath; buffer.removeAll(); stateLock.lock(); activeProc = p; stateLock.unlock()
+        while true {
+            switch readLineLocked(deadline: deadline, alive: alive) {
+            case .line(let line): if line == "READY" { ready = true; bumpIdleTimer(); return nil }
+            case .timedOut: return .timedOut; case .cancelled: return .cancelled
+            case .eof: let tail = readStderrTailLocked(); return .failed(tail.isEmpty ? "worker failed before ready" : tail)
+            }
+        }
     }
 }
 
@@ -763,170 +935,275 @@ extension IdeStore {
         }
     }
 
-    // MARK: - Read Aloud (Kokoro TTS + System Voice + Immediate Stop) & Message Queue
+    // MARK: - Read Aloud (Warm Chunked Kokoro TTS + Verified Audio/System Voice + Immediate Stop) & Message Queue
     nonisolated static var localTtsCmdPath: String { NSHomeDirectory() + "/.config/hive/tts-cmd" }
-    nonisolated static var localTtsModelPath: String { NSHomeDirectory() + "/.config/hive/addons/kokoro-tts/kokoro-en-v0_19/model.onnx" }
-    nonisolated static var localTtsLexiconPath: String { NSHomeDirectory() + "/.config/hive/addons/kokoro-tts/kokoro-en-v0_19/lexicon-en-us.txt" }
-    nonisolated static func isLocalTtsLexiconReady(at path: String = localTtsLexiconPath) -> Bool {
-        ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0) >= 100_000
-    }
+    nonisolated static var localTtsVenvPythonPath: String { NSHomeDirectory() + "/.config/hive/addons/kokoro-tts/.venv/bin/python3" }
+    nonisolated static var localTtsModelDir: String { NSHomeDirectory() + "/.config/hive/addons/kokoro-tts/kokoro-en-v0_19" }
+    nonisolated static var localTtsModelPath: String { localTtsModelDir + "/model.onnx" }
+    nonisolated static var localTtsVoicesPath: String { localTtsModelDir + "/voices.bin" }
+    nonisolated static var localTtsTokensPath: String { localTtsModelDir + "/tokens.txt" }
+    nonisolated static var localTtsLexiconPath: String { localTtsModelDir + "/lexicon-en-us.txt" }
+    nonisolated static func isLocalTtsLexiconReady(at path: String = localTtsLexiconPath) -> Bool { ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0) >= 100_000 }
     nonisolated static func isLocalTtsInstalled(cmdPath: String = localTtsCmdPath, modelPath: String = localTtsModelPath, lexiconPath: String = localTtsLexiconPath) -> Bool {
-        let fm = FileManager.default
-        return fm.isExecutableFile(atPath: cmdPath) && fm.fileExists(atPath: modelPath) && isLocalTtsLexiconReady(at: lexiconPath)
+        let fm = FileManager.default; return (fm.isExecutableFile(atPath: cmdPath) || fm.isExecutableFile(atPath: localTtsVenvPythonPath)) && fm.fileExists(atPath: modelPath) && isLocalTtsLexiconReady(at: lexiconPath)
     }
     nonisolated static func needsLocalTtsRepair(cmdPath: String = localTtsCmdPath, modelPath: String = localTtsModelPath, lexiconPath: String = localTtsLexiconPath) -> Bool {
-        let fm = FileManager.default
-        return fm.fileExists(atPath: modelPath) && (!fm.isExecutableFile(atPath: cmdPath) || !isLocalTtsLexiconReady(at: lexiconPath))
+        let fm = FileManager.default; return fm.fileExists(atPath: modelPath) && (!(fm.isExecutableFile(atPath: cmdPath) || fm.isExecutableFile(atPath: localTtsVenvPythonPath)) || !isLocalTtsLexiconReady(at: lexiconPath))
     }
+    nonisolated static func localTtsSupportsServe(cmdPath: String = localTtsCmdPath) -> Bool { FileManager.default.isExecutableFile(atPath: cmdPath) && (((try? String(contentsOfFile: cmdPath, encoding: .utf8)) ?? "").contains("--serve")) }
     nonisolated static func summarizeTtsError(_ stderr: String, exitCode: Int32) -> String {
         let lines = stderr.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         var clean = lines.last(where: { !$0.contains("OOV word skipped:") }) ?? lines.last ?? ""
-        if let r = clean.range(of: #":\d+\s+"#, options: .regularExpression), clean[..<r.lowerBound].contains(".h:") || clean[..<r.lowerBound].contains(".cc:") {
-            clean = String(clean[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if clean.isEmpty { return exitCode != 0 ? "exit \(exitCode)" : "empty audio" }
-        return clean.count > 96 ? String(clean.prefix(95)) + "…" : clean
+        if let r = clean.range(of: #":\d+\s+"#, options: .regularExpression), clean[..<r.lowerBound].contains(".h:") || clean[..<r.lowerBound].contains(".cc:") { clean = String(clean[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines) }
+        return clean.isEmpty ? (exitCode != 0 ? "exit \(exitCode)" : "empty audio") : (clean.count > 96 ? String(clean.prefix(95)) + "…" : clean)
     }
 
-    private static let macTtsSynth: AVSpeechSynthesizer = { let s = AVSpeechSynthesizer(); s.delegate = MacTtsPlaybackDelegate.shared; return s }()
-    private static var macTtsSound: NSSound? = nil
+    nonisolated static func stripSpeechMarkdown(_ raw: String) -> String {
+        var s = [
+            (#"<(details|script|style|svg)\b[^>]*>[\s\S]*?</\1>"#, " "), (#"```[\s\S]*?```"#, " "),
+            (#"!\[([^\]]*)\]\([^)]+\)"#, "$1"), (#"\[([^\]]+)\]\([^)]+\)"#, "$1"), (#"(?:https?|file|hive)://[^\s<>)\]"'`]+"#, " "),
+            (#"<[^>]+>"#, " "), (#"(?m)^\s*\|?[-: ]+\|[-:| ]*$"#, " "), (#"(?m)^\s*[-*\u2022\u00b7]+\s+"#, ""), (#"(?m)^\s*#{1,6}\s+"#, ""),
+            (#"[`*_~#>\[\]\u25b8\u25be\u25b6\u25bc\u25ba\u25c4\u2022\u00b7\u25a0\u2713\u2714\u2717\u2715]+"#, " "), (#"\|+"#, ", "),
+        ].reduce(raw) { acc, p in (try? NSRegularExpression(pattern: p.0, options: [.caseInsensitive]))?.stringByReplacingMatches(in: acc, range: NSRange(acc.startIndex..., in: acc), withTemplate: p.1) ?? acc }
+        for (e, r) in [("&amp;", " and "), ("&nbsp;", " "), ("&lt;", " "), ("&gt;", " "), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'")] { s = s.replacingOccurrences(of: e, with: r) }
+        s = [(#"\s+([,.;:!?])"#, "$1"), (#"(?:,\s*){2,}"#, ", "), (#"\s+"#, " ")].reduce(s) { acc, p in (try? NSRegularExpression(pattern: p.0))?.stringByReplacingMatches(in: acc, range: NSRange(acc.startIndex..., in: acc), withTemplate: p.1) ?? acc }
+        return s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
+    }
 
-    private func playTtsAudio(_ data: Data, session: Int) -> Bool {
-        guard data.count > 44, let snd = NSSound(data: data) else { return false }
-        snd.delegate = MacTtsPlaybackDelegate.shared; Self.macTtsSound = snd
-        if !snd.play() { finishTtsPlayback(session: session) }
-        return true
+    nonisolated static func splitTtsChunks(_ raw: String, maxChars: Int = 3600, firstMax: Int = 110, restMax: Int = 260) -> [String] {
+        let clean = String(stripSpeechMarkdown(raw).prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return [] }
+        let parts = clean.replacingOccurrences(of: #"(?<=[.!?])\s+"#, with: "\n", options: .regularExpression).split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        var out: [String] = [], buf = ""
+        let splitLong: (String) -> String = { text in
+            var slice = text
+            while !slice.isEmpty {
+                let lim = out.isEmpty ? firstMax : restMax; if slice.count <= lim { return slice }
+                let head = String(slice.prefix(lim)), cut = head.lastIndex(where: { ",;: ".contains($0) }).flatMap { $0 > head.startIndex ? $0 : nil } ?? head.endIndex
+                let piece = String(head[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines); if !piece.isEmpty { out.append(piece) }
+                slice = String(slice[cut...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return ""
+        }
+        for p in parts {
+            let lim = out.isEmpty ? firstMax : restMax
+            if buf.isEmpty { buf = splitLong(p) } else if buf.count + 1 + p.count <= lim { buf += " " + p } else { out.append(buf); buf = splitLong(p) }
+        }
+        return buf.isEmpty ? out : out + [buf]
+    }
+
+    nonisolated static func buildTaskOutcomeSpeechText(title: String, outcome: String, outcomeHtml: String = "", why: String = "", need: String = "") -> String {
+        let t = stripSpeechMarkdown(title)
+        var body = stripSpeechMarkdown(outcome); if body.isEmpty { body = stripSpeechMarkdown(outcomeHtml) }
+        if body.isEmpty { body = [stripSpeechMarkdown(why), stripSpeechMarkdown(need)].filter { !$0.isEmpty }.joined(separator: ". ") }
+        if body.isEmpty { return t }
+        if t.isEmpty || body.lowercased().hasPrefix(t.lowercased()) { return body }
+        return t + (".!?".contains(t.last ?? " ") ? " " : ". ") + body
+    }
+
+    nonisolated static func validatePlayableWav(_ data: Data) -> (ok: Bool, duration: Double, peak: Int, reason: String) {
+        guard data.count > 44 else { return (false, 0, 0, "empty audio") }
+        guard data.prefix(4) == Data("RIFF".utf8), data.subdata(in: 8..<12) == Data("WAVE".utf8) else { return data.count >= 128 ? (true, 0, 1, "") : (false, 0, 0, "invalid audio") }
+        let info = VoiceEngine.wavHeaderInfo(data); guard info.dataLength >= 2 else { return (false, 0, 0, "empty audio") }
+        let dur = Double(info.dataLength) / Double(max(1, info.sampleRate * 2)); guard dur >= 0.05 else { return (false, dur, 0, "empty audio") }
+        var peak = 0
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.advanced(by: info.dataOffset) else { return }
+            for i in 0..<(info.dataLength / 2) {
+                let s = Int(Int16(littleEndian: ptr.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)))
+                let a = s == Int(Int16.min) ? 32768 : abs(s); if a > peak { peak = a }
+            }
+        }
+        return peak >= 16 ? (true, dur, peak, "") : (false, dur, peak, "silent audio")
+    }
+
+    static var ttsLocalWorkerOverride: WarmKokoroWorker? = nil
+    static var ttsLocalSynthOverride: (@Sendable (String, Int, Double) async -> WarmKokoroWorker.SynthResult)? = nil
+    static var ttsAudioPlayerOverride: (@MainActor (Data, Int) async -> Bool)? = nil
+    static var ttsSystemVoiceOverride: (@MainActor (String, Int) async -> Bool)? = nil
+    static var ttsFirstChunkTimeoutSeconds: Double = 12.0, ttsNextChunkTimeoutSeconds: Double = 18.0, ttsForceLocalInstalledOverride: Bool? = nil
+    private static let macTtsSynth: AVSpeechSynthesizer = { let s = AVSpeechSynthesizer(); s.delegate = MacTtsPlaybackDelegate.shared; return s }()
+    private static var macTtsSound: NSSound? = nil, macTtsPlayer: AVAudioPlayer? = nil
+
+    private func awaitPlaybackWithWatchdog(_ obj: AnyObject, session: Int, expectedDuration: Double, isPlayingNow: @escaping @MainActor () -> Bool, hasProgressed: @escaping @MainActor () -> Bool, stopObj: @escaping @MainActor () -> Void, play: () -> Bool) async -> Bool {
+        let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            var done = false, sc: DispatchWorkItem?, ec: DispatchWorkItem?
+            let finish: (Bool) -> Void = { res in guard !done else { return }; done = true; sc?.cancel(); ec?.cancel(); MacTtsPlaybackDelegate.shared.unbind(obj); cont.resume(returning: res) }
+            MacTtsPlaybackDelegate.shared.bind(obj, session: session, onFinish: { finish($0) })
+            guard play() else { finish(false); return }
+            sc = DispatchWorkItem { [weak self] in Task { @MainActor in guard !done else { return }; if self?.ttsSessionSeq != session || (!isPlayingNow() && !hasProgressed()) { stopObj(); finish(false) } } }
+            ec = DispatchWorkItem { [weak self] in Task { @MainActor in guard !done else { return }; let prog = hasProgressed(); stopObj(); finish(prog && self?.ttsSessionSeq == session) } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: sc!); DispatchQueue.main.asyncAfter(deadline: .now() + max(4.0, expectedDuration + 4.5), execute: ec!)
+        }
+        return ok && session == ttsSessionSeq
+    }
+
+    private func runBoundedSubprocess(_ executable: String, arguments: [String], session: Int, timeoutSeconds: Double) async -> (ok: Bool, exitCode: Int32, stderr: String, timedOut: Bool) {
+        let errPath = NSTemporaryDirectory() + "hive-mac-tts-proc-\(UUID().uuidString.prefix(8)).err"
+        return await Task.detached(priority: .userInitiated) { () -> (Bool, Int32, String, Bool) in
+            let fm = FileManager.default; fm.createFile(atPath: errPath, contents: nil); let errH = FileHandle(forWritingAtPath: errPath); defer { try? errH?.close(); try? fm.removeItem(atPath: errPath) }
+            let p = Process(); p.executableURL = URL(fileURLWithPath: executable); p.arguments = arguments; p.standardOutput = FileHandle.nullDevice; p.standardError = errH ?? FileHandle.nullDevice
+            guard await MainActor.run(body: { guard !Task.isCancelled, IdeStore.shared.ttsSessionSeq == session else { return false }; IdeStore.shared.ttsLocalProc = p; return true }) else { return (false, -2, "cancelled", false) }
+            defer { Task { @MainActor in if IdeStore.shared.ttsLocalProc === p { IdeStore.shared.ttsLocalProc = nil } } }
+            do { try p.run() } catch { return (false, -1, error.localizedDescription, false) }
+            try? errH?.close(); let deadline = ProcessInfo.processInfo.systemUptime + max(0.3, timeoutSeconds); var timedOut = false
+            while p.isRunning {
+                if await MainActor.run(body: { Task.isCancelled || IdeStore.shared.ttsSessionSeq != session }) { WarmParakeetWorker.killProcess(p); return (false, -2, "cancelled", false) }
+                if ProcessInfo.processInfo.systemUptime >= deadline { timedOut = true; WarmParakeetWorker.killProcess(p); break }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if !timedOut { p.waitUntilExit() }
+            return (!timedOut && p.terminationStatus == 0, timedOut ? -3 : p.terminationStatus, (try? String(contentsOfFile: errPath, encoding: .utf8)) ?? "", timedOut)
+        }.value
+    }
+
+    private func playTtsAudioAndWait(_ data: Data, session: Int) async -> Bool {
+        guard session == ttsSessionSeq, !Task.isCancelled else { return false }
+        let check = Self.validatePlayableWav(data); guard check.ok else { NSLog("[Hive TTS] Rejected audio (%@, bytes=%d, peak=%d)", check.reason, data.count, check.peak); return false }
+        if let customPlay = Self.ttsAudioPlayerOverride { return await customPlay(data, session) && session == ttsSessionSeq }
+        if let p = try? AVAudioPlayer(data: data), p.prepareToPlay() {
+            p.delegate = MacTtsPlaybackDelegate.shared; Self.macTtsPlayer = p
+            let ok = await awaitPlaybackWithWatchdog(p, session: session, expectedDuration: max(check.duration, p.duration), isPlayingNow: { p.isPlaying }, hasProgressed: { p.currentTime > 0.02 }, stopObj: { p.delegate = nil; p.stop() }) { p.play() }
+            if Self.macTtsPlayer === p { Self.macTtsPlayer = nil }; if ok || session != ttsSessionSeq { return ok }
+        }
+        if session == ttsSessionSeq, let snd = NSSound(data: data) {
+            snd.delegate = MacTtsPlaybackDelegate.shared; Self.macTtsSound = snd
+            let ok = await awaitPlaybackWithWatchdog(snd, session: session, expectedDuration: max(check.duration, snd.duration), isPlayingNow: { snd.isPlaying }, hasProgressed: { snd.currentTime > 0.02 }, stopObj: { snd.delegate = nil; snd.stop() }) { snd.play() }
+            if Self.macTtsSound === snd { Self.macTtsSound = nil }; if ok || session != ttsSessionSeq { return ok }
+        }
+        guard session == ttsSessionSeq else { return false }
+        let wavPath = NSTemporaryDirectory() + "hive-mac-afplay-\(session)-\(UUID().uuidString.prefix(8)).wav"
+        guard (try? data.write(to: URL(fileURLWithPath: wavPath), options: .atomic)) != nil else { return false }; defer { try? FileManager.default.removeItem(atPath: wavPath) }
+        return await runBoundedSubprocess("/usr/bin/afplay", arguments: [wavPath], session: session, timeoutSeconds: max(6.0, check.duration + 6.0)).ok && session == ttsSessionSeq
+    }
+
+    private func speakWithSystemVoice(_ text: String, session: Int) async -> Bool {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines); guard !clean.isEmpty, session == ttsSessionSeq, !Task.isCancelled else { return false }
+        if let customSys = Self.ttsSystemVoiceOverride { return await customSys(clean, session) && session == ttsSessionSeq }
+        Self.macTtsSynth.delegate = MacTtsPlaybackDelegate.shared; let utt = AVSpeechUtterance(string: clean); utt.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
+        if let voice = AVSpeechSynthesisVoice(language: "en-US") { utt.voice = voice }
+        let avOk = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            var done = false, started = false, sw: DispatchWorkItem?, ew: DispatchWorkItem?
+            let finish: (Bool) -> Void = { ok in guard !done else { return }; done = true; sw?.cancel(); ew?.cancel(); MacTtsPlaybackDelegate.shared.unbind(utt); cont.resume(returning: ok) }
+            MacTtsPlaybackDelegate.shared.bind(utt, session: session, onStart: { started = true; sw?.cancel() }) { finish($0) }; Self.macTtsSynth.speak(utt)
+            sw = DispatchWorkItem { [weak self] in Task { @MainActor in guard !done, !started else { return }; if self?.ttsSessionSeq != session || !Self.macTtsSynth.isSpeaking { Self.macTtsSynth.stopSpeaking(at: .immediate); finish(false) } } }
+            ew = DispatchWorkItem { Task { @MainActor in guard !done else { return }; Self.macTtsSynth.stopSpeaking(at: .immediate); finish(started) } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: sw!); DispatchQueue.main.asyncAfter(deadline: .now() + max(15.0, Double(clean.count) / 5.0 + 18.0), execute: ew!)
+        }
+        if avOk || session != ttsSessionSeq || Task.isCancelled { return avOk }
+        let txtPath = NSTemporaryDirectory() + "hive-mac-say-\(session)-\(UUID().uuidString.prefix(8)).txt"
+        guard (try? clean.write(toFile: txtPath, atomically: true, encoding: .utf8)) != nil else { return false }; defer { try? FileManager.default.removeItem(atPath: txtPath) }
+        return await runBoundedSubprocess("/usr/bin/say", arguments: ["-r", "195", "-f", txtPath], session: session, timeoutSeconds: max(15.0, Double(clean.count) / 5.0 + 18.0)).ok && session == ttsSessionSeq
+    }
+
+    private func synthLocalChunk(_ text: String, idx: Int, session: Int, timeoutSeconds: Double) async -> WarmKokoroWorker.SynthResult {
+        if let customSynth = Self.ttsLocalSynthOverride { return await customSynth(text, idx, timeoutSeconds) }
+        let wavPath = NSTemporaryDirectory() + "hive-mac-tts-\(session)-\(idx)-\(UUID().uuidString.prefix(6)).wav"
+        let res = await (Self.ttsLocalWorkerOverride ?? WarmKokoroWorker.shared).synthesize(text, outWav: wavPath, sid: 0, speed: 1.05, timeoutSeconds: timeoutSeconds)
+        if case .unavailable = res, FileManager.default.isExecutableFile(atPath: Self.localTtsCmdPath) {
+            let txtPath = NSTemporaryDirectory() + "hive-mac-tts-\(session)-\(idx)-\(UUID().uuidString.prefix(6)).txt"; try? text.write(toFile: txtPath, atomically: true, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(atPath: txtPath); try? FileManager.default.removeItem(atPath: wavPath) }
+            let one = await runBoundedSubprocess(Self.localTtsCmdPath, arguments: [txtPath, wavPath, "0", "1.05"], session: session, timeoutSeconds: timeoutSeconds)
+            if one.timedOut { return .timedOut }; if one.exitCode == -2 { return .cancelled }
+            return one.ok ? ((try? Data(contentsOf: URL(fileURLWithPath: wavPath))).map { .wav($0) } ?? .failed("empty audio")) : .failed(Self.summarizeTtsError(one.stderr, exitCode: one.exitCode))
+        }
+        return res
+    }
+
+    private func playVmChunks(_ chunks: [String], start: Int, session: Int) async -> Int {
+        var idx = start
+        while idx < chunks.count {
+            guard !Task.isCancelled && ttsSessionSeq == session, let data = await apiData("POST", "/api/tts/speak", body: ["text": chunks[idx]], timeout: 15), !Task.isCancelled && ttsSessionSeq == session, await playTtsAudioAndWait(data, session: session) else { break }
+            idx += 1
+        }
+        return idx
     }
 
     func refreshTtsStatus() {
         var next = ttsStatus; next.localInstalled = Self.isLocalTtsInstalled(); ttsStatus = next
         Task { [weak self] in
             guard let self, let r = await self.api("GET", "/api/tts/status", timeout: 8, idempotent: true) as? [String: Any] else { return }
-            var st = self.ttsStatus
-            st.localInstalled = Self.isLocalTtsInstalled(); st.vmInstalled = r["vm_installed"] as? Bool ?? false
-            st.sizeMb = (r["size_mb"] as? NSNumber)?.intValue ?? 310; st.model = r["model"] as? String ?? st.model
-            if let set = r["settings"] as? [String: Any], let runOn = set["run_on"] as? String, !runOn.isEmpty { st.runOn = runOn }
-            self.ttsStatus = st
+            var st = self.ttsStatus; st.localInstalled = Self.isLocalTtsInstalled(); st.vmInstalled = r["vm_installed"] as? Bool ?? false; st.sizeMb = (r["size_mb"] as? NSNumber)?.intValue ?? 310; st.model = r["model"] as? String ?? st.model
+            if let set = r["settings"] as? [String: Any], let runOn = set["run_on"] as? String, !runOn.isEmpty { st.runOn = runOn }; self.ttsStatus = st
         }
     }
-
-    func setTtsRunOn(_ runOn: String) {
-        var st = ttsStatus; st.runOn = runOn; ttsStatus = st
-        Task { [weak self] in _ = await self?.api("POST", "/api/tts/settings", body: ["run_on": runOn], timeout: 10); self?.refreshTtsStatus() }
-    }
-
+    func setTtsRunOn(_ runOn: String) { var st = ttsStatus; st.runOn = runOn; ttsStatus = st; Task { [weak self] in _ = await self?.api("POST", "/api/tts/settings", body: ["run_on": runOn], timeout: 10); self?.refreshTtsStatus() } }
     func installLocalTts(thenSpeak: (text: String, label: String)? = nil) {
         guard !ttsInstallingLocal else { return }
-        let repairing = Self.needsLocalTtsRepair()
-        ttsInstallingLocal = true
-        flash(repairing ? "Updating Kokoro TTS lexicon (~6 MB)…" : "Downloading Kokoro TTS (~310 MB, one-time)…")
-        let bin = Self.hiveBin
+        let repairing = Self.needsLocalTtsRepair(); ttsInstallingLocal = true; flash(repairing ? "Updating Kokoro TTS lexicon (~6 MB)…" : "Downloading Kokoro TTS (~310 MB, one-time)…"); let bin = Self.hiveBin
         Task.detached(priority: .userInitiated) { [weak self] in
-            let res = Self.runSync(bin, ["addon", "install", "kokoro-tts"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: true)
+            let res = Self.runSync(bin, ["addon", "install", "kokoro-tts"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: true); WarmKokoroWorker.shared.shutdown()
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.ttsInstallingLocal = false; self.refreshTtsStatus()
-                if res.0 && Self.isLocalTtsInstalled() {
-                    self.flash("Kokoro TTS voice is ready.")
-                    if let pending = thenSpeak { self.playSpokenText(pending.text, label: pending.label) }
-                } else if repairing, let pending = thenSpeak {
-                    self.flash("Kokoro TTS failed (\(Self.summarizeTtsError(res.1, exitCode: 1))) — using system voice")
-                    self.playSpokenText(pending.text, label: pending.label, forceSystemVoice: true)
-                } else {
-                    let msg = res.1.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.flash(msg.isEmpty ? "Kokoro TTS install failed." : String(msg.prefix(160)))
-                }
+                guard let self else { return }; self.ttsInstallingLocal = false; self.refreshTtsStatus()
+                if res.0 && Self.isLocalTtsInstalled() { self.flash("Kokoro TTS voice is ready."); if let p = thenSpeak { self.playSpokenText(p.text, label: p.label) } }
+                else if repairing, let p = thenSpeak { self.flash("Kokoro TTS failed (\(Self.summarizeTtsError(res.1, exitCode: 1))) — using system voice"); self.playSpokenText(p.text, label: p.label, forceSystemVoice: true) }
+                else { let msg = res.1.trimmingCharacters(in: .whitespacesAndNewlines); self.flash(msg.isEmpty ? "Kokoro TTS install failed." : String(msg.prefix(160))) }
             }
         }
     }
-
-    func finishTtsPlayback(session: Int) {
-        guard session == ttsSessionSeq else { return }
-        Self.macTtsSound = nil; ttsSpeaking = false; ttsLabel = ""
-    }
-
+    func finishTtsPlayback(session: Int) { guard session == ttsSessionSeq else { return }; Self.macTtsPlayer = nil; Self.macTtsSound = nil; ttsSpeaking = false; ttsLabel = "" }
     func stopReadAloud() {
-        ttsSessionSeq &+= 1; ttsWorkTask?.cancel(); ttsWorkTask = nil
-        if let p = ttsLocalProc, p.isRunning { p.terminate() }; ttsLocalProc = nil
-        Self.macTtsSound?.delegate = nil; Self.macTtsSound?.stop(); Self.macTtsSound = nil
-        if Self.macTtsSynth.isSpeaking || Self.macTtsSynth.isPaused { Self.macTtsSynth.stopSpeaking(at: .immediate) }
+        ttsSessionSeq &+= 1; ttsWorkTask?.cancel(); ttsWorkTask = nil; (Self.ttsLocalWorkerOverride ?? WarmKokoroWorker.shared).cancelInFlight()
+        if let p = ttsLocalProc { WarmParakeetWorker.killProcess(p) }; ttsLocalProc = nil
+        Self.macTtsPlayer?.delegate = nil; Self.macTtsPlayer?.stop(); Self.macTtsPlayer = nil; Self.macTtsSound?.delegate = nil; Self.macTtsSound?.stop(); Self.macTtsSound = nil
+        MacTtsPlaybackDelegate.shared.clearAll(); if Self.macTtsSynth.isSpeaking || Self.macTtsSynth.isPaused { Self.macTtsSynth.stopSpeaking(at: .immediate) }
         ttsSpeaking = false; ttsLabel = ""
     }
-
-    func downloadTtsAndSpeak() {
-        guard let req = pendingTtsDownload else { return }
-        pendingTtsDownload = nil; installLocalTts(thenSpeak: (req.text, req.label))
-    }
-
-    func useSystemVoiceAndSpeak() {
-        guard let req = pendingTtsDownload else { return }
-        pendingTtsDownload = nil; ttsAllowSystemVoiceSession = true
-        playSpokenText(req.text, label: req.label, forceSystemVoice: true)
-    }
+    func downloadTtsAndSpeak() { guard let req = pendingTtsDownload else { return }; pendingTtsDownload = nil; installLocalTts(thenSpeak: (req.text, req.label)) }
+    func useSystemVoiceAndSpeak() { guard let req = pendingTtsDownload else { return }; pendingTtsDownload = nil; ttsAllowSystemVoiceSession = true; playSpokenText(req.text, label: req.label, forceSystemVoice: true) }
 
     func playSpokenText(_ text: String, label: String = "Read Aloud", forceSystemVoice: Bool = false) {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        let localOk = Self.isLocalTtsInstalled()
+        var chunks = Self.splitTtsChunks(text); if chunks.isEmpty { chunks = Self.splitTtsChunks(label) }; guard !chunks.isEmpty else { return }
+        let clean = chunks.joined(separator: " "), localOk = Self.ttsForceLocalInstalledOverride ?? Self.isLocalTtsInstalled()
         if ttsStatus.localInstalled != localOk { var st = ttsStatus; st.localInstalled = localOk; ttsStatus = st }
-        if !forceSystemVoice && !localOk && Self.needsLocalTtsRepair() && ttsStatus.runOn != "vm" {
-            if ttsInstallingLocal { flash("Updating Kokoro TTS lexicon…"); return }
-            installLocalTts(thenSpeak: (clean, label)); return
-        }
-        if !forceSystemVoice && !localOk && !ttsStatus.vmInstalled && !ttsAllowSystemVoiceSession {
-            pendingTtsDownload = PendingTtsDownload(text: clean, label: label, sizeMb: ttsStatus.sizeMb); return
-        }
-        stopReadAloud()
-        let mySeq = ttsSessionSeq
-        MacTtsPlaybackDelegate.shared.activeSession = mySeq; ttsSpeaking = true; ttsLabel = label
-        let preferLocal = localOk && ttsStatus.runOn != "vm", preferVm = ttsStatus.vmInstalled
+        let forceSys = forceSystemVoice || ttsStatus.runOn == "browser"
+        if !forceSys && !localOk && Self.ttsForceLocalInstalledOverride == nil && Self.needsLocalTtsRepair() && ttsStatus.runOn != "vm" { if ttsInstallingLocal { flash("Updating Kokoro TTS lexicon…"); return }; installLocalTts(thenSpeak: (clean, label)); return }
+        if !forceSys && !localOk && !ttsStatus.vmInstalled && !ttsAllowSystemVoiceSession { pendingTtsDownload = PendingTtsDownload(text: clean, label: label, sizeMb: ttsStatus.sizeMb); return }
+        stopReadAloud(); let mySeq = ttsSessionSeq; ttsSpeaking = true; ttsLabel = label
+        let preferVmFirst = ttsStatus.runOn == "vm" && ttsStatus.vmInstalled, preferLocal = localOk && !preferVmFirst, preferVm = ttsStatus.vmInstalled
         ttsWorkTask = Task { [weak self] in
-            guard let self else { return }
-            var localFailureReason: String? = nil
-            if !forceSystemVoice && preferLocal {
-                let wavPath = NSTemporaryDirectory() + "hive-mac-tts-\(mySeq).wav", txtPath = NSTemporaryDirectory() + "hive-mac-tts-\(mySeq).txt"
-                try? String(clean.prefix(3200)).write(toFile: txtPath, atomically: true, encoding: .utf8)
-                let res = await Task.detached(priority: .userInitiated) { () -> (ok: Bool, exitCode: Int32, stderr: String) in
-                    let p = Process(), errPipe = Pipe()
-                    p.executableURL = URL(fileURLWithPath: Self.localTtsCmdPath); p.arguments = [txtPath, wavPath, "0", "1.05"]
-                    p.standardOutput = FileHandle.nullDevice; p.standardError = errPipe
-                    await MainActor.run { IdeStore.shared.ttsLocalProc = p }
-                    defer { try? FileManager.default.removeItem(atPath: txtPath) }
-                    do { try p.run() } catch {
-                        await MainActor.run { if IdeStore.shared.ttsLocalProc === p { IdeStore.shared.ttsLocalProc = nil } }
-                        return (false, -1, error.localizedDescription)
+            guard let self else { return }; defer { if self.ttsSessionSeq == mySeq { self.finishTtsPlayback(session: mySeq) } }
+            var localFailureReason: String? = nil, remainingIdx = 0
+            if !forceSys && preferVmFirst {
+                remainingIdx = await self.playVmChunks(chunks, start: 0, session: mySeq)
+                if remainingIdx >= chunks.count { return }; if remainingIdx > 0 { localFailureReason = "server voice interrupted" }
+            }
+            if !forceSys && (preferLocal || (preferVmFirst && localOk && remainingIdx == 0)) {
+                var nextTask: Task<WarmKokoroWorker.SynthResult, Never>? = nil; defer { nextTask?.cancel() }
+                let startIdx = remainingIdx, firstT = Self.ttsFirstChunkTimeoutSeconds, nextT = Self.ttsNextChunkTimeoutSeconds
+                nextTask = Task { [weak self] in guard let self else { return .cancelled }; return await self.synthLocalChunk(chunks[startIdx], idx: startIdx, session: mySeq, timeoutSeconds: firstT) }
+                for idx in startIdx..<chunks.count {
+                    guard let pending = nextTask else { break }; let res = await pending.value; nextTask = nil
+                    guard !Task.isCancelled && self.ttsSessionSeq == mySeq else { return }
+                    let wavData: Data?
+                    switch res {
+                    case .wav(let d): let v = Self.validatePlayableWav(d); if v.ok { wavData = d } else { wavData = nil; localFailureReason = v.reason; NSLog("[Hive TTS] Kokoro chunk %d invalid (%@)", idx, v.reason) }
+                    case .timedOut: wavData = nil; localFailureReason = "timed out"; NSLog("[Hive TTS] Kokoro chunk %d timed out", idx)
+                    case .cancelled: return
+                    case .failed(let msg): wavData = nil; localFailureReason = msg; NSLog("[Hive TTS] Kokoro chunk %d failed: %@", idx, msg)
+                    case .unavailable: wavData = nil; localFailureReason = "local voice unavailable"
                     }
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    p.waitUntilExit()
-                    await MainActor.run { if IdeStore.shared.ttsLocalProc === p { IdeStore.shared.ttsLocalProc = nil } }
-                    return (p.terminationStatus == 0 && FileManager.default.fileExists(atPath: wavPath), p.terminationStatus, String(decoding: errData, as: UTF8.self))
-                }.value
-                guard !Task.isCancelled && self.ttsSessionSeq == mySeq else { try? FileManager.default.removeItem(atPath: wavPath); return }
-                let wavData = res.ok ? (try? Data(contentsOf: URL(fileURLWithPath: wavPath))) : nil
-                try? FileManager.default.removeItem(atPath: wavPath)
-                if let wavData, self.playTtsAudio(wavData, session: mySeq) { return }
-                let reason = Self.summarizeTtsError(res.stderr, exitCode: res.exitCode)
-                NSLog("[Hive TTS] Kokoro local failed (exit %d): %@", res.exitCode, res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
-                localFailureReason = reason
+                    guard let wavData else { remainingIdx = idx; break }
+                    if idx + 1 < chunks.count { let nt = chunks[idx + 1], ni = idx + 1; nextTask = Task { [weak self] in guard let self else { return .cancelled }; return await self.synthLocalChunk(nt, idx: ni, session: mySeq, timeoutSeconds: nextT) } }
+                    guard await self.playTtsAudioAndWait(wavData, session: mySeq) else { guard !Task.isCancelled && self.ttsSessionSeq == mySeq else { return }; localFailureReason = "audio output failed"; remainingIdx = idx; break }
+                    guard !Task.isCancelled && self.ttsSessionSeq == mySeq else { return }; remainingIdx = idx + 1
+                }
+                if remainingIdx >= chunks.count { return }
             }
-            if !forceSystemVoice && preferVm, let data = await self.apiData("POST", "/api/tts/speak", body: ["text": clean]),
-               !Task.isCancelled && self.ttsSessionSeq == mySeq, self.playTtsAudio(data, session: mySeq) {
-                if let reason = localFailureReason { self.flash("Kokoro TTS failed (\(reason)) — using server voice") }
-                return
+            if !forceSys && preferVm && !preferVmFirst && remainingIdx == 0 {
+                remainingIdx = await self.playVmChunks(chunks, start: 0, session: mySeq)
+                if remainingIdx >= chunks.count { if let r = localFailureReason { self.flash("Kokoro TTS failed (\(r)) — used server voice") }; return }
             }
-            guard !Task.isCancelled && self.ttsSessionSeq == mySeq else { return }
-            if let reason = localFailureReason { self.flash("Kokoro TTS failed (\(reason)) — using system voice") }
-            Self.macTtsSynth.delegate = MacTtsPlaybackDelegate.shared
-            let utt = AVSpeechUtterance(string: String(clean.prefix(3200)))
-            utt.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
-            Self.macTtsSynth.speak(utt)
+            guard !Task.isCancelled && self.ttsSessionSeq == mySeq, remainingIdx < chunks.count else { return }
+            if let r = localFailureReason { self.flash("Kokoro TTS failed (\(r)) — using system voice") }
+            if !(await self.speakWithSystemVoice(chunks[remainingIdx...].joined(separator: " "), session: mySeq)), !Task.isCancelled && self.ttsSessionSeq == mySeq { self.flash("Couldn’t play Read Aloud audio — check Mac Sound output") }
         }
     }
 
     func speakTaskOutcome(_ item: TaskItem) {
         if ttsSpeaking { stopReadAloud(); return }
-        let body = (taskOutcomes[item.id]?.outcome.isEmpty == false ? taskOutcomes[item.id]!.outcome : item.outcome)
-        playSpokenText(body.isEmpty ? item.title : "\(item.title). \(body)", label: item.title)
+        let detail = taskOutcomes[item.id], body = (detail?.outcome.isEmpty == false ? detail!.outcome : item.outcome)
+        playSpokenText(Self.buildTaskOutcomeSpeechText(title: item.title, outcome: body, outcomeHtml: detail?.outcomeHtml ?? "", why: detail?.why ?? "", need: detail?.need.isEmpty == false ? detail!.need : item.need), label: item.title)
     }
 
     func ensureDaemonOnWake() async {
