@@ -57,7 +57,8 @@
   const elapsed = $derived(formatWallClockElapsed({ status: effStatus, started_at: outcome?.started_at ?? task.started_at, completed_at: outcome?.completed_at ?? task.completed_at, at: outcome?.at ?? task.at, updated: outcome?.updated ?? task.updated }, now));
   const stPill = $derived.by(() => effStatus === 'working' ? { label: 'Working', cls: 'accent' } : effStatus === 'needs' ? { label: (outcome?.needs_is_error ?? task.needs_is_error) ? 'Error' : 'Waiting on you', cls: 'alert' } : effStatus === 'idle' ? { label: 'Parked', cls: '' } : null);
 
-  $effect(() => { if (task.id !== lastTid) { lastTid = task.id; showInf = showFiles = showEarlier = showQuote = showControls = showPrereqs = markedDone = markedUnread = hasNewUpdate = false; pinnedRev = null; baseSig = ''; selPill = null; appliedCtrl = {}; if (speaking) { void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); speaking = false; } } });
+  const emitTts = (on: boolean): void => { window.__hiveNativeEvent?.('tts:state', { speaking: on, label: task.title, localInstalled: false, installing: false }); };
+  $effect(() => { if (task.id !== lastTid) { lastTid = task.id; showInf = showFiles = showEarlier = showQuote = showControls = showPrereqs = markedDone = markedUnread = hasNewUpdate = false; pinnedRev = null; baseSig = ''; selPill = null; appliedCtrl = {}; if (speaking) { void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); speaking = false; emitTts(false); } } });
   $effect(() => { if (!outcome) return; const sig = `${latestRev?.rev ?? 0}:${outcome.updated ?? 0}:${(outcome.outcome ?? '').length}`; if (!baseSig) baseSig = sig; else if (sig !== baseSig) hasNewUpdate = true; });
   $effect(() => { const off = hiveNative.on('tts:state', (ev) => { speaking = Boolean(ev.speaking); }), onSel = () => { selPill = inspectSelection(); }; document.addEventListener('selectionchange', onSel); return () => { off(); document.removeEventListener('selectionchange', onSel); }; });
 
@@ -91,11 +92,15 @@
     selPill = null; return true;
   }
   function toggleListen(): void {
-    if (speaking) { speaking = false; void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); return; }
-    const plain = (shownOutcome || task.title || '').replace(/```[\s\S]*?```/g, ' ').replace(/<[^>]+>/g, ' ').replace(/[#*_`>\[\]()]/g, ' ').replace(/\s+/g, ' ').trim(); if (!plain) return;
+    if (speaking) { speaking = false; void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); emitTts(false); return; }
+    const plain = (shownOutcome || task.title || '').replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, ' ').replace(/```[\s\S]*?```/g, ' ').replace(/\[([^\]]+)\]\((?:https?|hive|file):\/\/[^)\s]+\)/gi, '$1').replace(/(?:https?|hive|file):\/\/[^\s<>)\]]+/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/[#*_`>\[\]()]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!plain) return;
     speaking = true;
-    if (!hiveNative.capabilities.localTts && typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined') { try { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(plain); u.onend = () => { speaking = false; }; u.onerror = () => { speaking = false; }; window.speechSynthesis.speak(u); return; } catch {} }
-    void hiveNative.tts.speak(plain, cleanLabel(outcome?.title || task.title));
+    if (!hiveNative.capabilities.localTts && typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined') {
+      try { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(plain); u.onend = () => { speaking = false; emitTts(false); }; u.onerror = () => { speaking = false; emitTts(false); }; emitTts(true); window.speechSynthesis.speak(u); return; }
+      catch { speaking = false; emitTts(false); }
+    }
+    void hiveNative.tts.speak(plain, cleanLabel(outcome?.title || task.title)).catch(() => { speaking = false; emitTts(false); });
   }
   const handleMarkDone = async (): Promise<void> => { if (busyAct) return; busyAct = true; try { if (onend) onend(task.id); else await endTask(task.id); markedDone = true; } finally { busyAct = false; } };
   const handleToggleUnread = async (): Promise<void> => { if (busyAct) return; busyAct = true; const nxt = !markedUnread; try { if (ontoggleread) ontoggleread(task.id, !nxt); else await markTaskReviewStatus(task.id, !nxt); markedUnread = nxt; } finally { busyAct = false; } };

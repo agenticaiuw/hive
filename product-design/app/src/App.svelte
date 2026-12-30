@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { fetchAddonsMarketplace } from './lib/api/client.js';
   import { hiveNative } from './lib/bridge.js';
   import { hiveStore, isRowCloud, type createHiveStore } from './lib/stores/hive.svelte.js';
   import { rightPanelStore, supportsRightSidebar, type createRightPanelStore } from './lib/stores/rightPanel.svelte.js';
   import type { InlineQuotePayload } from './lib/types/composer.js';
+  import type { SettingsTab } from './lib/types/hive.js';
   import { isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread } from './lib/utils/format.js';
   import BottomDockComposer from './components/composer/BottomDockComposer.svelte';
   import TaskDetailView from './components/inspector/TaskDetailView.svelte';
@@ -17,19 +17,19 @@
   import CommandSearchModal from './components/shell/CommandSearchModal.svelte';
   import Sidebar from './components/shell/Sidebar.svelte';
   import TopBar from './components/shell/TopBar.svelte';
+  import AddonsView from './components/views/AddonsView.svelte';
   import HomeView from './components/views/HomeView.svelte';
   import ProjectView from './components/views/ProjectView.svelte';
 
   let { store = hiveStore, rp = rightPanelStore, disablePolling = false }: { store?: ReturnType<typeof createHiveStore>; rp?: ReturnType<typeof createRightPanelStore>; disablePolling?: boolean } = $props();
   let composerRef = $state<{ insertInlineQuote: (q: InlineQuotePayload) => void; insertPlainText?: (t: string) => void } | null>(null);
-  let dockInnerEl = $state<HTMLDivElement | null>(null), lastQSeq = 0, addons = $state<Array<{ slug: string; title: string; installed?: boolean }>>([]), searchOpen = $state(false);
+  let dockInnerEl = $state<HTMLDivElement | null>(null), lastQSeq = 0, searchOpen = $state(false);
   let mobileDrawerOpen = $state(false), ttsSpeaking = $state(false), updateAvailable = $state(false), updateVersion = $state(''), updateInstalling = $state(false), folderPrompt = $state<{ taskId: number; title: string; path: string } | null>(null);
   const insertPlainTextIntoComposer = (raw: string): void => { const text = raw.trim(); if (!text) return; if (composerRef?.insertPlainText) { composerRef.insertPlainText(text); return; } const ed = dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'); if (!ed) return; ed.appendChild(ed.ownerDocument.createTextNode(`${ed.textContent && !/\s$/.test(ed.textContent) ? ' ' : ''}${text}`)); ed.dispatchEvent(new Event('input', { bubbles: true })); };
   const flushLiveComposerDraft = (): void => { (dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'))?.dispatchEvent(new Event('input', { bubbles: true })); };
   const syncViewportVars = (): void => { const vv = window.visualViewport, h = Math.round(vv?.height || window.innerHeight || 0), t = Math.max(0, Math.round(vv?.offsetTop || 0)); if (h > 0) document.documentElement.style.setProperty('--vv-h', `${h}px`); document.documentElement.style.setProperty('--vv-top', `${t}px`); };
 
   $effect(() => { const pq = store.pendingQuote; if (pq && pq.seq !== lastQSeq && composerRef) { lastQSeq = pq.seq; composerRef.insertInlineQuote(pq.quote); } });
-  $effect(() => { if (store.route === 'addons') fetchAddonsMarketplace().then((r) => { addons = r.addons ?? []; }).catch(() => {}); });
   onMount(() => {
     syncViewportVars();
     const onResize = () => syncViewportVars(), onOnline = () => { void store.flushOutbox(); }, onHash = () => store.applyUrlDeepLink();
@@ -73,11 +73,11 @@
       {#if store.route === 'home'}
         <HomeView projects={store.projects} tasks={store.visibleTasks} now={store.now} homeWaitingCount={store.homeWaitingCount} onopenproject={(s) => store.openProject(s)} onopentask={(id) => store.openTask(id)} onpark={(id) => void store.parkTaskAction(id)} onmarkallread={() => void store.markAllReadAction()} oncontextmenu={(m) => { store.contextMenu = m; }} />
       {:else if store.route === 'project' && store.selectedTask}
-        <TaskDetailView task={store.selectedTask} outcome={store.getOutcome(store.selectedTask.id)} loading={store.isOutcomeLoading(store.selectedTask.id)} devMode={store.devMode} now={store.now} onback={() => { store.selectedTaskId = null; }} onopentask={(id) => store.openTask(id)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, taskId: o.taskId, inlineDiff: o.diff }); }} onopeninspector={(tid) => { if (store.projectSlug && store.devMode) rp.openInspector(store.projectSlug, tid); }} oneditsettings={(f) => store.openSettings('rules', f)} onlightbox={(img) => { store.lightbox = img; }} onquote={(q) => store.queueQuote(q)} />
+        <TaskDetailView task={store.selectedTask} outcome={store.getOutcome(store.selectedTask.id)} loading={store.isOutcomeLoading(store.selectedTask.id)} devMode={store.devMode} now={store.now} stepper={store.taskStepper ? { index: store.taskStepper.index, total: store.taskStepper.total, canPrev: store.taskStepper.hasPrev, canNext: store.taskStepper.hasNext } : null} onback={() => { store.selectedTaskId = null; }} onopentask={(id) => store.openTask(id)} onstep={(d) => store.stepTask(d)} onpark={() => void store.refreshState(true)} onresume={() => void store.refreshState(true)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, taskId: o.taskId, inlineDiff: o.diff, line: o.line }); }} onopeninspector={(tid) => { if (store.projectSlug && store.devMode) rp.openInspector(store.projectSlug, tid); }} oneditsettings={(f) => store.openSettings('rules', f)} onlightbox={(img) => { store.lightbox = img; }} onquote={(q) => store.queueQuote(q)} />
       {:else if store.route === 'project'}
-        <ProjectView projectSlug={store.projectSlug} tab={store.projectTab} tasks={store.projectTasks} prompts={store.getTimeline(store.projectSlug)} now={store.now} onopentask={(id) => store.openTask(id)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, inlineDiff: o.diff }); }} oncontextmenu={(m) => { store.contextMenu = m; }} />
+        <ProjectView projectSlug={store.projectSlug} tab={store.projectTab} tasks={store.projectTasks} prompts={store.getTimeline(store.projectSlug)} now={store.now} onopentask={(id) => store.openTask(id)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, inlineDiff: o.diff }); }} oncontextmenu={(m) => { store.contextMenu = m; }} onresume={() => void store.refreshState(true)} onlightbox={(img) => { store.lightbox = img; }} onopensubagent={(sub) => { if (store.projectSlug) rp.openSubagentTab(store.projectSlug, sub, false); }} />
       {:else if store.route === 'addons'}
-        <div class="col-wrap" data-view="addons"><div class="flat-list">{#each addons as a (a.slug)}<div class="flat-row"><span class="row-title">{a.title}</span><span class="pill">{a.installed ? 'Installed' : 'Available'}</span></div>{:else}<div class="muted" style="padding:12px 0">No add-ons available yet.</div>{/each}</div></div>
+        <AddonsView />
       {:else if store.route === 'settings'}
         <SettingsView tab={store.settingsTab} focus={store.settingsFocus} devMode={store.devMode} ontab={(t) => { store.settingsTab = t; }} ondevmode={(n) => void store.toggleDevMode(n)} />
       {/if}
@@ -90,11 +90,11 @@
     {/if}
   </div>
   {#if rightOpen && currentPanel}
-    <RightPanel projectSlug={store.projectSlug} panel={currentPanel} subagents={store.subagentsForProject(store.projectSlug)} devMode={store.devMode} onnewtab={() => rp.openNewTab(store.projectSlug)} onactivate={(id) => rp.activateTab(store.projectSlug, id)} onclose={(id) => rp.closeTab(store.projectSlug, id)} onresize={(w) => rp.setWidth(store.projectSlug, w)} onlaunch={(k) => k === 'files' ? rp.openFiles(store.projectSlug, true) : k === 'terminal' ? rp.openTerminal(store.projectSlug, true) : k === 'browser' ? rp.openBrowser(store.projectSlug, '', true) : rp.openSubagents(store.projectSlug, undefined, true)} onback={(id) => rp.returnToNewTab(store.projectSlug, id)} onopenfile={(o) => rp.openFile(store.projectSlug, { path: o.path, inlineDiff: o.diff })} onfocussubagent={(sub) => { store.focusedSubagent = sub; }} onquote={(q) => store.queueQuote(q)} />
+    <RightPanel projectSlug={store.projectSlug} panel={currentPanel} subagents={store.subagentsForProject(store.projectSlug)} tasks={store.projectTasks} devMode={store.devMode} fullscreen={currentPanel.fullscreen} onnewtab={() => rp.openNewTab(store.projectSlug)} onactivate={(id) => rp.activateTab(store.projectSlug, id)} onclose={(id) => rp.closeTab(store.projectSlug, id)} onresize={(w) => rp.setWidth(store.projectSlug, w)} onlaunch={(k) => k === 'files' ? rp.openFiles(store.projectSlug, true) : k === 'terminal' ? rp.openTerminal(store.projectSlug, true) : k === 'browser' ? rp.openBrowser(store.projectSlug, '', true) : rp.openSubagents(store.projectSlug, undefined, true)} onback={(id) => rp.returnToNewTab(store.projectSlug, id)} onopenfile={(o) => rp.openFile(store.projectSlug, { path: o.path, inlineDiff: o.diff })} onopensubagent={(sub, fromNewTab) => rp.openSubagentTab(store.projectSlug, sub, Boolean(fromNewTab))} ontogglefullscreen={() => rp.toggleFullscreen(store.projectSlug)} onopentask={(id) => store.openTask(id)} onupdatebrowser={(tabId, patch) => rp.updateBrowserTab(store.projectSlug, tabId, patch)} onrefreshstate={() => void store.refreshState(true)} onfocussubagent={(sub) => { store.focusedSubagent = sub; }} onquote={(q) => store.queueQuote(q)} />
   {/if}
 </div>
 <TaskContextMenu menu={store.contextMenu} onopen={(id) => store.openTask(id)} ontoggleread={(id, markRead) => void store.toggleTaskRead(id, markRead)} onclose={() => { store.contextMenu = null; }} />
 <ImageLightbox image={store.lightbox} onclose={() => { store.lightbox = null; }} onquote={(img) => store.queueQuote({ id: `img-${Date.now()}`, kind: 'image', label: img.alt, src: img.src })} />
 {#if folderPrompt}<div class="folder-backdrop" role="presentation"><div class="folder-dialog" role="dialog" aria-modal="true" aria-label="Assign folder"><h2 class="sec-h">Assign folder to {folderPrompt.title}</h2><input type="text" class="in-field" placeholder="/path/to/project" aria-label="Folder path" bind:value={folderPrompt.path} /><div class="auth-acts"><button type="button" class="btn primary" disabled={!folderPrompt.path.trim()} onclick={() => { const fp = folderPrompt!; folderPrompt = null; void store.assignFolderAction(fp.taskId, fp.path.trim()); }}>Assign folder</button><button type="button" class="btn" onclick={() => { folderPrompt = null; }}>Cancel</button></div></div></div>{/if}
-<CommandSearchModal open={searchOpen} projects={store.projects} tasks={store.visibleTasks} activeProject={store.projectSlug} devMode={store.devMode} onclose={() => { searchOpen = false; }} onopenhome={() => { store.route = 'home'; }} onopenaddons={() => { store.route = 'addons'; }} onopenproject={(s, tab) => store.openProject(s, tab)} onopentask={(id, hint) => store.openTask(id, hint)} onopensettings={(t, f) => store.openSettings(t, f)} />
+<CommandSearchModal open={searchOpen} projects={store.projects} tasks={store.visibleTasks} sessions={store.standaloneSessions} activeProject={store.projectSlug} devMode={store.devMode} onclose={() => { searchOpen = false; }} onopenhome={() => { store.route = 'home'; }} onopenaddons={() => { store.route = 'addons'; }} onopenproject={(s, tab) => store.openProject(s, tab)} onopentask={(id, hint) => store.openTask(id, hint)} onopensettings={(t, f) => store.openSettings((t ?? 'general') as SettingsTab, f)} />
 {/if}
