@@ -24,12 +24,27 @@ fn resolve_sender(hive: &Hive, sc: &Scope, t_memo: &mut HashMap<i64, Option<(Str
     let f = short(&strip_ids(fb), 70); (if f.is_empty() { "Lead Agent".into() } else { f }, String::new(), stid)
 }
 
+pub(super) fn parse_handoff_tag(hive: &Hive, sc: &Scope, tm: &mut HashMap<i64, Option<(String, String, String, String)>>, raw: &str, allow_fact: bool) -> Option<(String, String, i64, String)> {
+    let (trimmed, end) = (raw.trim(), raw.trim().find(']')?);
+    let inner = trimmed.to_ascii_lowercase().strip_prefix("[handoff:").map(|_| trimmed["[handoff:".len()..end].trim())?;
+    let kind = inner.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if kind.is_empty() || (kind == "fact" && !allow_fact) { return None; }
+    let after_from = inner[inner.to_ascii_lowercase().find(" from ")? + 6..].trim();
+    let role_s = ["subagent ", "worker ", "agent "].iter().find_map(|p| after_from.to_ascii_lowercase().strip_prefix(p).map(|r| after_from[after_from.len() - r.len()..].trim())).unwrap_or(after_from);
+    let pn = role_s.find('(').and_then(|l| role_s[l + 1..].rfind(')').map(|r| role_s[l + 1..l + 1 + r].trim())).unwrap_or("");
+    let body = trimmed[end + 1..].trim_start_matches(|c| matches!(c, ':' | '-' | ' ')).trim().to_string();
+    if body.is_empty() || (!allow_fact && is_chatter(&body.to_ascii_lowercase())) { return None; }
+    let (sn, sp, tid) = resolve_sender(hive, sc, tm, hash_id(role_s).unwrap_or(0), pn);
+    Some((sn, sp, tid, body))
+}
+
 pub(super) fn parse_from_prefix(hive: &Hive, sc: &Scope, tm: &mut HashMap<i64, Option<(String, String, String, String)>>, am: &mut HashMap<String, Option<(i64, String, String)>>, raw: &str) -> Option<(String, String, i64, String)> {
     let mut trimmed = raw.trim();
     loop {
         if let Some(r) = trimmed.strip_prefix("[agent]").or_else(|| trimmed.strip_prefix("[Agent]")).or_else(|| trimmed.strip_prefix("[owner]")).or_else(|| trimmed.strip_prefix("[handoff]")).or_else(|| trimmed.strip_prefix("[Handoff]")) { trimmed = r.trim_start(); continue; }
         break;
     }
+    if let Some(h) = parse_handoff_tag(hive, sc, tm, trimmed, false) { return Some(h); }
     let mut lookup_ag = |name: &str| am.entry(name.to_string()).or_insert_with(|| hive.db.get("select t.id, coalesce(t.project,'') as p, coalesce(t.title,'') as title from agents a join tasks t on t.agent_id=a.id where a.name=? or a.thread=? order by t.id desc limit 1", args!(name.to_string(), name.trim_start_matches("antigravity:").to_string())).map(|r| (r["id"].as_i64().unwrap_or(0), s(&r["p"]), s(&r["title"])))).clone();
     if let Some(after_ext) = trimmed.strip_prefix("External agent ") {
         let low = after_ext.to_ascii_lowercase();

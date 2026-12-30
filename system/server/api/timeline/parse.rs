@@ -160,7 +160,14 @@ pub(super) fn extract_followup(raw: &str, all_tasks: &[Value], anchor_tid: i64) 
         }
         kept.push(l);
     }
-    if fu.is_empty() { return (0, String::new(), raw.trim().into()); }
+    if fu.is_empty() {
+        if anchor_tid > 0 && raw.trim().to_ascii_lowercase().starts_with("clarification selected:") {
+            if let Some(ttl) = all_tasks.iter().find(|t| t["id"].as_i64() == Some(anchor_tid) && !is_sub(t)).map(|t| strip_ids(&s(&t["title"]))).filter(|x| !x.is_empty()) {
+                return (anchor_tid, ttl, raw.trim().into());
+            }
+        }
+        return (0, String::new(), raw.trim().into());
+    }
     let nf = norm(&strip_ids(&fu));
     let mut tid = all_tasks.iter().rev().find(|t| { let tt = norm(&strip_ids(&s(&t["title"]))); !tt.is_empty() && (tt == nf || (nf.len() >= 14 && (tt.contains(&nf) || nf.contains(&tt)))) }).and_then(|t| t["id"].as_i64()).unwrap_or(0);
     if tid == 0 && anchor_tid > 0 { tid = anchor_tid; }

@@ -146,3 +146,49 @@ fn run_command_coalesces_truncated_twins_and_clears_stale_running() {
     assert!(get_tr().iter().all(|st| !is_running_step_status(&s(&st["status"]))));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn handoff_tasks_multi_prompt_requests_and_clarifications_link_accurately() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-link-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (ts, tok) = (crate::db::now(), "t".repeat(48));
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','external','antigravity:tl-link','working',?,?)", args!(ts, ts));
+    let req_owner1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Audit sidebar spacing issues',?,'direct','demo-link')", args!(ts - 60_000, json!({"project":"demo-link"}).to_string()));
+    let root_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-link','Lead root','Audit sidebar spacing issues','[\"mac\"]','normal','working',?,'external',?,?)", args!(req_owner1, aid, ts - 60_000, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root_t, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('demo-link','Demo Link','active',?,?,?)", args!(aid, root_t, ts));
+    let t_owner1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-link','Fix sidebar spacing','Audit sidebar spacing issues','[\"mac\"]','normal','needs',?,'checklist',?,?)", args!(req_owner1, aid, ts - 59_000, ts - 59_000));
+
+    // 1. Handoff request with derived checklist task (even when another prompt follows before task timestamp) must attach to the handoff prompt, NEVER req_owner1.
+    let req_handoff = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'vm','','[handoff:fact from subagent #1234 (Audit Helper)]: Investigate webhook retry drift',?,'direct','demo-link')", args!(ts - 50_000, json!({"project":"demo-link"}).to_string()));
+    let _t_handoff = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-link','Investigate webhook retry drift','[handoff:fact from subagent #1234]: Investigate webhook retry drift','[\"mac\"]','normal','working',?,'checklist',?,?)", args!(req_handoff, aid, ts - 35_000, ts - 35_000));
+
+    // 2. Two distinct owner logs during compaction + semicolon-joined add_tasks request must stay 2 distinct prompt cards with each task matched by quote.
+    let log_a = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Fix the broken subagents panel in project view')", args!(ts - 45_000, aid, root_t));
+    let log_b = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Also repair handoff prompt task attribution cleanly')", args!(ts - 40_000, aid, root_t));
+    let req_joined = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Fix the broken subagents panel in project view; Also repair handoff prompt task attribution cleanly',?,'direct','demo-link')", args!(ts - 39_000, json!({"project":"demo-link"}).to_string()));
+    let t_a = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-link','Fix subagents panel','Fix the broken subagents panel in project view','[\"mac\"]','normal','open',?,'checklist',?,?)", args!(req_joined, aid, ts - 38_000, ts - 38_000));
+    let t_b = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo-link','Repair handoff attribution','Also repair handoff prompt task attribution cleanly','[\"mac\"]','normal','open',?,'checklist',?,?)", args!(req_joined, aid, ts - 37_000, ts - 37_000));
+
+    // 3. Clarification-selected log anchored to an existing task sets followup_task_id/title without duplicating the task across prompts.
+    let log_clar = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Clarification selected: Allow OpenAI/Anthropic routing')", args!(ts - 10_000, aid, t_owner1));
+
+    let res = handle_project_timeline(&hive, "demo-link", &Req { method: "GET".into(), path: "/api/projects/demo-link/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res.status, 200);
+    let prompts = serde_json::from_slice::<Value>(&res.body).unwrap()["prompts"].as_array().unwrap().clone();
+    let tids_of = |p: &Value| p["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_i64()).collect::<Vec<_>>();
+    let p_own1 = prompts.iter().find(|p| s(&p["id"]) == format!("req:{req_owner1}")).expect("owner1 prompt");
+    let p_ho = prompts.iter().find(|p| s(&p["id"]) == format!("req:{req_handoff}")).expect("handoff prompt");
+    let p_a = prompts.iter().find(|p| s(&p["id"]) == format!("log:{log_a}")).expect("distinct log A prompt");
+    let p_b = prompts.iter().find(|p| s(&p["id"]) == format!("log:{log_b}")).expect("distinct log B prompt");
+    let p_clar = prompts.iter().find(|p| s(&p["id"]) == format!("log:{log_clar}")).expect("clarification prompt");
+    assert!(!prompts.iter().any(|p| s(&p["id"]) == format!("req:{req_joined}")), "concatenated multi-prompt request must not swallow distinct owner logs: {prompts:?}");
+    assert_eq!(tids_of(p_own1), vec![t_owner1], "handoff task must not hijack req_owner1");
+    assert_eq!((s(&p_ho["who"]).as_str(), tids_of(p_ho)), ("handoff", vec![_t_handoff]));
+    assert_eq!((tids_of(p_a), tids_of(p_b)), (vec![t_a], vec![t_b]));
+    assert_eq!((p_clar["followup_task_id"].as_i64(), s(&p_clar["followup_task_title"]).as_str(), tids_of(p_clar).is_empty()), (Some(t_owner1), "Fix sidebar spacing", true));
+    std::fs::remove_dir_all(&dir).ok();
+}

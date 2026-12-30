@@ -1,7 +1,7 @@
-use super::handoff::{parse_from_prefix, parse_handoff};
+use super::handoff::{parse_from_prefix, parse_handoff, parse_handoff_tag};
 use super::parse::{
     clean_body_atts, clean_owner_text, extract_followup, extract_hash_task_ids, is_internal_req,
-    is_internal_who, is_subagent_dispatch_text, norm, norm_ts, task_ts,
+    is_internal_who, is_subagent_dispatch_text, norm, norm_ts, strip_ids, task_ts,
 };
 use super::{collect_agy_transcript, Prompt, Scope};
 use crate::api::s;
@@ -43,14 +43,33 @@ fn is_joined_task_titles(raw: &str, titles: &HashSet<String>) -> bool {
     false
 }
 
+fn is_multi_clause_mismatch(a: &str, b: &str) -> bool {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let parts: Vec<&str> = long.split("; ").map(str::trim).filter(|p| !p.is_empty()).collect();
+    parts.len() >= 2 && parts.iter().any(|p| p.len() >= 12 && !short.contains(p))
+}
+fn key_matches(a: &str, b: &str) -> bool { !a.is_empty() && !b.is_empty() && (a == b || (a.len() >= 14 && b.len() >= 14 && (a.contains(b) || b.contains(a)))) }
+fn is_concatenated_multi_prompt(req_at: i64, req_clean: &str, atoms: &[(i64, String)]) -> bool {
+    if !req_clean.contains("; ") || atoms.len() < 2 { return false; }
+    let (rn, mut matched) = (norm(req_clean), HashSet::new());
+    for part in req_clean.split("; ").map(norm).filter(|p| !p.is_empty()) {
+        if let Some(ai) = atoms.iter().enumerate().position(|(ai, (lat, lk))| !matched.contains(&ai) && (lat - req_at).abs() <= 600_000 && *lk != rn && key_matches(lk, &part)) {
+            matched.insert(ai);
+            if matched.len() >= 2 { return true; }
+        }
+    }
+    false
+}
+
 pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
     let mut ps: Vec<Prompt> = Vec::new();
     let (mut by_rid, mut by_key): (HashMap<i64, usize>, HashMap<String, Vec<usize>>) = (HashMap::new(), HashMap::new());
     let mut merge = |c: Prompt| {
-        let mut hit = (c.request_id > 0).then(|| by_rid.get(&c.request_id).copied()).flatten().filter(|&i| ps[i].who == c.who);
+        let mut hit = (c.request_id > 0).then(|| by_rid.get(&c.request_id).copied()).flatten()
+            .filter(|&i| ps[i].who == c.who && (ps[i].clean_key.is_empty() || c.clean_key.is_empty() || (key_matches(&ps[i].clean_key, &c.clean_key) && !is_multi_clause_mismatch(&ps[i].clean_key, &c.clean_key))));
         if hit.is_none() && !c.clean_key.is_empty() { if let Some(idxs) = by_key.get(&c.clean_key) { hit = idxs.iter().copied().rev().find(|&i| ps[i].who == c.who && (ps[i].at - c.at).abs() <= 600_000); } }
         if hit.is_none() && c.clean_key.len() >= 24 {
-            hit = ps.iter().enumerate().rev().find(|(_, p)| p.who == c.who && (p.at - c.at).abs() <= 600_000 && p.clean_key.len() >= 24 && (p.clean_key.contains(&c.clean_key) || c.clean_key.contains(&p.clean_key))).map(|(i, _)| i);
+            hit = ps.iter().enumerate().rev().find(|(_, p)| p.who == c.who && (p.at - c.at).abs() <= 600_000 && p.clean_key.len() >= 24 && (p.clean_key.contains(&c.clean_key) || c.clean_key.contains(&p.clean_key)) && !is_multi_clause_mismatch(&p.clean_key, &c.clean_key) && !(c.anchor_log_id > 0 && p.anchor_log_id > 0 && c.anchor_log_id != p.anchor_log_id && p.clean_key != c.clean_key)).map(|(i, _)| i);
         }
         if let Some(idx) = hit {
             let ex = &mut ps[idx];
@@ -77,13 +96,24 @@ pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
     };
 
     let derived_titles: HashSet<String> = sc.derived.iter().map(|d| norm(&s(&d["title"]))).filter(|x| !x.is_empty()).collect();
+    let derived_rids: HashSet<i64> = sc.derived.iter().filter_map(|d| d["request_id"].as_i64().filter(|&n| n > 0)).collect();
+    let mut owner_atoms: Vec<(i64, String)> = Vec::new();
+    let mut push_atom = |at: i64, raw: &str, tid: i64, check_joined: bool| {
+        if raw.is_empty() || (tid > 0 && sc.sub_tids.contains(&tid)) || is_subagent_dispatch_text(raw) { return; }
+        let cl = clean_owner_text(raw);
+        if cl.is_empty() || (check_joined && is_joined_task_titles(&cl, &derived_titles)) { return; }
+        let k = norm(&clean_body_atts(&extract_followup(&cl, &sc.all_tasks, tid).2, vec![]).0);
+        if !k.is_empty() { owner_atoms.push((at, k)); }
+    };
+    for row in &sc.prompt_logs { if s(&row["who"]) == "owner" || s(&row["who"]).starts_with("owner ") { push_atom(norm_ts(row["at"].as_i64().unwrap_or(0)), s(&row["text"]).trim(), row["task_id"].as_i64().unwrap_or(0), true); } }
+    for m in &sc.owner_messages { push_atom(norm_ts(m["at"].as_i64().unwrap_or(0)), s(&m["text"]).trim(), m["to_task"].as_i64().filter(|&n| n > 0).or_else(|| m["from_task"].as_i64().filter(|&n| n > 0)).unwrap_or(0), false); }
     let (mut tm, mut am) = (HashMap::new(), HashMap::new());
     for r in &sc.requests {
         if is_internal_req(r) { continue; }
         let (rid, at, raw) = (r["id"].as_i64().unwrap_or(0), norm_ts(r["at"].as_i64().unwrap_or(0)), s(&r["text"]).trim().to_string());
         if rid <= 0 || raw.is_empty() { continue; }
         let ca = serde_json::from_str::<Value>(&s(&r["ctx_attachments"])).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &mut tm, &mut am, &raw) {
+        if let Some((sn, sp, stid, body)) = parse_from_prefix(hive, sc, &mut tm, &mut am, &raw).or_else(|| derived_rids.contains(&rid).then(|| parse_handoff_tag(hive, sc, &mut tm, &raw, true)).flatten()) {
             let (cb, atts) = clean_body_atts(&body, ca);
             if !cb.is_empty() || !atts.is_empty() { merge(mk(format!("req:{rid}"), rid, at, cb, "handoff", sn, sp, stid, 0, String::new(), atts, rid, 0, 0)); }
             continue;
@@ -92,6 +122,7 @@ pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         if cleaned.is_empty() && ca.is_empty() { continue; }
         let (fuid, fut, nf) = extract_followup(&cleaned, &sc.all_tasks, r["follows_up_task_id"].as_i64().unwrap_or(0));
         let (cb, atts) = clean_body_atts(&nf, ca);
+        if atts.is_empty() && is_concatenated_multi_prompt(at, &cb, &owner_atoms) { continue; }
         if !cb.is_empty() || !atts.is_empty() { merge(mk(format!("req:{rid}"), rid, at, cb, "owner", String::new(), String::new(), 0, fuid, fut, atts, rid, 0, 0)); }
     }
     for row in &sc.prompt_logs {
@@ -149,10 +180,15 @@ pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         let cleaned_qt = if rqt == "Imported session" { String::new() } else { clean_owner_text(&rqt) };
         let (cqt, _) = clean_body_atts(&extract_followup(&cleaned_qt, &sc.all_tasks, 0).2, vec![]);
         let nq = norm(&cqt);
-        let hit = (!nq.is_empty()).then(|| {
-            owner_by_key.get(&nq).and_then(|idxs| idxs.iter().copied().min_by_key(|&i| (u8::from(ps[i].at > tat + 15_000), (ps[i].at - tat).abs())))
-                .or_else(|| (nq.len() >= 14).then(|| ps.iter().enumerate().filter(|(_, p)| p.who == "owner" && (ps.len() <= 120 || (p.at - tat).abs() <= 86_400_000) && p.clean_key.len() >= 14 && (p.clean_key.contains(&nq) || nq.contains(&p.clean_key))).min_by_key(|(_, p)| (u8::from(p.at > tat + 15_000), (p.at - tat).abs())).map(|(i, _)| i)).flatten())
-        }).flatten()
+        let hq = (!rqt.is_empty()).then(|| norm(&strip_ids(rqt.trim().strip_prefix("[handoff:").and_then(|s| s.split_once(']').map(|(_, b)| b.trim_start_matches(|c| matches!(c, ':' | '-' | ' ')))).unwrap_or(rqt.as_str())))).unwrap_or_default();
+        let best = |i: usize| (u8::from(ps[i].at > tat + 15_000), (ps[i].at - tat).abs());
+        let exact_owner = (!nq.is_empty()).then(|| owner_by_key.get(&nq).and_then(|idxs| idxs.iter().copied().min_by_key(|&i| best(i)))).flatten();
+        let direct_rid_quote = (rid > 0).then(|| ps.iter().position(|p| p.request_id == rid && (key_matches(&p.clean_key, &nq) || key_matches(&p.clean_key, &hq)))).flatten();
+        let direct_handoff_rid = (rid > 0).then(|| ps.iter().position(|p| p.request_id == rid && p.who == "handoff")).flatten();
+        let handoff_quote = (!hq.is_empty()).then(|| ps.iter().enumerate().filter(|(_, p)| p.who == "handoff" && key_matches(&p.clean_key, &hq)).min_by_key(|&(i, _)| best(i)).map(|(i, _)| i)).flatten();
+        let hit = exact_owner.or(direct_rid_quote).or(direct_handoff_rid).or(handoff_quote)
+            .or_else(|| (rid > 0 && !shared_rids.contains(&rid)).then(|| ps.iter().position(|p| p.request_id == rid)).flatten())
+            .or_else(|| (nq.len() >= 14).then(|| ps.iter().enumerate().filter(|(_, p)| p.who == "owner" && (ps.len() <= 120 || (p.at - tat).abs() <= 86_400_000) && key_matches(&p.clean_key, &nq)).min_by_key(|&(i, _)| best(i)).map(|(i, _)| i)).flatten())
             .or_else(|| rid_prompt_slot(&ps, &shared_rids, rid, tat))
             .or_else(|| ps.iter().enumerate().rev().find(|(i, p)| p.who == "owner" && p.at <= tat && tat < ps.get(i + 1).map_or(i64::MAX, |n| n.at)).map(|(i, _)| i))
             .or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.who == "owner" && p.at <= tat + 5_000).map(|(i, _)| i))
