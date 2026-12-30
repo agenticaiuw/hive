@@ -206,3 +206,89 @@ fn auto_cross_project_colab_gpu_inference_serialization_and_unblock_on_park_or_d
     assert_ne!(s(&hive.db.get("select status from tasks where id=?", args!(tid_c)).unwrap()["status"]), "waiting_on");
     let _ = (tid_ro, tid_mac);
 }
+
+#[test]
+fn subagent_checkpoint_gate_skips_untouched_untracked_dirs_and_blocks_dirty_tracked_edits() {
+    let base = std::env::temp_dir().join(format!("hive-sub-ckpt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, repo) = (base.join("state"), base.join("demo-repo"));
+    std::fs::create_dir_all(state.join("files")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("src/app.rs"), "pub fn run() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    std::fs::create_dir_all(repo.join("scratch")).unwrap();
+    std::fs::write(repo.join("scratch/clip.bin"), [0u8, 1, 2, 3]).unwrap();
+
+    // Non-stub Hive with an online Mac node so check_remote_mac_commit_checkpoint exercises real probe parsing + filtering.
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, String::new(), String::new());
+    let ts = now();
+    hive.db.run("insert into nodes(id,kind,name,tools,seen) values('mac-1','mac','Mac','[]',?)", args!(ts));
+    let lead_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Lead',?,'direct','')", args!(ts, json!({"project":"demo-repo","folder":"/Users/you/demo-repo","edit_on_device":"mac"}).to_string()));
+    let lead_tid = hive.add_task(lead_req, &json!({"title":"Lead","quote":"Lead","nodes":["vm","mac"],"mode":"direct"}));
+
+    let mk_sub = |name: &str| {
+        let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'vm','',?,?,'direct','')", args!(ts, name, json!({"parent_task_id": lead_tid, "project":"demo-repo", "folder":"/Users/you/demo-repo", "edit_on_device":"mac"}).to_string()));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent',?,'working',?,?)", args!(name, ts, ts));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo-repo',?,?,'[\"vm\",\"mac\"]','working',?,'direct',?,?)", args!(req, name, name, aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        (aid, tid)
+    };
+    let answer_probe = |h: Arc<Hive>, reply: String| std::thread::spawn(move || {
+        for _ in 0..200 {
+            if let Some(c) = h.db.get("select id from calls where tool='mac_shell' and status='queued' order by id desc limit 1", &[]) {
+                h.db.run("update calls set status='done', result=? where id=?", args!(json!({"text": reply}).to_string(), c["id"].as_i64().unwrap()));
+                h.bump();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("expected queued mac_shell probe call");
+    });
+
+    // 1. Subagent with zero edits inside <repo> (only read-only open() + /tmp/work mutations) is NOT blocked.
+    let (sa1, st1) = mk_sub("Sub zero repo edits");
+    hive.log(sa1, st1, 0, "tool-item", &json!({"tool":"mac_shell","status":"completed","arguments":{"command":"cd /Users/you/demo-repo && python3 -c \"print(open('README.md').read())\""}}).to_string());
+    hive.log(sa1, st1, 0, "tool-item", &json!({"tool":"mac_shell","status":"completed","arguments":{"command":"mkdir -p /tmp/work && cp /tmp/a /tmp/work/b"}}).to_string());
+    hive.log(sa1, st1, 0, "tool-item", &json!({"tool":"mac_put_file","status":"completed","arguments":{"path":"/tmp/work/helper.py"}}).to_string());
+    assert!(hive.check_completion_gates(sa1, st1, &json!({"done":true,"outcome":"Verified /tmp/work artifacts cleanly with zero repo edits."})).is_ok());
+
+    // 2. Subagent that touched <repo> via shell when repo ONLY has pre-existing untracked `?? scratch/` is NOT blocked.
+    let (sa2, st2) = mk_sub("Sub only preexisting untracked");
+    hive.log(sa2, st2, 0, "tool-item", &json!({"tool":"mac_shell","status":"completed","arguments":{"command":"cd /Users/you/demo-repo && touch /tmp/check.ok"}}).to_string());
+    let j_untracked = answer_probe(hive.clone(), "HIVE_GIT 1 0 1700000000 0 0 1700000100\nHIVE_STATUS:?? scratch/\n".into());
+    let r2 = hive.check_completion_gates(sa2, st2, &json!({"done":true,"outcome":"Verified workspace cleanly; no tracked files changed."}));
+    j_untracked.join().unwrap();
+    assert!(r2.is_ok(), "pre-existing untracked dir must not block subagent: {r2:?}");
+
+    // 3. Subagent that actually edited tracked `src/app.rs` inside <repo> (even alongside `?? scratch/`) STILL blocks with exact non-empty path.
+    let (sa3, st3) = mk_sub("Sub edited tracked file");
+    hive.log(sa3, st3, 0, "tool-item", &json!({"tool":"mac_put_file","status":"completed","arguments":{"path":"/Users/you/demo-repo/src/app.rs"}}).to_string());
+    let j_dirty = answer_probe(hive.clone(), "HIVE_GIT 2 18 1700000000 0 0 1700000100\nHIVE_STATUS: M src/app.rs\nHIVE_STATUS:?? scratch/\n".into());
+    let (tag3, msg3) = hive.check_completion_gates(sa3, st3, &json!({"done":true,"outcome":"Updated src/app.rs logic."})).unwrap_err();
+    j_dirty.join().unwrap();
+    assert_eq!(tag3, "remote workspace commit");
+    assert!(msg3.contains("Checkpoint commit required in `/Users/you/demo-repo` (1 dirty file(s)): `src/app.rs`"), "got: {msg3}");
+    assert!(!msg3.contains("scratch/"), "must not blame unrelated untracked dir: {msg3}");
+
+    // 4. Local direct worker editing only /tmp/work is NOT blocked on <repo> (with `?? scratch/`), while editing tracked `src/app.rs` (>=250 lines) IS blocked listing `src/app.rs`.
+    let loc_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'vm','','Local work',?,'direct','')", args!(ts, json!({"project":"demo-repo","folder":repo.to_string_lossy()}).to_string()));
+    let loc_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Local','working',?,?)", args!(ts, ts));
+    let loc_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo-repo','Local work','Local work','[\"vm\"]','working',?,'direct',?,?)", args!(loc_req, loc_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(loc_tid, loc_aid));
+    hive.with_evidence_mut(loc_aid, |ev| { ev.ever_edited = true; ev.edited = false; ev.edited_files.insert("/tmp/work/note.txt".into()); });
+    assert!(hive.check_completion_gates(loc_aid, loc_tid, &json!({"done":true,"outcome":"Wrote /tmp/work/note.txt cleanly."})).is_ok());
+
+    std::fs::write(repo.join("src/app.rs"), "pub fn run() {}\n".repeat(260)).unwrap();
+    let app_abs = repo.join("src/app.rs").to_string_lossy().into_owned();
+    hive.with_evidence_mut(loc_aid, |ev| { ev.ever_edited = true; ev.edited = false; ev.edited_files.clear(); ev.edited_files.insert(app_abs); });
+    let (ltag, lmsg) = hive.check_completion_gates(loc_aid, loc_tid, &json!({"done":true,"outcome":"Expanded src/app.rs cleanly."})).unwrap_err();
+    assert_eq!(ltag, "dirty workspace commit");
+    assert!(lmsg.contains("Checkpoint commit required") && lmsg.contains("`src/app.rs`") && !lmsg.contains("scratch/"), "got: {lmsg}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

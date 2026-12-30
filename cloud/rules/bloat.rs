@@ -349,15 +349,93 @@ pub fn bloat_report_scoped(folder: &str, base_ref: &str, edits: &[(String, isize
 pub fn bloat_report_from(folder: &str, base_ref: &str, edits: &[(String, isize)]) -> Option<String> { bloat_report_scoped(folder, base_ref, edits, &[]) }
 pub fn bloat_report(folder: &str) -> Option<String> { bloat_report_from(folder, "", &[]) }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyStatusEntry { pub code: String, pub path: String, pub untracked: bool }
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RepoCheckpointHealth { pub dirty_files: usize, pub dirty_lines: usize, pub secs_since_last_commit: Option<u64>, pub commits_ahead: usize, pub secs_since_last_push: Option<u64> }
+pub struct RepoCheckpointHealth { pub dirty_files: usize, pub dirty_lines: usize, pub secs_since_last_commit: Option<u64>, pub commits_ahead: usize, pub secs_since_last_push: Option<u64>, pub dirty_entries: Vec<DirtyStatusEntry> }
+fn is_porcelain_code_byte(b: u8) -> bool { matches!(b, b' ' | b'M' | b'T' | b'A' | b'D' | b'R' | b'C' | b'U' | b'?' | b'!') }
+pub fn parse_git_status_porcelain(raw: &str) -> Vec<DirtyStatusEntry> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() { continue; }
+        let b = line.as_bytes();
+        let (code, path_raw) = if b.len() >= 4 && b[2] == b' ' && is_porcelain_code_byte(b[0]) && is_porcelain_code_byte(b[1]) {
+            (line[..2].to_string(), &line[3..])
+        } else if b.len() >= 3 && b[1] == b' ' && is_porcelain_code_byte(b[0]) && !matches!(b[0], b' ' | b'?' | b'!') {
+            (format!(" {}", b[0] as char), &line[2..])
+        } else { continue; };
+        if code == "!!" { continue; }
+        let mut rp = path_raw.trim();
+        if code.contains('R') || code.contains('C') { if let Some((_, dst)) = rp.split_once(" -> ") { rp = dst.trim(); } }
+        let clean = rp.trim_matches('"').replace('\\', "/");
+        let path = clean.trim_start_matches("./").to_string();
+        if !path.is_empty() { out.push(DirtyStatusEntry { untracked: code == "??", code, path }); }
+    }
+    out
+}
+pub fn format_dirty_file_list(entries: &[DirtyStatusEntry], total: usize) -> String {
+    let mut items: Vec<String> = entries.iter().map(|e| e.path.trim()).filter(|p| !p.is_empty()).take(6).map(|p| format!("`{p}`")).collect();
+    if items.is_empty() { return String::new(); }
+    let rem = total.max(entries.len()).saturating_sub(items.len());
+    if rem > 0 { items.push(format!("+{rem} more")); }
+    items.join(", ")
+}
+fn home_tail(p: &str) -> Option<&str> { p.strip_prefix("~/").or_else(|| p.strip_prefix("/Users/").and_then(|r| r.split_once('/').map(|(_, a)| a))) }
+pub fn repo_relative_path(folder: &str, raw: &str) -> Option<String> {
+    let f = folder.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).replace('\\', "/");
+    let f_trim = f.trim_end_matches('/');
+    let r = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).replace('\\', "/");
+    if r.is_empty() { return None; }
+    let is_abs = r.starts_with('/') || r.starts_with("~/") || (r.len() >= 3 && r.as_bytes()[0].is_ascii_alphabetic() && r.as_bytes()[1] == b':');
+    if !is_abs { let rel = r.trim_start_matches("./").trim_end_matches('/'); return (!rel.is_empty()).then(|| rel.to_string()); }
+    if f_trim.is_empty() { return None; }
+    let strip_base = |cand: &str, base: &str| -> Option<String> {
+        let b = base.trim_end_matches('/');
+        if b.is_empty() { return None; }
+        if cand.eq_ignore_ascii_case(b) { return Some(String::new()); }
+        (cand.len() > b.len() && cand.is_char_boundary(b.len()) && cand[..b.len()].eq_ignore_ascii_case(b) && cand.as_bytes()[b.len()] == b'/')
+            .then(|| cand[b.len() + 1..].trim_end_matches('/').to_string())
+    };
+    let canon_f = Path::new(f_trim).exists().then(|| crate::canonical_folder(f_trim).replace('\\', "/"));
+    let canon_r = Path::new(&r).exists().then(|| crate::canonical_folder(&r).replace('\\', "/"));
+    for cand in [Some(r.as_str()), canon_r.as_deref()].into_iter().flatten() {
+        for base in [Some(f_trim), canon_f.as_deref()].into_iter().flatten() {
+            if let Some(rel) = strip_base(cand, base) { return Some(rel); }
+        }
+    }
+    if r.starts_with("~/") != f_trim.starts_with("~/") {
+        if let (Some(rt), Some(ft)) = (home_tail(&r), home_tail(f_trim)) { if let Some(rel) = strip_base(rt, ft) { return Some(rel); } }
+    }
+    None
+}
+fn dirty_entry_matches_touched(entry: &DirtyStatusEntry, touched_rel: &str) -> bool {
+    let (ep, tp) = (entry.path.trim_end_matches('/'), touched_rel.trim_end_matches('/'));
+    if ep.is_empty() || tp.is_empty() { return false; }
+    if ep.eq_ignore_ascii_case(tp) { return true; }
+    let pfx = |c: &str, d: &str| c.len() > d.len() && c.is_char_boundary(d.len()) && c[..d.len()].eq_ignore_ascii_case(d) && c.as_bytes()[d.len()] == b'/';
+    (entry.untracked && entry.path.ends_with('/') && pfx(tp, ep)) || pfx(ep, tp)
+}
+pub fn filter_checkpoint_health_for_agent(folder: &str, h: &RepoCheckpointHealth, touched_paths: &[String], repo_shell_mutated: bool) -> RepoCheckpointHealth {
+    let (mut rel_files, mut has_root) = (Vec::<String>::new(), repo_shell_mutated);
+    for p in touched_paths {
+        if let Some(rel) = repo_relative_path(folder, p) { if rel.is_empty() { has_root = true; } else if !rel_files.contains(&rel) { rel_files.push(rel); } }
+    }
+    if rel_files.is_empty() && !has_root { return RepoCheckpointHealth { dirty_files: 0, dirty_lines: 0, dirty_entries: Vec::new(), ..h.clone() }; }
+    if h.dirty_entries.is_empty() { return h.clone(); }
+    let kept: Vec<DirtyStatusEntry> = h.dirty_entries.iter().filter(|e| rel_files.iter().any(|t| dirty_entry_matches_touched(e, t)) || (!e.untracked && has_root)).cloned().collect();
+    let dirty_files = if kept.len() == h.dirty_entries.len() { h.dirty_files.max(kept.len()) } else { kept.len() };
+    let dirty_lines = if dirty_files == 0 { 0 } else if kept.len() == h.dirty_entries.len() || kept.iter().any(|e| !e.untracked) { h.dirty_lines } else { 0 };
+    RepoCheckpointHealth { dirty_files, dirty_lines, dirty_entries: kept, ..h.clone() }
+}
 fn fmt_age_hours(secs: u64) -> String { if secs >= 48 * 3600 { format!("{}d", secs / 86_400) } else if secs >= 3600 { format!("{}h", secs / 3600) } else { format!("{}m", (secs / 60).max(1)) } }
 pub fn inspect_repo_checkpoint_health(dir: &Path) -> Option<RepoCheckpointHealth> {
     if !dir.is_dir() { return None; }
     let d = dir.to_string_lossy();
     let go = |a: &[&str]| Command::new("git").args(["-C", &d]).args(a).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
     if go(&["rev-parse", "--is-inside-work-tree"]).as_deref().map(str::trim) != Some("true") { return None; }
-    let mut h = RepoCheckpointHealth { dirty_files: go(&["status", "--porcelain"]).map_or(0, |s| s.lines().filter(|l| !l.trim().is_empty()).count()), ..Default::default() };
+    let dirty_entries = go(&["status", "--porcelain"]).map(|s| parse_git_status_porcelain(&s)).unwrap_or_default();
+    let mut h = RepoCheckpointHealth { dirty_files: dirty_entries.len(), dirty_entries, ..Default::default() };
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|x| x.as_secs()).unwrap_or(0);
     if h.dirty_files > 0 {
         if let Some(ns) = go(&["diff", "HEAD", "--numstat"]).or_else(|| go(&["diff", "--cached", "--numstat"])) {
@@ -385,8 +463,10 @@ pub fn format_repo_checkpoint_notice(folder: &str, h: &RepoCheckpointHealth, rem
     if h.commits_ahead > 0 { if let Some(age) = h.secs_since_last_push.filter(|&s| s > 4 * 3600) { pr.push(format!("unpushed for {}", fmt_age_hours(age))); } }
     if cr.is_empty() && pr.is_empty() { return None; }
     let via = remote_device.filter(|d| !d.trim().is_empty()).map(|d| format!(" via `{d}_shell`")).unwrap_or_default();
+    let flist = format_dirty_file_list(&h.dirty_entries, h.dirty_files);
+    let lp = if flist.is_empty() { String::new() } else { format!("{flist} — ") };
     let mut parts = Vec::new();
-    if !cr.is_empty() { parts.push(format!("Checkpoint commit required in `{f}` ({}): run `git -C \"{f}\" status --short` then `git -C \"{f}\" add <verified-files> && git -C \"{f}\" commit -m \"<focused summary>\"`{via} (never stage secrets or build artifacts).", cr.join(", "))); }
+    if !cr.is_empty() { parts.push(format!("Checkpoint commit required in `{f}` ({}): {lp}run `git -C \"{f}\" status --short` then `git -C \"{f}\" add <verified-files> && git -C \"{f}\" commit -m \"<focused summary>\"`{via} (never stage secrets or build artifacts).", cr.join(", "))); }
     if !pr.is_empty() { parts.push(format!("Push reminder for `{f}` ({}): run a non-force `git -C \"{f}\" push`{via} (NEVER force-push).", pr.join(", "))); }
     Some((!cr.is_empty(), parts.join(" ")))
 }
@@ -394,12 +474,42 @@ pub fn format_remote_checkpoint_fallback(folder: &str, device: &str, edited_coun
     let (f, cnt) = (folder.trim(), if edited_count > 0 { format!("{edited_count} remote edit(s)") } else { "remote edits".into() });
     format!("Remote workspace checkpoint required in `{f}` ({cnt} via `{device}` with no subsequent commit): run `git -C \"{f}\" status --short && git -C \"{f}\" add <verified-files> && git -C \"{f}\" commit -m \"<focused summary>\"` via `{device}_shell` (never stage secrets/build artifacts; non-force `git -C \"{f}\" push` only when ready, NEVER force-push).")
 }
+fn is_tmp_or_dev_path(p: &str) -> bool {
+    let s = p.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    s.is_empty() || matches!(s, "/dev/null" | "/dev/stderr" | "/dev/stdout" | "/tmp" | "/var/tmp" | "/private/tmp") || s.starts_with("/tmp/") || s.starts_with("/var/tmp/") || s.starts_with("/private/tmp/")
+}
+fn shell_redirect_targets(cmd: &str) -> Vec<String> {
+    let (mut out, mut q, mut esc, chars, mut i) = (Vec::new(), None::<char>, false, cmd.chars().collect::<Vec<_>>(), 0);
+    while i < chars.len() {
+        let c = chars[i];
+        if esc { esc = false; i += 1; continue; }
+        if let Some(qc) = q { if c == '\\' && qc == '"' { esc = true; } else if c == qc { q = None; } i += 1; continue; }
+        if c == '\\' { esc = true; i += 1; continue; }
+        if c == '\'' || c == '"' { q = Some(c); i += 1; continue; }
+        if c == '>' {
+            i += 1; if i < chars.len() && chars[i] == '>' { i += 1; }
+            if i < chars.len() && chars[i] == '&' { i += 1; while i < chars.len() && chars[i].is_ascii_digit() { i += 1; } continue; }
+            while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+            let (mut tok, mut tq) = (String::new(), None::<char>);
+            while i < chars.len() {
+                let ch = chars[i];
+                if let Some(qc) = tq { if ch == qc { tq = None; } else { tok.push(ch); } i += 1; continue; }
+                if ch == '\'' || ch == '"' { tq = Some(ch); i += 1; continue; }
+                if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | ')' | '<' | '>') { break; }
+                tok.push(ch); i += 1;
+            }
+            if !tok.is_empty() { out.push(tok); }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
 pub fn is_remote_shell_mutating(cmd: &str) -> bool {
     let t = cmd.trim();
     if t.is_empty() || git_commit_target(t, "").is_some() { return false; }
+    if shell_redirect_targets(t).iter().any(|dst| !is_tmp_or_dev_path(dst)) { return true; }
     let low = t.to_ascii_lowercase();
-    let stripped = low.replace("2>&1", "").replace("2>/dev/null", "").replace("2> /dev/null", "").replace(">/dev/null", "").replace("> /dev/null", "");
-    if stripped.contains('>') || stripped.contains("<<") { return true; }
     for seg in low.split([';', '\n', '|']).flat_map(|s| s.split("&&")) {
         let mut toks = seg.split_whitespace().peekable();
         while toks.peek().is_some_and(|w| *w == "sudo" || *w == "env" || (w.contains('=') && !w.starts_with('-'))) { toks.next(); }
@@ -410,34 +520,70 @@ pub fn is_remote_shell_mutating(cmd: &str) -> bool {
             while let Some(a) = toks.next() { if matches!(a, "-c" | "-C" | "--git-dir" | "--work-tree") { toks.next(); } else if !a.starts_with('-') { sub = a; break; } }
             if matches!(sub, "apply" | "merge" | "rebase" | "cherry-pick" | "am" | "revert" | "rm" | "mv" | "checkout" | "restore" | "reset" | "stash") { return true; }
         }
-        if matches!(b, "python" | "python3" | "node" | "ruby") && ["write_text", "writefilesync", "open(", "fs.write"].iter().any(|k| seg.contains(k)) { return true; }
+        if matches!(b, "python" | "python3" | "node" | "ruby") {
+            let body = if seg.contains("<<") { low.as_str() } else { seg };
+            if ["write_text", "write_bytes", "writefilesync", "fs.write", ".write(", ".writelines(", "json.dump("].iter().any(|k| body.contains(k))
+                || (body.contains("open(") && ["'w", "\"w", "'a", "\"a", "'x", "\"x", "r+", "w+", "a+", "mode="].iter().any(|k| body.contains(k)))
+            { return true; }
+        }
     }
     false
 }
-pub fn extract_remote_repo_folder(path_or_cmd: &str, fallback_folder: &str) -> Option<String> {
-    let clean = |raw: &str| { let s = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).trim_end_matches('/'); (!s.is_empty() && s != "/" && s != "." && !s.starts_with("/tmp") && !s.starts_with("/var/tmp")).then(|| s.to_string()) };
-    let (mut prev_cd, mut prev_c) = (false, false);
-    for raw in path_or_cmd.trim().split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|')) {
-        let tok = raw.trim_matches(|c| matches!(c, '"' | '\''));
-        if tok.is_empty() { continue; }
-        if prev_cd { prev_cd = false; if !tok.starts_with('-') { if let Some(d) = clean(tok) { return Some(d); } } continue; }
-        if prev_c { prev_c = false; if let Some(d) = clean(tok) { return Some(d); } continue; }
-        if tok == "cd" { prev_cd = true; } else if tok == "-C" { prev_c = true; } else if let Some(r) = tok.strip_prefix("-C").filter(|r| r.starts_with('/') || r.starts_with('~')) { if let Some(d) = clean(r) { return Some(d); } }
-    }
-    if let Some(fb) = clean(fallback_folder) { return Some(fb); }
-    let p = path_or_cmd.trim().trim_matches(|c| matches!(c, '"' | '\''));
+fn clean_remote_dir(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).trim_end_matches('/');
+    (!s.is_empty() && s != "/" && s != "." && !is_tmp_or_dev_path(s)).then(|| s.to_string())
+}
+fn repo_root_from_path(raw: &str, fb: Option<&str>) -> Option<String> {
+    let p = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    if p.is_empty() || is_tmp_or_dev_path(p) { return None; }
+    if let Some(f) = fb { if repo_relative_path(f, p).is_some() { return Some(f.to_string()); } }
     if let Some(rest) = p.strip_prefix("/Users/") { let mut s = rest.split('/').filter(|x| !x.is_empty()); if let (Some(u), Some(r)) = (s.next(), s.next()) { return Some(format!("/Users/{u}/{r}")); } }
     p.strip_prefix("~/").and_then(|rest| rest.split('/').find(|x| !x.is_empty())).map(|r| format!("~/{r}"))
 }
+pub fn extract_remote_repo_folder(path_or_cmd: &str, fallback_folder: &str) -> Option<String> {
+    let trimmed = path_or_cmd.trim();
+    if trimmed.is_empty() { return None; }
+    let (fb, mut prev_cd, mut prev_c) = (clean_remote_dir(fallback_folder), false, false);
+    for raw in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|')) {
+        let tok = raw.trim_matches(|c| matches!(c, '"' | '\''));
+        if tok.is_empty() { continue; }
+        if prev_cd { prev_cd = false; if !tok.starts_with('-') { if let Some(d) = clean_remote_dir(tok) { return Some(d); } } continue; }
+        if prev_c { prev_c = false; if let Some(d) = clean_remote_dir(tok) { return Some(d); } continue; }
+        if tok == "cd" { prev_cd = true; } else if tok == "-C" { prev_c = true; } else if let Some(r) = tok.strip_prefix("-C").filter(|r| r.starts_with('/') || r.starts_with('~')) { if let Some(d) = clean_remote_dir(r) { return Some(d); } }
+    }
+    if !trimmed.chars().any(char::is_whitespace) {
+        if let Some(d) = repo_root_from_path(trimmed, fb.as_deref()) { return Some(d); }
+        return (!(is_tmp_or_dev_path(trimmed) || trimmed.starts_with('/') || trimmed.starts_with("~/"))).then_some(fb).flatten();
+    }
+    for dst in shell_redirect_targets(trimmed) { if let Some(d) = repo_root_from_path(&dst, fb.as_deref()) { return Some(d); } }
+    for raw in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | ',' | '=')) {
+        let tok = raw.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        if (tok.starts_with('/') || tok.starts_with("~/")) && !is_tmp_or_dev_path(tok) { if let Some(d) = repo_root_from_path(tok, fb.as_deref()) { return Some(d); } }
+    }
+    None
+}
+pub fn extract_remote_shell_touched_paths(cmd: &str, repo_folder: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |p: String| { if !p.is_empty() && !out.contains(&p) { out.push(p); } };
+    for dst in shell_redirect_targets(cmd) { if !is_tmp_or_dev_path(&dst) && repo_relative_path(repo_folder, &dst).is_some() { push(dst); } }
+    for raw in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | ',' | '=')) {
+        let tok = raw.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        if (tok.starts_with('/') || tok.starts_with("~/")) && !is_tmp_or_dev_path(tok) && repo_relative_path(repo_folder, tok).is_some_and(|r| !r.is_empty()) { push(tok.to_string()); }
+    }
+    out
+}
 pub fn remote_repo_probe_command(folder: &str) -> String {
     let esc = folder.trim().replace('\'', "'\\''");
-    format!("d='{esc}'; git -C \"$d\" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {{ printf 'HIVE_NOT_GIT\\n'; exit 0; }}; df=$(git -C \"$d\" status --porcelain | wc -l | tr -d ' '); dl=$(git -C \"$d\" diff HEAD --numstat 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {{s+=$1+$2}} END {{print s+0}}'); lc=$(git -C \"$d\" log -1 --format=%ct 2>/dev/null || echo 0); ah=$(git -C \"$d\" rev-list --count @{{u}}..HEAD 2>/dev/null || echo 0); pu=$(if [ \"${{ah:-0}}\" -gt 0 ]; then git -C \"$d\" rev-list --reverse --format=%ct @{{u}}..HEAD 2>/dev/null | awk '/^[0-9]+$/ {{print; exit}}'; else echo 0; fi); printf 'HIVE_GIT %s %s %s %s %s %s\\n' \"$df\" \"${{dl:-0}}\" \"${{lc:-0}}\" \"${{ah:-0}}\" \"${{pu:-0}}\" \"$(date +%s)\"")
+    format!("d='{esc}'; git -C \"$d\" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {{ printf 'HIVE_NOT_GIT\\n'; exit 0; }}; st=$(git -C \"$d\" status --porcelain 2>/dev/null); df=$(printf '%s\\n' \"$st\" | awk 'NF{{c++}} END{{print c+0}}'); dl=$(git -C \"$d\" diff HEAD --numstat 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {{s+=$1+$2}} END {{print s+0}}'); lc=$(git -C \"$d\" log -1 --format=%ct 2>/dev/null || echo 0); ah=$(git -C \"$d\" rev-list --count @{{u}}..HEAD 2>/dev/null || echo 0); pu=$(if [ \"${{ah:-0}}\" -gt 0 ]; then git -C \"$d\" rev-list --reverse --format=%ct @{{u}}..HEAD 2>/dev/null | awk '/^[0-9]+$/ {{print; exit}}'; else echo 0; fi); printf 'HIVE_GIT %s %s %s %s %s %s\\n' \"$df\" \"${{dl:-0}}\" \"${{lc:-0}}\" \"${{ah:-0}}\" \"${{pu:-0}}\" \"$(date +%s)\"; if [ -n \"$st\" ]; then printf '%s\\n' \"$st\" | head -n 64 | sed 's/^/HIVE_STATUS:/'; fi")
 }
 pub fn parse_remote_repo_probe(output: &str) -> Option<RepoCheckpointHealth> {
     let cols: Vec<&str> = output.lines().find(|l| l.trim_start().starts_with("HIVE_GIT "))?.split_whitespace().collect();
     if cols.len() < 7 { return None; }
     let (df, dl, lc, ah, pu, now_s): (usize, usize, u64, usize, u64, u64) = (cols[1].parse().ok()?, cols[2].parse().ok()?, cols[3].parse().ok()?, cols[4].parse().ok()?, cols[5].parse().ok()?, cols[6].parse().ok()?);
-    Some(RepoCheckpointHealth { dirty_files: df, dirty_lines: dl, secs_since_last_commit: (lc > 0).then(|| now_s.saturating_sub(lc)), commits_ahead: ah, secs_since_last_push: (ah > 0 && pu > 0).then(|| now_s.saturating_sub(pu)) })
+    let status_raw = output.lines().filter_map(|l| l.trim_start().strip_prefix("HIVE_STATUS:")).collect::<Vec<_>>().join("\n");
+    let dirty_entries = parse_git_status_porcelain(&status_raw);
+    let dirty_files = if dirty_entries.is_empty() { df } else { df.max(dirty_entries.len()) };
+    Some(RepoCheckpointHealth { dirty_files, dirty_lines: dl, secs_since_last_commit: (lc > 0).then(|| now_s.saturating_sub(lc)), commits_ahead: ah, secs_since_last_push: (ah > 0 && pu > 0).then(|| now_s.saturating_sub(pu)), dirty_entries })
 }
 
 #[cfg(test)]
@@ -517,7 +663,7 @@ mod scoped_tests {
         let h1 = inspect_repo_checkpoint_health(&dir).unwrap();
         let (nc, msg) = format_repo_checkpoint_notice(&ds, &h1, None, false).unwrap();
         assert!(nc && h1.dirty_lines >= 250 && msg.contains(&format!("git -C \"{ds}\"")) && msg.contains("uncommitted lines"));
-        let stale = RepoCheckpointHealth { dirty_files: 2, dirty_lines: 20, secs_since_last_commit: Some(15 * 3600), commits_ahead: 12, secs_since_last_push: Some(5 * 3600) };
+        let stale = RepoCheckpointHealth { dirty_files: 2, dirty_lines: 20, secs_since_last_commit: Some(15 * 3600), commits_ahead: 12, secs_since_last_push: Some(5 * 3600), ..Default::default() };
         let (nc2, m2) = format_repo_checkpoint_notice("/Users/you/demo-app", &stale, Some("mac"), false).unwrap();
         assert!(nc2 && m2.contains("15h") && m2.contains("mac_shell") && m2.contains("12 commits ahead") && m2.contains("NEVER force-push"));
         let pr = parse_remote_repo_probe("HIVE_GIT 9 310 1000 11 2000 60000\n").unwrap();

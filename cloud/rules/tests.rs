@@ -829,6 +829,89 @@ fn passive_waiting_placeholder_blocks_parked_reminders_and_allows_real_decisions
     assert!(verifiers::check_passive_waiting_placeholder("Parked until ready", "Enter config", &[], &[json!({"id": "k", "label": "Key", "kind": "text"})]).is_none());
 }
 
+#[test]
+fn checkpoint_porcelain_parsing_remote_probe_and_subagent_filtering() {
+    // 1. Porcelain parsing preserves leading spaces on ` M path` and parses untracked dirs like `?? scratch/` cleanly.
+    let parsed = parse_git_status_porcelain(" M src/app.rs\n?? scratch/\nM  src/lib.rs\nR  src/old.rs -> src/new.rs\n?? \"media dir/\"\nM src/trimmed.rs\n!! ignored/\n");
+    assert_eq!(parsed.len(), 6, "parsed={parsed:?}");
+    assert_eq!((parsed[0].code.as_str(), parsed[0].path.as_str(), parsed[0].untracked), (" M", "src/app.rs", false));
+    assert_eq!((parsed[1].code.as_str(), parsed[1].path.as_str(), parsed[1].untracked), ("??", "scratch/", true));
+    assert_eq!((parsed[2].code.as_str(), parsed[2].path.as_str(), parsed[2].untracked), ("M ", "src/lib.rs", false));
+    assert_eq!((parsed[3].code.as_str(), parsed[3].path.as_str(), parsed[3].untracked), ("R ", "src/new.rs", false));
+    assert_eq!((parsed[4].code.as_str(), parsed[4].path.as_str(), parsed[4].untracked), ("??", "media dir/", true));
+    assert_eq!((parsed[5].code.as_str(), parsed[5].path.as_str(), parsed[5].untracked), (" M", "src/trimmed.rs", false));
+
+    // 2. Formatting dirty file paths NEVER renders a blank list after `(N dirty file(s)): `.
+    let untracked_only = parse_remote_repo_probe("HIVE_GIT 1 0 1000 0 0 2000\nHIVE_STATUS:?? scratch/\n").unwrap();
+    assert_eq!(untracked_only.dirty_files, 1);
+    let (_, notice_u) = format_repo_checkpoint_notice("/tmp/demo-repo", &untracked_only, Some("mac"), true).unwrap();
+    assert!(notice_u.contains("(1 dirty file(s)): `scratch/`"), "got: {notice_u}");
+
+    let tracked_and_untracked = parse_remote_repo_probe("HIVE_GIT 2 14 1000 0 0 2000\nHIVE_STATUS: M src/app.rs\nHIVE_STATUS:?? scratch/\n").unwrap();
+    assert_eq!(tracked_and_untracked.dirty_entries.len(), 2);
+    let (_, notice_both) = format_repo_checkpoint_notice("/tmp/demo-repo", &tracked_and_untracked, Some("mac"), true).unwrap();
+    assert!(notice_both.contains("(2 dirty file(s)): `src/app.rs`, `scratch/`"), "got: {notice_both}");
+
+    // 3. Filtering drops unrelated pre-existing untracked dirs and zero-edit repos, while keeping edited tracked files.
+    let zero_edits = filter_checkpoint_health_for_agent("/tmp/demo-repo", &untracked_only, &[], false);
+    assert_eq!(zero_edits.dirty_files, 0);
+    assert!(format_repo_checkpoint_notice("/tmp/demo-repo", &zero_edits, Some("mac"), true).is_none());
+
+    let other_dir_edits = filter_checkpoint_health_for_agent("/tmp/demo-repo", &tracked_and_untracked, &["/tmp/work/out.txt".into(), "/Users/you/other-repo/a.rs".into()], false);
+    assert_eq!(other_dir_edits.dirty_files, 0);
+    assert!(format_repo_checkpoint_notice("/tmp/demo-repo", &other_dir_edits, Some("mac"), true).is_none());
+
+    let shell_on_untracked_only = filter_checkpoint_health_for_agent("/tmp/demo-repo", &untracked_only, &[], true);
+    assert_eq!(shell_on_untracked_only.dirty_files, 0);
+    assert!(format_repo_checkpoint_notice("/tmp/demo-repo", &shell_on_untracked_only, Some("mac"), true).is_none());
+
+    let tracked_edit = filter_checkpoint_health_for_agent("/tmp/demo-repo", &tracked_and_untracked, &["/tmp/demo-repo/src/app.rs".into()], false);
+    assert_eq!(tracked_edit.dirty_files, 1);
+    let (need_c, notice_tracked) = format_repo_checkpoint_notice("/tmp/demo-repo", &tracked_edit, Some("mac"), true).unwrap();
+    assert!(need_c && notice_tracked.contains("(1 dirty file(s)): `src/app.rs`") && !notice_tracked.contains("scratch/"), "got: {notice_tracked}");
+
+    let shell_tracked_edit = filter_checkpoint_health_for_agent("/tmp/demo-repo", &tracked_and_untracked, &[], true);
+    assert_eq!(shell_tracked_edit.dirty_files, 1);
+    let (_, notice_shell) = format_repo_checkpoint_notice("/tmp/demo-repo", &shell_tracked_edit, Some("mac"), true).unwrap();
+    assert!(notice_shell.contains("(1 dirty file(s)): `src/app.rs`") && !notice_shell.contains("scratch/"), "got: {notice_shell}");
+
+    // 4. Remote shell mutation & folder extraction ignore /tmp work, read-only python open(), and unrelated repos.
+    assert!(!is_remote_shell_mutating("cd /Users/you/demo-repo && python3 -c \"print(open('README.md').read())\""));
+    assert!(!is_remote_shell_mutating("cd /Users/you/demo-repo && cargo test > /tmp/out.log 2>&1"));
+    assert!(is_remote_shell_mutating("cd /Users/you/demo-repo && echo ok > src/new.txt"));
+    assert_eq!(extract_remote_repo_folder("mkdir -p /tmp/work && cp /tmp/a /tmp/work/b", "/Users/you/demo-repo"), None);
+    assert_eq!(extract_remote_repo_folder("/tmp/work/script.py", "/Users/you/demo-repo"), None);
+    assert_eq!(extract_remote_repo_folder("/Users/you/other-repo/src/x.rs", "/Users/you/demo-repo"), Some("/Users/you/other-repo".into()));
+    assert_eq!(extract_remote_repo_folder("/Users/you/demo-repo/src/app.rs", "/Users/you/demo-repo"), Some("/Users/you/demo-repo".into()));
+
+    // 5. Real temp git repo check (local inspect + live remote_repo_probe_command on unix).
+    let root = mk_git_temp("ckpt-porcelain");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/app.rs"), "pub fn app() {}\n").unwrap();
+    git_cmd(&root, &["add", "."]);
+    git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    std::fs::create_dir_all(root.join("scratch")).unwrap();
+    std::fs::write(root.join("scratch/clip.bin"), [0u8, 1, 2, 3]).unwrap();
+    let h_local = inspect_repo_checkpoint_health(&root).unwrap();
+    assert_eq!(h_local.dirty_files, 1);
+    assert_eq!(h_local.dirty_entries[0], DirtyStatusEntry { code: "??".into(), path: "scratch/".into(), untracked: true });
+    let (_, m_local) = format_repo_checkpoint_notice(&root.to_string_lossy(), &h_local, None, true).unwrap();
+    assert!(m_local.contains("(1 dirty file(s)): `scratch/`"), "got: {m_local}");
+
+    std::fs::write(root.join("src/app.rs"), "pub fn app() { let _ = 1; }\n").unwrap();
+    #[cfg(unix)]
+    {
+        let cmd = remote_repo_probe_command(&root.to_string_lossy());
+        let out = std::process::Command::new("sh").args(["-c", &cmd]).output().unwrap();
+        assert!(out.status.success());
+        let probed = parse_remote_repo_probe(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        assert_eq!(probed.dirty_files, 2);
+        assert!(probed.dirty_entries.iter().any(|e| !e.untracked && e.path == "src/app.rs"), "entries={:?}", probed.dirty_entries);
+        assert!(probed.dirty_entries.iter().any(|e| e.untracked && e.path == "scratch/"), "entries={:?}", probed.dirty_entries);
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]
