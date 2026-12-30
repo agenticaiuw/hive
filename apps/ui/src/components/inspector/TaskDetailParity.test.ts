@@ -153,8 +153,27 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     });
     flushSync();
     expect(host.querySelector('[data-structured-review="60"]')).not.toBeNull();
-    expect(host.querySelector('[data-followup-open-note="1"]')?.textContent).toContain('decision stays open');
+    expect(host.querySelector('[data-followup-open-note="1"]')).toBeNull();
     unmount(cFollowup);
+
+    // Park for later aligns inside .sr-acts, hideWhy suppresses duplicate summary line, and selecting an option quotes it inline instead of auto-submitting
+    const optQuote = vi.fn();
+    const cOptQuote = mount(TaskDetailView, {
+      target: host,
+      props: {
+        task: { id: 64, title: 'Updates layout', status: 'needs', clarify: { question: 'Pick layout', why: 'Duplicate summary text', options: [{ label: 'Option A', detail: 'Updates only while working' }, { label: 'Not now' }] } },
+        outcome: { id: 64, title: 'Updates layout', status: 'needs', outcome: 'Full deliverable above', clarify: { question: 'Pick layout', why: 'Duplicate summary text', options: [{ label: 'Option A', detail: 'Updates only while working' }, { label: 'Not now' }] } },
+        devMode: false, now: 1_700_000_000_000, onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: optQuote,
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-structured-review="64"]')?.textContent).not.toContain('Duplicate summary text');
+    expect(host.querySelector('[data-park-task="64"]')?.closest('.sr-acts')).not.toBeNull();
+    expect(host.querySelector('[data-park-task="64"]')?.closest('.sr-head')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-clarify-option="Option A"]')!.click(); flushSync();
+    expect(optQuote).toHaveBeenCalledWith(expect.objectContaining({ kind: 'decision', label: 'Option A', taskId: 64 }));
+    expect(calls.some((c) => c.url === '/api/tasks/64/clarify')).toBe(false);
+    unmount(cOptQuote);
 
     // Idle task renders 1-click Resume immediately; error card shows provider switch + Park for later
     const c3 = mount(StructuredReviewCard, { target: host, props: { task: { id: 57, title: 'Parked', status: 'idle' }, onresume } });
@@ -422,5 +441,18 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(host.querySelector('[data-inline-quote="1"]')).toBeNull();
     expect(host.querySelector('[data-outcome-card="1"]')?.textContent).toContain('Working on your request…');
     unmount(dupTitleView);
+
+    // ActivityTimeline displays local step timestamps when step.at is present
+    const timeView = mount(TaskDetailView, {
+      target: host,
+      props: {
+        ...props,
+        task: { id: 76, title: 'Live log timestamps', status: 'working' },
+        outcome: { id: 76, title: 'Live log timestamps', status: 'working', outcome: 'Running checks', steps: [{ id: 1, at: 1_700_000_000_000, who: 'command', text: 'cargo test' }] },
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-step-time="1"]')?.textContent?.trim()).toBeTruthy();
+    unmount(timeView);
   });
 });

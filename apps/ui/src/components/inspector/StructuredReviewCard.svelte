@@ -4,8 +4,8 @@
   import { linkifyPlainText } from '../../lib/utils/format.js';
   import { handleHiveLinkClick } from '../../lib/utils/hive-links.js';
 
-  let { task, clarify = null, why = '', need = '', isError = false, provider = '', onchoose, onsubmitted, onpark, onresume, onopenhivelink }: {
-    task: HiveTask; clarify?: ExtendedTaskClarify | TaskClarify | null; why?: string; need?: string; isError?: boolean; provider?: string;
+  let { task, clarify = null, why = '', need = '', isError = false, provider = '', hideWhy = false, onchoose, onsubmitted, onpark, onresume, onopenhivelink }: {
+    task: HiveTask; clarify?: ExtendedTaskClarify | TaskClarify | null; why?: string; need?: string; isError?: boolean; provider?: string; hideWhy?: boolean;
     onchoose?: (opt: ClarifyOption, index: number) => void; onsubmitted?: (taskId: number) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void; onopenhivelink?: (href: string) => void;
   } = $props();
 
@@ -46,7 +46,7 @@
   const missingIds = $derived(missingFor(vals));
   const canApproveRecommended = $derived(fields.some((f) => Boolean(recVals[f.id]?.trim())) && missingFor(recVals).size === 0);
   const promptText = $derived((clarify?.question || need || task.need || '').trim()), whyText = $derived((clarify?.why || why || task.why || '').trim());
-  const showWhy = $derived(Boolean(whyText && (!promptText || !promptText.toLowerCase().includes(whyText.slice(0, 24).toLowerCase()))));
+  const showWhy = $derived(Boolean(!hideWhy && whyText && (!promptText || !promptText.toLowerCase().includes(whyText.slice(0, 24).toLowerCase()))));
   const signedInAccounts = $derived(accounts.filter((a) => a.signed_in !== false));
 
   $effect(() => {
@@ -88,7 +88,7 @@
   <section class="sr-wrap" data-review-done={task.id}><span class="sr-ok">{doneMsg}</span></section>
 {:else if showError}
   <section class="sr-wrap sr-err" data-needs-error-card={task.id}>
-    <div class="sr-head"><span class="sr-alert-lbl">Needs attention</span><button type="button" class="btn ghost" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button></div>
+    <div class="sr-head"><span class="sr-alert-lbl">Needs attention</span></div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     {#if whyText}<div class="sr-q" onclick={onLinkClick}>{@html linkifyPlainText(whyText)}</div>{/if}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -96,15 +96,15 @@
     <div class="sr-acts">
       {#if signedInAccounts.length > 0}{#each signedInAccounts as acc, i (acc.id)}<button type="button" class={['btn', (provider ? acc.id === provider : i === 0) && 'primary']} data-retry-provider={acc.id} disabled={busy} onclick={() => void handleRetry(acc.id)}>{provider && acc.id !== provider ? `Switch to ${acc.label || acc.id}` : `Retry with ${acc.label || acc.id}`}</button>{/each}
       {:else}<button type="button" class="btn primary" data-retry-task={task.id} disabled={busy} onclick={() => void handleRetry(provider)}>Retry task</button>{/if}
+      <button type="button" class="btn ghost sr-opt" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>
     </div>{#if err}<div class="sr-err-txt">{err}</div>{/if}
   </section>
 {:else if fields.length > 0 || options.length > 0 || (effStatus === 'needs' && (promptText || whyText))}
   <section class="sr-wrap" data-decision-card="1" data-structured-review={task.id}>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="sr-head"><div class="sr-q" onclick={onLinkClick}>{@html linkifyPlainText(promptText || 'Review details before continuing')}</div><div class="sr-acts">{#if fields.length > 0 && hasAnyInput}<button type="button" class="btn ghost" data-reset-defaults="1" disabled={busy} onclick={() => { vals = { ...emptyVals }; attempted = false; err = ''; }}>Clear</button>{/if}{#if effStatus === 'needs'}<button type="button" class="btn ghost" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div></div>
+    <div class="sr-head"><div class="sr-q" onclick={onLinkClick}>{@html linkifyPlainText(promptText || 'Review details before continuing')}</div>{#if fields.length > 0 && hasAnyInput}<button type="button" class="btn ghost" data-reset-defaults="1" disabled={busy} onclick={() => { vals = { ...emptyVals }; attempted = false; err = ''; }}>Clear</button>{/if}</div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     {#if showWhy}<div class="muted" onclick={onLinkClick}>{@html linkifyPlainText(whyText)}</div>{/if}
-    {#if effStatus === 'working' && (fields.length > 0 || options.length > 0)}<div class="muted" data-followup-open-note="1">Answering your follow-up — decision stays open until you choose.</div>{/if}
     {#if fields.length > 0}
       <div class="sr-fields">
         {#each fields as f (f.id)}
@@ -123,9 +123,9 @@
           </div>
         {/each}
       </div>
-      <div class="sr-acts"><button type="button" class="btn primary" data-submit-review="1" disabled={busy} onclick={() => void submitFields()}>{busy ? 'Submitting…' : 'Submit response'}</button>{#if canApproveRecommended}<button type="button" class="btn" data-approve-recommended="1" disabled={busy} onclick={() => void approveRecommended()}>Approve recommended</button>{/if}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button></div>
+      <div class="sr-acts"><button type="button" class="btn primary" data-submit-review="1" disabled={busy} onclick={() => void submitFields()}>{busy ? 'Submitting…' : 'Submit response'}</button>{#if canApproveRecommended}<button type="button" class="btn" data-approve-recommended="1" disabled={busy} onclick={() => void approveRecommended()}>Approve recommended</button>{/if}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button>{#if effStatus === 'needs'}<button type="button" class="btn ghost sr-opt" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div>
     {:else if options.length > 0}
-      <div class="sr-acts">{#each options as opt, i (opt.label)}<button type="button" class="btn sr-opt" data-clarify-option={opt.value ?? opt.label} title={opt.detail || undefined} disabled={busy} onclick={() => void pickOption(opt, i)}><span>{opt.label}</span>{#if opt.recommended}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button></div>
+      <div class="sr-acts">{#each options as opt, i (opt.label)}<button type="button" class="btn sr-opt" data-clarify-option={opt.value ?? opt.label} title={opt.detail || undefined} disabled={busy} onclick={() => void pickOption(opt, i)}><span>{opt.label}</span>{#if opt.recommended}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button>{#if effStatus === 'needs'}<button type="button" class="btn ghost sr-opt" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div>
     {/if}
     {#if customOpen || (fields.length === 0 && options.length === 0 && effStatus === 'needs')}
       <div class="sr-custom" data-clarify-custom-form="1">
@@ -137,11 +137,11 @@
   </section>
 {/if}
 <style>
-  .sr-wrap { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-  .sr-err { padding: 12px 14px; border-radius: var(--r-control); background: var(--alert-bg); border-top: 1px solid var(--alert-line); border-bottom: 1px solid var(--alert-line); }
+  .sr-wrap { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
+  .sr-err { padding: 12px 14px; border-radius: var(--r-control); background: var(--alert-bg); }
   .sr-head, .sr-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .sr-head { justify-content: space-between; }
   .sr-q { font-weight: 500; color: var(--text); } .sr-fields { display: flex; flex-direction: column; gap: 10px; }
-  .sr-field { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .sr-field { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }
   .sr-lbl { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-meta); color: var(--muted); }
   .sr-alert-lbl, .sr-err-txt { font-size: var(--t-meta); color: var(--alert); } .sr-ok { font-size: var(--t-meta); color: var(--good); font-weight: 500; }
   .sr-opt { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; } .sr-rec-badge { font-size: 11px; font-weight: 500; color: var(--muted); background: var(--surface-2); padding: 1px 6px; border-radius: 999px; line-height: 1.4; }
