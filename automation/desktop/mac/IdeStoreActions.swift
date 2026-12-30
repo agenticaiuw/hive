@@ -168,6 +168,15 @@ extension IdeStore {
     }
     func openHiveTarget(_ target: String, projectSlug: String? = nil, baseDir: String? = nil) {
         if target == "hive://apps" { show(.apps); return }
+        if target.hasPrefix("hive://rule/") || target.hasPrefix("hive://rules/") {
+            let tail = target.hasPrefix("hive://rules/") ? String(target.dropFirst("hive://rules/".count)) : String(target.dropFirst("hive://rule/".count))
+            let rawId = String(tail.split(separator: "?", maxSplits: 1).first ?? tail[...]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let rid = Int(rawId), rid > 0 {
+                settingsTab = "rules"; settingsOverlay = .rules; kbFocusTarget = "r:\(rid)"; kbViewRev += 1
+                NotificationCenter.default.post(name: FileMentionLinker.dismissOverlayNotification, object: nil)
+                show(.devices); return
+            }
+        }
         if target == "hive://devices" || target == "hive://settings" || target.hasPrefix("hive://settings?") {
             if let q = target.split(separator: "?", maxSplits: 1).dropFirst().first,
                let tab = q.split(separator: "&").first(where: { $0.hasPrefix("tab=") }) {
@@ -181,7 +190,7 @@ extension IdeStore {
                let tab = q.split(separator: "&").first(where: { $0.hasPrefix("tab=") }) {
                 let t = String(tab.dropFirst(4))
                 switch t {
-                case "rules": settingsTab = "rules"; settingsOverlay = .rules; show(.devices); return
+                case "rules": kbFocusTarget = ""; settingsTab = "rules"; settingsOverlay = .rules; show(.devices); return
                 case "brief": settingsTab = "rules"; settingsOverlay = .brief; show(.devices); return
                 case "playbooks": settingsTab = "rules"; settingsOverlay = .playbooks; show(.devices); return
                 case "diagnostics": settingsTab = "advanced"; settingsOverlay = .diagnostics; show(.devices); return
@@ -335,7 +344,7 @@ extension IdeStore {
     func show(_ p: Page, result: String = "") {
         let prevKey = sessionDraftKey; searchResult = result
         if p == .agents && (selectedChat != nil || direct || !attachedPath.isEmpty) { selectedChat = nil; direct = false; attachedPath = ""; runTarget = "all" }
-        if p == .rules { settingsTab = "rules"; settingsOverlay = .rules; page = .devices; if sessionDraftKey != prevKey { loadActiveDraft() }; refreshState(); return }
+        if p == .rules { kbFocusTarget = ""; settingsTab = "rules"; settingsOverlay = .rules; page = .devices; if sessionDraftKey != prevKey { loadActiveDraft() }; refreshState(); return }
         page = p
         if sessionDraftKey != prevKey { loadActiveDraft() }
         refreshState()

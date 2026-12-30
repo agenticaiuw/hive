@@ -638,7 +638,7 @@ async function openSpotlight() {
     const tid = Number(h.task_id) || 0, k = String(h.kind || '').toLowerCase();
     if ((k === 'task' || k === 'outcome') && tid > 0) { if (!byId.has(tid)) byId.set(tid, { id: tid, title: h.title || `Task #${tid}`, project: h.project || '', status: h.status || 'done', updated: Number(h.at) || 0, outcome: '' }); return v5.openTask(tid); }
     if (k === 'prompt') { if (h.project) { v5.openProject(h.project); setTimeout(() => document.querySelector('[data-v5-atfilt="prompts"]')?.click(), 0); return; } if (tid > 0) return v5.openTask(tid); }
-    if (k === 'rule') return openSettingsSubView('kb', 'Agent Rules', 'rules');
+    if (k === 'rule') { const rid = Number(String(h.id || '').match(/(\d+)$/)?.[1] || 0); return openSettingsSubView('kb', 'Agent Rules', 'rules', rid > 0 ? `r:${rid}` : ''); }
     window.__hiveV5SettingsTab?.('knowledge'); v5.openSettings();
   };
   const renderHits = () => {
@@ -660,7 +660,7 @@ async function openSpotlight() {
   for (const o of state.objects || []) add(`obj:${o.id || o.kind}`, 'knowledge', o.title || o.kind, () => v5.openView(`kind:${o.kind}`), { detail: `${o.kind} ${JSON.stringify(o.data)}` });
   find.oninput = onInput; renderHits();
   const [rules, memory] = await Promise.all([api('/api/rules').catch(() => []), api('/api/memory').catch(() => ({}))]); if (openGen > spotGen || find.oninput !== onInput || !spot.open) return;
-  for (const r of rules) add(`rule:${r.id}`, 'rule', r.text, () => openSettingsSubView('kb', 'Agent Rules', 'rules'), { snippet: String(r.scope || ''), detail: `R${r.id}` });
+  for (const r of rules) add(`rule:${r.id}`, 'rule', r.text, () => openSettingsSubView('kb', 'Agent Rules', 'rules', `r:${r.id}`), { snippet: String(r.scope || ''), detail: `R${r.id}` });
   for (const f of normalizeMemoryFacts(memory)) add(`mem:${f.key}`, 'knowledge', f.key, () => { window.__hiveV5SettingsTab?.('knowledge'); v5.openSettings(); }, { snippet: f.value || '', detail: f.origin?.source || '' });
   renderHits();
 }

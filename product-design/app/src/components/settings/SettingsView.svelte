@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { confirmRuleProposal, deleteRule, dismissRuleProposal, dryRunRuleProposal, fetchActiveRules, fetchAutonomy, fetchProposedRules, fetchRuleTriage, resolveTriageCluster, setAutonomyMode } from '../../lib/api/client.js';
+  import { confirmRuleProposal, deleteRule, dismissRuleProposal, dryRunRuleProposal, fetchActiveRules, fetchAutonomy, fetchProposedRules, fetchRuleTriage, resolveTriageCluster, setAutonomyMode, updateRule } from '../../lib/api/client.js';
   import type { ActiveRuleItem, ProposedRule, SettingsTab, TriageCluster } from '../../lib/types/hive.js';
   let { tab, focus = '', devMode, ontab, ondevmode }: { tab: SettingsTab; focus?: string; devMode: boolean; ontab: (t: SettingsTab) => void; ondevmode: (n: boolean) => void } = $props();
   let autonomy = $state('balanced'), proposals = $state<ProposedRule[]>([]), clusters = $state<TriageCluster[]>([]), rules = $state<ActiveRuleItem[]>([]), dryRuns = $state<Record<number, string>>({});
+  let editingId = $state<number | null>(null), editText = $state(''), editScope = $state(''), saving = $state(false), editErr = $state(''), autoFocusedKey = $state('');
+  const focusedRuleId = $derived.by(() => { const m = String(focus || '').trim().match(/^(?:ru?|rule):(\d+)$/i); return m ? Number(m[1]) : 0; });
   $effect(() => {
     (async () => {
       try {
@@ -12,12 +14,27 @@
       } catch {}
     })();
   });
+  const startEdit = (r: ActiveRuleItem): void => { editingId = r.id; editText = r.text; editScope = r.scope || ''; editErr = ''; };
+  const cancelEdit = (): void => { editingId = null; editErr = ''; };
+  const saveEdit = async (id: number): Promise<void> => {
+    const text = editText.trim(), scope = editScope.trim();
+    if (!text || saving) return;
+    saving = true; editErr = '';
+    try { await updateRule(id, { text, scope }); rules = rules.map((r) => (r.id === id ? { ...r, text, scope } : r)); editingId = null; }
+    catch (e) { editErr = e instanceof Error ? e.message : 'Could not save rule.'; }
+    finally { saving = false; }
+  };
+  $effect(() => {
+    if (tab !== 'rules' || !focusedRuleId || autoFocusedKey === focus) return;
+    const hit = rules.find((r) => r.id === focusedRuleId);
+    if (hit) { autoFocusedKey = focus; startEdit(hit); }
+  });
   const setMode = async (m: string): Promise<void> => { autonomy = m; try { await setAutonomyMode(m); } catch {} };
   const dryRun = async (id: number): Promise<void> => { try { const r = await dryRunRuleProposal(id); dryRuns = { ...dryRuns, [id]: r.summary || (r.clean ? 'No conflicts found.' : `${r.false_positive_count ?? 0} matches`) }; } catch {} };
   const confirmProp = async (id: number): Promise<void> => { await confirmRuleProposal(id); proposals = proposals.filter((p) => p.id !== id); };
   const dismissProp = async (id: number): Promise<void> => { await dismissRuleProposal(id); proposals = proposals.filter((p) => p.id !== id); };
   const resolveCl = async (c: TriageCluster, action: 'merge' | 'narrow' | 'keep' | 'archive'): Promise<void> => { await resolveTriageCluster({ cluster_id: c.id, action, member_ids: c.items.map((i) => i.id), merged_text: c.merged_text, scope: c.proposed_scope, entity_kind: c.entity_kind }); clusters = clusters.filter((x) => x.id !== c.id); };
-  const removeRule = async (id: number): Promise<void> => { await deleteRule(id); rules = rules.filter((r) => r.id !== id); };
+  const removeRule = async (id: number): Promise<void> => { await deleteRule(id); if (editingId === id) editingId = null; rules = rules.filter((r) => r.id !== id); };
 </script>
 <div class="col-wrap" data-view="settings">
   <div class="tab-strip" role="tablist" aria-label="Settings sections">
@@ -53,7 +70,18 @@
     </div></section>
   {:else}
     <section class="flat-list">
-      {#each rules as r (r.id)}<div class={['flat-row', focus === `rule:${r.id}` && 'is-hit']} data-active-rule={r.id}><span class="trunc">{r.text}</span><span class="row-end"><span class="pill">{r.scope || 'Global'}</span><button type="button" class="btn ghost" onclick={() => removeRule(r.id)}>Remove rule</button></span></div>
+      {#each rules as r (r.id)}
+        {#if editingId === r.id}
+          <div class={['flat-row', focusedRuleId === r.id && 'is-hit']} style="flex-direction:column;align-items:stretch;gap:8px" data-active-rule={r.id} data-editing-rule={r.id}>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span class="muted">Edit Rule R{r.id}</span></div>
+            <textarea rows={3} data-rule-edit-text={r.id} bind:value={editText} placeholder="Rule wording" style="width:100%;padding:8px 10px;border-radius:var(--r-control);background:var(--surface);border:1px solid var(--line);resize:vertical"></textarea>
+            <input type="text" data-rule-edit-scope={r.id} bind:value={editScope} placeholder="Scope (blank = global)" style="width:100%;padding:7px 10px;border-radius:var(--r-control);background:var(--surface);border:1px solid var(--line)" />
+            {#if editErr}<div style="font-size:var(--t-meta);color:var(--alert)">{editErr}</div>{/if}
+            <div style="display:flex;gap:6px"><button type="button" class="btn primary" data-rule-save={r.id} disabled={saving || !editText.trim()} onclick={() => void saveEdit(r.id)}>{saving ? 'Saving…' : 'Save'}</button><button type="button" class="btn" data-rule-cancel={r.id} disabled={saving} onclick={cancelEdit}>Cancel</button></div>
+          </div>
+        {:else}
+          <div class={['flat-row', focusedRuleId === r.id && 'is-hit']} data-active-rule={r.id}><span class="trunc">{r.text}</span><span class="row-end"><span class="pill">{r.scope || 'Global'}</span><button type="button" class="btn" data-rule-edit={r.id} onclick={() => startEdit(r)}>Edit</button><button type="button" class="btn ghost" onclick={() => removeRule(r.id)}>Remove rule</button></span></div>
+        {/if}
       {:else}<div class="muted" style="padding:10px 0">No active rules saved.</div>{/each}
     </section>
   {/if}

@@ -6,14 +6,11 @@ enum UnifiedMarkdownBuilder {
     private static let bodyFont = NSFont(name: "Inter", size: 13.5) ?? NSFont.systemFont(ofSize: 13.5)
     private static let boldFont = NSFont(name: "Inter-SemiBold", size: 13.5) ?? NSFont.systemFont(ofSize: 13.5, weight: .semibold)
     private static let monoFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-    private static let fgColor = NSColor(Ink.text)
-    private static let mutedColor = NSColor(Ink.muted)
-    private static let linkColor = NSColor(Ink.link)
-    private static let fileTintBg = NSColor(Ink.honey).withAlphaComponent(0.11)
-    private static let codeBg = NSColor(Ink.hover).withAlphaComponent(0.75)
-    private static let blockBg = NSColor(Ink.card)
-    private static let headBg = NSColor(Ink.hover)
-    private static let borderColor = NSColor(Ink.line)
+    private static let fgColor = NSColor(Ink.text), mutedColor = NSColor(Ink.muted), linkColor = NSColor(Ink.link)
+    private static let fileTintBg = NSColor(Ink.honey).withAlphaComponent(0.11), codeBg = NSColor(Ink.hover).withAlphaComponent(0.75)
+    private static let blockBg = NSColor(Ink.card), headBg = NSColor(Ink.hover), borderColor = NSColor(Ink.line)
+    private static let ruleCiteRe = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_/:.-])R(\d{1,5})(?![A-Za-z0-9_-])"#)
+    private static let ruleCodeRe = try? NSRegularExpression(pattern: #"^\[?R(\d{1,5})\]?$"#)
     private static func isTableRow(_ line: String) -> Bool {
         let t = line.trimmingCharacters(in: .whitespaces)
         return t.hasPrefix("|") && t.hasSuffix("|") && t.filter({ $0 == "|" }).count >= 2
@@ -72,16 +69,32 @@ enum UnifiedMarkdownBuilder {
             attr.addAttribute(.backgroundColor, value: fileTintBg, range: r)
         }
     }
+    private static func matchRuleCodeSpan(_ rawCode: String) -> URL? {
+        let t = rawCode.trimmingCharacters(in: .whitespacesAndNewlines), ns = t as NSString
+        guard let m = ruleCodeRe?.firstMatch(in: t, range: NSRange(location: 0, length: ns.length)), m.range(at: 1).location != NSNotFound,
+              let rid = Int(ns.substring(with: m.range(at: 1))), rid > 0 else { return nil }
+        return URL(string: "hive://rule/\(rid)")
+    }
+    private static func linkifyRules(in attr: NSMutableAttributedString) {
+        guard let re = ruleCiteRe, attr.length > 0 else { return }
+        let str = attr.string, ns = str as NSString
+        for m in re.matches(in: str, range: NSRange(location: 0, length: ns.length)) {
+            guard attr.attribute(.link, at: m.range.location, effectiveRange: nil) == nil, m.range(at: 1).location != NSNotFound,
+                  let rid = Int(ns.substring(with: m.range(at: 1))), rid > 0, let url = URL(string: "hive://rule/\(rid)") else { continue }
+            var tokStart = m.range.location
+            while tokStart > 0 { let ch = ns.character(at: tokStart - 1); if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40 || ch == 91 || ch == 60 || ch == 34 || ch == 39 { break }; tokStart -= 1 }
+            let pre = ns.substring(with: NSRange(location: tokStart, length: m.range.location - tokStart)).lowercased()
+            if pre.contains("://") || pre.contains("mailto:") || pre.contains("/") { continue }
+            attr.addAttribute(.link, value: url, range: m.range)
+        }
+    }
     private static func appendTextWithMath(_ raw: String, to out: NSMutableAttributedString, baseFont: NSFont, color: NSColor, paraStyle: NSParagraphStyle?, baseAttrs: [NSAttributedString.Key: Any], baseDir: String? = nil, projectSlug: String? = nil, allowFileLinks: Bool = true) {
         let appendPlain: (String) -> Void = { chunk in
             guard !chunk.isEmpty else { return }
             if allowFileLinks {
                 let linked = NSMutableAttributedString(attributedString: FileMentionLinker.linkifyProse(chunk, baseAttrs: baseAttrs, linkColor: linkColor, projectSlug: projectSlug, baseDir: baseDir))
-                styleLinksWithoutUnderline(linked)
-                out.append(linked)
-            } else {
-                out.append(NSAttributedString(string: chunk, attributes: baseAttrs))
-            }
+                linkifyRules(in: linked); styleLinksWithoutUnderline(linked); out.append(linked)
+            } else { out.append(NSAttributedString(string: chunk, attributes: baseAttrs)) }
         }
         guard raw.contains("$") || raw.contains("\\(") || raw.contains("\\[") else { appendPlain(raw); return }
         let ns = raw as NSString
@@ -136,13 +149,9 @@ enum UnifiedMarkdownBuilder {
                 }
             } else if m.range(at: 4).location != NSNotFound {
                 let codeStr = ns.substring(with: m.range(at: 4))
-                var a = baseAttrs
-                a[.font] = monoFont
-                a[.backgroundColor] = codeBg
-                if allowFileLinks, let url = FileMentionLinker.matchHiveRouteCodeSpan(codeStr) ?? FileMentionLinker.matchCodeSpan(codeStr).flatMap({ FileMentionLinker.fileURL(for: $0.path, line: $0.line, projectSlug: projectSlug, baseDir: baseDir) }) {
-                    a[.foregroundColor] = linkColor
-                    a[.backgroundColor] = fileTintBg
-                    a[.link] = url
+                var a = baseAttrs; a[.font] = monoFont; a[.backgroundColor] = codeBg
+                if allowFileLinks, let url = FileMentionLinker.matchHiveRouteCodeSpan(codeStr) ?? FileMentionLinker.matchCodeSpan(codeStr).flatMap({ FileMentionLinker.fileURL(for: $0.path, line: $0.line, projectSlug: projectSlug, baseDir: baseDir) }) ?? matchRuleCodeSpan(codeStr) {
+                    a[.foregroundColor] = linkColor; a[.backgroundColor] = fileTintBg; a[.link] = url
                 }
                 out.append(NSAttributedString(string: codeStr, attributes: a))
             } else if m.range(at: 5).location != NSNotFound {
@@ -389,13 +398,7 @@ struct OutcomeImageSource: Equatable {
     }
 }
 
-enum RichOutcomeBlock: Equatable {
-    case document(String)
-    case diff(String)
-    case image(String, String)
-    case imageGallery([OutcomeImageItem])
-    case collapsible(String, String)
-}
+enum RichOutcomeBlock: Equatable { case document(String), diff(String), image(String, String), imageGallery([OutcomeImageItem]), collapsible(String, String) }
 
 enum RichOutcomeParser {
     private static let rasterExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
@@ -453,7 +456,7 @@ enum RichOutcomeParser {
         let imgRe = try? NSRegularExpression(pattern: #"^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)$"#)
         let htmlImgRe = try? NSRegularExpression(pattern: #"<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#, options: [.caseInsensitive])
         let htmlAltRe = try? NSRegularExpression(pattern: #"\balt\s*=\s*["']([^"']*)["']"#, options: [.caseInsensitive])
-        let stripped = raw.replacingOccurrences(of: #"\s*\[(?:R|M)\d+\]"#, with: "", options: .regularExpression)
+        let stripped = raw.replacingOccurrences(of: #"\s*\[M\d+\]"#, with: "", options: .regularExpression)
         let allLines = stripped.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var idx = 0
         while idx < allLines.count {
@@ -834,13 +837,8 @@ private struct OutcomeImageCard: View {
 }
 
 struct RichOutcomeView: View {
-    let markdown: String
-    var baseDir: String? = nil
-    var projectSlug: String? = nil
-    var sharedGallery: [OutcomeImageItem]? = nil
-    let onQuote: (String) -> Void
-    var onPickElement: ((WorkspaceElementRef) -> Void)? = nil
-    var selectMode: Bool = false
+    let markdown: String; var baseDir: String? = nil; var projectSlug: String? = nil; var sharedGallery: [OutcomeImageItem]? = nil
+    let onQuote: (String) -> Void; var onPickElement: ((WorkspaceElementRef) -> Void)? = nil; var selectMode: Bool = false
     let onOpenLink: (String) -> Void; var onOpenFileDiff: ((String, String) -> Void)? = nil
     private let galleryCols = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 10, alignment: .top)]
     var body: some View {
@@ -1403,7 +1401,7 @@ struct TaskOutcomeWorkspaceView: View {
             if showRecalled {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(deltaRecalled) { rec in
-                        let isExp = expandedRecalledIds.contains(rec.id), showMenu = openRecalledMenuId == rec.id
+                        let isExp = expandedRecalledIds.contains(rec.id), showMenu = openRecalledMenuId == rec.id, editTarget = rec.kind == "memory" ? "hive://knowledge?tab=facts" : (rec.itemId > 0 ? "hive://rule/\(rec.itemId)" : "hive://settings?tab=rules")
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .center, spacing: 8) {
                                 Button { if isExp { expandedRecalledIds.remove(rec.id) } else { expandedRecalledIds.insert(rec.id) } } label: {
@@ -1421,12 +1419,12 @@ struct TaskOutcomeWorkspaceView: View {
                             if showMenu {
                                 HStack(spacing: 8) {
                                     Spacer()
-                                    Button("Edit in Settings") { openRecalledMenuId = nil; s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules") }.buttonStyle(Pill()).fixedSize()
+                                    Button("Edit in Settings") { openRecalledMenuId = nil; s.openHiveTarget(editTarget) }.buttonStyle(Pill()).fixedSize()
                                     Button(rec.kind == "memory" ? "Forget" : "Remove") { openRecalledMenuId = nil; s.removeTaskRecalled(rec, taskId: item.id) }.buttonStyle(Pill()).fixedSize()
                                 }.padding(.top, 2)
                             }
                         }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                        .contextMenu { Button(rec.kind == "memory" ? "Forget" : "Remove") { s.removeTaskRecalled(rec, taskId: item.id) }; Button("Edit") { s.openHiveTarget(rec.kind == "memory" ? "hive://knowledge?tab=facts" : "hive://settings?tab=rules") } }
+                        .contextMenu { Button(rec.kind == "memory" ? "Forget" : "Remove") { s.removeTaskRecalled(rec, taskId: item.id) }; Button("Edit") { s.openHiveTarget(editTarget) } }
                     }
                 }
             }

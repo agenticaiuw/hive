@@ -1305,3 +1305,43 @@ test('Subagent edit steps extract and render +added/-removed badges and click-to
   assert.ok(lookupDiffSlice(dk).includes('+new3'), 'registered diff slice must open inline diff on click');
 });
 
+test('Clickable rule citations auto-link in prose, route hive://rule/<id>, and focus exact rule in knowledge.html', () => {
+  const html = renderRichOutcomeHtml('Applied R42, (R42 / R99), and [R42] while skipping https://example.com/R42, https://example.com/?q=R42, foo/R42.png, R42-foo, and `R42`.', esc);
+  assert.equal((html.match(/href="hive:\/\/rule\/42"/g) || []).length, 3, 'standalone R42, parenthesized R42, and [R42] must all link to hive://rule/42');
+  assert.ok(html.includes(`<a href="hive://rule/42" class="hive-jump" onclick="event.preventDefault();openHiveTarget('hive://rule/42')">R42</a>`));
+  assert.ok(html.includes(`<a href="hive://rule/99" class="hive-jump" onclick="event.preventDefault();openHiveTarget('hive://rule/99')">R99</a>`));
+  assert.ok(html.includes('https://example.com/R42') && html.includes('https://example.com/?q=R42') && html.includes('R42-foo') && html.includes('<code>R42</code>'));
+  assert.ok(html.includes('hive://file?path=foo%2FR42.png') && !html.includes('hive://file?path=foo%2F<a'));
+
+  const subCalls = [], dlgCalls = [];
+  resolveHiveTarget('hive://rule/42', { openSettingsSubView: (...a) => subCalls.push(a), go() {} });
+  resolveHiveTarget('hive://rules/99', { openSingleKbDialog: (...a) => dlgCalls.push(a), go() {} });
+  assert.deepEqual(subCalls, [['kb', 'Agent Rules', 'rules', 'r:42']]);
+  assert.deepEqual(dlgCalls, [['rules', 'Agent Rules', 'r:99']]);
+
+  const kbSrc = fs.readFileSync(new URL('./knowledge.html', import.meta.url), 'utf8');
+  const runKb = focus => {
+    const kbJs = kbSrc.match(/<script>([\s\S]*?)<\/script>/)[1]
+      .replace('/*kb*/{}', JSON.stringify({
+        projects: [], summary: { proposed_rules: 1 }, _deferred: { triage: true },
+        rules: [{ id: 42, text: 'Keep layout calm', scope: '' }],
+        proposed_rules: [{ id: 77, text: 'Proposed check', scope: '' }],
+      }))
+      .replace("rawTab='/*kb_tab*/'", "rawTab='rules'").replace("singleMode=/*kb_single*/0", "singleMode=1").replace("open='/*kb_open*/'", `open='${focus}'`);
+    const els = {}, mkNode = () => ({ innerHTML: '', classList: { toggle() {} }, addEventListener() {}, style: {}, querySelectorAll: () => [] });
+    els.kb = mkNode(); els['kb-master'] = mkNode(); els['kb-detail'] = mkNode(); els['kb-note'] = mkNode(); els['kb-q'] = mkNode(); els['kb-bar'] = mkNode(); els['kb-tabs'] = mkNode();
+    vm.runInNewContext(kbJs, {
+      document: { getElementById: id => els[id] || null, activeElement: null, querySelectorAll: () => [] },
+      window: { hive: { draft: () => '' } }, navigator: { platform: 'MacIntel' }, location: { search: '' },
+      addEventListener() {}, fetch: () => Promise.resolve({ ok: true, json: async () => ({}) }), setTimeout, clearTimeout,
+    });
+    return els;
+  };
+  const activeEls = runKb('r:42');
+  assert.ok(activeEls['kb-detail'].innerHTML.includes('Edit Rule R42') && activeEls['kb-detail'].innerHTML.includes('data-saverule="42"') && activeEls['kb-detail'].innerHTML.includes('Keep layout calm'));
+  const propEls = runKb('r:77');
+  assert.ok(propEls['kb-master'].innerHTML.includes('class="on" data-rf="proposed"') && propEls['kb-detail'].innerHTML.includes('data-pconf="77"'));
+  const missEls = runKb('r:999');
+  assert.ok(missEls['kb-note'].innerHTML.includes('Rule R999'));
+});
+

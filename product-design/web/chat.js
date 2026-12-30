@@ -757,6 +757,7 @@ const CODE_FILE_RE = new RegExp(`^(?:~\\/|\\.\\.?\\/|\\/)?(?:(?:[A-Z][A-Za-z0-9_
 const PROSE_FILE_RE = new RegExp(`https?:\\/\\/[^\\s<>"')]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|(?<![A-Za-z0-9_@/.:-])((?:~\\/|\\.\\.?\\/|\\/)?(?:(?:[A-Z][A-Za-z0-9_-]*\\s+\\d+|[A-Za-z0-9_.-]+)\\/)*[A-Za-z0-9_.-]+\\.(?:${AUTO_FILE_EXT})(?::\\d+(?:-\\d+)?)?)(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])`, 'gi');
 const CODE_HIVE_ROUTE_RE = /^(?:(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})|\/api\/tasks\/(\d+)\/view)$/i;
 const PROSE_HIVE_ROUTE_RE = /(?<![A-Za-z0-9_@:/-])(?:(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})|\/api\/tasks\/(\d+)\/view)(?![A-Za-z0-9_/-])/gi;
+const PROSE_RULE_RE = /https?:\/\/[^\s<>"')]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?<![A-Za-z0-9_/:.-])R(\d{1,5})(?![A-Za-z0-9_-])/g;
 
 export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } = {}) {
   const jsAttr = s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, '&#39;');
@@ -843,7 +844,8 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
         return stashLink(`<code>${esc(rawCode)}</code>`);
       });
     }
-    out = out.split(/(<[^>]+>|\uE002[A-Z]+\d+\uE003)/g).map(seg => (!seg || seg.startsWith('<') || seg.startsWith('\uE002')) ? seg : seg.replace(PROSE_FILE_RE, (m, fp) => fp ? fileJumpLink(fp, esc(fp)) : m).replace(PROSE_HIVE_ROUTE_RE, (m, slug, tid) => { const h = slug ? `hive://app/${slug.replace(/\.+$/, '')}` : `hive://task-view/${tid}`; const t = esc(h); return `<a href="${t}" class="hive-jump hive-file-link" title="${esc(m)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${esc(m)}</a>`; })).join('');
+    out = out.split(/(<[^>]+>|\uE002[A-Z]+\d+\uE003)/g).map(seg => (!seg || seg.startsWith('<') || seg.startsWith('\uE002')) ? seg : seg.replace(PROSE_FILE_RE, (m, fp) => fp ? stashLink(fileJumpLink(fp, esc(fp))) : m).replace(PROSE_HIVE_ROUTE_RE, (m, slug, tid) => { const h = slug ? `hive://app/${slug.replace(/\.+$/, '')}` : `hive://task-view/${tid}`; const t = esc(h); return stashLink(`<a href="${t}" class="hive-jump hive-file-link" title="${esc(m)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${esc(m)}</a>`); })).join('');
+    out = out.split(/(<[^>]+>|\uE002[A-Z]+\d+\uE003)/g).map(seg => (!seg || seg.startsWith('<') || seg.startsWith('\uE002')) ? seg : seg.replace(PROSE_RULE_RE, (m, rid) => (rid && Number(rid) > 0) ? stashLink(`<a href="hive://rule/${rid}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('hive://rule/${rid}')">R${rid}</a>`) : m)).join('');
     if (linkSpans.length) out = out.replace(/\uE002LNK(\d+)\uE003/g, (_, idx) => linkSpans[Number(idx)] || '');
     if (htmlImgs.length) {
       out = out.replace(/\uE002HIMG(\d+)\uE003/g, (_, idx) => {
@@ -854,7 +856,7 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
     if (mathSpans.length) out = out.replace(/\uE002MATH(\d+)\uE003/g, (_, idx) => mathSpans[Number(idx)] || '');
     return out;
   };
-  const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
+  const lines = String(raw || '').replace(/\s*\[M\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
   const out = [];
   let inCode = false, codeLang = '', codeBuf = [], listTag = '', tbl = [];
   const flushGallery = () => {

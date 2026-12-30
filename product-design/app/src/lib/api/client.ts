@@ -51,7 +51,7 @@ export const fetchAutonomy = (): Promise<{ autonomy_mode: string; approval_polic
 export const setAutonomyMode = (mode: string): Promise<unknown> => post('/api/autonomy', { mode });
 export const setApprovalPolicy = (tool: string, action: string, allow: boolean): Promise<unknown> => post('/api/approvals/policy', { tool, action, allow });
 export const overrideRule = (ruleId: number): Promise<unknown> => post(`/api/rules/${ruleId}/override`);
-export const updateRule = (ruleId: number, patch: { text?: string; scope?: string }): Promise<unknown> => reqJson(`/api/rules/${ruleId}`, { method: 'PATCH', body: JSON.stringify(patch) });
+export const updateRule = (ruleId: number, patch: { text?: string; scope?: string }): Promise<unknown> => reqJson(`/api/rules/${ruleId}`, { method: 'PUT', body: JSON.stringify(patch) });
 export const deleteRule = (ruleId: number): Promise<unknown> => reqJson(`/api/rules/${ruleId}`, { method: 'DELETE' });
 export const archiveMemory = (id: number): Promise<unknown> => post('/api/memory', { action: 'archive', id });
 export const fetchActiveRules = (): Promise<ActiveRuleItem[]> => reqJson('/api/rules');

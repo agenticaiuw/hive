@@ -153,6 +153,7 @@ final class IdeStore: ObservableObject {
     var stateEtag = ""
     private var lastNowPublish: Date = .distantPast
     var kbViewTab = "people"
+    @Published var kbFocusTarget = ""
     @Published var settingsOverlay: SettingsOverlay? = nil
     @Published var expandSavedLogins = false
     @Published var settingsTab = "general"

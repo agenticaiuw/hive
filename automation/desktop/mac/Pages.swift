@@ -542,7 +542,7 @@ struct DevicesPage: View {
             VStack(alignment: .leading, spacing: 3) {
                 ForEach(Self.tabs, id: \.0) { id, label, sym in
                     let on = s.settingsTab == id
-                    Button { s.settingsTab = id; s.settingsOverlay = nil; showPairQr = false } label: {
+                    Button { s.settingsTab = id; s.settingsOverlay = nil; s.kbFocusTarget = ""; showPairQr = false } label: {
                         HStack(spacing: 9) {
                             Image(systemName: sym).font(.system(size: 13.5)).foregroundStyle(on ? Ink.honey : Ink.muted).frame(width: 18)
                             Text(label).font(Ink.bodyFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted).lineLimit(1)
@@ -558,7 +558,7 @@ struct DevicesPage: View {
             if let ov = s.settingsOverlay {
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
-                        Button { s.settingsOverlay = nil } label: {
+                        Button { s.settingsOverlay = nil; s.kbFocusTarget = "" } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "chevron.left").font(.system(size: 11.5, weight: .semibold))
                                 Text("Back").font(Ink.metaFont(.medium))
@@ -573,7 +573,7 @@ struct DevicesPage: View {
                     if ov == .autopilot {
                         AutopilotOverlayContent(s: s)
                     } else {
-                        let kbFocus = ov == .rules ? (s.proposedRulesCount > 0 ? "proposed" : (s.triageClustersCount > 0 ? "triage" : "")) : ""
+                        let kbFocus = ov == .rules ? (!s.kbFocusTarget.isEmpty ? s.kbFocusTarget : (s.proposedRulesCount > 0 ? "proposed" : (s.triageClustersCount > 0 ? "triage" : ""))) : ""
                         EmbeddedSingleKBView(tab: ov.rawValue, focus: kbFocus, version: s.kbViewRev)
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
@@ -831,7 +831,7 @@ struct DevicesPage: View {
                     Card {
                         let ruleCount = s.rules.filter { !$0.isExtension }.count
                         let reviewCount = s.proposedRulesCount + s.triageClustersCount
-                        navRow("checklist", "Agent Rules", badge: reviewCount == 0 && ruleCount > 0 ? "\(ruleCount)" : "", accentBadge: reviewCount > 0 ? "\(reviewCount) to review" : "") { s.settingsOverlay = .rules }
+                        navRow("checklist", "Agent Rules", badge: reviewCount == 0 && ruleCount > 0 ? "\(ruleCount)" : "", accentBadge: reviewCount > 0 ? "\(reviewCount) to review" : "") { s.kbFocusTarget = ""; s.settingsOverlay = .rules }
                         Hair()
                         navRow("doc.text", "Context Summary") { s.settingsOverlay = .brief }
                         Hair()

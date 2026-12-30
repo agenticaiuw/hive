@@ -545,7 +545,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   // Quiet collapsed footer for genuine behavioral deltas only — zero inline row buttons, zero unexpandable ellipses.
   const recalled = (Array.isArray(det?.recalled) ? det.recalled : []).filter(r => r.source === 'influence');
   const recalledHtml = recalled.length
-    ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:var(--t-meta);color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
+    ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:var(--t-meta);color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : (Number(r.id || 0) > 0 ? `hive://rule/${Number(r.id)}` : 'hive://settings?tab=rules')}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
     : '';
   const rawSteps = coalesceOutcomeSteps(Array.isArray(det?.steps) ? det.steps : [], stepInfo), isSubWork = s => /^(working|running|active|in_progress|inprogress)$/i.test(String(s || '')), isGenSub = s => /^(|completed|inprogress|in_progress|running|working|done|pending|closed|stopped)$/i.test(String(s || '').trim()), normSP = s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 64), isTmpId = id => /^(toolu_|call_|sub-)/.test(String(id || ''));
   const steps = [], subIdx = new Map(), foldedSubs = [];
@@ -784,6 +784,13 @@ export function resolveHiveTarget(target, { go, openSettingsSubView, openSingleK
       if (openSingleKbDialog) return void openSingleKbDialog(tab, dlg);
     }
     setKbTab?.(tab); return void go('knowledge');
+  }
+  const rm = t.match(/^hive:\/\/rules?\/(\d+)\/?$/i);
+  if (rm && +rm[1] > 0) {
+    const focus = `r:${+rm[1]}`;
+    if (openSettingsSubView) return void openSettingsSubView('kb', 'Agent Rules', 'rules', focus);
+    if (openSingleKbDialog) return void openSingleKbDialog('rules', 'Agent Rules', focus);
+    setSettingsTab?.('rules'); return void go('devices');
   }
   const tm = t.match(/^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/);
   if (tm) return void go('chat', +tm[1], tm[2] ? 'chat' : 'dashboard');
