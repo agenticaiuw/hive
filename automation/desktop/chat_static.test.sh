@@ -148,9 +148,12 @@ grep -q 'parseDashboardState' automation/desktop/mac/IdeStore.swift \
     || { echo "FAIL: IdeStore / Models / IdeStoreParse background state guard failed" >&2; exit 1; }
 
 # 7. Shared Svelte 5 UI, Windows, Standalone HTML, and Server regression guards
-grep -q 'Reconnect to Cloud VM' automation/desktop/windows/HiveIDE.Pages.cs \
-    && grep -qF '"orchestrator", "orchestrator input"' automation/desktop/windows/HiveIDE.cs \
-    && grep -qF 'if (e.Who == "hive") return "Hive";' automation/desktop/windows/HiveIDE.cs \
+[ ! -f automation/desktop/windows/HiveIDE.Pages.cs ] \
+    && grep -q 'Microsoft.Web.WebView2' automation/desktop/windows/HiveIDE.csproj \
+    && grep -q 'class HiveWebShell' automation/desktop/windows/HiveWebShell.cs \
+    && grep -q 'class WebBridge' automation/desktop/windows/WebBridge.cs \
+    && grep -q 'window.__hiveNativePlatform' automation/desktop/windows/WebBridge.cs \
+    && grep -q 'stage/web' automation/desktop/package.sh \
     && grep -qF 'should_trade_key' cloud/server/api/mod.rs \
     && grep -qF 'preload="metadata"' product-design/app/src/components/right-panel/FullFileDiffViewer.svelte \
     && grep -qF 'allow="autoplay; fullscreen" allowfullscreen' product-design/app/src/components/inspector/TaskDetailView.svelte \

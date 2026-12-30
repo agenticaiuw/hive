@@ -13,7 +13,12 @@
     <ApplicationIcon>hive.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
-    <Resource Include="fonts\*.ttf" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\..\product-design\app\dist\index.html')">
+    <None Include="..\..\..\product-design\app\dist\**\*" Link="web\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
+    <None Include="..\..\..\product-design\icon.png" Link="web\icon.png" Condition="Exists('..\..\..\product-design\icon.png')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
+    <None Include="..\..\..\product-design\inter.woff2" Link="web\inter.woff2" Condition="Exists('..\..\..\product-design\inter.woff2')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
   </ItemGroup>
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />

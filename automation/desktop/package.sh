@@ -11,12 +11,32 @@ if [ "$1" = "windows" ]; then
   mkdir -p "$out"
   cp target/release/hive.exe "$out/hive-windows.exe"
   if command -v dotnet >/dev/null 2>&1; then
+    dist_idx="product-design/app/dist/index.html"
+    if [ ! -f "$dist_idx" ]; then
+      [ -d product-design/app/node_modules ] || npm --prefix product-design/app ci
+      npm --prefix product-design/app run build
+    fi
+    [ -f "$dist_idx" ] || { echo "Missing Svelte 5 dist bundle: $dist_idx" >&2; exit 1; }
+    win_n=$(git rev-list --count HEAD 2>/dev/null || echo 0)
+    win_sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "")
+    win_ver="${HIVE_VERSION:-1.0.$win_n}"
     stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT INT TERM
-    dotnet publish automation/desktop/windows/HiveIDE.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage"
+    dotnet publish automation/desktop/windows/HiveIDE.csproj -c Release -r win-x64 --self-contained true \
+      -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+      -p:Version="$win_ver" -p:InformationalVersion="${win_ver}${win_sha:++$win_sha}" -o "$stage"
     cp target/release/hive.exe "$stage/hive.exe"
     [ -f target/release/hive-server.exe ] && cp target/release/hive-server.exe "$stage/hive-server.exe"
+    mkdir -p "$stage/web"
+    cp -R product-design/app/dist/. "$stage/web/"
+    cp product-design/icon.png product-design/inter.woff2 "$stage/web/"
     cp "$stage/HiveIDE.exe" "$out/HiveIDE-Windows.exe"
-    (cd "$stage" && powershell.exe -NoProfile -Command "Compress-Archive -Path HiveIDE.exe,hive.exe,hive-server.exe -DestinationPath Hive-Windows.zip -Force" 2>/dev/null || zip -qr Hive-Windows.zip HiveIDE.exe hive.exe hive-server.exe 2>/dev/null || zip -qr Hive-Windows.zip HiveIDE.exe hive.exe)
+    win_ps_items="HiveIDE.exe,hive.exe,web"
+    win_zip_items="HiveIDE.exe hive.exe web"
+    if [ -f "$stage/hive-server.exe" ]; then
+      win_ps_items="HiveIDE.exe,hive.exe,hive-server.exe,web"
+      win_zip_items="HiveIDE.exe hive.exe hive-server.exe web"
+    fi
+    (cd "$stage" && powershell.exe -NoProfile -Command "Compress-Archive -Path $win_ps_items -DestinationPath Hive-Windows.zip -Force" 2>/dev/null || zip -qr Hive-Windows.zip $win_zip_items)
     [ -f "$stage/Hive-Windows.zip" ] && cp "$stage/Hive-Windows.zip" "$out/Hive-Windows.zip"
   fi
   exit 0

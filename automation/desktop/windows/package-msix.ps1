@@ -33,7 +33,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 try {
   Expand-Archive -Path $zipPath -DestinationPath $stage -Force
-  foreach ($req in @("HiveIDE.exe", "hive.exe")) {
+  foreach ($req in @("HiveIDE.exe", "hive.exe", "web\index.html")) {
     if (-not (Test-Path (Join-Path $stage $req))) {
       throw "Missing $req in $zipPath"
     }
