@@ -223,27 +223,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if Self.shouldReopenMainWindow(hasVisibleWindowsFlag: flag, mainWindows: states) { showDesktopWindow() }
         return true
     }
-    func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first, url.scheme?.lowercased() == "hive" else { return }
-        showDesktopWindow()
+    nonisolated static func deepLinkPayload(for url: URL) -> [String: Any]? {
+        guard url.scheme?.lowercased() == "hive" else { return nil }
         let host = (url.host ?? "").lowercased(), segs = url.pathComponents.filter { $0 != "/" }
+        var payload: [String: Any] = ["url": url.absoluteString]
+        if (host == "task" || host == "tasks" || host == "task-view"), let tid = segs.first.flatMap(Int.init), tid > 0 {
+            payload["taskId"] = tid
+            let lid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name.lowercased() == "log" }?.value.flatMap(Int.init) ?? 0
+            if lid > 0 { payload["logId"] = lid }
+        } else if (host == "project" || host == "projects"), let slug = segs.first, !slug.isEmpty {
+            payload["project"] = slug
+        } else if host == "subagent" || host == "subagents" {
+            payload["route"] = "home"
+            if let sid = segs.first.flatMap(Int.init), sid > 0 { payload["subagentId"] = sid }
+        } else if ["settings", "rule", "rules", "memory", "memories", "object", "objects", "bug_class", "bug-class", "device", "devices", "node", "nodes", "vault", "credential", "credentials"].contains(host) {
+            payload["route"] = "settings"
+        } else if host == "knowledge" {
+            payload["route"] = "knowledge"
+        } else if host == "addons" || host == "addon" || host == "apps" || host == "app" {
+            payload["route"] = "addons"
+        } else {
+            payload["route"] = "home"
+        }
+        return payload
+    }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first(where: { $0.scheme?.lowercased() == "hive" }) else { return }
+        showDesktopWindow()
         Task { @MainActor in
-            if (host == "task" || host == "tasks"), let tid = segs.first.flatMap(Int.init), tid > 0 {
-                let lid = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "log" }?.value.flatMap(Int.init) ?? 0
-                var payload: [String: Any] = ["taskId": tid]
-                if lid > 0 { payload["logId"] = lid }
-                HiveWebBridge.shared.pushEvent("nav:open", payload: payload)
-            } else if host == "project", let slug = segs.first, !slug.isEmpty {
-                HiveWebBridge.shared.pushEvent("nav:open", payload: ["project": slug])
-            } else if host == "settings" || host == "devices" || host == "rule" || host == "rules" {
-                HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "settings"])
-            } else if host == "knowledge" {
-                HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "knowledge"])
-            } else if host == "addons" || host == "apps" {
-                HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "addons"])
-            } else {
-                HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "home"])
-            }
+            guard let payload = Self.deepLinkPayload(for: url) else { return }
+            HiveWebBridge.shared.pushEvent("nav:open", payload: payload)
         }
     }
     func applicationWillTerminate(_ notification: Notification) { IdeStore.shared.flushAllDraftsSynchronously(); IdeStore.shared.applyStagedUpdateOnQuitIfPending(); VoiceEngine.shared.shutdown() }

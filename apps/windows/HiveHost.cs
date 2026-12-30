@@ -96,24 +96,55 @@ public sealed class HiveHost : IDisposable {
     }
 
     public static Dictionary<string, object>? ParseDeepLink(string raw) {
-        if (!Uri.TryCreate((raw ?? "").Trim(), UriKind.Absolute, out var uri) || !uri.Scheme.Equals("hive", StringComparison.OrdinalIgnoreCase)) return null;
-        var host = (uri.Host ?? "").ToLowerInvariant();
-        var segs = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (host is "task" or "tasks" && segs.Length > 0 && int.TryParse(segs[0], out var tid) && tid > 0) {
-            var payload = new Dictionary<string, object> { ["taskId"] = tid };
-            foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)) {
+        var trimmed = (raw ?? "").Trim();
+        if (trimmed.Length == 0) return null;
+        string host, query = "";
+        string[] segs;
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) {
+            if (!uri.Scheme.Equals("hive", StringComparison.OrdinalIgnoreCase)) return null;
+            host = (uri.Host ?? "").ToLowerInvariant();
+            segs = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            query = uri.Query;
+        } else if (trimmed.StartsWith("hive://", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 7) {
+            var rest = trimmed[7..];
+            var hashIdx = rest.IndexOf('#');
+            if (hashIdx >= 0) rest = rest[..hashIdx];
+            var qIdx = rest.IndexOf('?');
+            if (qIdx >= 0) { query = rest[qIdx..]; rest = rest[..qIdx]; }
+            var slashIdx = rest.IndexOf('/');
+            host = (slashIdx >= 0 ? rest[..slashIdx] : rest).ToLowerInvariant();
+            segs = slashIdx >= 0 ? rest[(slashIdx + 1)..].Split('/', StringSplitOptions.RemoveEmptyEntries) : [];
+        } else {
+            return null;
+        }
+        var payload = new Dictionary<string, object> { ["url"] = trimmed };
+        if (host is "task" or "tasks" or "task-view" && segs.Length > 0 && int.TryParse(segs[0], out var tid) && tid > 0) {
+            payload["taskId"] = tid;
+            foreach (var pair in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)) {
                 var eq = pair.IndexOf('=');
                 if (eq > 0 && pair[..eq].Equals("log", StringComparison.OrdinalIgnoreCase) && int.TryParse(pair[(eq + 1)..], out var lid) && lid > 0) payload["logId"] = lid;
             }
             return payload;
         }
-        return host switch {
-            "project" when segs.Length > 0 => new Dictionary<string, object> { ["project"] = Uri.UnescapeDataString(segs[0]) },
-            "settings" or "devices" or "rule" or "rules" => new Dictionary<string, object> { ["route"] = "settings" },
-            "knowledge" => new Dictionary<string, object> { ["route"] = "knowledge" },
-            "addons" or "apps" => new Dictionary<string, object> { ["route"] = "addons" },
-            _ => new Dictionary<string, object> { ["route"] = "home" },
+        if (host is "project" or "projects" && segs.Length > 0) {
+            payload["project"] = Uri.UnescapeDataString(segs[0]);
+            return payload;
+        }
+        if (host is "subagent" or "subagents") {
+            payload["route"] = "home";
+            if (segs.Length > 0 && int.TryParse(segs[0], out var sid) && sid > 0) payload["subagentId"] = sid;
+            return payload;
+        }
+        payload["route"] = host switch {
+            "settings" or "rule" or "rules"
+                or "memory" or "memories" or "object" or "objects" or "bug_class" or "bug-class"
+                or "device" or "devices" or "node" or "nodes"
+                or "vault" or "credential" or "credentials" => "settings",
+            "knowledge" => "knowledge",
+            "addons" or "addon" or "apps" or "app" => "addons",
+            _ => "home",
         };
+        return payload;
     }
 
     public static bool TryNotifyExistingInstance(string message) {

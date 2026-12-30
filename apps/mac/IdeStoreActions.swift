@@ -56,19 +56,56 @@ extension IdeStore {
         return (tid, lid)
     }
 
+    nonisolated static func parseHiveDeepLinkPayload(_ raw: String) -> [String: Any]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("hive://"), trimmed.count > 7 else { return nil }
+        if let url = URL(string: trimmed), let payload = AppDelegate.deepLinkPayload(for: url) {
+            return payload
+        }
+        var payload: [String: Any] = ["url": trimmed]
+        if let parsed = parseHiveTaskTarget(trimmed) {
+            payload["taskId"] = parsed.taskId
+            if parsed.logId > 0 { payload["logId"] = parsed.logId }
+            return payload
+        }
+        let rest = String(trimmed.dropFirst(7)).split(separator: "#", maxSplits: 1).first.map(String.init) ?? ""
+        let pathPart = rest.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+        let parts = pathPart.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        let host = (parts.first.map(String.init) ?? "").lowercased()
+        let segs = parts.count > 1 ? parts[1].split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) } : []
+        if host == "task-view", let tid = segs.first.flatMap(Int.init), tid > 0 {
+            payload["taskId"] = tid
+        } else if (host == "project" || host == "projects"), let slug = segs.first, !slug.isEmpty {
+            payload["project"] = slug
+        } else if host == "subagent" || host == "subagents" {
+            payload["route"] = "home"
+            if let sid = segs.first.flatMap(Int.init), sid > 0 { payload["subagentId"] = sid }
+        } else if ["settings", "rule", "rules", "memory", "memories", "object", "objects", "bug_class", "bug-class", "device", "devices", "node", "nodes", "vault", "credential", "credentials"].contains(host) {
+            payload["route"] = "settings"
+        } else if host == "knowledge" {
+            payload["route"] = "knowledge"
+        } else if host == "addons" || host == "addon" || host == "apps" || host == "app" {
+            payload["route"] = "addons"
+        } else {
+            payload["route"] = "home"
+        }
+        return payload
+    }
+
     func openHiveTarget(_ target: String) {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         if let parsed = Self.parseHiveTaskTarget(trimmed) {
-            openFromNotification(taskId: parsed.taskId, focusLogId: parsed.logId); return
+            notificationNavTaskId = parsed.taskId
+            notificationNavSubagentId = ""
+            notificationNavSeq += 1
+            var payload: [String: Any] = ["taskId": parsed.taskId, "url": trimmed]
+            if parsed.logId > 0 { payload["logId"] = parsed.logId }
+            HiveWebBridge.shared.pushEvent("nav:open", payload: payload)
+            return
         }
-        if trimmed == "hive://apps" || trimmed == "hive://addons" {
-            HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "addons"]); return
-        }
-        if trimmed == "hive://devices" || trimmed == "hive://settings" || trimmed.hasPrefix("hive://settings?") || trimmed.hasPrefix("hive://rule/") || trimmed.hasPrefix("hive://rules/") {
-            HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "settings"]); return
-        }
-        if trimmed.hasPrefix("hive://knowledge") {
-            HiveWebBridge.shared.pushEvent("nav:open", payload: ["route": "knowledge"]); return
+        if let payload = Self.parseHiveDeepLinkPayload(trimmed) {
+            HiveWebBridge.shared.pushEvent("nav:open", payload: payload)
+            return
         }
         if let url = URL(string: trimmed), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
             NSWorkspace.shared.open(url); return
