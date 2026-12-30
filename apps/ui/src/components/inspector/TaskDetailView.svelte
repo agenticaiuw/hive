@@ -34,6 +34,7 @@
   const latestRev = $derived(history.length ? history[history.length - 1] ?? null : null);
   const viewingRev = $derived(pinnedRev != null ? (history.find((r) => r.rev === pinnedRev) ?? null) : null);
   const normRev = (v?: string): string => String(v ?? '').replace(/\s+/g, ' ').trim();
+  const outcomeContentSig = (o: DetailOutcome | null, rev: number): string => o ? `${rev}\0${normRev(o.outcome)}\0${normRev(o.outcome_html)}\0${normRev(o.outcome_diff)}\0${o.setting_controls?.length ?? o.controls?.length ?? 0}` : '';
   const earlierRevs = $derived.by(() => {
     const curO = normRev(outcome?.outcome || task.outcome), curH = normRev(outcome?.outcome_html);
     const seen = new Set<string>([`${curO}\0${curH}`]);
@@ -79,7 +80,7 @@
 
   const emitTts = (on: boolean): void => { window.__hiveNativeEvent?.('tts:state', { speaking: on, label: task.title, localInstalled: false, installing: false }); };
   $effect(() => { if (task.id !== lastTid) { lastTid = task.id; showInf = showFiles = showEarlier = showQuote = showControls = showPrereqs = markedDone = markedUnread = hasNewUpdate = false; pinnedRev = null; baseSig = ''; selPill = null; appliedCtrl = {}; if (speaking) { void hiveNative.tts.stop(); window.speechSynthesis?.cancel?.(); speaking = false; emitTts(false); } } });
-  $effect(() => { if (!outcome) return; const sig = `${latestRev?.rev ?? 0}:${outcome.updated ?? 0}:${(outcome.outcome ?? '').length}`; if (!baseSig) baseSig = sig; else if (sig !== baseSig) hasNewUpdate = true; });
+  $effect(() => { if (!outcome) return; const sig = outcomeContentSig(outcome, latestRev?.rev ?? 0); if (!baseSig) baseSig = sig; else if (sig !== baseSig) hasNewUpdate = true; });
   $effect(() => { const off = hiveNative.on('tts:state', (ev) => { speaking = Boolean(ev.speaking); }), onSel = () => { selPill = inspectSelection(); }; document.addEventListener('selectionchange', onSel); return () => { off(); document.removeEventListener('selectionchange', onSel); }; });
 
   const openTaskTarget = (id: number): void => { if (onopentask) onopentask(id); else if (typeof window !== 'undefined') window.location.hash = `#task=${id}`; };
@@ -186,7 +187,7 @@
       </div>
     </div>
   </div>
-  {#if hasNewUpdate}<div class="td-banner" data-new-update-banner="1" role="status"><span>New update available</span><button type="button" class="btn" data-apply-latest="1" onclick={() => { pinnedRev = null; hasNewUpdate = false; baseSig = `${latestRev?.rev ?? 0}:${outcome?.updated ?? 0}:${(outcome?.outcome ?? '').length}`; }}>View latest</button></div>{/if}
+  {#if hasNewUpdate && viewingRev}<div class="td-banner" data-new-update-banner="1" role="status"><span>New update available</span><button type="button" class="btn" data-apply-latest="1" onclick={() => { pinnedRev = null; hasNewUpdate = false; baseSig = outcomeContentSig(outcome, latestRev?.rev ?? 0); }}>View latest</button></div>{/if}
   {#if showInf && influences.length > 0}<InfluenceDrawer {influences} oneditsettings={(k) => { const mm = k.match(/^memory:(\d+)$/i); if (mm?.[1]) { if (onopenhivelink) onopenhivelink(`hive://memory/${mm[1]}`); else oneditsettings(`m:${mm[1]}`); return; } oneditsettings(k.replace(/^rule:/i, 'r:')); }} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
   <section class="outcome-card" data-outcome-card="1">
     {#if loading && !outcome}<div class="muted">Loading deliverable…</div>

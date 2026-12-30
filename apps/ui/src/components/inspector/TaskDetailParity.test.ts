@@ -338,5 +338,28 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(host.textContent).not.toContain('No summary recorded yet.');
     expect(host.querySelector('[data-original-instruction="1"]')).toBeNull();
     unmount(openView);
+
+    // Timestamp-only `updated` bumps never trigger "New update available", and "View latest" only appears when pinned to an older revision
+    const bannerProps = {
+      ...props,
+      task: { id: 73, title: 'Live working task', status: 'working', updated: now - 10_000 },
+      outcome: {
+        id: 73, title: 'Live working task', status: 'working', updated: now - 10_000, outcome: 'Initial progress text',
+        outcome_history: [
+          { id: 1, rev: 1, at: now - 60_000, status: 'working', outcome: 'Older draft' },
+          { id: 2, rev: 2, at: now - 10_000, status: 'working', outcome: 'Initial progress text' },
+        ],
+      },
+    };
+    const bannerView = mount(TaskDetailView, { target: host, props: bannerProps });
+    flushSync();
+    expect(host.querySelector('[data-new-update-banner="1"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-earlier-updates-toggle="1"]')!.click(); flushSync();
+    // Simulate heartbeat bumping updated with identical content — banner stays hidden
+    unmount(bannerView);
+    const bv2 = mount(TaskDetailView, { target: host, props: { ...bannerProps, task: { ...bannerProps.task, updated: now }, outcome: { ...bannerProps.outcome, updated: now } } });
+    flushSync();
+    expect(host.querySelector('[data-new-update-banner="1"]')).toBeNull();
+    unmount(bv2);
   });
 });
