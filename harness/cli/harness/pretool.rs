@@ -12,31 +12,43 @@ use std::path::Path;
 pub(super) fn handle_pretool(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache) -> Option<Value> {
     let (e, agy, raw_sid, session, prompt_sid, folder, project, base_head, state_path, rs_path, rt_ctx) = (ctx.e, ctx.agy, ctx.raw_sid, ctx.session, ctx.prompt_sid, ctx.folder, ctx.project, ctx.base_head, ctx.state_path, ctx.rs_path, ctx.rt_ctx);
     let mut notes = Vec::new();
-    if !ctx.delegated && seen.inbox_due(prompt_sid, if ctx.primary { 5 } else { 2 }) {
+    let inbox_ttl = if ctx.primary { 5 } else { 2 };
+    let (inbox_due, dirty_hits) = if !ctx.delegated { seen.inbox_check(&[prompt_sid, session], inbox_ttl) } else { (false, Vec::new()) };
+    if inbox_due {
         if agy {
-            if let Ok(r) = hive("GET", &inbox_url(session, true, rt_ctx, "peek=1"), None) {
-                sync_transfer_flag(state_path, &[session, raw_sid, prompt_sid], &r);
-                if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(true, c)); }
-                let msgs = inbox_texts(&r);
-                if let Some(hdr) = hook_state::live_inbox_steer_header(&msgs) {
-                    let consumed = hive("GET", &inbox_url(session, true, rt_ctx, ""), None).ok().map(|c| inbox_texts(&c)).unwrap_or_default();
-                    let delivered = if consumed.is_empty() { msgs } else { consumed };
-                    hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &delivered);
-                    let is_owner = hdr.starts_with("Live message from the owner");
-                    if ctx.primary && is_owner {
-                        let ot = hook_state::cached_get(state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
-                        live_sync::flush_agy_reply_mid_turn(session, seen, hive, ot.as_array().map(Vec::as_slice).unwrap_or(&[]), detect_agy_latest_reply(raw_sid).or_else(|| detect_agy_latest_reply(session)));
+            match hive("GET", &inbox_url(session, true, rt_ctx, "peek=1"), None) {
+                Ok(r) => {
+                    sync_transfer_flag(state_path, &[session, raw_sid, prompt_sid], &r);
+                    if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(true, c)); }
+                    seen.ack_inbox_dirty(prompt_sid, &dirty_hits, inbox_ttl);
+                    let msgs = inbox_texts(&r);
+                    if let Some(hdr) = hook_state::live_inbox_steer_header(&msgs) {
+                        let consumed = hive("GET", &inbox_url(session, true, rt_ctx, ""), None).ok().map(|c| inbox_texts(&c)).unwrap_or_default();
+                        let delivered = if consumed.is_empty() { msgs } else { consumed };
+                        hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &delivered);
+                        let is_owner = hdr.starts_with("Live message from the owner");
+                        if ctx.primary && is_owner {
+                            let ot = hook_state::cached_get(state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None));
+                            live_sync::flush_agy_reply_mid_turn(session, seen, hive, ot.as_array().map(Vec::as_slice).unwrap_or(&[]), detect_agy_latest_reply(raw_sid).or_else(|| detect_agy_latest_reply(session)));
+                        }
+                        let ch = if is_owner { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() };
+                        return Some(deny_pretool(true, format!("{ch}{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                     }
-                    let ch = if is_owner { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() };
-                    return Some(deny_pretool(true, format!("{ch}{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                 }
+                Err(_) => seen.defer_inbox_dirty(prompt_sid, &dirty_hits, inbox_ttl),
             }
-        } else if let Ok(r) = hive("GET", &inbox_url(session, false, rt_ctx, ""), None) {
-            sync_transfer_flag(state_path, &[session, raw_sid, prompt_sid], &r);
-            if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(false, c)); }
-            let texts = inbox_texts(&r);
-            hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &texts);
-            for txt in texts { notes.push(if txt.starts_with("From owner") { format!("{}\nHive inbox: {txt}", hook_state::HIVE_APP_CHANNEL_TAG) } else { format!("Hive inbox / unblocked dependency: {txt}") }); }
+        } else {
+            match hive("GET", &inbox_url(session, false, rt_ctx, ""), None) {
+                Ok(r) => {
+                    sync_transfer_flag(state_path, &[session, raw_sid, prompt_sid], &r);
+                    if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(false, c)); }
+                    seen.ack_inbox_dirty(prompt_sid, &dirty_hits, inbox_ttl);
+                    let texts = inbox_texts(&r);
+                    hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &texts);
+                    for txt in texts { notes.push(if txt.starts_with("From owner") { format!("{}\nHive inbox: {txt}", hook_state::HIVE_APP_CHANNEL_TAG) } else { format!("Hive inbox / unblocked dependency: {txt}") }); }
+                }
+                Err(_) => seen.defer_inbox_dirty(prompt_sid, &dirty_hits, inbox_ttl),
+            }
         }
     }
     let sub_sid = e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid);

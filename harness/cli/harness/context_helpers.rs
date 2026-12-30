@@ -45,8 +45,15 @@ impl SeenCache {
         if self.list.len() > SEEN_CACHE_CAP { self.list.drain(0..self.list.len() - SEEN_CACHE_CAP); }
         self.dirty = true; false
     }
-    pub(super) fn inbox_due(&mut self, session: &str, ttl_secs: u64) -> bool {
-        hook_state::inbox_poll_due_ttl(&mut self.list, &mut self.dirty, self.path.is_some(), &self.path.as_ref().map(|p| p.with_file_name("inbox-dirty.json")).unwrap_or_else(|| hive_protocol::conf_path("inbox-dirty")), session, ttl_secs)
+    pub(super) fn inbox_check(&mut self, sessions: &[&str], ttl_secs: u64) -> (bool, Vec<(String, u64)>) {
+        let dp = self.path.as_ref().map(|p| p.with_file_name("inbox-dirty.json")).unwrap_or_else(|| hive_protocol::conf_path("inbox-dirty"));
+        hook_state::inbox_poll_check_ttl(&mut self.list, &mut self.dirty, self.path.is_some(), &dp, sessions, ttl_secs)
+    }
+    pub(super) fn ack_inbox_dirty(&mut self, primary_sid: &str, hits: &[(String, u64)], ttl_secs: u64) {
+        hook_state::inbox_poll_ack(&mut self.list, &mut self.dirty, self.path.is_some(), primary_sid, hits, ttl_secs);
+    }
+    pub(super) fn defer_inbox_dirty(&mut self, primary_sid: &str, hits: &[(String, u64)], ttl_secs: u64) {
+        hook_state::inbox_poll_defer(&mut self.list, &mut self.dirty, self.path.is_some(), primary_sid, hits, ttl_secs);
     }
 }
 impl Drop for SeenCache { fn drop(&mut self) { if self.dirty { if let (Some(p), Ok(b)) = (&self.path, serde_json::to_vec(&self.list)) { write_atomic(p, &b); } } } }

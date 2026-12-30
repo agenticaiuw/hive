@@ -104,12 +104,67 @@ pub fn inbox_poll_due_ttl(seen_list: &mut Vec<String>, dirty_flag: &mut bool, ha
         let entry = format!("{pfx}{val}");
         if seen_list.iter().any(|k| k == &entry) { return false; }
         seen_list.retain(|k| !k.starts_with(pfx)); seen_list.push(entry);
-        if seen_list.len() > 128 { seen_list.drain(0..seen_list.len() - 128); }
+        if seen_list.len() > 256 { seen_list.drain(0..seen_list.len() - 256); }
         *dirty_flag = true; true
     };
     let dirty_ts = read_doc(dirty_path)[sid].as_u64().unwrap_or(0);
     if dirty_ts > 0 && bump(&format!("ibd:{sid}="), dirty_ts) { return true; }
     bump(&format!("ib:{sid}="), now_secs() / ttl_secs.max(1))
+}
+
+pub fn inbox_poll_check_ttl(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, dirty_path: &Path, sessions: &[&str], ttl_secs: u64) -> (bool, Vec<(String, u64)>) {
+    let mut sids = Vec::new();
+    for raw in sessions { let s = raw.trim(); if !s.is_empty() && !sids.contains(&s) { sids.push(s); } }
+    if sids.is_empty() { return (false, Vec::new()); }
+    if !has_seen_file { return (true, Vec::new()); }
+    let (doc, bucket, mut hits) = (read_doc(dirty_path), now_secs() / ttl_secs.max(1), Vec::new());
+    for sid in &sids {
+        let ts = doc[*sid].as_u64().unwrap_or(0);
+        let pfx = format!("ibd:{sid}=");
+        if ts > 0 && !seen_list.iter().any(|k| k == &format!("{pfx}{ts}")) { hits.push((pfx, ts)); }
+    }
+    if !hits.is_empty() {
+        let max_ts = hits.iter().map(|(_, t)| *t).max().unwrap_or(0);
+        let backoff = format!("ibf:{}={bucket}:{max_ts}", sids[0]);
+        return (!seen_list.iter().any(|k| k == &backoff), hits);
+    }
+    let pfx = format!("ib:{}=", sids[0]);
+    let entry = format!("{pfx}{bucket}");
+    if seen_list.iter().any(|k| k == &entry) { return (false, Vec::new()); }
+    seen_list.retain(|k| !k.starts_with(&pfx)); seen_list.push(entry);
+    if seen_list.len() > 256 { seen_list.drain(0..seen_list.len() - 256); }
+    *dirty_flag = true;
+    (true, Vec::new())
+}
+
+pub fn inbox_poll_ack(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, primary_sid: &str, hits: &[(String, u64)], ttl_secs: u64) {
+    if !has_seen_file { return; }
+    let sid = primary_sid.trim();
+    let put = |list: &mut Vec<String>, df: &mut bool, pfx: &str, val: &str| {
+        let entry = format!("{pfx}{val}");
+        if list.iter().any(|k| k == &entry) { return; }
+        list.retain(|k| !k.starts_with(pfx)); list.push(entry); *df = true;
+    };
+    for (pfx, ts) in hits { put(seen_list, dirty_flag, pfx, &ts.to_string()); }
+    if !sid.is_empty() {
+        let fb = format!("ibf:{sid}=");
+        let before = seen_list.len();
+        seen_list.retain(|k| !k.starts_with(&fb));
+        if seen_list.len() != before { *dirty_flag = true; }
+        put(seen_list, dirty_flag, &format!("ib:{sid}="), &(now_secs() / ttl_secs.max(1)).to_string());
+    }
+    if seen_list.len() > 256 { seen_list.drain(0..seen_list.len() - 256); }
+}
+
+pub fn inbox_poll_defer(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, primary_sid: &str, hits: &[(String, u64)], ttl_secs: u64) {
+    if !has_seen_file || hits.is_empty() || primary_sid.trim().is_empty() { return; }
+    let (pfx, val) = (format!("ibf:{}=", primary_sid.trim()), format!("{}:{}", now_secs() / ttl_secs.max(1), hits.iter().map(|(_, t)| *t).max().unwrap_or(0)));
+    let entry = format!("{pfx}{val}");
+    if !seen_list.iter().any(|k| k == &entry) {
+        seen_list.retain(|k| !k.starts_with(&pfx)); seen_list.push(entry);
+        if seen_list.len() > 256 { seen_list.drain(0..seen_list.len() - 256); }
+        *dirty_flag = true;
+    }
 }
 
 #[cfg(test)]

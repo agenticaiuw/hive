@@ -6,6 +6,13 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 impl Hive {
+    pub(in crate::hive) fn has_answered_clarify(&self, tid: i64) -> bool {
+        let scope = format!("task:{tid}");
+        self.db.get("select 1 from objects where kind='clarification_trajectory' and scope=?1 and status='resolved' and (coalesce(json_extract(data_json,'$.answered_at'),0)>0 or coalesce(json_extract(data_json,'$.resolved_reason'),'') in ('owner_reply','answered','owner_progress','owner_complete')) limit 1", args!(scope.clone())).is_some()
+            || (self.db.get("select 1 from objects where kind='clarification_trajectory' and scope=?1 limit 1", args!(scope)).is_some()
+                && self.db.get("select 1 from log where task_id=?1 and (who='owner' or who like 'owner %') limit 1", args!(tid)).is_some())
+    }
+
     fn task_owner_engaged(&self, agent: i64, tid: i64, row: &Value) -> bool {
         if row["reviewed_at"].as_i64().unwrap_or(0) > 0 { return true; }
         let scope = format!("task:{tid}");

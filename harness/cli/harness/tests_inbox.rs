@@ -233,3 +233,47 @@ fn preinvocation_never_replays_stale_or_punctuation_prompt_after_seen_eviction_o
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn inbox_dirty_checks_override_session_and_retries_after_transient_error() {
+    let dir = std::env::temp_dir().join(format!("hive-inbox-retry-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let (dir_s, seen_p, dirty_p) = (dir.to_string_lossy().to_string(), dir.join("seen.json"), dir.join("inbox-dirty.json"));
+    // 1. Only the canonical override session (not raw prompt_sid) is marked dirty.
+    std::fs::write(&dirty_p, json!({"canon-s": 1000}).to_string()).unwrap();
+    let (fail_next, calls) = (std::cell::Cell::new(true), std::cell::Cell::new(0usize));
+    let hive = |_m: &str, p: &str, _: Option<&Value>| -> Result<Value, String> {
+        if p.starts_with("/api/inbox?") {
+            calls.set(calls.get() + 1);
+            if fail_next.get() { return Err("timeout".into()); }
+            return Ok(json!({"messages":[{"id":7,"text":"From owner about task #1: urgent check"}],"tasks":[]}));
+        }
+        Ok(json!([]))
+    };
+    let ev = json!({"hookEventName":"PreToolUse","conversationId":"cont-rt","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}});
+    // First attempt sees canon-s dirty immediately, fails transiently, and defers WITHOUT swallowing ibd:canon-s=1000.
+    assert!(handle_with_override(&ev, "antigravity", "PreToolUse", &hive, Some(&seen_p), Some("canon-s")).is_none());
+    assert_eq!(calls.get(), 1);
+    let saved: Vec<String> = serde_json::from_slice(&std::fs::read(&seen_p).unwrap()).unwrap();
+    assert!(!saved.iter().any(|k| k == "ibd:canon-s=1000"), "transient error must not ack dirty marker: {saved:?}");
+    assert!(saved.iter().any(|k| k.starts_with("ibf:cont-rt=") && k.ends_with(":1000")), "expected per-bucket backoff key: {saved:?}");
+    // Same TTL bucket + same dirty_ts avoids a hang storm.
+    assert!(handle_with_override(&ev, "antigravity", "PreToolUse", &hive, Some(&seen_p), Some("canon-s")).is_none());
+    assert_eq!(calls.get(), 1);
+    // A newer dirty timestamp bypasses backoff immediately and delivers cleanly on recovery.
+    fail_next.set(false);
+    std::fs::write(&dirty_p, json!({"canon-s": 2000}).to_string()).unwrap();
+    let denied = handle_with_override(&ev, "antigravity", "PreToolUse", &hive, Some(&seen_p), Some("canon-s")).unwrap();
+    assert!(denied["decision"] == "deny" && denied["reason"].as_str().unwrap().contains("urgent check"));
+    let saved2: Vec<String> = serde_json::from_slice(&std::fs::read(&seen_p).unwrap()).unwrap();
+    assert!(saved2.iter().any(|k| k == "ibd:canon-s=2000") && !saved2.iter().any(|k| k.starts_with("ibf:cont-rt=")), "ack must commit ibd: and clear backoff: {saved2:?}");
+    // Also confirm clearing backoff via TTL advance retries the original dirty_ts=1000 (not swallowed).
+    let (mut list, mut dirty) = (vec!["ibf:cont-rt=1:1000".to_string()], false);
+    std::fs::write(&dirty_p, json!({"canon-s": 1000}).to_string()).unwrap();
+    let (due, hits) = hook_state::inbox_poll_check_ttl(&mut list, &mut dirty, true, &dirty_p, &["cont-rt", "canon-s"], 2);
+    assert!(due && hits == vec![("ibd:canon-s=".to_string(), 1000)]);
+    hook_state::inbox_poll_ack(&mut list, &mut dirty, true, "cont-rt", &hits, 2);
+    assert!(list.iter().any(|k| k == "ibd:canon-s=1000") && !list.iter().any(|k| k.starts_with("ibf:")));
+    assert!(!hook_state::inbox_poll_check_ttl(&mut list, &mut dirty, true, &dirty_p, &["cont-rt", "canon-s"], 2).0);
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -142,8 +142,13 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
         }
         return emit(agy, out_event, &out);
     }
-    if !session.is_empty() && (inv == 0 || seen.inbox_due(prompt_sid, if ctx.primary { 5 } else { 2 })) {
-        if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) { sync_transfer_flag(state_path, &[session, raw_sid, prompt_sid], &r); if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } let texts = inbox_texts(&r); hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &texts); for txt in texts { out += &if txt.starts_with("From owner") { format!("{}\nLive message from the owner via Hive Desktop — address this immediately:\n{txt}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { format!("Message: {txt}\n") }; if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
+    let inbox_ttl = if ctx.primary { 5 } else { 2 };
+    let (due, dirty_hits) = if !session.is_empty() && inv != 0 { seen.inbox_check(&[prompt_sid, session], inbox_ttl) } else { (false, Vec::new()) };
+    if !session.is_empty() && (inv == 0 || due) {
+        match hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) {
+            Ok(r) => { sync_transfer_flag(state_path, &[session, raw_sid, prompt_sid], &r); if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } seen.ack_inbox_dirty(prompt_sid, &dirty_hits, inbox_ttl); let texts = inbox_texts(&r); hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &texts); for txt in texts { out += &if txt.starts_with("From owner") { format!("{}\nLive message from the owner via Hive Desktop — address this immediately:\n{txt}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { format!("Message: {txt}\n") }; if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
+            Err(_) => seen.defer_inbox_dirty(prompt_sid, &dirty_hits, inbox_ttl),
+        }
     }
     emit(agy, out_event, &out)
 }

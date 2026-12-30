@@ -183,7 +183,7 @@ impl Hive {
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
         if let Err(err) = self.check_recycled_outcome_images(task, &s(&task_row["title"]), &outcome_txt) { return Err(("recycled outcome image", err)); }
         let is_ck_wrapup = agent > 0 && s(&task_row["mode"]) != "checklist" && outcome_txt.split_whitespace().count() <= 12 && (all_assigned_done || self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some());
-        let hyg_err = if is_ck_wrapup { hive_rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_rules::verifiers::check_outcome_hygiene_for_task_db(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, self.has_registered_followup(agent, task, &outcome_txt)) };
+        let hyg_err = if is_ck_wrapup { hive_rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_rules::verifiers::check_outcome_hygiene_for_task_db(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, self.has_registered_followup(agent, task, &outcome_txt) || self.has_answered_clarify(task)) };
         if let Some(err) = hyg_err { return Err(("outcome hygiene", err)); }
         if let Some(err) = hive_rules::verifiers::check_unmet_owner_prereq(&outcome_txt) {
             let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, task)).is_some();

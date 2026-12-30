@@ -12,8 +12,9 @@ mod tests;
 mod transcript;
 
 pub use attachments::{
-    browser_autonomy_hint, inbox_poll_due_ttl, intercept_remote_file_read,
-    materialize_remote_attachments, sync_prompt_attachments,
+    browser_autonomy_hint, inbox_poll_ack, inbox_poll_check_ttl, inbox_poll_defer,
+    inbox_poll_due_ttl, intercept_remote_file_read, materialize_remote_attachments,
+    sync_prompt_attachments,
 };
 #[cfg(test)]
 pub use attachments::cache_antigravity_desktop_title;
