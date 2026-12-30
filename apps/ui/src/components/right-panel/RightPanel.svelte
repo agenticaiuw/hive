@@ -45,9 +45,7 @@
   const normUrl = (raw: string): string => { const t = raw.trim(); return !t ? '' : /^(?:https?:\/\/|\/app\/|\/api\/)/i.test(t) ? t : /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i.test(t) ? `http://${t}` : `https://${t}`; };
   const chipLabel = (url: string, title = ''): string => { if (title.trim()) return title.trim(); try { const u = new URL(url), p = u.pathname.replace(/^\/+|\/+$/g, ''); return p ? `${u.host}/${p.slice(0, 20)}` : u.host; } catch { return url; } };
 
-  const liveSubs = $derived([...subagents.filter(isSubOwnerWaiting), ...subagents.filter((s) => isSubWorking(s) && !isSubOwnerWaiting(s))]);
-  const pastSubs = $derived(subagents.filter((s) => !isSubOwnerWaiting(s) && !isSubWorking(s)));
-  const orderedSubs = $derived([...liveSubs, ...pastSubs]);
+  const orderedSubs = $derived([...subagents.filter(isSubOwnerWaiting), ...subagents.filter((s) => isSubWorking(s) && !isSubOwnerWaiting(s)), ...subagents.filter((s) => !isSubOwnerWaiting(s) && !isSubWorking(s))]);
   const pausedSubs = $derived(subagents.filter(isSubPaused));
   const activeSub = $derived.by<HiveSubagent | null>(() => {
     const id = activeTab?.kind === 'subagent' ? (activeTab.subagentId || '') : (activeTab?.kind === 'subagents' ? openSubId : '');

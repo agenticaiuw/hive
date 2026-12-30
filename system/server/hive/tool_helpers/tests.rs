@@ -156,5 +156,9 @@ fn unrelated_sibling_does_not_waive_audit_or_proposal_followup_gates() {
     assert!(Hive::check_audit_recommendation_waiting_gate("Audit office coverage", "audit office coverage", gaps_out, true).is_ok());
     assert!(hive_rules::verifiers::check_outcome_hygiene_for_task("Propose dramatic simplification of tabs", "simplify navigation tabs", "We can cut chrome almost in half across five areas.").is_some());
     assert!(Hive::check_audit_recommendation_waiting_gate("Propose dramatic simplification of tabs", "simplify navigation tabs", "### Concrete Simplification Options\n1. Merge surfaces\n2. Reduce tabs", false).is_err());
+    let diag_fix = "Fixed in commit abc1234. Two remaining follow-ups are still missing: client_sent_at telemetry does not exist yet.";
+    assert!(Hive::check_audit_recommendation_waiting_gate("Diagnose why audits close silently and fix", "diagnose and fix", diag_fix, false).unwrap_err().contains("Diagnose/fix follow-up gate"));
+    assert!(Hive::check_audit_recommendation_waiting_gate("Diagnose why audits close silently and fix", "diagnose and fix", diag_fix, true).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate("Diagnose why audits close silently and fix", "diagnose and fix", &format!("{diag_fix} Tracked in [Telemetry](hive://task/{linked})."), false).is_ok());
     std::fs::remove_dir_all(&dir).ok();
 }

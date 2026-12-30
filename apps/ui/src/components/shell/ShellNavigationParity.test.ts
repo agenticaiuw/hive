@@ -493,11 +493,19 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
       expect(calls.some((c) => c.url === '/api/sessions/10/transfer' && c.body === JSON.stringify({ target: 'external', harness: 'antigravity' }))).toBe(true);
     });
 
-    // Sidebar context menu
+    // Sidebar context menu (running on Mac: shows status header, hides redundant Run Local on Mac, keeps Cloud VM / Hive / External)
     host.querySelector<HTMLElement>('[data-project-slug="alpha"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
     flushSync();
+    expect(host.querySelector('[data-sb-ctx-status="1"]')?.textContent).toContain('Running on Mac');
+    expect(host.querySelector('[data-sb-ctx="handoff-mac"]')).toBeNull();
+    expect(host.querySelector('[data-sb-ctx="handoff-vm"]')).not.toBeNull();
     expect(host.querySelector('[data-sb-ctx="transfer-hive"]')).not.toBeNull();
     expect(host.querySelector('[data-sb-ctx="transfer-external"]')).not.toBeNull();
+    expect(host.querySelector('[data-sb-ctx="park"]')?.textContent).toContain('Pause task');
+    // Pause task immediately updates Sidebar row to show Paused and swaps menu button to Resume task
+    host.querySelector<HTMLButtonElement>('[data-sb-ctx="park"]')!.click();
+    flushSync();
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-paused-lbl="1"]')?.textContent).toBe('Paused');
     unmount(app);
   });
 });
