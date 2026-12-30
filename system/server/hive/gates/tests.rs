@@ -62,3 +62,53 @@ fn blocks_recycled_api_files_across_project_with_safe_exemptions_and_alignment_g
     assert!(hive.check_completion_gates(r_aid, r_tid, &json!({"done":true,"outcome":"Updated and committed remote app."})).is_ok());
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn completion_gate_before_after_policy_allows_pure_backend_python_and_blocks_ui_without_shots() {
+    let state = std::env::temp_dir().join(format!("hive-ba-gate-srv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(state.join("files")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    hive.db.run(
+        "insert into rules(scope,text,verifier_kind,active,at) values('','Always attach Before and After screenshots for UI changes.','require_before_after_screenshots',1,1)",
+        &[],
+    );
+    let seed_file = |name: &str| -> i64 {
+        let fid = hive.db.run("insert into files(at,name,node) values(1,?,'vm')", args!(name));
+        std::fs::write(state.join("files").join(format!("{fid}-{name}")), b"\x89PNG\r\n\x1a\n").unwrap();
+        fid
+    };
+    let (f_before, f_after) = (seed_file("before.png"), seed_file("after.png"));
+    let req = hive.db.run("insert into requests(text,node,context,status,at) values('Tasks','mac',?,'done',1)", args!(json!({"project":"demo","folder":state.to_string_lossy()}).to_string()));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',1,1)", &[]);
+    let mk_t = |title: &str, quote: &str| {
+        hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'demo',?,?,'working',?,'checklist',1,1)", args!(req, title, quote, aid))
+    };
+
+    // Pure Python backend task mentioning "Do NOT touch any frontend files", "before/after IPA table",
+    // and "4 screenshot utterances" must NOT be blocked by the Before & After screenshot policy.
+    let py_t = mk_t(
+        "Pure Python string/IPA code fix + single-threaded unittest ONLY",
+        "Pure Python string/IPA code fix + single-threaded unittest ONLY! Do NOT touch any frontend files. Fix the 4 screenshot utterances and include a before/after IPA table.",
+    );
+    let py_out = "Fixed IPA mapping in `mapper.py` and verified all 4 utterances via unittest.\n\n| Utterance | Before | After |\n|---|---|---|\n| sample_1 | /a/ | /b/ |";
+    assert!(hive.check_completion_gates(aid, py_t, &json!({"done": true, "outcome": py_out})).is_ok());
+    hive.db.run("update tasks set status='done' where id=?", args!(py_t));
+
+    // Genuine UI task under the same active policy MUST still reject without 2 distinct Before & After screenshots.
+    let ui_t = mk_t("Fix modal button CSS layout", "Adjust modal button spacing and attach before/after screenshots.");
+    let (tag, msg) = hive.check_completion_gates(aid, ui_t, &json!({"done": true, "outcome": "Before -> After: tightened button padding from 16px to 8px."})).unwrap_err();
+    assert_eq!(tag, "task outcome alignment");
+    assert!(msg.contains("Before & After visual proof required"), "got: {msg}");
+    assert!(hive.check_completion_gates(aid, ui_t, &json!({"done": true, "outcome": format!("Tightened button padding.\n\n![Before](/api/files/{f_before})\n![After](/api/files/{f_after})")})).is_ok());
+    hive.db.run("update tasks set status='done' where id=?", args!(ui_t));
+
+    // Ground-truth edited UI path via TurnEvidence triggers Before & After policy even on a terse title with empty outcome_diff.
+    let terse_ui = mk_t("Fix issue", "fix spacing");
+    hive.record_evidence(aid, true, "Updated apps/ui/src/Modal.svelte", None);
+    hive.record_evidence(aid, false, "npm test", None);
+    let (t_tag, t_msg) = hive.check_completion_gates(aid, terse_ui, &json!({"done": true, "outcome": "Adjusted spacing in Modal.svelte cleanly."})).unwrap_err();
+    assert_eq!(t_tag, "task outcome alignment");
+    assert!(t_msg.contains("Before & After visual proof required"), "got: {t_msg}");
+    let _ = std::fs::remove_dir_all(&state);
+}

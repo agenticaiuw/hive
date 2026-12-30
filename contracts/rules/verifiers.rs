@@ -37,7 +37,8 @@ pub use html_surface::{
 };
 pub use intent_alignment::{
     check_single_item_hardcode_diff, check_task_outcome_alignment,
-    check_task_outcome_alignment_with_policy, detect_single_instance_defect,
+    check_task_outcome_alignment_with_policy, check_task_outcome_alignment_with_policy_and_paths,
+    detect_single_instance_defect,
 };
 pub use outcome_hygiene::{
     check_outcome_hygiene, check_outcome_hygiene_for_task, check_outcome_hygiene_for_task_db,

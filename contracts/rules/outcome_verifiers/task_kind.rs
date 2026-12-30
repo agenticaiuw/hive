@@ -1,90 +1,160 @@
-//! UI/visual task classification and passive `Waiting on you` placeholder rejection.
+//! UI/visual task classification, deliverable detection, and passive `Waiting on you` rejection.
 
-use super::super::verifiers::{strip_attachment_wrappers, strip_markdown_code, strip_quoted_examples};
+use super::spec_clauses::{
+    classify_before_after_clauses, clause_excludes_ui, clause_has_ui_surface, clause_tokens,
+    clean_spec, is_deliverable_verb, is_screenshot_input_reference, is_unambiguous_ui_word,
+    spec_explicitly_excludes_ui, BeforeAfterKind, CleanedSpec,
+};
 use super::visual::has_ascii_word_ci;
-
-fn clean_task_spec_parts(title: &str, quote: &str) -> (String, String, String) {
-    let title_low = strip_markdown_code(&strip_attachment_wrappers(title)).to_ascii_lowercase();
-    let raw_quote = strip_markdown_code(&strip_attachment_wrappers(quote));
-    let quote_clean: String = strip_quoted_examples(&raw_quote).lines().filter(|line| {
-        let l = line.trim().to_ascii_lowercase();
-        !l.starts_with("rules (") && !l.starts_with("- r") && !l.starts_with("context:")
-            && !l.starts_with("project summary:") && !l.starts_with("subagent tracking")
-            && !l.contains("e.g.") && !l.contains("for example") && !l.contains("false positive")
-            && !l.contains("never hide") && !l.contains("do not hide") && !l.contains("visual proof check")
-            && !l.contains("requests_visual_deliverable")
-    }).collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-    (title_low, quote_clean, raw_quote.to_ascii_lowercase())
-}
-
-fn is_ui_surface_word(w: &str) -> bool {
-    let b = if w.ends_with("ss") { w } else { w.strip_suffix('s').unwrap_or(w) };
-    matches!(b, "layout" | "styling" | "stylesheet" | "css" | "sidebar" | "navbar" | "modal" | "dialog" | "card" | "dashboard" | "header" | "footer" | "button" | "spacing" | "alignment" | "responsive" | "theme" | "typography" | "component" | "frontend" | "webview" | "swiftui" | "mockup" | "wireframe")
-        || w.starts_with("redesign") || w.starts_with("restyle")
-}
 
 fn is_backend_only_word(w: &str) -> bool {
     let b = if w.ends_with("ss") { w } else { w.strip_suffix('s').unwrap_or(w) };
-    matches!(b, "rust" | "server" | "backend" | "verifier" | "scheduler" | "orchestrator" | "worker" | "harness" | "hook" | "planner" | "database" | "sqlite" | "sql" | "migration" | "schema" | "endpoint" | "graphql" | "cli" | "cargo" | "clippy" | "parser" | "detector" | "classifier" | "mcp" | "gate" | "deterministically")
+    matches!(b, "rust" | "server" | "backend" | "verifier" | "scheduler" | "orchestrator" | "worker" | "harness" | "hook" | "planner" | "database" | "sqlite" | "sql" | "migration" | "schema" | "endpoint" | "graphql" | "cli" | "cargo" | "clippy" | "parser" | "detector" | "classifier" | "mcp" | "gate" | "deterministically" | "python" | "unittest" | "pytest" | "mypy" | "ruff" | "golang" | "daemon" | "webhook" | "cron" | "grpc" | "protobuf" | "serializer" | "deserializer" | "tokenizer" | "normalizer" | "phoneme" | "ipa" | "g2p" | "regex" | "algorithm")
 }
 
-fn is_backend_gate_meta_task(title_low: &str, raw_quote_low: &str) -> bool {
-    let has_fe_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/"].iter().any(|p| raw_quote_low.contains(p));
+fn is_strict_backend_noun(clause: &str, toks: &[String]) -> bool {
+    toks.iter().any(|w| matches!(w.as_str(), "endpoint" | "endpoints" | "graphql" | "migration" | "migrations" | "database" | "sql" | "schema" | "verifier" | "verifiers" | "unittest" | "pytest"))
+        || ["rest api", "unit test", "cli flag"].iter().any(|p| clause.contains(p))
+}
+
+fn has_backend_only_clause(clause: &str, toks: &[String]) -> bool {
+    toks.iter().any(|w| is_backend_only_word(w))
+        || [".rs", ".py", "end_tasks", "rules.json", "habit miner", "preference detection", "model routing", "model selection", "rest api", "unit test", "rule engine"].iter().any(|p| clause.contains(p))
+}
+
+fn is_backend_gate_meta_task(title_low: &str, raw_quote_low: &str, has_fe_path: bool) -> bool {
     if has_fe_path { return false; }
-    let has_meta_target = ["end_tasks", "end_turn", "gates.rs", "verifiers.rs", "outcome_verifiers", "rules.json", "completion gate", "verifier gate"].iter().any(|k| title_low.contains(k) || raw_quote_low.contains(k));
-    let has_enforce_verb = ["enforce", "deterministically", "reject ", "block ", "gate ", "gates "].iter().any(|k| title_low.contains(k));
-    has_meta_target && (has_enforce_verb || has_backend_only(title_low))
-}
-
-fn has_ui_surface(s: &str) -> bool {
-    s.split(|c: char| !c.is_ascii_alphanumeric()).any(is_ui_surface_word) || s.contains("ui cleanup") || s.contains("visual cleanup") || s.contains("visual change") || s.contains("visual polish") || s.contains("web ui") || s.contains("mac ui") || s.contains("ios ui")
-}
-
-fn has_backend_only(s: &str) -> bool {
-    s.split(|c: char| !c.is_ascii_alphanumeric()).any(is_backend_only_word) || s.contains(".rs") || s.contains("end_tasks") || s.contains("rules.json") || s.contains("habit miner") || s.contains("preference detection") || s.contains("model routing") || s.contains("model selection") || s.contains("rest api") || s.contains("unit test") || s.contains("rule engine")
+    let has_meta = [
+        "end_tasks", "end_turn", "gates.rs", "verifiers.rs", "outcome_verifiers", "rules.json",
+        "completion gate", "verifier gate", "visual-proof gate", "visual proof gate", "screenshot gate",
+    ].iter().any(|k| title_low.contains(k) || raw_quote_low.contains(k));
+    let has_verb = ["enforce", "deterministically", "reject ", "block ", "gate ", "gates ", "verifier", "false positive", "fix "].iter().any(|k| title_low.contains(k));
+    has_meta && (has_verb || has_backend_only_clause(title_low, &clause_tokens(title_low)))
 }
 
 fn is_non_visual_qa_or_rule_task(title_low: &str) -> bool {
     let t = title_low.trim();
-    let is_meta = ["save rule", "add rule", "record rule", "update rule", "save preference", "record preference", "answer ", "explain ", "clarify ", "confirm whether", "check whether", "advise on "]
-        .iter().any(|p| t.starts_with(p));
+    let is_meta = ["save rule", "add rule", "record rule", "update rule", "save preference", "record preference", "answer ", "explain ", "clarify ", "confirm whether", "check whether", "advise on "].iter().any(|p| t.starts_with(p));
     let mutates_ui = ["implement ", "fix ", "redesign ", "build ", "polish ", "capture ", "mockup ", "render "].iter().any(|k| t.contains(k));
     is_meta && !mutates_ui
 }
 
+fn has_positive_fe_path(spec: &CleanedSpec) -> bool {
+    spec.path_clauses.iter().filter(|(_, t)| !clause_excludes_ui(t)).any(|(c, _)| {
+        c.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '!' | '?' | '`'))
+            .map(|tok| tok.trim_end_matches(['.', ':']))
+            .any(|tok| {
+                tok.contains("product-design/") || tok.contains("apps/ui/src/") || tok.contains("apps/ui/web/")
+                    || [".html", ".htm", ".css", ".scss", ".less", ".svelte", ".tsx", ".jsx", ".vue", ".swift", ".xaml"]
+                        .iter().any(|ext| tok.ends_with(ext) && tok.len() > ext.len() && tok.as_bytes()[tok.len() - ext.len() - 1].is_ascii_alphanumeric())
+            })
+    })
+}
+
+fn has_backend_quote_marker(spec: &CleanedSpec) -> bool {
+    spec.path_clauses.iter().any(|(c, t)| {
+        t.iter().any(|w| matches!(w.as_str(), "pytest" | "unittest"))
+            || [".rs", ".py", "cloud/server/", "cloud/rules/", "system/server/", "contracts/rules/", "harness/cli/", "cargo test", "cargo clippy", "go test"].iter().any(|k| c.contains(k))
+    })
+}
+
+fn clause_has_non_input_screenshot(toks: &[String]) -> bool {
+    toks.iter().enumerate().any(|(i, w)| matches!(w.as_str(), "screenshot" | "screenshots") && !is_screenshot_input_reference(toks, i))
+}
+
+fn clause_has_direct_visual_deliverable(clause: &str, toks: &[String]) -> bool {
+    let phrase_hit = [
+        "visual proof", "screenshot proof", "visual verification", "visually verify", "verify visually",
+        "visual qa", "visual inspection", "visual check", "screenshot verification", "screen recording",
+        "screen capture", "record video", "record a video", "render preview", "render a preview",
+        "screenshots in the outcome", "screenshots in outcome", "ui screenshot", "ui screenshots",
+        "mobile screenshot", "desktop screenshot", "viewport screenshot", "live screenshot",
+    ].iter().any(|p| clause.contains(p));
+    phrase_hit || toks.iter().enumerate().any(|(i, w)| {
+        is_deliverable_verb(w) && ((i + 1)..(i + 5).min(toks.len())).any(|j| {
+            let n = toks[j].as_str();
+            (matches!(n, "screenshot" | "screenshots") && !is_screenshot_input_reference(toks, j))
+                || matches!(n, "screencast" | "recording")
+                || (n == "preview" && matches!(w.as_str(), "render" | "show" | "attach" | "include" | "provide" | "embed"))
+        })
+    })
+}
+
+fn clauses_have_ui_or_visual_word(clauses: &[(String, Vec<String>)]) -> bool {
+    clauses.iter().any(|(_, t)| t.iter().enumerate().any(|(i, w)| matches!(w.as_str(), "ui" | "visual" | "preview") || (matches!(w.as_str(), "screenshot" | "screenshots") && !is_screenshot_input_reference(t, i))))
+}
+
 /// True when `title`/`quote` explicitly asks for Before & After visual/UI/screenshot proof.
 pub fn requests_before_after_visual(title: &str, quote: &str) -> bool {
-    let (title_low, quote_low, raw_quote_low) = clean_task_spec_parts(title, quote);
-    if is_backend_gate_meta_task(&title_low, &raw_quote_low) || is_non_visual_qa_or_rule_task(&title_low) { return false; }
-    let spec_low = format!("{title_low} {quote_low}");
-    if !["before & after", "before and after", "before/after", "before-and-after", "before vs after", "before vs. after"].iter().any(|p| spec_low.contains(p)) { return false; }
-    if !has_ui_surface(&spec_low) && !["screenshot", "screenshots", "visual", "preview", "rendered", "screen", "image", "images", "snapshot", "ui ", " ui", "desktop", "mobile"].iter().any(|k| spec_low.contains(k)) { return false; }
-    let has_fe_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/"].iter().any(|p| raw_quote_low.contains(p));
-    let title_has_ui = has_ui_surface(&title_low) || ["screenshot", "visual", "ui ", " ui"].iter().any(|k| title_low.contains(k));
-    title_has_ui || has_fe_path || !has_backend_only(&title_low)
+    let spec = clean_spec(title, quote);
+    let has_fe_path = has_positive_fe_path(&spec);
+    if is_backend_gate_meta_task(&spec.title_low, &spec.raw_quote_low, has_fe_path) || is_non_visual_qa_or_rule_task(&spec.title_low) || spec_explicitly_excludes_ui(&spec) { return false; }
+    let pos_title: Vec<(String, Vec<String>)> = spec.title_clauses.into_iter().filter(|(_, t)| !clause_excludes_ui(t)).collect();
+    let mut pos_all = pos_title.clone();
+    pos_all.extend(spec.quote_clauses.into_iter().filter(|(_, t)| !clause_excludes_ui(t)));
+    let ba = classify_before_after_clauses(&pos_all);
+    let (has_vis_ba, has_ambig_ba) = (ba.contains(&BeforeAfterKind::Visual), ba.contains(&BeforeAfterKind::Ambiguous));
+    if !has_vis_ba && !has_ambig_ba { return false; }
+    let title_backend = pos_title.iter().any(|(c, t)| has_backend_only_clause(c, t));
+    let title_has_ui = pos_title.iter().any(|(_, t)| t.iter().any(|w| is_unambiguous_ui_word(w)))
+        || (!title_backend && (pos_title.iter().any(|(c, t)| clause_has_ui_surface(c, t)) || clauses_have_ui_or_visual_word(&pos_title)));
+    if has_vis_ba { return title_has_ui || has_fe_path || !title_backend; }
+    let has_signal = has_fe_path || pos_all.iter().any(|(c, t)| clause_has_ui_surface(c, t) || clause_has_non_input_screenshot(t) || t.iter().any(|w| matches!(w.as_str(), "visual" | "preview" | "rendered" | "screen" | "screens" | "snapshot" | "ui" | "desktop" | "mobile")));
+    has_signal && !pos_title.iter().any(|(c, t)| is_strict_backend_noun(c, t)) && (title_has_ui || has_fe_path || !title_backend)
+}
+
+/// True when `title`/`quote` explicitly requests visual/screenshot/preview deliverables in the outcome.
+pub fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
+    let spec = clean_spec(title, quote);
+    let has_fe_path = has_positive_fe_path(&spec);
+    if is_backend_gate_meta_task(&spec.title_low, &spec.raw_quote_low, has_fe_path) || is_non_visual_qa_or_rule_task(&spec.title_low) || spec_explicitly_excludes_ui(&spec) { return false; }
+    let pos_title: Vec<(String, Vec<String>)> = spec.title_clauses.iter().filter(|(_, t)| !clause_excludes_ui(t)).cloned().collect();
+    let title_backend = pos_title.iter().any(|(c, t)| has_backend_only_clause(c, t));
+    let title_has_ui = pos_title.iter().any(|(_, t)| t.iter().any(|w| is_unambiguous_ui_word(w)))
+        || (!title_backend && (pos_title.iter().any(|(c, t)| clause_has_ui_surface(c, t)) || clauses_have_ui_or_visual_word(&pos_title)));
+    if pos_title.iter().any(|(c, t)| clause_has_direct_visual_deliverable(c, t)) && !pos_title.iter().any(|(c, t)| is_strict_backend_noun(c, t)) { return true; }
+    if !title_has_ui && !has_fe_path && (title_backend || has_backend_quote_marker(&spec)) { return false; }
+    let mut pos_all = pos_title;
+    pos_all.extend(spec.quote_clauses.iter().filter(|(_, t)| !clause_excludes_ui(t)).cloned());
+    if pos_all.iter().any(|(c, t)| clause_has_direct_visual_deliverable(c, t)) { return true; }
+    let ba = classify_before_after_clauses(&pos_all);
+    if ba.contains(&BeforeAfterKind::Visual) { return true; }
+    let has_ui = title_has_ui || has_fe_path || pos_all.iter().any(|(c, t)| clause_has_ui_surface(c, t));
+    let has_verify = ba.contains(&BeforeAfterKind::Ambiguous)
+        || pos_all.iter().any(|(c, t)| clause_has_non_input_screenshot(t) || ["rendered ui", "rendered view", "rendered page", "rendered layout", "live preview", "visual review", "visual audit", "visual diff", "visually", "390px", "mobile and desktop", "desktop and mobile"].iter().any(|k| c.contains(k)));
+    has_ui && has_verify && !pos_all.iter().any(|(c, t)| is_strict_backend_noun(c, t))
 }
 
 fn is_frontend_ui_diff_path(rel: &str) -> bool {
     let low = rel.trim().to_ascii_lowercase();
     if low.is_empty() || [".test.", ".spec.", "_test.", "/tests/"].iter().any(|t| low.contains(t)) { return false; }
-    [".css", ".scss", ".less", ".html", ".htm", ".svelte", ".tsx", ".jsx", ".vue", ".swift"].iter().any(|e| low.ends_with(e))
-        || (low.starts_with("product-design/web/") && low.ends_with(".js"))
+    [".css", ".scss", ".less", ".html", ".htm", ".svelte", ".tsx", ".jsx", ".vue", ".swift", ".xaml"].iter().any(|e| low.ends_with(e))
+        || ((low.starts_with("product-design/web/") || low.starts_with("apps/ui/web/")) && low.ends_with(".js"))
+}
+
+/// True when the task changes a UI/layout/visual surface (via frontend UI files in `outcome_diff`/`touched_paths`
+/// OR positive UI keywords in a non-backend-only, non-UI-excluded task spec).
+pub fn is_ui_visual_task_with_touched(title: &str, quote: &str, outcome_diff: &str, touched_paths: &[String]) -> bool {
+    let mut diff_files: Vec<&str> = outcome_diff.lines().filter_map(|l| l.strip_prefix("+++ b/").map(str::trim)).filter(|p| !p.is_empty()).collect();
+    for p in touched_paths { let t = p.trim(); if !t.is_empty() { diff_files.push(t); } }
+    if diff_files.iter().any(|p| is_frontend_ui_diff_path(p)) { return true; }
+    let spec = clean_spec(title, quote);
+    let has_fe_path = has_positive_fe_path(&spec);
+    if is_backend_gate_meta_task(&spec.title_low, &spec.raw_quote_low, has_fe_path) || (diff_files.is_empty() && is_non_visual_qa_or_rule_task(&spec.title_low)) || spec_explicitly_excludes_ui(&spec) { return false; }
+    let pos_title: Vec<(String, Vec<String>)> = spec.title_clauses.iter().filter(|(_, t)| !clause_excludes_ui(t)).cloned().collect();
+    let pos_quote: Vec<(String, Vec<String>)> = spec.quote_clauses.iter().filter(|(_, t)| !clause_excludes_ui(t)).cloned().collect();
+    let title_backend = pos_title.iter().any(|(c, t)| has_backend_only_clause(c, t));
+    let title_has_ui = pos_title.iter().any(|(_, t)| t.iter().any(|w| is_unambiguous_ui_word(w)))
+        || (!title_backend && (pos_title.iter().any(|(c, t)| clause_has_ui_surface(c, t)) || pos_title.iter().any(|(_, t)| t.iter().any(|w| matches!(w.as_str(), "ui" | "visual")))));
+    if !diff_files.is_empty() && !title_has_ui && !has_fe_path { return false; }
+    if !title_has_ui && !has_fe_path && (title_backend || has_backend_quote_marker(&spec)) { return false; }
+    let has_ui = title_has_ui || has_fe_path || pos_quote.iter().any(|(c, t)| clause_has_ui_surface(c, t));
+    has_ui && !pos_title.iter().any(|(c, t)| is_strict_backend_noun(c, t))
 }
 
 /// True when the task changes a UI/layout/visual surface (via UI keywords in non-backend-only spec OR frontend UI files in `outcome_diff`).
 pub fn is_ui_visual_task(title: &str, quote: &str, outcome_diff: &str) -> bool {
-    let diff_files: Vec<&str> = outcome_diff.lines().filter_map(|l| l.strip_prefix("+++ b/").map(str::trim)).filter(|p| !p.is_empty()).collect();
-    if diff_files.iter().any(|p| is_frontend_ui_diff_path(p)) { return true; }
-    let (title_low, quote_low, raw_quote_low) = clean_task_spec_parts(title, quote);
-    if diff_files.is_empty() && is_non_visual_qa_or_rule_task(&title_low) { return false; }
-    let has_fe_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/web/"].iter().any(|p| raw_quote_low.contains(p));
-    let title_backend = has_backend_only(&title_low);
-    let title_has_ui = !title_backend && (has_ui_surface(&title_low) || ["ui ", " ui", "visual"].iter().any(|k| title_low.contains(k)));
-    if !diff_files.is_empty() && !title_has_ui && !has_fe_path { return false; }
-    let quote_backend = [".rs", "cloud/server/", "cloud/rules/", "cargo test", "cargo clippy"].iter().any(|k| raw_quote_low.contains(k));
-    if !title_has_ui && !has_fe_path && (title_backend || quote_backend) { return false; }
-    let has_ui = title_has_ui || has_fe_path || has_ui_surface(&format!("{title_low} {quote_low}"));
-    has_ui && !["endpoint", "rest api", "graphql", "migration", "database", "sql", "schema", "verifier", "unit test", "cli flag"].iter().any(|k| title_low.contains(k))
+    is_ui_visual_task_with_touched(title, quote, outcome_diff, &[])
 }
 
 fn has_any(hay: &str, needles: &[&str]) -> bool { needles.iter().any(|n| hay.contains(n)) }

@@ -95,3 +95,146 @@ fn tangible_structure_accepts_concrete_before_after_tables_lists_visuals_and_dif
     assert!(check_tangible_outcome_structure(title, quote, ambiguous, "", "", "").is_none());
     assert!(outcome_needs_semantic_deliverable_check(title, quote, ambiguous, "", "", ""));
 }
+
+#[test]
+fn before_after_visual_gate_skips_backend_exclusions_data_comparisons_and_input_screenshots() {
+    use crate::verifiers::{
+        check_task_outcome_alignment_with_policy, check_task_outcome_alignment_with_policy_and_paths,
+    };
+
+    // Exact reported false-positive class: pure Python string/IPA fix with negated frontend clause,
+    // "before/after IPA table", and "4 screenshot utterances" input noun modifier.
+    let py_title = "Pure Python string/IPA code fix + single-threaded unittest ONLY";
+    let py_quote = "Pure Python string/IPA code fix + single-threaded unittest ONLY! Do NOT touch any frontend files. Fix the 4 screenshot utterances and include a before/after IPA table.";
+    let py_outcome = "Fixed IPA string mapping in `mapper.py` and verified all 4 utterances via unittest.\n\n| Utterance | Before | After |\n|---|---|---|\n| sample_1 | /a/ | /b/ |\n| sample_2 | /c/ | /d/ |";
+    assert!(!requests_before_after_visual(py_title, py_quote));
+    assert!(!requests_visual_deliverable(py_title, py_quote));
+    assert!(!is_ui_visual_task(py_title, py_quote, ""));
+    assert!(!is_ui_visual_task_with_touched(py_title, py_quote, "", &["backend/mapper.py".into(), "tests/test_mapper.py".into()]));
+    assert!(check_task_outcome_alignment_with_policy(py_title, py_quote, py_outcome, "", "", true).is_none());
+    assert!(check_task_outcome_alignment_with_policy(py_title, py_quote, py_outcome, "", "", false).is_none());
+    assert!(check_task_outcome_alignment_with_policy_and_paths(py_title, py_quote, py_outcome, "", "", &["backend/mapper.py".into()], true).is_none());
+
+    // Even without "Pure Python" or "Do NOT touch any frontend", data before/after + input-noun screenshot must NOT fire.
+    let data_only_cases = [
+        (
+            "Fix pronunciation mapper for 4 screenshot utterances",
+            "Update the mapper for the 4 screenshot utterances and output a before/after IPA table.",
+        ),
+        (
+            "Show the 4 screenshot utterances in a before/after IPA table",
+            "Fix the 4 screenshot utterances and show the 4 screenshot utterances in a before/after IPA table.",
+        ),
+        (
+            "Optimize query latency",
+            "Reduce p99 query time and include before/after latency metrics and before/after SQL query plan.",
+        ),
+        (
+            "Fix JSON serializer mismatch from the screenshot",
+            "Parse the payload from the screenshot and return before/after JSON output.",
+        ),
+        (
+            "Fix bug shown in the screenshot",
+            "The screenshot shows a 500 response; fix handler and report before/after logs.",
+        ),
+        (
+            "Fix typos in the screenshot",
+            "Attached screenshot lists 3 typos in config text; include an IPA table (before/after).",
+        ),
+        (
+            "Benchmark parser throughput",
+            "Show latency metrics before and after and print before/after output.",
+        ),
+        (
+            "Fix HTTP header parser",
+            "Handle duplicate HTTP header keys and print before/after output.",
+        ),
+        (
+            "Fix IPA alignment and struct memory layout",
+            "Repair forced alignment and uint64 parsing with before/after numbers.",
+        ),
+        (
+            "Fix Before/After visual-proof gate false positive on pure backend tasks mentioning before/after text tables or screenshot utterances",
+            "Fix visual-proof gate false positive on backend tasks mentioning before/after text tables or screenshot utterances.",
+        ),
+        (
+            "Fix Before/After visual proof gate false positive on backend tasks",
+            "Update visual proof gate to skip backend tasks mentioning before/after tables.",
+        ),
+    ];
+    for (t, q) in data_only_cases {
+        assert!(!requests_before_after_visual(t, q), "false positive requests_before_after_visual on ({t:?}, {q:?})");
+        assert!(!requests_visual_deliverable(t, q), "false positive requests_visual_deliverable on ({t:?}, {q:?})");
+        assert!(!is_ui_visual_task(t, q, ""), "false positive is_ui_visual_task on ({t:?}, {q:?})");
+    }
+
+    // Explicit UI-exclusion clauses must exempt tasks even when mentioning UI/frontend/CSS words in the prohibition.
+    let exclusion_cases = [
+        ("Fix string normalizer", "Do not touch any frontend files; fix header normalization."),
+        ("Fix scorer", "Backend only: adjust card scoring and include before/after metrics."),
+        ("Fix tokenizer", "No UI changes — non-UI refactor with before/after output."),
+        ("Fix mapper", "Leave frontend files untouched; fix bug shown in the screenshot."),
+        ("Fix parser", "Don’t edit `apps/ui/src/Card.svelte` or `.css` files; pure Python fix in `backend/parser.py`."),
+        ("Fix handler", "This is not a UI task; skip screenshots and return before/after logs."),
+    ];
+    for (t, q) in exclusion_cases {
+        assert!(!requests_before_after_visual(t, q), "exclusion failed requests_before_after_visual on ({t:?}, {q:?})");
+        assert!(!requests_visual_deliverable(t, q), "exclusion failed requests_visual_deliverable on ({t:?}, {q:?})");
+        assert!(!is_ui_visual_task(t, q, ""), "exclusion failed is_ui_visual_task on ({t:?}, {q:?})");
+        let out = format!("Completed {t} in backend logic and verified unit tests pass:\n- Before -> After: `err` -> `ok`");
+        assert_eq!(
+            check_task_outcome_alignment_with_policy(t, q, &out, "", "", true),
+            None,
+            "alignment rejected excluded task ({t:?}, {q:?})"
+        );
+    }
+}
+
+#[test]
+fn before_after_visual_gate_stays_strict_for_genuine_ui_and_visual_proof_tasks() {
+    use crate::verifiers::{
+        check_task_outcome_alignment_with_policy, check_task_outcome_alignment_with_policy_and_paths,
+    };
+
+    let prose_only = "Before -> After: tightened button padding and card spacing across desktop and mobile.";
+    let single_shot = "Updated modal spacing.\n\n![After](/api/files/2)";
+    let valid_pair = "Updated modal spacing.\n\n![Before](/api/files/1)\n![After](/api/files/2)";
+
+    // Explicit before/after visual proof requests (including a UI task that ALSO cites an input screenshot).
+    let explicit_ui_cases = [
+        ("Polish Home cards (before & after screenshots)", "Polish Home cards and attach before & after screenshots."),
+        ("Fix modal CSS layout", "Update `apps/ui/src/Modal.svelte` button spacing and include before/after visual proof."),
+        (
+            "Fix SwiftUI sidebar alignment",
+            "Fix the sidebar misalignment shown in the screenshot and attach before/after screenshots.",
+        ),
+        ("Before and after navbar polish", "Polish navbar styling and spacing."),
+        ("Visual cleanup of navbar", "Visual cleanup of navbar with before/after check."),
+    ];
+    for (t, q) in explicit_ui_cases {
+        assert!(requests_before_after_visual(t, q), "missed requests_before_after_visual on ({t:?}, {q:?})");
+        let err0 = check_task_outcome_alignment_with_policy(t, q, prose_only, "", "", false).unwrap();
+        assert!(err0.contains("Before & After visual proof required"), "got: {err0}");
+        let err1 = check_task_outcome_alignment_with_policy(t, q, single_shot, "", "", false).unwrap();
+        assert!(err1.contains("Before & After visual proof required"), "got: {err1}");
+        assert!(check_task_outcome_alignment_with_policy(t, q, valid_pair, "", "", false).is_none());
+    }
+
+    // Real UI edits with policy=true (including quality negations like "no yellow accents, no visual regressions"
+    // and bug-symptom phrasing like "does not render", plus ground-truth edited UI file paths).
+    let policy_ui_cases = [
+        ("Redesign settings modal layout", "Tighten modal CSS spacing (no yellow accents, no visual regressions)."),
+        ("Fix bug where modal does not render HTML cards", "Repair card layout rendering in `apps/ui/src/Modal.svelte`."),
+        ("Fix responsive header typography", "Adjust typography spacing without breaking mobile layout."),
+    ];
+    for (t, q) in policy_ui_cases {
+        assert!(is_ui_visual_task(t, q, ""), "missed is_ui_visual_task on ({t:?}, {q:?})");
+        assert!(check_task_outcome_alignment_with_policy(t, q, prose_only, "", "", true).unwrap().contains("Before & After visual proof required"));
+        assert!(check_task_outcome_alignment_with_policy(t, q, valid_pair, "", "", true).is_none());
+    }
+
+    // Ground-truth touched UI path triggers the gate even on a terse title with empty outcome_diff.
+    assert!(is_ui_visual_task_with_touched("Fix issue", "fix spacing", "", &["apps/ui/src/Modal.svelte".into()]));
+    assert!(check_task_outcome_alignment_with_policy_and_paths("Fix issue", "fix spacing", prose_only, "", "", &["apps/ui/src/Modal.svelte".into()], true).unwrap().contains("Before & After visual proof required"));
+    assert!(check_task_outcome_alignment_with_policy_and_paths("Fix issue", "fix spacing", valid_pair, "", "", &["apps/ui/src/Modal.svelte".into()], true).is_none());
+}
