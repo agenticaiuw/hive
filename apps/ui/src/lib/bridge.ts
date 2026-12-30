@@ -14,7 +14,7 @@ export interface NativeEventMap {
   'voice:transcript': { target: 'composer' | 'dictate'; text: string; draftKey?: string };
   'tts:state': NativeTtsStatus;
   'host:status': NativeHostStatus;
-  'nav:open': { route?: string; project?: string; taskId?: number; subagentId?: number; logId?: number; focusComposer?: boolean };
+  'nav:open': { route?: string; project?: string; taskId?: number; subagentId?: number; logId?: number; focusComposer?: boolean; url?: string };
   'app:flushDrafts': { reason: 'hide' | 'quit' };
 }
 export interface HiveNativeBridge {

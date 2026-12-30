@@ -4,7 +4,8 @@
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
   import type { HiveTask, TaskOutcome } from '../../lib/types/hive.js';
   import { parseDiffFileSummaries, type DiffFileSummary } from '../../lib/utils/diff.js';
-  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, parseOutcomeDeliverable, renderRichMarkdown } from '../../lib/utils/format.js';
+  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, linkifyPlainText, parseOutcomeDeliverable, renderRichMarkdown } from '../../lib/utils/format.js';
+  import { extractClickedHiveHref, parseHiveLink } from '../../lib/utils/hive-links.js';
   import { normalizeActivitySteps } from '../../lib/utils/steps.js';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
@@ -15,10 +16,10 @@
   type OutcomeFile = { path: string; added?: number; removed?: number; diff?: string };
   type DetailOutcome = (TaskOutcome | ExtendedTaskOutcome) & { files?: OutcomeFile[]; setting_controls?: TaskSettingControl[]; controls?: TaskSettingControl[]; quote?: string; depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[]; needs_is_error?: boolean; provider?: string };
   export interface SameProjectStepper { index: number; total: number; canPrev: boolean; canNext: boolean; }
-  let { task, outcome, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onlightbox, onquote, onopentask, onstep, onpark, onresume, onend, ontoggleread }: {
+  let { task, outcome, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onend, ontoggleread }: {
     task: HiveTask; outcome: DetailOutcome | null; loading?: boolean; devMode: boolean; now: number; showInlineNav?: boolean; stepper?: SameProjectStepper | null;
-    onback: () => void; onopenfile: (opts: { path: string; taskId?: number; diff?: string; line?: number }) => void;
-    onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void;
+    onback: () => void; onopenfile: (opts: { path: string; taskId?: number; commit?: string; diff?: string; line?: number }) => void;
+    onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void; onopenhivelink?: (href: string) => void;
     onlightbox: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; onquote: (q: InlineQuotePayload) => void;
     onopentask?: (taskId: number) => void; onstep?: (delta: -1 | 1) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void;
     onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
@@ -67,16 +68,21 @@
   const openTaskTarget = (id: number): void => { if (onopentask) onopentask(id); else if (typeof window !== 'undefined') window.location.hash = `#task=${id}`; };
   function openHiveTarget(raw: string, el?: HTMLElement | null): void {
     const lb = el?.dataset.hiveLightbox; if (lb) { onlightbox({ src: lb, alt: el?.dataset.hiveAlt || 'Image', items: deliverable.visuals.length ? deliverable.visuals : undefined }); return; }
-    const fp = el?.dataset.hiveFile; if (fp) { const ln = Number(el?.dataset.hiveLine || 0); onopenfile({ path: fp, taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); return; }
-    const href = raw.trim(); if (!href) return;
-    const rm = href.match(/^hive:\/\/rules?\/(\d+)/i); if (rm?.[1]) { oneditsettings(`r:${rm[1]}`); return; }
-    const tm = href.match(/^hive:\/\/(?:tasks?|task-view)\/(\d+)/i); if (tm?.[1]) { openTaskTarget(Number(tm[1])); return; }
-    const fm = href.match(/^hive:\/\/file\?([^#]+)/i); if (fm?.[1]) { const p = new URLSearchParams(fm[1]).get('path'), ln = Number(href.match(/#L(\d+)/i)?.[1] || 0); if (p) onopenfile({ path: p, taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); return; }
+    const href = raw.trim(), fp = el?.dataset.hiveFile;
+    if (fp && !(href && /[?&](?:project|commit)=/i.test(href) && onopenhivelink)) { const ln = Number(el?.dataset.hiveLine || 0); onopenfile({ path: fp, taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); return; }
+    if (!href) return;
+    const p = parseHiveLink(href);
+    if (p) {
+      if (p.kind === 'file' && !(p.project && onopenhivelink)) onopenfile({ path: p.path, taskId: task.id, ...(p.line ? { line: p.line } : {}), ...(p.commit ? { commit: p.commit } : {}) });
+      else if (onopenhivelink) onopenhivelink(href);
+      else if (p.kind === 'rule') oneditsettings(`r:${p.id}`); else if (p.kind === 'memory') oneditsettings(`m:${p.id}`); else if (p.kind === 'object') oneditsettings(`o:${p.id}`); else if (p.kind === 'device') oneditsettings(`device:${p.id}`); else if (p.kind === 'vault') oneditsettings(`vault:${p.domain}`); else if (p.kind === 'task') openTaskTarget(p.id);
+      return;
+    }
     if (/^https?:\/\//i.test(href)) { void hiveNative.fs.openExternal(href); return; }
     const pm = href.match(/^([^:\s][^:]*?)(?::(\d+))?$/); if (pm?.[1]) { const ln = Number(pm[2] || 0); onopenfile({ path: pm[1], taskId: task.id, ...(ln > 0 ? { line: ln } : {}) }); }
   }
   const handleRichClick = (e: MouseEvent): void => { const a = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href], a[data-hive-href], a[data-hive-file], a[data-hive-lightbox]'); if (!a) return; const h = a.dataset.hiveHref || a.getAttribute('href') || ''; if (a.dataset.hiveLightbox || a.dataset.hiveFile || /^(?:hive:|https?:)/i.test(h)) { e.preventDefault(); openHiveTarget(h, a); } };
-  const handleActClick = (e: MouseEvent): void => { const a = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href], a[data-hive-href]'); if (!a) return; const h = a.dataset.hiveHref || a.getAttribute('href') || ''; if (/^(?:hive:\/\/(?:tasks?|task-view)\/|https?:\/\/)/i.test(h)) { e.preventDefault(); openHiveTarget(h, a); } };
+  const handleActClick = (e: MouseEvent): void => { const hiveHref = extractClickedHiveHref(e.target); if (hiveHref) { e.preventDefault(); openHiveTarget(hiveHref, (e.target as Element | null)?.closest<HTMLElement>('a')); return; } const a = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href]'); const h = a?.getAttribute('href') || ''; if (/^https?:\/\//i.test(h)) { e.preventDefault(); openHiveTarget(h, a); } };
   function inspectSelection(): { x: number; y: number; text: string } | null {
     if (!detailEl) return null;
     const sel = window.getSelection?.(); if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
@@ -156,7 +162,7 @@
     </div>
   </div>
   {#if hasNewUpdate}<div class="td-banner" data-new-update-banner="1" role="status"><span>New update available</span><button type="button" class="btn" data-apply-latest="1" onclick={() => { pinnedRev = null; hasNewUpdate = false; baseSig = `${latestRev?.rev ?? 0}:${outcome?.updated ?? 0}:${(outcome?.outcome ?? '').length}`; }}>View latest</button></div>{/if}
-  {#if showInf && influences.length > 0}<InfluenceDrawer {influences} oneditsettings={(k) => oneditsettings(k.replace(/^rule:/i, 'r:'))} />{/if}
+  {#if showInf && influences.length > 0}<InfluenceDrawer {influences} oneditsettings={(k) => { const mm = k.match(/^memory:(\d+)$/i); if (mm?.[1]) { if (onopenhivelink) onopenhivelink(`hive://memory/${mm[1]}`); else oneditsettings(`m:${mm[1]}`); return; } oneditsettings(k.replace(/^rule:/i, 'r:')); }} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
   <section class="outcome-card" data-outcome-card="1">
     {#if loading && !outcome}<div class="muted">Loading deliverable…</div>
     {:else if shownHtml}<iframe bind:this={iframeEl} class="outcome-frame" title={cleanLabel(task.title)} src={iframeSrc} sandbox="allow-scripts allow-popups" allow="autoplay; fullscreen" allowfullscreen></iframe>
@@ -165,12 +171,14 @@
       {#if deliverable.summaryHtml}<div class="rich-md" onclick={handleRichClick}>{@html deliverable.summaryHtml}</div>{/if}
       {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v (v.src)}<button type="button" onclick={() => onlightbox({ ...v, items: deliverable.visuals })}><img src={v.src} alt={v.alt} class="visual-thumb" /></button>{/each}</div>{/if}
     {:else}
-      {#if taskProgress}<div class="td-progress" data-task-progress="1">{taskProgress}</div>{/if}
-      {#if origQuote}<div class="td-inline-quote" data-inline-quote="1">{origQuote}</div>{/if}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      {#if taskProgress}<div class="td-progress" data-task-progress="1" onclick={handleRichClick}>{@html linkifyPlainText(taskProgress)}</div>{/if}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      {#if origQuote}<div class="td-inline-quote" data-inline-quote="1" onclick={handleRichClick}>{@html linkifyPlainText(origQuote)}</div>{/if}
       {#if !taskProgress && !origQuote}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
     {/if}
   </section>
-  {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} />{/if}
+  {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
   {#if codeFiles.length > 0}
     <section class="drawer" data-code-changes="1">
       <button type="button" class="drawer-toggle" data-code-changes-toggle="1" aria-expanded={showFiles} onclick={() => { showFiles = !showFiles; }}><span>Code Changes</span><span class="faint tabular">{codeFiles.length}</span><ChevronIcon rotated={showFiles} /></button>
@@ -199,11 +207,12 @@
   {#if origQuote && !inlineQuoteFallback}
     <section class="drawer" data-original-instruction="1">
       <button type="button" class="drawer-toggle" data-original-instruction-toggle="1" aria-expanded={showQuote} onclick={() => { showQuote = !showQuote; }}><span>Original instruction</span><ChevronIcon rotated={showQuote} /></button>
-      {#if showQuote}<div class="td-orig" data-original-instruction-body="1">{origQuote}</div>{/if}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      {#if showQuote}<div class="td-orig" data-original-instruction-body="1" onclick={handleRichClick}>{@html linkifyPlainText(origQuote)}</div>{/if}
     </section>
   {/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div onclick={handleActClick}><ActivityTimeline {steps} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} oneditsettings={(f) => oneditsettings(f.replace(/^rule:/i, 'r:'))} /></div>
+  <div onclick={handleActClick}><ActivityTimeline {steps} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} oneditsettings={(f) => oneditsettings(f.replace(/^rule:/i, 'r:'))} onopenhivelink={(h) => openHiveTarget(h)} /></div>
 </div>
 {#if selPill}<button type="button" class="sel-quote-pill" data-selection-quote-pill="1" style={`left:${selPill.x}px;top:${selPill.y}px`} onmousedown={(e) => e.preventDefault()} onclick={() => { commitSelectionQuote(); }}><span>Quote</span><span class="sel-quote-kbd">⌘E</span></button>{/if}
 <style>
@@ -217,7 +226,8 @@
   .outcome-frame { width: 100%; min-height: 360px; border: 0; border-radius: 8px; background: var(--bg); display: block; } .coll-body[hidden] { display: none; }
   .td-rev { flex-direction: column; align-items: stretch; gap: 6px; } .accent-on { background: var(--accent-bg); color: var(--link); border-color: var(--accent); }
   .td-orig { padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); white-space: pre-wrap; font-size: var(--t-meta); }
-  .rich-md :global(.hive-link) { color: var(--link); text-decoration: none; } .rich-md :global(.hive-link:hover) { text-decoration: underline; }
+  .rich-md :global(.hive-link), .td-progress :global(.hive-link), .td-inline-quote :global(.hive-link), .td-orig :global(.hive-link) { color: var(--link); text-decoration: none; }
+  .rich-md :global(.hive-link:hover), .td-progress :global(.hive-link:hover), .td-inline-quote :global(.hive-link:hover), .td-orig :global(.hive-link:hover) { text-decoration: underline; }
   .rich-md :global(.md-pre) { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--bg); overflow-x: auto; font-family: var(--mono); font-size: 12px; }
   .rich-md :global(.md-table-wrap), .rich-md :global(.md-math-block) { margin: 8px 0; overflow-x: auto; }
   .rich-md :global(.md-table) { width: 100%; border-collapse: collapse; font-size: var(--t-meta); }

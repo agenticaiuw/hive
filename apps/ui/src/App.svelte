@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { fetchSubagentById } from './lib/api/client.js';
   import { hiveNative, type HiveNativeBridge, type NativeHostStatus } from './lib/bridge.js';
-  import { hiveStore, isRowCloud, type createHiveStore } from './lib/stores/hive.svelte.js';
+  import { canonicalProjectSlug, hiveStore, isRowCloud, type createHiveStore } from './lib/stores/hive.svelte.js';
   import { rightPanelStore, supportsRightSidebar, type createRightPanelStore } from './lib/stores/rightPanel.svelte.js';
   import type { InlineQuotePayload } from './lib/types/composer.js';
-  import type { SettingsTab } from './lib/types/hive.js';
-  import { isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread } from './lib/utils/format.js';
+  import type { ProjectTab, SettingsTab } from './lib/types/hive.js';
+  import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread } from './lib/utils/format.js';
+  import { parseHiveLink } from './lib/utils/hive-links.js';
   import BottomDockComposer from './components/composer/BottomDockComposer.svelte';
   import TaskDetailView from './components/inspector/TaskDetailView.svelte';
   import RightPanel from './components/right-panel/RightPanel.svelte';
@@ -31,6 +33,47 @@
   const flushLiveComposerDraft = (): void => { (dockInnerEl?.querySelector<HTMLElement>('.dock-editor') ?? document.querySelector<HTMLElement>('.dock-editor'))?.dispatchEvent(new Event('input', { bubbles: true })); };
   const syncViewportVars = (): void => { const vv = window.visualViewport, h = Math.round(vv?.height || window.innerHeight || 0), t = Math.max(0, Math.round(vv?.offsetTop || 0)); if (h > 0) document.documentElement.style.setProperty('--vv-h', `${h}px`); document.documentElement.style.setProperty('--vv-top', `${t}px`); };
 
+  const SETTINGS_TABS = new Set<SettingsTab>(['general', 'devices', 'ai', 'voice', 'proposals', 'rules', 'knowledge', 'advanced']);
+  const PROJECT_TABS = new Set<ProjectTab>(['prompts', 'not_started', 'in_progress', 'done']);
+  function openSettingsByFocus(raw: string): void {
+    const f = String(raw || '').trim();
+    if (/^(?:memory|m):(\d+)$/i.test(f)) store.openSettings('knowledge', f.replace(/^memory:/i, 'm:'));
+    else if (/^(?:object|bug[_-]?class|o):(\d+)$/i.test(f)) store.openSettings('knowledge', f.replace(/^(?:object|bug[_-]?class):/i, 'o:'));
+    else if (/^(?:device|node):/i.test(f)) store.openSettings('devices', f.replace(/^node:/i, 'device:'));
+    else if (/^(?:vault|credential):/i.test(f)) store.openSettings('rules', f.replace(/^credential:/i, 'vault:'));
+    else store.openSettings('rules', f.replace(/^rule:/i, 'r:'));
+  }
+  function ensureProjectWorkspace(pref?: string): string {
+    const canon = pref ? (canonicalProjectSlug(pref, store.state.projects) || pref) : '', slug = canon || store.projectSlug || store.projects[0]?.slug || '';
+    if (slug && (store.route !== 'project' || !store.projectSlug || (canon && canon.toLowerCase() !== store.projectSlug.toLowerCase()))) store.openProject(slug);
+    return slug;
+  }
+  function openHiveLink(raw: string): void {
+    const p = parseHiveLink(raw); if (!p) { if (/^https?:\/\//i.test(raw.trim())) void nativeBridge.fs.openExternal(raw.trim()); return; }
+    if (p.kind === 'memory') store.openSettings('knowledge', `m:${p.id}`);
+    else if (p.kind === 'object') store.openSettings('knowledge', `o:${p.id}`);
+    else if (p.kind === 'device') store.openSettings('devices', `device:${p.id}`);
+    else if (p.kind === 'vault') store.openSettings('rules', `vault:${p.domain}`);
+    else if (p.kind === 'rule') store.openSettings('rules', `r:${p.id}`);
+    else if (p.kind === 'project') { const nt = (p.tab ?? '').trim().toLowerCase().replace(/-/g, '_') as ProjectTab; store.openProject(canonicalProjectSlug(p.slug, store.state.projects) || p.slug, PROJECT_TABS.has(nt) ? nt : 'prompts'); }
+    else if (p.kind === 'task') store.openTask(p.id);
+    else if (p.kind === 'commit') { const sl = ensureProjectWorkspace(p.project); if (sl) rp.openCommit(sl, p.sha); }
+    else if (p.kind === 'subagent') {
+      const local = store.findSubagentById(p.id);
+      if (local) { const sl = ensureProjectWorkspace(p.project || local.project); if (sl) rp.openSubagentTab(sl, { id: local.id || p.id, name: local.name, task_id: p.taskId ?? local.task_id ?? 0 }); return; }
+      void fetchSubagentById(p.id).catch(() => null).then((res) => {
+        const subObj = res?.subagent as { name?: string; title?: string } | undefined;
+        const sl = ensureProjectWorkspace(p.project || res?.project || ''), nm = cleanLabel(subObj?.name || subObj?.title || p.id) || 'Subagent';
+        if (sl) rp.openSubagentTab(sl, { id: p.id, name: nm, task_id: p.taskId ?? (Number(res?.task_id) > 0 ? Number(res!.task_id) : 0) });
+      });
+    } else if (p.kind === 'file') { const sl = ensureProjectWorkspace(p.project); if (sl) rp.openFile(sl, { path: p.path, ...(p.line ? { line: p.line } : {}), ...(p.commit ? { commit: p.commit } : {}), ...(store.selectedTaskId ? { taskId: store.selectedTaskId } : {}) }); }
+    else if (p.kind === 'app') { if (store.route === 'project' && store.projectSlug) rp.openBrowser(store.projectSlug, `/app/${encodeURIComponent(p.slug)}`); else store.route = 'addons'; }
+    else if (p.kind === 'addons') store.route = 'addons';
+    else if (p.kind === 'settings') { const nt = (p.tab ?? '').trim().toLowerCase() as SettingsTab; store.openSettings(SETTINGS_TABS.has(nt) ? nt : 'general', p.focus ?? ''); }
+    else if (p.kind === 'knowledge') store.openSettings('knowledge', p.focus ?? '');
+    else if (p.kind === 'home') { store.route = 'home'; store.selectedTaskId = null; }
+  }
+
   $effect(() => { const pq = store.pendingQuote; if (pq && pq.seq !== lastQSeq && composerRef) { lastQSeq = pq.seq; composerRef.insertInlineQuote(pq.quote); } });
   onMount(() => {
     document.documentElement.dataset.platform = nativeBridge.platform;
@@ -39,7 +82,8 @@
     const onResize = () => syncViewportVars(), onOnline = () => { void store.flushOutbox(); }, onHash = () => store.applyUrlDeepLink();
     window.addEventListener('resize', onResize, { passive: true }); window.visualViewport?.addEventListener('resize', onResize, { passive: true }); window.visualViewport?.addEventListener('scroll', onResize, { passive: true }); window.addEventListener('online', onOnline); window.addEventListener('hashchange', onHash);
     const offNav = nativeBridge.on('nav:open', (ev) => {
-      if (ev.taskId) store.openTask(ev.taskId);
+      if (ev.url && parseHiveLink(ev.url)) openHiveLink(ev.url);
+      else if (ev.taskId) store.openTask(ev.taskId);
       else if (ev.project) store.openProject(ev.project);
       else if (ev.route === 'home') { store.route = 'home'; store.selectedTaskId = null; }
       else if (ev.route === 'settings') store.openSettings('general');
@@ -130,13 +174,13 @@
       {#if store.route === 'home'}
         <HomeView projects={store.projects} tasks={store.visibleTasks} now={store.now} homeWaitingCount={store.homeWaitingCount} onopenproject={(s) => store.openProject(s)} onopentask={(id) => store.openTask(id)} onpark={(id) => void store.parkTaskAction(id)} onmarkallread={() => void store.markAllReadAction()} oncontextmenu={(m) => { store.contextMenu = m; }} />
       {:else if store.route === 'project' && store.selectedTask}
-        <TaskDetailView task={store.selectedTask} outcome={store.getOutcome(store.selectedTask.id)} loading={store.isOutcomeLoading(store.selectedTask.id)} devMode={store.devMode} now={store.now} showInlineNav={false} stepper={store.taskStepper ? { index: store.taskStepper.index, total: store.taskStepper.total, canPrev: store.taskStepper.hasPrev, canNext: store.taskStepper.hasNext } : null} onback={closeTaskDetail} onopentask={(id) => store.openTask(id)} onstep={(d) => store.stepTask(d)} onpark={() => void store.refreshState(true)} onresume={() => void store.refreshState(true)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, taskId: o.taskId, inlineDiff: o.diff, line: o.line }); }} onopeninspector={(tid) => { if (store.projectSlug && store.devMode) rp.openInspector(store.projectSlug, tid); }} oneditsettings={(f) => store.openSettings('rules', f)} onlightbox={(img) => { store.lightbox = img; }} onquote={(q) => store.queueQuote(q)} />
+        <TaskDetailView task={store.selectedTask} outcome={store.getOutcome(store.selectedTask.id)} loading={store.isOutcomeLoading(store.selectedTask.id)} devMode={store.devMode} now={store.now} showInlineNav={false} stepper={store.taskStepper ? { index: store.taskStepper.index, total: store.taskStepper.total, canPrev: store.taskStepper.hasPrev, canNext: store.taskStepper.hasNext } : null} onback={closeTaskDetail} onopentask={(id) => store.openTask(id)} onstep={(d) => store.stepTask(d)} onpark={() => void store.refreshState(true)} onresume={() => void store.refreshState(true)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, taskId: o.taskId, commit: o.commit, inlineDiff: o.diff, line: o.line }); }} onopeninspector={(tid) => { if (store.projectSlug && store.devMode) rp.openInspector(store.projectSlug, tid); }} oneditsettings={openSettingsByFocus} onopenhivelink={openHiveLink} onlightbox={(img) => { store.lightbox = img; }} onquote={(q) => store.queueQuote(q)} />
       {:else if store.route === 'project'}
-        <ProjectView projectSlug={store.projectSlug} tab={store.projectTab} tasks={store.projectTasks} prompts={store.getTimeline(store.projectSlug)} now={store.now} {unreadDoneCount} onopentask={(id) => store.openTask(id)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, inlineDiff: o.diff }); }} oncontextmenu={(m) => { store.contextMenu = m; }} onmarkallread={() => void store.markAllReadAction(store.projectSlug)} onresume={() => void store.refreshState(true)} onlightbox={(img) => { store.lightbox = img; }} onopensubagent={(sub) => { if (store.projectSlug) rp.openSubagentTab(store.projectSlug, sub, false); }} />
+        <ProjectView projectSlug={store.projectSlug} tab={store.projectTab} tasks={store.projectTasks} prompts={store.getTimeline(store.projectSlug)} now={store.now} {unreadDoneCount} onopentask={(id) => store.openTask(id)} onopenfile={(o) => { if (store.projectSlug) rp.openFile(store.projectSlug, { path: o.path, commit: o.commit, inlineDiff: o.diff, line: o.line }); }} onopenhivelink={openHiveLink} oncontextmenu={(m) => { store.contextMenu = m; }} onmarkallread={() => void store.markAllReadAction(store.projectSlug)} onresume={() => void store.refreshState(true)} onlightbox={(img) => { store.lightbox = img; }} onopensubagent={(sub) => { if (store.projectSlug) rp.openSubagentTab(store.projectSlug, sub, false); }} />
       {:else if store.route === 'addons'}
         <AddonsView />
       {:else if store.route === 'settings'}
-        <SettingsView tab={store.settingsTab} focus={store.settingsFocus} devMode={store.devMode} ontab={(t) => { store.settingsTab = t; }} ondevmode={(n) => void store.toggleDevMode(n)} />
+        {#key store.settingsFocusSeq}<SettingsView tab={store.settingsTab} focus={store.settingsFocus} devMode={store.devMode} ontab={(t) => { store.settingsTab = t; }} ondevmode={(n) => void store.toggleDevMode(n)} />{/key}
       {/if}
     </main>
     {#if store.route === 'home' || store.route === 'project'}
@@ -147,7 +191,7 @@
     {/if}
   </div>
   {#if rightOpen && currentPanel}
-    <RightPanel projectSlug={store.projectSlug} panel={currentPanel} subagents={store.subagentsForProject(store.projectSlug)} tasks={store.projectTasks} devMode={store.devMode} fullscreen={currentPanel.fullscreen} onnewtab={() => rp.openNewTab(store.projectSlug)} onactivate={(id) => rp.activateTab(store.projectSlug, id)} onclose={(id) => rp.closeTab(store.projectSlug, id)} onresize={(w) => rp.setWidth(store.projectSlug, w)} onlaunch={(k) => k === 'files' ? rp.openFiles(store.projectSlug, true) : k === 'terminal' ? rp.openTerminal(store.projectSlug, true) : k === 'browser' ? rp.openBrowser(store.projectSlug, '', true) : rp.openSubagents(store.projectSlug, undefined, true)} onback={(id) => rp.returnToNewTab(store.projectSlug, id)} onopenfile={(o) => rp.openFile(store.projectSlug, { path: o.path, inlineDiff: o.diff })} onopensubagent={(sub, fromNewTab) => rp.openSubagentTab(store.projectSlug, sub, Boolean(fromNewTab))} ontogglefullscreen={() => rp.toggleFullscreen(store.projectSlug)} onopentask={(id) => store.openTask(id)} onupdatebrowser={(tabId, patch) => rp.updateBrowserTab(store.projectSlug, tabId, patch)} onrefreshstate={() => void store.refreshState(true)} onfocussubagent={(sub) => { store.focusedSubagent = sub; }} onquote={(q) => store.queueQuote(q)} />
+    <RightPanel projectSlug={store.projectSlug} panel={currentPanel} subagents={store.subagentsForProject(store.projectSlug)} tasks={store.projectTasks} devMode={store.devMode} fullscreen={currentPanel.fullscreen} onnewtab={() => rp.openNewTab(store.projectSlug)} onactivate={(id) => rp.activateTab(store.projectSlug, id)} onclose={(id) => rp.closeTab(store.projectSlug, id)} onresize={(w) => rp.setWidth(store.projectSlug, w)} onlaunch={(k) => k === 'files' ? rp.openFiles(store.projectSlug, true) : k === 'terminal' ? rp.openTerminal(store.projectSlug, true) : k === 'browser' ? rp.openBrowser(store.projectSlug, '', true) : rp.openSubagents(store.projectSlug, undefined, true)} onback={(id) => rp.returnToNewTab(store.projectSlug, id)} onopenfile={(o) => rp.openFile(store.projectSlug, { path: o.path, commit: o.commit, inlineDiff: o.diff, line: o.line })} onopenhivelink={openHiveLink} onopensubagent={(sub, fromNewTab) => rp.openSubagentTab(store.projectSlug, sub, Boolean(fromNewTab))} ontogglefullscreen={() => rp.toggleFullscreen(store.projectSlug)} onopentask={(id) => store.openTask(id)} onupdatebrowser={(tabId, patch) => rp.updateBrowserTab(store.projectSlug, tabId, patch)} onrefreshstate={() => void store.refreshState(true)} onfocussubagent={(sub) => { store.focusedSubagent = sub; }} onquote={(q) => store.queueQuote(q)} />
   {/if}
 </div>
 <TaskContextMenu menu={store.contextMenu} onopen={(id) => store.openTask(id)} ontoggleread={(id, markRead) => void store.toggleTaskRead(id, markRead)} onclose={() => { store.contextMenu = null; }} />

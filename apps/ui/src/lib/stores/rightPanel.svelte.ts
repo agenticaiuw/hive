@@ -22,7 +22,7 @@ export const LAUNCHER_ITEMS = [
 ] as const;
 
 const DEFAULT_W = 420, MIN_W = 320, MAX_W = 860, PFX = 'hive.rp.v2.';
-const ALLOWED = new Set<string>(['empty', 'files', 'file', 'terminal', 'browser', 'subagents', 'subagent', 'inspector']);
+const ALLOWED = new Set<string>(['empty', 'files', 'file', 'commit', 'terminal', 'browser', 'subagents', 'subagent', 'inspector']);
 let tabSeq = 0;
 const nextId = (k: string): string => `${k}-${++tabSeq}`;
 const norm = (s: string): string => String(s || '').trim().toLowerCase();
@@ -127,6 +127,7 @@ export function createRightPanelStore(storage: Storage | null = typeof localStor
       const name = o.path.split(/[\\/]/).filter(Boolean).pop() || o.path;
       upsert(slug, { kind: 'file', title: name, ...o }, (t) => t.kind === 'file' && t.path === o.path);
     },
+    openCommit: (slug: string, sha: string, fromNewTab = false): ExtendedRightPanelTab => { const s = String(sha || '').trim(); return upsert(slug, { kind: 'commit', title: s.slice(0, 7) || 'Commit', commit: s, ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'commit' && (t.commit || '').toLowerCase() === s.toLowerCase()); },
     openTerminal: (slug: string, fromNewTab = false): void => { upsert(slug, { kind: 'terminal', title: 'Terminal', ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'terminal'); },
     openBrowser: (slug: string, url = '', fromNewTab = false): void => { upsert(slug, { kind: 'browser', title: 'Browser', url, ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'browser'); },
     updateBrowserTab: (slug: string, tabId: string, patch: { url?: string; title?: string }): void => {
@@ -137,9 +138,10 @@ export function createRightPanelStore(storage: Storage | null = typeof localStor
     openSubagents: (slug: string, subagentId?: string, fromNewTab = false): void => { upsert(slug, { kind: 'subagents', title: 'Subagents', subagentId, ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'subagents'); },
     openSubagentTab: (slug: string, sub: { id: string; name?: string; task_id?: number }, fromNewTab = false): ExtendedRightPanelTab => {
       const title = cleanLabel(sub.name) || 'Subagent';
+      const taskId = Number(sub.task_id) > 0 ? Number(sub.task_id) : 0;
       return upsert(
         slug,
-        { kind: 'subagent', title, subagentId: sub.id, subagentName: title, taskId: sub.task_id, ...(fromNewTab ? { fromNewTab: true } : {}) },
+        { kind: 'subagent', title, subagentId: sub.id, subagentName: title, taskId, ...(fromNewTab ? { fromNewTab: true } : {}) },
         (t) => t.kind === 'subagent' && t.subagentId === sub.id,
       );
     },

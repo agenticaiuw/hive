@@ -1,10 +1,12 @@
 <script lang="ts">
   import { fetchProviderAccounts, parkTask, resumeTask, submitStructuredClarify, updateTaskProviderAndResume, type ClarifyField, type ClarifyFieldOption, type ExtendedTaskClarify, type ProviderAccountInfo } from '../../lib/api/task-api.js';
   import type { ClarifyOption, HiveTask, TaskClarify } from '../../lib/types/hive.js';
+  import { linkifyPlainText } from '../../lib/utils/format.js';
+  import { handleHiveLinkClick } from '../../lib/utils/hive-links.js';
 
-  let { task, clarify = null, why = '', need = '', isError = false, provider = '', onchoose, onsubmitted, onpark, onresume }: {
+  let { task, clarify = null, why = '', need = '', isError = false, provider = '', onchoose, onsubmitted, onpark, onresume, onopenhivelink }: {
     task: HiveTask; clarify?: ExtendedTaskClarify | TaskClarify | null; why?: string; need?: string; isError?: boolean; provider?: string;
-    onchoose?: (opt: ClarifyOption, index: number) => void; onsubmitted?: (taskId: number) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void;
+    onchoose?: (opt: ClarifyOption, index: number) => void; onsubmitted?: (taskId: number) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void; onopenhivelink?: (href: string) => void;
   } = $props();
 
   const isTrue = (v: unknown): boolean => ['true', 'yes', '1', 'on', 'confirmed'].includes(String(v ?? '').trim().toLowerCase());
@@ -52,6 +54,7 @@
   const handlePark = (): Promise<void> => runBusy(async () => { await parkTask(task.id); localStatus = 'idle'; onpark?.(task.id); }, 'Unable to park task.');
   const handleResume = (): Promise<void> => runBusy(async () => { await resumeTask(task.id); localStatus = 'resumed'; doneMsg = 'Task resumed'; onresume?.(task.id); }, 'Unable to resume task.');
   const handleRetry = (prov: string): Promise<void> => runBusy(async () => { if (prov) await updateTaskProviderAndResume(task.id, prov); else await resumeTask(task.id, true); localStatus = 'resumed'; doneMsg = 'Retrying task'; onresume?.(task.id); }, 'Unable to retry task.');
+  const onLinkClick = (e: MouseEvent): void => { handleHiveLinkClick(e, { onopenhivelink }); };
 </script>
 {#if effStatus === 'idle'}
   <section class="sr-wrap" data-parked-bar={task.id}><div class="sr-head"><span class="muted">Parked for later</span><button type="button" class="btn primary" data-resume-task={task.id} disabled={busy} onclick={() => void handleResume()}>{busy ? 'Resuming…' : 'Resume'}</button></div>{#if err}<div class="sr-err-txt">{err}</div>{/if}</section>
@@ -60,7 +63,10 @@
 {:else if showError}
   <section class="sr-wrap sr-err" data-needs-error-card={task.id}>
     <div class="sr-head"><span class="sr-alert-lbl">Needs attention</span><button type="button" class="btn ghost" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button></div>
-    {#if whyText}<div class="sr-q">{whyText}</div>{/if}{#if promptText && promptText !== whyText}<div class="muted">{promptText}</div>{/if}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    {#if whyText}<div class="sr-q" onclick={onLinkClick}>{@html linkifyPlainText(whyText)}</div>{/if}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    {#if promptText && promptText !== whyText}<div class="muted" onclick={onLinkClick}>{@html linkifyPlainText(promptText)}</div>{/if}
     <div class="sr-acts">
       {#if signedInAccounts.length > 0}{#each signedInAccounts as acc, i (acc.id)}<button type="button" class={['btn', (provider ? acc.id === provider : i === 0) && 'primary']} data-retry-provider={acc.id} disabled={busy} onclick={() => void handleRetry(acc.id)}>{provider && acc.id !== provider ? `Switch to ${acc.label || acc.id}` : `Retry with ${acc.label || acc.id}`}</button>{/each}
       {:else}<button type="button" class="btn primary" data-retry-task={task.id} disabled={busy} onclick={() => void handleRetry(provider)}>Retry task</button>{/if}
@@ -68,8 +74,10 @@
   </section>
 {:else if fields.length > 0 || options.length > 0 || (effStatus === 'needs' && (promptText || whyText))}
   <section class="sr-wrap" data-decision-card="1" data-structured-review={task.id}>
-    <div class="sr-head"><div class="sr-q">{promptText || 'Review details before continuing'}</div><div class="sr-acts">{#if fields.length > 0 && isModified}<button type="button" class="btn ghost" data-reset-defaults="1" disabled={busy} onclick={() => { vals = { ...defaults }; attempted = false; err = ''; }}>Reset</button>{/if}{#if effStatus === 'needs'}<button type="button" class="btn ghost" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div></div>
-    {#if showWhy}<div class="muted">{whyText}</div>{/if}
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="sr-head"><div class="sr-q" onclick={onLinkClick}>{@html linkifyPlainText(promptText || 'Review details before continuing')}</div><div class="sr-acts">{#if fields.length > 0 && isModified}<button type="button" class="btn ghost" data-reset-defaults="1" disabled={busy} onclick={() => { vals = { ...defaults }; attempted = false; err = ''; }}>Reset</button>{/if}{#if effStatus === 'needs'}<button type="button" class="btn ghost" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div></div>
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    {#if showWhy}<div class="muted" onclick={onLinkClick}>{@html linkifyPlainText(whyText)}</div>{/if}
     {#if fields.length > 0}
       <div class="sr-fields">
         {#each fields as f (f.id)}
@@ -104,4 +112,5 @@
   .sr-lbl { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-meta); color: var(--muted); }
   .sr-alert-lbl, .sr-err-txt { font-size: var(--t-meta); color: var(--alert); } .sr-ok { font-size: var(--t-meta); color: var(--good); font-weight: 500; }
   .sr-picked { background: var(--accent-bg); color: var(--link); border-color: var(--accent); } .sr-ta { resize: vertical; min-height: 64px; } .sr-mono { font-family: var(--mono); }
+  .sr-wrap :global(.hive-link) { color: var(--link); text-decoration: none; } .sr-wrap :global(.hive-link:hover) { text-decoration: underline; }
 </style>

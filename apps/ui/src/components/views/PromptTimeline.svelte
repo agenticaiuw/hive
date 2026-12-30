@@ -23,7 +23,8 @@
   import { fetchPromptTrace } from '../../lib/api/client.js';
   import { fetchTimelinePage, normalizeStoredFileUrl } from '../../lib/api/task-api.js';
   import type { HiveTask, NormalizedStep, TaskContextMenuState, TimelinePrompt } from '../../lib/types/hive.js';
-  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskUnread } from '../../lib/utils/format.js';
+  import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskUnread, linkifyPlainText } from '../../lib/utils/format.js';
+  import { handleHiveLinkClick } from '../../lib/utils/hive-links.js';
   import { normalizeActivitySteps } from '../../lib/utils/steps.js';
   import ActivityTimeline from '../inspector/ActivityTimeline.svelte';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
@@ -35,9 +36,9 @@
   type TraceBundle = { thinking: Array<{ id: string; text: string; durationMs: number; live: boolean }>; steps: NormalizedStep[]; subagents: Array<{ id: string; task_id: number; name: string; status: string }> };
   type LoadRes = TimelinePrompt[] | { prompts?: TimelinePrompt[]; has_more?: boolean } | void;
 
-  let { projectSlug = '', prompts, tasks, now, hasMore, onloadearlier, onopentask, onopenfile, oncontextmenu, onlightbox, onopensubagent }: {
+  let { projectSlug = '', prompts, tasks, now, hasMore, onloadearlier, onopentask, onopenfile, onopenhivelink, oncontextmenu, onlightbox, onopensubagent }: {
     projectSlug?: string; prompts: TimelinePrompt[]; tasks: HiveTask[]; now: number; hasMore?: boolean; onloadearlier?: (beforeAt: number) => Promise<LoadRes> | LoadRes;
-    onopentask: (id: number) => void; onopenfile: (opts: { path: string; diff?: string }) => void; oncontextmenu: (m: TaskContextMenuState) => void;
+    onopentask: (id: number) => void; onopenfile: (opts: { path: string; commit?: string; diff?: string; line?: number }) => void; onopenhivelink?: (href: string) => void; oncontextmenu: (m: TaskContextMenuState) => void;
     onlightbox?: (img: { src: string; alt: string }) => void; onopensubagent?: (sub: { id: string; name: string; task_id?: number }) => void;
   } = $props();
 
@@ -151,6 +152,7 @@
   const openImg = (img: { src: string; alt: string }): void => { if (onlightbox) onlightbox(img); else previewImg = img; };
   const openSub = (sub: TraceBundle['subagents'][number]): void => { if (onopensubagent) onopensubagent(sub); else if (sub.task_id > 0) onopentask(sub.task_id); };
   const toggleThink = (k: string): void => { openThink = { ...openThink, [k]: !openThink[k] }; };
+  const onBubbleClick = (e: MouseEvent): void => { handleHiveLinkClick(e, { onopenhivelink, onopenfile, onopentask }); };
 </script>
 <div class="timeline-list" data-prompt-timeline="1" bind:this={listEl}>
   {#if showLoadEarlier}<div class="tl-more-wrap"><button type="button" class="btn ghost" data-load-earlier-prompts="1" disabled={loadingEarlier} onclick={() => void loadEarlier()}>{loadingEarlier ? 'Loading earlier prompts…' : 'Load earlier prompts'}</button></div>{/if}
@@ -159,7 +161,8 @@
       {#if item.parsed.handoff}<div class="tl-handoff" data-handoff-header="1"><span class="muted">Message from</span>{#if item.parsed.handoff.taskId > 0}<button type="button" class="tl-sender-btn" onclick={() => onopentask(item.parsed.handoff!.taskId)}>{item.parsed.handoff.sender}</button>{:else}<span class="tl-sender">{item.parsed.handoff.sender}</span>{/if}</div>{/if}
       <div class={['owner-bubble', item.parsed.handoff && 'is-handoff']}>
         {#if item.parsed.fuTitle}{#if item.parsed.fuTaskId > 0}<button type="button" class="tl-fu-chip" data-followup-chip={item.parsed.fuTaskId} onclick={() => onopentask(item.parsed.fuTaskId)}>Follow up on {item.parsed.fuTitle}</button>{:else}<span class="tl-fu-chip" data-followup-chip="0">Follow up on {item.parsed.fuTitle}</span>{/if}{/if}
-        {#each item.parsed.blocks as b, bi (bi)}{#if b.kind === 'quote'}<div class="tl-quote" data-prompt-quote="1">{b.text}</div>{:else}<div class="tl-text">{b.text}</div>{/if}{/each}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        {#each item.parsed.blocks as b, bi (bi)}{#if b.kind === 'quote'}<div class="tl-quote" data-prompt-quote="1" onclick={onBubbleClick}>{@html linkifyPlainText(b.text)}</div>{:else}<div class="tl-text" onclick={onBubbleClick}>{@html linkifyPlainText(b.text)}</div>{/if}{/each}
         {#if item.parsed.atts.length}<div class="tl-chips">{#each item.parsed.atts as a (a.url)}{#if a.isImg}<button type="button" class="tl-chip is-img" data-prompt-image={a.url} onclick={() => openImg({ src: a.url, alt: a.name })}><img src={a.url} alt={a.name} class="tl-thumb" /><span>{a.label}</span></button>{:else}<button type="button" class="tl-chip" data-prompt-file={a.path} onclick={() => onopenfile({ path: a.path })}><FileTypeIcon path={a.path} size={12} /><span>{a.name}</span></button>{/if}{/each}</div>{/if}
       </div>
       {#if item.p.at > 0}<span class="owner-meta tabular">{formatRelativeTime(item.p.at, now)}</span>{/if}
@@ -168,7 +171,7 @@
       {/if}
       {#if item.hasTrace}
         <button type="button" class="drawer-toggle" data-trace-toggle={item.p.id} aria-expanded={item.isOpen} onclick={() => void toggleTrace(item.p.id)}><span>Trace</span><ChevronIcon rotated={item.isOpen} /></button>
-        {#if item.isOpen}<div class="tl-trace" data-trace-drawer={item.p.id}>{#if item.trace?.thinking.length}{#each item.trace.thinking as th (th.id)}<button type="button" class="drawer-toggle tl-think-btn" data-trace-thinking={th.id} aria-expanded={Boolean(openThink[`${item.p.id}:${th.id}`])} onclick={() => toggleThink(`${item.p.id}:${th.id}`)}><span>{fmtThought(th.durationMs || (item.trace.thinking.length === 1 ? Number(item.p.trace_summary?.thinking_duration_ms ?? 0) : 0), th.live)}</span><ChevronIcon rotated={Boolean(openThink[`${item.p.id}:${th.id}`])} size={12} /></button>{#if openThink[`${item.p.id}:${th.id}`]}<div class="tl-think-body" data-trace-thinking-body={th.id}>{th.text}</div>{/if}{/each}{/if}<ActivityTimeline steps={item.trace?.steps ?? []} defaultOpen={true} {onopenfile} />{#if item.trace?.subagents.length}<div class="tl-subs" data-trace-subagents="1">{#each item.trace.subagents as sub (sub.id)}<button type="button" class="tl-sub-chip" data-trace-subagent={sub.id} onclick={() => openSub(sub)}><span class="trunc">{sub.name}</span><span class={['pill', /^(working|running)$/i.test(sub.status) && 'accent', /^(error|failed)$/i.test(sub.status) && 'alert']}>{subStatusLabel(sub.status)}</span></button>{/each}</div>{/if}</div>{/if}
+        {#if item.isOpen}<div class="tl-trace" data-trace-drawer={item.p.id}>{#if item.trace?.thinking.length}{#each item.trace.thinking as th (th.id)}<button type="button" class="drawer-toggle tl-think-btn" data-trace-thinking={th.id} aria-expanded={Boolean(openThink[`${item.p.id}:${th.id}`])} onclick={() => toggleThink(`${item.p.id}:${th.id}`)}><span>{fmtThought(th.durationMs || (item.trace.thinking.length === 1 ? Number(item.p.trace_summary?.thinking_duration_ms ?? 0) : 0), th.live)}</span><ChevronIcon rotated={Boolean(openThink[`${item.p.id}:${th.id}`])} size={12} /></button>{#if openThink[`${item.p.id}:${th.id}`]}<div class="tl-think-body" data-trace-thinking-body={th.id}>{th.text}</div>{/if}{/each}{/if}<ActivityTimeline steps={item.trace?.steps ?? []} defaultOpen={true} {onopenfile} {onopenhivelink} />{#if item.trace?.subagents.length}<div class="tl-subs" data-trace-subagents="1">{#each item.trace.subagents as sub (sub.id)}<button type="button" class="tl-sub-chip" data-trace-subagent={sub.id} onclick={() => openSub(sub)}><span class="trunc">{sub.name}</span><span class={['pill', /^(working|running)$/i.test(sub.status) && 'accent', /^(error|failed)$/i.test(sub.status) && 'alert']}>{subStatusLabel(sub.status)}</span></button>{/each}</div>{/if}</div>{/if}
       {/if}
     </div>
   {:else}<div class="muted" style="padding:18px 0">No prompts in this project yet.</div>{/each}
@@ -181,4 +184,5 @@
   .tl-chips, .tl-subs { display: flex; flex-wrap: wrap; gap: 6px; } .tl-trace { display: flex; flex-direction: column; gap: 6px; } .tl-thumb { width: 20px; height: 20px; border-radius: 4px; object-fit: cover; display: block; }
   .tl-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 7px; background: var(--surface-3); color: var(--text); font-size: var(--t-meta); } .tl-chip.is-img { background: var(--accent-bg); color: var(--link); } .tl-chip:hover { background: var(--strong); }
   .tl-think-body { padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); font-size: var(--t-meta); white-space: pre-wrap; } .tl-sub-chip { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 5px 10px; border-radius: var(--r-control); background: var(--surface); color: var(--text); font-size: var(--t-meta); } .tl-sub-chip:hover { background: var(--surface-2); }
+  .tl-text :global(.hive-link), .tl-quote :global(.hive-link) { color: var(--link); text-decoration: none; } .tl-text :global(.hive-link:hover), .tl-quote :global(.hive-link:hover) { text-decoration: underline; }
 </style>

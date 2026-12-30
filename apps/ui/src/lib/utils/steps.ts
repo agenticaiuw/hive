@@ -1,6 +1,7 @@
 import type { NormalizedStep } from '../types/hive.js';
 
 const BOOKKEEPING = new Set(['add_tasks', 'start_tasks', 'end_tasks', 'task_status', 'report_progress', 'context', 'influence', 'update_steps', 'update_focus', 'end_turn', '__end__']);
+const PROSE_WHO = new Set(['agent', 'owner', 'done', 'needs you', 'handoff', 'progress', 'hive']);
 export function isBookkeepingStep(who: string, tool: string, label: string, text: string): boolean {
   const w = who.trim().toLowerCase();
   if (w === 'context' || w === 'influence') return true;
@@ -117,11 +118,12 @@ export function normalizeActivitySteps(normalizedSteps?: Array<Record<string, un
       else if (who === 'subagent' || /^(spawn_subagent|invoke_subagent)/.test(leaf)) { kind = 'subagent'; verb = 'Delegated'; }
       else verb = path ? 'Read' : 'Ran';
     }
-    const output = str(it.output) || str(it.output_preview) || str(p.output) || str(p.result) || cmdOut;
+    let output = str(it.output) || str(it.output_preview) || str(p.output) || str(p.result) || cmdOut;
     const isEdit = kind === 'edit' || who === 'files' || who === 'edit' || isEditTool(tool);
     const ex = isEdit ? extractEditDiff(path, [args, p, it], output, verb === 'Created' || leaf.startsWith('write') || leaf.endsWith('_put_file')) : { path, diff: str(it.diff) || str(p.diff), added: num(it.added) || num(p.added), removed: num(it.removed) || num(p.removed) };
     if (!path && ex.path) path = ex.path;
     const target = path || rawLabel || tool || rawText.slice(0, 120); if (!target) continue;
+    if (!output && PROSE_WHO.has(who.toLowerCase()) && rawText && !rawText.startsWith('{') && (rawText.length > target.length || rawText.includes('\n') || /hive:\/\//i.test(rawText))) output = rawText;
     const stLow = (str(it.status) || str(p.status)).toLowerCase();
     const status: NormalizedStep['status'] = /^(running|working|in_?progress|pending|started)$/.test(stLow) ? 'running' : who === 'error' || /^(error|failed|blocked)$/.test(stLow) ? 'error' : 'ok';
     const callKey = str(it.call_id) || str(p.call_id) || str(p.step_id) || str(p.id);

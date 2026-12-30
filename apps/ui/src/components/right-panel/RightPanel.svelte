@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { fetchProjectFiles, fetchSubagentHistory, retireSession, runProjectTerminal } from '../../lib/api/client.js';
+  import { fetchProjectFiles, fetchSubagentById, fetchSubagentHistory, retireSession, runProjectTerminal } from '../../lib/api/client.js';
   import { resumeTask } from '../../lib/api/task-api.js';
   import { hiveNative } from '../../lib/bridge.js';
   import { LAUNCHER_ITEMS, type ProjectRightPanelState } from '../../lib/stores/rightPanel.svelte.js';
@@ -12,16 +12,17 @@
   import DevInspectorPane from '../inspector/DevInspectorPane.svelte';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
+  import CommitDiffViewer from './CommitDiffViewer.svelte';
   import FullFileDiffViewer from './FullFileDiffViewer.svelte';
 
   type TreeNode = { id: string; name: string; folderPath: string; isFolder: boolean; file?: ProjectFileEntry; fileCount: number; changedCount: number; children: TreeNode[] };
   type TreeRow = { id: string; node: TreeNode; depth: number; expanded: boolean; gb: string };
   type LinkChip = { url: string; label: string };
 
-  let { projectSlug, panel, subagents, tasks = [], devMode, initialFiles, fullscreen, onnewtab, onactivate, onclose, onresize, onlaunch, onopenfile, onfocussubagent, onquote, onback, onopensubagent, ontogglefullscreen, onopentask, onupdatebrowser, onrefreshstate }: {
+  let { projectSlug, panel, subagents, tasks = [], devMode, initialFiles, fullscreen, onnewtab, onactivate, onclose, onresize, onlaunch, onopenfile, onopenhivelink, onfocussubagent, onquote, onback, onopensubagent, ontogglefullscreen, onopentask, onupdatebrowser, onrefreshstate }: {
     projectSlug: string; panel: ProjectRightPanelState; subagents: HiveSubagent[]; tasks?: HiveTask[]; devMode: boolean; initialFiles?: ProjectFileEntry[]; fullscreen?: boolean;
     onnewtab: () => void; onactivate: (id: string) => void; onclose: (id: string) => void; onresize: (w: number) => void;
-    onlaunch: (kind: 'files' | 'terminal' | 'browser' | 'subagents') => void; onopenfile: (opts: { path: string; diff?: string }) => void;
+    onlaunch: (kind: 'files' | 'terminal' | 'browser' | 'subagents') => void; onopenfile: (opts: { path: string; commit?: string; diff?: string; line?: number }) => void; onopenhivelink?: (href: string) => void;
     onfocussubagent: (sub: { id: string; name: string } | null) => void; onquote: (q: InlineQuotePayload) => void; onback?: (tabId: string) => void;
     onopensubagent?: (sub: { id: string; name: string; task_id?: number }, fromNewTab?: boolean) => void;
     ontogglefullscreen?: () => void; onopentask?: (taskId: number) => void; onupdatebrowser?: (tabId: string, patch: { url?: string; title?: string }) => void; onrefreshstate?: () => void;
@@ -32,7 +33,7 @@
   let files = $state<ProjectFileEntry[]>([]), fileFilter = $state(''), fileFilterEl = $state<HTMLInputElement | null>(null), wantFileFocus = $state(false);
   let expandedFolders = $state<string[]>([]), treeSlugInit = $state(''), termCmd = $state(''), termOut = $state('');
   let browserDraft = $state(''), browserCur = $state(''), navHist = $state<string[]>([]), navIdx = $state(-1), reloadSeq = $state(0), consoleErrors = $state<string[]>([]), serverLinks = $state<LinkChip[]>([]);
-  let openSubId = $state(''), subLog = $state<Array<Record<string, unknown>>>([]), subCursor = $state(0), subBusy = $state(false);
+  let openSubId = $state(''), subLog = $state<Array<Record<string, unknown>>>([]), subCursor = $state(0), subBusy = $state(false), fetchedSub = $state<{ id: string; sub: Partial<HiveSubagent> } | null>(null);
   let lastBrowserTabId = '', lastLinksSlug = '', lastAutoSubKey = '', focusedKey = '';
 
   const hasGitChange = (f: ProjectFileEntry): boolean => Boolean(f.git_status || (f.added ?? 0) > 0 || (f.removed ?? 0) > 0);
@@ -51,7 +52,10 @@
   const activeSub = $derived.by<HiveSubagent | null>(() => {
     const id = activeTab?.kind === 'subagent' ? (activeTab.subagentId || '') : (activeTab?.kind === 'subagents' ? openSubId : '');
     if (!id) return null;
-    return subagents.find((s) => s.id === id || (activeTab?.taskId && s.task_id === activeTab.taskId)) ?? (activeTab?.kind === 'subagent' ? { id, task_id: activeTab.taskId, name: activeTab.subagentName || activeTab.title, status: 'done' } : null);
+    const hit = subagents.find((s) => s.id === id || (activeTab?.taskId && s.task_id === activeTab.taskId));
+    if (hit || activeTab?.kind !== 'subagent') return hit ?? null;
+    const extra = fetchedSub?.id === id ? fetchedSub.sub : null;
+    return { id, task_id: extra?.task_id ?? activeTab.taskId, name: extra?.name || activeTab.subagentName || activeTab.title, status: extra?.status || 'done', ...(extra ?? {}) };
   });
   const activeSubTid = $derived(subTaskId(activeSub, activeTab?.taskId));
 
@@ -98,9 +102,20 @@
 
   async function loadFiles(): Promise<void> { if (!projectSlug) return; try { files = sortProjectFilesGitFirst((await fetchProjectFiles(projectSlug)).files ?? []); } catch {} }
   async function loadSubLog(tid: number, subId: string, reset: boolean): Promise<void> {
-    if (!tid) return;
+    if (!tid && !subId) return;
     try {
-      const r = await fetchSubagentHistory(tid, subId, reset ? 0 : subCursor), inc = Array.isArray(r.log) ? r.log : [];
+      let r: { log?: HiveLogItem[]; cursor?: number; subagent?: Partial<HiveSubagent> | null; task_id?: number } | null = null;
+      if (tid > 0) {
+        try { r = await fetchSubagentHistory(tid, subId, reset ? 0 : subCursor); } catch {}
+        if (reset && (!r || !Array.isArray(r.log) || r.log.length === 0) && subId) {
+          try { const fb = await fetchSubagentById(subId, 0); if (Array.isArray(fb.log) && fb.log.length > 0) r = fb; else if (!r) r = fb; } catch {}
+        }
+      } else {
+        r = await fetchSubagentById(subId, reset ? 0 : subCursor);
+      }
+      if (!r) return;
+      const inc = Array.isArray(r.log) ? r.log : [];
+      if (tid <= 0 && (r.subagent || ('task_id' in r && Number(r.task_id) > 0))) { const m = (r.subagent && typeof r.subagent === 'object' ? (r.subagent as Partial<HiveSubagent>) : {}) as Partial<HiveSubagent>, rt = 'task_id' in r && Number(r.task_id) > 0 ? Number(r.task_id) : m.task_id; fetchedSub = { id: subId, sub: { ...m, ...(rt ? { task_id: rt } : {}) } }; }
       if (reset) { subLog = inc; subCursor = r.cursor ?? inc.length; }
       else if (inc.length) { const seen = new Set(subLog.map((x) => String(x.id ?? ''))); subLog = [...subLog, ...inc.filter((x) => !x.id || !seen.has(String(x.id)))]; subCursor = r.cursor ?? subCursor; }
     } catch {}
@@ -136,8 +151,8 @@
     const sub = activeSub, tid = activeSubTid;
     if (!sub || (activeTab?.kind !== 'subagent' && activeTab?.kind !== 'subagents')) { if (focusedKey) { focusedKey = ''; onfocussubagent(null); } return; }
     const key = `${activeTab.id}:${sub.id}`;
-    if (focusedKey !== key) { focusedKey = key; subLog = []; subCursor = 0; onfocussubagent({ id: sub.id, name: cleanLabel(sub.name) || 'Subagent' }); if (tid > 0) void loadSubLog(tid, sub.id, true); }
-    if (!isSubWorking(sub) || tid <= 0) return;
+    if (focusedKey !== key) { focusedKey = key; subLog = []; subCursor = 0; fetchedSub = null; onfocussubagent({ id: sub.id, name: cleanLabel(sub.name) || 'Subagent' }); void loadSubLog(tid, sub.id, true); }
+    if (!isSubWorking(sub)) return;
     const timer = setInterval(() => { void loadSubLog(tid, sub.id, false); }, 3000);
     return () => { clearInterval(timer); };
   });
@@ -159,7 +174,7 @@
       <button type="button" class="btn ghost" data-sub-refresh="1" onclick={() => void loadSubLog(tid, sub.id, false)}>Refresh</button>
     </div>
   </div>
-  <div class="rp-scroll"><ActivityTimeline steps={normalizeActivitySteps(undefined, subLog, { isWorking: isSubWorking(sub) })} defaultOpen={true} {onopenfile} /></div>
+  <div class="rp-scroll"><ActivityTimeline steps={normalizeActivitySteps(undefined, subLog, { isWorking: isSubWorking(sub) })} defaultOpen={true} {onopenfile} {onopenhivelink} /></div>
 {/snippet}
 <aside class={['rp-aside', isFullscreen && 'fullscreen']} style={`width:${panel.width}px`} data-right-panel={projectSlug} aria-label="Project sidebar">
   <div class="rp-resize" onpointerdown={startResize} role="presentation"></div>
@@ -203,6 +218,8 @@
       </div>
     {:else if activeTab.kind === 'file' && activeTab.path}
       <FullFileDiffViewer path={activeTab.path} {projectSlug} taskId={activeTab.taskId} commit={activeTab.commit} inlineDiff={activeTab.inlineDiff} initialLine={activeTab.line} {onquote} />
+    {:else if activeTab.kind === 'commit' && activeTab.commit}
+      <CommitDiffViewer {projectSlug} sha={activeTab.commit} {onopenfile} {onopenhivelink} />
     {:else if activeTab.kind === 'terminal'}
       <div class="rp-body" data-rp-terminal="1">
         {#if activeTab.fromNewTab}<div class="rp-bar">{@render backNewTabBtn(activeTab.id)}<span class="muted">Terminal</span></div>{/if}

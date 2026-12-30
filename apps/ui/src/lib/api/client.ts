@@ -1,4 +1,4 @@
-import type { ActiveRuleItem, DevInspectorData, FilePreviewResponse, HiveState, HiveTask, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
+import type { ActiveRuleItem, CommitDiffResponse, DevInspectorData, DirectSubagentResponse, FilePreviewResponse, HiveState, HiveTask, ProjectFilesResponse, ProposedRule, TaskOutcome, TimelinePrompt, TriageCluster, WorkspaceSearchHit } from '../types/hive.js';
 
 export class HttpError extends Error { readonly status: number; constructor(message: string, status: number) { super(message); this.name = 'HttpError'; this.status = status; } }
 let stateEtag = '';
@@ -39,6 +39,12 @@ export const fetchOlderDone = (project: string, beforeId?: number, beforeUpdated
 export const fetchPromptTrace = (promptId: string): Promise<{ thinking?: unknown[]; steps?: Record<string, unknown>[]; subagents?: Record<string, unknown>[] }> => reqJson(`/api/prompts/${encodeURIComponent(promptId)}/trace`);
 export const fetchSubagentHistory = (taskId: number, subId: string, after = 0): Promise<{ id: string; subagent?: Record<string, unknown>; log: Array<Record<string, unknown>>; cursor: number; has_more?: boolean }> =>
   reqJson(`/api/tasks/${taskId}/subagent/${encodeURIComponent(subId)}${after > 0 ? `?after=${after}` : ''}`);
+export const fetchSubagentById = (subId: string, after = 0): Promise<DirectSubagentResponse> => reqJson(`/api/subagents/${encodeURIComponent(subId)}${after > 0 ? `?after=${after}` : ''}`);
+export async function fetchCommitDiff(slug: string, sha: string): Promise<CommitDiffResponse> {
+  const s = String(slug || '').trim(), h = encodeURIComponent(String(sha || '').trim());
+  if (!s) return reqJson<CommitDiffResponse>(`/api/commits/${h}`);
+  try { return await reqJson<CommitDiffResponse>(`/api/projects/${encodeURIComponent(s)}/commits/${h}`); } catch (e) { if (e instanceof HttpError && e.status === 404) return reqJson<CommitDiffResponse>(`/api/commits/${h}`); throw e; }
+}
 export function fetchFilePreview(o: { path: string; project?: string; baseDir?: string; taskId?: number; commit?: string; workingTree?: boolean }): Promise<FilePreviewResponse> {
   const p = new URLSearchParams({ path: o.path, diff: '1' });
   if (o.project) p.set('project', o.project); if (o.baseDir) p.set('base_dir', o.baseDir);

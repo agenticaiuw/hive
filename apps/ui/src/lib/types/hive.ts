@@ -1,7 +1,7 @@
 export type MainRoute = 'home' | 'project' | 'addons' | 'settings';
 export type ProjectTab = 'prompts' | 'not_started' | 'in_progress' | 'done';
 export type SettingsTab = 'general' | 'devices' | 'ai' | 'voice' | 'proposals' | 'rules' | 'knowledge' | 'advanced';
-export type RightPanelTabKind = 'empty' | 'files' | 'file' | 'terminal' | 'browser' | 'subagents' | 'inspector';
+export type RightPanelTabKind = 'empty' | 'files' | 'file' | 'commit' | 'terminal' | 'browser' | 'subagents' | 'inspector';
 export type AuthStatus = 'checking' | 'authenticated' | 'unauthenticated';
 
 export interface HiveNode { id: string; kind?: string; name?: string; online?: boolean; }
@@ -39,3 +39,6 @@ export interface ActiveRuleItem { id: number; text: string; scope?: string; quot
 export interface RightPanelTab { id: string; kind: RightPanelTabKind; title: string; path?: string; taskId?: number; commit?: string; inlineDiff?: string; line?: number; url?: string; subagentId?: string; fromNewTab?: boolean; }
 export interface TaskContextMenuState { taskId: number; title: string; isUnread: boolean; x: number; y: number; }
 export interface WorkspaceSearchHit { kind: 'prompt' | 'task' | 'outcome' | 'rule' | 'knowledge'; id: string; task_id?: number | null; project?: string; title: string; snippet?: string; matched_in?: string; status?: string; at?: number; }
+export interface CommitDiffFile { path: string; old_path?: string; status?: string; added?: number; removed?: number; diff?: string; binary?: boolean; }
+export interface CommitDiffResponse { ok?: boolean; project?: string; slug?: string; sha: string; short_sha?: string; subject?: string; title?: string; message?: string; body?: string; author?: string; author_name?: string; author_email?: string; date?: string; at?: number; parents?: string[]; stats?: { files?: number; added?: number; removed?: number }; added?: number; removed?: number; files: CommitDiffFile[]; diff?: string; truncated?: boolean; error?: string; }
+export interface DirectSubagentResponse { ok?: boolean; id: string; task_id?: number; parent_task_id?: number; project?: string; subagent?: HiveSubagent | Record<string, unknown>; log: Array<Record<string, unknown>>; cursor: number; has_more?: boolean; }
