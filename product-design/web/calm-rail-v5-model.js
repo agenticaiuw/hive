@@ -1255,9 +1255,16 @@ export const isFocusComposerShortcut = e => {
   return Boolean(e.altKey && !e.metaKey && !e.ctrlKey && !isEditableKeyTarget(e.target));
 };
 export const isToggleRightPanelShortcut = e => {
-  if (!e || e.isComposing || e.shiftKey || (e.key !== '\\' && e.code !== 'Backslash')) return false;
-  if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;
-  return Boolean(e.altKey && !e.metaKey && !e.ctrlKey && !isEditableKeyTarget(e.target));
+  if (!e || e.isComposing || e.shiftKey) return false;
+  const k = String(e.key || '').toLowerCase(), code = String(e.code || '');
+  if (e.key === '\\' || code === 'Backslash') {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;
+    return Boolean(e.altKey && !e.metaKey && !e.ctrlKey && !isEditableKeyTarget(e.target));
+  }
+  if ((e.metaKey || e.ctrlKey) && e.altKey) {
+    return code === 'KeyB' || k === 'b' || e.key === '∫' || code === 'KeyS' || k === 's' || e.key === 'ß';
+  }
+  return false;
 };
 export function resolveAgentNavTarget(id, state, { byId = null, sessionSubs = null, tab = 'tasks' } = {}) {
   const numId = +id || 0;

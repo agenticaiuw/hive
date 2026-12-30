@@ -280,13 +280,13 @@ struct TaskDetailOverlayCard: View {
                 .help("Back to \(backLabel) (Esc)")
                 Spacer(minLength: 8)
                 UnreadNavStepper(nav: unreadNav, onStep: onStepUnread)
-                Button { s.rightPanelOpen.toggle() } label: {
+                Button { if s.rightPanelOpen { s.rightPanelFullscreen = false }; s.rightPanelOpen.toggle() } label: {
                     Image(systemName: "sidebar.right").font(.system(size: 14, weight: .medium))
                         .foregroundStyle(s.rightPanelOpen ? Ink.text : Ink.muted)
                         .frame(width: 32, height: 32)
                         .background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 7))
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
+                }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘⌥B / ⌘\\)" : "Toggle right panel (⌘⌥B / ⌘\\)")
             }
             .padding(.horizontal, 24).frame(height: 48)
             .background(Ink.bg)

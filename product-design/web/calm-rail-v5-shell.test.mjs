@@ -781,19 +781,19 @@ test('Right panel project toggle, localStorage persistence, ⌘\\ shortcut, and 
   const st = { now, projects, tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
   const derived = deriveProjects(st);
 
-  // 1. Right panel toggle button rendered consistently on project, agent, and task routes with ⌘\ tooltip
+  // 1. Right panel toggle button rendered consistently on project, agent, and task routes with ⌘⌥B / ⌘\ desktop tooltip (zero visible kbd chrome)
   for (const ui of [
     { route: 'project', projectSlug: '' },
     { route: 'agent', projectSlug: 'hive', agentTab: 'tasks' },
     { route: 'task', taskId: 100 },
   ]) {
     const closedH = renderCalmRailShellHtml({ state: st, ui, projects: derived, views: [], market: [], rightPanel: { open: false }, esc });
-    assert.ok(closedH.includes('data-v5-rpanel-toggle="1"') && closedH.includes('Toggle right panel (⌘\\)'), `route ${ui.route} must render right panel toggle button`);
+    assert.ok(closedH.includes('data-v5-rpanel-toggle="1"') && closedH.includes('Toggle right panel (⌘⌥B / ⌘\\)') && !closedH.includes('<kbd>⌘⌥B'), `route ${ui.route} must render right panel toggle button with desktop tooltip only`);
     const openH = renderCalmRailShellHtml({ state: st, ui, projects: derived, views: [], market: [], rightPanel: { open: true, tab: 'files' }, esc });
-    assert.ok(openH.includes('Hide right panel (⌘\\)') && openH.includes('id="v5-rpanel"'), `route ${ui.route} must render open right panel and Hide tooltip`);
+    assert.ok(openH.includes('Hide right panel (⌘⌥B / ⌘\\)') && openH.includes('id="v5-rpanel"'), `route ${ui.route} must render open right panel and Hide tooltip`);
   }
 
-  // 2. isToggleRightPanelShortcut matches ⌘\, Ctrl+\, Alt+\ (and Backslash code), guards editable inputs on Alt+\, rejects bare \
+  // 2. isToggleRightPanelShortcut matches ⌘⌥B, Ctrl+Alt+B, ⌘⌥S, Ctrl+Alt+S, ⌘\, Ctrl+\, non-editable Alt+\; rejects ⌘⇧\, ⌘J, ⌘B, ⌘S, bare keys
   assert.deepEqual([
     isToggleRightPanelShortcut({ key: '\\', metaKey: true, target: { tagName: 'DIV' } }),
     isToggleRightPanelShortcut({ key: '\\', ctrlKey: true, target: { tagName: 'INPUT' } }),
@@ -801,7 +801,18 @@ test('Right panel project toggle, localStorage persistence, ⌘\\ shortcut, and 
     isToggleRightPanelShortcut({ key: '\\', altKey: true, target: { tagName: 'INPUT' } }),
     isToggleRightPanelShortcut({ key: '\\', target: { tagName: 'DIV' } }),
     isToggleRightPanelShortcut({ key: '\\', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
-  ], [true, true, true, false, false, false]);
+    isToggleRightPanelShortcut({ key: 'b', code: 'KeyB', metaKey: true, altKey: true, target: { tagName: 'TEXTAREA' } }),
+    isToggleRightPanelShortcut({ key: '∫', code: 'KeyB', metaKey: true, altKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: 'b', ctrlKey: true, altKey: true, target: { tagName: 'INPUT' } }),
+    isToggleRightPanelShortcut({ key: 's', code: 'KeyS', metaKey: true, altKey: true, target: { tagName: 'TEXTAREA' } }),
+    isToggleRightPanelShortcut({ key: 'ß', code: 'KeyS', metaKey: true, altKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: 's', ctrlKey: true, altKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: 'j', metaKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: 'b', metaKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: 's', metaKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: 'b', altKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: 'b', metaKey: true, altKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
+  ], [true, true, true, false, false, false, true, true, true, true, true, true, false, false, false, false, false]);
 
   // 3. localStorage persistence for rightPanelOpen & rightPanelTab + ⌘\ keydown + openAgentForTask (cross-project, standalone, subagents, overlay close)
   const dl = new Map(), rl = new Map(), store = new Map(), apiCalls = [];
@@ -848,6 +859,31 @@ test('Right panel project toggle, localStorage persistence, ⌘\\ shortcut, and 
     assert.ok(pOpen.prevented && pOpen.stopped && html.includes('id="v5-rpanel"') && store.get('hive.v5.rightPanelOpen') === '1');
     press({ key: '\\', altKey: true, target: { tagName: 'BODY' } });
     assert.ok(!html.includes('id="v5-rpanel"') && store.get('hive.v5.rightPanelOpen') === '0');
+    // ⌘⌥B and ⌘⌥S toggle even while focused inside composer textarea/editor
+    const pOptB = press({ key: '∫', code: 'KeyB', metaKey: true, altKey: true, target: { tagName: 'TEXTAREA' } });
+    assert.ok(pOptB.prevented && pOptB.stopped && html.includes('id="v5-rpanel"'));
+    const pOptS = press({ key: 'ß', code: 'KeyS', metaKey: true, altKey: true, target: { isContentEditable: true, tagName: 'DIV' } });
+    assert.ok(pOptS.prevented && pOptS.stopped && !html.includes('id="v5-rpanel"'));
+    // Shortcuts also work when Task Detail overlay is open
+    ctl.openTaskOverlay(100);
+    assert.ok(html.includes('id="v5-task-canvas"') && !html.includes('id="v5-rpanel"'));
+    const pOvOpen = press({ key: 'b', code: 'KeyB', metaKey: true, altKey: true, target: { tagName: 'DIV' } });
+    assert.ok(pOvOpen.prevented && html.includes('id="v5-rpanel"'));
+    press({ key: '\\', metaKey: true, target: { tagName: 'DIV' } });
+    assert.ok(!html.includes('id="v5-rpanel"'));
+    ctl.closeTaskOverlay();
+    // Ignored when Settings modal is open or on Home / Add-ons routes
+    ctl.openSettings();
+    const pSet = press({ key: 'b', code: 'KeyB', metaKey: true, altKey: true, target: { tagName: 'DIV' } });
+    assert.ok(!pSet.prevented && !html.includes('id="v5-rpanel"'));
+    ctl.closeSettings();
+    ctl.openRoute('home');
+    const pHome = press({ key: 'b', code: 'KeyB', metaKey: true, altKey: true, target: { tagName: 'DIV' } });
+    assert.ok(!pHome.prevented && !html.includes('id="v5-rpanel"'));
+    ctl.openRoute('addons');
+    const pAddons = press({ key: 's', code: 'KeyS', metaKey: true, altKey: true, target: { tagName: 'DIV' } });
+    assert.ok(!pAddons.prevented && !html.includes('id="v5-rpanel"'));
+    ctl.openProject('hive');
 
     // openAgentForTask closes open task detail & switches cross-project from hive -> alpha
     ctl.openTaskOverlay(100);

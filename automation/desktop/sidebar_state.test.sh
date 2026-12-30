@@ -241,7 +241,21 @@ struct SidebarStateTests {
         // Adjacent outcome prefetch stays strictly same-project
         let adjIds = CalmRailModel.adjacentPrefetchTaskIds(around: 6102, allTasks: navTasks, projects: navProjs)
         precondition(!adjIds.contains(6110) && !adjIds.contains(6111) && !adjIds.contains(6199) && !adjIds.contains(6150), "adjacentPrefetchTaskIds must never prefetch cross-project tasks: \(adjIds)")
-        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty project, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions, right-panel fromNewTab, same-project task stepper isolation)")
+        // Right side panel collapse/toggle shortcuts: ⌘⌥B, ⌘\, ⌘⌥S match; ⌘J (Terminal), ⌘⇧\, ⌘B, ⌘S, bare keys rejected; route gating verified
+        precondition(CalmRailModel.isToggleRightPanelShortcut(keyCode: 11, characters: "b", modifiers: [.command, .option]), "⌘⌥B must toggle right panel")
+        precondition(CalmRailModel.isToggleRightPanelShortcut(keyCode: 0, characters: "∫", modifiers: [.command, .option]), "macOS Option-B glyph ∫ with ⌘⌥ must toggle right panel")
+        precondition(CalmRailModel.isToggleRightPanelShortcut(keyCode: 42, characters: "\\", modifiers: [.command]), "⌘\\ must toggle right panel")
+        precondition(CalmRailModel.isToggleRightPanelShortcut(keyCode: 42, characters: "", modifiers: [.command]), "⌘ + Backslash keyCode 42 must toggle right panel")
+        precondition(CalmRailModel.isToggleRightPanelShortcut(keyCode: 1, characters: "s", modifiers: [.command, .option]), "⌘⌥S must toggle right panel")
+        precondition(CalmRailModel.isToggleRightPanelShortcut(keyCode: 0, characters: "ß", modifiers: [.command, .option]), "macOS Option-S glyph ß with ⌘⌥ must toggle right panel")
+        precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 38, characters: "j", modifiers: [.command]), "⌘J must stay reserved for Terminal")
+        precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 42, characters: "\\", modifiers: [.command, .shift]), "⌘⇧\\ must not toggle right panel")
+        precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 11, characters: "b", modifiers: [.command]), "⌘B must not toggle right panel")
+        precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 1, characters: "s", modifiers: [.command]), "⌘S must not toggle right panel")
+        precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 11, characters: "b", modifiers: [.command, .shift]), "⌘⇧B must not toggle right panel")
+        precondition(!CalmRailModel.isToggleRightPanelShortcut(keyCode: 42, characters: "\\", modifiers: []), "Bare \\ must not toggle right panel")
+        precondition(CalmRailModel.showsRightPanel(for: .project("hive"), overlayTaskId: nil) && CalmRailModel.showsRightPanel(for: .agent("a10", 1), overlayTaskId: nil) && CalmRailModel.showsRightPanel(for: .task(1), overlayTaskId: nil) && CalmRailModel.showsRightPanel(for: .home, overlayTaskId: 1) && !CalmRailModel.showsRightPanel(for: .home, overlayTaskId: nil) && !CalmRailModel.showsRightPanel(for: .addons, overlayTaskId: nil), "Right panel shortcuts must only activate on project/session/task/overlay routes, never Home or Add-ons")
+        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty project, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions, right-panel fromNewTab, same-project task stepper isolation, right-panel shortcuts)")
     }
 }
 SWIFT

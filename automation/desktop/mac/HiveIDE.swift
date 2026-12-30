@@ -798,6 +798,9 @@ struct HiveIDEApp: App {
                     Button("Add-ons") { IdeStore.shared.show(.apps) }.keyboardShortcut("3")
                     Button("Settings") { IdeStore.shared.show(.devices) }.keyboardShortcut("4")
                     Button("Terminal") { _ = IdeStore.shared.openBuiltInTab(kind: .terminal) }.keyboardShortcut("j")
+                    Divider()
+                    Button("Toggle Right Panel") { NotificationCenter.default.post(name: .init("hive.toggleRightPanel"), object: nil) }
+                        .keyboardShortcut("b", modifiers: [.command, .option])
                 }
             }
         MenuBarExtra {

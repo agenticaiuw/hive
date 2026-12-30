@@ -1271,7 +1271,7 @@ export function renderCalmRailShellHtml({
   };
   const allowRightPanel = ['project', 'agent', 'task'].includes(ui.route) || hasOverlay;
   const rpOpen = allowRightPanel && Boolean(rightPanel?.open);
-  const rpToggleBtn = (waitSubCnt = 0) => `<button type="button" class="v5-rp-toggle-btn${rpOpen ? ' on' : ''}" data-v5-rp-toggle="1" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" aria-label="${rpOpen ? 'Hide right panel' : 'Toggle right panel'}" title="${rpOpen ? 'Hide right panel (⌘\\)' : 'Toggle right panel (⌘\\)'}">${IC.panel}${waitSubCnt > 0 ? '<span class="v5-rp-alert-dot" aria-hidden="true"></span>' : ''}</button>`;
+  const rpToggleBtn = (waitSubCnt = 0) => `<button type="button" class="v5-rp-toggle-btn${rpOpen ? ' on' : ''}" data-v5-rp-toggle="1" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" aria-label="${rpOpen ? 'Hide right panel' : 'Toggle right panel'}" title="${rpOpen ? 'Hide right panel (⌘⌥B / ⌘\\)' : 'Toggle right panel (⌘⌥B / ⌘\\)'}">${IC.panel}${waitSubCnt > 0 ? '<span class="v5-rp-alert-dot" aria-hidden="true"></span>' : ''}</button>`;
   const taskLimit = Number(ui.taskLimit) > 0 ? Number(ui.taskLimit) : 60;
   const moreTasksBtn = rem => rem > 0 ? `<button type="button" class="v5-srow" data-v5-more-tasks="1" style="color:var(--honey);font-size:var(--t-meta);font-weight:500">Show ${rem} more</button>` : '';
 

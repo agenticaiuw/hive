@@ -1375,7 +1375,7 @@ export function createCalmRailV5Controller(deps) {
     else if (!ui.settingsOpen && isQuickOpenShortcut(e)) { e.preventDefault(); e.stopPropagation?.(); openQuickOpen(); }
     else if (ui.overlayTaskId > 0 && !document.getElementById('img-lightbox')?.open && unreadShortcutDelta(e)) { e.preventDefault(); stepUnread(unreadShortcutDelta(e)); }
     else if (!ui.settingsOpen && isFocusComposerShortcut(e)) { if (focusComposer()) { e.preventDefault(); e.stopPropagation?.(); } }
-    else if (!ui.settingsOpen && !ui.overlayTaskId && ['project', 'agent', 'task'].includes(ui.route) && isToggleRightPanelShortcut(e)) { e.preventDefault(); e.stopPropagation?.(); rightPanel.setOpen(!rightPanel.isOpen()); }
+    else if (!ui.settingsOpen && !document.querySelector?.('dialog[open]') && (['project', 'agent', 'task'].includes(ui.route) || ui.overlayTaskId > 0) && isToggleRightPanelShortcut(e)) { e.preventDefault(); e.stopPropagation?.(); rightPanel.setOpen(!rightPanel.isOpen()); }
     else if (!ui.settingsOpen && !ui.overlayTaskId && isReviewUnreadShortcut(e)) { if (reviewUnread()) { e.preventDefault(); e.stopPropagation?.(); } }
     else if (!ui.settingsOpen && !ui.overlayTaskId && (ui.route === 'project' || ui.route === 'agent') && filterShortcutIndex(e) >= 0) {
       const nextF = TASK_FILTER_IDS[filterShortcutIndex(e)];

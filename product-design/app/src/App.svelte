@@ -51,8 +51,15 @@
   const canShowRight = $derived(supportsRightSidebar(store.route, store.projectSlug));
   const rightOpen = $derived(canShowRight && rp.isOpen(store.route, store.projectSlug));
   const currentPanel = $derived(canShowRight ? rp.getState(store.projectSlug) : null);
+  const isToggleRightPanelKey = (e: KeyboardEvent): boolean => {
+    if (e.isComposing || e.shiftKey) return false;
+    const k = e.key.toLowerCase();
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === '\\' || e.code === 'Backslash')) return true;
+    if ((e.metaKey || e.ctrlKey) && e.altKey && (e.code === 'KeyB' || k === 'b' || e.key === '∫' || e.code === 'KeyS' || k === 's' || e.key === 'ß')) return true;
+    return false;
+  };
 </script>
-<svelte:window onkeydown={(e) => { if (e.key === 'Escape') { if (ttsSpeaking) { e.preventDefault(); void hiveNative.tts.stop(); ttsSpeaking = false; return; } if (folderPrompt) { folderPrompt = null; return; } if (mobileDrawerOpen) { mobileDrawerOpen = false; return; } } if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key === '\\' && canShowRight) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape') { if (ttsSpeaking) { e.preventDefault(); void hiveNative.tts.stop(); ttsSpeaking = false; return; } if (folderPrompt) { folderPrompt = null; return; } if (mobileDrawerOpen) { mobileDrawerOpen = false; return; } } if (store.authStatus !== 'authenticated' || e.isComposing) return; if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if (canShowRight && !searchOpen && !folderPrompt && !store.lightbox && isToggleRightPanelKey(e)) { e.preventDefault(); rp.toggleOpen(store.projectSlug); } }} />
 {#if store.authStatus !== 'authenticated'}
   <AuthGate checking={store.authStatus === 'checking'} error={store.authError} onlogin={(k) => store.login(k)} onretry={() => store.bootAuth()} />
 {:else}

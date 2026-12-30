@@ -140,6 +140,15 @@ enum CalmRailRoute: Equatable {
         }
     }
 
+    nonisolated static func isToggleRightPanelShortcut(keyCode: UInt16, characters: String?, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let m = modifiers.intersection([.command, .option, .control, .shift]), ch = characters?.lowercased() ?? ""
+        if m == .command && ch == "\\" { return true }
+        if m == .command && keyCode == 42 { return true }
+        if m == [.command, .option] && (ch == "b" || ch == "∫" || keyCode == 11) { return true }
+        if m == [.command, .option] && (ch == "s" || ch == "ß" || keyCode == 1) { return true }
+        return false
+    }
+
 }
 
 extension IdeStore {
@@ -493,6 +502,12 @@ struct CalmRailV5RootView: View {
 
     var showsRightPanel: Bool { CalmRailModel.showsRightPanel(for: route, overlayTaskId: overlayTaskId) }
 
+    func toggleRightPanelIfSupported() {
+        guard showsRightPanel, !showSettingsModal, !s.searching else { return }
+        if s.rightPanelOpen { s.rightPanelFullscreen = false }
+        s.rightPanelOpen.toggle()
+    }
+
     var rightPanelScope: String {
         if let tid = overlayTaskId, route == .home || route == .addons {
             if let t = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) {
@@ -552,14 +567,18 @@ struct CalmRailV5RootView: View {
             }
         }
         .rightPanelEscapeHandler(s: s, blocked: showSettingsModal || overlayTaskId != nil || VoiceEngine.shared.isActive)
+        .onReceive(NotificationCenter.default.publisher(for: .init("hive.toggleRightPanel"))) { _ in
+            toggleRightPanelIfSupported()
+        }
         .modifier(CalmRailShortcutsModifier(
             canSwitchFilter: overlayTaskId == nil && !showSettingsModal && { switch route { case .project, .agent: return true; default: return false } }(),
             canReviewUnread: overlayTaskId == nil && !showSettingsModal,
+            canToggleRightPanel: showsRightPanel && !showSettingsModal && !s.searching,
             canQuickOpen: showsRightPanel && !showSettingsModal && !s.searching,
             onSwitchFilter: { switchFilterTab(index: $0) },
             onReviewUnread: { reviewFirstUnread() },
             onFocusComposer: { focusActiveComposer() },
-            onToggleRightPanel: { guard showsRightPanel else { return }; s.rightPanelOpen.toggle() },
+            onToggleRightPanel: { toggleRightPanelIfSupported() },
             onQuickOpenFile: {
                 guard showsRightPanel else { return }
                 s.rightPanelOpen = true
@@ -1101,12 +1120,12 @@ struct CalmRailV5RootView: View {
     }
 }
 
-@MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false, canQuick = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {}, onPanel: () -> Void = {}, onQuickOpen: () -> Void = {} }
+@MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false, canPanel = false, canQuick = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {}, onPanel: () -> Void = {}, onQuickOpen: () -> Void = {} }
 private struct CalmRailShortcutsModifier: ViewModifier {
-    let canSwitchFilter, canReviewUnread, canQuickOpen: Bool; let onSwitchFilter: (Int) -> Void, onReviewUnread: () -> Void, onFocusComposer: () -> Void, onToggleRightPanel: () -> Void, onQuickOpenFile: () -> Void
+    let canSwitchFilter, canReviewUnread, canToggleRightPanel, canQuickOpen: Bool; let onSwitchFilter: (Int) -> Void, onReviewUnread: () -> Void, onFocusComposer: () -> Void, onToggleRightPanel: () -> Void, onQuickOpenFile: () -> Void
     @State private var monitor: Any? = nil; @State private var box = CalmRailShortcutBox()
     func body(content: Content) -> some View {
-        let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.canQuick = canQuickOpen; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer; box.onPanel = onToggleRightPanel; box.onQuickOpen = onQuickOpenFile }()
+        let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.canPanel = canToggleRightPanel; box.canQuick = canQuickOpen; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer; box.onPanel = onToggleRightPanel; box.onQuickOpen = onQuickOpenFile }()
         content.onAppear {
             QuoteFloatingPanel.shared.installKeyMonitor()
             guard monitor == nil else { return }; let b = box
@@ -1114,11 +1133,14 @@ private struct CalmRailShortcutsModifier: ViewModifier {
                 let m = ev.modifierFlags.intersection([.command, .option, .control, .shift]), ch = ev.charactersIgnoringModifiers?.lowercased() ?? ""
                 return MainActor.assumeIsolated {
                     guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return false }
+                    if CalmRailModel.isToggleRightPanelShortcut(keyCode: ev.keyCode, characters: ev.charactersIgnoringModifiers, modifiers: ev.modifierFlags) {
+                        guard b.canPanel, !ImageLightboxPanel.shared.isVisible else { return false }
+                        b.onPanel(); return true
+                    }
                     if m == .command, b.canFilt, let idx = ["1": 0, "2": 1, "3": 2, "4": 3][ch] {
                         if let r = NSApp.keyWindow?.firstResponder, (r as? NSTextView)?.isEditable == true || (r as? NSTextField)?.isEditable == true { return false }
                         b.onFilt(idx); return true
                     }
-                    if m == .command && ch == "\\" && b.canRev { b.onPanel(); return true }
                     if m == .command && ch == "p" && b.canQuick { b.onQuickOpen(); return true }
                     if m == [.command, .shift] && ch == "u" && b.canRev { b.onRev(); return true }
                     if m == [.command, .shift] && ch == "r" { b.onFocus(); return true }

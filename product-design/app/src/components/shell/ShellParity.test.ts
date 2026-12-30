@@ -312,4 +312,80 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     expect(html).toContain('theme-color');
     expect(html).toContain('apple-touch-icon');
   });
+
+  it('toggles Right Side Panel via ⌘⌥B, ⌘\\, and ⌘⌥S across project & task detail views (including composer focus), shows desktop tooltip only, and ignores Home/Settings/Add-ons/Search', () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(okJson({ ok: true, id: 1, title: 'Task', status: 'done', outcome: 'Done', prompts: [], addons: [] }));
+    const store = createHiveStore(), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [{ id: 1, title: 'Alpha A', project: 'alpha', status: 'done', updated: 3000 }],
+      subagents: [], approvals: [],
+    });
+    store.openProject('alpha');
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
+
+    const toggleBtn = () => host.querySelector<HTMLButtonElement>('[data-toggle-right-panel="1"]');
+    expect(toggleBtn()?.getAttribute('title')).toBe('Toggle right panel (⌘⌥B / ⌘\\)');
+    expect(toggleBtn()?.querySelector('kbd')).toBeNull();
+    expect(toggleBtn()?.textContent?.trim()).toBe('');
+    expect(host.querySelector('[data-right-panel="alpha"]')).toBeNull();
+
+    // ⌘⌥B (including macOS Option-B glyph '∫') opens right panel even when dispatched from composer editor
+    const ed = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: '∫', code: 'KeyB', metaKey: true, altKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(host.querySelector('[data-right-panel="alpha"]')).not.toBeNull();
+    expect(toggleBtn()?.getAttribute('title')).toBe('Hide right panel (⌘⌥B / ⌘\\)');
+
+    // ⌘\ collapses right panel
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '\\', code: 'Backslash', metaKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(host.querySelector('[data-right-panel="alpha"]')).toBeNull();
+
+    // Ctrl+Alt+S and macOS ⌘⌥S ('ß') toggle cleanly inside Task Detail view too
+    store.openTask(1); flushSync();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ß', code: 'KeyS', metaKey: true, altKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(host.querySelector('[data-right-panel="alpha"]')).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, altKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(host.querySelector('[data-right-panel="alpha"]')).toBeNull();
+
+    // Non-matching shortcuts (⌘J, ⌘⇧\, ⌘B, ⌘S) never toggle right panel
+    for (const init of [
+      { key: 'j', metaKey: true },
+      { key: '\\', code: 'Backslash', metaKey: true, shiftKey: true },
+      { key: 'b', code: 'KeyB', metaKey: true },
+      { key: 's', code: 'KeyS', metaKey: true },
+    ]) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }));
+      flushSync();
+      expect(host.querySelector('[data-right-panel="alpha"]')).toBeNull();
+    }
+
+    // Ignored when Command Search (⌘K) is open
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', metaKey: true, altKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(host.querySelector('[data-right-panel="alpha"]')).toBeNull();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+
+    // Ignored on Home, Settings, and Add-ons routes
+    for (const openRoute of [() => { store.route = 'home'; }, () => { store.openSettings('general'); }, () => { store.route = 'addons'; }]) {
+      openRoute(); flushSync();
+      expect(toggleBtn()).toBeNull();
+      const ev1 = new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', metaKey: true, altKey: true, bubbles: true, cancelable: true });
+      const ev2 = new KeyboardEvent('keydown', { key: '\\', code: 'Backslash', metaKey: true, bubbles: true, cancelable: true });
+      const ev3 = new KeyboardEvent('keydown', { key: 's', code: 'KeyS', metaKey: true, altKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ev1); window.dispatchEvent(ev2); window.dispatchEvent(ev3); flushSync();
+      expect(ev1.defaultPrevented || ev2.defaultPrevented || ev3.defaultPrevented).toBe(false);
+      expect(host.querySelector('[data-right-panel]')).toBeNull();
+      expect(rp.getState('alpha').open).toBe(false);
+    }
+
+    unmount(app);
+  });
 });

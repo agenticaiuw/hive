@@ -209,12 +209,12 @@ extension CalmRailV5RootView {
     }
 
     func rightPanelToggleButton(ownerWaiting: Int = 0, activeSubs: Int = 0) -> some View {
-        Button { s.rightPanelOpen.toggle() } label: {
+        Button { if s.rightPanelOpen { s.rightPanelFullscreen = false }; s.rightPanelOpen.toggle() } label: {
             Image(systemName: "sidebar.right").font(.system(size: 14, weight: .medium)).foregroundStyle(s.rightPanelOpen ? Ink.text : Ink.muted)
                 .frame(width: 32, height: 32).background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
                 .overlay(alignment: .topTrailing) { if ownerWaiting > 0 { Circle().fill(Ink.honey).frame(width: 6, height: 6).offset(x: -5, y: 5) } }
-        }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
+        }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘⌥B / ⌘\\)" : "Toggle right panel (⌘⌥B / ⌘\\)")
     }
 
     func agentSessionBody(agentTitle: String, projSlug slug: String, projLabel: String, isNamedProjectLead: Bool, item: TaskItem?, sessTasks: [TaskItem], sortedSubs: [SubagentItem]) -> some View {
