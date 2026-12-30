@@ -277,10 +277,38 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
 
-    // TopBar counts + Done Mark all read + Runtime transfer popover on project list
-    expect(host.querySelector('[data-tab-count="not_started"]')?.textContent).toBe('0');
-    expect(host.querySelector('[data-tab-count="in_progress"]')?.textContent).toBe('1');
+    // TopBar hides raw Not started / In progress counts, shows unread Done count, and shows alert waiting count on Not started when > 0
+    expect(host.querySelector('[data-tab-count="not_started"]')).toBeNull();
+    expect(host.querySelector('[data-tab-count="in_progress"]')).toBeNull();
     expect(host.querySelector('[data-tab-count="done"]')?.textContent).toBe('1');
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
+      tasks: [
+        { id: 1, title: 'Alpha A', project: 'alpha', status: 'done', updated: 3000, reviewed_at: 0 },
+        { id: 5, title: 'Alpha C', project: 'alpha', status: 'done', updated: 2500, reviewed_at: 2500 },
+        { id: 2, title: 'Alpha B', project: 'alpha', status: 'working', updated: 2000 },
+        { id: 6, title: 'Alpha Needs', project: 'alpha', status: 'needs', need: 'Pick option', updated: 2200 },
+        { id: 3, title: 'Beta X', project: 'beta', status: 'done', updated: 9000, reviewed_at: 0 },
+        { id: 4, title: 'Beta Y', project: 'beta', status: 'done', updated: 8000, reviewed_at: 0 },
+      ],
+      subagents: [], approvals: [],
+    });
+    flushSync();
+    expect(host.querySelector('[data-tab-count="not_started"]')?.textContent).toBe('1');
+    expect(host.querySelector('[data-tab-count="in_progress"]')).toBeNull();
+    // Restore original alpha tasks so stepper checks below stay exact
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
+      tasks: [
+        { id: 1, title: 'Alpha A', project: 'alpha', status: 'done', updated: 3000, reviewed_at: 0 },
+        { id: 5, title: 'Alpha C', project: 'alpha', status: 'done', updated: 2500, reviewed_at: 2500 },
+        { id: 2, title: 'Alpha B', project: 'alpha', status: 'working', updated: 2000 },
+        { id: 3, title: 'Beta X', project: 'beta', status: 'done', updated: 9000, reviewed_at: 0 },
+        { id: 4, title: 'Beta Y', project: 'beta', status: 'done', updated: 8000, reviewed_at: 0 },
+      ],
+      subagents: [], approvals: [],
+    });
+    flushSync();
     expect(host.querySelector('[data-topbar-mark-all-read="1"]')).not.toBeNull();
     host.querySelector<HTMLButtonElement>('[data-runtime-indicator]')!.click(); flushSync();
     expect(host.querySelector('[data-runtime-popover="1"] [data-transfer-target="vm"]')).not.toBeNull();
