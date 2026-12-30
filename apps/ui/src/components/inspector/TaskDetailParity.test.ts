@@ -408,5 +408,19 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     flushSync();
     expect(host.querySelector('[data-prereqs="1"]')).toBeNull();
     unmount(donePrereqsView);
+
+    // Duplicate quote equal to task title MUST NOT echo the title inside the outcome card
+    const dupTitleView = mount(TaskDetailView, {
+      target: host,
+      props: {
+        ...props,
+        task: { id: 75, title: 'Consolidate Settings tabs', quote: 'Consolidate Settings tabs', status: 'working' },
+        outcome: { id: 75, title: 'Consolidate Settings tabs', quote: 'Consolidate Settings tabs', status: 'working', outcome: '', progress: '', steps: [] },
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-inline-quote="1"]')).toBeNull();
+    expect(host.querySelector('[data-outcome-card="1"]')?.textContent).toContain('Working on your request…');
+    unmount(dupTitleView);
   });
 });

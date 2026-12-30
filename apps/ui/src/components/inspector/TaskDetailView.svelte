@@ -72,7 +72,9 @@
   const steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, mergedRawSteps, { isWorking: isSubLive }));
   const origQuote = $derived((outcome?.quote || task.quote || '').trim()), taskProgress = $derived((outcome?.progress || task.progress || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
   const hasOutcomeBody = $derived(Boolean(shownHtml || deliverable.summaryHtml || deliverable.visuals.length > 0));
-  const inlineQuoteFallback = $derived(!(loading && !outcome) && !hasOutcomeBody && Boolean(origQuote));
+  const cleanTitle = $derived(cleanLabel(outcome?.title || task.title));
+  const isDupQuote = $derived(Boolean(origQuote) && cleanLabel(origQuote).toLowerCase() === cleanTitle.toLowerCase());
+  const inlineQuoteFallback = $derived(!(loading && !outcome) && !hasOutcomeBody && Boolean(origQuote) && !isDupQuote);
   const prereqs = $derived.by<Array<{ id: number; title: string }>>(() => {
     if (effStatus === 'done') return [];
     const t = task as HiveTask & { depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[] };
@@ -242,8 +244,8 @@
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       {#if taskProgress}<div class="td-progress" data-task-progress="1" onclick={handleRichClick}>{@html linkifyPlainText(taskProgress)}</div>{/if}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      {#if origQuote}<div class="td-inline-quote" data-inline-quote="1" onclick={handleRichClick}>{@html linkifyPlainText(origQuote)}</div>{/if}
-      {#if !taskProgress && !origQuote}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
+      {#if origQuote && !isDupQuote}<div class="td-inline-quote" data-inline-quote="1" onclick={handleRichClick}>{@html linkifyPlainText(origQuote)}</div>{/if}
+      {#if !taskProgress && (!origQuote || isDupQuote)}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
     {/if}
   </section>
   {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} {onsubmitted} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
@@ -272,7 +274,7 @@
       {#if showEarlier}<div class="flat-list">{#each earlierRevs as rev (rev.id || rev.rev)}<div class="flat-row td-rev" data-earlier-rev={rev.rev}><div class="td-acts"><button type="button" class="btn ghost" onclick={() => { pinnedRev = rev.rev; }}>v{rev.rev}</button><span class="faint tabular">{formatRelativeTime(rev.at, now)}</span></div>{#if rev.outcome}<div class="rich-md muted" onclick={handleRichClick}>{@html renderRichMarkdown(rev.outcome, { stripDiffs: true })}</div>{/if}</div>{/each}</div>{/if}
     </section>
   {/if}
-  {#if origQuote && !inlineQuoteFallback}
+  {#if origQuote && !isDupQuote && !inlineQuoteFallback}
     <section class="drawer" data-original-instruction="1">
       <button type="button" class="drawer-toggle" data-original-instruction-toggle="1" aria-expanded={showQuote} onclick={() => { showQuote = !showQuote; }}><span>Original instruction</span><ChevronIcon rotated={showQuote} /></button>
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->

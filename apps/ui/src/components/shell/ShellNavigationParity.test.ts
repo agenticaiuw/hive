@@ -463,4 +463,41 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
 
     unmount(app);
   });
+
+  it('wires 1-click Bring back to Hive and Hand off to External actions to POST /api/sessions/:id/transfer', async () => {
+    const calls: Array<{ url: string; body: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push({ url: String(input), body: String(init?.body ?? '') });
+      return okJson({ ok: true, cli_command: 'hive wait-inbox demo', prompts: [] });
+    });
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [{ id: 10, title: 'External task', project: 'alpha', status: 'working', updated: 3000 }],
+      subagents: [], approvals: [],
+    });
+    store.openProject('alpha', 'prompts');
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+
+    // TopBar runtime popover
+    host.querySelector<HTMLButtonElement>('[data-runtime-indicator]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-transfer-target="hive"]')!.click();
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url === '/api/sessions/10/transfer' && c.body === JSON.stringify({ target: 'hive', resume: true }))).toBe(true);
+    });
+    host.querySelector<HTMLButtonElement>('[data-runtime-indicator]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-transfer-target="external"]')!.click();
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url === '/api/sessions/10/transfer' && c.body === JSON.stringify({ target: 'external', harness: 'antigravity' }))).toBe(true);
+    });
+
+    // Sidebar context menu
+    host.querySelector<HTMLElement>('[data-project-slug="alpha"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+    flushSync();
+    expect(host.querySelector('[data-sb-ctx="transfer-hive"]')).not.toBeNull();
+    expect(host.querySelector('[data-sb-ctx="transfer-external"]')).not.toBeNull();
+    unmount(app);
+  });
 });

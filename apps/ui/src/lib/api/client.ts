@@ -171,6 +171,7 @@ export const resumeTask = (id: number): Promise<unknown> => postFb(`/api/tasks/$
 export const endTask = (id: number, outcome = 'Completed from Hive'): Promise<unknown> => post(`/api/tasks/${id}/end`, { done: true, manual: true, outcome });
 export const markAllDoneRead = (project?: string, agentId?: number): Promise<{ ok?: boolean; updated?: number }> => post('/api/tasks/mark-all-read', { ...(project ? { project } : {}), ...(agentId && agentId > 0 ? { agent_id: agentId } : {}) });
 export const transferSession = (taskId: number, targetNode: string, reason = ''): Promise<unknown> => post(`/api/tasks/${taskId}/handoff-node`, { target: targetNode, ...(reason ? { reason } : {}) });
+export const transferSessionRunner = (taskId: number, target: 'hive' | 'external', harness = 'antigravity'): Promise<{ ok?: boolean; cli_command?: string; message?: string }> => post(`/api/sessions/${taskId}/transfer`, target === 'hive' ? { target, resume: true } : { target, harness });
 export const assignFolder = (taskId: number, folder: string, node = 'mac'): Promise<unknown> => post(`/api/tasks/${taskId}/assign-folder`, { folder, path: folder, node });
 export const archiveProject = (slug: string): Promise<unknown> => post(`/api/projects/${encodeURIComponent(slug)}/archive`, { slug });
 export const retireSession = (taskId: number): Promise<unknown> => post(`/api/tasks/${taskId}/drop`, {});
