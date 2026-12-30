@@ -75,7 +75,8 @@ fn deferred_work_gate_blocks_untracked_roadmap_and_allows_tracked_waiting_on_tas
     hive.db.run("update tasks set status='working' where id=?", args!(work_tid));
     // Even with an UNRELATED waiting_on task, untracked deferred items are still rejected.
     let prereq_tid = add(json!({"title": "Collect 30 days of nightly snapshots", "quote": "nightly snapshots", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
-    let _ = hive.tool_inner("end_tasks", &json!({"task": prereq_tid, "status": "waiting_for_owner", "why": "Waiting for 30 days of snapshots", "need": "Confirm once 30 days of snapshots are collected", "options": [{"label": "Snapshots ready", "recommended": true}]}), aid, root_tid).unwrap();
+    assert!(hive.tool_inner("end_tasks", &json!({"task": prereq_tid, "status": "waiting_for_owner", "why": "Waiting for 30 days of snapshots", "need": "Confirm once 30 days of snapshots are collected", "options": [{"label": "Snapshots ready", "recommended": true}]}), aid, root_tid).unwrap_err().contains("status=\"parked\""));
+    let _ = hive.tool_inner("end_tasks", &json!({"task": prereq_tid, "status": "parked", "why": "Waiting for 30 days of snapshots"}), aid, root_tid).unwrap();
     let _unrelated = add(json!({"title": "Rotate staging TLS certificate", "quote": "rotate staging TLS certificate", "estimated_mins": 5, "depends_on": [prereq_tid]}));
     assert!(hive.tool_inner("end_tasks", &json!({"task": work_tid, "done": true, "outcome": def_out}), aid, root_tid).unwrap_err().contains("deferred/future work not tracked as Hive tasks"));
     // Adding matching waiting_on tasks via depends_on=[prereq_tid] lets done=true pass both with and without #<id> citations.

@@ -26,7 +26,7 @@ impl Hive {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
-                p.insert("status".into(), json!({"type":"string","enum":["done","waiting_for_owner","blocked","waiting_for_subagents"],"description":"First-class turn outcome status (preferred over done:bool): 'done' (completed), 'waiting_for_owner' (needs owner decision/input), 'blocked' (blocked on prerequisite/external), or 'waiting_for_subagents' (Lead yielding cleanly while child subagents run)."}));
+                p.insert("status".into(), json!({"type":"string","enum":["done","waiting_for_owner","blocked","parked","waiting_for_subagents"],"description":"First-class turn outcome status (preferred over done:bool): 'done' (completed), 'waiting_for_owner' (active owner decision/input right now — never a passive parking lot), 'blocked' (blocked on prerequisite/external), 'parked' (deferred for later in idle with zero Waiting on you badge), or 'waiting_for_subagents' (Lead yielding cleanly while child subagents run)."}));
                 p.insert("outcome".into(), json!({"type":"string","description":"If deliverables were already recorded in checklist task(s) via end_tasks, pass ONLY a <=12-word turn wrap-up here (NEVER repeat or copy a checklist task's answer into end_turn.outcome or end_turn.reply). Only put a full verified result here when closing a single-task session directly without separate checklist tasks (1-3 short scannable lines + visible screenshots/links above any <details>)."}));
                 p.insert("reply".into(), json!({"type":"string","description":"Concise 1-line pointer or empty string — NEVER repeat answers already written in end_tasks.outcome or end_turn.outcome."}));
                 p.insert("session_title".into(), json!({"type":"string","description":"Optional concise 2-4 word noun-phrase name for this Agent Session's role/workspace when unnamed — NEVER an imperative task sentence starting with Fix/Add/Explain/Switch."}));
@@ -67,6 +67,7 @@ impl Hive {
             let mut already_paused = 0i64;
             let is_clarify_pause = !done_flag
                 && status_str != "waiting_for_subagents"
+                && status_str != "parked"
                 && norm["is_error"] != true
                 && (status_str == "waiting_for_owner"
                     || !s(&norm["need"]).trim().is_empty()
@@ -77,7 +78,7 @@ impl Hive {
             if status_str == "waiting_for_subagents" && !can_yield {
                 return (false, "Cannot yield with `status=\"waiting_for_subagents\"`: either no child subagent is actively running or un-delegated ready tasks/owner messages remain.".into(), vec![]);
             }
-            if !is_clarify_pause && (status_str == "waiting_for_subagents" || (can_yield && (done_flag || s(&norm["need"]).trim().is_empty()))) {
+            if !is_clarify_pause && status_str != "parked" && (status_str == "waiting_for_subagents" || (can_yield && (done_flag || s(&norm["need"]).trim().is_empty()))) {
                 let out_folder = if tid > 0 { self.task_folder(tid) } else { String::new() };
                 let out_uploaded = self.auto_upload_outcome_images(&s(&norm["outcome"]), &out_folder);
                 let reply_s = s(&norm["reply"]);
@@ -106,6 +107,10 @@ impl Hive {
                 }
                 if let Some(arr) = norm["fields"].as_array() {
                     if let Err(err) = Self::validate_field_option_details(arr) { return (false, err, vec![]); }
+                }
+                let tgt = if explicit_tid > 0 { explicit_tid } else { tid };
+                if !self.is_subagent_task(agent, tgt) && (status_str != "blocked" || norm["options"].as_array().is_some_and(|x| !x.is_empty()) || norm["fields"].as_array().is_some_and(|x| !x.is_empty())) {
+                    if let Err(err) = Self::validate_waiting_for_owner_not_parked(&s(&norm["why"]), &s(&norm["need"]), norm["options"].as_array().map(Vec::as_slice).unwrap_or(&[]), norm["fields"].as_array().map(Vec::as_slice).unwrap_or(&[])) { return (false, err, vec![]); }
                 }
                 if explicit_tid <= 0 {
                     if let Some(pid) = self.recently_paused_checklist_in_turn(agent) {
@@ -669,6 +674,7 @@ impl Hive {
                         return Err(format!("`ask_owner` option label rejected: {err}"));
                     }
                 }
+                Self::validate_waiting_for_owner_not_parked(&grounded, &q, &opts, &fields)?;
                 self.with_evidence_mut(agent, |ev| {
                     ev.needs_add_task = None;
                     if ev.last_failed.as_deref().is_some_and(Self::is_task_tracker_error) { ev.last_failed = None; }
@@ -902,7 +908,8 @@ impl Hive {
                     if let Some(idx) = spec["after"].as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } }
                     else if let Some(arr) = spec["after"].as_array() { for v in arr { if let Some(idx) = v.as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } } } }
                     let explicit_deps = dep_ids.clone();
-                    let (writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
+                    let (mut writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
+                    Self::merge_inferred_shared_compute_writes(&mut writes, &reads, &title, &quote, false);
                     self.collect_disjoint_dep_warnings(&title, &explicit_deps, (&writes, &reads), &batch_fps, &active_fps, &mut warnings);
                     for w in &writes { if !all_writes.contains(w) { all_writes.push(w.clone()); } }
                     let replaces_id = spec["replaces"].as_i64().unwrap_or(0);
@@ -958,18 +965,9 @@ impl Hive {
                         else { "open" };
                     let init_started = 0;
                     let auto_dep_lbl = auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
-                    let global_tags: Vec<&str> = overlap_paths.iter().map(String::as_str).filter(|p| Self::is_global_resource_footprint(p)).collect();
-                    let cross_proj_holder = if !auto_deps.is_empty() && !global_tags.is_empty() {
-                        auto_deps.iter().find_map(|&did| {
-                            self.db.get("select title, coalesce(project,'') as project from tasks where id=?", args!(did)).map(|r| (did, s(&r["project"]), s(&r["title"])))
-                        })
-                    } else { None };
-                    let init_prog = if let Some((_, ref hproj, ref htitle)) = cross_proj_holder {
-                        let pfx = if !hproj.trim().is_empty() && !hproj.trim().eq_ignore_ascii_case(parent_proj.trim()) {
-                            format!("[{}] ", short(hproj.trim(), 24))
-                        } else { String::new() };
-                        let more = if auto_deps.len() > 1 { format!(" (+{} more)", auto_deps.len() - 1) } else { String::new() };
-                        format!("Waiting on {pfx}{}{more} (shared resource: {})", short(htitle.trim(), 60), short(&global_tags.join(", "), 80))
+                    let shared_prog = self.shared_resource_wait_progress(&auto_deps, &overlap_paths, &parent_proj);
+                    let init_prog = if let Some(ref sp) = shared_prog {
+                        sp.clone()
                     } else if !auto_deps.is_empty() {
                         let wait_human = self.dep_wait_label(&auto_deps, &parent_proj).unwrap_or_else(|| "Waiting on prerequisite task".into());
                         format!("{wait_human} (overlapping writes/reads: {})", short(&overlap_paths.join(", "), 120))
@@ -1022,14 +1020,7 @@ impl Hive {
                     if !writes.is_empty() { entry["writes"] = json!(writes); }
                     if !reads.is_empty() { entry["reads"] = json!(reads); }
                     if !auto_deps.is_empty() {
-                        let reason = if let Some((hid, ref hproj, ref htitle)) = cross_proj_holder {
-                            let pfx = if !hproj.trim().is_empty() && !hproj.trim().eq_ignore_ascii_case(parent_proj.trim()) {
-                                format!("[{}] ", short(hproj.trim(), 24))
-                            } else { String::new() };
-                            format!("Waiting on {pfx}{} (#{hid}) (shared resource: {})", short(htitle.trim(), 60), global_tags.join(", "))
-                        } else {
-                            format!("Auto-wired depends_on {auto_dep_lbl} due to overlapping writes/reads ({})", overlap_paths.join(", "))
-                        };
+                        let reason = shared_prog.clone().unwrap_or_else(|| format!("Auto-wired depends_on {auto_dep_lbl} due to overlapping writes/reads ({})", overlap_paths.join(", ")));
                         entry["auto_depends_on"] = json!(auto_deps);
                         entry["auto_wired_reason"] = json!(reason.clone());
                         auto_wired_notes.push(format!("Task #{tid} ({title}) queued as waiting_on: {reason}"));
@@ -1126,6 +1117,8 @@ impl Hive {
                         if is_assigned_target { self.log(agent, task, 0, "hive", &format!("Saved verified deliverable directly to assigned target task #{tid}.")); }
                         else if is_same_named_project_authorized && row_aid != agent { self.log(agent, task, 0, "hive", &format!("Reconciled same-project checklist task #{tid}.")); }
                         closed.push(res);
+                    } else if s(&item["status"]) == "parked" {
+                        closed.push(self.park_checklist_task_from_tool(owner_agent, tid, &item, ts)?);
                     } else if crate::db::outcome_diff::is_live_working_end_item(&item) {
                         closed.push(crate::db::outcome_diff::publish_worker_live_outcome(self, agent, task, tid, &item, ts)?);
                     } else {

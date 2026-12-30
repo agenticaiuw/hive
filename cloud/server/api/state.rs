@@ -581,10 +581,10 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         let (is_err, tid) = (ops::is_needs_error_row(task), task["id"].as_i64().unwrap_or(0));
         let is_sub_row = task["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&task["agent_role"]) == "subagent" || s(&task["mode"]) == "subagent";
         let has_apr = (tid > 0 && pending_apr_tasks.contains(&tid)) || (aid > 0 && pending_apr_agents.contains(&aid));
-        let eff_nk = if has_apr { "owner" } else { ops::row_needs_kind(task, is_sub_row) };
+        let st_str = s(&task["status"]);
+        let eff_nk = if st_str == "idle" { "" } else if has_apr { "owner" } else { ops::row_needs_kind(task, is_sub_row) };
         task["needs_is_error"] = json!(is_err);
         task["needs_kind"] = json!(eff_nk);
-        let st_str = s(&task["status"]);
         task["human_required"] = json!(st_str == "needs" && (has_apr || eff_nk == "owner"));
         task["is_system_service"] = json!(is_system_service_task(task, &raw_st)); task["has_custom_view"] = json!(task["has_view"] == 1); task["has_pending_approval"] = json!(has_apr);
         if s(&task["status"]) == "needs" {

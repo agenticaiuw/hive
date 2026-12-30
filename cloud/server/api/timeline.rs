@@ -1160,7 +1160,7 @@ fn render_timeline(hive: &Hive, sc: &Scope, limit: usize, before_at: i64) -> Val
         }
     }
     if !unbound_working.is_empty() {
-        let mut cands: Vec<Value> = sc.derived.iter().filter(|t| { let tid = t["id"].as_i64().unwrap_or(0); tid > 0 && s(&t["mode"]) == "checklist" && matches!(s(&t["status"]).as_str(), "open" | "queued" | "idle" | "working") && s(&t["progress"]) != "Paused by owner." && !sub_by_target.contains_key(&tid) }).cloned().collect();
+        let mut cands: Vec<Value> = sc.derived.iter().filter(|t| { let tid = t["id"].as_i64().unwrap_or(0); tid > 0 && s(&t["mode"]) == "checklist" && matches!(s(&t["status"]).as_str(), "open" | "queued" | "idle" | "working") && !matches!(s(&t["progress"]).trim(), "Paused by owner." | "Parked for later") && !sub_by_target.contains_key(&tid) }).cloned().collect();
         for ch in unbound_working {
             let Some(ck_tid) = Hive::pick_best_checklist_for_subagent(&s(&ch["title"]), &s(&ch["quote"]), ch["request_id"].as_i64().unwrap_or(0), &cands) else { break };
             let (cid, nm) = (ch["id"].as_i64().unwrap_or(0), { let t = clean_sub_name(&s(&ch["title"])); if !t.is_empty() { t } else { clean_sub_name(&s(&ch["agent_name"])) } });

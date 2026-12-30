@@ -653,7 +653,7 @@ pub fn consume_approval(hive: &Hive, id: &str, task: i64, payload_hash: &str) ->
 
 pub fn is_needs_error_row(row: &Value) -> bool {
     let st = s(&row["status"]);
-    if matches!(st.as_str(), "working" | "open" | "done" | "dropped" | "waiting_on") {
+    if matches!(st.as_str(), "working" | "open" | "done" | "dropped" | "waiting_on" | "idle") {
         return false;
     }
     row["needs_is_error"].as_i64().unwrap_or(0) != 0
@@ -690,6 +690,7 @@ pub fn infer_needs_kind(raw_kind: &str, needs_is_error: bool, why: &str, need: &
 
 pub fn row_needs_kind(row: &Value, is_subagent: bool) -> &'static str {
     let st = s(&row["status"]);
+    if st == "idle" { return ""; }
     let is_err = is_needs_error_row(row);
     if st != "needs" && !is_err { return ""; }
     infer_needs_kind(&s(&row["needs_kind"]), is_err, &s(&row["why"]), &s(&row["need"]), is_subagent)

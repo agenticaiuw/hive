@@ -6,20 +6,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub(super) struct ActiveFootprint {
-    pub tid: i64,
-    pub status: String,
-    pub same_scope: bool,
-    pub writes: Vec<String>,
-    pub reads: Vec<String>,
-}
+pub(super) struct ActiveFootprint { pub tid: i64, pub status: String, pub same_scope: bool, pub writes: Vec<String>, pub reads: Vec<String> }
 
 #[derive(Default)]
-pub(super) struct FootprintMatchPlan {
-    pub auto_deps: Vec<i64>,
-    pub overlap_paths: Vec<String>,
-    pub defer_after_new: Vec<i64>,
-}
+pub(super) struct FootprintMatchPlan { pub auto_deps: Vec<i64>, pub overlap_paths: Vec<String>, pub defer_after_new: Vec<i64> }
 
 impl Hive {
     pub(crate) fn resolve_end_status(v: &Value, allow_subagents_yield: bool, require_explicit: bool) -> Result<(bool, Option<&'static str>), String> {
@@ -41,11 +31,12 @@ impl Hive {
             "working" => ("working", false),
             "waiting_for_owner" => ("waiting_for_owner", false),
             "blocked" => ("blocked", false),
+            "parked" => ("parked", false),
             "waiting_for_subagents" if allow_subagents_yield => ("waiting_for_subagents", false),
             other => return Err(if allow_subagents_yield {
-                format!("Invalid `status` '{other}': expected \"done\", \"working\", \"waiting_for_owner\", \"blocked\", or \"waiting_for_subagents\".")
+                format!("Invalid `status` '{other}': expected \"done\", \"working\", \"waiting_for_owner\", \"blocked\", \"parked\", or \"waiting_for_subagents\".")
             } else {
-                format!("Invalid `status` '{other}': expected \"done\", \"working\", \"waiting_for_owner\", or \"blocked\".")
+                format!("Invalid `status` '{other}': expected \"done\", \"working\", \"waiting_for_owner\", \"blocked\", or \"parked\".")
             }),
         };
         if let Some(d) = done_opt {
@@ -819,7 +810,7 @@ impl Hive {
 
     pub(super) fn unfinished_session_checklist_tasks(&self, agent: i64, exclude_task: i64, order_working_first: bool) -> Vec<Value> {
         let ord = if order_working_first { "case status when 'working' then 0 when 'open' then 1 when 'idle' then 2 else 3 end, id asc" } else { "id" };
-        let sql = format!("select id, title, status from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by {ord}");
+        let sql = format!("select id, title, status from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'') not in ('Paused by owner.','Parked for later') and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by {ord}");
         self.db.all(&sql, args!(agent, exclude_task)).into_iter().filter(|r| {
             let tid = r["id"].as_i64().unwrap_or(0);
             !(tid > 0 && self.has_active_or_pending_subagent_for_target(tid))
@@ -978,6 +969,7 @@ impl Hive {
         let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
         let is_sub = self.is_subagent_task(agent, tid);
         let pause_kind = if is_sub { "parent" } else if st_enum == "waiting_for_owner" { "owner" } else if st_enum == "blocked" && opts.is_empty() && fields.is_empty() { ops::infer_needs_kind("blocked", false, &why, &need, false) } else { "owner" };
+        if !is_sub && pause_kind == "owner" { Self::validate_waiting_for_owner_not_parked(&why, &need, &opts, &fields)?; }
         let prog = format!("[blocked] {}", short(need.trim(), 240));
         let repause = self.is_semantic_repause(tid, row, why.trim(), need.trim(), &out, &out_html, &out_diff, &opts, &fields);
         let changed = i64::from(!repause && (s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
@@ -1188,7 +1180,7 @@ impl Hive {
         }
         let folder_norm = crate::db::canonical_folder(&self.task_folder(task));
         let parent_proj = self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(task)).map(|r| s(&r["p"])).unwrap_or_default();
-        let (writes, reads) = (Self::parse_footprints(&a["writes"], &folder_norm), Self::parse_footprints(&a["reads"], &folder_norm));
+        let (mut writes, reads) = (Self::parse_footprints(&a["writes"], &folder_norm), Self::parse_footprints(&a["reads"], &folder_norm));
         let raw_mode = s(&a["mode"]).trim().to_ascii_lowercase();
         let sub_mode = match raw_mode.as_str() {
             "" => if writes.is_empty() && (a["readonly"] == true || a["read_only"] == true || super::model_routing::classify_routing_tier(a, true) == super::model_routing::RoutingTier::FastReadOnlyScan) { "readonly" } else { "write" },
@@ -1199,6 +1191,7 @@ impl Hive {
             }
             other => return Err(format!("Invalid spawn_subagent `mode` ({other}): expected 'write' or 'readonly'.")),
         };
+        Self::merge_inferred_shared_compute_writes(&mut writes, &reads, &title, &prompt, sub_mode == "readonly");
         let mut dep_ids = Self::parse_depends_on(&a["depends_on"]);
         let mut exclude_fp = vec![task];
         exclude_fp.extend_from_slice(target_tasks);

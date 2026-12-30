@@ -789,6 +789,41 @@ pub fn outcome_needs_semantic_deliverable_check(
     s.has_details || s.backtick_file_tokens >= 1 || s.prose_file_tokens >= 1 || s.visible_words <= 30
 }
 
+fn has_any(hay: &str, needles: &[&str]) -> bool { needles.iter().any(|n| hay.contains(n)) }
+
+/// Deterministically rejects passive/parked `Waiting on you` placeholders (<= 1 option and no real
+/// interactive multi-choice/input `fields`) that park work, wait on shared compute/another project/time window,
+/// or tell the owner to "click when ready" instead of asking for an active owner decision right now.
+pub fn check_passive_waiting_placeholder(why: &str, need: &str, options: &[serde_json::Value], fields: &[serde_json::Value]) -> Option<String> {
+    if options.len() >= 2
+        || fields.len() >= 2
+        || fields.iter().any(|f| {
+            let k = f["kind"].as_str().unwrap_or("");
+            matches!(k, "text" | "toggle") || (k == "choice" && f["options"].as_array().is_some_and(|a| a.len() >= 2))
+        })
+    {
+        return None;
+    }
+    let (why_l, need_l) = (why.trim().to_ascii_lowercase(), need.trim().to_ascii_lowercase());
+    let opt_l = options.first().map(|o| format!("{} {}", o.as_str().unwrap_or_else(|| o["label"].as_str().unwrap_or("")).trim(), o["detail"].as_str().unwrap_or("").trim()).trim().to_ascii_lowercase()).unwrap_or_default();
+    let (prompt_l, all_l) = (format!("{why_l} {need_l}"), format!("{why_l} {need_l} {opt_l}"));
+    let human_blocker = ["2fa", "mfa", "otp", "passkey", "captcha", "secret", "password", "credential", "login", "oauth", "payment", "billing", "usb", "cable", "biometric", "rollback", "deploy", "publish"].iter().any(|w| has_ascii_word_ci(&prompt_l, w))
+        || has_any(&prompt_l, &["touch id", "face id", "api key", "sign in", "sign-in", "log in"]);
+    let explicit_park = ["parked", "unpark", "placeholder", "shelved"].iter().any(|w| has_ascii_word_ci(&all_l, w))
+        || has_any(&all_l, &["parking lot", "park this", "park for later", "on hold", "hold until", "holding until", "holding this", "defer until", "deferred until", "deferred for later", "saved for later", "paused for later", "no action needed", "nothing needed right now", "no action required right now", "just a reminder", "reminder card"]);
+    let passive_wait = has_any(&all_l, &["waiting for", "waiting on", "wait for", "wait until", "pending completion", "whenever "])
+        || (has_any(&all_l, &["when ", "once ", "until ", "after "]) && has_any(&all_l, &["finish", "complete", "free", "ready", "availab", "clear", "reset", "replenish", "collected", "done"]));
+    let compute_or_window = ["colab", "gpu", "h100", "a100", "l4", "t4", "g4", "epoch", "epochs", "checkpoint", "notebook", "cluster", "tomorrow", "tonight"].iter().any(|w| has_ascii_word_ci(&all_l, w))
+        || has_any(&all_l, &["compute unit", "training", "fine-tun", "finetun", "another project", "other project", "other run", "upstream", "background job", "run finish", "job finish", "quota reset", "credits reset", "replenish", "days of", "hours of", "weeks of", "next week", "for later", "capacity"]);
+    let passive_cta = has_any(&need_l, &["click below", "click when", "click whenever", "click once", "click to resume", "click to start", "click to unpark", "resume when", "resume whenever", "resume once", "resume later", "start when", "start whenever", "start once", "kick off when", "kick off once", "let me know when", "ping me when", "tell me when", "reply when", "reply once", "confirm once ", "when ready to", "whenever you're ready", "whenever you are ready", "whenever ready"])
+        || has_any(&opt_l, &["when ready", "whenever ready", "is free", "is ready", "are ready", "ready to resume", "ready to run", "ready to start", "snapshots ready", "colab free", "gpu free", "resume later", "unpark", "start when", "resume once"])
+        || (matches!(opt_l.trim(), "resume" | "resume now" | "ready") && passive_wait);
+    if explicit_park || (!human_blocker && (passive_cta || (passive_wait && compute_or_window))) {
+        return Some("Rejected passive Waiting-on-you placeholder: `Waiting on you` is strictly for active owner decisions or genuine human-only actions right now (never a parking lot or 'click when ready' reminder). Either park this task silently with `end_tasks(status=\"parked\", ...)` (sets `idle` with zero `Waiting on you` badge and zero owner notification), or declare a shared resource dependency (`writes: [\"gpu:colab\"]`) / `depends_on` so Hive defers it in `waiting_on` and auto-wakes silently when the upstream task finishes.".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

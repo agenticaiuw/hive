@@ -817,6 +817,18 @@ fn repo_rules_json_blocks_disclosure_group_and_triangle_markers() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn passive_waiting_placeholder_blocks_parked_reminders_and_allows_real_decisions() {
+    assert!(verifiers::check_passive_waiting_placeholder("Colab GPU busy with another project", "Click below once Colab is free", &[json!({"label": "Colab is free"})], &[]).is_some());
+    assert!(verifiers::check_passive_waiting_placeholder("Parked until next week", "Resume whenever you're ready", &[json!({"label": "Resume now"})], &[]).is_some());
+    assert!(verifiers::check_passive_waiting_placeholder("Waiting for 30 days of snapshots", "Confirm once 30 days of snapshots are collected", &[json!({"label": "Snapshots ready"})], &[]).is_some());
+    assert!(verifiers::check_passive_waiting_placeholder("Colab Pro login expired — 2FA Passkey required", "Approve 2FA sign-in", &[json!({"label": "Approved 2FA"})], &[]).is_none());
+    assert!(verifiers::check_passive_waiting_placeholder("Need confirmation for staging deploy checklist", "Approve staging deploy checklist", &[json!({"label": "Approve"})], &[]).is_none());
+    assert!(verifiers::check_passive_waiting_placeholder("Waiting", "Review outline", &[json!({"label": "Looks good"})], &[]).is_none());
+    assert!(verifiers::check_passive_waiting_placeholder("Colab busy — choose path", "Wait or run on CPU?", &[json!({"label": "Wait for Colab"}), json!({"label": "Run on CPU"})], &[]).is_none());
+    assert!(verifiers::check_passive_waiting_placeholder("Parked until ready", "Enter config", &[], &[json!({"id": "k", "label": "Key", "kind": "text"})]).is_none());
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]

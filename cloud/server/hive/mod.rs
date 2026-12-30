@@ -4,6 +4,7 @@ mod browser_tabs;
 mod bug_class;
 mod gates;
 mod outcome_gate;
+mod parking;
 pub mod model_routing;
 pub mod planner;
 pub mod project_lead;
@@ -21,6 +22,8 @@ mod tests;
 mod tests_extra;
 #[cfg(test)]
 mod tests_failover;
+#[cfg(test)]
+mod tests_parking;
 pub mod tool_schema;
 pub use tool_schema as tools_schema;
 mod model_catalog;

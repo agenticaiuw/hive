@@ -849,7 +849,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if payload["manual"] != true {
                 if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
             }
-            if payload["done"] != true {
+            if payload["done"] != true && !s(&payload["status"]).trim().eq_ignore_ascii_case("parked") {
                 let task_aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
                 let has_pending_apr = ops::has_pending_approval(hive, task_aid, tid);
                 let mut deps = crate::hive::Hive::parse_depends_on(&payload["depends_on"]);
@@ -863,7 +863,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     if !fields.is_empty() { payload["fields"] = json!(fields); }
                     if !fields.is_empty() && payload["options"].as_array().is_none_or(Vec::is_empty) {
                         payload["options"] = json!([{"label":"Approve & continue","detail":"","recommended":true}]);
-                    } else {
+                    } else if !(s(&payload["status"]).trim().eq_ignore_ascii_case("blocked") && payload["options"].as_array().is_none_or(Vec::is_empty)) {
                         match crate::hive::Hive::normalize_pause_options(&payload["options"]) {
                             Ok(opts) => { payload["options"] = json!(opts); }
                             Err(e) => return Res::err(400, &e),
@@ -890,6 +890,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }), 400)
         }
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
+        ("POST", ["api", "tasks", _, "park"]) => ok_or(hive.park_task(id(2)), 409),
         ("POST", ["api", "tasks", _, "pause"]) => ok_or(hive.pause_task(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task_with_retry(id(2), b["retry"] == true), 409),
         ("POST", ["api", "tasks", _, "pin"]) => {

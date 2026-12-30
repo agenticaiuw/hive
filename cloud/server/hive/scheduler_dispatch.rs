@@ -506,7 +506,7 @@ impl Hive {
             && self.db.get("select status from agents where id=?", args!(agent)).is_some_and(|r| s(&r["status"]) == "idle")
         {
             let paused_at = self.db.get(
-                "select max(at) as ma from log where (agent_id=?1 or task_id=?2) and who='hive' and text='Paused by owner.'",
+                "select max(at) as ma from log where (agent_id=?1 or task_id=?2) and who='hive' and text in ('Paused by owner.','Parked for later.')",
                 args!(agent, task_id),
             ).and_then(|r| r["ma"].as_i64()).unwrap_or(0);
             if paused_at > 0

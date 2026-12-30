@@ -203,7 +203,7 @@ impl Hive {
         kept.reverse();
         for (who_lbl, txt) in kept { t += &format!("\n{who_lbl} follow-up: {txt}\n"); }
         if aid_for_tasks > 0 {
-            let open_items = self.db.all("select id, title, status from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id", args!(aid_for_tasks));
+            let open_items = self.db.all("select id, title, status from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'') not in ('Paused by owner.','Parked for later') and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id", args!(aid_for_tasks));
             if !open_items.is_empty() {
                 t += "\nOpen tracked tasks for this session (close each via `end_tasks` once verified):\n";
                 for it in &open_items { t += &format!("- #{} [{}] {}\n", it["id"], s(&it["status"]), s(&it["title"])); }
@@ -935,7 +935,7 @@ impl Hive {
             toks
         };
         let mut tracked = if agent > 0 {
-            self.db.all("select id, title, quote, status, mode, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and id!=? and status in ('waiting_on','open','working','queued','needs')", args!(agent, tid))
+            self.db.all("select id, title, quote, status, mode, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and id!=? and status in ('waiting_on','open','working','queued','needs','idle')", args!(agent, tid))
         } else { vec![] };
         tracked.sort_by_key(|r| match s(&r["status"]).as_str() { "waiting_on" => 0, "open" | "queued" => 1, _ => 2 });
         let cands: Vec<std::collections::HashSet<String>> = tracked.into_iter()

@@ -169,7 +169,7 @@ impl Hive {
         }
         None
     }
-    fn update_footprint_auto_deps(&self, tid: i64, repl: &HashMap<i64, i64>, dropped: &HashSet<i64>, ts: i64) {
+    pub(crate) fn update_footprint_auto_deps(&self, tid: i64, repl: &HashMap<i64, i64>, dropped: &HashSet<i64>, ts: i64) {
         let Some(fp) = self.db.get("select id, data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}"))) else { return };
         let Ok(mut v) = serde_json::from_str::<Value>(&s(&fp["data_json"])) else { return };
         let Some(arr) = v["auto_deps"].as_array_mut() else { return };
