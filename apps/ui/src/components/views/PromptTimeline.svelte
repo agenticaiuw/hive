@@ -99,9 +99,12 @@
     const merged: RichPrompt[] = prompts.length || earlierPrompts.length
       ? [...earlierPrompts.filter((ep) => !prompts.some((p) => p.id === ep.id)), ...prompts]
       : tasks.map((t) => ({ id: `t:${t.id}`, at: Number(t.at ?? t.updated ?? 0), text: (t.quote || cleanLabel(t.title)).trim(), tasks: [{ id: t.id, title: t.title, status: t.status, updated: t.updated, at: t.at, started_at: t.started_at, completed_at: t.completed_at, reviewed_at: t.reviewed_at, unread: isTaskUnread(t) }] }));
+    const seen = new Map<string, number>();
     return merged.map((p) => {
+      const n = seen.get(p.id) ?? 0; seen.set(p.id, n + 1);
       const ts = p.trace_summary;
       return {
+        key: n === 0 ? p.id : `${p.id}#${n}`,
         p, parsed: parsePrompt(p), isOpen: Boolean(openTraces[p.id]), isHandoffOpen: Boolean(openHandoffs[p.id]), trace: traces[p.id],
         hasTrace: Boolean(ts?.has_trace || (ts?.steps ?? 0) > 0 || (ts?.subagents ?? 0) > 0 || (ts?.thinking ?? 0) > 0 || (ts?.thinking_duration_ms ?? 0) > 0),
         tasks: (p.tasks ?? []).map((pt) => { const live = tasks.find((x) => x.id === pt.id) ?? pt; const done = isTaskDone(live), unread = done && isTaskUnread(live); return { live, done, unread }; }),
@@ -223,7 +226,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="timeline-list" data-prompt-timeline="1" bind:this={listEl} onmouseup={() => { selPill = inspectSelection(); }} onkeyup={() => { selPill = inspectSelection(); }}>
   {#if showLoadEarlier}<div class="tl-more-wrap"><button type="button" class="btn ghost" data-load-earlier-prompts="1" disabled={loadingEarlier} onclick={() => void loadEarlier()}>{loadingEarlier ? 'Loading earlier prompts…' : 'Load earlier prompts'}</button></div>{/if}
-  {#each rows as item (item.p.id)}
+  {#each rows as item (item.key)}
     <div class="prompt-group" data-prompt-id={item.p.id}>
       {#if item.parsed.handoff}
         <!-- svelte-ignore a11y_no_static_element_interactions -->

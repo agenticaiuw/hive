@@ -197,4 +197,34 @@ describe('PromptTimeline scroll anchoring & stability (Svelte 5)', () => {
       expect(list.some((p) => p._optimistic)).toBe(false);
     });
   });
+
+  it('switches cleanly from Home and Settings to a project whose timeline contains duplicate prompt IDs (never throws each_key_duplicate)', async () => {
+    const now = 1_777_000_000_000;
+    const dupPrompts: TimelinePrompt[] = [
+      mkPrompt('req:5311', now - 20_000, 'First distinct ask'),
+      mkPrompt('req:5311', now - 10_000, 'Second distinct ask'),
+    ];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/projects/hive/timeline')) return new Response(JSON.stringify({ prompts: dupPrompts }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    const store = createHiveStore(), rp = createRightPanelStore(localStorage);
+    rp.setOpen('hive', false);
+    store.setStateForTest({ projects: [{ slug: 'hive', name: 'Hive' }], tasks: [{ id: 1, project: 'hive', title: 'Alpha task', status: 'open', updated: now - 5000 }], subagents: [], approvals: [] });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+
+    store.openProject('hive');
+    await vi.waitFor(() => { flushSync(); expect(host.querySelectorAll('[data-prompt-id="req:5311"]').length).toBe(2); });
+    expect(host.querySelector('[data-view="project"]')).not.toBeNull();
+
+    store.openSettings('general'); flushSync();
+    expect(host.querySelector('[data-view="settings"]')).not.toBeNull();
+    store.openProject('hive'); flushSync();
+    expect(host.querySelector('[data-view="project"]')).not.toBeNull();
+    expect(host.querySelector('[data-view="settings"]')).toBeNull();
+    unmount(app);
+  });
 });

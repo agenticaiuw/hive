@@ -207,5 +207,15 @@ pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         }
     }
     ps.sort_by(|a, b| (a.at, a.num_id, &a.id).cmp(&(b.at, b.num_id, &b.id)));
+    let mut seen_ids = HashSet::new();
+    for p in &mut ps {
+        if !seen_ids.insert(p.id.clone()) {
+            let base = p.id.clone();
+            let mut next = if p.anchor_log_id > 0 { format!("{base}:log:{}", p.anchor_log_id) } else if p.anchor_task_id > 0 { format!("{base}:task:{}", p.anchor_task_id) } else { format!("{base}:2") };
+            let mut n = 2usize;
+            while !seen_ids.insert(next.clone()) { next = format!("{base}:{n}"); n += 1; }
+            p.id = next;
+        }
+    }
     ps
 }

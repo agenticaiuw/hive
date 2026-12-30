@@ -192,3 +192,27 @@ fn handoff_tasks_multi_prompt_requests_and_clarifications_link_accurately() {
     assert_eq!((p_clar["followup_task_id"].as_i64(), s(&p_clar["followup_task_title"]).as_str(), tids_of(p_clar).is_empty()), (Some(t_owner1), "Fix sidebar spacing", true));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn duplicate_request_ids_with_distinct_prompts_emit_unique_timeline_ids() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-uniq-id-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (ts, tok) = (crate::db::now(), "t".repeat(48));
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','DemoLead','working',?,?)", args!(ts, ts));
+    let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','First distinct clause here; Second distinct clause here',?,'direct','uniq-proj')", args!(ts - 20_000, json!({"project":"uniq-proj"}).to_string()));
+    let root_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'uniq-proj','Root','First distinct clause here','[\"mac\"]','normal','working',?,'direct',?,?)", args!(req_id, aid, ts - 20_000, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root_t, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('uniq-proj','Uniq','active',?,?,?)", args!(aid, root_t, ts));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'owner','First distinct owner prompt about routing')", args!(ts - 10_000, aid, root_t, req_id));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'owner','Second distinct owner prompt about layout')", args!(ts - 9_000, aid, root_t, req_id));
+    let res = handle_project_timeline(&hive, "uniq-proj", &Req { method: "GET".into(), path: "/api/projects/uniq-proj/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res.status, 200);
+    let ids: Vec<String> = serde_json::from_slice::<Value>(&res.body).unwrap()["prompts"].as_array().unwrap().iter().map(|p| s(&p["id"])).collect();
+    let uniq: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(ids.len(), uniq.len(), "timeline prompt ids must be strictly unique: {ids:?}");
+    assert!(ids.len() >= 2, "distinct owner prompts must both remain visible: {ids:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
