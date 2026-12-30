@@ -11,7 +11,7 @@
   let ruleQuery = $state(''), scopeFilter = $state('all');
   let editingId = $state<number | null>(null), editText = $state(''), editScope = $state(''), saving = $state(false), editErr = $state(''), autoFocusedKey = $state('');
   let vault = $state<VaultEntry[]>([]), vaultLoaded = $state(false), vaultQuery = $state(''), addingLogin = $state(false), site = $state(''), username = $state(''), password = $state('');
-  let expandedVault = $state(''), copiedUser = $state(''), autoVaultKey = $state('');
+  let expandedVault = $state(''), copiedUser = $state(''), autoVaultKey = $state(''), vaultOpen = $state(false);
   let designOpen = $state(false), autoDesignKey = $state('');
   const normDomain = (r: string): string => String(r || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '').replace(/\/+$/, '');
   const vKey = (v: VaultEntry, i: number): string => `${v.id ?? ''}:${v.site}:${v.username ?? ''}:${i}`;
@@ -54,7 +54,7 @@
   $effect(() => { if (!focusedRuleId || autoFocusedKey === focus) return; const hit = rules.find((r) => r.id === focusedRuleId); if (hit) { autoFocusedKey = focus; scopeFilter = 'all'; ruleQuery = ''; startEdit(hit); scrollSettingsFocus('data-active-rule', String(hit.id)); } });
   $effect(() => {
     if (!focusedVaultDomain || !vaultLoaded || autoVaultKey === focus) return;
-    autoVaultKey = focus;
+    autoVaultKey = focus; vaultOpen = true;
     const hitIdx = vault.findIndex((v) => matchesVault(v, focusedVaultDomain));
     if (hitIdx >= 0) { vaultQuery = ''; addingLogin = false; expandedVault = vKey(vault[hitIdx]!, hitIdx); scrollSettingsFocus('data-vault-row', vault[hitIdx]!.site); }
     else { editingId = null; site = focusedVaultDomain; username = ''; password = ''; addingLogin = true; scrollSettingsFocus('data-vault-form', '1'); }
@@ -75,16 +75,18 @@
   const removeLogin = async (v: VaultEntry): Promise<void> => { await deleteVaultEntry(v); vault = vault.filter((x) => !(x.site === v.site && (x.username || '') === (v.username || '') && x.id === v.id)); };
   const prefillUpdate = (v: VaultEntry): void => { editingId = null; site = v.site || normDomain(v.url || ''); username = v.username || ''; password = ''; addingLogin = true; scrollSettingsFocus('data-vault-form', '1'); };
   const copyUser = (u: string): void => { if (!u) return; void hiveNative.clipboard.writeText(u); copiedUser = u; setTimeout(() => { if (copiedUser === u) copiedUser = ''; }, 1400); };
+  const showVault = $derived(vaultOpen || addingLogin || vault.length > 0 || Boolean(focusedVaultDomain));
+  const isGlobal = (sc?: string): boolean => formatScopeLabel(sc).key === 'global';
 </script>
 {#if showProposalsFirst || visibleProposals.length > 0 || clusters.length > 0}
   <section class="rv-sec" data-proposals-section="1"><h2 class="sec-h">Proposed Rules &amp; Triage</h2><div class="flat-list">
-    {#each visibleProposals as p (p.id)}<div class="flat-row stack" data-proposed-rule={p.id}><div class="bar-row"><span>{p.text}</span><span class="pill">{formatScopeLabel(p.scope).label}</span></div>{#if proposalNote(p)}<div class="muted">{proposalNote(p)}</div>{/if}<div class="seg"><button type="button" class="btn" onclick={() => void confirmProp(p.id)}>Confirm rule</button><button type="button" class="btn" onclick={() => void dryRun(p.id)}>Dry run</button><button type="button" class="btn ghost" onclick={() => void dismissProp(p.id)}>Dismiss</button></div></div>{/each}
-    {#each clusters as c (c.id)}<div class="flat-row stack" data-triage-cluster={c.id}><div class="bar-row"><span class="row-title">{c.title}</span><span class="pill">{c.reason}</span></div><div class="seg"><button type="button" class="btn" onclick={() => void resolveCl(c, c.recommended_action === 'narrow_scope' ? 'narrow' : 'merge')}>{c.recommended_action === 'narrow_scope' ? 'Narrow scope' : 'Merge duplicates'}</button><button type="button" class="btn" onclick={() => void resolveCl(c, 'keep')}>Keep all</button><button type="button" class="btn ghost" onclick={() => void resolveCl(c, 'archive')}>Archive</button></div></div>{/each}
+    {#each visibleProposals as p (p.id)}<div class="flat-row rv-row" data-proposed-rule={p.id}><div class="rv-text"><span>{p.text}</span>{#if !isGlobal(p.scope)}<span class="rv-scope">{formatScopeLabel(p.scope).label}</span>{/if}{#if proposalNote(p)}<span class="muted">{proposalNote(p)}</span>{/if}</div><span class="row-end"><button type="button" class="btn ghost" onclick={() => void confirmProp(p.id)}>Confirm rule</button><button type="button" class="btn ghost" onclick={() => void dryRun(p.id)}>Dry run</button><button type="button" class="btn ghost" onclick={() => void dismissProp(p.id)}>Dismiss</button></span></div>{/each}
+    {#each clusters as c (c.id)}<div class="flat-row rv-row" data-triage-cluster={c.id}><div class="rv-text"><span class="row-title">{c.title}</span><span class="rv-scope">{c.reason}</span></div><span class="row-end"><button type="button" class="btn ghost" onclick={() => void resolveCl(c, c.recommended_action === 'narrow_scope' ? 'narrow' : 'merge')}>{c.recommended_action === 'narrow_scope' ? 'Narrow scope' : 'Merge duplicates'}</button><button type="button" class="btn ghost" onclick={() => void resolveCl(c, 'keep')}>Keep all</button><button type="button" class="btn ghost" onclick={() => void resolveCl(c, 'archive')}>Archive</button></span></div>{/each}
   </div></section>
 {/if}
 <section class="rv-sec" data-rules-section="1">
   <h2 class="sec-h">Active Rules</h2>
-  <div class="rv-ctl"><input type="search" class="in-field" data-rules-search="1" placeholder="Search rules..." aria-label="Search rules" bind:value={ruleQuery} /><div class="seg" role="group" aria-label="Filter rules by scope">{#each scopeChips as chip (chip.key)}<button type="button" class={['btn', scopeFilter === chip.key && 'active-ctl']} data-rules-scope-chip={chip.key} aria-pressed={scopeFilter === chip.key} onclick={() => { scopeFilter = chip.key; }}>{chip.label}</button>{/each}</div></div>
+  <div class="rv-ctl"><input type="search" class="in-field rv-search" data-rules-search="1" placeholder="Search rules..." aria-label="Search rules" bind:value={ruleQuery} /><div class="rv-chips" role="group" aria-label="Filter rules by scope">{#each scopeChips as chip (chip.key)}<button type="button" class={['rv-chip', scopeFilter === chip.key && 'is-on']} data-rules-scope-chip={chip.key} aria-pressed={scopeFilter === chip.key} onclick={() => { scopeFilter = chip.key; }}>{chip.label}</button>{/each}</div></div>
   <div class="flat-list">
   {#each filteredRules as r (r.id)}
     {#if editingId === r.id}
@@ -93,38 +95,42 @@
         <div class="field-col"><label class="field-lbl" for={`rule-text-${r.id}`}>Rule</label><textarea id={`rule-text-${r.id}`} rows={3} class="in-field" data-rule-edit-text={r.id} bind:value={editText} placeholder="Rule wording"></textarea></div>
         <div class="field-col"><label class="field-lbl" for={`rule-scope-${r.id}`}>Applies to</label><input id={`rule-scope-${r.id}`} type="text" class="in-field" data-rule-edit-scope={r.id} bind:value={editScope} placeholder="Blank for Global" /></div>
         {#if editErr}<div class="err-msg">{editErr}</div>{/if}
-        <div class="seg"><button type="button" class="btn primary" data-rule-save={r.id} disabled={saving || !editText.trim()} onclick={() => void saveEdit(r.id)}>{saving ? 'Saving...' : 'Save'}</button><button type="button" class="btn" data-rule-cancel={r.id} disabled={saving} onclick={cancelEdit}>Cancel</button></div>
+        <div class="seg"><button type="button" class="btn primary" data-rule-save={r.id} disabled={saving || !editText.trim()} onclick={() => void saveEdit(r.id)}>{saving ? 'Saving...' : 'Save'}</button><button type="button" class="btn ghost" data-rule-cancel={r.id} disabled={saving} onclick={cancelEdit}>Cancel</button></div>
       </div>
     {:else}
-      <div class={['flat-row', focusedRuleId === r.id && 'is-hit']} data-active-rule={r.id}><span class="trunc">{r.text}</span><span class="row-end">{#if devMode}<span class="faint tabular">R{r.id}</span>{/if}<span class="pill">{formatScopeLabel(r.scope).label}</span><button type="button" class="btn" data-rule-edit={r.id} onclick={() => startEdit(r)}>Edit</button><button type="button" class="btn ghost" onclick={() => void removeRule(r.id)}>Remove rule</button></span></div>
+      <div class={['flat-row', 'rv-row', focusedRuleId === r.id && 'is-hit']} data-active-rule={r.id}><span class="rv-text">{r.text}</span><span class="row-end">{#if devMode}<span class="faint tabular">R{r.id}</span>{/if}{#if !isGlobal(r.scope)}<span class="rv-scope">{formatScopeLabel(r.scope).label}</span>{/if}<button type="button" class="btn ghost" data-rule-edit={r.id} onclick={() => startEdit(r)}>Edit</button><button type="button" class="btn ghost" onclick={() => void removeRule(r.id)}>Remove rule</button></span></div>
     {/if}
   {:else}<div class="muted pad">{rules.length > 0 ? 'No rules match this filter.' : 'No active rules saved.'}</div>{/each}
-  </div>
-</section>
-<section class="rv-sec" data-vault-section="1">
-  <div class="bar-row"><h2 class="sec-h">Saved Logins</h2><button type="button" class="btn" data-vault-add-toggle="1" onclick={() => { addingLogin = !addingLogin; if (addingLogin) editingId = null; }}>{addingLogin ? 'Cancel' : 'Add login'}</button></div>
-  <div class="flat-list">
-    {#if addingLogin}<div class="flat-row stack" data-vault-form="1"><div class="v-grid"><div class="field-col"><label class="field-lbl" for="vault-site-in">Website</label><input id="vault-site-in" type="text" class="in-field" placeholder="example.com" data-vault-site="1" bind:value={site} /></div><div class="field-col"><label class="field-lbl" for="vault-user-in">Username or email</label><input id="vault-user-in" type="text" class="in-field" placeholder="name@example.com" data-vault-user="1" bind:value={username} /></div></div><div class="v-grid"><div class="field-col"><label class="field-lbl" for="vault-pass-in">Password</label><input id="vault-pass-in" type="password" class="in-field" placeholder="Password" data-vault-pass="1" bind:value={password} /></div><div class="v-save-col"><button type="button" class="btn primary" data-vault-save="1" disabled={!site.trim() || !password} onclick={() => void saveLogin()}>Save login</button></div></div></div>{/if}
-    {#if vault.length > 0}<div class="flat-row"><input type="search" class="in-field" placeholder="Filter saved logins..." aria-label="Filter saved logins" bind:value={vaultQuery} /></div>{/if}
-    {#each vaultRows as { v, k, hit, open } (k)}
-      <div class={['flat-row', 'stack', hit && 'is-hit']} data-vault-row={v.site}>
-        <div class="bar-row"><button type="button" class="v-tog" aria-expanded={open} data-vault-toggle={v.site} onclick={() => { expandedVault = open ? '' : k; }}><ChevronIcon size={12} rotated={open} /><span class="row-title">{v.site || v.label}</span></button><span class="row-end"><span class="muted">{v.username || v.last4 || ''}</span><button type="button" class="btn ghost" data-vault-delete={v.site} onclick={() => void removeLogin(v)}>Remove login</button></span></div>
-        {#if open}<div class="seg v-acts" data-vault-actions={v.site}>{#if v.url && v.url !== v.site}<span class="muted trunc">{v.url}</span>{/if}{#if v.username}<button type="button" class="btn" data-vault-copy-user={v.site} onclick={() => copyUser(v.username!)}>{copiedUser === v.username ? 'Copied username' : 'Copy username'}</button>{/if}<button type="button" class="btn" data-vault-update={v.site} onclick={() => prefillUpdate(v)}>Update password</button></div>{/if}
-      </div>
-    {:else}<div class="muted pad">No saved logins yet.</div>{/each}
   </div>
 </section>
 <section class="rv-sec rv-design-sec" data-rules-design-section="1">
   <button type="button" class="design-tog" aria-expanded={designOpen} data-rules-design-toggle="1" onclick={() => { designOpen = !designOpen; }}><ChevronIcon size={12} rotated={designOpen} /><span class="sec-h">Design preferences</span></button>
   {#if designOpen}<div class="design-body"><DesignTab {devMode} /></div>{/if}
 </section>
+<section class="rv-sec rv-design-sec" data-vault-section="1">
+  <div class="bar-row"><button type="button" class="design-tog" aria-expanded={showVault} onclick={() => { vaultOpen = !showVault; }}><ChevronIcon size={12} rotated={showVault} /><h2 class="sec-h">Saved Logins</h2></button><button type="button" class="btn ghost" data-vault-add-toggle="1" onclick={() => { addingLogin = !addingLogin; if (addingLogin) { editingId = null; vaultOpen = true; } }}>{addingLogin ? 'Cancel' : 'Add login'}</button></div>
+  {#if showVault}
+    <div class="flat-list">
+      {#if addingLogin}<div class="flat-row stack" data-vault-form="1"><div class="v-grid"><div class="field-col"><label class="field-lbl" for="vault-site-in">Website</label><input id="vault-site-in" type="text" class="in-field" placeholder="example.com" data-vault-site="1" bind:value={site} /></div><div class="field-col"><label class="field-lbl" for="vault-user-in">Username or email</label><input id="vault-user-in" type="text" class="in-field" placeholder="name@example.com" data-vault-user="1" bind:value={username} /></div></div><div class="v-grid"><div class="field-col"><label class="field-lbl" for="vault-pass-in">Password</label><input id="vault-pass-in" type="password" class="in-field" placeholder="Password" data-vault-pass="1" bind:value={password} /></div><div class="v-save-col"><button type="button" class="btn primary" data-vault-save="1" disabled={!site.trim() || !password} onclick={() => void saveLogin()}>Save login</button></div></div></div>{/if}
+      {#if vault.length > 0}<div class="flat-row"><input type="search" class="in-field" placeholder="Filter saved logins..." aria-label="Filter saved logins" bind:value={vaultQuery} /></div>{/if}
+      {#each vaultRows as { v, k, hit, open } (k)}
+        <div class={['flat-row', 'stack', hit && 'is-hit']} data-vault-row={v.site}>
+          <div class="bar-row"><button type="button" class="v-tog" aria-expanded={open} data-vault-toggle={v.site} onclick={() => { expandedVault = open ? '' : k; }}><ChevronIcon size={12} rotated={open} /><span class="row-title">{v.site || v.label}</span></button><span class="row-end"><span class="muted">{v.username || v.last4 || ''}</span><button type="button" class="btn ghost" data-vault-delete={v.site} onclick={() => void removeLogin(v)}>Remove login</button></span></div>
+          {#if open}<div class="seg v-acts" data-vault-actions={v.site}>{#if v.url && v.url !== v.site}<span class="muted trunc">{v.url}</span>{/if}{#if v.username}<button type="button" class="btn ghost" data-vault-copy-user={v.site} onclick={() => copyUser(v.username!)}>{copiedUser === v.username ? 'Copied username' : 'Copy username'}</button>{/if}<button type="button" class="btn ghost" data-vault-update={v.site} onclick={() => prefillUpdate(v)}>Update password</button></div>{/if}
+        </div>
+      {:else}<div class="muted pad">No saved logins yet.</div>{/each}
+    </div>
+  {/if}
+</section>
 <style>
-  .rv-sec{display:flex;flex-direction:column;gap:8px} .rv-ctl{display:flex;flex-direction:column;gap:8px}
+  .rv-sec{display:flex;flex-direction:column;gap:8px} .rv-ctl{display:flex;align-items:center;gap:10px;flex-wrap:wrap} .rv-search{flex:1;min-width:180px}
+  .rv-chips{display:flex;align-items:center;gap:4px;flex-wrap:wrap} .rv-chip{padding:4px 8px;border-radius:var(--r-control);font-size:var(--t-meta);color:var(--muted);cursor:pointer} .rv-chip:hover{color:var(--text)} .rv-chip.is-on{background:var(--surface-2);color:var(--text)}
+  .rv-row{align-items:flex-start;gap:12px} .rv-text{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0;line-height:1.45;overflow-wrap:break-word} .rv-scope{font-size:var(--t-meta);color:var(--muted)}
   .stack{flex-direction:column;align-items:stretch;gap:8px} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
   .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .field-col{display:flex;flex-direction:column;gap:4px} .field-lbl{font-size:var(--t-meta);color:var(--muted)}
   .v-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px} .v-save-col{display:flex;align-items:flex-end}
-  .active-ctl{background:var(--accent-bg);border-color:var(--accent);color:var(--link)} .err-msg{font-size:var(--t-meta);color:var(--alert)} .pad{padding:8px 4px}
+  .err-msg{font-size:var(--t-meta);color:var(--alert)} .pad{padding:8px 4px}
   .v-tog{display:inline-flex;align-items:center;gap:6px;min-width:0;text-align:left} .v-acts{padding-left:18px}
-  .rv-design-sec{padding-top:10px;border-top:1px solid var(--line)} .design-tog{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;padding:2px 0;text-align:left;cursor:pointer} .design-tog .sec-h{color:var(--muted)} .design-tog:hover .sec-h{color:var(--text)} .design-body{padding-top:6px}
-  .is-hit{background:var(--accent-bg);border-radius:var(--r-control);padding-left:8px;padding-right:8px;outline:1px solid var(--accent)}
+  .rv-design-sec{padding-top:12px} .design-tog{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;padding:2px 0;text-align:left;cursor:pointer} .design-tog .sec-h{color:var(--muted)} .design-tog:hover .sec-h{color:var(--text)} .design-body{padding-top:6px}
+  .is-hit{background:var(--accent-bg);border-radius:var(--r-control);padding-left:8px;padding-right:8px}
 </style>

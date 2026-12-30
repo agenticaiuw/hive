@@ -2,7 +2,14 @@
   import { deleteRule, updateRule } from '../../lib/api/client.js';
   import { DEFAULT_DESIGN_PACK, fetchDesignPack, formatScopeLabel, saveDesignPack, type DesignPackData, type DesignProjectOverride } from '../../lib/api/settings-api.js';
   import type { ActiveRuleItem } from '../../lib/types/hive.js';
-  type SecKey = 'palette' | 'typography' | 'borders_and_layout' | 'controls_and_interaction' | 'ornamentation_and_copy';
+  type SecKey = 'palette' | 'typography' | 'borders_and_layout' | 'controls_and_interaction' | 'ornamentation_and_copy' | 'density';
+  const DENSITY_STEPS: readonly StepperDef[] = [
+    { key: 'max_card_words', label: 'Max card words', min: 30, max: 200, fallback: 90 },
+    { key: 'max_section_words', label: 'Max section words', min: 50, max: 300, fallback: 140 },
+    { key: 'max_card_elements', label: 'Max elements per card', min: 6, max: 40, fallback: 18 },
+    { key: 'max_viewport_controls', label: 'Max viewport controls', min: 15, max: 80, fallback: 45 },
+    { key: 'max_row_lines', label: 'Max lines per row', min: 1, max: 6, fallback: 3 },
+  ];
   type SwitchDef = { id: string; label: string; keys: readonly string[] };
   type StepperDef = { key: string; label: string; min: number; max: number; fallback: number };
   type SecSpec = { sec: SecKey; title: string; fontInput?: boolean; stepper?: StepperDef; switches: readonly SwitchDef[] };
@@ -40,6 +47,7 @@
     borders_and_layout: { ...DEFAULT_DESIGN_PACK.borders_and_layout, ...(raw?.borders_and_layout ?? {}) },
     controls_and_interaction: { ...DEFAULT_DESIGN_PACK.controls_and_interaction, ...(raw?.controls_and_interaction ?? {}) },
     ornamentation_and_copy: { ...DEFAULT_DESIGN_PACK.ornamentation_and_copy, ...(raw?.ornamentation_and_copy ?? {}) },
+    density: { ...(raw?.density ?? {}) },
     project_overrides: raw?.project_overrides && typeof raw.project_overrides === 'object' ? { ...raw.project_overrides } : {},
   });
   let { devMode = false }: { devMode?: boolean } = $props();
@@ -60,8 +68,6 @@
   const toggleSw = (sec: SecKey, keys: readonly string[]): void => { const n = !swOn(sec, keys), ch: Record<string, boolean> = {}; for (const k of keys) ch[k] = n; updateSec(sec, ch); };
   const numVal = (sec: SecKey, st: StepperDef): number => Number(secObj(sec)[st.key] ?? st.fallback);
   const stepNum = (sec: SecKey, st: StepperDef, d: number): void => { const cur = numVal(sec, st), n = Math.max(st.min, Math.min(st.max, cur + d)); if (n !== cur) updateSec(sec, { [st.key]: n }); };
-  const yellowOn = $derived.by(() => { const y = pack.palette?.ban_yellow_accents; return typeof y === 'boolean' ? y : Boolean(y?.enabled); });
-  const toggleYellow = (): void => { const cur = pack.palette?.ban_yellow_accents, n = !yellowOn; updateSec('palette', { ban_yellow_accents: cur && typeof cur === 'object' ? { ...cur, enabled: n } : { enabled: n, h_min: 36, h_max: 68, s_min: 0.35, l_min: 0.25, l_max: 0.82 } }); };
   const validHex = (s: string): boolean => /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(s.trim());
   const swatchHex = $derived(validHex(accentDraft) ? accentDraft.trim() : String(pack.palette?.primary_accent || '#5B9BF8'));
   const saveAccent = (): void => { const v = accentDraft.trim(); if (!validHex(v) || v === pack.palette?.primary_accent) { accentDraft = String(pack.palette?.primary_accent || '#5B9BF8'); return; } updateSec('palette', { primary_accent: v }); };
@@ -75,15 +81,14 @@
 <div class="dp-wrap" data-settings-section="design">
   <section class="dp-sec">
     <div class="bar-row"><h2 class="sec-h">Design Verification</h2>{#if statusMsg}<span class={statusErr ? 'err-msg' : 'muted'} data-design-status="1">{statusMsg}</span>{/if}</div>
-    <div class="flat-list"><div class="flat-row"><span>Anti-slop UI verification</span><button type="button" role="switch" aria-checked={antiSlop} class={['btn', antiSlop && 'active-ctl']} data-design-toggle="anti_slop_enabled" onclick={() => { antiSlop = !antiSlop; void persist({ anti_slop_enabled: antiSlop }); }}>{antiSlop ? 'On' : 'Off'}</button></div></div>
+    <div class="flat-list"><div class="flat-row"><span>Anti-slop UI verification</span><button type="button" role="switch" aria-checked={antiSlop} aria-label="Anti-slop UI verification" class={['dp-sw', antiSlop && 'on']} data-design-toggle="anti_slop_enabled" onclick={() => { antiSlop = !antiSlop; void persist({ anti_slop_enabled: antiSlop }); }}><span class="dp-knob"></span></button></div></div>
   </section>
   <section class="dp-sec">
-    <h2 class="sec-h">Palette</h2>
+    <h2 class="sec-h">Theme Defaults</h2>
     <div class="flat-list">
-      <div class="flat-row"><span>Dark mode default</span><button type="button" role="switch" aria-checked={Boolean(pack.palette?.dark_mode_default)} class={['btn', pack.palette?.dark_mode_default && 'active-ctl']} data-design-toggle="dark_mode_default" onclick={() => updateSec('palette', { dark_mode_default: !pack.palette?.dark_mode_default })}>{pack.palette?.dark_mode_default ? 'On' : 'Off'}</button></div>
-      <div class="flat-row"><span>Enforce dark canvas</span><button type="button" role="switch" aria-checked={Boolean(pack.palette?.enforce_dark_canvas)} class={['btn', pack.palette?.enforce_dark_canvas && 'active-ctl']} data-design-toggle="enforce_dark_canvas" onclick={() => updateSec('palette', { enforce_dark_canvas: !pack.palette?.enforce_dark_canvas })}>{pack.palette?.enforce_dark_canvas ? 'On' : 'Off'}</button></div>
+      <div class="flat-row"><span>Dark mode default</span><button type="button" role="switch" aria-checked={Boolean(pack.palette?.dark_mode_default)} aria-label="Dark mode default" class={['dp-sw', pack.palette?.dark_mode_default && 'on']} data-design-toggle="dark_mode_default" onclick={() => updateSec('palette', { dark_mode_default: !pack.palette?.dark_mode_default })}><span class="dp-knob"></span></button></div>
+      <div class="flat-row"><span>Enforce dark canvas</span><button type="button" role="switch" aria-checked={Boolean(pack.palette?.enforce_dark_canvas)} aria-label="Enforce dark canvas" class={['dp-sw', pack.palette?.enforce_dark_canvas && 'on']} data-design-toggle="enforce_dark_canvas" onclick={() => updateSec('palette', { enforce_dark_canvas: !pack.palette?.enforce_dark_canvas })}><span class="dp-knob"></span></button></div>
       <div class="flat-row"><label class="row-lbl" for="design-primary-accent">Primary accent color</label><div class="seg"><span class="swatch" style={`background:${swatchHex}`} aria-hidden="true"></span><input id="design-primary-accent" type="text" class="in-field hex-in tabular" data-design-accent="1" bind:value={accentDraft} onchange={saveAccent} onblur={saveAccent} placeholder="#5B9BF8" /></div></div>
-      <div class="flat-row"><span>Avoid yellow accents</span><button type="button" role="switch" aria-checked={yellowOn} class={['btn', yellowOn && 'active-ctl']} data-design-toggle="ban_yellow_accents" onclick={toggleYellow}>{yellowOn ? 'On' : 'Off'}</button></div>
     </div>
   </section>
   {#each SECTIONS as s (s.sec)}
@@ -91,14 +96,17 @@
       <h2 class="sec-h">{s.title}</h2>
       <div class="flat-list">
         {#if s.fontInput}<div class="flat-row"><label class="row-lbl" for="design-primary-font">Primary font</label><input id="design-primary-font" type="text" class="in-field font-in" data-design-font="1" bind:value={fontDraft} onchange={saveFont} onblur={saveFont} placeholder="Inter" /></div>{/if}
-        {#if s.stepper}<div class="flat-row"><span>{s.stepper.label}</span><div class="seg" data-design-stepper={s.stepper.key}><button type="button" class="btn step-btn" aria-label={`Decrease ${s.stepper.label.toLowerCase()}`} disabled={numVal(s.sec, s.stepper) <= s.stepper.min} onclick={() => stepNum(s.sec, s.stepper!, -1)}>-</button><span class="step-val tabular">{numVal(s.sec, s.stepper)}</span><button type="button" class="btn step-btn" aria-label={`Increase ${s.stepper.label.toLowerCase()}`} disabled={numVal(s.sec, s.stepper) >= s.stepper.max} onclick={() => stepNum(s.sec, s.stepper!, 1)}>+</button></div></div>{/if}
-        {#each s.switches as sw (sw.id)}<div class="flat-row"><span>{sw.label}</span><button type="button" role="switch" aria-checked={swOn(s.sec, sw.keys)} class={['btn', swOn(s.sec, sw.keys) && 'active-ctl']} data-design-toggle={sw.id} onclick={() => toggleSw(s.sec, sw.keys)}>{swOn(s.sec, sw.keys) ? 'On' : 'Off'}</button></div>{/each}
+        {#if s.stepper}<div class="flat-row"><span>{s.stepper.label}</span><div class="seg" data-design-stepper={s.stepper.key}><button type="button" class="btn ghost step-btn" aria-label={`Decrease ${s.stepper.label.toLowerCase()}`} disabled={numVal(s.sec, s.stepper) <= s.stepper.min} onclick={() => stepNum(s.sec, s.stepper!, -1)}>-</button><span class="step-val tabular">{numVal(s.sec, s.stepper)}</span><button type="button" class="btn ghost step-btn" aria-label={`Increase ${s.stepper.label.toLowerCase()}`} disabled={numVal(s.sec, s.stepper) >= s.stepper.max} onclick={() => stepNum(s.sec, s.stepper!, 1)}>+</button></div></div>{/if}
+        {#each s.switches as sw (sw.id)}<div class="flat-row"><span>{sw.label}</span><button type="button" role="switch" aria-checked={swOn(s.sec, sw.keys)} aria-label={sw.label} class={['dp-sw', swOn(s.sec, sw.keys) && 'on']} data-design-toggle={sw.id} onclick={() => toggleSw(s.sec, sw.keys)}><span class="dp-knob"></span></button></div>{/each}
       </div>
     </section>
   {/each}
+  <section class="dp-sec" data-design-density="1"><h2 class="sec-h">Density Budgets</h2><div class="flat-list">
+    {#each DENSITY_STEPS as st (st.key)}<div class="flat-row"><span>{st.label}</span><div class="seg" data-design-stepper={st.key}><button type="button" class="btn ghost step-btn" aria-label={`Decrease ${st.label.toLowerCase()}`} disabled={numVal('density', st) <= st.min} onclick={() => stepNum('density', st, -1)}>-</button><span class="step-val tabular">{numVal('density', st)}</span><button type="button" class="btn ghost step-btn" aria-label={`Increase ${st.label.toLowerCase()}`} disabled={numVal('density', st) >= st.max} onclick={() => stepNum('density', st, 1)}>+</button></div></div>{/each}
+  </div></section>
   {#if projectEntries.length > 0}
     <section class="dp-sec" data-design-overrides="1"><h2 class="sec-h">Project Overrides</h2><div class="flat-list">
-      {#each projectEntries as [slug, cfg] (slug)}<div class="flat-row" data-design-override={slug}><span class="row-title trunc">{slug}</span><span class="row-end">{#if cfg.primary_font}<span class="pill">{cfg.primary_font}</span>{/if}{#if cfg.primary_accent}<span class="pill tabular">{cfg.primary_accent}</span>{/if}{#if cfg.adaptive_theme && !cfg.dark_mode_only}<span class="pill">Adaptive theme</span>{/if}<button type="button" role="switch" aria-checked={Boolean(cfg.dark_mode_only)} class={['btn', cfg.dark_mode_only && 'active-ctl']} data-design-override-dark={slug} onclick={() => toggleProjDark(slug, cfg)}>{cfg.dark_mode_only ? 'Dark only' : 'Theme flexible'}</button></span></div>{/each}
+      {#each projectEntries as [slug, cfg] (slug)}<div class="flat-row" data-design-override={slug}><span class="row-title trunc">{slug}</span><span class="row-end">{#if cfg.primary_font}<span class="muted">{cfg.primary_font}</span>{/if}{#if cfg.primary_accent}<span class="muted tabular">{cfg.primary_accent}</span>{/if}{#if cfg.adaptive_theme && !cfg.dark_mode_only}<span class="muted">Adaptive</span>{/if}<button type="button" role="switch" aria-checked={Boolean(cfg.dark_mode_only)} aria-label={`${slug} dark mode only`} class={['dp-sw', cfg.dark_mode_only && 'on']} data-design-override-dark={slug} onclick={() => toggleProjDark(slug, cfg)}><span class="dp-knob"></span></button></span></div>{/each}
     </div></section>
   {/if}
   <section class="dp-sec" data-design-rules="1"><h2 class="sec-h">Saved UI Design Rules</h2><div class="flat-list">
@@ -109,16 +117,17 @@
           <div class="field-col"><label class="field-lbl" for={`dr-text-${r.id}`}>Rule</label><textarea id={`dr-text-${r.id}`} rows={3} class="in-field" bind:value={editText} placeholder="Design rule wording"></textarea></div>
           <div class="field-col"><label class="field-lbl" for={`dr-scope-${r.id}`}>Applies to</label><input id={`dr-scope-${r.id}`} type="text" class="in-field" bind:value={editScope} placeholder="Blank for Global" /></div>
           {#if ruleErr}<div class="err-msg">{ruleErr}</div>{/if}
-          <div class="seg"><button type="button" class="btn primary" disabled={ruleSaving || !editText.trim()} onclick={() => void saveRule(r.id)}>{ruleSaving ? 'Saving...' : 'Save'}</button><button type="button" class="btn" disabled={ruleSaving} onclick={() => { editRuleId = null; ruleErr = ''; }}>Cancel</button></div>
+          <div class="seg"><button type="button" class="btn primary" disabled={ruleSaving || !editText.trim()} onclick={() => void saveRule(r.id)}>{ruleSaving ? 'Saving...' : 'Save'}</button><button type="button" class="btn ghost" disabled={ruleSaving} onclick={() => { editRuleId = null; ruleErr = ''; }}>Cancel</button></div>
         </div>
-      {:else}<div class="flat-row" data-design-rule={r.id}><span class="trunc">{r.text}</span><span class="row-end">{#if devMode}<span class="faint tabular">R{r.id}</span>{/if}<span class="pill">{formatScopeLabel(r.scope).label}</span><button type="button" class="btn" onclick={() => startEditRule(r)}>Edit</button><button type="button" class="btn ghost" onclick={() => void removeRule(r.id)}>Remove</button></span></div>{/if}
+      {:else}<div class="flat-row rv-row" data-design-rule={r.id}><span class="dp-txt">{r.text}</span><span class="row-end">{#if devMode}<span class="faint tabular">R{r.id}</span>{/if}{#if formatScopeLabel(r.scope).key !== 'global'}<span class="muted">{formatScopeLabel(r.scope).label}</span>{/if}<button type="button" class="btn ghost" onclick={() => startEditRule(r)}>Edit</button><button type="button" class="btn ghost" onclick={() => void removeRule(r.id)}>Remove</button></span></div>{/if}
     {:else}<div class="muted pad">No saved UI design rules yet.</div>{/each}
   </div></section>
 </div>
 <style>
   .dp-wrap{display:flex;flex-direction:column;gap:22px} .dp-sec{display:flex;flex-direction:column;gap:8px} .dp-sec .sec-h{font-size:var(--t-meta);font-weight:600;color:var(--muted)} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
-  .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .stack{flex-direction:column;align-items:stretch;gap:8px} .field-col{display:flex;flex-direction:column;gap:4px}
+  .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .stack{flex-direction:column;align-items:stretch;gap:8px} .field-col{display:flex;flex-direction:column;gap:4px} .rv-row{align-items:flex-start;gap:12px} .dp-txt{flex:1;min-width:0;line-height:1.45;overflow-wrap:break-word}
   .field-lbl{font-size:var(--t-meta);color:var(--muted)} .row-lbl{font-size:var(--t-body);color:var(--text)} .hex-in{width:112px} .font-in{width:180px}
-  .swatch{width:22px;height:22px;border-radius:6px;border:1px solid var(--strong);flex:none} .step-btn{width:28px;justify-content:center;padding:4px 0} .step-val{min-width:24px;text-align:center;font-size:var(--t-meta);color:var(--text)}
-  .active-ctl{background:var(--accent-bg);border-color:var(--accent);color:var(--link)} .err-msg{font-size:var(--t-meta);color:var(--alert)} .pad{padding:8px 4px}
+  .swatch{width:20px;height:20px;border-radius:6px;flex:none} .step-btn{width:26px;justify-content:center;padding:2px 0} .step-val{min-width:26px;text-align:center;font-size:var(--t-meta);color:var(--text)}
+  .dp-sw{position:relative;width:32px;height:18px;border-radius:999px;background:var(--surface-2);padding:2px;flex:none;cursor:pointer;transition:background .12s ease} .dp-sw.on{background:var(--accent)} .dp-knob{display:block;width:14px;height:14px;border-radius:50%;background:var(--text);transition:transform .12s ease} .dp-sw.on .dp-knob{transform:translateX(14px)}
+  .err-msg{font-size:var(--t-meta);color:var(--alert)} .pad{padding:8px 4px}
 </style>

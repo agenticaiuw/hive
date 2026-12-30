@@ -105,7 +105,8 @@ const server = http.createServer((req, res) => {
   const API = {
     '/manifest.json': { name: 'Hive' }, '/api/me': { ok: true }, '/api/dev-mode': { enabled: false, developer_mode: false },
     '/api/drafts': { drafts: {} }, '/api/models': {}, '/api/autonomy': { autonomy_mode: 'standard', approval_policies: [] },
-    '/api/rules': [], '/api/rules/triage': { clusters: [], total: 0 },
+    '/api/rules': [{ id: 1, scope: '', text: 'Keep summaries crisp' }, { id: 2, scope: 'project:demo-app', text: 'Keep row density compact' }], '/api/rules/triage': { clusters: [], total: 0 },
+    '/api/settings/design-pack': { ok: true, found: true, anti_slop_enabled: true, pack: { palette: { dark_mode_default: false, enforce_dark_canvas: false, primary_accent: '#5B9BF8' }, typography: { primary_font: 'Inter', max_font_sizes: 4 }, density: { max_card_words: 90, max_section_words: 140, max_card_elements: 18, max_viewport_controls: 45, max_row_lines: 3 } }, design_rules: [] },
     '/api/accounts': { accounts: [], health: {} }, '/api/voice/status': { vm_installed: true }, '/api/tts/status': { vm_installed: true },
     '/api/settings/catalog': { settings: [{ key: 'auto_verify', title: 'Auto verify', summary: 'Run deterministic checks before finishing', kind: 'toggle', section: 'general', current: true }] },
     '/api/pair/ticket': { ticket: 'https://hive.example/#pair-test' }, '/api/changelog': { changes: ['Unified inline diff viewer'] },
@@ -317,6 +318,7 @@ try {
     { id: 'task', url: `${base}/#task=106`, ready: '[data-structured-review="106"]', shot: 'web-structured-review-live.png' },
     { id: 'task-decision', url: `${base}/#task=105`, ready: '[data-decision-card="1"]' },
     { id: 'task-outcome', url: `${base}/#task=102`, ready: '[data-task-detail="102"]', shot: 'web-task-composer-live.png' },
+    { id: 'settings-rules', url: `${base}/#settings=rules`, ready: '[data-rules-section="1"]' },
   ];
   const VIEWPORTS = [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }];
   if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
@@ -426,5 +428,5 @@ try {
   server.close();
 }
 if (failures.length) { console.error('ui-verify FAILED:\n- ' + failures.join('\n- ')); process.exit(1); }
-console.log(`ui-verify PASSED (Home, Project, Task Detail, Right Panel + Lightbox × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);
+console.log(`ui-verify PASSED (Home, Project, Task Detail, Settings, Right Panel + Lightbox × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);
 process.exit(0);

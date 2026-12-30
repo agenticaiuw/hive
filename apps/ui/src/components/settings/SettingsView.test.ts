@@ -44,7 +44,7 @@ describe('SettingsView active rule inline editing and deep-link focus', () => {
     }));
     const row42 = host.querySelector('[data-active-rule="42"]')!;
     expect(row42.textContent).toContain('Keep spacing calm and scannable');
-    expect(row42.textContent).toContain('Global');
+    expect(row42.textContent).not.toContain('Global');
 
     // Clicking Edit on row 99 opens inline editor with explicit labels (no raw R99 header) and Cancel restores display row.
     host.querySelector<HTMLButtonElement>('[data-rule-edit="99"]')!.click();

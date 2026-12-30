@@ -321,10 +321,11 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     host.querySelector<HTMLButtonElement>('[data-open-edited-file="src/foo.ts"]')!.click();
     expect(onopenfile).toHaveBeenLastCalledWith({ path: 'src/foo.ts', taskId: 70, diff: '@@ -1 +1 @@\n-a\n+b' });
 
-    expect(host.querySelector('[data-earlier-rev="1"]')).toBeNull();
-    host.querySelector<HTMLButtonElement>('[data-earlier-updates-toggle="1"]')!.click(); flushSync();
+    // Option A Updates: open by default while working with compact age (no v1/v2); collapsible yet viewable when done
+    expect(host.querySelector('[data-earlier-updates-toggle="1"]')?.textContent).toContain('Updates');
     expect(host.querySelector('[data-earlier-rev="1"]')?.textContent).toContain('Draft v1');
-    // Duplicate revision matching current outcome is never shown in Earlier updates, and done tasks use completed_at over bumped updated
+    expect(host.querySelector('[data-earlier-rev="1"] .td-upd-age')?.textContent?.trim()).toBe('1m');
+    // Duplicate revision matching current outcome is never shown in Updates, and done tasks keep Updates collapsible yet viewable
     unmount(view);
     const dedupView = mount(TaskDetailView, {
       target: host,
@@ -342,9 +343,11 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     });
     flushSync();
     expect(host.querySelector('[data-task-time="1"]')?.textContent).toBe('37m ago');
+    expect(host.querySelector('[data-earlier-rev="2"]')).toBeNull();
     host.querySelector<HTMLButtonElement>('[data-earlier-updates-toggle="1"]')!.click(); flushSync();
     expect(host.querySelector('[data-earlier-rev="1"]')).toBeNull();
     expect(host.querySelector('[data-earlier-rev="2"]')?.textContent).toContain('Superseded note');
+    expect(host.querySelector('[data-earlier-rev="2"] .td-upd-age')?.textContent?.trim()).toBe('31m');
     unmount(dedupView);
     const view2 = mount(TaskDetailView, { target: host, props }); flushSync();
 
