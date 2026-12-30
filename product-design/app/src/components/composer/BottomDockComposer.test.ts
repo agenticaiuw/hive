@@ -138,4 +138,26 @@ describe('BottomDockComposer Antigravity hover Send/Queue selector', () => {
     expect(onSubmit.mock.calls[0]?.[0]?.text).toBe('Fallback queue');
     unmount(comp);
   });
+
+  it('hides raw #taskId in placeholder when devMode is off and renders distinct Model/Effort labels in devMode', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const cTask = mount(BottomDockComposer, { target: host, props: { target: { kind: 'task', taskId: 42 }, devMode: false } });
+    flushSync();
+    expect(host.querySelector('.dock-editor')?.getAttribute('data-placeholder')).toBe('Follow up on this task...');
+    expect(host.querySelector('[data-composer-model="1"]')).toBeNull();
+    unmount(cTask);
+
+    const cDec = mount(BottomDockComposer, { target: host, props: { target: { kind: 'decision', taskId: 42, question: 'Ship?' }, devMode: false } });
+    flushSync();
+    expect(host.querySelector('.dock-editor')?.getAttribute('data-placeholder')).toBe('Reply to this decision...');
+    unmount(cDec);
+
+    const cDev = mount(BottomDockComposer, { target: host, props: { target: { kind: 'task', taskId: 42 }, devMode: true } });
+    flushSync();
+    expect(host.querySelector('.dock-editor')?.getAttribute('data-placeholder')).toBe('Follow up on #42...');
+    expect(host.querySelector('[data-composer-model="1"]')?.textContent).toBe('Model: Auto');
+    expect(host.querySelector('[data-composer-effort="1"]')?.textContent).toBe('Effort: Auto');
+    unmount(cDev);
+  });
 });

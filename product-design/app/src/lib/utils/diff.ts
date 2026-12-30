@@ -8,6 +8,9 @@ export interface MergedFileDiff { lines: InlineDiffRow[]; hunkRowIndices: number
 export interface DiffFileSummary { path: string; added: number; removed: number; diff: string; }
 
 const PLUMBING = /^(?:diff --git |diff |index |--- |\+\+\+ |---$|\+\+\+$|old mode |new mode |new file mode |deleted file mode |similarity index |dissimilarity index |rename from |rename to |copy from |copy to |\\ No newline at end of file)/;
+const TRUNC_NOTE_RE = /^\.\.\.\s*\((?:file )?diff truncated\b/;
+const TRUNC_TOTAL_RE = /^\.\.\.\s*\(file diff truncated:\s*\+(\d+)\/-(\d+)\s+lines total\)\s*$/;
+export const isTruncatedDiffText = (diff: string | null | undefined): boolean => Boolean(diff && /^\.\.\.\s*\((?:file )?diff truncated\b/m.test(diff));
 interface Hunk { oldStart: number; newStart: number; entries: Array<{ kind: 'ctx' | 'add' | 'del'; text: string }>; }
 
 function buildDiffHunkMeta(lines: InlineDiffRow[]): { hunkRowIndices: number[]; hunks: DiffHunkMeta[]; rowHunkIndex: number[] } {
@@ -47,7 +50,7 @@ export function mergeFileWithInlineDiff(content: string | null | undefined, diff
   for (const raw of rawDiff.split('\n')) {
     const hm = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hm) { seen = true; cur = { oldStart: Number(hm[1]) || 1, newStart: Number(hm[2]) || 1, entries: [] }; hunks.push(cur); continue; }
-    if ((!seen && PLUMBING.test(raw)) || raw.startsWith('\\ No newline')) continue;
+    if ((!seen && PLUMBING.test(raw)) || raw.startsWith('\\ No newline') || TRUNC_NOTE_RE.test(raw.trim())) continue;
     if (!cur) { if (!raw && !seen) continue; cur = { oldStart: 1, newStart: 1, entries: [] }; hunks.push(cur); seen = true; }
     if (raw.startsWith('+')) { cur.entries.push({ kind: 'add', text: raw.slice(1) }); added++; }
     else if (raw.startsWith('-')) { cur.entries.push({ kind: 'del', text: raw.slice(1) }); removed++; }
@@ -94,8 +97,10 @@ export function parseDiffFileSummaries(fullDiff: string | null | undefined): Dif
   for (const sec of secs) {
     let path = '', added = 0, removed = 0;
     for (const l of sec) {
-      if (!path && l.startsWith('+++ ')) { const p = l.slice(4).trim().replace(/^b\//, ''); if (p && p !== '/dev/null') path = p; }
-      else if (!path && l.startsWith('diff --git ')) { const m = l.match(/^diff --git\s+a\/(.+?)\s+b\/(.+)$/); if (m?.[2]) path = m[2].trim(); }
+      const tm = l.trim().match(TRUNC_TOTAL_RE);
+      if (tm) { added = Math.max(added, Number(tm[1]) || 0); removed = Math.max(removed, Number(tm[2]) || 0); }
+      else if (!path && l.startsWith('+++ ')) { const p = l.slice(4).trim().replace(/^b\//, ''); if (p && p !== '/dev/null') path = p; }
+      else if (!path && l.startsWith('diff --git ')) { const m = l.match(/^diff --git\s+"?a\/(.+?)"?\s+"?b\/(.+?)"?$/); if (m?.[2]) path = m[2].trim(); }
       else if (l.startsWith('+') && !l.startsWith('+++')) added++; else if (l.startsWith('-') && !l.startsWith('---')) removed++;
     }
     if (!path) { const mn = sec.find((l) => l.startsWith('--- ')); if (mn) path = mn.slice(4).trim().replace(/^a\//, ''); }

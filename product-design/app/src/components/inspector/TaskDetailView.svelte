@@ -15,8 +15,8 @@
   type OutcomeFile = { path: string; added?: number; removed?: number; diff?: string };
   type DetailOutcome = (TaskOutcome | ExtendedTaskOutcome) & { files?: OutcomeFile[]; setting_controls?: TaskSettingControl[]; controls?: TaskSettingControl[]; quote?: string; depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[]; needs_is_error?: boolean; provider?: string };
   export interface SameProjectStepper { index: number; total: number; canPrev: boolean; canNext: boolean; }
-  let { task, outcome, loading = false, devMode, now, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onlightbox, onquote, onopentask, onstep, onpark, onresume, onend, ontoggleread }: {
-    task: HiveTask; outcome: DetailOutcome | null; loading?: boolean; devMode: boolean; now: number; stepper?: SameProjectStepper | null;
+  let { task, outcome, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onlightbox, onquote, onopentask, onstep, onpark, onresume, onend, ontoggleread }: {
+    task: HiveTask; outcome: DetailOutcome | null; loading?: boolean; devMode: boolean; now: number; showInlineNav?: boolean; stepper?: SameProjectStepper | null;
     onback: () => void; onopenfile: (opts: { path: string; taskId?: number; diff?: string; line?: number }) => void;
     onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void;
     onlightbox: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; onquote: (q: InlineQuotePayload) => void;
@@ -45,7 +45,9 @@
     return [...byPath.values()];
   });
   const influences = $derived(outcome?.influences ?? outcome?.recalled ?? []), steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, outcome?.steps));
-  const origQuote = $derived((outcome?.quote || task.quote || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
+  const origQuote = $derived((outcome?.quote || task.quote || '').trim()), taskProgress = $derived((outcome?.progress || task.progress || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
+  const hasOutcomeBody = $derived(Boolean(shownHtml || deliverable.summaryHtml || deliverable.visuals.length > 0));
+  const inlineQuoteFallback = $derived(!(loading && !outcome) && !hasOutcomeBody && Boolean(origQuote));
   const prereqs = $derived.by<Array<{ id: number; title: string }>>(() => {
     const t = task as HiveTask & { depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[] };
     const titles = outcome?.depends_on_titles ?? t.depends_on_titles ?? [], seen = new Set<number>(), out: Array<{ id: number; title: string }> = [];
@@ -131,20 +133,26 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="col-wrap" bind:this={detailEl} data-task-detail={task.id} onmouseup={() => { selPill = inspectSelection(); }} onkeyup={() => { selPill = inspectSelection(); }}>
   <div class="td-head">
-    <div class="td-row">
-      <div class="td-left"><button type="button" class="btn ghost" onclick={onback}>Back</button><h1 class="page-h trunc" title={cleanLabel(outcome?.title || task.title)}>{cleanLabel(outcome?.title || task.title)}</h1>{#if stPill}<span class={['pill', stPill.cls]}>{stPill.label}</span>{/if}</div>
-      <div class="td-acts">
+    {#if showInlineNav}
+      <div class="td-row">
+        <button type="button" class="btn ghost" onclick={onback}>Back</button>
         {#if stepper && stepper.total > 1}<div class="td-acts" data-detail-stepper="1"><span class="muted tabular">{stepper.index + 1} / {stepper.total}</span><button type="button" class="icon-btn" aria-label="Previous task in project" data-detail-step-prev="1" disabled={!stepper.canPrev} onclick={() => stepper.canPrev && onstep?.(-1)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button><button type="button" class="icon-btn" aria-label="Next task in project" data-detail-step-next="1" disabled={!stepper.canNext} onclick={() => stepper.canNext && onstep?.(1)}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button></div>{/if}
-        <button type="button" class={['btn', speaking && 'accent-on']} data-listen-toggle="1" aria-pressed={speaking} title="Listen (⌘L)" onclick={toggleListen}><span>{speaking ? 'Stop' : 'Listen'}</span><span class="kbd-hint">⌘L</span></button>
-        {#if effStatus !== 'done'}<button type="button" class="btn" data-mark-done="1" disabled={busyAct} onclick={() => void handleMarkDone()}>Mark done</button>{:else}<button type="button" class="btn ghost" data-mark-unread="1" disabled={busyAct} onclick={() => void handleToggleUnread()}>{markedUnread ? 'Mark read' : 'Mark unread'}</button>{/if}
-        {#if devMode}<button type="button" class="btn" data-open-dev-inspector="1" onclick={() => onopeninspector(task.id)}>Inspect</button>{/if}
       </div>
-    </div>
-    <div class="td-acts">
-      {#if elapsed}<span class="muted tabular" data-wall-clock="1">{elapsed}</span>{/if}
-      {#if outcome?.updated || task.updated}<span class="faint tabular">{formatRelativeTime(outcome?.updated ?? task.updated, now)}</span>{/if}
-      {#if viewingRev}<button type="button" class="btn ghost" data-return-latest="1" onclick={() => { pinnedRev = null; }}>Viewing v{viewingRev.rev} — Show latest</button>{/if}
-      {#if influences.length > 0}<button type="button" class="pill accent" data-influence-chip="1" aria-expanded={showInf} onclick={() => { showInf = !showInf; }}>Adjusted by {influences.length} {influences.length === 1 ? 'rule & memory' : 'rules & memories'}</button>{/if}
+    {/if}
+    <h1 class="page-h td-title">{cleanLabel(outcome?.title || task.title)}</h1>
+    <div class="td-row td-sub">
+      <div class="td-acts">
+        {#if stPill}<span class={['td-status', stPill.cls]} data-task-status="1">{stPill.label}</span>{/if}
+        {#if elapsed}<span class="muted tabular" data-wall-clock="1">{elapsed}</span>{/if}
+        {#if outcome?.updated || task.updated}<span class="faint tabular">{formatRelativeTime(outcome?.updated ?? task.updated, now)}</span>{/if}
+        {#if viewingRev}<button type="button" class="btn ghost td-act" data-return-latest="1" onclick={() => { pinnedRev = null; }}>Viewing v{viewingRev.rev} — Show latest</button>{/if}
+        {#if influences.length > 0}<button type="button" class="pill accent" data-influence-chip="1" aria-expanded={showInf} onclick={() => { showInf = !showInf; }}>Adjusted by {influences.length} {influences.length === 1 ? 'rule & memory' : 'rules & memories'}</button>{/if}
+      </div>
+      <div class="td-acts">
+        <button type="button" class={['btn ghost td-act', speaking && 'accent-on']} data-listen-toggle="1" aria-pressed={speaking} title="Listen (⌘L)" onclick={toggleListen}><span>{speaking ? 'Stop' : 'Listen'}</span><span class="kbd-hint">⌘L</span></button>
+        {#if effStatus !== 'done'}<button type="button" class="btn ghost td-act" data-mark-done="1" disabled={busyAct} onclick={() => void handleMarkDone()}>Mark done</button>{:else}<button type="button" class="btn ghost td-act" data-mark-unread="1" disabled={busyAct} onclick={() => void handleToggleUnread()}>{markedUnread ? 'Mark read' : 'Mark unread'}</button>{/if}
+        {#if devMode}<button type="button" class="btn ghost td-act" data-open-dev-inspector="1" onclick={() => onopeninspector(task.id)}>Inspect</button>{/if}
+      </div>
     </div>
   </div>
   {#if hasNewUpdate}<div class="td-banner" data-new-update-banner="1" role="status"><span>New update available</span><button type="button" class="btn" data-apply-latest="1" onclick={() => { pinnedRev = null; hasNewUpdate = false; baseSig = `${latestRev?.rev ?? 0}:${outcome?.updated ?? 0}:${(outcome?.outcome ?? '').length}`; }}>View latest</button></div>{/if}
@@ -152,10 +160,14 @@
   <section class="outcome-card" data-outcome-card="1">
     {#if loading && !outcome}<div class="muted">Loading deliverable…</div>
     {:else if shownHtml}<iframe bind:this={iframeEl} class="outcome-frame" title={cleanLabel(task.title)} src={iframeSrc} sandbox="allow-scripts allow-popups" allow="autoplay; fullscreen" allowfullscreen></iframe>
-    {:else}
+    {:else if hasOutcomeBody}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      {#if deliverable.summaryHtml}<div class="rich-md" onclick={handleRichClick}>{@html deliverable.summaryHtml}</div>{:else}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
+      {#if deliverable.summaryHtml}<div class="rich-md" onclick={handleRichClick}>{@html deliverable.summaryHtml}</div>{/if}
       {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v (v.src)}<button type="button" onclick={() => onlightbox({ ...v, items: deliverable.visuals })}><img src={v.src} alt={v.alt} class="visual-thumb" /></button>{/each}</div>{/if}
+    {:else}
+      {#if taskProgress}<div class="td-progress" data-task-progress="1">{taskProgress}</div>{/if}
+      {#if origQuote}<div class="td-inline-quote" data-inline-quote="1">{origQuote}</div>{/if}
+      {#if !taskProgress && !origQuote}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
     {/if}
   </section>
   {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} {onpark} {onresume} />{/if}
@@ -184,7 +196,7 @@
       {#if showEarlier}<div class="flat-list">{#each earlierRevs as rev (rev.id || rev.rev)}<div class="flat-row td-rev" data-earlier-rev={rev.rev}><div class="td-acts"><button type="button" class="btn ghost" onclick={() => { pinnedRev = rev.rev; }}>v{rev.rev}</button><span class="faint tabular">{formatRelativeTime(rev.at, now)}</span></div>{#if rev.outcome}<div class="rich-md muted" onclick={handleRichClick}>{@html renderRichMarkdown(rev.outcome, { stripDiffs: true })}</div>{/if}</div>{/each}</div>{/if}
     </section>
   {/if}
-  {#if origQuote}
+  {#if origQuote && !inlineQuoteFallback}
     <section class="drawer" data-original-instruction="1">
       <button type="button" class="drawer-toggle" data-original-instruction-toggle="1" aria-expanded={showQuote} onclick={() => { showQuote = !showQuote; }}><span>Original instruction</span><ChevronIcon rotated={showQuote} /></button>
       {#if showQuote}<div class="td-orig" data-original-instruction-body="1">{origQuote}</div>{/if}
@@ -195,8 +207,12 @@
 </div>
 {#if selPill}<button type="button" class="sel-quote-pill" data-selection-quote-pill="1" style={`left:${selPill.x}px;top:${selPill.y}px`} onmousedown={(e) => e.preventDefault()} onclick={() => { commitSelectionQuote(); }}><span>Quote</span><span class="sel-quote-kbd">⌘E</span></button>{/if}
 <style>
-  .td-head, .td-ctrl { display: flex; flex-direction: column; gap: 6px; min-width: 0; } .td-row, .td-left, .td-acts, .td-banner { display: flex; align-items: center; gap: 8px; }
-  .td-row, .td-banner { justify-content: space-between; flex-wrap: wrap; } .td-left { min-width: 0; flex: 1; } .td-acts { flex-wrap: wrap; }
+  .td-head, .td-ctrl { display: flex; flex-direction: column; gap: 8px; min-width: 0; } .td-row, .td-acts, .td-banner { display: flex; align-items: center; gap: 8px; }
+  .td-row, .td-banner { justify-content: space-between; flex-wrap: wrap; } .td-sub { gap: 6px 12px; } .td-acts { flex-wrap: wrap; }
+  .td-title { line-height: 1.3; white-space: normal; overflow-wrap: break-word; } .td-act { padding: 4px 8px; }
+  .td-status { font-size: var(--t-meta); font-weight: 500; color: var(--muted); } .td-status.accent { color: var(--link); } .td-status.alert { color: var(--alert); }
+  .td-progress { color: var(--text); font-size: var(--t-body); line-height: 1.5; white-space: pre-wrap; overflow-wrap: break-word; }
+  .td-inline-quote { color: var(--muted); font-size: var(--t-body); line-height: 1.55; white-space: pre-wrap; overflow-wrap: break-word; }
   .td-banner { padding: 8px 12px; border-radius: var(--r-control); background: var(--accent-bg); color: var(--link); font-size: var(--t-meta); }
   .outcome-frame { width: 100%; min-height: 360px; border: 0; border-radius: 8px; background: var(--bg); display: block; } .coll-body[hidden] { display: none; }
   .td-rev { flex-direction: column; align-items: stretch; gap: 6px; } .accent-on { background: var(--accent-bg); color: var(--link); border-color: var(--accent); }

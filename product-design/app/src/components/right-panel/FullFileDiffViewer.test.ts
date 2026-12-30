@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import FullFileDiffViewer from './FullFileDiffViewer.svelte';
 import type { InlineQuotePayload } from '../../lib/types/composer.js';
-import { formatHunkQuoteText, mergeFileWithInlineDiff, nearestHunkForFraction } from '../../lib/utils/diff.js';
+import { formatHunkQuoteText, mergeFileWithInlineDiff, nearestHunkForFraction, parseDiffFileSummaries } from '../../lib/utils/diff.js';
 
 const SAMPLE_CONTENT = [
   'import { boot } from "./boot";',
@@ -190,5 +190,53 @@ describe('FullFileDiffViewer (zero hover quote shift + Cursor-style diff hunk na
     expect(trigger.textContent?.trim()).toBe('2 / 2');
 
     unmount(comp);
+  });
+
+  it('parses exact untruncated totals from truncated and header-only diff sections and renders deleted/upgraded files cleanly', () => {
+    const multi = [
+      'diff --git a/scripts/check.sh b/scripts/check.sh',
+      '--- a/scripts/check.sh',
+      '+++ b/scripts/check.sh',
+      '@@ -1,2 +1,2 @@',
+      '-echo old',
+      '+echo new',
+      '... (file diff truncated: +449/-1226 lines total)',
+      'diff --git a/retired/OldView.swift b/retired/OldView.swift',
+      '... (file diff truncated: +0/-1497 lines total)',
+    ].join('\n');
+    const summaries = parseDiffFileSummaries(multi);
+    expect(summaries).toHaveLength(2);
+    expect(summaries[0]).toMatchObject({ path: 'scripts/check.sh', added: 449, removed: 1226 });
+    expect(summaries[1]).toMatchObject({ path: 'retired/OldView.swift', added: 0, removed: 1497 });
+
+    const spliced = mergeFileWithInlineDiff(SAMPLE_CONTENT, `${SAMPLE_DIFF}\n... (file diff truncated: +3/-2 lines total)\n`);
+    expect(spliced.hasDiff).toBe(true);
+    expect(spliced.lines.some((l) => l.text.includes('file diff truncated'))).toBe(false);
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const upgraded = mount(FullFileDiffViewer, {
+      target: host,
+      props: {
+        path: 'src/engine.ts',
+        inlineDiff: 'diff --git a/src/engine.ts b/src/engine.ts\n... (file diff truncated: +3/-2 lines total)\n',
+        initialData: { path: 'src/engine.ts', name: 'engine.ts', kind: 'code', content: SAMPLE_CONTENT, diff: SAMPLE_DIFF },
+      },
+    });
+    flushSync();
+    expect(host.querySelectorAll('.code-line.is-add').length).toBe(3);
+    unmount(upgraded);
+
+    const deleted = mount(FullFileDiffViewer, {
+      target: host,
+      props: {
+        path: 'retired/OldView.swift',
+        inlineDiff: 'diff --git a/retired/OldView.swift b/retired/OldView.swift\n... (file diff truncated: +0/-1497 lines total)\n',
+        initialData: { path: 'retired/OldView.swift', name: 'OldView.swift', kind: 'text', content: null, deleted: true, diff: '' },
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-empty-diff-fallback="1"]')?.textContent).toContain('deleted');
+    unmount(deleted);
   });
 });

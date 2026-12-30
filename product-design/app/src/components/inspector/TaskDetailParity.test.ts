@@ -248,5 +248,24 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'hive:clearSelection' } })); flushSync();
     expect(host.querySelector('[data-selection-quote-pill="1"]')).toBeNull();
     unmount(htmlView);
+
+    // Empty-outcome open/working task renders full wrapping title + progress & original instruction inline (no dead "No summary recorded yet." box or duplicate drawer)
+    const openView = mount(TaskDetailView, {
+      target: host,
+      props: {
+        ...props,
+        showInlineNav: false,
+        task: { id: 72, title: 'Rebuild mobile task detail header cleanly', status: 'open', progress: 'Auditing mobile breakpoints', quote: 'Clean up the mobile header and show the full task context.' },
+        outcome: { id: 72, title: 'Rebuild mobile task detail header cleanly', status: 'open', outcome: '', progress: 'Auditing mobile breakpoints', quote: 'Clean up the mobile header and show the full task context.' },
+      },
+    });
+    flushSync();
+    expect(host.querySelector('h1')?.classList.contains('trunc')).toBe(false);
+    expect(host.querySelector('[data-detail-stepper="1"]')).toBeNull();
+    expect(host.querySelector('[data-task-progress="1"]')?.textContent).toContain('Auditing mobile breakpoints');
+    expect(host.querySelector('[data-inline-quote="1"]')?.textContent).toContain('Clean up the mobile header');
+    expect(host.textContent).not.toContain('No summary recorded yet.');
+    expect(host.querySelector('[data-original-instruction="1"]')).toBeNull();
+    unmount(openView);
   });
 });

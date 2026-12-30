@@ -1,16 +1,18 @@
 //! Auto-capture exact unified git diffs per task on `end_tasks(done=true)`.
 use super::canonical_folder;
+use hive_protocol::diff_budget::{
+    assemble_budgeted_diff, extract_file_hints, split_diff_sections, wildcard_match,
+    LOCKFILES, MAX_UNHINTED_COMMIT_FILES,
+};
+#[cfg(test)]
+use hive_protocol::diff_budget::MAX_DIFF_BYTES;
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
-const MAX_DIFF_BYTES: usize = 40_000;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 1_048_576;
 const FALLBACK_SMALL_DIFF_BYTES: usize = 12_000;
 const FALLBACK_MAX_DIRTY_FILES: usize = 3;
-const TRUNC_SUFFIX: &str = "\n... (diff truncated to 40 KB)";
-const LOCKFILES: &[&str] = &["Cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"];
-const FILE_EXTS: &[&str] = &[".swift", ".rs", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".svelte", ".css", ".html", ".py", ".sh", ".json", ".jsonl", ".toml", ".md", ".yml", ".yaml", ".sql", ".txt", ".c", ".cc", ".cpp", ".h", ".hpp", ".go", ".cs", ".kt", ".java", ".rb", ".xml", ".plist"];
 
 fn git_out(dir: &str, args: &[&str]) -> Option<String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
@@ -42,43 +44,6 @@ fn untracked_file_diff(top: &str, rel: &str) -> Option<String> {
     Some(joined)
 }
 
-fn split_diff_sections(raw: &str) -> Vec<String> {
-    let mut secs: Vec<Vec<&str>> = Vec::new();
-    for line in raw.lines() { if line.starts_with("diff --git ") || secs.is_empty() { secs.push(vec![line]); } else { secs.last_mut().unwrap().push(line); } }
-    secs.into_iter().filter_map(|s| { let mut t = s.join("\n"); (!t.trim().is_empty()).then(|| { if !t.ends_with('\n') { t.push('\n'); } t }) }).collect()
-}
-
-fn trim_section_to_budget(sec: &str, max_bytes: usize) -> String {
-    if sec.len() <= max_bytes { return sec.to_string(); }
-    let (add, rem) = sec.lines().fold((0usize, 0usize), |(a, r), l| (a + usize::from(l.starts_with('+') && !l.starts_with("+++")), r + usize::from(l.starts_with('-') && !l.starts_with("---"))));
-    let (note, mut out, mut saw_chg) = (format!("... (file diff truncated: +{add}/-{rem} lines total)\n"), String::new(), false);
-    let body_cap = max_bytes.saturating_sub(note.len());
-    for l in sec.lines() {
-        let is_hdr = ["diff --git ", "new file mode ", "deleted file mode ", "index ", "--- ", "+++ ", "@@ "].iter().any(|p| l.starts_with(p));
-        let is_chg = (l.starts_with('+') && !l.starts_with("+++")) || (l.starts_with('-') && !l.starts_with("---"));
-        if !is_hdr && out.len() + l.len() + 1 > body_cap {
-            if !saw_chg && is_chg { let mut k = body_cap.saturating_sub(out.len()).max(2).min(l.len()); while k > 1 && !l.is_char_boundary(k) { k -= 1; } out.push_str(&l[..k]); out.push('\n'); }
-            break;
-        }
-        out.push_str(l); out.push('\n'); if is_chg { saw_chg = true; }
-    }
-    out.push_str(&note); out
-}
-
-fn assemble_budgeted_diff(sections: Vec<String>) -> String {
-    if sections.is_empty() { return String::new(); }
-    if sections.len() == 1 || sections.iter().map(String::len).sum::<usize>() <= MAX_DIFF_BYTES { return truncate_diff(sections.concat()); }
-    let (mut kept, mut rem_b, mut rem_n) = (vec![false; sections.len()], MAX_DIFF_BYTES.saturating_sub(TRUNC_SUFFIX.len()), sections.len());
-    while rem_n > 0 {
-        let (share, mut chg) = (rem_b / rem_n, false);
-        for (i, s) in sections.iter().enumerate() { if !kept[i] && s.len() <= share { kept[i] = true; rem_b = rem_b.saturating_sub(s.len()); rem_n -= 1; chg = true; } }
-        if !chg { break; }
-    }
-    let share = if rem_n > 0 { (rem_b / rem_n).max(220) } else { rem_b };
-    let out: String = sections.iter().enumerate().map(|(i, s)| if kept[i] { s.clone() } else { trim_section_to_budget(s, share) }).collect();
-    if out.len() <= MAX_DIFF_BYTES { out } else { truncate_diff(out) }
-}
-
 fn is_excluded_lock(path: &str, outcome: &str) -> bool {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     LOCKFILES.iter().any(|l| base.eq_ignore_ascii_case(l)) && !outcome.contains(base)
@@ -100,28 +65,8 @@ fn extract_commit_shas(outcome: &str) -> Vec<String> {
     out
 }
 
-fn extract_file_hints(outcome: &str) -> Vec<String> {
-    let mut hints = Vec::new();
-    for raw in outcome.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')) {
-        let mut s = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?' | '*' | '_' | '~')).replace('\\', "/");
-        if let Some(rest) = s.strip_prefix("file://") { s = rest.to_string(); }
-        if let Some((before_hash, _)) = s.split_once('#') { s = before_hash.to_string(); }
-        loop {
-            let Some((h, t)) = s.rsplit_once(':') else { break };
-            if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'-') && t.bytes().any(|b| b.is_ascii_digit()) {
-                s = h.to_string();
-            } else { break; }
-        }
-        let clean = s.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?' | '*' | '_' | '~')).trim_start_matches("./");
-        let ext_check = clean.trim_start_matches('/');
-        if !ext_check.is_empty() && FILE_EXTS.iter().any(|ext| ext_check.to_ascii_lowercase().ends_with(ext)) && !hints.iter().any(|h| h == clean) {
-            hints.push(clean.to_string());
-        }
-    }
-    hints
-}
-
 /// Resolves outcome file hints against candidate repo-relative paths:
+/// - Wildcard hints (containing `*`, e.g. `CalmRail*.swift`, `product-design/web/*`) match all matching candidates.
 /// - Exact repo-relative paths and explicit path suffixes (containing `/`) match directly.
 /// - Bare basenames (no `/`, e.g. `Composer.swift`) match ONLY when unique among candidates,
 ///   avoiding misattribution when multiple dirty files share a common name like `mod.rs`.
@@ -131,7 +76,19 @@ fn resolve_mentioned_files(candidates: &[String], hints: &[String], top: &str, f
     for raw_hint in hints {
         let h = normalize_repo_rel(raw_hint, top, folder);
         if h.is_empty() { continue; }
-        if h.contains('/') {
+        if h.contains('*') {
+            let suffix_pat = format!("*/{h}");
+            for c in candidates {
+                let rel = c.replace('\\', "/");
+                let hit = if h.contains('/') {
+                    wildcard_match(&h, &rel) || wildcard_match(&suffix_pat, &rel)
+                } else {
+                    let base = rel.rsplit('/').next().unwrap_or(rel.as_str());
+                    wildcard_match(&h, base)
+                };
+                if hit { matched.insert(rel); }
+            }
+        } else if h.contains('/') {
             let suffix = format!("/{h}");
             for c in candidates {
                 let rel = c.replace('\\', "/");
@@ -168,14 +125,6 @@ fn normalize_repo_rel(raw: &str, top: &str, folder: &str) -> String {
     raw_f.trim_start_matches("./").trim_start_matches('/').to_string()
 }
 
-fn truncate_diff(mut diff: String) -> String {
-    if diff.len() <= MAX_DIFF_BYTES { return diff; }
-    let mut cap = MAX_DIFF_BYTES.saturating_sub(TRUNC_SUFFIX.len());
-    while cap > 0 && !diff.is_char_boundary(cap) { cap -= 1; }
-    let cut = diff[..cap].rfind('\n').unwrap_or(cap);
-    diff.truncate(cut); diff.push_str(TRUNC_SUFFIX); diff
-}
-
 /// Captures exact unified git diffs for a finished task:
 /// 1. Cited commit SHAs (scoped to mentioned files when present; when a cited tip SHA has zero overlap
 ///    with mentioned/subagent files, searches recent commits `git log -n 25` instead of stamping an unrelated commit).
@@ -189,13 +138,12 @@ pub fn capture_task_diff(folder: &str, task_id: i64, outcome: &str, touched_file
     capture_task_diff_scoped(folder, task_id, outcome, touched_files, false)
 }
 
-fn append_commit_diff(top: &str, sha: &str, files: &[String], out: &mut String) {
-    if files.is_empty() || out.len() >= MAX_DIFF_BYTES { return; }
-    let mut args = vec!["show", "--format=", "--unified=3", sha, "--"];
+fn append_commit_diff_sections(top: &str, sha: &str, files: &[String], sections: &mut Vec<String>) {
+    if files.is_empty() { return; }
+    let mut args = vec!["-c", "core.quotepath=false", "show", "--format=", "--unified=3", sha, "--"];
     args.extend(files.iter().map(String::as_str));
     if let Some(d) = git_out(top, &args).filter(|d| !d.trim().is_empty()) {
-        if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
-        out.push_str(&d);
+        sections.extend(split_diff_sections(&d));
     }
 }
 
@@ -204,7 +152,7 @@ pub fn capture_task_diff_scoped(folder: &str, _task_id: i64, outcome: &str, touc
     let Some(top_raw) = git_out(folder, &["rev-parse", "--show-toplevel"]) else { return String::new() };
     let top = canonical_folder(top_raw.trim());
     if top.is_empty() { return String::new(); }
-    let (hints, mut verified, mut seen_full, mut out) = (extract_file_hints(outcome), Vec::new(), HashSet::new(), String::new());
+    let (hints, mut verified, mut seen_full, mut sections) = (extract_file_hints(outcome), Vec::new(), HashSet::new(), Vec::new());
     for cand in extract_commit_shas(outcome) {
         if let Some(full) = git_out(&top, &["rev-parse", "--verify", &format!("{cand}^{{commit}}")]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             if seen_full.insert(full.clone()) { verified.push(full); }
@@ -213,7 +161,7 @@ pub fn capture_task_diff_scoped(folder: &str, _task_id: i64, outcome: &str, touc
     }
     let mut seen_hist_files = HashSet::new();
     for sha in &verified {
-        let Some(names) = git_out(&top, &["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", sha]) else { continue };
+        let Some(names) = git_out(&top, &["-c", "core.quotepath=false", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", sha]) else { continue };
         let non_lock: Vec<String> = names.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect();
         if non_lock.is_empty() { continue; }
         let matched = resolve_mentioned_files(&non_lock, &hints, &top, folder);
@@ -221,63 +169,72 @@ pub fn capture_task_diff_scoped(folder: &str, _task_id: i64, outcome: &str, touc
             resolve_mentioned_files(&non_lock, touched_files, &top, folder)
         } else { Vec::new() };
         if !matched.is_empty() {
-            append_commit_diff(&top, sha, &matched, &mut out);
-            for f in matched { seen_hist_files.insert(f); }
+            // Preserve single-file isolation when only 1 file of a multi-file commit is cited;
+            // when 2+ files match (or a wildcard expands to 2+ files), treat the cited commit as this task's commit.
+            let scoped: &[String] = if matched.len() >= 2 { &non_lock } else { &matched };
+            append_commit_diff_sections(&top, sha, scoped, &mut sections);
+            for f in scoped { seen_hist_files.insert(f.clone()); }
         } else if !sub_matched.is_empty() {
-            append_commit_diff(&top, sha, &sub_matched, &mut out);
+            append_commit_diff_sections(&top, sha, &sub_matched, &mut sections);
             for f in sub_matched { seen_hist_files.insert(f); }
         } else if !hints.is_empty() || (touched_from_subagent && !touched_files.is_empty()) {
             // Never stamp an unrelated tip/deploy commit across tasks when file hints or subagent touched files didn't match it.
             let targets: &[String] = if !hints.is_empty() { &hints } else { touched_files };
             if let Some(log) = git_out(&top, &["log", "-n", "25", "--format=%H", sha.as_str()]) {
                 for anc in log.lines().map(str::trim).filter(|c| !c.is_empty() && *c != sha.as_str()) {
-                    let Some(anames) = git_out(&top, &["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", anc]) else { continue };
+                    let Some(anames) = git_out(&top, &["-c", "core.quotepath=false", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", anc]) else { continue };
                     let a_non_lock: Vec<String> = anames.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect();
                     let a_hit: Vec<String> = resolve_mentioned_files(&a_non_lock, targets, &top, folder).into_iter().filter(|f| !seen_hist_files.contains(f)).collect();
                     if !a_hit.is_empty() {
-                        append_commit_diff(&top, anc, &a_hit, &mut out);
-                        for f in a_hit { seen_hist_files.insert(f); }
-                        if out.len() >= MAX_DIFF_BYTES { break; }
+                        let a_scoped: Vec<String> = if a_hit.len() >= 2 && !hints.is_empty() {
+                            a_non_lock.into_iter().filter(|f| !seen_hist_files.contains(f)).collect()
+                        } else {
+                            a_hit
+                        };
+                        append_commit_diff_sections(&top, anc, &a_scoped, &mut sections);
+                        for f in a_scoped { seen_hist_files.insert(f); }
                     }
                 }
             }
-        } else if non_lock.len() <= 12 {
-            append_commit_diff(&top, sha, &non_lock, &mut out);
+        } else if non_lock.len() <= MAX_UNHINTED_COMMIT_FILES {
+            append_commit_diff_sections(&top, sha, &non_lock, &mut sections);
+            for f in non_lock { seen_hist_files.insert(f); }
         }
-        if out.len() >= MAX_DIFF_BYTES { break; }
     }
-    if out.trim().is_empty() {
-        let parse_paths = |raw: Option<String>| -> Vec<String> { raw.map(|s| s.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect()).unwrap_or_default() };
-        let tracked_dirty = parse_paths(git_out(&top, &["-c", "core.quotepath=false", "diff", "--name-only", "HEAD"]).or_else(|| Some(format!("{}\n{}", git_out(&top, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]).unwrap_or_default(), git_out(&top, &["-c", "core.quotepath=false", "diff", "--name-only"]).unwrap_or_default()))));
-        let untracked = parse_paths(git_out(&top, &["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"]));
-        let untracked_set: HashSet<String> = untracked.iter().cloned().collect();
-        let (mut dirty_files, mut seen_dirty) = (Vec::with_capacity(tracked_dirty.len() + untracked.len()), HashSet::new());
-        for f in tracked_dirty.into_iter().chain(untracked) { if seen_dirty.insert(f.clone()) { dirty_files.push(f); } }
-        if !dirty_files.is_empty() {
-            let dirty_set: HashSet<&str> = dirty_files.iter().map(String::as_str).collect();
-            let mentioned_dirty = resolve_mentioned_files(&dirty_files, &hints, &top, folder);
-            let mut touched_dirty = Vec::new();
-            for f in touched_files { let rel = normalize_repo_rel(f, &top, folder); if !rel.is_empty() && dirty_set.contains(rel.as_str()) && !touched_dirty.contains(&rel) { touched_dirty.push(rel); } }
-            let (chosen, require_small) = if !mentioned_dirty.is_empty() && touched_from_subagent && !touched_dirty.is_empty() {
-                let mut m = mentioned_dirty; for f in touched_dirty { if !m.contains(&f) { m.push(f); } } (m, false)
-            } else if !mentioned_dirty.is_empty() { (mentioned_dirty, false) }
-            else if !touched_dirty.is_empty() && (hints.is_empty() || touched_from_subagent) { (touched_dirty, false) }
-            else if touched_files.is_empty() && hints.is_empty() && dirty_files.len() <= FALLBACK_MAX_DIRTY_FILES { (dirty_files, true) }
-            else { (Vec::new(), false) };
-            if !chosen.is_empty() {
-                let (chosen_untracked, chosen_tracked): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|f| untracked_set.contains(f));
-                let mut sections = Vec::new();
-                if !chosen_tracked.is_empty() {
-                    let mut args = vec!["diff", "--unified=3", "HEAD", "--"]; args.extend(chosen_tracked.iter().map(String::as_str));
-                    let d = git_out(&top, &args).filter(|d| !d.trim().is_empty()).or_else(|| { let mut ca = vec!["diff", "--cached", "--unified=3", "--"]; ca.extend(chosen_tracked.iter().map(String::as_str)); git_out(&top, &ca).filter(|d| !d.trim().is_empty()) });
-                    if let Some(d) = d { sections.extend(split_diff_sections(&d)); }
-                }
-                for rel in &chosen_untracked { if let Some(ud) = untracked_file_diff(&top, rel) { sections.push(ud); } }
-                if !sections.is_empty() && (!require_small || sections.iter().map(String::len).sum::<usize>() <= FALLBACK_SMALL_DIFF_BYTES) { out = assemble_budgeted_diff(sections); }
+    if !sections.is_empty() {
+        return assemble_budgeted_diff(sections);
+    }
+    let parse_paths = |raw: Option<String>| -> Vec<String> { raw.map(|s| s.lines().map(str::trim).filter(|f| !f.is_empty() && !is_excluded_lock(f, outcome)).map(|f| f.replace('\\', "/")).collect()).unwrap_or_default() };
+    let tracked_dirty = parse_paths(git_out(&top, &["-c", "core.quotepath=false", "diff", "--name-only", "HEAD"]).or_else(|| Some(format!("{}\n{}", git_out(&top, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]).unwrap_or_default(), git_out(&top, &["-c", "core.quotepath=false", "diff", "--name-only"]).unwrap_or_default()))));
+    let untracked = parse_paths(git_out(&top, &["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"]));
+    let untracked_set: HashSet<String> = untracked.iter().cloned().collect();
+    let (mut dirty_files, mut seen_dirty) = (Vec::with_capacity(tracked_dirty.len() + untracked.len()), HashSet::new());
+    for f in tracked_dirty.into_iter().chain(untracked) { if seen_dirty.insert(f.clone()) { dirty_files.push(f); } }
+    if !dirty_files.is_empty() {
+        let dirty_set: HashSet<&str> = dirty_files.iter().map(String::as_str).collect();
+        let mentioned_dirty = resolve_mentioned_files(&dirty_files, &hints, &top, folder);
+        let mut touched_dirty = Vec::new();
+        for f in touched_files { let rel = normalize_repo_rel(f, &top, folder); if !rel.is_empty() && dirty_set.contains(rel.as_str()) && !touched_dirty.contains(&rel) { touched_dirty.push(rel); } }
+        let (chosen, require_small) = if !mentioned_dirty.is_empty() && touched_from_subagent && !touched_dirty.is_empty() {
+            let mut m = mentioned_dirty; for f in touched_dirty { if !m.contains(&f) { m.push(f); } } (m, false)
+        } else if !mentioned_dirty.is_empty() { (mentioned_dirty, false) }
+        else if !touched_dirty.is_empty() && (hints.is_empty() || touched_from_subagent) { (touched_dirty, false) }
+        else if touched_files.is_empty() && hints.is_empty() && dirty_files.len() <= FALLBACK_MAX_DIRTY_FILES { (dirty_files, true) }
+        else { (Vec::new(), false) };
+        if !chosen.is_empty() {
+            let (chosen_untracked, chosen_tracked): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|f| untracked_set.contains(f));
+            if !chosen_tracked.is_empty() {
+                let mut args = vec!["-c", "core.quotepath=false", "diff", "--unified=3", "HEAD", "--"]; args.extend(chosen_tracked.iter().map(String::as_str));
+                let d = git_out(&top, &args).filter(|d| !d.trim().is_empty()).or_else(|| { let mut ca = vec!["-c", "core.quotepath=false", "diff", "--cached", "--unified=3", "--"]; ca.extend(chosen_tracked.iter().map(String::as_str)); git_out(&top, &ca).filter(|d| !d.trim().is_empty()) });
+                if let Some(d) = d { sections.extend(split_diff_sections(&d)); }
+            }
+            for rel in &chosen_untracked { if let Some(ud) = untracked_file_diff(&top, rel) { sections.push(ud); } }
+            if !sections.is_empty() && (!require_small || sections.iter().map(String::len).sum::<usize>() <= FALLBACK_SMALL_DIFF_BYTES) {
+                return assemble_budgeted_diff(sections);
             }
         }
     }
-    truncate_diff(out)
+    String::new()
 }
 
 #[cfg(test)]
@@ -317,10 +274,10 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "pub fn a() -> i32 { 100 }\n").unwrap(); std::fs::write(dir.join("src/b.rs"), "pub fn b() -> i32 { 200 }\n").unwrap();
         let out_unc = capture_task_diff(&dir.to_string_lossy(), 4, "Updated helper #0b0d12", &[format!(r"{}\src\b.rs", dir.display())]);
         assert!(out_unc.contains("src/b.rs") && out_unc.contains("+pub fn b() -> i32 { 200 }") && !out_unc.contains("src/a.rs"));
-        let big: String = (0..1800).map(|i| format!("pub fn fn_{i:04}() -> i32 {{ {i} }}\n")).collect();
+        let big: String = (0..4500).map(|i| format!("pub fn fn_{i:04}() -> i32 {{ {i} }}\n")).collect();
         std::fs::write(dir.join("src/a.rs"), big).unwrap();
         let capped = capture_task_diff(&dir.to_string_lossy(), 5, "Large patch", &[dir.join("src/a.rs").to_string_lossy().into()]);
-        assert!(capped.len() <= MAX_DIFF_BYTES && capped.ends_with(TRUNC_SUFFIX.trim_start_matches('\n')));
+        assert!(capped.len() <= MAX_DIFF_BYTES && capped.contains("... (file diff truncated: +4500/-1 lines total)"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -455,6 +412,53 @@ mod tests {
             assert!(multi.contains(&hdr), "missing header {hdr} in multi-file diff");
             assert!(multi.contains(&format!("+export const w{i:02}_line_00")), "missing + line for Widget{i:02}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_multifile_commit_budgets_all_55_files_preserves_exact_totals_and_expands_wildcards() {
+        let dir = std::env::temp_dir().join(format!("hive-tdiff-55-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mac")).unwrap();
+        std::fs::create_dir_all(dir.join("web")).unwrap();
+        git(&dir, &["init", "-q"]); git(&dir, &["config", "user.email", "t@t"]); git(&dir, &["config", "user.name", "t"]);
+        let init_big: String = (0..1226).map(|i| format!("echo old_script_line_{i:04}_padding_payload_content\n")).collect();
+        std::fs::write(dir.join("00_first_huge.sh"), &init_big).unwrap();
+        let big_del: String = (0..1500).map(|i| format!("let retired_view_line_{i:04} = \"payload_{i:04}\"\n")).collect();
+        std::fs::write(dir.join("mac/CalmRailAlpha.swift"), &big_del).unwrap();
+        std::fs::write(dir.join("mac/CalmRailBeta.swift"), &big_del).unwrap();
+        for i in 0..52 { std::fs::write(dir.join(format!("web/file_{i:02}.ts")), format!("export const v{i:02} = 1;\n")).unwrap(); }
+        git(&dir, &["add", "."]); git(&dir, &["commit", "-qm", "base"]);
+
+        let next_big: String = (0..449).map(|i| format!("echo new_script_line_{i:04}_padding_payload_content\n")).collect();
+        std::fs::write(dir.join("00_first_huge.sh"), &next_big).unwrap();
+        std::fs::remove_file(dir.join("mac/CalmRailAlpha.swift")).unwrap();
+        std::fs::remove_file(dir.join("mac/CalmRailBeta.swift")).unwrap();
+        for i in 0..52 { std::fs::write(dir.join(format!("web/file_{i:02}.ts")), format!("export const v{i:02} = 2;\n")).unwrap(); }
+        git(&dir, &["add", "-A"]); git(&dir, &["commit", "-qm", "cutover"]);
+        let sha = git(&dir, &["rev-parse", "--short=8", "HEAD"]);
+
+        // 1. Wildcard hint (`CalmRail*.swift`) expands to all 55 files with exact untruncated totals and <= 120 KB.
+        let d_wild = capture_task_diff(&dir.to_string_lossy(), 81, &format!("Cut over (`{sha}`): deleted `CalmRail*.swift`."), &[]);
+        assert!(d_wild.len() <= MAX_DIFF_BYTES, "len {} > {}", d_wild.len(), MAX_DIFF_BYTES);
+        assert!(d_wild.contains("diff --git a/00_first_huge.sh b/00_first_huge.sh"));
+        assert!(d_wild.contains("+449/-1226 lines total"), "exact untruncated first-file counts missing: {}", &d_wild[..d_wild.len().min(600)]);
+        assert!(d_wild.contains("diff --git a/mac/CalmRailAlpha.swift b/mac/CalmRailAlpha.swift") && d_wild.contains("+0/-1500 lines total"));
+        for i in 0..52 { assert!(d_wild.contains(&format!("diff --git a/web/file_{i:02}.ts b/web/file_{i:02}.ts")), "missing web/file_{i:02}.ts"); }
+
+        // 2. Unhinted cited commit with 55 files (<= 80) includes all 55 files.
+        let d_unhint = capture_task_diff(&dir.to_string_lossy(), 82, &format!("Shipped {sha}."), &[]);
+        assert!(d_unhint.len() <= MAX_DIFF_BYTES && d_unhint.matches("diff --git ").count() == 55);
+
+        // 3. Single-file citation still isolates to ONLY that 1 file.
+        let d_one = capture_task_diff(&dir.to_string_lossy(), 83, &format!("Updated `web/file_00.ts` in {sha}."), &[]);
+        assert!(d_one.matches("diff --git ").count() == 1 && d_one.contains("web/file_00.ts"));
+
+        // 4. 220-section extreme budget never chops off trailing files.
+        let secs: Vec<String> = (0..220).map(|i| format!("diff --git a/mod/f_{i:03}.rs b/mod/f_{i:03}.rs\n--- a/mod/f_{i:03}.rs\n+++ b/mod/f_{i:03}.rs\n@@ -1,20 +1,20 @@\n{}", "-old_line_payload_for_budget_check();\n+new_line_payload_for_budget_check();\n".repeat(20))).collect();
+        let budgeted = assemble_budgeted_diff(secs);
+        assert!(budgeted.len() <= MAX_DIFF_BYTES && budgeted.matches("diff --git ").count() == 220);
+        assert!(budgeted.contains("mod/f_219.rs") && budgeted.contains("+20/-20 lines total"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

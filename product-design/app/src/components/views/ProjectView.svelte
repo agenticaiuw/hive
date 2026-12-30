@@ -9,12 +9,12 @@
   type OlderRes = HiveTask[] | { tasks?: HiveTask[]; has_more?: boolean } | void;
   type RowItem = { t: ThreadTask; done: boolean; unread: boolean; elapsed: string; parked: boolean };
 
-  let { projectSlug, tab, tasks, prompts, now, hasMorePrompts, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, oncontextmenu, onresume, onlightbox, onopensubagent }: {
-    projectSlug: string; tab: ProjectTab; tasks: HiveTask[]; prompts: TimelinePrompt[]; now: number; hasMorePrompts?: boolean;
+  let { projectSlug, tab, tasks, prompts, now, unreadDoneCount = 0, hasMorePrompts, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, oncontextmenu, onmarkallread, onresume, onlightbox, onopensubagent }: {
+    projectSlug: string; tab: ProjectTab; tasks: HiveTask[]; prompts: TimelinePrompt[]; now: number; unreadDoneCount?: number; hasMorePrompts?: boolean;
     onloadearlierprompts?: (beforeAt: number) => Promise<TimelinePrompt[] | { prompts?: TimelinePrompt[]; has_more?: boolean } | void> | void;
     onloadolderdone?: (opts: { beforeId: number; beforeUpdated: number }) => Promise<OlderRes> | OlderRes;
     onopentask: (id: number) => void; onopenfile: (opts: { path: string; diff?: string }) => void; oncontextmenu: (m: TaskContextMenuState) => void;
-    onresume?: (id: number) => void | Promise<void>; onlightbox?: (img: { src: string; alt: string }) => void; onopensubagent?: (sub: { id: string; name: string; task_id?: number }) => void;
+    onmarkallread?: () => void; onresume?: (id: number) => void | Promise<void>; onlightbox?: (img: { src: string; alt: string }) => void; onopensubagent?: (sub: { id: string; name: string; task_id?: number }) => void;
   } = $props();
 
   let viewEl = $state<HTMLDivElement | null>(null), lastSlug = '', olderDone = $state<HiveTask[]>([]), loadingOlder = $state(false), moreDone = $state(true);
@@ -83,6 +83,7 @@
   {:else if threadGroups.length === 0}
     <div class="muted" style="padding:18px 0">{tab === 'not_started' ? 'Nothing waiting to start.' : tab === 'in_progress' ? 'Nothing running right now.' : 'No completed tasks yet.'}</div>
   {:else}
+    {#if tab === 'done' && unreadDoneCount > 0 && onmarkallread}<div class="pv-mob-done-bar"><button type="button" class="btn ghost" data-project-mark-all-read="1" onclick={onmarkallread}>Mark all read</button></div>{/if}
     <div class="flat-list">
       {#each threadGroups as g (g.rootKey)}
         <div class="pv-thread" data-thread-group={g.children.length ? g.rootKey : undefined}>

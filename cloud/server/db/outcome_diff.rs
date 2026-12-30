@@ -1,20 +1,10 @@
 //! Outcome revision deduplication, live non-closing working outcome updates, and exact unified code diff synthesis.
 use crate::{db::{now, Db}, hive::Hive, ops};
-use hive_protocol::{short, str_val as s};
+use hive_protocol::{diff_budget::{assemble_budgeted_diff, candidate_matches_hint, extract_file_hints, split_diff_sections, LOCKFILES, MAX_UNHINTED_COMMIT_FILES}, short, str_val as s};
+#[cfg(test)]
+use hive_protocol::diff_budget::MAX_DIFF_BYTES;
 use serde_json::{json, Value};
 use std::{collections::HashSet, path::Path, process::{Command, Stdio}};
-
-const MAX_DIFF_BYTES: usize = 40_000;
-const TRUNC_MSG: &str = "\n... (diff truncated to 40 KB)";
-const LOCKFILES: &[&str] = &["Cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"];
-
-fn cap_40kb(mut diff: String) -> String {
-    if diff.len() <= MAX_DIFF_BYTES { return diff; }
-    let mut end = MAX_DIFF_BYTES.saturating_sub(TRUNC_MSG.len());
-    while end > 0 && !diff.is_char_boundary(end) { end -= 1; }
-    if let Some(nl) = diff[..end].rfind('\n') { end = nl; }
-    diff.truncate(end); diff.push_str(TRUNC_MSG); diff
-}
 
 fn alnum_spans(text: &str, ascii: bool) -> Vec<(usize, usize)> {
     let (mut spans, mut start) = (Vec::new(), None::<usize>);
@@ -110,16 +100,14 @@ fn step_diff_dedup(repo_dir: Option<&Path>, step: &Value, raw: &str, seen: &mut 
 }
 
 pub(crate) fn synthesize_task_outcome_diff(repo_dir: Option<&Path>, outcome: &str, steps: &[Value], edited_files: &[String], base_head: Option<&str>) -> String {
-    let (mut out, mut seen) = (String::new(), HashSet::new());
+    let (mut sections, mut seen) = (Vec::new(), HashSet::new());
     for st in steps {
         let raw = ["diff", "patch", "unified_diff"].iter().filter_map(|k| st[*k].as_str()).find(|x| !x.trim().is_empty()).unwrap_or("").trim();
         if let Some(chunk) = (!raw.is_empty()).then(|| step_diff_dedup(repo_dir, st, raw, &mut seen)).flatten() {
-            if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
-            out.push_str(&chunk);
-            if out.len() >= MAX_DIFF_BYTES { return cap_40kb(out); }
+            sections.extend(split_diff_sections(&chunk));
         }
     }
-    let Some(dir) = repo_dir.filter(|d| d.join(".git").exists()) else { return out; };
+    let Some(dir) = repo_dir.filter(|d| d.join(".git").exists()) else { return assemble_budgeted_diff(sections); };
     let (mut commits, mut checked, ob) = (Vec::new(), 0usize, outcome.as_bytes());
     for (si, ei) in alnum_spans(outcome, true) {
         let tok = &outcome[si..ei];
@@ -129,32 +117,25 @@ pub(crate) fn synthesize_task_outcome_diff(repo_dir: Option<&Path>, outcome: &st
         checked += 1;
         if let Some(full) = run_git(dir, &["rev-parse", "--verify", &format!("{tok}^{{commit}}")]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !commits.contains(s)) { commits.push(full); }
     }
-    let hints: Vec<String> = outcome.split(|c: char| c.is_whitespace() || "()[]<>\"'`,;:".contains(c)).filter_map(|raw| {
-        let t = raw.trim_matches(['.', '!', '?']).trim_start_matches("./");
-        if t.is_empty() || t.starts_with("http://") || t.starts_with("https://") || t.starts_with("/api/files/") || t.contains("..") { return None; }
-        let (stem, ext) = t.rsplit_once('.')?;
-        (!stem.is_empty() && (1..=10).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic())).then(|| t.to_string())
-    }).collect();
-    let matches_hint = |f: &str| hints.iter().any(|h| f.eq_ignore_ascii_case(h) || (f.len() > h.len() && f.as_bytes()[f.len() - h.len() - 1] == b'/' && f[f.len() - h.len()..].eq_ignore_ascii_case(h)));
+    let hints = extract_file_hints(outcome);
+    let matches_hint = |f: &str| hints.iter().any(|h| candidate_matches_hint(f, h));
     for sha in &commits {
-        let Some(names) = run_git(dir, &["diff-tree", "--no-commit-id", "--name-only", "-r", sha]) else { continue };
-        let non_lock: Vec<String> = names.lines().map(str::trim).filter(|f| !f.is_empty() && (!Path::new(f).file_name().and_then(|n| n.to_str()).is_some_and(|n| LOCKFILES.iter().any(|l| n.eq_ignore_ascii_case(l))) || matches_hint(f))).map(String::from).collect();
+        let Some(names) = run_git(dir, &["-c", "core.quotepath=false", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", sha]) else { continue };
+        let non_lock: Vec<String> = names.lines().map(str::trim).filter(|f| !f.is_empty() && (!Path::new(f).file_name().and_then(|n| n.to_str()).is_some_and(|n| LOCKFILES.iter().any(|l| n.eq_ignore_ascii_case(l))) || matches_hint(f))).map(|f| f.replace('\\', "/")).collect();
         let matched: Vec<String> = non_lock.iter().filter(|f| matches_hint(f)).cloned().collect();
-        let scoped = if !matched.is_empty() { matched } else if non_lock.len() <= 12 { non_lock } else { Vec::new() };
+        let scoped: &[String] = if matched.len() >= 2 { &non_lock } else if !matched.is_empty() { &matched } else if hints.is_empty() && non_lock.len() <= MAX_UNHINTED_COMMIT_FILES { &non_lock } else { &[] };
         if scoped.is_empty() { continue; }
-        let mut gargs = vec!["show", "--format=", "--unified=3", sha.as_str(), "--"]; gargs.extend(scoped.iter().map(String::as_str));
+        let mut gargs = vec!["-c", "core.quotepath=false", "show", "--format=", "--unified=3", sha.as_str(), "--"]; gargs.extend(scoped.iter().map(String::as_str));
         if let Some(d) = run_git(dir, &gargs).filter(|d| !d.trim().is_empty()) {
-            if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
-            out.push_str(&d);
-            if out.len() >= MAX_DIFF_BYTES { break; }
+            sections.extend(split_diff_sections(&d));
         }
     }
-    if out.trim().is_empty() && !edited_files.is_empty() {
-        let mut gargs = vec!["diff", "--unified=3", base_head.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("HEAD"), "--"];
+    if sections.is_empty() && !edited_files.is_empty() {
+        let mut gargs = vec!["-c", "core.quotepath=false", "diff", "--unified=3", base_head.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("HEAD"), "--"];
         gargs.extend(edited_files.iter().map(|s| s.trim()).filter(|f| !f.is_empty()));
-        if gargs.len() > 4 { if let Some(d) = run_git(dir, &gargs).filter(|d| !d.trim().is_empty()) { out = d; } }
+        if gargs.len() > 6 { if let Some(d) = run_git(dir, &gargs).filter(|d| !d.trim().is_empty()) { sections.extend(split_diff_sections(&d)); } }
     }
-    if out.trim().is_empty() { String::new() } else { cap_40kb(out) }
+    assemble_budgeted_diff(sections)
 }
 
 /// Extract optional live non-closing outcome text from `outcome`, `live_answer`, or `working_outcome`.
@@ -272,11 +253,44 @@ mod tests {
         git(&["add", "."]); git(&["commit", "-m", "update"]);
         let diff = synthesize_task_outcome_diff(Some(&dir), &format!("Styled #0b0d12 and fixed RuntimeSync.swift in {}.", git(&["rev-parse", "--short=12", "HEAD"])), &[], &[], None);
         assert!(diff.contains("RuntimeSync.swift") && diff.contains("+let x = 2") && !diff.contains("Other.swift") && !diff.contains("Cargo.lock"));
-        std::fs::write(dir.join("RuntimeSync.swift"), format!("{}\n", "let big_line_payload = 1234567890;\n".repeat(1600))).unwrap();
+        std::fs::write(dir.join("RuntimeSync.swift"), format!("{}\n", "let big_line_payload = 1234567890;\n".repeat(4500))).unwrap();
         let fb = synthesize_task_outcome_diff(Some(&dir), "Edited", &[], &["RuntimeSync.swift".into()], None);
-        assert!(fb.len() <= MAX_DIFF_BYTES && fb.ends_with(TRUNC_MSG));
+        assert!(fb.len() <= MAX_DIFF_BYTES && fb.contains("... (file diff truncated: +4501/-1 lines total)"));
         let step_d = synthesize_task_outcome_diff(None, "", &[json!({"file_path":"a.rs","diff":"--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new"}), json!({"file_path":"a.rs","diff":"diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new"})], &[], None);
         assert!((step_d.matches("@@ -1 +1 @@").count() == 1) && step_d.starts_with("diff --git a/a.rs b/a.rs\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthesizes_all_55_files_with_budgeted_exact_totals_and_wildcard_expansion() {
+        let dir = std::env::temp_dir().join(format!("hive-odiff-55-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("mac")).unwrap(); std::fs::create_dir_all(dir.join("web")).unwrap();
+        let git = |a: &[&str]| { let o = Command::new("git").args(["-C", &dir.to_string_lossy()]).args(a).output().unwrap(); assert!(o.status.success()); String::from_utf8_lossy(&o.stdout).trim().to_string() };
+        git(&["init"]); git(&["config", "user.email", "t@example.com"]); git(&["config", "user.name", "T"]);
+        let init_big: String = (0..1226).map(|i| format!("echo old_script_line_{i:04}_padding_payload_content\n")).collect();
+        let big_del: String = (0..1500).map(|i| format!("let retired_{i:04} = \"payload_{i:04}\"\n")).collect();
+        std::fs::write(dir.join("00_first_huge.sh"), &init_big).unwrap();
+        std::fs::write(dir.join("mac/ComposerOne.swift"), &big_del).unwrap();
+        std::fs::write(dir.join("mac/ComposerTwo.swift"), &big_del).unwrap();
+        for i in 0..52 { std::fs::write(dir.join(format!("web/mod_{i:02}.ts")), format!("export const m{i:02} = 1;\n")).unwrap(); }
+        git(&["add", "."]); git(&["commit", "-m", "base"]);
+        let next_big: String = (0..449).map(|i| format!("echo new_script_line_{i:04}_padding_payload_content\n")).collect();
+        std::fs::write(dir.join("00_first_huge.sh"), &next_big).unwrap();
+        std::fs::remove_file(dir.join("mac/ComposerOne.swift")).unwrap();
+        std::fs::remove_file(dir.join("mac/ComposerTwo.swift")).unwrap();
+        for i in 0..52 { std::fs::write(dir.join(format!("web/mod_{i:02}.ts")), format!("export const m{i:02} = 2;\n")).unwrap(); }
+        git(&["add", "-A"]); git(&["commit", "-m", "multi55"]);
+        let sha = git(&["rev-parse", "--short=12", "HEAD"]);
+
+        let d_wild = synthesize_task_outcome_diff(Some(&dir), &format!("Migrated in {sha}: removed `Composer*.swift` and updated `web/*`."), &[], &[], None);
+        assert!(d_wild.len() <= MAX_DIFF_BYTES && d_wild.matches("diff --git ").count() == 55);
+        assert!(d_wild.contains("+449/-1226 lines total") && d_wild.contains("+0/-1500 lines total") && d_wild.contains("web/mod_51.ts"));
+
+        let d_unhint = synthesize_task_outcome_diff(Some(&dir), &format!("Landed {sha}."), &[], &[], None);
+        assert!(d_unhint.len() <= MAX_DIFF_BYTES && d_unhint.matches("diff --git ").count() == 55);
+
+        let d_one = synthesize_task_outcome_diff(Some(&dir), &format!("Touched `web/mod_00.ts` in {sha}."), &[], &[], None);
+        assert!(d_one.matches("diff --git ").count() == 1 && d_one.contains("web/mod_00.ts"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

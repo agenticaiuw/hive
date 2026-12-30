@@ -75,9 +75,16 @@ fn slice_unified_diff_for_path(full_diff: &str, target: &str) -> Option<String> 
 }
 pub(super) fn resolve_historical_diff(hive: &Hive, base_dir: Option<&Path>, raw_path: &str, raw_commit: &str, task_id: i64) -> Option<(String, usize, usize)> {
     if !raw_commit.trim().is_empty() { if let Some(hit) = git_diff_for_file_at(base_dir, raw_path, Some(raw_commit.trim()), None) { return Some(hit); } }
+    let mut trunc_fallback: Option<(String, usize, usize)> = None;
     if task_id > 0 {
         if let Some(row) = hive.db.get("select coalesce(outcome_diff,'') as d, coalesce(outcome,'') as o from tasks where id=?", args!(task_id)) {
-            if let Some(sl) = slice_unified_diff_for_path(&s(&row["d"]), raw_path) { let (a, r) = count_unified_diff_lines(&sl); return Some((sl, a, r)); }
+            if let Some(sl) = slice_unified_diff_for_path(&s(&row["d"]), raw_path) {
+                let (a, r) = count_unified_diff_lines(&sl);
+                if !sl.contains("... (file diff truncated:") && !sl.contains("... (diff truncated") {
+                    return Some((sl, a, r));
+                }
+                trunc_fallback = Some((sl, a, r));
+            }
             let fpb = { let f = hive.task_folder(task_id); (!f.trim().is_empty()).then(|| std::path::PathBuf::from(f)) };
             let eff = base_dir.or(fpb.as_deref()).or(hive.repo.as_deref());
             for tok in s(&row["o"]).split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| (7..=40).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit()) && t.bytes().any(|b| matches!(b, b'a'..=b'f'))) {
@@ -85,7 +92,7 @@ pub(super) fn resolve_historical_diff(hive: &Hive, base_dir: Option<&Path>, raw_
             }
         }
     }
-    git_diff_for_file_at(base_dir, raw_path, None, None)
+    git_diff_for_file_at(base_dir, raw_path, None, None).or(trunc_fallback)
 }
 pub(super) fn handle_task_inspector(hive: &Hive, tid: i64) -> Res {
     let Some(t) = hive.db.get("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.mode,'worker') as mode, coalesce(t.provider,'') as t_provider, coalesce(t.model,'') as t_model, coalesce(t.effort,'') as t_effort, coalesce(a.kind,'') as a_provider, coalesce(a.model,'') as a_model, coalesce(a.effort,'') as a_effort, coalesce(a.role,'') as agent_role, coalesce(json_extract(r.context,'$.folder'),'') as folder, coalesce(r.context,'{}') as req_ctx from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(tid)) else { return Res::err(404, "No such task."); };
@@ -163,6 +170,9 @@ mod tests {
         assert!(s(&get_j("/api/file-preview", &[("path", "src/a.rs"), ("base_dir", &repo.to_string_lossy()), ("diff", "1"), ("commit", &sha_c2)])["diff"]).contains("let v = 2"));
         let fp_t = get_j("/api/file-preview", &[("path", "src/a.rs"), ("base_dir", &repo.to_string_lossy()), ("diff", "1"), ("task_id", &tid.to_string())]);
         assert!(s(&fp_t["diff"]).contains("+new") && !s(&fp_t["diff"]).contains("+y"));
+        let tid_trunc = hive.db.run("insert into tasks(project,title,quote,status,agent_id,mode,outcome,outcome_diff,at,updated) values('demo','Trunc','Trunc','done',?,'direct',?,?,?,?)", args!(aid, format!("Landed {sha_c2}"), "diff --git a/src/a.rs b/src/a.rs\n... (file diff truncated: +1/-1 lines total)\n", ts, ts));
+        let fp_tr = get_j("/api/file-preview", &[("path", "src/a.rs"), ("base_dir", &repo.to_string_lossy()), ("diff", "1"), ("task_id", &tid_trunc.to_string())]);
+        assert!(s(&fp_tr["diff"]).contains("let v = 2"));
         let insp = get_j(&format!("/api/tasks/{tid}/inspector"), &[]);
         assert_eq!((insp["ok"].as_bool(), insp["task_id"].as_i64(), insp["token_usage"]["total"].as_i64(), insp["token_usage"]["cached"].as_i64()), (Some(true), Some(tid), Some(1200), Some(400)));
         assert!(insp["context_brief"].is_object() && insp["guards"].as_array().unwrap().len() >= 2 && insp["routing"]["provider"] == "codex" && insp["routing"]["model"] == "gpt-5" && insp["routing"]["fallbacks"].as_array().unwrap().len() == 1 && insp["routing"]["quotas"]["providers"].is_object() && insp["autonomy"]["autonomy_mode"].is_string() && insp["autonomy"]["approval_policies"].is_array());

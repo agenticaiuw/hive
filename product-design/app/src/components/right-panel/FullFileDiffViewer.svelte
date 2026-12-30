@@ -3,7 +3,7 @@
   import { hiveNative } from '../../lib/bridge.js';
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
   import type { FilePreviewResponse } from '../../lib/types/hive.js';
-  import { formatHunkQuoteText, highlightCodeLine, mergeFileWithInlineDiff, nearestHunkForFraction } from '../../lib/utils/diff.js';
+  import { formatHunkQuoteText, highlightCodeLine, isTruncatedDiffText, mergeFileWithInlineDiff, nearestHunkForFraction } from '../../lib/utils/diff.js';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
 
@@ -29,7 +29,8 @@
   });
 
   const baseName = $derived(path.split('/').pop() || path), isMedia = $derived(data?.kind === 'image' || data?.kind === 'video' || data?.kind === 'audio');
-  const merged = $derived(mergeFileWithInlineDiff(data?.content ?? '', inlineDiff || data?.diff || ''));
+  const effectiveDiff = $derived(!inlineDiff || (isTruncatedDiffText(inlineDiff) && data?.diff && !isTruncatedDiffText(data.diff)) ? (data?.diff || inlineDiff || '') : inlineDiff);
+  const merged = $derived(mergeFileWithInlineDiff(data?.content ?? '', effectiveDiff));
   const safeHunkIdx = $derived(merged.hunks.length ? ((hunkIdx % merged.hunks.length) + merged.hunks.length) % merged.hunks.length : 0);
   const activeHunk = $derived(merged.hunks[safeHunkIdx] ?? null), qLow = $derived(findQuery.trim().toLowerCase());
   const jumpLn = $derived(findQuery.trim().startsWith(':') ? Number(findQuery.trim().slice(1)) : (initialLine ?? 0));
@@ -123,6 +124,7 @@
   {:else if data?.kind === 'image' && data.raw_url}<div class="rp-scroll"><img src={data.raw_url} alt={data.name} style="max-width:100%;border-radius:8px" /></div>
   {:else if data?.kind === 'video' && data.raw_url}<div class="rp-scroll"><!-- svelte-ignore a11y_media_has_caption --><video controls playsinline preload="metadata" src={data.raw_url} style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>
   {:else if data?.kind === 'audio' && data.raw_url}<div class="rp-scroll"><audio controls preload="metadata" src={data.raw_url} style="width:100%"></audio></div>
+  {:else if diffRows.length === 0}<div class="rp-scroll muted" data-empty-diff-fallback="1">{data?.deleted ? 'File was deleted in this change.' : 'Diff preview unavailable for this file.'}</div>
   {:else}
     <div class="code-stage">
       <!-- svelte-ignore a11y_no_static_element_interactions -->

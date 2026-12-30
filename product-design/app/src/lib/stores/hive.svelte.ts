@@ -3,7 +3,7 @@ import { hiveNative } from '../bridge.js';
 import type { ComposerSubmitPayload, ComposerTarget, InlineQuotePayload } from '../types/composer.js';
 import type { AuthStatus, HiveApproval, HiveProject, HiveState, HiveSubagent, HiveTask, MainRoute, OutboxEntry, ProjectTab, SettingsTab, SidebarSessionSummary, TaskContextMenuState, TaskOutcome, TimelinePrompt } from '../types/hive.js';
 import { formatLocalPathRef } from '../utils/inline-quotes.js';
-import { cleanLabel, isTaskDone, isTaskUnread, projectLabel } from '../utils/format.js';
+import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel } from '../utils/format.js';
 
 const OUTBOX_KEY = 'hive.outbox.v1', STANDALONE_SLUGS = new Set(['', 'general', '_general', 'scratch']);
 const TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|timeout|timed out|abort|econn|socket|unreachable|connection|refused|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
@@ -65,8 +65,11 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   function getTaskStepper(taskId: number | null = selectedTaskId): TaskStepperSnapshot | null {
     if (!taskId) return null;
     const cur = state.tasks.find((t) => t.id === taskId) ?? (fallbackTask?.id === taskId ? fallbackTask : null), curCanon = canonicalProjectSlug(cur?.project ?? projectSlug, state.projects).toLowerCase(), curSess = !curCanon && cur ? sessionKeyOf(cur) : '';
-    const sameProj = visibleTasks.filter((t) => { const tc = canonicalProjectSlug(t.project, state.projects).toLowerCase(); return curCanon ? tc === curCanon : (!tc && (!curSess || sessionKeyOf(t) === curSess)); }).sort((a, b) => Number(isTaskUnread(b)) - Number(isTaskUnread(a)) || Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0) || b.id - a.id);
-    const ids = sameProj.map((t) => t.id); if (!ids.includes(taskId)) ids.unshift(taskId);
+    const matchesTab = (t: HiveTask, tab: ProjectTab): boolean => tab === 'not_started' ? (isTaskNotStarted(t) || t.status === 'needs') : tab === 'in_progress' ? isTaskInProgress(t) : tab === 'done' ? isTaskDone(t) : true;
+    const sameProj = visibleTasks.filter((t) => { const tc = canonicalProjectSlug(t.project, state.projects).toLowerCase(); return curCanon ? tc === curCanon : (!tc && (!curSess || sessionKeyOf(t) === curSess)); });
+    const tabScoped = curCanon && projectTab !== 'prompts' && cur && matchesTab(cur, projectTab) ? sameProj.filter((t) => matchesTab(t, projectTab)) : sameProj;
+    const sorted = tabScoped.sort((a, b) => Number(isTaskUnread(b)) - Number(isTaskUnread(a)) || Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0) || b.id - a.id);
+    const ids = sorted.map((t) => t.id); if (!ids.includes(taskId)) ids.unshift(taskId);
     const index = ids.indexOf(taskId), hasPrev = index > 0, hasNext = index >= 0 && index < ids.length - 1;
     return { taskId, projectSlug: curCanon, index, total: ids.length, hasPrev, hasNext, prevId: hasPrev ? (ids[index - 1] ?? null) : null, nextId: hasNext ? (ids[index + 1] ?? null) : null, ids };
   }
@@ -91,7 +94,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   }
   async function refreshState(force = false): Promise<void> {
     if (authStatus === 'unauthenticated') return;
-    try { const res = await fetchDashboardState(force); if (res.changed && res.state) { state = res.state; const d = res.state.developer_mode ?? res.state.dev_mode; if (typeof d === 'boolean') devMode = d; } error = ''; if (outboxEntries.length > 0) void flushOutbox(); }
+    try { const res = await fetchDashboardState(force); if (res.changed && res.state) { state = res.state; const d = res.state.developer_mode ?? res.state.dev_mode; if (typeof d === 'boolean') devMode = d; if (route === 'project' && selectedTaskId && !projectSlug) { const cur = state.tasks.find((x) => x.id === selectedTaskId); if (cur?.project) projectSlug = cur.project; } } error = ''; if (outboxEntries.length > 0) void flushOutbox(); }
     catch (e) { if (e instanceof HttpError && (e.status === 401 || e.status === 403) && hiveNative.platform === 'web') { authStatus = 'unauthenticated'; authError = e.message; } else error = e instanceof Error ? e.message : 'Unable to reach Hive server.'; } finally { loading = false; }
   }
   const applyUrlDeepLink = (loc: Pick<Location, 'hash' | 'search' | 'pathname'> = window.location): void => { const h = loc.hash ?? '', tm = h.match(/(?:^#|&)task=(\d+)/), pm = h.match(/(?:^#|&)project=([^&]+)/); if (tm) openTask(Number(tm[1])); else if (pm?.[1]) openProject(decodeURIComponent(pm[1])); };
@@ -111,7 +114,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   async function loadOutcome(tid: number, force = false): Promise<TaskOutcome | null> {
     if (!force && outcomeCache[tid]) return outcomeCache[tid] ?? null;
     outcomeLoading = { ...outcomeLoading, [tid]: true };
-    try { const d = await fetchTaskOutcome(tid); outcomeCache = { ...outcomeCache, [tid]: d }; return d; } catch { return null; } finally { outcomeLoading = { ...outcomeLoading, [tid]: false }; }
+    try { const d = await fetchTaskOutcome(tid); outcomeCache = { ...outcomeCache, [tid]: d }; if (route === 'project' && selectedTaskId === tid && !projectSlug && d.project) projectSlug = d.project; return d; } catch { return null; } finally { outcomeLoading = { ...outcomeLoading, [tid]: false }; }
   }
   async function loadTimeline(slug: string, beforeAt?: number): Promise<void> {
     if (!slug) return;

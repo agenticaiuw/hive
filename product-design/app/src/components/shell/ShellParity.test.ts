@@ -259,13 +259,14 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     unmount(comp);
   });
 
-  it('enforces TopBar counts/runtime transfer AND strictly same-project < > task stepper (never jumps across projects)', async () => {
+  it('enforces TopBar counts/runtime transfer, clean Task Detail topbar, AND strictly same-project tab-aligned < > stepper', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(okJson({ ok: true, id: 1, title: 'Task', status: 'done', outcome: 'Done', prompts: [] }));
     const store = createHiveStore(), rp = createRightPanelStore(localStorage);
     store.setStateForTest({
       projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
       tasks: [
         { id: 1, title: 'Alpha A', project: 'alpha', status: 'done', updated: 3000, reviewed_at: 0 },
+        { id: 5, title: 'Alpha C', project: 'alpha', status: 'done', updated: 2500, reviewed_at: 2500 },
         { id: 2, title: 'Alpha B', project: 'alpha', status: 'working', updated: 2000 },
         { id: 3, title: 'Beta X', project: 'beta', status: 'done', updated: 9000, reviewed_at: 0 },
         { id: 4, title: 'Beta Y', project: 'beta', status: 'done', updated: 8000, reviewed_at: 0 },
@@ -276,7 +277,7 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
 
-    // TopBar counts + Done Mark all read + Runtime transfer popover
+    // TopBar counts + Done Mark all read + Runtime transfer popover on project list
     expect(host.querySelector('[data-tab-count="not_started"]')?.textContent).toBe('0');
     expect(host.querySelector('[data-tab-count="in_progress"]')?.textContent).toBe('1');
     expect(host.querySelector('[data-tab-count="done"]')?.textContent).toBe('1');
@@ -284,20 +285,36 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     host.querySelector<HTMLButtonElement>('[data-runtime-indicator]')!.click(); flushSync();
     expect(host.querySelector('[data-runtime-popover="1"] [data-transfer-target="vm"]')).not.toBeNull();
 
-    // Strictly same-project < > stepper: open Alpha A (#1) -> only [1, 2], NEVER Beta (#3, #4)!
+    // Inside Task Detail: TopBar hides project tabs, Mark all read, and runtime pill; shows clean Back button; zero duplicate inline stepper!
     store.openTask(1); flushSync();
-    expect(store.taskStepper?.ids).toEqual([1, 2]);
+    expect(host.querySelector('.topbar [role="tablist"]')).toBeNull();
+    expect(host.querySelector('[data-topbar-mark-all-read="1"]')).toBeNull();
+    expect(host.querySelector('[data-runtime-indicator]')).toBeNull();
+    expect(host.querySelector('[data-detail-stepper="1"]')).toBeNull();
+    expect(host.querySelector('[data-topbar-back="1"]')?.textContent?.trim()).toBe('alpha');
+
+    // Strictly same-project + tab-aligned < > stepper on Done tab: only [1, 5] (never working #2 or Beta #3/#4)!
+    expect(store.taskStepper?.ids).toEqual([1, 5]);
     const prevBtn = host.querySelector<HTMLButtonElement>('[data-stepper-prev="1"]')!;
     const nextBtn = host.querySelector<HTMLButtonElement>('[data-stepper-next="1"]')!;
     expect(prevBtn.disabled).toBe(true);
     expect(nextBtn.disabled).toBe(false);
     expect(store.stepTask(-1)).toBeNull();
     nextBtn.click(); flushSync();
-    expect(store.selectedTaskId).toBe(2);
+    expect(store.selectedTaskId).toBe(5);
     expect(store.projectSlug).toBe('alpha');
     expect(host.querySelector<HTMLButtonElement>('[data-stepper-next="1"]')!.disabled).toBe(true);
     expect(store.stepTask(1)).toBeNull();
-    expect(store.projectSlug).toBe('alpha');
+
+    // TopBar Back button returns cleanly to project list and restores project tabs
+    host.querySelector<HTMLButtonElement>('[data-topbar-back="1"]')!.click(); flushSync();
+    expect(store.selectedTaskId).toBeNull();
+    expect(host.querySelector('.topbar [role="tablist"]')).not.toBeNull();
+
+    // On Prompts tab, stepper covers all same-project tasks [1, 5, 2], still NEVER Beta (#3, #4)!
+    store.openProject('alpha', 'prompts');
+    store.openTask(1); flushSync();
+    expect(store.taskStepper?.ids).toEqual([1, 5, 2]);
     unmount(app);
 
     // Verify mobile.css + index.html responsive/PWA requirements

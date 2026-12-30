@@ -9,6 +9,8 @@
 
   interface Props { target: ComposerTarget; projectSlug?: string; devMode?: boolean; disabled?: boolean; canQueue?: boolean; onsubmit?: (p: ComposerSubmitPayload) => void; onqueue?: (p: ComposerSubmitPayload) => void; onquote?: () => InlineQuotePayload | null | void; ondictate?: () => void; oncleartarget?: () => void; }
   const MODELS = ['auto', 'sonnet', 'opus'] as const, EFFORTS = ['auto', 'medium', 'high'] as const;
+  const MODEL_LABELS: Record<(typeof MODELS)[number], string> = { auto: 'Model: Auto', sonnet: 'Sonnet', opus: 'Opus' };
+  const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = { auto: 'Effort: Auto', medium: 'Effort: Med', high: 'Effort: High' };
   let { target, projectSlug = '', devMode = false, disabled = false, canQueue = false, onsubmit, onqueue, onquote, ondictate, oncleartarget }: Props = $props();
   let editorEl = $state<HTMLDivElement | null>(null), fileInput = $state<HTMLInputElement | null>(null);
   let hasContent = $state(false), modelIdx = $state(0), effortIdx = $state(0), dragging = $state(false);
@@ -19,7 +21,7 @@
   const targetKey = $derived(draftStorageKey(target)), mentionProject = $derived(projectSlug.trim() || (target.kind === 'project' ? target.slug : ''));
   const isMobile = $derived(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px), (hover: none) and (pointer: coarse)').matches);
   const queueShortcut = $derived(typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '') ? '⌥↵' : 'Alt+↵');
-  const placeholder = $derived(target.kind === 'home' ? 'Ask Hive anything...' : target.kind === 'project' ? `Ask in ${target.slug}...` : target.kind === 'task' ? `Follow up on #${target.taskId}...` : target.kind === 'decision' ? `Reply to decision #${target.taskId}...` : `Message ${target.name}...`);
+  const placeholder = $derived(target.kind === 'home' ? 'Ask Hive anything...' : target.kind === 'project' ? `Ask in ${target.slug}...` : target.kind === 'task' ? (devMode ? `Follow up on #${target.taskId}...` : 'Follow up on this task...') : target.kind === 'decision' ? (devMode ? `Reply to decision #${target.taskId}...` : 'Reply to this decision...') : `Message ${target.name}...`);
   const targetChip = $derived.by(() => target.kind === 'task' ? `Replying to ${cleanLabel(target.title) || `Task #${target.taskId}`}` : target.kind === 'decision' ? `Decision: ${cleanLabel(target.question) || `Task #${target.taskId}`}` : target.kind === 'subagent' ? `Subagent: ${cleanLabel(target.name)}` : '');
   const mentionResults = $derived.by(() => {
     if (!mentionMatch) return [] as ProjectFileEntry[];
@@ -147,7 +149,7 @@
         <input bind:this={fileInput} type="file" multiple hidden onchange={() => { if (fileInput?.files) { attachFiles(fileInput.files, false); fileInput.value = ''; } }} />
         <button type="button" class="dock-btn" {disabled} aria-label="Attach files" onclick={() => fileInput?.click()}>+</button>
         <button type="button" class={['dock-btn', voiceActive && 'is-active']} {disabled} aria-label="Dictate message" aria-pressed={voiceActive} onclick={() => ondictate?.()}>Mic</button>
-        {#if devMode}<button type="button" class="dock-btn" {disabled} onclick={() => { modelIdx = (modelIdx + 1) % MODELS.length; }}>{MODELS[modelIdx]}</button><button type="button" class="dock-btn" {disabled} onclick={() => { effortIdx = (effortIdx + 1) % EFFORTS.length; }}>{EFFORTS[effortIdx]}</button>{/if}
+        {#if devMode}<button type="button" class="dock-btn" data-composer-model="1" aria-label="Cycle model" {disabled} onclick={() => { modelIdx = (modelIdx + 1) % MODELS.length; }}>{MODEL_LABELS[MODELS[modelIdx]!]}</button><button type="button" class="dock-btn" data-composer-effort="1" aria-label="Cycle effort" {disabled} onclick={() => { effortIdx = (effortIdx + 1) % EFFORTS.length; }}>{EFFORT_LABELS[EFFORTS[effortIdx]!]}</button>{/if}
       </div>
       <div class="dock-send-wrap" data-can-queue={canQueue ? '1' : '0'}><button type="submit" class="dock-send" disabled={disabled || !hasContent}>Send</button></div>
     </div>
