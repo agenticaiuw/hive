@@ -1026,8 +1026,9 @@ struct InfluenceDisclosureView: View {
 
 // A run of tool calls reads as one quiet line that opens on a click to reveal args & outputs.
 struct StepsView: View {
-    let steps: [ChatEntry]; var projectSlug: String? = nil; var baseDir: String? = nil
+    let steps: [ChatEntry]; var projectSlug: String? = nil; var baseDir: String? = nil; var isWorking = true
     @Binding var open: Bool; @State private var openSteps: Set<Int> = []
+    @Environment(\.stepStreamActive) private var streamActive
     private func icon(for kind: String) -> String {
         ["edit": "pencil", "read": "doc.text", "cmd": "terminal", "agent": "arrow.turn.up.right", "subagent": "person.2", "task": "checklist", "browser": "globe"][kind] ?? "wrench"
     }
@@ -1040,25 +1041,31 @@ struct StepsView: View {
         return (t.isEmpty || IdeStore.isRawJSONPayload(t) || low.hasPrefix("<!doctype html") || low.hasPrefix("<html")) ? "" : IdeStore.stripTrailingEndTurn(t)
     }
     private func hasBody(_ s: ChatEntry) -> Bool { !s.stepInput.isEmpty || !displayOutput(s.stepOutput).isEmpty || (!s.detail.isEmpty && !IdeStore.isRawJSONPayload(s.detail)) }
-    static func coalesceSteps(_ raw: [ChatEntry]) -> [ChatEntry] {
+    static func coalesceSteps(_ raw: [ChatEntry], isWorking: Bool = true) -> [ChatEntry] {
         var out: [ChatEntry] = []
         let norm = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         for st in raw {
             let k = norm(st.stepKind), t = norm(st.text), inp = norm(st.stepInput)
             let hit = !t.isEmpty ? out.lastIndex(where: { p in
-                norm(p.stepKind) == k && norm(p.text) == t && (p.stepBadge == "running" || norm(p.stepInput) == inp || p.stepInput.isEmpty || inp.isEmpty) && (p.at == 0 || st.at == 0 || abs(st.at - p.at) <= 30_000)
+                let pk = norm(p.stepKind), pRun = TraceCraftHelpers.isRunningStepStatus(p.stepBadge)
+                let kindOk = pk == k || pk.isEmpty || k.isEmpty || pk == "tool" || k == "tool"
+                let lblOk = TraceCraftHelpers.stepLabelsMatch(p.text, st.text) || (!inp.isEmpty && !p.stepInput.isEmpty && TraceCraftHelpers.stepLabelsMatch(p.stepInput, st.stepInput))
+                return kindOk && lblOk && (pRun || ((norm(p.stepInput) == inp || p.stepInput.isEmpty || inp.isEmpty) && (p.at == 0 || st.at == 0 || abs(st.at - p.at) <= 30_000)))
             }) : nil
             if let idx = hit {
                 var prev = out[idx]
-                if !st.stepInput.isEmpty { prev.stepInput = st.stepInput }
+                prev.text = TraceCraftHelpers.preferFullerLabel(prev.text, st.text)
+                if !st.stepInput.isEmpty && st.stepInput.count >= prev.stepInput.count { prev.stepInput = st.stepInput }
                 if !st.stepOutput.isEmpty { prev.stepOutput = st.stepOutput }
                 if !st.stepDiff.isEmpty { prev.stepDiff = st.stepDiff }
                 if !st.detail.isEmpty { prev.detail = st.detail }
                 prev.stepAdded = max(prev.stepAdded, st.stepAdded); prev.stepRemoved = max(prev.stepRemoved, st.stepRemoved)
-                if st.stepBadge != "running" || prev.stepBadge.isEmpty { prev.stepBadge = st.stepBadge }
+                if !TraceCraftHelpers.isRunningStepStatus(st.stepBadge) || prev.stepBadge.isEmpty { prev.stepBadge = st.stepBadge }
                 prev.at = max(prev.at, st.at); out[idx] = prev
             } else { out.append(st) }
         }
+        let tailStart = isWorking ? (out.lastIndex(where: { !TraceCraftHelpers.isRunningStepStatus($0.stepBadge) }).map { $0 + 1 } ?? 0) : out.count
+        for i in 0..<tailStart where TraceCraftHelpers.isRunningStepStatus(out[i].stepBadge) { out[i].stepBadge = "" }
         return out
     }
     @ViewBuilder private func terminalText(_ raw: String, fallbackColor: Color = Ink.muted) -> some View {
@@ -1104,7 +1111,7 @@ struct StepsView: View {
         }.padding(.leading, 16).padding(.vertical, 3)
     }
     var body: some View {
-        let list = Self.coalesceSteps(steps)
+        let list = Self.coalesceSteps(steps, isWorking: isWorking && streamActive)
         let single = list.count == 1
         VStack(alignment: .leading, spacing: 6) {
             if single, let first = list.first { stepRow(first, expandable: hasBody(first), expanded: open) { open.toggle() } }

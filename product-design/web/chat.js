@@ -2,6 +2,10 @@
 const _tc = import.meta.url.startsWith('data:') ? null : await import('./trace-craft.js').catch(() => null);
 export const summarizeStepGroup = (...a) => (_tc ? _tc.summarizeStepGroup(...a) : `${(a[0] || []).length} steps`);
 export const renderAnsiAndFileLinksHtml = (...a) => (_tc ? _tc.renderAnsiAndFileLinksHtml(...a) : (a[1] ? a[1](a[0]) : String(a[0] ?? '')));
+const isRunSt = raw => (_tc ? _tc.isRunningStepState(raw) : /^(running|working|in_?progress|pending|started)$/i.test(String(raw || '').trim()));
+const stepLblMatch = (a, b) => (_tc ? _tc.stepLabelsMatch(a, b) : String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase());
+const fullerLbl = (a, b) => (_tc ? _tc.preferFullerStepLabel(a, b) : (String(b || '').trim() || String(a || '').trim()));
+const settleRunSteps = (xs, w = true) => (_tc ? _tc.settleStaleRunningSteps(xs, w) : xs);
 export const MAX_ATTACHMENT = 25 * 1024 * 1024;
 const isEndTurnObj = v => Boolean(v && typeof v === 'object' && !Array.isArray(v) && (typeof v.done === 'boolean' || v.tool === 'end_turn' || v.name === 'end_turn'));
 export function stripTrailingEndTurn(raw) {
@@ -23,7 +27,7 @@ function markStaleRunning(task, logs) {
   const working = task?.status === 'working';
   let lastTurn = -1;
   for (let i = logs.length - 1; i >= 0; i--) { const w = String(logs[i]?.who || ''); if (w.startsWith('owner') || w === 'agent' || w === 'done') { lastTurn = i; break; } }
-  const stale = (r, i) => r?.who === 'tool-item' && String(r.text || '').includes('inProgress') && (!working || i < lastTurn);
+  const stale = (r, i) => r?.who === 'tool-item' && /"(?:inProgress|in_progress|running|working|started)"/i.test(String(r.text || '')) && (!working || i < lastTurn);
   return logs.some(stale) ? logs.map((r, i) => stale(r, i) ? { ...r, _staleRunning: true } : r) : logs;
 }
 // Route the selected Hive task's replies without changing the source transcript
@@ -1016,7 +1020,7 @@ export function stepInfo(r) {
     const rawArgs = v.arguments ?? v.args ?? v.parameters;
     let args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
     if (typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) try { const parsed = JSON.parse(rawArgs); if (parsed && typeof parsed === 'object') args = parsed; } catch {}
-    const badge = v.status === 'failed' ? 'failed' : (v.status === 'inProgress' && !r._staleRunning) ? 'running' : '';
+    const badge = (v.status === 'failed' || v.status === 'error') ? 'failed' : (isRunSt(v.status) && !r._staleRunning) ? 'running' : '';
     const output = String(v.output || '').trim().slice(0, 12000);
     const pick = (...ks) => ks.map(k => String(args[k] ?? '').trim()).find(Boolean) || '';
     if (r.who === 'edit' || isEditTool(name)) {
@@ -1056,7 +1060,7 @@ export function stepInfo(r) {
     }
     if (['run_command', 'mac_shell', 'vm_shell', 'windows_shell', 'bash'].includes(low)) {
       const cmd = pick('command', 'CommandLine', 'toolSummary');
-      return { key: v.id, kind: 'cmd', label: cmd ? `$ ${cmd.split('\n')[0].slice(0, 110)}` : name, badge, added: 0, removed: 0, input: cmd.slice(0, 400), output, detail: output };
+      return { key: v.id, kind: 'cmd', label: cmd ? `$ ${cmd.split('\n')[0].slice(0, 180)}` : name, badge, added: 0, removed: 0, input: cmd.slice(0, 400), output, detail: output };
     }
     if (low.startsWith('browser_')) {
       const u = pick('url', 'text'), verb = name.replace(/^browser_/, '').replace(/_/g, ' ');
@@ -1114,7 +1118,7 @@ const LOG_SKIP_TOOLS = new Set(['end_turn', 'ui', 'set_view_state']);
 const isRawJsonBlob = raw => { const s = String(raw || '').trim(); if (!s || (s[0] !== '{' && s[0] !== '[')) return false; if (/^\{\s*"/.test(s)) return true; try { const v = JSON.parse(s); return Boolean(v && typeof v === 'object'); } catch { return false; } };
 const isInternalUiHtml = raw => /^(?:<!doctype\b|<html\b|<head\b|<body\b|<style\b|<script\b|<div\s+class="v5-|<aside\s+id="v5-)/i.test(String(raw || '').trim());
 const normLogKey = s => String(s || '').replace(/\s+/g, ' ').trim();
-export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSub = false, stepInfoFn = stepInfo } = {}) {
+export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSub = false, stepInfoFn = stepInfo, isWorking = true } = {}) {
   const out = [], calls = new Map();
   let lastNonOwnerNorm = '';
   for (const r of list || []) {
@@ -1135,6 +1139,7 @@ export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSu
       row = tx === r.text ? r : { ...r, text: tx };
     }
     if (!isStep) {
+      if (who === 'session input' && out.at(-1)?.who === 'session input' && normLogKey(out.at(-1)?.text) === normLogKey(row.text)) continue;
       const item = repTaskId ? { ...row, task_id: row.task_id || repTaskId } : row;
       if (who === 'thinking' || who === 'thought') { const p = out.at(-1); if (p?.thinking) { p.entries.push(item); p.text += `\n\n${item.text}`; } else out.push({ id: item.id || out.length + 1, who: 'thinking', thinking: true, ...(item.task_id ? { task_id: item.task_id } : {}), at: Number(item.at || 0), text: item.text, entries: [item], durationMs: 0 }); }
       else out.push(item);
@@ -1143,12 +1148,32 @@ export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSu
     if (!rawSub && (who === 'tool-item' || who === 'tool') && rawTxt.startsWith('{')) { try { const v = JSON.parse(rawTxt); if (LOG_SKIP_TOOLS.has(String(v.tool || v.command || v.type || '').toLowerCase())) continue; } catch {} }
     const st = stepInfoFn(row);
     if (!rawSub && (!st.label || isRawJsonBlob(st.label) || (st.label.startsWith('{') && clean && !clean(st.label)))) continue;
-    if (st.key && calls.has(st.key)) { const prev = calls.get(st.key); Object.assign(prev, st, { added: Math.max(prev.added || 0, st.added || 0), removed: Math.max(prev.removed || 0, st.removed || 0), diff: st.diff || prev.diff || '', filePath: st.filePath || prev.filePath || '', input: st.input || prev.input || '', output: st.output || prev.output || '' }); continue; }
+    const mergeStep = (prev, next) => Object.assign(prev, next, {
+      label: fullerLbl(prev.label, next.label),
+      badge: !isRunSt(next.badge) || !prev.badge ? (next.badge || '') : prev.badge,
+      added: Math.max(prev.added || 0, next.added || 0), removed: Math.max(prev.removed || 0, next.removed || 0),
+      diff: next.diff || prev.diff || '', filePath: next.filePath || prev.filePath || '',
+      input: (next.input && next.input.length >= (prev.input || '').length) ? next.input : (prev.input || next.input || ''),
+      output: next.output || prev.output || '', detail: next.detail || prev.detail || '',
+    });
+    if (st.key && calls.has(st.key)) { mergeStep(calls.get(st.key), st); continue; }
+    const curSteps = out.at(-1)?.steps;
+    let prevMatch = null;
+    if (curSteps) {
+      for (let j = curSteps.length - 1; j >= 0; j--) {
+        const p = curSteps[j], kindOk = p.kind === st.kind || !p.kind || !st.kind || p.kind === 'tool' || st.kind === 'tool';
+        if (kindOk && isRunSt(p.badge) && (stepLblMatch(p.label, st.label) || (p.input && st.input && stepLblMatch(p.input, st.input)))) { prevMatch = p; break; }
+      }
+    }
+    if (prevMatch) { mergeStep(prevMatch, st); if (st.key) calls.set(st.key, prevMatch); continue; }
     const step = { ...st }; if (st.key) calls.set(st.key, step);
     if (!out.at(-1)?.steps) out.push({ id: row.id || out.length + 1, steps: [] });
     out.at(-1).steps.push(step);
   }
-  for (const b of out) if (b.steps) b.summaryLabel = summarizeStepGroup(b.steps); else if (b.thinking) { const d = b.entries.reduce((n, e) => n + Math.max(0, Number(e.durationMs ?? e.duration_ms ?? 0)), 0), ts = b.entries.map(e => Number(e.at || 0)).filter(n => n > 0); b.durationMs = d > 0 ? d : (ts.length >= 2 ? Math.max(...ts) - Math.min(...ts) : 0); }
+  out.forEach((b, idx) => {
+    if (b.steps) { settleRunSteps(b.steps, Boolean(isWorking) && idx === out.length - 1); b.summaryLabel = summarizeStepGroup(b.steps); }
+    else if (b.thinking) { const d = b.entries.reduce((n, e) => n + Math.max(0, Number(e.durationMs ?? e.duration_ms ?? 0)), 0), ts = b.entries.map(e => Number(e.at || 0)).filter(n => n > 0); b.durationMs = d > 0 ? d : (ts.length >= 2 ? Math.max(...ts) - Math.min(...ts) : 0); }
+  });
   return out;
 }
 

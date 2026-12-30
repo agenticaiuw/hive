@@ -778,6 +778,7 @@ struct CalmRailRightPanel: View {
     }
     @ViewBuilder private func subagentDetailBody(_ sub: SubagentItem) -> some View {
         SubagentHistoryBody(sub: sub, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
+            .environment(\.stepStreamActive, sub.isWorking)
     }
     private func subIconBtn(_ icon: String, size: CGFloat = 13, help: String, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {

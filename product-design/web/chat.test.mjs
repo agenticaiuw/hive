@@ -1345,3 +1345,36 @@ test('Clickable rule citations auto-link in prose, route hive://rule/<id>, and f
   assert.ok(missEls['kb-note'].innerHTML.includes('Rule R999'));
 });
 
+test('Subagent step coalescer merges truncated running+completed command twins and settles stale running pills', async () => {
+  const { foldLogBlocks } = await import('./chat.js');
+  const { stepLabelsMatch } = await import('./trace-craft.js');
+  const shortRun = '$ ffprobe -v error -show_entries format=duration,size,bit_rat...';
+  const fullDone = '$ ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec';
+  assert.equal(stepLabelsMatch(shortRun, fullDone), true);
+  assert.equal(stepLabelsMatch('$ ls -la /tmp...', '$ ls -la /tmp/a'), false, 'short <24 char prefix must not false-merge');
+  const rows = [
+    { id: 1, who: 'session input', text: 'System prompt' },
+    { id: 2, who: 'session input', text: 'System prompt' },
+    { id: 3, who: 'tool-item', text: JSON.stringify({ id: 'c1', tool: 'run_command', status: 'inProgress', arguments: { command: 'ffprobe -v error -show_entries format=duration,size,bit_rat...' } }) },
+    { id: 4, who: 'command', text: `${fullDone}\ncodec=h264` },
+    { id: 5, who: 'tool-item', text: JSON.stringify({ id: 'c2', tool: 'run_command', status: 'inProgress', arguments: { command: 'ls -la /var/work/project/output/work /var/work/project...' } }) },
+    { id: 6, who: 'command', text: '$ ls -la /var/work/project/output/work /var/work/project/output/final\nclip.mp4' },
+    { id: 7, who: 'tool-item', text: JSON.stringify({ id: 'c3', tool: 'run_command', status: 'inProgress', arguments: { command: 'ffprobe -v error -select_streams v:0 -read_intervals 38.6%3...' } }) },
+    { id: 8, who: 'tool-item', text: JSON.stringify({ id: 'c4', tool: 'read_file', status: 'completed', arguments: { path: 'output/report.json' } }) },
+    { id: 9, who: 'tool-item', text: JSON.stringify({ id: 'c5', tool: 'read_file', status: 'inProgress', arguments: { path: 'output/a.json' } }) },
+    { id: 10, who: 'tool-item', text: JSON.stringify({ id: 'c6', tool: 'read_file', status: 'inProgress', arguments: { path: 'output/b.json' } }) },
+  ];
+  const active = foldLogBlocks(rows, { steps: new Set(['tool-item', 'command']), rawSub: true, isWorking: true });
+  assert.equal(active.filter(b => b.who === 'session input').length, 1, 'consecutive duplicate session input must collapse');
+  const st = active.find(b => b.steps).steps;
+  assert.equal(st.length, 6, 'both running+completed command twins must merge into 1 step each');
+  assert.equal(st[0].label, fullDone);
+  assert.equal(st[0].badge, '');
+  assert.equal(st[1].badge, '');
+  assert.equal(st[2].badge, '', 'historical running step followed by another tool must lose stale running pill');
+  assert.deepEqual([st[4].badge, st[5].badge], ['running', 'running'], 'trailing parallel batch stays running while active');
+  const settled = foldLogBlocks(rows, { steps: new Set(['tool-item', 'command']), rawSub: true, isWorking: false });
+  assert.equal(settled.find(b => b.steps).steps.filter(x => x.badge === 'running').length, 0, 'inactive subagent must have 0 running badges');
+});
+
+

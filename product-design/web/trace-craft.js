@@ -63,6 +63,36 @@ export function renderAnsiAndFileLinksHtml(raw, esc = defaultEsc, mdOpts = {}) {
   return last < cleaned.length ? out + wrap(linkifyTraceChunk(cleaned.slice(last), safeEsc, project)) : out;
 }
 
+export const isRunningStepState = raw => /^(running|working|in_?progress|pending|started)$/i.test(String(raw || '').trim());
+export function preferFullerStepLabel(prev, next) {
+  const p = String(prev || '').trim(), n = String(next || '').trim();
+  if (!n) return p; if (!p) return n;
+  const pe = p.endsWith('...') || p.endsWith('…'), ne = n.endsWith('...') || n.endsWith('…');
+  return (pe && !ne) || (pe === ne && n.length >= p.length) ? n : p;
+}
+export function stepLabelsMatch(rawA, rawB) {
+  const clean = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/^(?:\$|ran|exec)\s+/i, '').trim();
+  const stripEll = s => (s.endsWith('...') ? [s.slice(0, -3).trimEnd(), true] : s.endsWith('…') ? [s.slice(0, -1).trimEnd(), true] : [s, false]);
+  const a = clean(rawA), b = clean(rawB); if (!a || !b) return false;
+  if (a === b) return true;
+  const [sa, ea] = stripEll(a), [sb, eb] = stripEll(b);
+  if (sa && sa === sb) return true;
+  const [sh, shEll, lg] = sa.length <= sb.length ? [sa, ea, sb] : [sb, eb, sa];
+  const body = sh.replace(/^(?:read|edited|wrote|created|patched|searched|web search:|browsed)\s+/i, '').trim();
+  return ((shEll && body.length >= 24) || body.length >= 80) && lg.startsWith(sh);
+}
+export function settleStaleRunningSteps(steps, isWorking = true) {
+  const list = Array.isArray(steps) ? steps : [];
+  let tailStart = list.length;
+  if (isWorking) { let i = list.length - 1; while (i >= 0 && isRunningStepState(list[i]?.badge || list[i]?.status)) i--; tailStart = i + 1; }
+  for (let i = 0; i < tailStart; i++) {
+    const s = list[i]; if (!s) continue;
+    if (isRunningStepState(s.badge)) s.badge = '';
+    if (isRunningStepState(s.status)) s.status = 'completed';
+  }
+  return list;
+}
+
 export function summarizeStepGroup(steps) {
   const list = Array.isArray(steps) ? steps.filter(Boolean) : []; if (!list.length) return '';
   let reads = 0, searches = 0, edits = 0, cmds = 0, other = 0, add = 0, rem = 0; const rSet = new Set(), eSet = new Set();

@@ -118,13 +118,14 @@ pub(super) fn handle_prompt_trace(hive: &Hive, raw_id: &str, req: &Req) -> Res {
         Some("task") => prompts.iter().position(|p| p.anchor_task_id == num_id || p.derived.iter().any(|&ti| sc.derived.get(ti).and_then(|t| t["id"].as_i64()) == Some(num_id))),
         _ => prompts.iter().position(|p| p.num_id == num_id || p.request_id == num_id || p.anchor_log_id == num_id || p.anchor_task_id == num_id),
     });
-    if let Some(idx) = idx { return Res::json(&trace_json(&prompts[idx].id, build_slice_traces(hive, &sc, &prompts, &[idx], true).swap_remove(0))); }
+    let scope_working = sc.all_tasks.iter().any(|t| s(&t["status"]) == "working") || sc.child_subs.iter().any(|t| s(&t["status"]) == "working");
+    if let Some(idx) = idx { return Res::json(&trace_json(&prompts[idx].id, build_slice_traces(hive, &sc, &prompts, &[idx], true).swap_remove(0), scope_working && idx + 1 == prompts.len())); }
     if q_at > 0 {
         let (end, rids, mut tr) = (if q_next > q_at { q_next } else { i64::MAX }, (!matches!(kind, Some("log" | "task" | "msg"))).then_some(num_id).into_iter().collect::<HashSet<i64>>(), Trace::default());
         for r in &query_trace_logs(hive, &sc, q_at.saturating_sub(5_000), end, &rids, true) { let (at, rid) = (norm_ts(r["at"].as_i64().unwrap_or(0)), r["request_id"].as_i64().unwrap_or(0)); if (at >= q_at && at < end) || (rids.contains(&rid) && at < end) { push_trace_row(hive, &sc, &mut tr, r, true); } }
         for (_, at, txt, dur) in collect_agy_transcript(hive, &sc, Some((q_at.saturating_sub(600_000), end))).0 { if (q_at..end).contains(&at) { add_thinking(&mut tr, at, txt, dur); } }
         for ch in &sc.child_subs { if (q_at..end).contains(&task_ts(ch)) { push_child_sub(&mut tr, ch); } }
-        return Res::json(&trace_json(raw, tr));
+        return Res::json(&trace_json(raw, tr, scope_working && end == i64::MAX));
     }
     Res::err(404, "Prompt not found in timeline.")
 }
@@ -985,6 +986,36 @@ fn is_bookkeeping_step(tool: &str, label: &str, text: &str) -> bool {
     is_tool(&tl) || is_tool(l0) || matches!(tl.as_str(), "progress" | "update_steps" | "update_focus")
         || ["created task:", "start_tasks", "add_tasks", "end_tasks", "task_status", "report_progress", "progress working", "progress open", "progress done", "progress needs", "progress waiting", "progress idle", "started #"].iter().any(|p| ll.starts_with(p) || tx.starts_with(p))
 }
+fn is_running_step_status(st: &str) -> bool { matches!(st.trim().to_ascii_lowercase().as_str(), "running" | "working" | "in_progress" | "inprogress" | "pending" | "started") }
+fn step_kind_bucket(v: &Value) -> &'static str {
+    let (w, k, t) = (s(&v["who"]).to_ascii_lowercase(), s(&v["kind"]).to_ascii_lowercase(), s(&v["tool"]).to_ascii_lowercase());
+    let l = t.rsplit([':', '/', '.']).next().unwrap_or(&t);
+    if w == "command" || matches!(k.as_str(), "cmd" | "command") || matches!(l, "run_command" | "bash" | "shell" | "exec" | "mac_shell" | "vm_shell" | "windows_shell") { "cmd" }
+    else if matches!(w.as_str(), "files" | "edit") || k == "edit" || l.contains("edit") || l.contains("write") || l.contains("patch") { "edit" }
+    else if w == "search" || k == "search" || l.contains("grep") || l.contains("search") { "search" }
+    else if matches!(w.as_str(), "read" | "file") || k == "read" || l.starts_with("read") || l.starts_with("view") { "read" } else { "other" }
+}
+fn step_match_label(v: &Value) -> String {
+    let raw = [s(&v["label"]), s(&v["command"])].into_iter().find(|x| !x.trim().is_empty()).unwrap_or_else(|| { let t = s(&v["text"]); if s(&v["who"]) == "command" { t.lines().next().unwrap_or("").into() } else { t } });
+    let mut n = norm(&raw);
+    while let Some(r) = n.strip_prefix("$ ").or_else(|| n.strip_prefix("ran ")).or_else(|| n.strip_prefix("exec ")) { n = r.trim_start().into(); }
+    n
+}
+fn step_labels_match(a: &str, b: &str) -> bool {
+    fn se(r: &str) -> (&str, bool) { let t = r.trim_end(); t.strip_suffix("...").map(|p| (p.trim_end(), true)).or_else(|| t.strip_suffix('…').map(|p| (p.trim_end(), true))).unwrap_or((t, false)) }
+    if a.is_empty() || b.is_empty() { return false; }
+    if a == b { return true; }
+    let ((sa, ea), (sb, eb)) = (se(a), se(b));
+    if !sa.is_empty() && sa == sb { return true; }
+    let (sh, ell, lg) = if sa.len() <= sb.len() { (sa, ea, sb) } else { (sb, eb, sa) };
+    let body = ["read ", "edited ", "wrote ", "created ", "patched ", "searched ", "web search: ", "browsed "].iter().find_map(|p| sh.strip_prefix(p)).unwrap_or(sh).trim();
+    ((ell && body.chars().count() >= 24) || body.chars().count() >= 80) && lg.starts_with(sh)
+}
+fn prefer_fuller_str(prev: &str, next: &str) -> bool { let (p, n) = (prev.trim(), next.trim()); if n.is_empty() { false } else if p.is_empty() { true } else { let (pe, ne) = (p.ends_with("...") || p.ends_with('…'), n.ends_with("...") || n.ends_with('…')); (pe && !ne) || (pe == ne && n.chars().count() >= p.chars().count()) } }
+fn settle_stale_running_steps(steps: &mut [Value], live: bool) {
+    let tail = if live { steps.iter().rposition(|st| !is_running_step_status(&s(&st["status"]))).map_or(0, |i| i + 1) } else { steps.len() };
+    for st in &mut steps[..tail] { if is_running_step_status(&s(&st["status"])) { st["status"] = json!("completed"); } }
+}
 fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value, enrich_git: bool) {
     let who = s(&row["who"]);
     if is_internal_who(&who) || who == "owner" || who.starts_with("owner ") || who == "agent" || who == "handoff" || who.starts_with("worker #") { return; }
@@ -1012,6 +1043,7 @@ fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value, enrich_g
                     if let Some(v) = m.get(ik) { let sv = v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())).unwrap_or_default(); if !sv.trim().is_empty() { ext_id = sv; break; } }
                 }
                 for k in ["tool", "kind", "label", "path", "file", "file_path", "command", "output", "status", "added", "removed", "diff", "duration_ms", "changes"] { if let Some(v) = m.get(k) { obj[k] = v.clone(); } }
+                if s(&obj["command"]).trim().is_empty() { if let Some(cmd) = ["arguments", "args"].iter().filter_map(|ak| m.get(*ak)?.as_object()).find_map(|am| ["command", "CommandLine", "cmd", "toolSummary"].iter().filter_map(|k| am.get(*k)?.as_str()).find(|v| !v.trim().is_empty())) { obj["command"] = json!(cmd.trim()); } }
                 if !["path", "file", "file_path"].iter().any(|k| !s(&obj[*k]).trim().is_empty()) {
                     if let Some(raw) = ["arguments", "args"].iter().filter_map(|ak| m.get(*ak)?.as_object()).find_map(|am| ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"].iter().filter_map(|k| am.get(*k)?.as_str()).find(|v| !v.trim().is_empty())) {
                         let np = normalize_trace_path(raw, sc.project_dir.as_deref());
@@ -1027,20 +1059,26 @@ fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value, enrich_g
             crate::db::catchup_view::enrich_step_edit_fields(sc.project_dir.as_deref(), &mut obj, &mut tr.git_cache);
             normalize_trace_step_paths(&mut obj, sc.project_dir.as_deref());
         }
-        let lbl_key = norm(if !lbl.is_empty() { &lbl } else { &txt });
+        let (cur_lbl, cur_bucket) = (step_match_label(&obj), step_kind_bucket(&obj));
         let mut hit = (!ext_id.is_empty()).then(|| tr.step_idx.get(&format!("id:{ext_id}")).copied()).flatten();
-        if hit.is_none() && !lbl_key.is_empty() {
+        if hit.is_none() && !cur_lbl.is_empty() {
             hit = tr.steps.iter().rposition(|prev| {
-                let ps = s(&prev["status"]).to_ascii_lowercase();
-                let pl = norm({ let l = s(&prev["label"]); if !l.is_empty() { l } else { let c = s(&prev["command"]); if !c.is_empty() { c } else { s(&prev["text"]) } } }.as_str());
-                pl == lbl_key && (matches!(ps.as_str(), "running" | "working" | "in_progress" | "inprogress") || (at - prev["at"].as_i64().unwrap_or(0)).abs() <= 15_000)
+                let (pb, pl) = (step_kind_bucket(prev), step_match_label(prev));
+                let kind_ok = pb == cur_bucket || pb == "other" || cur_bucket == "other";
+                kind_ok && step_labels_match(&pl, &cur_lbl) && (is_running_step_status(&s(&prev["status"])) || (at - prev["at"].as_i64().unwrap_or(0)).abs() <= 15_000)
             });
         }
         if let Some(idx) = hit {
             if let Some(prev) = tr.steps.get_mut(idx) {
-                let prev_at = prev["at"].as_i64().unwrap_or(at);
+                let (prev_at, prev_run, next_st, pa, pr) = (prev["at"].as_i64().unwrap_or(at), is_running_step_status(&s(&prev["status"])), s(&obj["status"]), prev["added"].as_u64().unwrap_or(0), prev["removed"].as_u64().unwrap_or(0));
                 if let (Some(pm), Some(nm)) = (prev.as_object_mut(), obj.as_object()) {
-                    for (k, v) in nm { if !v.is_null() && v.as_str() != Some("") { pm.insert(k.clone(), v.clone()); } }
+                    for (k, v) in nm {
+                        if v.is_null() || v.as_str() == Some("") { continue; }
+                        if !matches!(k.as_str(), "label" | "command") || prefer_fuller_str(pm.get(k).and_then(Value::as_str).unwrap_or(""), v.as_str().unwrap_or("")) { pm.insert(k.clone(), v.clone()); }
+                    }
+                    if prev_run && next_st.is_empty() { pm.insert("status".into(), json!("completed")); }
+                    if pa > pm.get("added").and_then(Value::as_u64).unwrap_or(0) { pm.insert("added".into(), json!(pa)); }
+                    if pr > pm.get("removed").and_then(Value::as_u64).unwrap_or(0) { pm.insert("removed".into(), json!(pr)); }
                     pm.insert("at".into(), json!(prev_at));
                 }
             }
@@ -1135,8 +1173,9 @@ fn build_slice_traces(hive: &Hive, sc: &Scope, ps: &[Prompt], slice: &[usize], e
     }
     trs
 }
-fn trace_json(prompt_id: &str, mut tr: Trace) -> Value {
+fn trace_json(prompt_id: &str, mut tr: Trace, allow_tail_running: bool) -> Value {
     tr.thinking.sort_by_key(|(at, _, _)| *at);
+    settle_stale_running_steps(&mut tr.steps, allow_tail_running);
     let thinking: Vec<Value> = tr.thinking.into_iter().map(|(at, text, duration_ms)| json!({"at": at, "text": text, "duration_ms": duration_ms})).collect();
     let subagents: Vec<Value> = tr.sub_ord.into_iter().filter_map(|k| tr.sub_map.remove(&k)).collect();
     json!({"prompt_id": prompt_id, "thinking": thinking, "steps": tr.steps, "subagents": subagents})
@@ -1301,6 +1340,37 @@ mod timeline_perf_and_sender_tests {
         assert_eq!(res.status, 200);
         let steps = serde_json::from_slice::<Value>(&res.body).unwrap()["steps"].as_array().unwrap().clone();
         assert_eq!((steps.len(), s(&steps[0]["path"]).as_str(), s(&steps[0]["label"]).as_str(), s(&steps[1]["path"]).as_str(), s(&steps[2]["path"]).as_str(), s(&steps[3]["path"]).as_str()), (4, "/api/files/9912-Screenshot 2026-01-01.png", "read 9912-Screenshot 2026-01-01.png", "/api/files/9913-Diagram.png", "/api/files/9914-Clip.mp4", "attachments/logo.png"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn run_command_coalesces_truncated_twins_and_clears_stale_running() {
+        let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let long_cmd = "ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec_name /tmp/demo/clip.mp4";
+        let mut sp = crate::hive::runner::StreamParser::default();
+        let pti = |evs: Vec<crate::hive::runner::Ev>| evs.into_iter().find_map(|e| match e { crate::hive::runner::Ev::Log("tool-item", r) => serde_json::from_str::<Value>(&r).ok(), _ => None }).unwrap();
+        let st_v = pti(sp.parse(&json!({"event":"step_update","step_update":{"step_id":"cmd-1","step_type":"TOOL","state":"RUNNING","tool_info":{"name":"run_command","parameters":{"CommandLine":long_cmd}}}})));
+        let dn_v = pti(sp.parse(&json!({"event":"step_update","step_update":{"step_id":"cmd-1","step_type":"TOOL","state":"DONE","tool_info":{"name":"run_command","parameters":{"CommandLine":long_cmd},"output":"ok"}}})));
+        assert_eq!((s(&st_v["id"]).as_str(), s(&dn_v["id"]).as_str(), s(&st_v["status"]).as_str(), s(&dn_v["status"]).as_str()), ("cmd-1", "cmd-1", "inProgress", "completed"));
+        assert_eq!(s(&st_v["arguments"]["command"]), s(&dn_v["arguments"]["command"]));
+        let dir = std::env::temp_dir().join(format!("hive-tl-coalesce-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let (ts, tok) = (crate::db::now(), "t".repeat(48));
+        hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac", ts));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','MediaWorker','working',?,?)", args!(ts, ts));
+        let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Probe clip',?,'direct','media-proj')", args!(ts, json!({"project":"media-proj"}).to_string()));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'media-proj','Probe clip','Probe clip','[\"vm\"]','normal','working',?,'direct',?,?)", args!(req1, aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('media-proj','Media','active',?,?,?)", args!(aid, tid, ts));
+        for (off, who, text) in [(100, "tool-item", json!({"tool":"run_command","label":"$ ffprobe -v error -show_entries format=duration,size,bit_rat...","status":"running"}).to_string()), (65_000, "tool-item", json!({"tool":"run_command","label":"$ ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec","status":"completed","output":"h264"}).to_string()), (66_000, "tool-item", json!({"tool":"run_command","label":"$ ls -la /tmp/workspace/output/work /tmp/workspace...","status":"inProgress"}).to_string()), (67_000, "command", "$ ls -la /tmp/workspace/output/work /tmp/workspace/output/final\nok".into()), (68_000, "tool-item", json!({"tool":"run_command","label":"$ ffprobe -v error -select_streams v:0 -read_intervals 38.6%3...","status":"running"}).to_string()), (69_000, "tool-item", json!({"tool":"read_file","label":"Read output/report.json","status":"completed"}).to_string()), (70_000, "tool-item", json!({"tool":"read_file","label":"Read output/a.json","status":"inProgress"}).to_string()), (70_500, "tool-item", json!({"tool":"read_file","label":"Read output/b.json","status":"inProgress"}).to_string())] {
+            hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,?,?)", args!(ts + off, aid, tid, req1, who, text));
+        }
+        let get_tr = || serde_json::from_slice::<Value>(&handle_prompt_trace(&hive, &format!("req:{req1}"), &Req { method: "GET".into(), path: format!("/api/prompts/req:{req1}/trace"), query: [("project".into(), "media-proj".into())].into(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: vec![], peer: "127.0.0.1".into() }).body).unwrap()["steps"].as_array().unwrap().clone();
+        let steps = get_tr();
+        assert_eq!((steps.len(), s(&steps[0]["label"]).contains("stream=codec"), is_running_step_status(&s(&steps[0]["status"])), is_running_step_status(&s(&steps[1]["status"])), is_running_step_status(&s(&steps[2]["status"])), is_running_step_status(&s(&steps[4]["status"])), is_running_step_status(&s(&steps[5]["status"]))), (6, true, false, false, false, true, true));
+        hive.db.run("update tasks set status='done' where id=?", args!(tid));
+        assert!(get_tr().iter().all(|st| !is_running_step_status(&s(&st["status"]))));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

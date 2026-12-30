@@ -186,4 +186,24 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     expect(host.querySelector('[data-rp-back-new-tab="1"]')).toBeNull();
     unmount(app);
   });
+
+  it('coalesces truncated running+completed command twins into one completed step and clears stale running badges', async () => {
+    const { normalizeActivitySteps } = await import('../lib/utils/steps.js');
+    const raw = [
+      { id: 1, at: 1000, who: 'tool-item', text: JSON.stringify({ id: 'r1', tool: 'run_command', status: 'inProgress', arguments: { command: 'ffprobe -v error -show_entries format=duration,size,bit_rat...' } }) },
+      { id: 2, at: 45000, who: 'command', text: '$ ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec\ncodec=h264' },
+      { id: 3, at: 46000, who: 'tool-item', text: JSON.stringify({ id: 'r2', tool: 'run_command', status: 'running', arguments: { command: 'ffprobe -v error -select_streams v:0 -read_intervals 38.6%3...' } }) },
+      { id: 4, at: 47000, who: 'tool-item', text: JSON.stringify({ id: 'r3', tool: 'read_file', status: 'completed', arguments: { path: 'output/report.json' } }) },
+      { id: 5, at: 48000, who: 'tool-item', text: JSON.stringify({ id: 'r4', tool: 'read_file', status: 'inProgress', arguments: { path: 'output/a.json' } }) },
+      { id: 6, at: 48100, who: 'tool-item', text: JSON.stringify({ id: 'r5', tool: 'read_file', status: 'inProgress', arguments: { path: 'output/b.json' } }) },
+    ];
+    const live = normalizeActivitySteps(undefined, raw, { isWorking: true });
+    expect(live.length).toBe(5);
+    expect(live[0]).toMatchObject({ status: 'ok', output: 'codec=h264' });
+    expect(live[0]?.label).toContain('stream=codec');
+    expect(live[1]?.status).toBe('ok');
+    expect([live[3]?.status, live[4]?.status]).toEqual(['running', 'running']);
+    const done = normalizeActivitySteps(undefined, raw, { isWorking: false });
+    expect(done.filter((s) => s.status === 'running').length).toBe(0);
+  });
 });

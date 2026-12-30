@@ -40,6 +40,11 @@ enum FuzzyFileMatcher {
     }
 }
 
+private struct StepStreamActiveKey: EnvironmentKey { static let defaultValue = true }
+extension EnvironmentValues {
+    var stepStreamActive: Bool { get { self[StepStreamActiveKey.self] } set { self[StepStreamActiveKey.self] = newValue } }
+}
+
 struct PromptTraceStepGroup: Identifiable, Equatable {
     let id, summary: String; let steps: [PromptTraceStep]; var isSingle: Bool { steps.count == 1 }
 }
@@ -119,10 +124,49 @@ enum TraceCraftHelpers {
         for s in steps { let p = s.filePath.trimmingCharacters(in: .whitespacesAndNewlines); if p.isEmpty { anon += 1 } else { seen.insert(p.lowercased()) } }
         return phrase(cat, count: steps.count, files: max(1, seen.count + anon), add: steps.reduce(0) { $0 + max(0, $1.added) }, rem: steps.reduce(0) { $0 + max(0, $1.removed) })
     }
+    static func isRunningStepStatus(_ raw: String) -> Bool { ["running", "working", "inprogress", "in_progress", "pending", "started"].contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+    static func preferFullerLabel(_ prev: String, _ next: String) -> String {
+        let p = prev.trimmingCharacters(in: .whitespacesAndNewlines), n = next.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty else { return prev }; guard !p.isEmpty else { return next }
+        let pe = p.hasSuffix("...") || p.hasSuffix("…"), ne = n.hasSuffix("...") || n.hasSuffix("…")
+        return (pe && !ne) || (pe == ne && n.count >= p.count) ? next : prev
+    }
+    static func stepLabelsMatch(_ rawA: String, _ rawB: String) -> Bool {
+        func clean(_ s: String) -> String {
+            var n = s.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ").lowercased()
+            while let p = ["$ ", "ran ", "exec "].first(where: { n.hasPrefix($0) }) { n = String(n.dropFirst(p.count)).trimmingCharacters(in: .whitespaces) }
+            return n
+        }
+        let se: (String) -> (String, Bool) = { $0.hasSuffix("...") ? (String($0.dropLast(3)).trimmingCharacters(in: .whitespaces), true) : ($0.hasSuffix("…") ? (String($0.dropLast(1)).trimmingCharacters(in: .whitespaces), true) : ($0, false)) }
+        let a = clean(rawA), b = clean(rawB); guard !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        let (sa, ea) = se(a), (sb, eb) = se(b); if !sa.isEmpty && sa == sb { return true }
+        let (sh, ell, lg) = sa.count <= sb.count ? (sa, ea, sb) : (sb, eb, sa)
+        let body = ["read ", "edited ", "wrote ", "created ", "patched ", "searched ", "web search: ", "browsed "].first(where: { sh.hasPrefix($0) }).map { String(sh.dropFirst($0.count)).trimmingCharacters(in: .whitespaces) } ?? sh
+        return ((ell && body.count >= 24) || body.count >= 80) && lg.hasPrefix(sh)
+    }
+    static func coalescePromptSteps(_ steps: [PromptTraceStep], isWorking: Bool = true) -> [PromptTraceStep] {
+        var out: [PromptTraceStep] = []
+        for st in steps {
+            let ck = st.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let idx = out.lastIndex(where: { p in
+                let pk = p.kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return (pk == ck || pk.isEmpty || ck.isEmpty || pk == "tool" || ck == "tool") && stepLabelsMatch(p.label, st.label) && (p.isRunning || p.at == 0 || st.at == 0 || abs(st.at - p.at) <= 30_000)
+            }) {
+                let p = out[idx], nextSt = st.isRunning ? (p.status.isEmpty ? st.status : p.status) : (st.status.isEmpty ? "completed" : st.status)
+                out[idx] = PromptTraceStep(id: p.id, label: preferFullerLabel(p.label, st.label), filePath: st.filePath.isEmpty ? p.filePath : st.filePath, kind: st.kind.isEmpty ? p.kind : st.kind, output: st.output.isEmpty ? p.output : st.output, status: nextSt, durationText: st.isRunning ? p.durationText : (st.durationText == "running" ? "" : st.durationText), diff: st.diff.isEmpty ? p.diff : st.diff, added: max(p.added, st.added), removed: max(p.removed, st.removed), at: max(p.at, st.at))
+            } else { out.append(st) }
+        }
+        let tail = isWorking ? (out.lastIndex(where: { !$0.isRunning }).map { $0 + 1 } ?? 0) : out.count
+        for i in 0..<tail where out[i].isRunning {
+            let p = out[i]; out[i] = PromptTraceStep(id: p.id, label: p.label, filePath: p.filePath, kind: p.kind, output: p.output, status: "completed", durationText: p.durationText == "running" ? "" : p.durationText, diff: p.diff, added: p.added, removed: p.removed, at: p.at)
+        }
+        return out
+    }
     static func groupPromptSteps(_ steps: [PromptTraceStep]) -> [PromptTraceStepGroup] {
         var out: [PromptTraceStepGroup] = [], curCat: StepCat? = nil, curList: [PromptTraceStep] = []
         func flush() { guard let f = curList.first else { return }; out.append(.init(id: "grp:\(f.id):\(curList.count)", summary: curList.count > 1 ? summarizePromptSteps(curList) : f.label, steps: curList)); curList.removeAll() }
-        for st in steps {
+        for st in coalescePromptSteps(steps) {
             let cat = classify(st.kind, st.label)
             if cat != .other && cat == curCat && !st.isRunning && !st.isFailed && !(curList.last?.isRunning ?? false) && !(curList.last?.isFailed ?? false) { curList.append(st) }
             else { flush(); curCat = cat; curList = [st] }

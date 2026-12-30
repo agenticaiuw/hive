@@ -71,19 +71,39 @@ function extractEditDiff(rawPath: string, srcs: Array<Record<string, unknown> | 
   return { path, diff, added, removed };
 }
 
-export function normalizeActivitySteps(normalizedSteps?: Array<Record<string, unknown>>, rawSteps?: Array<Record<string, unknown>>): NormalizedStep[] {
+export function stepLabelsMatch(rawA: string, rawB: string): boolean {
+  const clean = (s: string): string => s.replace(/\s+/g, ' ').trim().toLowerCase().replace(/^(?:\$|ran|exec)\s+/i, '').trim();
+  const stripEll = (s: string): [string, boolean] => (s.endsWith('...') ? [s.slice(0, -3).trimEnd(), true] : s.endsWith('…') ? [s.slice(0, -1).trimEnd(), true] : [s, false]);
+  const a = clean(rawA), b = clean(rawB); if (!a || !b) return false;
+  if (a === b) return true;
+  const [sa, ea] = stripEll(a), [sb, eb] = stripEll(b);
+  if (sa && sa === sb) return true;
+  const [sh, shEll, lg] = sa.length <= sb.length ? [sa, ea, sb] : [sb, eb, sa];
+  const body = sh.replace(/^(?:read|edited|wrote|created|patched|searched|web search:|browsed)\s+/i, '').trim();
+  return ((shEll && body.length >= 24) || body.length >= 80) && lg.startsWith(sh);
+}
+const preferFullerLabel = (prev: string, next: string): string => {
+  const p = prev.trim(), n = next.trim(); if (!n) return p; if (!p) return n;
+  const pe = p.endsWith('...') || p.endsWith('…'), ne = n.endsWith('...') || n.endsWith('…');
+  return (pe && !ne) || (pe === ne && n.length >= p.length) ? n : p;
+};
+
+export function normalizeActivitySteps(normalizedSteps?: Array<Record<string, unknown>>, rawSteps?: Array<Record<string, unknown>>, opts?: { isWorking?: boolean }): NormalizedStep[] {
   const src = Array.isArray(normalizedSteps) && normalizedSteps.length > 0 ? normalizedSteps : (rawSteps ?? []);
-  const out: NormalizedStep[] = [];
+  const out: NormalizedStep[] = [], calls = new Map<string, number>();
   for (let i = 0; i < src.length; i++) {
     const it = src[i]; if (!it || typeof it !== 'object') continue;
     const who = str(it.who), rawText = str(it.text);
     let p: Record<string, unknown> = {};
     if (rawText.startsWith('{')) try { const o = JSON.parse(rawText) as Record<string, unknown>; if (o && typeof o === 'object') p = o; } catch {}
-    const tool = str(it.tool) || str(p.tool) || str(p.name), rawLabel = str(it.label) || str(it.target) || str(p.label) || str(p.command);
-    if (isBookkeepingStep(who, tool, rawLabel, rawText)) continue;
     const rawArgs = p.arguments ?? p.args ?? p.parameters ?? it.arguments ?? it.args;
     let args: Record<string, unknown> | undefined = rawArgs && typeof rawArgs === 'object' ? (rawArgs as Record<string, unknown>) : undefined;
     if (!args && typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) try { const j = JSON.parse(rawArgs); if (j && typeof j === 'object') args = j as Record<string, unknown>; } catch {}
+    const cmdLine = who === 'command' && !rawText.startsWith('{') ? (rawText.split('\n')[0] ?? '').trim() : '';
+    const cmdOut = who === 'command' && !rawText.startsWith('{') ? rawText.split('\n').slice(1).join('\n').trim() : '';
+    const tool = str(it.tool) || str(p.tool) || str(p.name);
+    const rawLabel = str(it.label) || str(it.target) || str(p.label) || str(p.command) || str(args?.command) || str(args?.CommandLine) || str(args?.toolSummary) || cmdLine;
+    if (isBookkeepingStep(who, tool, rawLabel, rawText)) continue;
     const firstCh = Array.isArray(p.changes) ? (p.changes[0] as Record<string, unknown> | undefined) : undefined;
     let path = str(it.path) || str(it.file_path) || str(p.path) || str(p.file_path) || str(p.Path) || str(firstCh?.path) || str(args?.path) || str(args?.Path) || str(args?.file_path) || str(args?.TargetFile) || str(args?.AbsolutePath);
     let kind = parseKind(str(it.kind)), verb = str(it.verb);
@@ -93,21 +113,39 @@ export function normalizeActivitySteps(normalizedSteps?: Array<Record<string, un
       else if (who === 'files' || who === 'edit' || isEditTool(tool)) { kind = 'edit'; verb = (leaf.startsWith('write') || leaf === 'create_file' || str(p.kind) === 'create' || str(p.kind) === 'add') ? 'Created' : 'Edited'; }
       else if (/^(read|view|list|glob|find)/.test(leaf)) { kind = 'read'; verb = 'Read'; }
       else if (/^(grep|search|web_search)/.test(leaf)) { kind = 'search'; verb = 'Searched'; }
-      else if (who === 'command' || /^(run_command|bash|shell|exec|command)/.test(leaf)) { kind = 'command'; verb = 'Ran'; }
+      else if (who === 'command' || /^(run_command|bash|shell|exec|command|mac_shell|vm_shell|windows_shell)/.test(leaf)) { kind = 'command'; verb = 'Ran'; }
       else if (who === 'subagent' || /^(spawn_subagent|invoke_subagent)/.test(leaf)) { kind = 'subagent'; verb = 'Delegated'; }
       else verb = path ? 'Read' : 'Ran';
     }
-    const output = str(it.output) || str(it.output_preview) || str(p.output) || str(p.result);
+    const output = str(it.output) || str(it.output_preview) || str(p.output) || str(p.result) || cmdOut;
     const isEdit = kind === 'edit' || who === 'files' || who === 'edit' || isEditTool(tool);
     const ex = isEdit ? extractEditDiff(path, [args, p, it], output, verb === 'Created' || leaf.startsWith('write') || leaf.endsWith('_put_file')) : { path, diff: str(it.diff) || str(p.diff), added: num(it.added) || num(p.added), removed: num(it.removed) || num(p.removed) };
     if (!path && ex.path) path = ex.path;
     const target = path || rawLabel || tool || rawText.slice(0, 120); if (!target) continue;
     const stLow = (str(it.status) || str(p.status)).toLowerCase();
     const status: NormalizedStep['status'] = /^(running|working|in_?progress|pending|started)$/.test(stLow) ? 'running' : who === 'error' || /^(error|failed|blocked)$/.test(stLow) ? 'error' : 'ok';
+    const callKey = str(it.call_id) || str(p.call_id) || str(p.step_id) || str(p.id);
     const step: NormalizedStep = { id: String(it.id ?? `step-${i}`), at: num(it.at), kind, verb, label: rawLabel || target, target, path, status, added: ex.added, removed: ex.removed, diff: ex.diff || undefined, duration_ms: num(it.duration_ms) || num(p.duration_ms) || undefined, output: output || undefined, subagent_id: str(it.subagent_id) || undefined, subagent_name: str(it.subagent_name) || undefined };
-    const prev = out[out.length - 1];
-    if (prev && ((prev.id === step.id && step.id !== `step-${i}`) || (prev.status === 'running' && prev.verb === step.verb && prev.target === step.target))) out[out.length - 1] = { ...prev, ...step, added: Math.max(prev.added, step.added), removed: Math.max(prev.removed, step.removed), diff: step.diff ?? prev.diff, output: step.output ?? prev.output };
-    else out.push(step);
+    let hit = callKey && calls.has(callKey) ? calls.get(callKey)! : -1;
+    if (hit < 0 && step.id !== `step-${i}`) hit = out.findIndex((x) => x.id === step.id);
+    if (hit < 0) {
+      for (let j = out.length - 1; j >= 0; j--) {
+        const pr = out[j];
+        if (pr && pr.status === 'running' && (pr.kind === step.kind || pr.verb === step.verb) && (stepLabelsMatch(pr.label, step.label) || stepLabelsMatch(pr.target, step.target))) { hit = j; break; }
+      }
+    }
+    const prev = hit >= 0 ? out[hit] : undefined;
+    if (prev) {
+      out[hit] = { ...prev, ...step, id: prev.id, label: preferFullerLabel(prev.label, step.label), target: preferFullerLabel(prev.target, step.target), status: step.status === 'running' ? prev.status : step.status, added: Math.max(prev.added, step.added), removed: Math.max(prev.removed, step.removed), diff: step.diff ?? prev.diff, output: step.output ?? prev.output };
+      if (callKey) calls.set(callKey, hit);
+    } else {
+      if (callKey) calls.set(callKey, out.length);
+      out.push(step);
+    }
   }
+  const isWorking = opts?.isWorking ?? true;
+  let tailStart = out.length;
+  if (isWorking) { let i = out.length - 1; while (i >= 0 && out[i]?.status === 'running') i--; tailStart = i + 1; }
+  for (let i = 0; i < tailStart; i++) { const cur = out[i]; if (cur && cur.status === 'running') out[i] = { ...cur, status: 'ok' }; }
   return out;
 }

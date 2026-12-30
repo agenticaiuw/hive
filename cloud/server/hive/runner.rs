@@ -207,6 +207,7 @@ pub struct StreamParser {
     bash: HashMap<String, String>,
     subagents: HashMap<String, String>,
     started_steps: std::collections::HashSet<String>,
+    started_cmds: HashMap<String, String>,
     step_seq: u64,
 }
 
@@ -509,31 +510,31 @@ impl StreamParser {
                     } else if !matches!(state.as_str(), "DONE" | "ERROR") {
                         let tool_key = if !tname.is_empty() { tname.as_str() } else { stype_raw.as_str() };
                         if tool_key == "run_command" {
-                            let step_id = ["step_id", "id"].iter().map(|k| s(&su[*k])).find(|v| !v.is_empty()).unwrap_or_else(|| format!("run_command-{}", su["step_index"].as_i64().unwrap_or(self.step_seq as i64 + 1)));
                             let cmd = ["CommandLine", "command", "toolSummary"].iter().map(|k| s(&args[*k])).chain(["command", "CommandLine", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_default();
-                            if !cmd.is_empty() && self.started_steps.insert(step_id.clone()) {
-                                out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":{"command":short(&cmd, 600)},"status":"inProgress"}).to_string()));
+                            if !cmd.is_empty() {
+                                let cmd_key = short(&cmd, 600);
+                                let explicit = ["step_id", "id", "call_id"].iter().map(|k| s(&su[*k])).chain(["id", "call_id"].iter().map(|k| s(&tinfo[*k]))).find(|v| !v.is_empty()).or_else(|| su["step_index"].as_i64().map(|n| format!("run_command-{n}")));
+                                let step_id = if let Some(id) = explicit { id } else if let Some(existing) = self.started_cmds.get(&cmd_key) { existing.clone() } else { self.step_seq += 1; let id = format!("run_command-{}", self.step_seq); self.started_cmds.insert(cmd_key.clone(), id.clone()); id };
+                                if self.started_steps.insert(step_id.clone()) {
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":{"command":cmd_key},"status":"inProgress"}).to_string()));
+                                }
                             }
                         }
                     } else {
                         let tool_key = if !tname.is_empty() { tname.as_str() } else { stype_raw.as_str() };
-                        self.step_seq += 1;
-                        let step_id = ["step_id", "id"].iter().map(|k| s(&su[*k])).find(|v| !v.is_empty()).unwrap_or_else(|| format!("{tool_key}-{}", su["step_index"].as_i64().unwrap_or(self.step_seq as i64)));
+                        let cmd_hint = if tool_key == "run_command" { ["CommandLine", "command", "toolSummary"].iter().map(|k| s(&args[*k])).chain(["command", "CommandLine", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_default() } else { String::new() };
+                        let cmd_key = if cmd_hint.is_empty() { String::new() } else { short(&cmd_hint, 600) };
+                        let explicit = ["step_id", "id", "call_id"].iter().map(|k| s(&su[*k])).chain(["id", "call_id"].iter().map(|k| s(&tinfo[*k]))).find(|v| !v.is_empty()).or_else(|| su["step_index"].as_i64().map(|n| format!("{tool_key}-{n}")));
+                        let step_id = explicit.or_else(|| (!cmd_key.is_empty()).then(|| self.started_cmds.remove(&cmd_key)).flatten()).unwrap_or_else(|| { self.step_seq += 1; format!("{tool_key}-{}", self.step_seq) });
                         self.started_steps.remove(&step_id);
                         let is_err = state == "ERROR" || su["exit_code"].as_i64().is_some_and(|c| c != 0) || res["error"].is_object();
                         let raw_out = ["output", "stdout", "result", "text"].iter().map(|k| text_of(&res[*k])).chain(std::iter::once(s(&res["error"]["message"]))).find(|v| !v.trim().is_empty()).unwrap_or_default();
                         match tool_key {
                             "run_command" => {
-                                let cmd = ["CommandLine", "command", "toolSummary"].iter().map(|k| s(&args[*k])).chain(["command", "CommandLine", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_default();
                                 let is_bg = raw_out.contains("Tool is running as a background task");
-                                if is_bg && !cmd.is_empty() {
-                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":{"command":short(&cmd, 600)},"output":short(&raw_out, 2000),"status":"inProgress"}).to_string()));
-                                } else if !cmd.is_empty() {
-                                    let body = if raw_out.is_empty() { format!("$ {}", short(&cmd, 600)) } else { format!("$ {}\n{}", short(&cmd, 600), short(&raw_out, 12_000)) };
-                                    out.push(Ev::Command { text: body, failed: is_err });
-                                } else {
-                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":args,"output":short(&raw_out, 12_000),"status":if is_err { "failed" } else if is_bg { "inProgress" } else { "completed" }}).to_string()));
-                                }
+                                let cmd_args = if !cmd_key.is_empty() { json!({"command":cmd_key}) } else { args.clone() };
+                                let st = if is_err { "failed" } else if is_bg { "inProgress" } else { "completed" };
+                                out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":cmd_args,"output":short(&raw_out, if is_bg { 2000 } else { 6000 }),"status":st}).to_string()));
                             }
                             tk if hive_protocol::edit_diff::is_edit_tool(tk) => {
                                 let path = ["Path", "path", "TargetFile", "AbsolutePath", "file_path", "notebook_path"].iter().map(|k| s(&args[*k])).chain(["path", "Path", "TargetFile", "AbsolutePath", "summary", "title"].iter().map(|k| s(&su[*k]))).find(|v| !v.trim().is_empty()).unwrap_or_else(|| { let p = hive_protocol::edit_diff::extract_edit_path(args); if !p.is_empty() { p } else { hive_protocol::edit_diff::extract_edit_path(su) } });
@@ -1089,7 +1090,9 @@ impl Hive {
                 .unwrap_or_else(|| format!("{}\n\n{WORKER_TASK_GROUNDING_NOTE}\n\n{MCP_NOTES}", self.instructions(&task)))
         } else {
             let s = format!("{}\n\n{WORKER_TASK_GROUNDING_NOTE}\n\n{MCP_NOTES}", self.instructions(&task));
-            self.log(agent, tid, 0, "session input", &s);
+            if self.db.get("select text from log where agent_id=? and task_id=? and who='session input' order by id desc limit 1", args!(agent, tid)).is_none_or(|r| super::s(&r["text"]) != s) {
+                self.log(agent, tid, 0, "session input", &s);
+            }
             s
         };
         let turn_text = if !fresh {
@@ -1311,6 +1314,17 @@ impl Hive {
                         if who == "files" {
                             self.record_evidence_for_epoch(agent, epoch, true, &t, None);
                             t = enrich_live_files_log(&cwd, t);
+                        } else if who == "tool-item" && t.contains("\"run_command\"") {
+                            if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                                let st = s(&v["status"]);
+                                if s(&v["tool"]) == "run_command" && st != "inProgress" {
+                                    let cmd_line = s(&v["arguments"]["command"]);
+                                    if !cmd_line.is_empty() {
+                                        let err = (st == "failed").then(|| short(&format!("$ {cmd_line}\n{}", s(&v["output"])), 200));
+                                        self.record_evidence_for_epoch(agent, epoch, false, cmd_line.lines().next().unwrap_or(&cmd_line), err);
+                                    }
+                                }
+                            }
                         }
                         if !t.is_empty() {
                             self.log(agent, tid, 0, who, &t);
