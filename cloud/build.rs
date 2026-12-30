@@ -32,7 +32,7 @@ fn main() {
             ":/product-design/tokens.json",
             ":/product-design/inter.woff2",
             ":/contracts",
-            ":/cloud/*.rs", ":/cloud/phone", ":/cloud/rules",
+            ":/cloud/*.rs", ":/cloud/embeddings", ":/cloud/phone", ":/cloud/rules",
             ":/cloud/Cargo.toml", ":/Cargo.lock"
         ])
     );
