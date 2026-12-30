@@ -12,6 +12,7 @@
   const current = $derived(gallery[idx] ?? (image ? { src: image.src, alt: image.alt } : null));
   const setZoom = (next: number): void => { zoom = Math.max(1, Math.min(6, Number(next.toFixed(3)))); if (zoom <= 1.01) { zoom = 1; panX = 0; panY = 0; } };
   const step = (d: -1 | 1): void => { if (gallery.length < 2) return; idx = (idx + d + gallery.length) % gallery.length; resetView(); };
+  const stopDrag = (): void => { dragging = false; };
   function onKey(e: KeyboardEvent): void {
     if (!current) return;
     if (e.key === 'Escape') { e.preventDefault(); onclose(); }
@@ -23,15 +24,15 @@
     else if (zoom > 1.01 && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) { e.preventDefault(); panX += e.key === 'ArrowLeft' ? 60 : e.key === 'ArrowRight' ? -60 : 0; panY += e.key === 'ArrowUp' ? 60 : e.key === 'ArrowDown' ? -60 : 0; }
   }
 </script>
-<svelte:window onkeydown={onKey} />
+<svelte:window onkeydown={onKey} onpointermove={(e) => { if (!dragging) return; panX = baseX + (e.clientX - startX); panY = baseY + (e.clientY - startY); }} onpointerup={stopDrag} onpointercancel={stopDrag} onblur={stopDrag} />
 {#if current}
   <div class="lb-backdrop" role="dialog" aria-modal="true" aria-label={current.alt} onwheel={(e) => { e.preventDefault(); setZoom(zoom * Math.exp(-e.deltaY * 0.0028)); }}>
     <button type="button" class="lb-scrim" aria-label="Close preview" onclick={onclose}></button>
     {#if gallery.length > 1}<button type="button" class="lb-nav prev" data-lb-prev="1" aria-label="Previous image" onclick={(e) => { e.stopPropagation(); step(-1); }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>{/if}
     {#if gallery.length > 1}<button type="button" class="lb-nav next" data-lb-next="1" aria-label="Next image" onclick={(e) => { e.stopPropagation(); step(1); }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>{/if}
     <div class="lb-stage">
-      <div class="lb-frame" role="presentation" onpointerdown={(e) => { if (zoom <= 1.01) return; dragging = true; startX = e.clientX; startY = e.clientY; baseX = panX; baseY = panY; }} onpointermove={(e) => { if (!dragging) return; panX = baseX + (e.clientX - startX); panY = baseY + (e.clientY - startY); }} onpointerup={() => { dragging = false; }} onpointercancel={() => { dragging = false; }}>
-        <img src={current.src} alt={current.alt} class="lb-img" data-lb-zoom={zoom.toFixed(2)} style={`transform:translate3d(${panX}px,${panY}px,0) scale(${zoom});cursor:${zoom > 1.01 ? (dragging ? 'grabbing' : 'grab') : 'default'}`} />
+      <div class="lb-frame" role="presentation" onpointerdown={(e) => { if (zoom <= 1.01 || e.button !== 0) return; e.preventDefault(); dragging = true; startX = e.clientX; startY = e.clientY; baseX = panX; baseY = panY; }}>
+        <img src={current.src} alt={current.alt} class="lb-img" draggable="false" data-lb-zoom={zoom.toFixed(2)} data-lb-dragging={dragging ? '1' : '0'} style={`transform:translate3d(${panX}px,${panY}px,0) scale(${zoom});cursor:${zoom > 1.01 ? (dragging ? 'grabbing' : 'grab') : 'default'};user-select:none`} />
       </div>
       {#if gallery.length > 1 || onquote}
         <div class="lb-bar">
@@ -46,7 +47,8 @@
   </div>
 {/if}
 <style>
-  .lb-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: var(--r-control); }
+  .lb-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: visible; border-radius: var(--r-control); touch-action: none; }
+  .lb-bar { position: relative; z-index: 3; }
   .lb-nav { position: fixed; top: 50%; transform: translateY(-50%); z-index: 4; width: 42px; height: 42px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; background: rgb(14 15 18 / 0.88); border: 1px solid var(--line); color: var(--text); cursor: pointer; }
   .lb-nav:hover { background: var(--surface-2); border-color: var(--line-strong); }
   .lb-nav.prev { left: 18px; } .lb-nav.next { right: 18px; }

@@ -66,6 +66,18 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     host.querySelector<HTMLButtonElement>('[data-lb-quote]')!.click(); flushSync();
     expect(onquote).toHaveBeenCalledWith(items[0]);
     expect(onclose).toHaveBeenCalledTimes(1);
+    const lbImg = host.querySelector<HTMLImageElement>('.lb-img')!;
+    expect(lbImg.getAttribute('draggable')).toBe('false');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '+' })); flushSync();
+    expect(Number(lbImg.getAttribute('data-lb-zoom'))).toBeGreaterThan(1.2);
+    const frame = host.querySelector<HTMLElement>('.lb-frame')!;
+    frame.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 100, clientY: 100 })); flushSync();
+    expect(lbImg.getAttribute('data-lb-dragging')).toBe('1');
+    window.dispatchEvent(new Event('pointerup')); flushSync();
+    expect(lbImg.getAttribute('data-lb-dragging')).toBe('0');
+    frame.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 100, clientY: 100 })); flushSync();
+    window.dispatchEvent(new Event('blur')); flushSync();
+    expect(lbImg.getAttribute('data-lb-dragging')).toBe('0');
     host.querySelector<HTMLButtonElement>('.lb-scrim')!.click(); flushSync();
     expect(onclose).toHaveBeenCalledTimes(2);
     unmount(lb);
