@@ -34,8 +34,8 @@ fn is_backend_gate_meta_task(title_low: &str, raw_quote_low: &str, has_fe_path: 
 
 fn is_non_visual_qa_or_rule_task(title_low: &str) -> bool {
     let t = title_low.trim();
-    let is_meta = ["save rule", "add rule", "record rule", "update rule", "save preference", "record preference", "answer ", "explain ", "clarify ", "confirm whether", "check whether", "advise on "].iter().any(|p| t.starts_with(p));
-    let mutates_ui = ["implement ", "fix ", "redesign ", "build ", "polish ", "capture ", "mockup ", "render "].iter().any(|k| t.contains(k));
+    let is_meta = ["save rule", "add rule", "record rule", "update rule", "save preference", "record preference", "answer ", "explain ", "clarify ", "confirm whether", "check whether", "advise on ", "deep audit ", "audit "].iter().any(|p| t.starts_with(p));
+    let mutates_ui = ["implement ", "fix ", "redesign ", "build ", "polish ", "capture ", "mockup ", "render ", "visual", "screenshot"].iter().any(|k| t.contains(k));
     is_meta && !mutates_ui
 }
 

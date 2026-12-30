@@ -162,10 +162,25 @@ impl Hive {
     }
 
     pub(crate) fn supersede_replaced_checklist(&self, (agent, task, old_id, new_tid, ts): (i64, i64, i64, i64, i64), title: &str, active_fps: &mut Vec<(i64, Vec<String>, Vec<String>)>) {
-        let Some(r) = self.db.get("select coalesce(agent_id,0) as aid, coalesce(project,'') as project, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(old_id)) else { return };
+        let Some(r) = self.db.get("select coalesce(agent_id,0) as aid, coalesce(project,'') as project, coalesce(mode,'worker') as mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(outcome_at,0) as outcome_at, coalesce(completed_at,0) as completed_at, coalesce(updated,0) as updated from tasks where id=?", args!(old_id)) else { return };
         if s(&r["mode"]) != "checklist" || s(&r["status"]) == "done" || (r["aid"].as_i64().unwrap_or(0) != agent && !self.is_same_named_project_checklist_authorized(agent, task, &s(&r["project"]))) { return; }
         let note = format!("Superseded by [{title}](hive://task/{new_tid})");
-        self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id));
+        let raw_out = s(&r["outcome"]);
+        let has_revs = self.db.get("select 1 from task_outcome_revisions where task_id=? and length(trim(coalesce(outcome,'')))>0 limit 1", args!(old_id)).is_some();
+        let has_deliverable = (!raw_out.trim().is_empty() && !raw_out.trim_start().starts_with("Superseded by "))
+            || !s(&r["outcome_html"]).trim().is_empty()
+            || !s(&r["outcome_diff"]).trim().is_empty()
+            || has_revs;
+        if has_deliverable {
+            let orig_at = self.db.get("select max(at) as ma from task_outcome_revisions where task_id=? and length(trim(coalesce(outcome,'')))>0", args!(old_id))
+                .and_then(|x| x["ma"].as_i64()).filter(|&v| v > 0)
+                .unwrap_or_else(|| r["outcome_at"].as_i64().filter(|&v| v > 0).or_else(|| r["completed_at"].as_i64().filter(|&v| v > 0)).or_else(|| r["updated"].as_i64().filter(|&v| v > 0)).unwrap_or(ts));
+            self.db.run("update tasks set status='done', progress=?, why='', need='', updated=coalesce(nullif(outcome_at,0), nullif(completed_at,0), ?), completed_at=coalesce(nullif(completed_at,0), ?), outcome_at=coalesce(nullif(outcome_at,0), ?) where id=? and mode='checklist' and status!='done'", args!(note, orig_at, orig_at, orig_at, old_id));
+            self.db.run("update tasks set follows_up_id=case when coalesce(follows_up_id,0)=0 then ? else follows_up_id end, thread_root_id=case when coalesce(thread_root_id,0)=0 then coalesce(nullif((select thread_root_id from tasks where id=?),0), ?) else thread_root_id end where id=?", args!(old_id, old_id, old_id, new_tid));
+            self.db.run("update tasks set thread_root_id=? where id=? and coalesce(thread_root_id,0)=0", args!(old_id, old_id));
+        } else {
+            self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id));
+        }
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{old_id}")));
         active_fps.retain(|(id, _, _)| *id != old_id);
         self.rewire_replaced_dependents(old_id, new_tid, ts);

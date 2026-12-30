@@ -53,9 +53,57 @@ fn population_audit_and_before_after_gates_enforce_policy() {
 
     let aud = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Deep audit of legacy backend and dead frontend files to prune','audit legacy code to prune','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
     let _dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on_json,at,updated) values(0,'demo','Consolidate cleanup','consolidate','[]','normal','waiting_on',?,'checklist',?,?,?)", args!(aid, json!([aud]).to_string(), ts + 1, ts + 1));
-    assert!(hive.tool_inner("end_tasks", &json!({"task": aud, "done": true, "outcome": tiered_audit}), aid, root).unwrap_err().contains("Audit/cleanup discovery gate"));
+    let aud_err = hive.tool_inner("end_tasks", &json!({"task": aud, "done": true, "outcome": tiered_audit}), aid, root).unwrap_err();
+    assert!(aud_err.contains("Audit/cleanup discovery gate"), "got: {aud_err}");
     assert!(hive.tool_inner("end_tasks", &json!({"task": aud, "done": false, "why": "Audit complete; pick cleanup scope", "need": "Which dead-code tiers should I prune?", "outcome": tiered_audit, "options": [{"label": "Prune Tier 1 (Recommended)", "recommended": true}, {"label": "Prune Tier 1 + verify Tier 2"}]}), aid, root).is_ok());
     let aud2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Deep audit of unused modules to prune','audit unused modules','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
     assert!(hive.tool_inner("end_tasks", &json!({"task": aud2, "done": true, "outcome": tiered_audit, "follow_up": {"question": "Which cleanup tiers should I run?", "options": [{"label": "Prune Tier 1 (Recommended)", "recommended": true}, {"label": "Keep read-only report"}]}}), aid, root).is_ok());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn supersede_replaced_checklist_preserves_deliverable_outcomes_and_drops_empty_stubs() {
+    let dir = std::env::temp_dir().join(format!("hive-replaces-preserve-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = crate::db::now();
+    let orig_ts = ts - 30 * 60_000;
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','lead','working',?,?)", args!(ts, ts));
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Root','render real UI options and better stub task','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.db.run("insert into log(at,agent_id,task_id,who,text) values(?,?,?,'owner','render real UI options and better stub task')", args!(ts, aid, root));
+    let report = "Full empirical PostHog and production D1 audit report with tables and session breakdown.";
+    let rich = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,why,need,at,updated,outcome_at) values(0,'demo','Empirical audit','run empirical audit','[]','normal','needs',?,'checklist',?,'awaiting choice','Pick an option',?,?,?)", args!(aid, report, orig_ts, orig_ts, orig_ts));
+    let stub = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated) values(0,'demo','Empty queued stub','empty stub','[]','normal','open',?,'checklist','',?,?)", args!(aid, ts, ts));
+    let dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(0,'demo','Downstream impl','downstream','[]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(aid, rich, json!([rich]).to_string(), ts, ts));
+
+    let raw_res = hive.tool_inner("add_tasks", &json!({"tasks": [
+        {"title": "Render real UI options", "quote": "render real UI options", "replaces": rich, "estimated_mins": 5},
+        {"title": "Replaced stub task", "quote": "better stub task", "replaces": stub, "estimated_mins": 5}
+    ]}), aid, root).unwrap();
+    let res: serde_json::Value = serde_json::from_str(raw_res.as_str().unwrap()).unwrap();
+    let new_rich_id = res["tasks"][0]["id"].as_i64().unwrap();
+    let new_stub_id = res["tasks"][1]["id"].as_i64().unwrap();
+
+    // Rich deliverable task MUST stay visible as `done` with its full outcome AND original timestamp intact (never dropped or bumped to `just now`)
+    let rich_after = hive.db.get("select status, outcome, why, need, progress, updated, completed_at, outcome_at from tasks where id=?", args!(rich)).unwrap();
+    assert_eq!(rich_after["status"].as_str(), Some("done"));
+    assert_eq!(rich_after["outcome"].as_str(), Some(report));
+    assert_eq!(rich_after["why"].as_str(), Some(""));
+    assert_eq!(rich_after["need"].as_str(), Some(""));
+    assert_eq!(rich_after["completed_at"].as_i64(), Some(orig_ts));
+    assert_eq!(rich_after["updated"].as_i64(), Some(orig_ts));
+    assert!(rich_after["progress"].as_str().unwrap_or("").contains(&format!("hive://task/{new_rich_id}")));
+    let new_rich_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(new_rich_id)).unwrap();
+    assert_eq!(new_rich_row["follows_up_id"].as_i64(), Some(rich));
+    assert_eq!(new_rich_row["thread_root_id"].as_i64(), Some(rich));
+    // Downstream dependent rewired to the replacement task
+    let dep_after = hive.db.get("select depends_on, depends_on_json from tasks where id=?", args!(dep)).unwrap();
+    assert_eq!(dep_after["depends_on"].as_i64(), Some(new_rich_id));
+    assert!(dep_after["depends_on_json"].as_str().unwrap_or("").contains(&new_rich_id.to_string()));
+    // Empty stub task with no outcome is still cleanly dropped
+    let stub_after = hive.db.get("select status, outcome from tasks where id=?", args!(stub)).unwrap();
+    assert_eq!(stub_after["status"].as_str(), Some("dropped"));
+    assert!(stub_after["outcome"].as_str().unwrap_or("").contains(&format!("hive://task/{new_stub_id}")));
     std::fs::remove_dir_all(&dir).ok();
 }
