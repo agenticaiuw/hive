@@ -26,6 +26,9 @@ grep -q 'CARGO_TARGET_DIR' "$VERIFY_SH" || fail "verify-ci.sh must isolate CARGO
 grep -q 'STAGE/target' "$PRE_PUSH" || fail ".githooks/pre-push must isolate CARGO_TARGET_DIR away from live /opt/hive/target"
 grep -q 'HIVE_ALLOW_LIVE_TARGET_BUILD' "$ROOT/scripts/cargo-locked.sh" || fail "scripts/cargo-locked.sh must guard against unisolated --release builds into /opt/hive/target"
 bash -n "$ROOT/scripts/cargo-locked.sh" || fail "scripts/cargo-locked.sh failed bash -n"
+grep -q '\.hive/check-boundaries\.mjs' "$VERIFY_SH" || fail "verify-ci.sh must run .hive/check-boundaries.mjs"
+grep -q 'scripts/dev-setup\.sh' "$VERIFY_SH" || fail "verify-ci.sh must syntax-check scripts/dev-setup.sh"
+bash -n "$ROOT/scripts/dev-setup.sh" || fail "scripts/dev-setup.sh failed bash -n"
 
 # Live behavioral check: cargo-locked.sh must reject unisolated --release into /opt/hive/target and allow isolated target dirs.
 _test_lock="${TMPDIR:-/tmp}/hive-ci-test-$$.lock"

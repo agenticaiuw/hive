@@ -70,10 +70,13 @@ node .hive/verify-rules.mjs --check-eval-suite
 node .hive/verify-rules.mjs --check-core-gates
 node .hive/verify-rules.mjs --check-core-purity
 node .hive/verify-rules.mjs --check-product-invariants
+node .hive/check-boundaries.mjs
 
-echo "==> [4/8] Mac static guards, workflow/CI tests & package.sh syntax check"
+echo "==> [4/8] Desktop static & bridge guards, workflow/CI tests & script syntax checks"
 bash automation/desktop/chat_static.test.sh
+bash automation/desktop/windows_bridge.test.sh
 bash -n automation/desktop/package.sh
+bash -n scripts/dev-setup.sh
 bash scripts/verify-ci.test.sh
 
 echo "==> [5/8] Windows CRLF prompt byte-cap check (<4500 bytes)"

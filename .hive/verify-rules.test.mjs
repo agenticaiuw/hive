@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkCoreGates, checkCorePurity, checkNoHardcodedPersonalRuleIds, checkProductInvariants, checkUpgradePurity, checkVisualClutterInvariants } from './verify-rules.mjs';
+import { checkCoreGates, checkCorePurity, checkNoHardcodedPersonalRuleIds, checkProductInvariants, checkSayItOnceInvariants, checkSubagentParityInvariants, checkTangibleOutcomeInvariants, checkUpgradePurity, checkVisualClutterInvariants, readRustModule } from './verify-rules.mjs';
+import { checkFrontendBoundary, checkServerLayerDag, checkWorkspaceCrates } from './check-boundaries.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERIFY = path.join(ROOT, '.hive/verify-rules.mjs');
+const BOUNDARIES = path.join(ROOT, '.hive/check-boundaries.mjs');
 
 test('core rules.json passes schema and core-vs-personal purity checks', () => {
   const doc = JSON.parse(fs.readFileSync(path.join(ROOT, 'rules.json'), 'utf8'));
@@ -158,4 +161,101 @@ test('verify-rules CLI core invariant flags all exit 0 cleanly', () => {
     const out = execFileSync(process.execPath, [VERIFY, flag], { cwd: ROOT, encoding: 'utf8' });
     assert.match(out, /^PASS:/, `${flag} output: ${out}`);
   }
+});
+
+function writeFixtures(tmp, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(tmp, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, 'utf8');
+  }
+}
+
+test('readRustModule and directory-glob invariants pass when Rust modules are split into mod.rs + submodules', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-split-invariants-'));
+  try {
+    writeFixtures(tmp, {
+      'cloud/server/hive/scheduler/mod.rs': 'mod reconcile; mod escalation;',
+      'cloud/server/hive/scheduler/reconcile.rs': 'fn tick() { reconcile_subagent_task_parity(); } fn pause_orphaned_worker() { notify_parent_subagent_paused(); }',
+      'cloud/server/hive/scheduler/escalation.rs': 'fn nudge() { escalate_stranded_idle_subagent(); }',
+      'cloud/server/hive/scheduler_lifecycle/mod.rs': 'mod parity; mod transitions;',
+      'cloud/server/hive/scheduler_lifecycle/parity.rs': 'fn p() { demote_assigned_target_tasks(); reconcile_subagent_task_parity(); }',
+      'cloud/server/hive/scheduler_lifecycle/transitions.rs': 'fn halt_task_locked() { preserve_subagent_outcome_before_drop(); }',
+      'cloud/server/hive/tools/mod.rs': 'mod spawn;',
+      'cloud/server/hive/tools/spawn.rs': 'fn spawn() { if target_tasks.len() > 1 || live_subagent_for_target_task() {} }',
+      'cloud/server/hive/tool_helpers/mod.rs': 'mod close;',
+      'cloud/server/hive/tool_helpers/close.rs': 'fn close() { check_visible_outcome_surface(); check_tangible_deliverable_gate(); check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment(); }',
+      'cloud/server/hive/gates/mod.rs': 'mod completion; #[cfg(test)] mod tests_gates;',
+      'cloud/server/hive/gates/completion.rs': 'fn done() { check_visible_outcome_surface(); check_tangible_deliverable_gate(); check_outcome_hygiene_for_task_db(has_registered_followup); }',
+      'cloud/server/hive/gates/tests_gates.rs': '#[test] fn tangible_deliverable_gate_works() {}',
+      'cloud/server/hive/outcome_gate/mod.rs': 'fn check_tangible_deliverable_gate() { verify_outcome_deliverable_semantically(); }',
+      'cloud/server/api/state/mod.rs': 'const STALE_MS: i64 = 120_000;',
+      'cloud/server/api/timeline/mod.rs': 'fn build() {}',
+      'cloud/server/vitals/mod.rs': 'fn probe() { let _ = subagent_parity_drift(); reconcile_statuses(); let tz = v["tz_offset_mins"].as_i64().unwrap_or(0); }',
+      'cloud/server/db/rules_ops/mod.rs': 'fn norm() { canonicalize_scratch_folder(); }',
+      'cloud/server/db/ops/mod.rs': 'pub fn report_feedback() {}',
+      'cloud/server/db/view_guard/mod.rs': 'pub fn validate(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
+      'cloud/server/tests/invariants/mod.rs': '#[test] fn subagent_parity_holds() {}',
+      'cloud/server/tests/subagent_parity/mod.rs': '#[test] fn parity_regression() {}',
+      'cloud/rules/outcome_verifiers/mod.rs': 'pub fn check_visible_outcome_surface() {} pub fn check_tangible_outcome_structure() {}',
+      'cloud/rules/verifiers/mod.rs': 'mod hygiene; #[cfg(test)] mod t { fn check_html_surface() {} }',
+      'cloud/rules/verifiers/hygiene.rs': 'pub fn is_hollow_meta_stub() {} pub fn check_research_outcome_actionability() {} pub fn check_html_surface() {}',
+      'cloud/rules/compiler/mod.rs': 'mod prune; #[cfg(test)] mod t { fn f() { let _ = exps >= 15.0 && acks <= 0.0; } }',
+      'cloud/rules/compiler/prune.rs': 'pub fn compile() {}',
+      'cloud/rules/guards/mod.rs': 'pub fn is_one_way_shell() {}',
+      'cloud/rules/copy_verifiers/mod.rs': 'pub fn check_raw_utc_timestamps() {}',
+      'cloud/rules/tests/mod.rs': '#[test] fn tangible_viewable_outcomes_pass() {}',
+      'automation/desktop/harness/mod.rs': 'mod post_edit;',
+      'automation/desktop/harness/post_edit.rs': 'pub fn check_edited_files() {}',
+    });
+    assert.match(readRustModule(tmp, 'cloud/rules/verifiers', { prodOnly: true }), /check_research_outcome_actionability/);
+    assert.deepEqual(checkSubagentParityInvariants(tmp), []);
+    assert.deepEqual(checkTangibleOutcomeInvariants(tmp), []);
+    assert.deepEqual(checkSayItOnceInvariants(tmp), []);
+    assert.deepEqual(checkCoreGates(tmp), []);
+
+    writeFixtures(tmp, {
+      'cloud/server/hive/tools/spawn.rs': 'fn spawn() { is_worktree_cmd("git worktree add"); }',
+      'cloud/rules/compiler/prune.rs': 'pub fn prune(exps: f64, acks: f64) -> bool { exps >= 15.0 && acks <= 0.0 }',
+    });
+    assert.ok(checkCoreGates(tmp).some(e => e.includes('is_worktree_cmd')));
+    assert.ok(checkSayItOnceInvariants(tmp).some(e => e.includes('exposure-starvation')));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('check-boundaries passes on current repo and catches synthetic crate, server-layer, and frontend violations', () => {
+  const report = JSON.parse(execFileSync(process.execPath, [BOUNDARIES, '--json'], { cwd: ROOT, encoding: 'utf8' }));
+  assert.equal(report.ok, true, `expected 0 new boundary violations: ${JSON.stringify(report.violations)}`);
+  assert.equal(report.summary.trackedCrates, 1);
+  assert.ok(report.summary.trackedServerEdges > 0);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-boundaries-test-'));
+  try {
+    writeFixtures(tmp, {
+      'cloud/server/db/new_repo.rs': 'use crate::api::hash;\npub fn k() { let _ = hash("x"); }',
+      'cloud/server/db/clean_repo.rs': 'pub fn ok() {}\n#[cfg(test)]\nmod tests { use crate::api::hash; }',
+      'product-design/app/src/bad.ts': "import legacy from '../../web/setup.html';\nexport { legacy };",
+      'product-design/app/src/escape.ts': "import serverCode from '../../../cloud/server/foo.ts';\nexport { serverCode };",
+      'product-design/app/src/ok.ts': "import tokens from '../../tokens.json';\nimport type { TaskDto } from '../../../contracts/ts/generated/index.ts';\nexport { tokens };",
+    });
+    const serverRes = checkServerLayerDag(tmp);
+    assert.ok(serverRes.violations.some(v => v.includes('db/new_repo.rs -> api')));
+    assert.ok(!serverRes.violations.some(v => v.includes('clean_repo.rs')));
+    const uiRes = checkFrontendBoundary(tmp);
+    assert.ok(uiRes.violations.some(v => v.includes('bad.ts') && v.includes('product-design/web')));
+    assert.ok(uiRes.violations.some(v => v.includes('escape.ts')));
+    assert.ok(!uiRes.violations.some(v => v.includes('ok.ts')));
+    const crateRes = checkWorkspaceCrates(tmp, {
+      metadata: {
+        workspace_members: ['p1', 'p2', 'p3'],
+        packages: [
+          { id: 'p1', name: 'hive-protocol', manifest_path: path.join(tmp, 'cloud/Cargo.toml'), dependencies: [{ name: 'hive', kind: null }] },
+          { id: 'p2', name: 'hive', manifest_path: path.join(tmp, 'automation/desktop/Cargo.toml'), dependencies: [{ name: 'hive-server', kind: null }] },
+          { id: 'p3', name: 'hive-server', manifest_path: path.join(tmp, 'cloud/server/Cargo.toml'), dependencies: [{ name: 'hive-protocol', kind: null }] },
+        ],
+      },
+    });
+    assert.ok(crateRes.violations.some(v => v.includes('hive-protocol -> hive')));
+    assert.ok(crateRes.violations.some(v => v.includes('hive -> hive-server')));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
