@@ -361,5 +361,18 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     flushSync();
     expect(host.querySelector('[data-new-update-banner="1"]')).toBeNull();
     unmount(bv2);
+
+    // Completed prerequisites (blocked_by: []) MUST hide the "Waiting on prerequisites" drawer even when depends_on_ids is populated
+    const donePrereqsView = mount(TaskDetailView, {
+      target: host,
+      props: {
+        ...props,
+        task: { id: 74, title: 'Working after prereqs done', status: 'working' },
+        outcome: { id: 74, title: 'Working after prereqs done', status: 'working', outcome: 'Running Stage 1', depends_on_ids: [5611, 5612], depends_on_titles: ['First done', 'Second done'], blocked_by: [] },
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-prereqs="1"]')).toBeNull();
+    unmount(donePrereqsView);
   });
 });

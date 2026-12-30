@@ -63,11 +63,15 @@
   const hasOutcomeBody = $derived(Boolean(shownHtml || deliverable.summaryHtml || deliverable.visuals.length > 0));
   const inlineQuoteFallback = $derived(!(loading && !outcome) && !hasOutcomeBody && Boolean(origQuote));
   const prereqs = $derived.by<Array<{ id: number; title: string }>>(() => {
+    if (effStatus === 'done') return [];
     const t = task as HiveTask & { depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[] };
-    const titles = outcome?.depends_on_titles ?? t.depends_on_titles ?? [], seen = new Set<number>(), out: Array<{ id: number; title: string }> = [];
-    for (const src of [outcome?.depends_on_ids, outcome?.depends_on, outcome?.blocked_by, t.depends_on_ids, t.depends_on, t.blocked_by])
-      for (const n of Array.isArray(src) ? src : typeof src === 'number' ? [src] : []) { const id = Number(n); if (id > 0 && id !== task.id && !seen.has(id)) { seen.add(id); out.push({ id, title: cleanLabel(titles[out.length] || `Task #${id}`) }); } }
-    return out;
+    const toIds = (v: unknown): number[] => (Array.isArray(v) ? v : typeof v === 'number' ? [v] : []).map(Number).filter((id) => id > 0 && id !== task.id);
+    const depIds = [...new Set([...toIds(outcome?.depends_on_ids), ...toIds(t.depends_on_ids), ...toIds(outcome?.depends_on), ...toIds(t.depends_on)])];
+    const titles = outcome?.depends_on_titles ?? t.depends_on_titles ?? [], titleById = new Map<number, string>();
+    depIds.forEach((id, i) => { if (titles[i]) titleById.set(id, cleanLabel(titles[i]!)); });
+    const blockedRaw = Array.isArray(outcome?.blocked_by) ? outcome.blocked_by : Array.isArray(t.blocked_by) ? t.blocked_by : null;
+    const activeIds = blockedRaw ? [...new Set(toIds(blockedRaw))] : depIds;
+    return activeIds.map((id) => ({ id, title: titleById.get(id) || `Task #${id}` }));
   });
   const activeClarify = $derived.by(() => {
     if (effStatus === 'idle' || effStatus === 'dropped') return null;
