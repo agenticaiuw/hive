@@ -95,14 +95,14 @@ impl Hive {
             self.log(0, 0, 0, "hive", "Vitals auto-remediation reconciled subagent parity drift.");
         }
         if self.is_stub() { return; }
-        let (wal, fl, fg, ah) = (snap["db"]["wal_mb"].as_f64().unwrap_or(0.0), snap["db"]["freelist_mb"].as_f64().unwrap_or(0.0), snap["vm"]["disk"]["free_gb"].as_f64(), snap["vm"]["agy_home_count"].as_u64().unwrap_or(0));
+        let (wal, fl, fg, du, ah) = (snap["db"]["wal_mb"].as_f64().unwrap_or(0.0), snap["db"]["freelist_mb"].as_f64().unwrap_or(0.0), snap["vm"]["disk"]["free_gb"].as_f64(), snap["vm"]["disk"]["used_pct"].as_f64(), snap["vm"]["agy_home_count"].as_u64().unwrap_or(0));
         let (dp, dc, dh) = {
             let mut g = self.vitals.lock().unwrap();
             let p = (wal >= 40.0 || fl >= 80.0) && ts - g.last_db_prune_at >= 300_000;
             if p { g.last_db_prune_at = ts; }
-            let c = (fg.is_some_and(|v| v < 20.0) || ah >= 10) && ts - g.last_state_clean_at >= 300_000;
+            let c = (fg.is_some_and(|v| v < 22.0) || du.is_some_and(|u| u >= 78.0) || ah >= 10) && ts - g.last_state_clean_at >= 300_000;
             if c { g.last_state_clean_at = ts; }
-            let h = fg.is_some_and(|v| v < 18.0) && Path::new("/usr/local/sbin/hive-disk-hygiene.sh").exists() && ts - g.last_disk_hygiene_at >= 600_000;
+            let h = (fg.is_some_and(|v| v < 22.0) || du.is_some_and(|u| u >= 78.0)) && Path::new("/usr/local/sbin/hive-disk-hygiene.sh").exists() && ts - g.last_disk_hygiene_at >= 600_000;
             if h { g.last_disk_hygiene_at = ts; }
             (p, c, h)
         };

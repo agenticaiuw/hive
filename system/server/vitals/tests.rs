@@ -174,3 +174,18 @@ fn spawn_subagent_backpressure_sets_resume_at_and_never_fakes_slot_saturation() 
     assert!(resume_at > ts, "backpressure deferral must set future resume_at (ts={ts}, resume_at={resume_at})");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vm_disk_hygiene_covers_ci_target_cli_conversations_sccache_cap_and_triggers_before_crit() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let install = std::fs::read_to_string(root.join("system/vm/install.sh")).unwrap();
+    let builder_linux = std::fs::read_to_string(root.join("system/builder/src/linux.rs")).unwrap();
+    let remediation = std::fs::read_to_string(root.join("system/server/vitals/remediation.rs")).unwrap();
+    assert!(install.contains("/var/cache/hive-ci-target/debug"), "Tier 3 hygiene must clean CI debug target");
+    assert!(install.contains("/root/.gemini/antigravity-cli/conversations"), "hygiene must prune headless CLI conversations");
+    assert!(install.contains("/root/.gemini/antigravity-cli/log"), "hygiene must prune headless CLI log dir");
+    assert!(install.contains("\"$g\" -lt 16"), "Tier 3 must trigger before 88%/12G crit backpressure wall");
+    assert!(install.contains("\"$g\" -lt 22"), "Tier 2 must trigger before 80%/20G warn threshold");
+    assert!(builder_linux.contains("SCCACHE_CACHE_SIZE"), "Linux CI builder must cap SCCACHE_CACHE_SIZE");
+    assert!(remediation.contains("u >= 78.0") && remediation.contains("v < 22.0"), "closed-loop remediation must trigger before 80%/20G warn & 88%/12G crit");
+}

@@ -19,12 +19,14 @@ pub(crate) fn execute_linux_job(
     let target_dir = std::env::var("HIVE_CI_CARGO_TARGET_DIR").unwrap_or_else(|_| "/var/cache/hive-ci-target".into());
     let _ = fs::create_dir_all(&target_dir);
     let sccache_dir = std::env::var("SCCACHE_DIR").unwrap_or_else(|_| "/var/cache/hive-sccache".into());
+    let sccache_size = std::env::var("SCCACHE_CACHE_SIZE").unwrap_or_else(|_| "4G".into());
     let _ = fs::create_dir_all(&sccache_dir);
 
     let mut envs: Vec<(String, String)> = vec![
         ("CARGO_TARGET_DIR".into(), target_dir.clone()),
         ("HIVE_CARGO_LOCK".into(), "/tmp/hive-ci-cargo.lock".into()),
         ("SCCACHE_DIR".into(), sccache_dir),
+        ("SCCACHE_CACHE_SIZE".into(), sccache_size),
         ("CARGO_INCREMENTAL".into(), "0".into()),
         ("CARGO_BUILD_JOBS".into(), std::env::var("CARGO_BUILD_JOBS").unwrap_or_else(|_| "2".into())),
     ];

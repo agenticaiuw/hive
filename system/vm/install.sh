@@ -176,23 +176,29 @@ trim_sccache() {
 while IFS= read -r -d '' d; do in_use "$d" || rm -rf -- "$d" 2>/dev/null || true; done < <(find /tmp /var/lib/hive -maxdepth 1 -mindepth 1 -type d -name 'agy-home-*' ! -name 'agy-home-pool' -mmin +60 -print0 2>/dev/null)
 while IFS= read -r -d '' p; do in_use "$p" || rm -rf -- "$p" 2>/dev/null || true; done < <(find /tmp -maxdepth 1 -mindepth 1 -name 'hive-*' -mmin +60 -print0 2>/dev/null)
 find /tmp /var/lib/hive -maxdepth 1 -type f \( -name 'end-schema-*.json' -o -name 'plan-schema-*.json' \) -mmin +60 -delete 2>/dev/null || true
-for d in /root/.claude/debug /root/.codex/log /root/.gemini/antigravity/logs /root/.gemini/antigravity-cli/logs /home/ubuntu/.cache/hive /var/log/hive; do [ -d "$d" ] && find "$d" -type f -mtime +2 -delete 2>/dev/null || true; done
+for d in /root/.claude/debug /root/.codex/log /root/.gemini/antigravity/logs /root/.gemini/antigravity-cli/log /root/.gemini/antigravity-cli/logs /home/ubuntu/.cache/hive /var/log/hive; do [ -d "$d" ] && find "$d" -type f -mtime +2 -delete 2>/dev/null || true; done
 for f in /home/ubuntu/.vnc/*.log; do [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -gt 10485760 ] && truncate -s 0 "$f" 2>/dev/null || true; done
 journalctl --vacuum-size=150M >/dev/null 2>&1 || true
 sccache_cap="$(parse_size_bytes "$SCCACHE_CACHE_SIZE")"
 trim_sccache "$SCCACHE_DIR" "$sccache_cap"
-# Tier 2 (<20G): prune package/browser caches and old CLI transcripts (>7d); preserve warm sccache within SCCACHE_CACHE_SIZE.
+# Tier 2 (<22G): prune package/browser caches and old CLI transcripts/conversations (>5d); preserve warm sccache within SCCACHE_CACHE_SIZE.
 g="$(avail_gb)"
-if [ -n "$g" ] && [ "$g" -lt 20 ]; then
-  for d in /root/.npm/_cacache /root/.cache/pip /root/.cache/uv /home/ubuntu/.cache/pip /home/ubuntu/.cache/uv /home/ubuntu/.cache/chromium "/home/ubuntu/.config/vm-chrome/Default/Cache" "/home/ubuntu/.config/vm-chrome/Default/Code Cache"; do [ -d "$d" ] && find "$d" -mindepth 1 -delete 2>/dev/null || true; done
+if [ -n "$g" ] && [ "$g" -lt 22 ]; then
+  for d in /root/.npm/_cacache /root/.cache/pip /root/.cache/uv /root/.elan/tmp /root/.cache/org.swift.swiftpm /root/.cache/clang /home/ubuntu/.cache/pip /home/ubuntu/.cache/uv /home/ubuntu/.cache/chromium "/home/ubuntu/.config/vm-chrome/Default/Cache" "/home/ubuntu/.config/vm-chrome/Default/Code Cache"; do [ -d "$d" ] && find "$d" -mindepth 1 -delete 2>/dev/null || true; done
   apt-get clean >/dev/null 2>&1 || true
-  for d in /root/.claude/projects /root/.codex/sessions /root/.gemini/antigravity/brain /root/.gemini/antigravity-cli/brain; do [ -d "$d" ] && find "$d" -type f -name '*.jsonl' -mtime +7 -delete 2>/dev/null || true; [ -d "$d" ] && find "$d" -mindepth 1 -type d -empty -mtime +7 -delete 2>/dev/null || true; done
+  for d in /root/.claude/projects /root/.codex/sessions /root/.gemini/antigravity/brain; do [ -d "$d" ] && find "$d" -type f -name '*.jsonl' -mtime +7 -delete 2>/dev/null || true; [ -d "$d" ] && find "$d" -mindepth 1 -type d -empty -mtime +7 -delete 2>/dev/null || true; done
+  for d in /root/.gemini/antigravity-cli/brain /root/.gemini/antigravity-cli/conversations; do [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 1 -mtime +5 -exec rm -rf -- {} + 2>/dev/null || true; done
 fi
-# Tier 3 (<12G): cargo-idle-safe dev/incremental cleanup (preserves release hive-server binary and trims sccache to half cap).
+# Tier 3 (<16G, before 88%/12G crit backpressure wall): cargo-idle-safe CI/dev cleanup + >24h headless CLI sessions (preserves live release hive-server).
 g="$(avail_gb)"
-if [ -n "$g" ] && [ "$g" -lt 12 ] && ! pgrep -x cargo >/dev/null 2>&1 && ! pgrep -x rustc >/dev/null 2>&1; then
-  for d in /opt/hive/target/debug /opt/hive/target/release/incremental /opt/hive/target/release/deps /root/.cargo/registry/cache /root/.cargo/git/checkouts; do [ -d "$d" ] && rm -rf -- "$d" 2>/dev/null || true; done
-  trim_sccache "$SCCACHE_DIR" "$((sccache_cap / 2))"
+if [ -n "$g" ] && [ "$g" -lt 16 ]; then
+  for d in /root/.gemini/antigravity-cli/brain /root/.gemini/antigravity-cli/conversations; do [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true; done
+  for d in /root/.gemini/antigravity-cli/log /root/.gemini/antigravity-cli/logs; do [ -d "$d" ] && find "$d" -type f -mmin +360 -delete 2>/dev/null || true; done
+  if ! pgrep -x cargo >/dev/null 2>&1 && ! pgrep -x rustc >/dev/null 2>&1; then
+    for d in /var/cache/hive-ci-target/debug /opt/hive/target/debug /opt/hive/target/release/incremental /opt/hive/target/release/deps /root/.cargo/registry/cache /root/.cargo/git/checkouts; do [ -d "$d" ] && rm -rf -- "$d" 2>/dev/null || true; done
+    [ -d /tmp/hive-ci-linux ] && find /tmp/hive-ci-linux -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf -- {} + 2>/dev/null || true
+    trim_sccache "$SCCACHE_DIR" "$((sccache_cap / 2))"
+  fi
 fi
 EOF
 chmod 755 /usr/local/sbin/hive-disk-hygiene.sh
