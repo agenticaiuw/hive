@@ -4,7 +4,7 @@
   import AiVoiceKnowledgeTabs from './AiVoiceKnowledgeTabs.svelte';
   import GeneralDevicesTabs from './GeneralDevicesTabs.svelte';
   import RulesVaultTab from './RulesVaultTab.svelte';
-  const TABS: Array<[FullSettingsTab, string]> = [['general', 'General'], ['devices', 'Devices'], ['ai', 'AI & Quota'], ['voice', 'Voice'], ['rules', 'Rules & Vault'], ['knowledge', 'Knowledge'], ['advanced', 'Advanced']];
+  const TABS: Array<[FullSettingsTab, string]> = [['general', 'General'], ['devices', 'Devices'], ['ai', 'AI Subscriptions'], ['voice', 'Voice'], ['rules', 'Rules & Vault'], ['knowledge', 'Knowledge'], ['advanced', 'Advanced']];
   const normTab = (raw: string): FullSettingsTab => raw === 'proposals' ? 'rules' : (TABS.some(([id]) => id === raw) ? (raw as FullSettingsTab) : 'general');
   let { tab, focus = '', devMode, ontab, ondevmode }: { tab: SettingsTab | FullSettingsTab; focus?: string; devMode: boolean; ontab: (t: SettingsTab) => void; ondevmode: (n: boolean) => void } = $props();
   let localTab = $state<FullSettingsTab | null>(null), lastProp = $state('');

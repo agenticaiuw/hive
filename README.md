@@ -19,9 +19,12 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for strict acyclic dependency rules and f
 - **`harness/`** — Local CLI, hooks & MCP daemon (`harness/cli`), MV3 browser extension (`harness/browser`), and phone driver/iOS launcher crates (`harness/phone`).
 - **`apps/`** — One shared Svelte 5 + TypeScript UI (`apps/ui`) hosted inside thin native OS shells (`apps/mac`, `apps/windows`, `apps/ios`, `apps/android`) plus IDE plugins (`apps/plugins`).
 
+## Connect AI Subscriptions
+
+- Sign in with your existing AI subscription (Claude, Codex / ChatGPT, Gemini, or Antigravity) and connect Hive: `/Applications/Hive.app/Contents/MacOS/hive connect`
+
 ## Optional
 
-- **Connect coding agents** (Claude Code, Codex, Gemini CLI, Antigravity): `/Applications/Hive.app/Contents/MacOS/hive connect`
 - **24/7 always-on server** (spare laptop or Linux VM): `curl -fLo hive-server https://hive-releases.pages.dev/latest/hive-server-linux-$(uname -m) && chmod +x hive-server && sudo ./hive-server` (or `sudo system/vm/install.sh`; standalone [Mac](https://hive-releases.pages.dev/latest/Hive-Server.dmg) / [Windows](https://hive-releases.pages.dev/latest/hive-server-windows.exe))
 
 ## Verify
