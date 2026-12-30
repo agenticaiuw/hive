@@ -315,6 +315,20 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     store.openProject('alpha', 'prompts');
     store.openTask(1); flushSync();
     expect(store.taskStepper?.ids).toEqual([1, 5, 2]);
+
+    // Done tab stepper matches Done list order strictly (completion time, ignoring read/unread status)
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [
+        { id: 10, title: 'Newer read', project: 'alpha', status: 'done', completed_at: 4000, updated: 4000, reviewed_at: 4000 },
+        { id: 11, title: 'Older unread', project: 'alpha', status: 'done', completed_at: 3000, updated: 9000, reviewed_at: 0 },
+      ],
+      subagents: [], approvals: [],
+    });
+    store.openProject('alpha', 'done');
+    store.openTask(11); flushSync();
+    expect(store.taskStepper?.ids).toEqual([10, 11]);
+    expect(store.taskStepper?.index).toBe(1);
     unmount(app);
 
     // Verify mobile.css + index.html responsive/PWA requirements

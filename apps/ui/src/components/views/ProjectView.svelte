@@ -24,7 +24,7 @@
   $effect(() => { const curTab = tab, slug = projectSlug; if (curTab !== 'prompts' && slug !== undefined && viewEl) { const host = (viewEl.closest('.workspace-scroll') as HTMLElement | null) ?? viewEl.parentElement; if (host && host !== document.body && host !== document.documentElement) host.scrollTop = 0; } });
 
   const mergedTasks = $derived.by<ThreadTask[]>(() => { if (!olderDone.length) return tasks as ThreadTask[]; const seen = new Set(tasks.map((t) => t.id)); return [...tasks, ...olderDone.filter((t) => !seen.has(t.id))] as ThreadTask[]; });
-  const doneTasks = $derived(mergedTasks.filter(isTaskDone).sort((a, b) => taskDisplayTime(b) - taskDisplayTime(a)));
+  const doneTasks = $derived(mergedTasks.filter(isTaskDone).sort((a, b) => taskDisplayTime(b) - taskDisplayTime(a) || b.id - a.id));
   const toRow = (t: ThreadTask): RowItem => { const done = isTaskDone(t), unread = done && isTaskUnread(t); return { t, done, unread, elapsed: formatWallClockElapsed(t, now), parked: tab === 'not_started' && t.status === 'idle' && !resumed[t.id] }; };
   const threadGroups = $derived.by(() => {
     const raw: ThreadTask[] = tab === 'not_started' ? mergedTasks.filter((t) => isTaskNotStarted(t) || t.status === 'needs') : tab === 'in_progress' ? mergedTasks.filter(isTaskInProgress) : tab === 'done' ? doneTasks : [];

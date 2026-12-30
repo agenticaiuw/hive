@@ -114,7 +114,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     const matchesTab = (t: HiveTask, tab: ProjectTab): boolean => tab === 'not_started' ? (isTaskNotStarted(t) || t.status === 'needs') : tab === 'in_progress' ? isTaskInProgress(t) : tab === 'done' ? isTaskDone(t) : true;
     const sameProj = visibleTasks.filter((t) => { const tc = canonicalProjectSlug(t.project, state.projects).toLowerCase(); return curCanon ? tc === curCanon : (!tc && (!curSess || sessionKeyOf(t) === curSess)); });
     const tabScoped = curCanon && projectTab !== 'prompts' && cur && matchesTab(cur, projectTab) ? sameProj.filter((t) => matchesTab(t, projectTab)) : sameProj;
-    const sorted = tabScoped.sort((a, b) => Number(isTaskUnread(b)) - Number(isTaskUnread(a)) || Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0) || b.id - a.id);
+    const sorted = [...tabScoped].sort((a, b) => (projectTab === 'done' ? taskDisplayTime(b) - taskDisplayTime(a) : Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0)) || b.id - a.id);
     const ids = sorted.map((t) => t.id); if (!ids.includes(taskId)) ids.unshift(taskId);
     const index = ids.indexOf(taskId), hasPrev = index > 0, hasNext = index >= 0 && index < ids.length - 1;
     return { taskId, projectSlug: curCanon, index, total: ids.length, hasPrev, hasNext, prevId: hasPrev ? (ids[index - 1] ?? null) : null, nextId: hasNext ? (ids[index + 1] ?? null) : null, ids };
