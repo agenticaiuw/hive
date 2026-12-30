@@ -118,14 +118,15 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
     let res = match (m, parts) {
         ("GET", ["api", "rules"]) => {
             let st_q = req.q("status").trim().to_ascii_lowercase();
-            if st_q == "proposed" { return Some(Res::json(&json!(crate::hive::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project"))))); }
+            let include_dev = matches!(req.q("include_dev").trim(), "1" | "true");
+            if st_q == "proposed" { return Some(Res::json(&json!(crate::hive::rule_proposals::list_proposed_rules_filtered(hive, req.q("folder"), req.q("project"), include_dev)))); }
             let base = if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) {
                 all_active_rules(hive)
             } else {
                 ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project"))
             };
             let mut out = rules_payload(hive, base, req.q("folder"), req.q("project"), req.q("include_refs") == "1");
-            if st_q == "all" { out.extend(crate::hive::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project"))); }
+            if st_q == "all" { out.extend(crate::hive::rule_proposals::list_proposed_rules_filtered(hive, req.q("folder"), req.q("project"), include_dev)); }
             Res::json(&json!(out))
         }
         ("GET", ["api", "rules", "triage"]) => Res::json(&crate::hive::rule_triage::triage_payload(hive)),

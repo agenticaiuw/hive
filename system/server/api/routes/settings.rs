@@ -68,6 +68,8 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         ("POST", ["api", "autonomy"]) => ok_or(ops::set_autonomy_mode(hive, &s(&b["mode"])), 400),
         ("GET", ["api", "settings", "catalog"]) => Res::json(&crate::hive::settings_catalog::catalog(hive)),
         ("POST", ["api", "settings", "apply"]) => ok_or(crate::hive::settings_catalog::apply_setting(hive, b), 400),
+        ("GET", ["api", "settings", "design-pack"]) => Res::json(&crate::hive::design_pack::get_design_pack(hive)),
+        ("PUT", ["api", "settings", "design-pack"]) => ok_or(crate::hive::design_pack::save_design_pack(hive, b), 400),
         ("GET", ["api", "dev-mode"]) => {
             let on = hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[])
                 .is_some_and(|r| r["e"] == 1 || r["e"] == true);

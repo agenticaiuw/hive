@@ -58,16 +58,25 @@ pub fn hydrate_proposed_rule(r: Value) -> Value {
 }
 
 pub fn count_proposed_rules(hive: &Hive) -> i64 {
-    hive.db.get("select count(*) as n from rules where active=0 and status='proposed' and coalesce(archived_at,0)=0 and coalesce(code,'')=''", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0)
+    hive.db.get("select count(*) as n from rules where active=0 and status='proposed' and coalesce(archived_at,0)=0 and coalesce(code,'')='' and lower(trim(coalesce(source_kind,'')))!='bug_class'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0)
 }
 
-pub fn list_proposed_rules(hive: &Hive, folder: &str, project: &str) -> Vec<Value> {
+pub fn list_proposed_rules_filtered(hive: &Hive, folder: &str, project: &str, include_dev: bool) -> Vec<Value> {
     let (fl, pl) = (folder.trim().to_ascii_lowercase(), project.trim().to_ascii_lowercase());
-    hive.db.all("select * from rules where active=0 and status='proposed' and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by at desc, id desc limit 200", &[]).into_iter().filter(|r| {
+    let sql = if include_dev {
+        "select * from rules where active=0 and status='proposed' and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by at desc, id desc limit 200"
+    } else {
+        "select * from rules where active=0 and status='proposed' and coalesce(archived_at,0)=0 and coalesce(code,'')='' and lower(trim(coalesce(source_kind,'')))!='bug_class' order by at desc, id desc limit 200"
+    };
+    hive.db.all(sql, &[]).into_iter().filter(|r| {
         if fl.is_empty() && pl.is_empty() { return true; }
         let sc = s(&r["scope"]).trim().to_ascii_lowercase();
         sc.is_empty() || (!pl.is_empty() && sc == format!("project:{pl}")) || (!fl.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| fl.starts_with(v) || v.starts_with(&fl)))
     }).map(hydrate_proposed_rule).collect()
+}
+
+pub fn list_proposed_rules(hive: &Hive, folder: &str, project: &str) -> Vec<Value> {
+    list_proposed_rules_filtered(hive, folder, project, false)
 }
 
 pub fn propose_rule(hive: &Hive, body: &Value) -> Result<Value, String> {
@@ -96,16 +105,9 @@ pub fn propose_rule(hive: &Hive, body: &Value) -> Result<Value, String> {
     Ok(json!({"id": rid, "status": "proposed", "deduplicated": false, "dry_run": dr, "rule": hive.db.get("select * from rules where id=?", args!(rid)).map(hydrate_proposed_rule).unwrap_or(Value::Null)}))
 }
 
-pub fn maybe_stage_from_bug_class(hive: &Hive, spec: &Value, scope: &str, origin_tid: i64) -> Option<Value> {
-    let (cmd, pat) = (s(&spec["check_cmd"]).trim().to_string(), s(&spec["detection_pattern"]).trim().to_string());
-    let lit = (pat.len() >= 6 && !pat.contains(['*', '|', '?', '(', ')'])).then_some(pat);
-    let explicit = { let a = s(&spec["prevent_next_time"]); if !a.trim().is_empty() { a } else { s(&spec["proposed_rule"]) } };
-    if cmd.is_empty() && lit.is_none() && explicit.trim().is_empty() { return None; }
-    let text = if !explicit.trim().is_empty() { explicit.trim().to_string() } else { s(&spec["invariant"]).trim().to_string() };
-    if text.len() < 12 { return None; }
-    let mut body = json!({"text":text,"scope":if scope.eq_ignore_ascii_case("global"){""}else{scope},"quote":short(&s(&spec["title"]),160),"rationale":short(&s(&spec["prevention_guard"]),240),"origin_task_id":origin_tid,"source_kind":"bug_class","check_cmd":cmd});
-    if let Some(lp) = lit { body["verifier_snippet"] = json!({"kind":"diff_ban","added_literals":[lp]}); }
-    propose_rule(hive, &body).ok().filter(|v| v["already_active"] != true)
+/// Internal coding `bug_class` records remain internal agent objects and never auto-stage user-facing rule proposals.
+pub fn maybe_stage_from_bug_class(_hive: &Hive, _spec: &Value, _scope: &str, _origin_tid: i64) -> Option<Value> {
+    None
 }
 
 fn patch_candidate(hive: &Hive, row: &Value, patch: &Value) -> Result<(String, String, String, String), String> {
@@ -192,7 +194,10 @@ mod tests {
         assert_eq!(dismiss_rule_proposal(&hive, p2).unwrap()["status"], json!("dismissed"));
         assert!(manager::archived_items(&hive)["rules"].as_array().unwrap().is_empty() && count_proposed_rules(&hive) == 0);
         assert!(maybe_stage_from_bug_class(&hive, &json!({"title":"Wildcard","invariant":"Avoid wildcard regex patterns everywhere","detection_pattern":"foo*bar"}), "global", 1).is_none());
-        assert_eq!(maybe_stage_from_bug_class(&hive, &json!({"title":"Literal","invariant":"Never call legacyBadToken in handlers","detection_pattern":"legacyBadToken","prevention_guard":"unit test"}), "global", 1).unwrap()["status"], json!("proposed"));
+        assert!(maybe_stage_from_bug_class(&hive, &json!({"title":"Literal","invariant":"Never call legacyBadToken in handlers","detection_pattern":"legacyBadToken","prevention_guard":"unit test"}), "global", 1).is_none());
+        assert!(maybe_stage_from_bug_class(&hive, &json!({"title":"Explicit","prevent_next_time":"Always guard internal exit codes","check_cmd":"true"}), "global", 1).is_none());
+        let legacy = propose_rule(&hive, &json!({"text":"Legacy internal bug_class proposal","scope":"","source_kind":"bug_class"})).unwrap();
+        assert_eq!((legacy["status"].as_str(), count_proposed_rules(&hive), list_proposed_rules(&hive, "", "").len(), list_proposed_rules_filtered(&hive, "", "", true).len()), (Some("proposed"), 0, 0, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
@@ -222,6 +227,8 @@ mod tests {
         assert!(s(&nat).contains("Staged non-blocking rule proposal #") && count_proposed_rules(&hive) == 1);
         let d_id = list_proposed_rules(&hive, "", "")[0]["id"].as_i64().unwrap();
         assert_eq!(call("POST", &format!("/api/rules/{d_id}/dismiss"), &[], Some(json!({}))).0, 200);
+        let _ = propose_rule(&hive, &json!({"text":"Internal OOM exit code invariant","scope":"","source_kind":"bug_class"})).unwrap();
+        assert_eq!((call("GET", "/api/rules", &[("status","proposed")], None).1.as_array().unwrap().len(), call("GET", "/api/rules", &[("status","proposed"),("include_dev","1")], None).1.as_array().unwrap().len(), call("GET", "/api/state", &[], None).1["rules_review_counts"]["proposed"].as_i64()), (0, 1, Some(0)));
         hive.db.run("insert into rules(text,quote,scope,at,active,status) values('Always verify responsive mobile layout before shipping','q','',1,1,'active'),('Always verify responsive mobile layouts before shipping','q','',2,1,'active')", &[]);
         let tri = call("GET", "/api/rules/triage", &[], None).1;
         let cid = s(&tri["clusters"][0]["id"]);

@@ -6,6 +6,7 @@ mod browser_tabs;
 mod bug_class;
 pub mod builtin_apps;
 pub mod catchup_view;
+pub mod design_pack;
 mod gates;
 pub mod kb_view;
 pub mod manager;
