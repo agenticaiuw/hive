@@ -32,7 +32,7 @@ grep -q '"\$notarize_status" = "notarized"' "$PKG" || fail "package.sh must refu
 grep -q 'ditto --noqtn' "$PKG" || fail "package.sh missing ditto --noqtn staging"
 grep -q 'plist_get "\$inst_plist" HiveGitSha' "$PKG" || fail "package.sh missing HiveGitSha read"
 grep -q 'cargo build --release -p hive -p hive-server' "$PKG" || fail "package.sh missing incremental cargo build fallback"
-for p in 'automation/desktop/*.rs' 'automation/desktop/harness' 'system' 'Cargo.toml' 'Cargo.lock'; do
+for p in 'harness' 'system' 'contracts' 'Cargo.toml' 'Cargo.lock'; do
   grep -Fq "$p" "$PKG" || fail "package.sh missing Rust change path $p"
 done
 grep -q 'swiftc -O -parse-as-library -target "\$host_arch-apple-macos14"' "$PKG" || fail "package.sh missing native-arch HiveIDE swiftc build"

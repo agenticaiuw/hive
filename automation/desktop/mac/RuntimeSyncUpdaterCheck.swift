@@ -24,7 +24,7 @@ extension IdeStore {
         guard FileManager.default.fileExists(atPath: repoDir + "/.git") else { return (nil, false, nil, false) }
         let headRes = runSync("/usr/bin/git", ["-C", repoDir, "rev-parse", "--short=12", "HEAD"], cwd: repoDir, pathEnv: "")
         let headSha = headRes.0 ? validGitSha(headRes.1) : nil
-        let dirtyRes = runSync("/usr/bin/git", ["-C", repoDir, "status", "--porcelain", "--", "automation/desktop/mac/*.swift", "automation/browser", "automation/desktop/package.sh", "product-design/app/src"], cwd: repoDir, pathEnv: "")
+        let dirtyRes = runSync("/usr/bin/git", ["-C", repoDir, "status", "--porcelain", "--", "automation/desktop/mac/*.swift", "harness/browser", "automation/desktop/package.sh", "product-design/app/src"], cwd: repoDir, pathEnv: "")
         let dirtyNonEmpty = dirtyRes.0 && !dirtyRes.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let dirtyDates = dirtyRes.0 ? dirtyRes.1.split(whereSeparator: \.isNewline).compactMap { line -> Date? in
             guard line.count > 3 else { return nil }

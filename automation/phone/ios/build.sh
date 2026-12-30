@@ -35,10 +35,10 @@ build_safari() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bid_prefix}.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive</string><key>CFBundleDisplayName</key><string>Hive</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>${sbld}</string><key>CFBundleShortVersionString</key><string>${sver}</string><key>MinimumOSVersion</key><string>18.0</string><key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
-  cp automation/browser/*.js automation/browser/*.html automation/browser/*.png product-design/inter.woff2 "$dest/"
+  cp harness/browser/*.js harness/browser/*.html harness/browser/*.png product-design/inter.woff2 "$dest/"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
-m = json.loads(Path('automation/browser/manifest.json').read_text())
+m = json.loads(Path('harness/browser/manifest.json').read_text())
 m.pop('minimum_chrome_version', None)
 m['permissions'] = [p for p in m['permissions'] if p not in ('contextMenus', 'userScripts')]
 m['background'] = {'scripts': ['worker.js'], 'type': 'module', 'persistent': False}
@@ -58,7 +58,7 @@ build_appstore() {
   as_id=${HIVE_APPSTORE_BUNDLE_ID:-app.hive.ios}
   build=${HIVE_APPSTORE_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
   as_ver=${HIVE_APPSTORE_VERSION:-1.0.$build}
-  version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser cloud/p2p.rs 2>/dev/null || echo dev)
+  version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios harness/browser contracts/protocol/p2p.rs 2>/dev/null || echo dev)
   if [ "$sim_mode" = 1 ]; then
     as_out=target/HiveAppStore-sim; sdk=iphonesimulator; target=arm64-apple-ios18.0-simulator; safari_mode=appstore-sim
   else
@@ -348,7 +348,7 @@ fi
 
 write_scheme
 project="-project automation/phone/ios/HivePhone.xcodeproj -scheme HivePhone -configuration Debug"
-version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios automation/browser cloud/p2p.rs 2>/dev/null || echo dev)
+version=$(git log -1 --format=%h --abbrev=12 -- automation/phone/ios harness/browser contracts/protocol/p2p.rs 2>/dev/null || echo dev)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 
 dress() {
@@ -417,7 +417,7 @@ derived=${HIVE_IOS_DERIVED_DATA:-$out/derived}
 xcodebuild build-for-testing $project -quiet -destination generic/platform=iOS -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO ARCHS=arm64 DEBUG_INFORMATION_FORMAT=dwarf
 rm -rf $out/Payload; mkdir -p $out/Payload; app=$out/Payload/Hive.app
 ditto "$derived/Build/Products/Debug-iphoneos/HivePhone-Runner.app" $app
-[ -f "$archive" ] || CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/phone-launcher} cargo build --locked --release --target aarch64-apple-ios --manifest-path automation/phone/ios/Cargo.toml
+[ -f "$archive" ] || CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/phone-launcher} cargo build --locked --release --target aarch64-apple-ios --manifest-path harness/phone/ios/Cargo.toml
 build_launcher; build_loopback; build_safari
 exe=$(plutil -extract CFBundleExecutable raw $app/Info.plist)
 cp target/HivePhone/HiveLauncher $app/$exe

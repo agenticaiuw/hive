@@ -102,10 +102,10 @@ test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_e
   const cleanFiles = {
     'system/server/hive/tool_helpers.rs': 'check_buried_decision_prose(); check_unexplained_internal_ids(); check_task_outcome_alignment();',
     'system/server/hive/tools.rs': 'fn run_shell() {}',
-    'automation/desktop/harness/mod.rs': 'fn hook() {}',
+    'harness/cli/harness/mod.rs': 'fn hook() {}',
     'system/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str, rules: &[Rule]) { check_html_surface(html, rules); }',
     'contracts/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { vec![] }',
-    'automation/desktop/harness/post_edit.rs': 'fn check_edited_files() { raw_users_leak(line); }',
+    'harness/cli/harness/post_edit.rs': 'fn check_edited_files() { raw_users_leak(line); }',
     'contracts/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { None }',
     'system/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(0);',
   };
@@ -115,7 +115,7 @@ test('checkCoreGates catches personal taste/workflow leaks in view_guard, post_e
     ...cleanFiles,
     'system/server/db/view_guard.rs': 'pub fn validate_outcome_html(html: &str) { check_html_surface(html); }',
     'contracts/rules/verifiers.rs': 'pub fn check_html_surface(html: &str) -> Vec<String> { /* Hive is obsidian dark-mode only */ hex_is_banned_yellow("#facc15"); vec![] }',
-    'automation/desktop/harness/post_edit.rs': 'fn check_edited_files() { if low.contains("#eab354") {} middle_dot_in_literal(line); }',
+    'harness/cli/harness/post_edit.rs': 'fn check_edited_files() { if low.contains("#eab354") {} middle_dot_in_literal(line); }',
     'contracts/rules/guards.rs': 'pub fn is_one_way_shell(cmd: &str) -> Option<&str> { if cmd.contains("anthropic_api_key=") { return Some("paid LLM API key"); } None }',
     'system/server/vitals.rs': 'let tz = v["tz_offset_mins"].as_i64().unwrap_or(-360);',
   };
@@ -152,7 +152,7 @@ test('checkUpgradePurity and checkProductInvariants catch regressions on mock fi
     'product-design/app/src/components/views/PromptTimeline.svelte': '<span>You</span>',
     'automation/desktop/mac/HiveIDE.swift': 'struct ContentView: View { var body: some View { EmptyView() } }',
     'automation/desktop/mac/RuntimeSync.swift': 'func installMacApp() { NSApp.terminate(nil) } func restartToApplyMacUpdate() {}',
-    'automation/browser/worker.js': 'chrome.windows.update(1, { focused: true })',
+    'harness/browser/worker.js': 'chrome.windows.update(1, { focused: true })',
   }[rel] || ''));
   assert.ok(brokenProd.some(e => e.includes('DurableOutbox.swift')) && brokenProd.some(e => e.includes('PromptTimeline.svelte')) && brokenProd.some(e => e.includes('HiveIDE.swift')) && brokenProd.some(e => e.includes('RuntimeSync.swift')) && brokenProd.some(e => e.includes('worker.js')));
 });
@@ -206,8 +206,8 @@ test('readRustModule and directory-glob invariants pass when Rust modules are sp
       'contracts/rules/guards/mod.rs': 'pub fn is_one_way_shell() {}',
       'contracts/rules/copy_verifiers/mod.rs': 'pub fn check_raw_utc_timestamps() {}',
       'contracts/rules/tests/mod.rs': '#[test] fn tangible_viewable_outcomes_pass() {}',
-      'automation/desktop/harness/mod.rs': 'mod post_edit;',
-      'automation/desktop/harness/post_edit.rs': 'pub fn check_edited_files() {}',
+      'harness/cli/harness/mod.rs': 'mod post_edit;',
+      'harness/cli/harness/post_edit.rs': 'pub fn check_edited_files() {}',
     });
     assert.match(readRustModule(tmp, 'contracts/rules/verifiers', { prodOnly: true }), /check_research_outcome_actionability/);
     assert.deepEqual(checkSubagentParityInvariants(tmp), []);
@@ -281,10 +281,10 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
       'automation/desktop/mac/HiveIDEShell.swift': 'func swap() { _ = try fm.replaceItemAt(dest, withItemAt: staged, options: [.usingNewMetadataOnly]) }',
       'automation/desktop/mac/RuntimeSync.swift': 'final class RuntimeSync {}',
       'automation/desktop/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { stageUpdate() }\n    private func runMacInstall() {}\n    func restartToApplyMacUpdate() { AppDelegate.quitCompletely() }\n}',
-      'automation/browser/worker.js': '// service worker coordinator',
-      'automation/browser/agent_tabs.js': 'export let hiveAgentWindowId = null; export const shouldUseDedicatedAgentWindow = () => true;',
-      'automation/browser/safari_isolation.js': 'export async function createDedicatedSafariTab(url) { return url; }',
-      'automation/browser/upload_guard.js': 'export const isLocalhostUrl = () => false; const re = /showOpenFilePicker/; const err = "Refused to click a file input";',
+      'harness/browser/worker.js': '// service worker coordinator',
+      'harness/browser/agent_tabs.js': 'export let hiveAgentWindowId = null; export const shouldUseDedicatedAgentWindow = () => true;',
+      'harness/browser/safari_isolation.js': 'export async function createDedicatedSafariTab(url) { return url; }',
+      'harness/browser/upload_guard.js': 'export const isLocalhostUrl = () => false; const re = /showOpenFilePicker/; const err = "Refused to click a file input";',
       'system/server/hive/ops/mod.rs': 'pub fn report_feedback() { let _ = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
     });
     assert.deepEqual(checkProductInvariants(tmp), []);
@@ -294,7 +294,7 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
     writeFixtures(tmp, {
       'automation/desktop/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine {}',
       'automation/desktop/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { NSApp.terminate(nil) }\n    func restartToApplyMacUpdate() {}\n}',
-      'automation/browser/safari_isolation.js': 'export async function createDedicatedSafariTab() { chrome.windows.update(1, { focused: true }); }',
+      'harness/browser/safari_isolation.js': 'export async function createDedicatedSafariTab() { chrome.windows.update(1, { focused: true }); }',
       'system/server/hive/ops/feedback.rs': 'pub fn send() { let _ = ["--repo", "agenticaiuw/hive"]; }',
     });
     const prodErrs = checkProductInvariants(tmp);
@@ -313,7 +313,7 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
     'contracts/rules/verifiers/hygiene.rs',
     'system/server/hive/gates/completion.rs',
     'system/server/hive/gates/completion.rs',
-    'automation/desktop/harness/pretool.rs',
+    'harness/cli/harness/pretool.rs',
     'harness/cli/harness/stop.rs',
   ]) {
     const errs = checkStructureAddedLines(scopedFile, badLines);

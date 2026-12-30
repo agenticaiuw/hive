@@ -37,7 +37,7 @@ pub(crate) fn execute_mac_job(
             "bash",
             &[
                 "-c",
-                "scripts/cargo-locked.sh test -p hive-phone && scripts/cargo-locked.sh test --manifest-path automation/phone/ios/Cargo.toml",
+                "scripts/cargo-locked.sh test -p hive-phone && scripts/cargo-locked.sh test --manifest-path harness/phone/ios/Cargo.toml",
             ],
             stage,
             &envs,
@@ -48,7 +48,7 @@ pub(crate) fn execute_mac_job(
             "bash",
             &[
                 "-c",
-                "scripts/cargo-locked.sh clippy --workspace --all-targets -- -D dead_code && scripts/cargo-locked.sh test --workspace && scripts/cargo-locked.sh test --manifest-path automation/phone/ios/Cargo.toml && bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck system/server/ServerApp.swift",
+                "scripts/cargo-locked.sh clippy --workspace --all-targets -- -D dead_code && scripts/cargo-locked.sh test --workspace && scripts/cargo-locked.sh test --manifest-path harness/phone/ios/Cargo.toml && bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck system/server/ServerApp.swift",
             ],
             stage,
             &envs,
@@ -129,8 +129,8 @@ xcrun stapler validate out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Server.dmg
 rm -rf out/app.zip out/server.zip out/notary-*.log out/s out/dmg out/sdmg
-cp product-design/inter.woff2 automation/browser/
-(cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md')
+cp product-design/inter.woff2 harness/browser/
+(cd harness/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md')
 "#,
             td = target_dir,
             np = notary_profile
@@ -144,7 +144,7 @@ cp product-design/inter.woff2 automation/browser/
         || changed_files.iter().any(|f| {
             f.starts_with("automation/phone/ios/")
                 || f == "automation/phone/provision.rs"
-                || f.starts_with("automation/browser/")
+                || f.starts_with("harness/browser/")
                 || f == "product-design/icon.png"
         });
 
@@ -187,7 +187,7 @@ listed = [hashlib.sha256(d.encode()).hexdigest() for d in sorted(devices)]
 open(f"{{out}}/devices.json", "w").write(json.dumps(listed))
 PYPROF
 fi
-CARGO_TARGET_DIR="{td}/phone-launcher" scripts/cargo-locked.sh build --locked --release --target aarch64-apple-ios --manifest-path automation/phone/ios/Cargo.toml
+CARGO_TARGET_DIR="{td}/phone-launcher" scripts/cargo-locked.sh build --locked --release --target aarch64-apple-ios --manifest-path harness/phone/ios/Cargo.toml
 export CARGO_TARGET_DIR="{td}/phone-launcher" HIVE_OTA_SITE="{wurl}"
 [ -f target/HivePhone/profiles/app.hive.xctrunner.mobileprovision ] && export HIVE_IOS_IDENTITY="$ios_id" || true
 automation/phone/ios/build.sh

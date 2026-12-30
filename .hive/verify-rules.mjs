@@ -554,7 +554,7 @@ export function checkCoreGates(readOrRoot = ROOT) {
   const prodOnly = rel => readMod(rel, { prodOnly: true });
   const helpers = readMod('system/server/hive/tool_helpers.rs');
   const tools = readMod('system/server/hive/tools.rs');
-  const harness = readMod('automation/desktop/harness/mod.rs');
+  const harness = readMod('harness/cli/harness/mod.rs');
   for (const fn of ['check_buried_decision_prose', 'check_unexplained_internal_ids', 'check_task_outcome_alignment']) {
     if (!helpers.includes(fn)) errs.push(`[hive.core-gates] system/server/hive/tool_helpers.rs: missing universal core gate ${fn}`);
   }
@@ -563,7 +563,7 @@ export function checkCoreGates(readOrRoot = ROOT) {
     errs.push('[hive.core-gates] system/server/hive/tools.rs: personal is_worktree_cmd must not be hardcoded unconditionally; evaluate compiled user rules instead');
   }
   if (/\bis_worktree_cmd\s*\(/.test(harness)) {
-    errs.push('[hive.core-gates] automation/desktop/harness/mod.rs: personal is_worktree_cmd must not be hardcoded unconditionally; rely on compiled user cmd_guard rules');
+    errs.push('[hive.core-gates] harness/cli/harness/mod.rs: personal is_worktree_cmd must not be hardcoded unconditionally; rely on compiled user cmd_guard rules');
   }
   const viewGuardProd = prodOnly('system/server/db/view_guard.rs');
   const verifiersProd = prodOnly('contracts/rules/verifiers.rs');
@@ -573,9 +573,9 @@ export function checkCoreGates(readOrRoot = ROOT) {
   if (unconditionalHtmlTaste || /obsidian dark-mode only|prefers-color-scheme:\s*light|#5B9BF8/i.test(viewGuardProd)) {
     errs.push('[hive.core-gates] system/server/db/view_guard.rs: must not unconditionally enforce personal dark-mode/yellow/select/middle-dot taste on all users');
   }
-  const postEditProd = prodOnly('automation/desktop/harness/post_edit.rs');
+  const postEditProd = prodOnly('harness/cli/harness/post_edit.rs');
   if (/#eab354|#facc15|middle_dot_in_literal|avoid middle-dot|safeJSONData|JSONSerialization\.data\(withJSONObject:/i.test(postEditProd)) {
-    errs.push('[hive.core-gates] automation/desktop/harness/post_edit.rs: personal taste or repo-specific checks (yellow hex, middle-dot, safeJSONData) must not be hardcoded in universal post-edit hooks');
+    errs.push('[hive.core-gates] harness/cli/harness/post_edit.rs: personal taste or repo-specific checks (yellow hex, middle-dot, safeJSONData) must not be hardcoded in universal post-edit hooks');
   }
   const guardsProd = prodOnly('contracts/rules/guards.rs');
   if (/anthropic_api_key=|openai_api_key=|paid LLM API key|direct paid LLM HTTP API call/i.test(guardsProd)) {
@@ -611,8 +611,8 @@ export function checkProductInvariants(readFn = readRel) {
     new RegExp(`^${stem}.*\\.swift$`)
   );
   const browserWorker = readGroup(
-    'automation/browser/worker.js',
-    'automation/browser',
+    'harness/browser/worker.js',
+    'harness/browser',
     /^(?:worker|upload_guard|agent_tabs|safari_isolation|agent_reaper|dom_actions|clipper)\.js$/
   );
 
@@ -641,9 +641,9 @@ export function checkProductInvariants(readFn = readRel) {
   must('automation/desktop/mac/HiveIDE.swift', /HiveWebShellView\s*\(/, 'Mac main window must host shared Svelte 5 UI via HiveWebShellView()', hiveIde);
   must('automation/desktop/package.sh', /Contents\/Resources\/web/, 'package.sh must bundle shared Svelte 5 web assets into Contents/Resources/web');
   // 5. Dedicated Safari isolation + localhost/file-picker upload guard
-  must('automation/browser/worker.js', [/shouldUseDedicatedAgentWindow/, /createDedicatedSafariTab/, /hiveAgentWindowId/], 'missing dedicated Safari isolation', browserWorker);
-  must('automation/browser/worker.js', [/isLocalhostUrl/, /showOpenFilePicker/, /Refused to click a file input/], 'missing browser_js/browser_click upload guard', browserWorker);
-  mustNot('automation/browser/worker.js', /chrome\.windows\??\.update\b|tabs\.update\([^)]*active:\s*true/, 'forbidden focus/tab activation in browser worker', browserWorker);
+  must('harness/browser/worker.js', [/shouldUseDedicatedAgentWindow/, /createDedicatedSafariTab/, /hiveAgentWindowId/], 'missing dedicated Safari isolation', browserWorker);
+  must('harness/browser/worker.js', [/isLocalhostUrl/, /showOpenFilePicker/, /Refused to click a file input/], 'missing browser_js/browser_click upload guard', browserWorker);
+  mustNot('harness/browser/worker.js', /chrome\.windows\??\.update\b|tabs\.update\([^)]*active:\s*true/, 'forbidden focus/tab activation in browser worker', browserWorker);
   // 6. Safe atomic updater (Mac app + package.sh + RuntimeSync)
   must('automation/desktop/mac/HiveIDE.swift', /replaceItemAt\([\s\S]*\.usingNewMetadataOnly/, 'missing atomic replaceItemAt self-installer', hiveIde);
   must('automation/desktop/package.sh', /replaceItemAt[\s\S]*usingNewMetadataOnly/, 'missing atomic replaceItemAt in package.sh');

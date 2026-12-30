@@ -1025,7 +1025,7 @@ function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async 
 }
 
 test('manifest.json has alarms permission & version 2.0.3, worker.js never calls windows.update or activates tabs, and package.sh stamps Safari manifest version', () => {
-  const manifest = JSON.parse(code('manifest.json')), workerCode = workerAll(), pkgSh = readFileSync(`${__dirname}/../desktop/package.sh`, 'utf8');
+  const manifest = JSON.parse(code('manifest.json')), workerCode = workerAll(), pkgSh = readFileSync(`${__dirname}/../../automation/desktop/package.sh`, 'utf8');
   assert.ok(manifest.permissions.includes('alarms') && manifest.version === '2.0.3');
   assert.ok(!/chrome\.windows\??\.update\b/.test(workerCode) && !/tabs\.update\([^)]*active:\s*true/.test(workerCode));
   assert.ok(workerCode.includes('shouldUseDedicatedAgentWindow()') && workerCode.includes('chrome.windows.create({ url, focused: false })'));

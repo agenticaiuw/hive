@@ -56,7 +56,7 @@ npm --prefix product-design/app run build
 echo "==> [2/8] Privacy, browser extension, headless browser, mockup & structural unit tests"
 node --test \
   .github/privacy.test.mjs \
-  automation/browser/*.test.cjs \
+  harness/browser/*.test.cjs \
   product-design/verify/*.test.mjs \
   .hive/*.test.mjs \
   system/edge/cf-releases/tests/*.test.mjs
@@ -94,9 +94,9 @@ run_cargo clippy --workspace --all-targets -- -D dead_code
 run_cargo test --workspace
 
 echo "==> [7/8] Nested/standalone Cargo manifests & iOS Apple-target (#[cfg(target_vendor = \"apple\")]) guard"
-run_cargo clippy --manifest-path automation/phone/ios/Cargo.toml --all-targets -- -D dead_code
-run_cargo check --manifest-path automation/phone/ios/Cargo.toml --all-targets
-run_cargo test --manifest-path automation/phone/ios/Cargo.toml
+run_cargo clippy --manifest-path harness/phone/ios/Cargo.toml --all-targets -- -D dead_code
+run_cargo check --manifest-path harness/phone/ios/Cargo.toml --all-targets
+run_cargo test --manifest-path harness/phone/ios/Cargo.toml
 
 # Mechanically sweep every tracked nested Cargo.toml so standalone crates omitted from root [workspace] members are never skipped.
 WS_MANIFESTS="$(cargo metadata --format-version 1 --no-deps | node -e '
@@ -117,13 +117,13 @@ done < <(git ls-files 'Cargo.toml' '**/Cargo.toml')
 
 if [ "$(uname -s)" = "Darwin" ]; then
   if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx 'aarch64-apple-ios'; then
-    run_cargo check --target aarch64-apple-ios --manifest-path automation/phone/ios/Cargo.toml
+    run_cargo check --target aarch64-apple-ios --manifest-path harness/phone/ios/Cargo.toml
   fi
 else
   # Catch Apple-only #[cfg(target_vendor = "apple")] / #[cfg(target_os = "macos")] module & import drift on Linux/Windows before pushing.
-  run_cargo rustc --profile=check --manifest-path automation/phone/ios/Cargo.toml --lib -- \
+  run_cargo rustc --profile=check --manifest-path harness/phone/ios/Cargo.toml --lib -- \
     -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"'
-  run_cargo rustc --profile=check --manifest-path automation/phone/ios/Cargo.toml --tests -- \
+  run_cargo rustc --profile=check --manifest-path harness/phone/ios/Cargo.toml --tests -- \
     -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"' --cfg 'target_os="macos"'
 fi
 

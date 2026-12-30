@@ -266,9 +266,9 @@ ensure_web_dist() {
 }
 rust_input_hash() {
   hash_files \
-    Cargo.toml Cargo.lock automation/desktop/Cargo.toml automation/phone/Cargo.toml contracts/protocol/Cargo.toml contracts/rules/Cargo.toml system/server/Cargo.toml contracts/schemas/Cargo.toml \
-    $(find automation/desktop automation/phone -maxdepth 1 -name '*.rs' 2>/dev/null | sort) \
-    $(find automation/desktop/cli automation/desktop/mac_ctl automation/desktop/app_gen automation/desktop/harness contracts/protocol contracts/rules system/server contracts/schemas/src -name '*.rs' 2>/dev/null | sort) \
+    Cargo.toml Cargo.lock harness/cli/Cargo.toml harness/phone/Cargo.toml contracts/protocol/Cargo.toml contracts/rules/Cargo.toml system/server/Cargo.toml contracts/schemas/Cargo.toml \
+    $(find harness/cli harness/phone -maxdepth 1 -name '*.rs' 2>/dev/null | sort) \
+    $(find harness/cli/cli harness/cli/mac_ctl harness/cli/app_gen harness/cli/harness contracts/protocol contracts/rules system/server contracts/schemas/src -name '*.rs' 2>/dev/null | sort) \
     $(find system/prompts -type f 2>/dev/null | sort) \
     $(find product-design/web -maxdepth 1 \( -name '*.html' -o -name '*.js' -o -name '*.css' \) 2>/dev/null | sort) \
     $(find product-design/app/src -type f 2>/dev/null | sort) \
@@ -303,7 +303,7 @@ ensure_web_dist
 if [ "$fast_mode" = "1" ]; then
   emit_phase "1/4" "Checking Rust binaries…"
   if bin_matches_arch "$inst_app/Contents/MacOS/hive" "$host_arch" && bin_matches_arch "$inst_app/Contents/MacOS/hive-server" "$host_arch" \
-    && ! has_changes_since "$inst_sha" 'automation/desktop/*.rs' 'automation/desktop/Cargo.toml' 'automation/desktop/cli' 'automation/desktop/mac_ctl' 'automation/desktop/app_gen' 'automation/desktop/harness' 'system' 'contracts' 'Cargo.toml' 'Cargo.lock' 'product-design/app/src' 'product-design/app/index.html' 'product-design/app/package.json' 'product-design/app/vite.config.ts'; then
+    && ! has_changes_since "$inst_sha" 'harness' 'system' 'contracts' 'Cargo.toml' 'Cargo.lock' 'product-design/app/src' 'product-design/app/index.html' 'product-design/app/package.json' 'product-design/app/vite.config.ts'; then
     bin="$inst_app/Contents/MacOS/hive"; server="$inst_app/Contents/MacOS/hive-server"; rust_status="reused"
     emit_phase "1/4" "Rust binaries reused from installed Hive.app"
   else
@@ -417,7 +417,7 @@ cp product-design/icon.png product-design/inter.woff2 "$new/Contents/Resources/w
 mkdir -p "$new/Contents/Resources/Fonts"
 cp automation/desktop/windows/fonts/Inter-*.ttf "$new/Contents/Resources/Fonts/" 2>/dev/null || true
 mkdir -p "$new/Contents/Resources/browser-ext"
-cp -R automation/browser/. product-design/inter.woff2 "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/chat.test.cjs" "$ext/Contents/Resources/upload-guard.test.cjs" "$ext/Contents/Resources/SPECS.md"
+cp -R harness/browser/. product-design/inter.woff2 "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/chat.test.cjs" "$ext/Contents/Resources/upload-guard.test.cjs" "$ext/Contents/Resources/SPECS.md"
 python3 -c 'import json,pathlib,re,sys; p=pathlib.Path(sys.argv[1]); m=re.search(r"^\d+\.\d+\.(\d+)",sys.argv[2]); n=max(3,int(m.group(1)) if m else int(sys.argv[3] or 0)); d=json.loads(p.read_text("utf-8")); d["version"]=f"2.0.{n}"; p.write_text(json.dumps(d,indent=2)+"\n","utf-8")' "$ext/Contents/Resources/manifest.json" "$ver" "$base_n"
 cp -R "$ext/Contents/Resources/." "$new/Contents/Resources/browser-ext/"
 plist app.hive.mac.safari HiveSafari XPC! '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string></dict>' >"$ext/Contents/Info.plist"

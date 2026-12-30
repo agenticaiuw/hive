@@ -246,7 +246,7 @@
       "summary": "Enforce core structured-decision, raw-ID hygiene, and task-outcome alignment gates while keeping personal workflow rules decoupled from core server defaults.",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "system/server/hive/**/*.rs|automation/desktop/harness/**|rules.json|.hive/verify-rules.mjs"
+        "diff_glob": "system/server/hive/**/*.rs|harness/cli/harness/**|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",
@@ -386,7 +386,7 @@
       "summary": "Never hardcode English word/phrase lists or rigid numbered taxonomy identifiers in verifiers, classifiers, or gates.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "contracts/rules/**|system/server/hive/**|automation/desktop/harness/**"
+        "diff_glob": "contracts/rules/**|system/server/hive/**|harness/cli/harness/**"
       },
       "check": {
         "kind": "ast_structure"
@@ -435,7 +435,7 @@
       "summary": "Enforce durable Hive product invariants (offline outbox, voice WAV preservation, clean sender bubbles, sticky project nav tabs, Safari isolation/upload guard, safe atomic updater).",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "product-design/web/**|automation/desktop/**|automation/browser/*.js|.hive/verify-rules.mjs"
+        "diff_glob": "product-design/web/**|automation/desktop/**|harness/browser/*.js|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",
