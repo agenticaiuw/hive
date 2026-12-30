@@ -342,6 +342,7 @@ struct ProjectBrowserPanel: View {
     let onPickElement: (WorkspaceElementRef) -> Void
     var onURLChanged: ((String, String) -> Void)? = nil
     var onSendConsoleErrors: ((String) -> Void)? = nil
+    var onBackToNewTab: (() -> Void)? = nil
 
     @StateObject private var browser = ProjectBrowserController()
     @State private var urlDraft = ""
@@ -352,37 +353,35 @@ struct ProjectBrowserPanel: View {
 
     private var discoveredLinks: [ProjectLinkItem] {
         var seen = Set(savedLinks.map { $0.url.lowercased() })
-        var out: [ProjectLinkItem] = []
-        for item in serverDiscovered where seen.insert(item.url.lowercased()).inserted {
-            out.append(item)
+        var primary: [ProjectLinkItem] = []
+        var taskViews: [ProjectLinkItem] = []
+        func appendLink(_ item: ProjectLinkItem) {
+            guard seen.insert(item.url.lowercased()).inserted else { return }
+            let low = item.url.lowercased()
+            if low.contains("/api/tasks/") && low.hasSuffix("/view") { taskViews.append(item) }
+            else { primary.append(item) }
         }
+        for item in serverDiscovered { appendLink(item) }
         let re = try? NSRegularExpression(pattern: #"https?://[^\s<>"'\)\]]+"#, options: [.caseInsensitive])
         for t in sessionTasks.prefix(20) {
             let blob = [t.outcome, t.progress, t.need, t.quote].joined(separator: "\n")
-            for slug in FileMentionLinker.extractHiveAppSlugs(from: blob) {
-                let p = "/app/\(slug)"
-                if seen.insert(p.lowercased()).inserted {
-                    out.append(ProjectLinkItem(id: "disc-app:\(slug)", url: p, title: "App: \(slug)", saved: false))
+            if let re, !blob.isEmpty {
+                let ns = blob as NSString
+                for m in re.matches(in: blob, range: NSRange(location: 0, length: ns.length)) {
+                    var u = ns.substring(with: m.range)
+                    while let last = u.last, ".,;:!?".contains(last) { u.removeLast() }
+                    if u.contains("/api/") { continue }
+                    appendLink(ProjectLinkItem(id: "disc:\(u)", url: u, title: "", saved: false))
                 }
+            }
+            for slug in FileMentionLinker.extractHiveAppSlugs(from: blob) {
+                appendLink(ProjectLinkItem(id: "disc-app:\(slug)", url: "/app/\(slug)", title: "App: \(slug)", saved: false))
             }
             if t.hasView {
-                let p = "/api/tasks/\(t.id)/view"
-                if seen.insert(p.lowercased()).inserted {
-                    out.append(ProjectLinkItem(id: "disc-view:\(t.id)", url: p, title: CalmRailModel.cleanTitle(t.title), saved: false))
-                }
-            }
-            guard let re, !blob.isEmpty else { continue }
-            let ns = blob as NSString
-            for m in re.matches(in: blob, range: NSRange(location: 0, length: ns.length)) {
-                var u = ns.substring(with: m.range)
-                while let last = u.last, ".,;:!?".contains(last) { u.removeLast() }
-                if u.contains("/api/") { continue }
-                if seen.insert(u.lowercased()).inserted {
-                    out.append(ProjectLinkItem(id: "disc:\(u)", url: u, title: "", saved: false))
-                }
+                appendLink(ProjectLinkItem(id: "disc-view:\(t.id)", url: "/api/tasks/\(t.id)/view", title: CalmRailModel.cleanTitle(t.title), saved: false))
             }
         }
-        return Array(out.prefix(12))
+        return Array((primary + taskViews).prefix(12))
     }
 
     private var currentIsSaved: Bool {
@@ -424,7 +423,9 @@ struct ProjectBrowserPanel: View {
     private var toolbar: some View {
         VStack(spacing: 6) {
             HStack(spacing: 5) {
-                navIcon("chevron.left", help: "Back", disabled: !browser.canGoBack) { browser.goBack() }
+                navIcon("chevron.left", help: browser.canGoBack ? "Back" : (onBackToNewTab != nil ? "Back to New Tab" : "Back"), disabled: !(browser.canGoBack || onBackToNewTab != nil)) {
+                    if browser.canGoBack { browser.goBack() } else { onBackToNewTab?() }
+                }
                 navIcon("chevron.right", help: "Forward", disabled: !browser.canGoForward) { browser.goForward() }
                 navIcon("arrow.clockwise", help: "Reload", disabled: false) { browser.reload() }
                 TextField("Enter URL…", text: $urlDraft)
@@ -622,9 +623,6 @@ struct ProjectBrowserPanel: View {
                 let parsed = parseRows(arr, saved: true)
                 savedLinks = parsed.filter(\.saved)
                 serverDiscovered = parsed.filter { !$0.saved }
-            }
-            if browser.currentURL.isEmpty, let first = savedLinks.first ?? discoveredLinks.first {
-                openURL(first.url)
             }
         }
     }

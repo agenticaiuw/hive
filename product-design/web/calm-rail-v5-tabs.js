@@ -22,7 +22,8 @@ export function normalizeRpTab(raw) {
   const projectSlug = String(raw.projectSlug || '').trim();
   const def = { empty: 'New Tab', files: 'Files', subagents: 'Subagents', terminal: 'Terminal', browser: url ? shortHost(url) : 'Browser', file: fileBaseName(path), subagent: 'Subagent' }[kind];
   const title = String(raw.title || def).trim() || def;
-  return { id, kind, title, fullTitle: String(raw.fullTitle || path || url || title).trim(), closable: true, ...(path ? { path } : {}), ...(subId ? { subId } : {}), ...(url ? { url } : {}), ...(projectSlug ? { projectSlug } : {}) };
+  const fromNewTab = Boolean(raw.fromNewTab);
+  return { id, kind, title, fullTitle: String(raw.fullTitle || path || url || title).trim(), closable: true, fromNewTab, ...(path ? { path } : {}), ...(subId ? { subId } : {}), ...(url ? { url } : {}), ...(projectSlug ? { projectSlug } : {}) };
 }
 
 export function loadPersistedRpTabs(scope, fallbackTab = '', projectSlug = '') {
@@ -46,7 +47,7 @@ export function loadPersistedRpTabs(scope, fallbackTab = '', projectSlug = '') {
 
 export function savePersistedRpTabs(scope, tabs, activeTabId) {
   try {
-    const compact = (tabs || []).map(t => ({ id: t.id, kind: t.kind, title: t.title, closable: true, ...(t.path ? { path: t.path } : {}), ...(t.subId ? { subId: t.subId } : {}), ...(t.url ? { url: t.url } : {}), ...(t.projectSlug ? { projectSlug: t.projectSlug } : {}) }));
+    const compact = (tabs || []).map(t => ({ id: t.id, kind: t.kind, title: t.title, closable: true, ...(t.fromNewTab ? { fromNewTab: true } : {}), ...(t.path ? { path: t.path } : {}), ...(t.subId ? { subId: t.subId } : {}), ...(t.url ? { url: t.url } : {}), ...(t.projectSlug ? { projectSlug: t.projectSlug } : {}) }));
     globalThis.localStorage?.setItem?.(scopeStorageKey(scope), JSON.stringify({ tabs: compact, activeTabId }));
   } catch {}
 }
@@ -73,32 +74,38 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
   const getActiveTab = () => tabs.find(t => t.id === activeTabId) || tabs[0] || null;
 
   const buildSpecTab = (spec = {}, excludeId = '') => {
-    const kind = String(spec.kind || '').trim();
+    const kind = String(spec.kind || '').trim(), fromNewTab = Boolean(spec.fromNewTab);
     if (!RP_VALID_KINDS.includes(kind)) return null;
     if (kind === 'empty') { let id = `empty:${++emptySeq}`; while (tabs.some(t => t.id === id && t.id !== excludeId)) id = `empty:${++emptySeq}`; return { tab: normalizeRpTab({ id, kind: 'empty', title: 'New Tab', closable: true }), reuse: null }; }
-    if (['files', 'subagents'].includes(kind)) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); return ex ? { tab: ex, reuse: ex } : { tab: normalizeRpTab({ id: kind, kind, closable: true }), reuse: null }; }
+    if (['files', 'subagents'].includes(kind)) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); if (ex) { ex.fromNewTab = fromNewTab; return { tab: ex, reuse: ex }; } return { tab: normalizeRpTab({ id: kind, kind, closable: true, fromNewTab }), reuse: null }; }
     if (kind === 'file') {
       const parsed = parseFileLineTarget(spec.path || ''), cleanPath = parsed.path, line = Number(spec.line || parsed.line || 0) || null, lineEnd = Number(spec.lineEnd || parsed.lineEnd || 0) || null, vMode = spec.viewMode === 'diff' ? 'diff' : 'file', inlDiff = String(spec.inlineDiff || spec.diff || '');
-      if (!cleanPath) return buildSpecTab({ kind: 'files' }, excludeId);
+      if (!cleanPath) return buildSpecTab({ kind: 'files', fromNewTab }, excludeId);
       const id = `file:${cleanPath}`, ex = tabs.find(t => t.id === id && t.id !== excludeId);
-      if (ex) { if (spec.title) ex.title = spec.title; const st = fileStates.get(id) || (fileStates.set(id, mkFile(cleanPath, line, lineEnd, vMode, inlDiff)), fileStates.get(id)); if (spec.viewMode) st.viewMode = vMode; if (inlDiff) { st.diff = inlDiff; st.diffLoaded = true; st.diffLoading = false; } if (line) { st.targetLine = line; st.targetLineEnd = lineEnd; st.mode = 'raw'; st.jumpSeq = (st.jumpSeq || 0) + 1; } return { tab: ex, reuse: ex }; }
-      const tab = normalizeRpTab({ id, kind: 'file', path: cleanPath, title: spec.title || fileBaseName(cleanPath), fullTitle: cleanPath, ...(spec.projectSlug ? { projectSlug: spec.projectSlug } : {}), closable: true });
+      if (ex) { if (spec.title) ex.title = spec.title; ex.fromNewTab = fromNewTab; const st = fileStates.get(id) || (fileStates.set(id, mkFile(cleanPath, line, lineEnd, vMode, inlDiff)), fileStates.get(id)); if (spec.viewMode) st.viewMode = vMode; if (inlDiff) { st.diff = inlDiff; st.diffLoaded = true; st.diffLoading = false; } if (line) { st.targetLine = line; st.targetLineEnd = lineEnd; st.mode = 'raw'; st.jumpSeq = (st.jumpSeq || 0) + 1; } return { tab: ex, reuse: ex }; }
+      const tab = normalizeRpTab({ id, kind: 'file', path: cleanPath, title: spec.title || fileBaseName(cleanPath), fullTitle: cleanPath, ...(spec.projectSlug ? { projectSlug: spec.projectSlug } : {}), closable: true, fromNewTab });
       fileStates.set(id, mkFile(cleanPath, line, lineEnd, vMode, inlDiff)); return { tab, reuse: null };
     }
     if (kind === 'subagent') {
-      const subId = String(spec.subId || '').trim(); if (!subId) return buildSpecTab({ kind: 'subagents' }, excludeId);
+      const subId = String(spec.subId || '').trim(); if (!subId) return buildSpecTab({ kind: 'subagents', fromNewTab }, excludeId);
       const id = `subagent:${subId}`, ex = tabs.find(t => t.id === id && t.id !== excludeId);
-      if (ex) { if (spec.title) ex.title = spec.title; return { tab: ex, reuse: ex }; }
-      return { tab: normalizeRpTab({ id, kind: 'subagent', subId, title: spec.title || 'Subagent', fullTitle: spec.title || subId, ...(spec.projectSlug ? { projectSlug: spec.projectSlug } : {}), closable: true }), reuse: null };
+      if (ex) { if (spec.title) ex.title = spec.title; ex.fromNewTab = fromNewTab; return { tab: ex, reuse: ex }; }
+      return { tab: normalizeRpTab({ id, kind: 'subagent', subId, title: spec.title || 'Subagent', fullTitle: spec.title || subId, ...(spec.projectSlug ? { projectSlug: spec.projectSlug } : {}), closable: true, fromNewTab }), reuse: null };
     }
     const isTerm = kind === 'terminal', stMap = isTerm ? terminalStates : browserStates;
-    if (!spec.forceNew) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); if (ex) { if (!stMap.has(ex.id)) stMap.set(ex.id, isTerm ? mkTerminal() : mkBrowser(ex.url)); return { tab: ex, reuse: ex }; } }
+    if (!spec.forceNew) { const ex = tabs.find(t => t.kind === kind && t.id !== excludeId); if (ex) { ex.fromNewTab = fromNewTab; if (!stMap.has(ex.id)) stMap.set(ex.id, isTerm ? mkTerminal() : mkBrowser(ex.url)); return { tab: ex, reuse: ex }; } }
     let id = tabs.some(t => t.id === kind && t.id !== excludeId) ? `${kind}-${isTerm ? ++termSeq : ++browserSeq}` : kind;
     while (tabs.some(t => t.id === id && t.id !== excludeId)) id = `${kind}-${isTerm ? ++termSeq : ++browserSeq}`;
-    const url = isTerm ? '' : String(spec.url || '').trim(), tab = normalizeRpTab({ id, kind, ...(url ? { url } : {}), title: spec.title || (isTerm ? 'Terminal' : (url ? shortHost(url) : 'Browser')), closable: true });
+    const url = isTerm ? '' : String(spec.url || '').trim(), tab = normalizeRpTab({ id, kind, ...(url ? { url } : {}), title: spec.title || (isTerm ? 'Terminal' : (url ? shortHost(url) : 'Browser')), closable: true, fromNewTab });
     stMap.set(id, isTerm ? mkTerminal() : mkBrowser(url)); return { tab, reuse: null };
   };
   const openEmptyTab = () => { const ex = tabs.find(t => t.kind === 'empty'); if (ex) { activeTabId = ex.id; persist(); return ex; } const built = buildSpecTab({ kind: 'empty' }); tabs = [...tabs, built.tab]; activeTabId = built.tab.id; persist(); return built.tab; };
+  const returnTabToNewTab = tabId => {
+    const idx = tabs.findIndex(t => t.id === tabId); if (idx < 0) return null;
+    const built = buildSpecTab({ kind: 'empty' }, tabId); if (!built) return null;
+    fileStates.delete(tabId); browserStates.delete(tabId); terminalStates.delete(tabId);
+    const next = [...tabs]; next[idx] = built.tab; tabs = next; activeTabId = built.tab.id; persist(); return built.tab;
+  };
   const replaceTab = (tabId, spec = {}) => {
     const idx = tabs.findIndex(t => t.id === tabId); if (idx < 0) return addTab(spec);
     const built = buildSpecTab(spec, tabId); if (!built) return null;
@@ -130,7 +137,7 @@ export function createDynamicTabsState(initialScope = 'global', initialTab = '')
     getFileState: id => (fileStates.has(id) ? fileStates.get(id) : (fileStates.set(id, mkFile(tabs.find(t => t.id === id)?.path)), fileStates.get(id))),
     getBrowserState: id => (browserStates.has(id) ? browserStates.get(id) : (browserStates.set(id, mkBrowser(tabs.find(t => t.id === id)?.url)), browserStates.get(id))),
     getTerminalState: id => (terminalStates.has(id) ? terminalStates.get(id) : (terminalStates.set(id, mkTerminal()), terminalStates.get(id))),
-    openEmptyTab, replaceTab, addTab, closeTab, activateTab, switchScope, updateTabMeta, persist,
+    openEmptyTab, returnTabToNewTab, replaceTab, addTab, closeTab, activateTab, switchScope, updateTabMeta, persist,
   };
 }
 

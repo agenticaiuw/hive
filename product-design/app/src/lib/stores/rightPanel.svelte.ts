@@ -39,13 +39,15 @@ export function createRightPanelStore(storage: Storage | null = typeof localStor
     if (storage) try { storage.setItem(skey(k), JSON.stringify({ open: next.open, tabs: next.tabs, activeTabId: next.activeTabId, width: next.width })); } catch {}
   };
   const upsert = (slug: string, tab: Omit<RightPanelTab, 'id'>, match: (t: RightPanelTab) => boolean): RightPanelTab => {
-    const st = ensure(slug), hit = st.tabs.find(match);
+    const st = ensure(slug), act = st.tabs.find((t) => t.id === st.activeTabId), hit = st.tabs.find(match);
     if (hit) {
-      const upd = { ...hit, ...tab, id: hit.id };
-      commit(slug, { ...st, open: true, tabs: st.tabs.map((t) => (t.id === hit.id ? upd : t)), activeTabId: upd.id });
+      const upd: RightPanelTab = { ...hit, ...tab, id: hit.id, fromNewTab: Boolean(tab.fromNewTab) };
+      const dropAct = Boolean(tab.fromNewTab && act?.kind === 'empty' && act.id !== hit.id);
+      const tabs = st.tabs.filter((t) => !dropAct || t.id !== act!.id).map((t) => (t.id === hit.id ? upd : t));
+      commit(slug, { ...st, open: true, tabs, activeTabId: upd.id });
       return upd;
     }
-    const act = st.tabs.find((t) => t.id === st.activeTabId), created: RightPanelTab = { ...tab, id: nextId(tab.kind) };
+    const created: RightPanelTab = { ...tab, id: nextId(tab.kind) };
     const tabs = act?.kind === 'empty' ? st.tabs.map((t) => (t.id === act.id ? created : t)) : [...st.tabs, created];
     commit(slug, { ...st, open: true, tabs, activeTabId: created.id });
     return created;
@@ -59,6 +61,12 @@ export function createRightPanelStore(storage: Storage | null = typeof localStor
     setWidth: (slug: string, w: number): void => { const st = ensure(slug); commit(slug, { ...st, width: clampW(w) }); },
     toggleFullscreen: (slug: string): void => { const st = ensure(slug); commit(slug, { ...st, open: true, fullscreen: !st.fullscreen }); },
     openNewTab: (slug: string): void => { const st = ensure(slug), t: RightPanelTab = { id: nextId('empty'), kind: 'empty', title: 'New Tab' }; commit(slug, { ...st, open: true, tabs: [...st.tabs, t], activeTabId: t.id }); },
+    returnToNewTab: (slug: string, id: string): void => {
+      const st = ensure(slug);
+      if (!st.tabs.some((t) => t.id === id)) return;
+      const t: RightPanelTab = { id: nextId('empty'), kind: 'empty', title: 'New Tab' };
+      commit(slug, { ...st, open: true, tabs: st.tabs.map((x) => (x.id === id ? t : x)), activeTabId: t.id });
+    },
     activateTab: (slug: string, id: string): void => { const st = ensure(slug); if (st.tabs.some((t) => t.id === id)) commit(slug, { ...st, open: true, activeTabId: id }); },
     closeTab: (slug: string, id: string): void => {
       const st = ensure(slug), idx = st.tabs.findIndex((t) => t.id === id); if (idx < 0) return;
@@ -66,14 +74,14 @@ export function createRightPanelStore(storage: Storage | null = typeof localStor
       if (!rest.length) { const f: RightPanelTab = { id: nextId('empty'), kind: 'empty', title: 'New Tab' }; commit(slug, { ...st, open: false, fullscreen: false, tabs: [f], activeTabId: f.id }); return; }
       commit(slug, { ...st, tabs: rest, activeTabId: st.activeTabId === id ? (rest[Math.min(idx, rest.length - 1)]?.id ?? rest[0]!.id) : st.activeTabId });
     },
-    openFiles: (slug: string): void => { upsert(slug, { kind: 'files', title: 'Files' }, (t) => t.kind === 'files'); },
+    openFiles: (slug: string, fromNewTab = false): void => { upsert(slug, { kind: 'files', title: 'Files', ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'files'); },
     openFile: (slug: string, o: { path: string; taskId?: number; commit?: string; inlineDiff?: string; line?: number }): void => {
       const name = o.path.split(/[\\/]/).filter(Boolean).pop() || o.path;
       upsert(slug, { kind: 'file', title: name, ...o }, (t) => t.kind === 'file' && t.path === o.path);
     },
-    openTerminal: (slug: string): void => { upsert(slug, { kind: 'terminal', title: 'Terminal' }, (t) => t.kind === 'terminal'); },
-    openBrowser: (slug: string, url = ''): void => { upsert(slug, { kind: 'browser', title: 'Browser', url }, (t) => t.kind === 'browser'); },
-    openSubagents: (slug: string, subagentId?: string): void => { upsert(slug, { kind: 'subagents', title: 'Subagents', subagentId }, (t) => t.kind === 'subagents'); },
+    openTerminal: (slug: string, fromNewTab = false): void => { upsert(slug, { kind: 'terminal', title: 'Terminal', ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'terminal'); },
+    openBrowser: (slug: string, url = '', fromNewTab = false): void => { upsert(slug, { kind: 'browser', title: 'Browser', url, ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'browser'); },
+    openSubagents: (slug: string, subagentId?: string, fromNewTab = false): void => { upsert(slug, { kind: 'subagents', title: 'Subagents', subagentId, ...(fromNewTab ? { fromNewTab: true } : {}) }, (t) => t.kind === 'subagents'); },
     openInspector: (slug: string, taskId: number): void => { upsert(slug, { kind: 'inspector', title: `Inspect #${taskId}`, taskId }, (t) => t.kind === 'inspector' && t.taskId === taskId); },
   };
 }

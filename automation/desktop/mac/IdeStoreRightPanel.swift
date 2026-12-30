@@ -13,11 +13,27 @@ struct RightPanelTabItem: Identifiable, Equatable, Codable {
     var subId: String
     var taskId: Int
     var projectSlug: String
+    var fromNewTab: Bool = false
 
     init(id: String = UUID().uuidString, kind: RightPanelTabKind, title: String, closable: Bool = true,
-         target: String = "", url: String = "", subId: String = "", taskId: Int = 0, projectSlug: String = "") {
+         target: String = "", url: String = "", subId: String = "", taskId: Int = 0, projectSlug: String = "", fromNewTab: Bool = false) {
         self.id = id; self.kind = kind; self.title = title; self.closable = closable
-        self.target = target; self.url = url; self.subId = subId; self.taskId = taskId; self.projectSlug = projectSlug
+        self.target = target; self.url = url; self.subId = subId; self.taskId = taskId; self.projectSlug = projectSlug; self.fromNewTab = fromNewTab
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, kind, title, closable, target, url, subId, taskId, projectSlug, fromNewTab }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(RightPanelTabKind.self, forKey: .kind)
+        title = try c.decode(String.self, forKey: .title)
+        closable = try c.decodeIfPresent(Bool.self, forKey: .closable) ?? true
+        target = try c.decodeIfPresent(String.self, forKey: .target) ?? ""
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        subId = try c.decodeIfPresent(String.self, forKey: .subId) ?? ""
+        taskId = try c.decodeIfPresent(Int.self, forKey: .taskId) ?? 0
+        projectSlug = try c.decodeIfPresent(String.self, forKey: .projectSlug) ?? ""
+        fromNewTab = try c.decodeIfPresent(Bool.self, forKey: .fromNewTab) ?? false
     }
 
     var legacyTab: IdeStore.RightPanelTab {
@@ -184,12 +200,35 @@ extension IdeStore {
             if !rep.url.isEmpty { list[exIdx].url = rep.url }
             if !rep.subId.isEmpty { list[exIdx].subId = rep.subId }
             if rep.taskId > 0 { list[exIdx].taskId = rep.taskId }
+            list[exIdx].fromNewTab = rep.fromNewTab
             list.removeAll { $0.id == oldId }
         } else if let idx = list.firstIndex(where: { $0.id == oldId }) { list[idx] = rep }
         else { list.append(rep) }
         rightPanelTabsByScope[scope] = list; activeRightPanelTabIdByScope[scope] = rep.id
         setLegacyTabSynced(rep.legacyTab); if activatePanel { rightPanelOpen = true }; persistRightPanelTabs(for: scope)
         return list.first(where: { $0.id == rep.id }) ?? rep
+    }
+
+    func returnRightPanelTabToNewTab(id: String, projectSlug: String = "") {
+        let scope = ensureTabsInitialized(projectSlug: projectSlug)
+        guard var list = rightPanelTabsByScope[scope], let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let removed = list[idx]
+        rightPanelFileModelsByTab.removeValue(forKey: id)
+        if removed.kind == .subagent {
+            if inspectedSubagent?.id == removed.subId || (removed.taskId > 0 && inspectedSubagent?.taskId == removed.taskId) {
+                inspectedSubagent = nil
+            }
+        } else if removed.kind == .subagents {
+            inspectedSubagent = nil
+        }
+        var n = 1; while list.contains(where: { $0.id == "empty:\(n)" }) { n += 1 }
+        let nextSlug = projectSlug.isEmpty ? removed.projectSlug : projectSlug
+        let emptyTab = RightPanelTabItem(id: "empty:\(n)", kind: .empty, title: "New Tab", closable: true, projectSlug: nextSlug)
+        list[idx] = emptyTab
+        rightPanelTabsByScope[scope] = list
+        activeRightPanelTabIdByScope[scope] = emptyTab.id
+        setLegacyTabSynced(.files)
+        persistRightPanelTabs(for: scope)
     }
 
     private func activeEmptyTabId(in scope: String) -> String? {
@@ -204,16 +243,18 @@ extension IdeStore {
         let scope = ensureTabsInitialized(projectSlug: projectSlug)
         var list = rightPanelTabsByScope[scope] ?? []
         if kind == .browser {
-            if let ex = list.first(where: { $0.kind == .browser }) {
-                activeRightPanelTabIdByScope[scope] = ex.id; setLegacyTabSynced(.browser)
-                if activatePanel { rightPanelOpen = true }; persistRightPanelTabs(for: scope); return ex
+            if let idx = list.firstIndex(where: { $0.kind == .browser }) {
+                list[idx].fromNewTab = false; rightPanelTabsByScope[scope] = list
+                activeRightPanelTabIdByScope[scope] = list[idx].id; setLegacyTabSynced(.browser)
+                if activatePanel { rightPanelOpen = true }; persistRightPanelTabs(for: scope); return list[idx]
             }
             return openBrowserTab(url: rightPanelBrowserURL, projectSlug: projectSlug, activatePanel: activatePanel)
         }
         let builtInId = kind == .terminal ? "terminal:\(UUID().uuidString.prefix(8))" : "builtin:\(kind.rawValue)"
-        if kind != .terminal, let ex = list.first(where: { $0.id == builtInId || $0.kind == kind }) {
-            activeRightPanelTabIdByScope[scope] = ex.id; setLegacyTabSynced(ex.legacyTab)
-            if activatePanel { rightPanelOpen = true }; persistRightPanelTabs(for: scope); return ex
+        if kind != .terminal, let idx = list.firstIndex(where: { $0.id == builtInId || $0.kind == kind }) {
+            list[idx].fromNewTab = false; rightPanelTabsByScope[scope] = list
+            activeRightPanelTabIdByScope[scope] = list[idx].id; setLegacyTabSynced(list[idx].legacyTab)
+            if activatePanel { rightPanelOpen = true }; persistRightPanelTabs(for: scope); return list[idx]
         }
         let titles: [RightPanelTabKind: String] = [.empty: "New Tab", .files: "Files", .terminal: "Terminal", .changes: "Changes", .subagents: "Subagents", .browser: "Browser", .file: "File", .subagent: "Subagent"]
         let item = RightPanelTabItem(id: builtInId, kind: kind, title: titles[kind] ?? "Tab", projectSlug: projectSlug)
@@ -234,7 +275,7 @@ extension IdeStore {
         var list = rightPanelTabsByScope[scope] ?? []
         let tab: RightPanelTabItem
         if let idx = list.firstIndex(where: { $0.id == tabId }) {
-            list[idx].title = tabTitle; list[idx].target = raw; list[idx].projectSlug = slug ?? parsed.projectSlug ?? ""; tab = list[idx]
+            list[idx].title = tabTitle; list[idx].target = raw; list[idx].projectSlug = slug ?? parsed.projectSlug ?? ""; list[idx].fromNewTab = false; tab = list[idx]
             rightPanelTabsByScope[scope] = list; activeRightPanelTabIdByScope[scope] = tab.id
         } else {
             let next = RightPanelTabItem(id: tabId, kind: .file, title: tabTitle, target: raw, projectSlug: slug ?? parsed.projectSlug ?? "")
@@ -276,9 +317,10 @@ extension IdeStore {
     func openBrowserTab(url rawURL: String = "", title rawTitle: String = "", projectSlug: String = "", activatePanel: Bool = true) -> RightPanelTabItem {
         let scope = ensureTabsInitialized(projectSlug: projectSlug), normURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         var list = rightPanelTabsByScope[scope] ?? []
-        if !normURL.isEmpty, let ex = list.first(where: { $0.kind == .browser && $0.url.caseInsensitiveCompare(normURL) == .orderedSame }) {
-            activeRightPanelTabIdByScope[scope] = ex.id; rightPanelBrowserURL = normURL; setLegacyTabSynced(.browser)
-            if activatePanel { rightPanelOpen = true }; persistRightPanelTabs(for: scope); return ex
+        if !normURL.isEmpty, let idx = list.firstIndex(where: { $0.kind == .browser && $0.url.caseInsensitiveCompare(normURL) == .orderedSame }) {
+            list[idx].fromNewTab = false; rightPanelTabsByScope[scope] = list
+            activeRightPanelTabIdByScope[scope] = list[idx].id; rightPanelBrowserURL = normURL; setLegacyTabSynced(.browser)
+            if activatePanel { rightPanelOpen = true }; persistRightPanelTabs(for: scope); return list[idx]
         }
         let tab = RightPanelTabItem(id: "browser:\(UUID().uuidString.prefix(8))", kind: .browser, title: Self.browserTabLabel(url: normURL, pageTitle: rawTitle), url: normURL, projectSlug: projectSlug)
         if !normURL.isEmpty { rightPanelBrowserURL = normURL }
@@ -302,7 +344,7 @@ extension IdeStore {
         var list = rightPanelTabsByScope[scope] ?? []
         let tab: RightPanelTabItem
         if let idx = list.firstIndex(where: { $0.id == tabId }) {
-            list[idx].title = clean.isEmpty ? "Subagent" : clean; if taskId > 0 { list[idx].taskId = taskId }; tab = list[idx]
+            list[idx].title = clean.isEmpty ? "Subagent" : clean; if taskId > 0 { list[idx].taskId = taskId }; list[idx].fromNewTab = false; tab = list[idx]
             rightPanelTabsByScope[scope] = list; activeRightPanelTabIdByScope[scope] = tab.id
         } else {
             let next = RightPanelTabItem(id: tabId, kind: .subagent, title: clean.isEmpty ? "Subagent" : clean, subId: subId, taskId: taskId, projectSlug: projectSlug)

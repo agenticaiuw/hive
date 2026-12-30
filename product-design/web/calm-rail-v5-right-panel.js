@@ -388,7 +388,8 @@ export function extractLatestSubagentStep(rows = [], subagent = null, now = Date
   return { label: fb && !GENERIC_STEP_RE.test(fb) ? (fb.length > 96 ? `${fb.slice(0, 95)}…` : fb) : '', at, age: at > 0 ? agoShort(now, at) : '' };
 }
 
-function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript = null, now = Date.now(), esc }) {
+function renderSubagentsPane({ tabId = 'subagents', fromNewTab = false, isSubagentTab = false, subagents = [], openSubId = '', openSubTranscript = null, now = Date.now(), esc }) {
+  const backNewBtn = fromNewTab ? `<button type="button" class="v5-qbtn v5-br-ibtn" data-v5-rp-back-new="${esc(tabId)}" aria-label="Back to New Tab" title="Back to New Tab">${RP_IC.back}</button>` : '';
   if (openSubId) {
     const cur = subagents.find(s => matchSubagentRef(s, openSubId)), trSub = openSubTranscript?.subagent || null;
     const mergedSub = cur || trSub ? { ...(cur || {}), ...(trSub || {}), task_id: Number(trSub?.task_id || cur?.task_id || 0), needs_kind: trSub?.needs_kind || cur?.needs_kind || '', needs_is_error: Boolean(trSub?.needs_is_error || cur?.needs_is_error), why: trSub?.why || cur?.why || '', need: trSub?.need || cur?.need || '', human_required: Boolean(trSub?.human_required || cur?.human_required), status: trSub?.status || cur?.status || '' } : null;
@@ -406,14 +407,18 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
     ].filter(Boolean).join('');
     const body = openSubTranscript?.loading ? '<div class="v5-rp-empty">Loading subagent transcript…</div>' : (openSubTranscript?.html || '<div class="v5-rp-empty">No recorded messages for this subagent yet.</div>');
     const waitReplyHtml = (isOwnerWait && subTaskId > 0) ? `<div class="v5-composer-dock v5-dock-clean" style="padding:8px 12px 10px"><form id="v5-sub-reply-form" class="v5-sess-comp v5-sub-reply-form" data-v5-sub-task-id="${subTaskId}"><div class="v5-comp-row"><input id="v5-sub-reply-inp" type="text" placeholder="Reply to ${esc(cleanLabel(name))}…" aria-label="Reply to ${esc(cleanLabel(name))}"><button type="submit" class="v5-send" aria-label="Send reply" title="Send reply">${IC.send}</button></div></form></div>` : '';
-    return `<div class="v5-rp-subhead v5-rp-subhead-detail"><div class="v5-rp-subnav"><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-back="1">← Subagents</button><div class="v5-acts" style="gap:6px">${hdrActs}</div></div><div class="v5-rp-submeta"><span class="v5-rp-stitle" title="${esc(cleanLabel(name))}">${esc(cleanLabel(name))}</span>${rawSt ? `<span class="v5-meta">${esc(rawSt)}</span>` : ''}</div></div>${liveActivityHtml}${pauseSummaryHtml}<div class="v5-rp-scroll"><div class="v5-rp-pad v5-logs-wrap">${body}</div></div>${waitReplyHtml}`;
+    const leftNav = (isSubagentTab && backNewBtn) ? backNewBtn : '<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-back="1">← Subagents</button>';
+    return `<div class="v5-rp-subhead v5-rp-subhead-detail"><div class="v5-rp-subnav">${leftNav}<div class="v5-acts" style="gap:6px">${hdrActs}</div></div><div class="v5-rp-submeta"><span class="v5-rp-stitle" title="${esc(cleanLabel(name))}">${esc(cleanLabel(name))}</span>${rawSt ? `<span class="v5-meta">${esc(rawSt)}</span>` : ''}</div></div>${liveActivityHtml}${pauseSummaryHtml}<div class="v5-rp-scroll"><div class="v5-rp-pad v5-logs-wrap">${body}</div></div>${waitReplyHtml}`;
   }
-  if (!subagents.length) return '<div class="v5-rp-scroll"><div class="v5-rp-empty">No subagents for this session yet.</div></div>';
+  if (!subagents.length) {
+    const emptyHead = backNewBtn ? `<div class="v5-rp-subhead"><div class="v5-acts" style="gap:6px">${backNewBtn}<span class="v5-meta">Subagents</span></div></div>` : '';
+    return `${emptyHead}<div class="v5-rp-scroll"><div class="v5-rp-empty">No subagents for this session yet.</div></div>`;
+  }
   const isMobRp = (() => { try { const w = globalThis.window; return Boolean((w && Number(w.innerWidth) > 0 && Number(w.innerWidth) <= 900) || (w?.matchMedia || globalThis.matchMedia)?.('(max-width: 900px)')?.matches); } catch { return false; } })();
   const isPausedSub = s => Boolean(s && (s.status === 'needs' || isSubError(s)) && Number(s.task_id) > 0);
   const pausedSubs = subagents.filter(isPausedSub);
-  const bulkBar = pausedSubs.length > 0
-    ? `<div class="v5-rp-subhead"><span class="v5-meta">${pausedSubs.length} paused</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-sub-resume-all="1">Resume paused (${pausedSubs.length})</button><button type="button" class="v5-qbtn" data-v5-sub-dismiss-all="1">Dismiss paused</button></div></div>`
+  const bulkBar = (pausedSubs.length > 0 || backNewBtn)
+    ? `<div class="v5-rp-subhead"><div class="v5-acts" style="gap:6px">${backNewBtn}<span class="v5-meta">${pausedSubs.length > 0 ? `${pausedSubs.length} paused` : 'Subagents'}</span></div>${pausedSubs.length > 0 ? `<div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-sub-resume-all="1">Resume paused (${pausedSubs.length})</button><button type="button" class="v5-qbtn" data-v5-sub-dismiss-all="1">Dismiss paused</button></div>` : ''}</div>`
     : '';
   const rows = subagents.map(s => {
     const isWork = isSubWorking(s), isErr = isSubError(s), isOwnerWait = isSubOwnerWaiting(s), isOtherPause = !isErr && !isOwnerWait && s?.status === 'needs';
@@ -577,7 +582,7 @@ function renderUnifiedCodeDiffHtml({ content = '', diff = '', cleanPath = '', fi
 const countDiffStats = d => { let added = 0, removed = 0; for (const l of String(d || '').split('\n')) { if (l.startsWith('+') && !l.startsWith('+++')) added++; else if (l.startsWith('-') && !l.startsWith('---')) removed++; } return { added, removed }; };
 const gitStatusTag = st => ({ untracked: 'A', added: 'A', deleted: 'D', renamed: 'R', conflicted: '!', modified: 'M' }[String(st || '').toLowerCase()] || '');
 const STEP_EDIT_VERB_RE = /^(?:edit(?:ed)?|write|wrote|patch(?:ed)?|create[d]?|update[d]?|modif(?:y|ied))\b/i;
-function renderFilesPane({ fileState = {}, projectFiles = [], changesState = {}, filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
+function renderFilesPane({ tabId = 'files', fromNewTab = false, fileState = {}, projectFiles = [], changesState = {}, filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
   const { path = '', loading = false, error = '', data = null, mode = 'rendered', diff = '', diffLoading = false, copied = false, targetLine = null, targetLineEnd = null } = fileState;
   if (path) {
     const cleanPath = parseFileLineTarget(data?.path || path).path, name = data?.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'File';
@@ -673,17 +678,19 @@ function renderFilesPane({ fileState = {}, projectFiles = [], changesState = {},
   const listBody = filesLoading && !sorted.length
     ? '<div class="v5-rp-empty">Loading project files…</div>'
     : (filesError && !sorted.length ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : (rows ? `${changedHtml}${treeHead}<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
-  return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-qopen-open="1" title="Quick open file (⌘P)"><span class="v5-kbd-hint">⌘P</span></button><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
+  const backBtn = fromNewTab ? `<button type="button" class="v5-qbtn v5-br-ibtn" data-v5-rp-back-new="${esc(tabId)}" aria-label="Back to New Tab" title="Back to New Tab">${RP_IC.back}</button>` : '';
+  return `<div class="v5-rp-subhead">${backBtn}<input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
 }
 
-function renderBrowserPane({ browserState = {}, esc }) {
+function renderBrowserPane({ fromNewTab = false, browserState = {}, esc }) {
   const {
     url = '', draftUrl = '', pickMode = false,
     history = [], historyIdx = -1, reloadSeq = 0,
     links = { saved: [], discovered: [] }, linksLoading = false,
     consoleErrors = [],
   } = browserState;
-  const canBack = historyIdx > 0, canFwd = historyIdx >= 0 && historyIdx < history.length - 1;
+  const canBack = historyIdx > 0, canStepBack = canBack || Boolean(fromNewTab), canFwd = historyIdx >= 0 && historyIdx < history.length - 1;
+  const backLbl = canBack ? 'Back' : (fromNewTab ? 'Back to New Tab' : 'Back');
   const inputVal = draftUrl || url;
   const isSaved = url && (links.saved || []).some(l => l.url.replace(/\/+$/, '').toLowerCase() === url.replace(/\/+$/, '').toLowerCase());
   const errCount = Array.isArray(consoleErrors) ? consoleErrors.length : 0;
@@ -694,7 +701,7 @@ function renderBrowserPane({ browserState = {}, esc }) {
     ? `<div class="v5-br-mode-row">${pickMode ? '<span class="v5-meta" style="color:var(--honey)">Click an element on the page</span>' : '<span></span>'}${errBadge}</div>`
     : '';
   const openExt = url ? `<a class="v5-qbtn v5-br-ibtn" href="${esc(url)}" target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">${RP_IC.ext}</a>` : '';
-  const toolbar = `<div class="v5-br-bar"><div class="v5-br-nav"><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-back="1" ${canBack ? '' : 'disabled'} aria-label="Back" title="Back">${RP_IC.back}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-fwd="1" ${canFwd ? '' : 'disabled'} aria-label="Forward" title="Forward">${RP_IC.fwd}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-reload="1" ${url ? '' : 'disabled'} aria-label="Reload" title="Reload">${RP_IC.reload}</button><form id="v5-browser-form" class="v5-br-form"><input id="v5-browser-url" class="v5-in v5-br-url" type="text" value="${esc(inputVal)}" placeholder="Enter URL (https://…)" aria-label="Browser URL" autocomplete="off" spellcheck="false"></form><button type="button" class="v5-qbtn v5-br-ibtn${isSaved ? ' on' : ''}" data-v5-browser-save="1" ${url ? '' : 'disabled'} aria-label="Bookmark link" title="Bookmark link">${RP_IC.bookmark}</button><button type="button" class="v5-qbtn v5-br-ibtn${pickMode ? ' on' : ''}" data-v5-browser-pick="1" aria-pressed="${pickMode}" ${url ? '' : 'disabled'} aria-label="Pick element" title="${pickMode ? 'Cancel element picker' : 'Pick an element to attach to composer'}">${RP_IC.crosshair}</button>${openExt}</div>${statusRow}</div>`;
+  const toolbar = `<div class="v5-br-bar"><div class="v5-br-nav"><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-back="1" ${canStepBack ? '' : 'disabled'} aria-label="${backLbl}" title="${backLbl}">${RP_IC.back}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-fwd="1" ${canFwd ? '' : 'disabled'} aria-label="Forward" title="Forward">${RP_IC.fwd}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-reload="1" ${url ? '' : 'disabled'} aria-label="Reload" title="Reload">${RP_IC.reload}</button><form id="v5-browser-form" class="v5-br-form"><input id="v5-browser-url" class="v5-in v5-br-url" type="text" value="${esc(inputVal)}" placeholder="Enter URL (https://…)" aria-label="Browser URL" autocomplete="off" spellcheck="false"></form><button type="button" class="v5-qbtn v5-br-ibtn${isSaved ? ' on' : ''}" data-v5-browser-save="1" ${url ? '' : 'disabled'} aria-label="Bookmark link" title="Bookmark link">${RP_IC.bookmark}</button><button type="button" class="v5-qbtn v5-br-ibtn${pickMode ? ' on' : ''}" data-v5-browser-pick="1" aria-pressed="${pickMode}" ${url ? '' : 'disabled'} aria-label="Pick element" title="${pickMode ? 'Cancel element picker' : 'Pick an element to attach to composer'}">${RP_IC.crosshair}</button>${openExt}</div>${statusRow}</div>`;
 
   const savedChips = (links.saved || []).map(l => `<span class="v5-br-chip on"><button type="button" data-v5-browser-open-url="${esc(l.url)}" title="${esc(l.url)}">${esc(l.title)}</button><button type="button" class="v5-br-chip-x" data-v5-browser-rm-link="${esc(l.url)}" data-v5-browser-rm-id="${esc(l.id)}" aria-label="Remove bookmark">×</button></span>`).join('');
   const discChips = (links.discovered || []).map(l => `<span class="v5-br-chip"><button type="button" data-v5-browser-open-url="${esc(l.url)}" title="${esc(l.url)}">${esc(l.title)}</button><button type="button" class="v5-br-chip-pin" data-v5-browser-pin-link="${esc(l.url)}" data-v5-browser-pin-title="${esc(l.title)}" title="Pin link">Pin</button></span>`).join('');
@@ -730,15 +737,16 @@ function renderEmptyLauncherPane({ tabId = 'empty:1', subagents = [], esc }) {
   return `<div class="v5-rp-scroll"><div class="v5-rp-launcher"><div class="v5-rp-launch-list" role="list" aria-label="Open in panel">${actHtml}</div><div class="v5-rp-sec-hd"><span class="v5-meta">Subagents</span>${activeSubs.length ? `<span class="v5-meta">${activeSubs.length}</span>` : ''}</div><div class="v5-rp-launch-subs">${subRowsHtml}${moreHtml}</div></div></div>`;
 }
 
-function renderTerminalPane({ tabId = 'terminal', terminalState = {}, projectSlug = '', esc }) {
+function renderTerminalPane({ tabId = 'terminal', fromNewTab = false, terminalState = {}, projectSlug = '', esc }) {
   const entries = Array.isArray(terminalState.entries) ? terminalState.entries : [];
   const running = Boolean(terminalState.running), cwd = String(terminalState.cwd || projectSlug || '').trim();
+  const backBtn = fromNewTab ? `<button type="button" class="v5-qbtn v5-br-ibtn" data-v5-rp-back-new="${esc(tabId)}" aria-label="Back to New Tab" title="Back to New Tab">${RP_IC.back}</button>` : '';
   const clearBtn = entries.length ? `<button type="button" class="v5-qbtn" data-v5-term-clear="${esc(tabId)}">Clear</button>` : '';
   const logHtml = entries.length
     ? entries.map(en => `<div class="v5-term-entry"><div class="v5-term-cmd"><span class="v5-term-ps">$</span><code>${esc(en.command)}</code>${en.running ? '<span class="v5-meta">running</span>' : (Number(en.exitCode || 0) !== 0 ? `<span class="v5-exc alert">exit ${Number(en.exitCode)}</span>` : '')}</div>${en.stdout ? `<pre class="v5-term-out">${renderAnsiAndFileLinksHtml(en.stdout, esc, { project: projectSlug })}</pre>` : ''}${en.stderr ? `<pre class="v5-term-err">${renderAnsiAndFileLinksHtml(en.stderr, esc, { project: projectSlug })}</pre>` : ''}</div>`).join('')
     : `<div class="v5-rp-empty">${projectSlug ? `Run a command in ${esc(projectSlug)}…` : 'Select a project to run terminal commands.'}</div>`;
   const formHtml = `<form id="v5-term-form" class="v5-term-form" data-v5-term-tab="${esc(tabId)}"><span class="v5-term-ps" aria-hidden="true">$</span><input id="v5-term-inp" class="v5-in v5-term-in" type="text" value="${esc(terminalState.cmdDraft || '')}" placeholder="${projectSlug ? 'Enter command…' : 'Open a project first'}" aria-label="Terminal command" autocomplete="off" spellcheck="false"${!projectSlug || running ? ' disabled' : ''}><button type="submit" class="v5-pbtn"${!projectSlug || running ? ' disabled' : ''}>${running ? 'Running…' : 'Run'}</button></form>`;
-  return `<div class="v5-rp-subhead"><span class="v5-meta v5-trunc" title="${esc(cwd || 'Terminal')}">${esc(cwd ? `Terminal (${cwd})` : 'Terminal')}</span>${clearBtn}</div><div class="v5-rp-scroll"><div class="v5-term-log">${logHtml}</div></div>${formHtml}`;
+  return `<div class="v5-rp-subhead"><div class="v5-acts" style="gap:6px;min-width:0;flex:1">${backBtn}<span class="v5-meta v5-trunc" title="${esc(cwd || 'Terminal')}">${esc(cwd ? `Terminal (${cwd})` : 'Terminal')}</span></div>${clearBtn}</div><div class="v5-rp-scroll"><div class="v5-term-log">${logHtml}</div></div>${formHtml}`;
 }
 
 export function renderRightPanelHtml({
@@ -749,27 +757,27 @@ export function renderRightPanelHtml({
 }) {
   if (!open) return '';
   const { html: tabsHtml, activeTab } = renderDynamicRpTabBarHtml({ tabs, activeTabId, fallbackTab: tab, subagents, changesState, browserState, browserStatesById, esc });
-  const kind = activeTab?.kind || tab || 'empty';
+  const kind = activeTab?.kind || tab || 'empty', tabId = activeTab?.id || kind, fromNewTab = Boolean(activeTab?.fromNewTab);
   let body = '';
   if (kind === 'empty') {
     body = renderEmptyLauncherPane({ tabId: activeTab?.id || 'empty:1', subagents, esc });
   } else if (kind === 'terminal') {
-    body = renderTerminalPane({ tabId: activeTab?.id || 'terminal', terminalState: terminalStatesById?.get?.(activeTab?.id) || terminalState || {}, projectSlug, esc });
+    body = renderTerminalPane({ tabId, fromNewTab, terminalState: terminalStatesById?.get?.(activeTab?.id) || terminalState || {}, projectSlug, esc });
   } else if (kind === 'subagent') {
     const sid = activeTab?.subId || openSubId;
     const tr = subTranscriptsById?.get?.(sid) || openSubTranscript;
-    body = renderSubagentsPane({ subagents, openSubId: sid, openSubTranscript: tr, now, esc });
+    body = renderSubagentsPane({ tabId, fromNewTab, isSubagentTab: true, subagents, openSubId: sid, openSubTranscript: tr, now, esc });
   } else if (kind === 'subagents') {
     const hasOpenMatch = Boolean(openSubId && (subagents.some(s => matchSubagentRef(s, openSubId)) || (openSubTranscript?.subagent && matchSubagentRef(openSubTranscript.subagent, openSubId))));
     const fallbackSid = Array.isArray(tabs) && tabs.some(t => t.kind === 'subagent') ? '' : (hasOpenMatch ? openSubId : '');
-    body = renderSubagentsPane({ subagents, openSubId: fallbackSid, openSubTranscript, now, esc });
+    body = renderSubagentsPane({ tabId, fromNewTab, isSubagentTab: false, subagents, openSubId: fallbackSid, openSubTranscript, now, esc });
   } else if (kind === 'file') {
     body = renderFilesPane({ fileState, projectFiles, changesState, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
   } else if (kind === 'files' || kind === 'changes') {
     const fsArg = Array.isArray(tabs) ? {} : fileState;
-    body = renderFilesPane({ fileState: fsArg, projectFiles, changesState, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
+    body = renderFilesPane({ tabId, fromNewTab, fileState: fsArg, projectFiles, changesState, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
   } else {
-    body = renderBrowserPane({ browserState, esc });
+    body = renderBrowserPane({ fromNewTab, browserState, esc });
   }
   const fullBtn = `<button type="button" class="v5-qbtn v5-rp-x${fullscreen ? ' on' : ''}" data-v5-rpanel-full="1" aria-pressed="${Boolean(fullscreen)}" aria-label="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}" title="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}">${fullscreen ? RP_IC.collapse : RP_IC.expand}</button>`;
   const panelCls = `v5-rpanel${fullscreen ? ' is-fullscreen v5-rp-full' : ''}`;
@@ -967,6 +975,7 @@ export function createRightPanelController({
     onRender?.(true);
   };
   const openEmptyTab = () => { const t = tabStore.openEmptyTab(); open = true; persistRpState(); onRender?.(true); return t; };
+  const returnTabToNewTab = tabId => { const prev = tabStore.getTabs().find(x => x.id === tabId), t = tabStore.returnTabToNewTab(tabId); if (t) { if (prev && (prev.kind === 'subagent' || prev.kind === 'subagents')) onActivateSubagent?.(''); open = true; persistRpState(); onRender?.(true); } return t; };
   const replaceTab = (tabId, spec) => { const t = tabStore.replaceTab(tabId, spec); if (t) { open = true; persistRpState(); activateLazyForCurrent(); onRender?.(true); } return t; };
   const addTab = spec => { const t = tabStore.addTab(spec); if (t) { open = true; persistRpState(); activateLazyForCurrent(); onRender?.(true); } return t; };
   const closeTab = tabId => { const ok = tabStore.closeTab(tabId); if (ok) { persistRpState(); activateLazyForCurrent(); onRender?.(true); } return ok; };
@@ -999,16 +1008,17 @@ export function createRightPanelController({
     return closeTab(tid);
   };
   const handleClick = async e => {
-    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-launcher-act],[data-v5-rp-launch],[data-v5-launcher-sub],[data-v5-term-clear],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-crumb-dir],[data-v5-file-reveal],[data-v5-file-browse],[data-v5-file-view],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-diff],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
+    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-rp-back-new],[data-v5-launcher-act],[data-v5-rp-launch],[data-v5-launcher-sub],[data-v5-term-clear],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-crumb-dir],[data-v5-file-reveal],[data-v5-file-browse],[data-v5-file-view],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-diff],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
     if (!b) return false;
     const d = b.dataset;
     if (d.v5RpToggle || d.v5RpanelToggle) { setOpen(!open); return true; }
     if (d.v5RpanelFull) { setFullscreen(!fullscreen); return true; }
     if (d.v5RpanelClose) { if (d.v5RpanelClose === 'backdrop' && e.target !== b) return true; setOpen(false); return true; }
     if (d.v5RpAdd) { openEmptyTab(); return true; }
+    if (d.v5RpBackNew) { returnTabToNewTab(d.v5RpBackNew); return true; }
     if (d.v5LauncherAct || d.v5RpLaunch) {
       const act = d.v5LauncherAct || d.v5RpLaunch, tid = d.v5LauncherTab || tabStore.getActiveTabId();
-      replaceTab(tid, { kind: act });
+      replaceTab(tid, { kind: act, fromNewTab: true });
       if (act === 'files') setTimeout(() => globalThis.document?.getElementById?.('v5-files-q')?.focus?.(), 0);
       else if (act === 'terminal') setTimeout(() => globalThis.document?.getElementById?.('v5-term-inp')?.focus?.(), 0);
       else if (act === 'browser') setTimeout(() => globalThis.document?.getElementById?.('v5-browser-url')?.focus?.(), 0);
@@ -1017,7 +1027,7 @@ export function createRightPanelController({
     if (d.v5LauncherSub) {
       const sid = d.v5LauncherSub, tid = d.v5LauncherTab || tabStore.getActiveTabId();
       const hit = (getSessionSubagents?.() || []).find(s => matchSubagentRef(s, sid));
-      replaceTab(tid, { kind: 'subagent', subId: sid, title: cleanLabel(hit?.name || 'Subagent') });
+      replaceTab(tid, { kind: 'subagent', subId: sid, title: cleanLabel(hit?.name || 'Subagent'), fromNewTab: true });
       return true;
     }
     if (d.v5TermClear) { const ts = tabStore.getTerminalState(d.v5TermClear); if (ts) ts.entries = []; onRender?.(true); return true; }
@@ -1068,7 +1078,12 @@ export function createRightPanelController({
       if (!onQuote?.(snippet)) globalThis.navigator?.clipboard?.writeText?.(snippet)?.catch?.(() => {});
       onRender?.(true); return true;
     }
-    if (d.v5BrowserBack && bs && bs.historyIdx > 0) { bs.historyIdx -= 1; navigateBrowser(bs.history[bs.historyIdx], { pushHistory: false }); return true; }
+    if (d.v5BrowserBack && bs) {
+      if (bs.historyIdx > 0) { bs.historyIdx -= 1; navigateBrowser(bs.history[bs.historyIdx], { pushHistory: false }); return true; }
+      const curTab = tabStore.getActiveTab();
+      if (curTab?.kind === 'browser' && curTab.fromNewTab) { returnTabToNewTab(curTab.id); return true; }
+      return true;
+    }
     if (d.v5BrowserFwd && bs && bs.historyIdx < bs.history.length - 1) { bs.historyIdx += 1; navigateBrowser(bs.history[bs.historyIdx], { pushHistory: false }); return true; }
     if (d.v5BrowserReload && bs?.url) { bs.consoleErrors = []; bs.reloadSeq += 1; onRender?.(true); return true; }
     if (d.v5BrowserPick && bs?.url) { bs.pickMode = !bs.pickMode; sendPickMessage(bs.pickMode); onRender?.(true); return true; }
@@ -1120,7 +1135,7 @@ export function createRightPanelController({
   return {
     isOpen: () => open, isFullscreen: () => fullscreen, getTab: () => activeTabKind(), getActiveTabId: () => tabStore.getActiveTabId(),
     getTabs: () => tabStore.getTabs(), getWidth: () => width, setOpen, setFullscreen, startResize,
-    openEmptyTab, replaceTab, addTab, closeTab, openFile, openDiffTab, openSubagentTab, navigateBrowser, syncProject, jumpToLine, revealFileInTree,
+    openEmptyTab, returnTabToNewTab, replaceTab, addTab, closeTab, openFile, openDiffTab, openSubagentTab, navigateBrowser, syncProject, jumpToLine, revealFileInTree,
     ensureProjectFiles: () => loadProjectFiles(false), getProjectFiles: () => filesCache.get(currentSlug()) || [], getProjectArtifacts: () => artifactsCache.get(currentSlug()) || [], isFilesLoading: () => filesLoading,
     getMentionedFiles: () => extractSessionMentionedFiles(getSessionTasks?.() || [], getSessionSubagents?.() || []),
     handleClick, handleAuxClick, handleInput, handleSubmit, handleMessage,

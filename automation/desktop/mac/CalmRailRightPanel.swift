@@ -564,7 +564,8 @@ struct CalmRailRightPanel: View {
                         onPickElement: onPickElement, onURLChanged: { url, title in s.updateBrowserTabURL(tabId: tab.id, url: url, pageTitle: title) },
                         onSendConsoleErrors: { snippet in
                             if let onQuote { onQuote(snippet) } else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied console errors") }
-                        }
+                        },
+                        onBackToNewTab: tab.fromNewTab ? { s.returnRightPanelTabToNewTab(id: tab.id, projectSlug: projectSlug) } : nil
                     ).id(tab.id)
                 }
             } else {
@@ -650,6 +651,18 @@ struct CalmRailRightPanel: View {
         .fixedSize()
     }
 
+    private func newTabBackButton(for tab: RightPanelTabItem, onCard: Bool = true) -> some View {
+        Button { s.returnRightPanelTabToNewTab(id: tab.id, projectSlug: projectSlug) } label: {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Ink.muted)
+                .frame(width: 30, height: 30)
+                .background(onCard ? Ink.bg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
+                .contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).handCursor().help("Back to New Tab")
+    }
+
     // @synthesis: Decluttered single-line New Tab launcher & Subagents rows without duplicate New Tab heading or row subtitles.
     private func emptyLauncherRow(_ icon: String, _ title: String, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
@@ -667,17 +680,16 @@ struct CalmRailRightPanel: View {
             VStack(alignment: .leading, spacing: 18) {
                 FlatHairlineList {
                     emptyLauncherRow("doc.text", "Open File") {
-                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: projectSlug))
+                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: projectSlug, fromNewTab: true))
                         if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
                     }
                     Hair()
                     emptyLauncherRow("terminal", "Terminal") {
-                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "terminal:\(UUID().uuidString.prefix(8))", kind: .terminal, title: "Terminal", projectSlug: projectSlug))
+                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "terminal:\(UUID().uuidString.prefix(8))", kind: .terminal, title: "Terminal", projectSlug: projectSlug, fromNewTab: true))
                     }
                     Hair()
                     emptyLauncherRow("globe", "Browser") {
-                        let url = s.rightPanelBrowserURL
-                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "browser:\(UUID().uuidString.prefix(8))", kind: .browser, title: IdeStore.browserTabLabel(url: url, pageTitle: ""), url: url, projectSlug: projectSlug))
+                        _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "browser:\(UUID().uuidString.prefix(8))", kind: .browser, title: IdeStore.browserTabLabel(url: "", pageTitle: ""), url: "", projectSlug: projectSlug, fromNewTab: true))
                     }
                 }
                 VStack(alignment: .leading, spacing: 8) {
@@ -694,7 +706,7 @@ struct CalmRailRightPanel: View {
                                 if idx > 0 { Hair() }
                                 Button {
                                     let title = sub.name.isEmpty ? "Subagent" : sub.name, pTid = sessionItem?.id ?? sub.taskId
-                                    _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "sub:\(sub.id)", kind: .subagent, title: title, subId: sub.id, taskId: pTid, projectSlug: projectSlug))
+                                    _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "sub:\(sub.id)", kind: .subagent, title: title, subId: sub.id, taskId: pTid, projectSlug: projectSlug, fromNewTab: true))
                                     s.openSubagentHistory(sub, parentTaskId: pTid > 0 ? pTid : nil)
                                 } label: {
                                     HStack(spacing: 10) {
@@ -710,7 +722,7 @@ struct CalmRailRightPanel: View {
                             Hair()
                             let extra = max(0, dedupedSubs.count - liveSubs.count)
                             Button {
-                                _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:subagents", kind: .subagents, title: "Subagents", projectSlug: projectSlug))
+                                _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:subagents", kind: .subagents, title: "Subagents", projectSlug: projectSlug, fromNewTab: true))
                             } label: {
                                 HStack(spacing: 6) {
                                     Text(extra > 0 ? "View more (\(extra))" : "View more").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
@@ -730,6 +742,7 @@ struct CalmRailRightPanel: View {
         let cwdShort = (cwdPath as NSString).abbreviatingWithTildeInPath
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if let tab = s.activeRightPanelTab, tab.kind == .terminal, tab.fromNewTab { newTabBackButton(for: tab, onCard: true) }
                 Text("Terminal").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
                 Text(cwdShort).font(mono(11)).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
@@ -829,6 +842,7 @@ struct CalmRailRightPanel: View {
         let scopeMatch = tab.projectSlug.isEmpty || projectSlug.isEmpty || tab.projectSlug.caseInsensitiveCompare(projectSlug) == .orderedSame
         VStack(spacing: 0) {
             HStack(spacing: 6) {
+                if tab.fromNewTab { newTabBackButton(for: tab, onCard: false) }
                 Text(matched.name.isEmpty ? tab.title : matched.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                 Spacer()
                 if matched.isWorking { Spinner(accent: true) }
@@ -886,7 +900,8 @@ struct CalmRailRightPanel: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    HStack(spacing: 8) {
+                        if let tab = s.activeRightPanelTab, tab.kind == .subagents, tab.fromNewTab { newTabBackButton(for: tab, onCard: false) }
                         Text("Subagents").font(Ink.subheadFont).foregroundStyle(Ink.text); Spacer()
                         Text(activeSubs.isEmpty ? "\(dedupedSubs.count) total" : "\(activeSubs.count) running, \(dedupedSubs.count) total").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                     }
@@ -942,11 +957,8 @@ struct CalmRailRightPanel: View {
     @ViewBuilder private var filesBody: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if let tab = s.activeRightPanelTab, (tab.kind == .files || tab.kind == .changes), tab.fromNewTab { newTabBackButton(for: tab, onCard: true) }
                 Text("Project files").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text); Spacer(minLength: 4)
-                Button { s.rightPanelQuickOpen = true } label: {
-                    Text("⌘P").font(mono(11)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 30)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Quick open file (⌘P)")
                 if !projectSlug.isEmpty {
                     Button { s.fetchProjectFiles(slug: projectSlug, force: true) } label: {
                         Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 30, height: 30)

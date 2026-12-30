@@ -1132,3 +1132,65 @@ test('Subagents right panel displays +added/-removed on Edited output/build_demo
   assert.ok(panelHtml.includes('Edited 1 file (+3 -2), ran 1 command') && panelHtml.includes('Edited output/build_demo.py'), 'Subagent step summary and row must include file name and +3 -2');
   assert.ok(panelHtml.includes('v5-diff-stat-add">+3</span>') && panelHtml.includes('v5-diff-stat-del">-2</span>') && panelHtml.includes('data-v5-open-diff="output/build_demo.py"'));
 });
+
+test('Right panel New-Tab-only Back button across Files, Terminal, Subagents, Subagent, and Browser + single Files search input', async () => {
+  const subs = [{ id: 'sub-7', task_id: 70, name: 'Helper', status: 'working' }];
+  const rp = createRightPanelController({
+    api: async () => ({ files: [{ path: 'README.md', rel_path: 'README.md', size: 42 }], saved: [], discovered: [] }),
+    getProjectSlug: () => 'demo',
+    getSessionSubagents: () => subs,
+    onRender: () => {},
+  });
+  const click = dataset => rp.handleClick({ target: { closest: () => ({ dataset }) } });
+  const render = (extra = {}) => renderRightPanelHtml({ ...rp.getRenderProps(), subagents: subs, esc, ...extra });
+
+  // 1. Files launched from New Tab shows Back to New Tab and single filter input (zero duplicate ⌘P button); clicking Back returns to New Tab
+  rp.openEmptyTab();
+  await click({ v5LauncherAct: 'files', v5LauncherTab: rp.getActiveTabId() });
+  const filesFromNew = render();
+  assert.ok(filesFromNew.includes('data-v5-rp-back-new="files"') && filesFromNew.includes('title="Back to New Tab"'), 'Files from New Tab must render Back to New Tab button');
+  assert.ok(filesFromNew.includes('id="v5-files-q"') && !filesFromNew.includes('data-v5-qopen-open'), 'Files pane must render single search input without duplicate ⌘P button');
+  await click({ v5RpBackNew: 'files' });
+  assert.equal(rp.getTab(), 'empty');
+
+  // 2. Terminal, Subagents list, and Subagent detail launched from New Tab each show Back to New Tab and return cleanly
+  await click({ v5LauncherAct: 'terminal', v5LauncherTab: rp.getActiveTabId() });
+  const termId = rp.getActiveTabId();
+  assert.ok(render().includes(`data-v5-rp-back-new="${termId}"`), 'Terminal from New Tab must render Back to New Tab');
+  await click({ v5RpBackNew: termId });
+  assert.equal(rp.getTab(), 'empty');
+
+  await click({ v5RpLaunch: 'subagents', v5LauncherTab: rp.getActiveTabId() });
+  assert.ok(render().includes('data-v5-rp-back-new="subagents"'), 'Subagents list from New Tab must render Back to New Tab');
+  await click({ v5RpBackNew: 'subagents' });
+  assert.equal(rp.getTab(), 'empty');
+
+  await click({ v5LauncherSub: 'sub-7', v5LauncherTab: rp.getActiveTabId() });
+  assert.ok(render({ openSubTranscript: { loading: false, name: 'Helper', html: '<div>ok</div>', subagent: subs[0] } }).includes('data-v5-rp-back-new="subagent:sub-7"'), 'Subagent detail from New Tab must render Back to New Tab');
+  await click({ v5RpBackNew: 'subagent:sub-7' });
+  assert.equal(rp.getTab(), 'empty');
+
+  // 3. Browser from New Tab enables Back to New Tab when history empty, navigates browser history first, then returns to New Tab
+  await click({ v5LauncherAct: 'browser', v5LauncherTab: rp.getActiveTabId() });
+  const brEmpty = render();
+  assert.ok(brEmpty.includes('data-v5-browser-back="1"') && brEmpty.includes('title="Back to New Tab"') && !brEmpty.includes('data-v5-browser-back="1" disabled'), 'Browser from New Tab must enable Back to New Tab when history is empty');
+  rp.navigateBrowser('https://example.com/1');
+  rp.navigateBrowser('https://example.com/2');
+  assert.ok(render().includes('title="Back"'), 'Browser with history must show Back tooltip');
+  await click({ v5BrowserBack: '1' });
+  assert.equal(rp.getTab(), 'browser');
+  assert.equal(rp.getRenderProps().browserState.url, 'https://example.com/1');
+  await click({ v5BrowserBack: '1' });
+  assert.equal(rp.getTab(), 'empty', 'Browser Back at start of history must return to New Tab');
+
+  // 4. Direct opens (not from New Tab) must NEVER show Back to New Tab
+  rp.addTab({ kind: 'files' });
+  assert.ok(!render().includes('data-v5-rp-back-new='), 'Direct Files tab must omit Back to New Tab');
+  rp.addTab({ kind: 'terminal', forceNew: true });
+  assert.ok(!render().includes('data-v5-rp-back-new='), 'Direct Terminal tab must omit Back to New Tab');
+  rp.openSubagentTab('sub-7', 'Helper');
+  assert.ok(!render({ openSubTranscript: { loading: false, name: 'Helper', html: '<div>ok</div>', subagent: subs[0] } }).includes('data-v5-rp-back-new='), 'Direct Subagent tab must omit Back to New Tab');
+  rp.addTab({ kind: 'browser', url: 'https://example.com', forceNew: true });
+  const directBr = render();
+  assert.ok(directBr.includes('data-v5-browser-back="1" disabled') && !directBr.includes('Back to New Tab'), 'Direct Browser tab must keep Back disabled with no Back to New Tab');
+});

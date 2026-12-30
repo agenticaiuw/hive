@@ -277,13 +277,14 @@ pub(super) fn handle_get_project_links(hive: &Hive, slug: &str) -> Res {
     };
     let mut raw_urls = Vec::new();
     let mut hive_routes = Vec::new();
+    let mut task_views: Vec<(String, String)> = Vec::new();
     for t in hive.db.all("select id, title, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress, length(trim(coalesce(view_html,''))) as vlen from tasks where lower(project)=lower(?) and status!='dropped' order by updated desc, id desc limit 80", args!(slug)) {
         let (title, out, prog) = (s(&t["title"]), s(&t["outcome"]), s(&t["progress"]));
         extract_hive_routes(&out, &mut hive_routes);
         extract_hive_routes(&prog, &mut hive_routes);
         if t["vlen"].as_i64().unwrap_or(0) > 0 {
             let tid = t["id"].as_i64().unwrap_or(0);
-            if tid > 0 { push_disc(format!("/api/tasks/{tid}/view"), title.clone()); }
+            if tid > 0 { task_views.push((format!("/api/tasks/{tid}/view"), title.clone())); }
         }
         extract_urls(&title, &mut raw_urls);
         extract_urls(&out, &mut raw_urls);
@@ -294,12 +295,13 @@ pub(super) fn handle_get_project_links(hive: &Hive, slug: &str) -> Res {
         extract_hive_routes(&txt, &mut hive_routes);
         extract_urls(&txt, &mut raw_urls);
     }
+    for u in raw_urls { push_disc(u, String::new()); }
     for r in hive_routes {
         let slug_part = r.strip_prefix("/app/").unwrap_or("");
         let app_title = hive.db.get("select title from apps where slug=?", args!(slug_part)).map(|row| s(&row["title"])).unwrap_or_default();
         push_disc(r, app_title);
     }
-    for u in raw_urls { push_disc(u, String::new()); }
+    for (u, title) in task_views { push_disc(u, title); }
     Res::json(&json!({ "ok": true, "slug": slug, "saved": saved, "discovered": discovered }))
 }
 
@@ -679,14 +681,18 @@ mod tests {
         assert_eq!(paths.first().map(String::as_str), Some("README.md"));
         assert!(!paths.iter().any(|p| p.contains(".env") || p.contains(".git")));
 
-        hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,at,updated) values(0,'demo','Check https://example.com/docs','q','done','See https://rust-lang.org.',1,1)", &[]);
+        hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,view_html,at,updated) values(0,'demo','Check https://example.com/docs','q','done','See https://rust-lang.org and /app/demo-app.','<div>dashboard</div>',1,1)", &[]);
         let post = api_handle(&hive, req("POST", "/api/projects/demo/links", &[], &auth, json!({"url":"https://example.com/docs","title":"Docs"})));
         assert_eq!(post.status, 200);
         let lid = serde_json::from_slice::<Value>(&post.body).unwrap()["link"]["id"].as_i64().unwrap();
         let jl: Value = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/projects/demo/links", &[], &auth, Value::Null)).body).unwrap();
         assert_eq!(jl["saved"].as_array().unwrap().len(), 1);
-        assert!(jl["discovered"].as_array().unwrap().iter().any(|d| s(&d["url"]) == "https://rust-lang.org"));
-        assert!(!jl["discovered"].as_array().unwrap().iter().any(|d| s(&d["url"]).contains("example.com/docs")));
+        let disc_urls: Vec<String> = jl["discovered"].as_array().unwrap().iter().map(|d| s(&d["url"])).collect();
+        let ext_pos = disc_urls.iter().position(|u| u == "https://rust-lang.org").unwrap();
+        let app_pos = disc_urls.iter().position(|u| u == "/app/demo-app").unwrap();
+        let view_pos = disc_urls.iter().position(|u| u.starts_with("/api/tasks/") && u.ends_with("/view")).unwrap();
+        assert!(ext_pos < view_pos && app_pos < view_pos, "real URLs and /app/ routes must precede /api/tasks/:id/view: {disc_urls:?}");
+        assert!(!disc_urls.iter().any(|u| u.contains("example.com/docs")));
         assert_eq!(api_handle(&hive, req("DELETE", &format!("/api/projects/demo/links/{lid}"), &[], &auth, Value::Null)).status, 200);
         std::fs::remove_dir_all(state).ok();
     }

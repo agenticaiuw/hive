@@ -172,7 +172,34 @@ struct SidebarStateTests {
         let errNoCard = TaskOutcomeWorkspaceView.waitingDisplay(item: errNeedsTask, detail: nil, isLoading: false, hasInlineErrorCard: false)
         precondition(errWithCard.showWhy.isEmpty && errWithCard.showNeed.isEmpty && errNoCard.showWhy == "Provider quota reached" && errNoCard.showNeed == "Retry with alternate provider", "InlineNeedsErrorCard must suppress duplicate Context/Waiting on sections above it: \(errWithCard)")
         precondition(SubagentHistoryBody.isDelegationPrompt("You own task #99.\n### 1. Inspect\nVerify files.", who: "owner", isFirstEntry: true) && !SubagentHistoryBody.isDelegationPrompt("Please rerun tests", who: "owner", isFirstEntry: false), "Raw subagent delegation prompt must collapse behind Instructions while short replies stay expanded")
-        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty composer, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions)")
+        // Right Panel New-Tab-only Back button state, returnRightPanelTabToNewTab, direct-open isolation, and legacy decode safety
+        let legacyTabData = Data(#"[{"id":"builtin:files","kind":"files","title":"Files","closable":true,"target":"","url":"","subId":"","taskId":0,"projectSlug":"demo"}]"#.utf8)
+        let decodedLegacy = try! JSONDecoder().decode([RightPanelTabItem].self, from: legacyTabData)
+        precondition(decodedLegacy.count == 1 && decodedLegacy[0].id == "builtin:files" && decodedLegacy[0].fromNewTab == false, "Persisted RightPanelTabItem without fromNewTab must decode safely as false")
+        let rpStore = IdeStore(defaults: defaults, startPolling: false)
+        rpStore.projects = [ProjectItem(slug: "demo", title: "Demo", path: "/tmp/demo")]
+        rpStore.setRightPanelScope("proj:demo", projectSlug: "demo")
+        let em0 = rpStore.openEmptyTab(projectSlug: "demo")
+        let filesFromNew = rpStore.replaceRightPanelTab(id: em0.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: "demo", fromNewTab: true))
+        precondition(filesFromNew.kind == .files && filesFromNew.fromNewTab == true, "Tab launched from New Tab must carry fromNewTab == true")
+        rpStore.returnRightPanelTabToNewTab(id: filesFromNew.id, projectSlug: "demo")
+        precondition(rpStore.activeRightPanelTab?.kind == .empty && rpStore.activeRightPanelTab?.title == "New Tab" && rpStore.activeRightPanelTab?.fromNewTab == false, "returnRightPanelTabToNewTab must replace tab in-place with New Tab")
+        let em1 = rpStore.activeRightPanelTab!
+        let subHit = SubagentItem(["id": "sub-5332", "name": "Worker", "status": "working", "task_id": 5332])
+        rpStore.inspectedSubagent = subHit
+        let subFromNew = rpStore.replaceRightPanelTab(id: em1.id, with: RightPanelTabItem(id: "sub:sub-5332", kind: .subagent, title: "Worker", subId: "sub-5332", taskId: 5332, projectSlug: "demo", fromNewTab: true))
+        precondition(subFromNew.fromNewTab == true)
+        rpStore.returnRightPanelTabToNewTab(id: subFromNew.id, projectSlug: "demo")
+        precondition(rpStore.activeRightPanelTab?.kind == .empty && rpStore.inspectedSubagent == nil, "returnRightPanelTabToNewTab must clear inspectedSubagent when it belonged to that tab")
+        let directSub = rpStore.openSubagentTab(subId: "sub-5332", title: "Worker", taskId: 5332, projectSlug: "demo")
+        let directBrowser = rpStore.openBrowserTab(url: "https://example.com", projectSlug: "demo")
+        let directFile = rpStore.openFileTab(path: "/tmp/demo/README.md", projectSlug: "demo")
+        let directBuiltIn = rpStore.openBuiltInTab(kind: .files, projectSlug: "demo")
+        precondition(directSub.fromNewTab == false && directBrowser.fromNewTab == false && directFile?.fromNewTab == false && directBuiltIn.fromNewTab == false, "Direct openFileTab/openSubagentTab/openBrowserTab/openBuiltInTab must keep fromNewTab == false")
+        let em2 = rpStore.openEmptyTab(projectSlug: "demo")
+        let reusedFiles = rpStore.replaceRightPanelTab(id: em2.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: "demo", fromNewTab: true))
+        precondition(reusedFiles.fromNewTab == true, "replaceRightPanelTab must propagate fromNewTab when reusing an existing tab from New Tab")
+        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty composer, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions, right-panel fromNewTab)")
     }
 }
 SWIFT

@@ -1104,7 +1104,7 @@ test('Web right-panel diff strips git plumbing headers + hunks, Select absent, a
   assert.ok(rpDiff.includes('class="v5-code-ln">10</span>') && rpDiff.includes('class="v5-code-ln">41</span>'), 'line numbers must still track hunk offsets accurately');
 
   const rpFiles = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'hive', projectFiles: [{ path: 'src/app.js', relPath: 'src/app.js', name: 'app.js' }], esc });
-  assert.ok(rpFiles.includes('data-v5-qopen-open="1"') && rpFiles.includes('<span class="v5-kbd-hint">⌘P</span>'), '⌘P button must wrap hint in .v5-kbd-hint');
+  assert.ok(rpFiles.includes('id="v5-files-q"') && !rpFiles.includes('data-v5-qopen-open="1"'), 'Files pane must render single search input without duplicate ⌘P button');
 
   const shellHtml = renderCalmRailShellHtml({
     state: { now: Date.now(), tasks: [], approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [], projects: [] },

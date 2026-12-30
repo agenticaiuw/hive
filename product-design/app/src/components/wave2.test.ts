@@ -154,4 +154,34 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     expect(opened[0]?.diff).toContain('+new3');
     unmount(panel);
   });
+
+  it('shows Back to New Tab only for tabs launched from New Tab and returns in-place via returnToNewTab', () => {
+    const rp = createRightPanelStore(localStorage), store = createHiveStore();
+    store.setStateForTest({ projects: [{ slug: 'alpha', name: 'Alpha' }], tasks: [{ id: 1, title: 'Work', project: 'alpha', status: 'working', updated: 1000 }], subagents: [{ id: 'sub-1', task_id: 77, name: 'Helper', status: 'working' }], approvals: [] });
+    store.openProject('alpha');
+    rp.setOpen('alpha', true);
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
+
+    for (const kind of ['files', 'terminal', 'browser', 'subagents'] as const) {
+      host.querySelector<HTMLButtonElement>(`[data-launcher-item="${kind}"]`)!.click(); flushSync();
+      expect(rp.getState('alpha').tabs[0]?.fromNewTab).toBe(true);
+      const backBtn = host.querySelector<HTMLButtonElement>('[data-rp-back-new-tab="1"]');
+      expect(backBtn).not.toBeNull();
+      backBtn!.click(); flushSync();
+      expect(host.querySelector('[data-rp-launcher="1"]')).not.toBeNull();
+      expect(rp.getState('alpha').tabs[0]?.kind).toBe('empty');
+    }
+
+    // Direct opens (not from New Tab) must NOT show Back to New Tab
+    rp.openFiles('alpha'); flushSync();
+    expect(host.querySelector('[data-rp-back-new-tab="1"]')).toBeNull();
+    rp.openTerminal('alpha'); flushSync();
+    expect(host.querySelector('[data-rp-back-new-tab="1"]')).toBeNull();
+    rp.openBrowser('alpha', 'http://localhost:3000'); flushSync();
+    expect(host.querySelector('[data-rp-back-new-tab="1"]')).toBeNull();
+    rp.openSubagents('alpha'); flushSync();
+    expect(host.querySelector('[data-rp-back-new-tab="1"]')).toBeNull();
+    unmount(app);
+  });
 });

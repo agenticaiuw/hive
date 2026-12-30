@@ -12,15 +12,26 @@
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
   import FullFileDiffViewer from './FullFileDiffViewer.svelte';
 
-  let { projectSlug, panel, subagents, devMode, initialFiles, onnewtab, onactivate, onclose, onresize, onlaunch, onopenfile, onfocussubagent, onquote }: {
+  let { projectSlug, panel, subagents, devMode, initialFiles, onnewtab, onactivate, onclose, onresize, onlaunch, onopenfile, onfocussubagent, onquote, onback }: {
     projectSlug: string; panel: ProjectRightPanelState; subagents: HiveSubagent[]; devMode: boolean; initialFiles?: ProjectFileEntry[];
     onnewtab: () => void; onactivate: (id: string) => void; onclose: (id: string) => void; onresize: (w: number) => void;
     onlaunch: (kind: 'files' | 'terminal' | 'browser' | 'subagents') => void; onopenfile: (opts: { path: string; diff?: string }) => void;
-    onfocussubagent: (sub: { id: string; name: string } | null) => void; onquote: (q: InlineQuotePayload) => void;
+    onfocussubagent: (sub: { id: string; name: string } | null) => void; onquote: (q: InlineQuotePayload) => void; onback?: (tabId: string) => void;
   } = $props();
   const activeTab = $derived(panel.tabs.find((t) => t.id === panel.activeTabId) ?? panel.tabs[0] ?? null);
   let files = $state<ProjectFileEntry[]>([]), fileFilter = $state(''), termCmd = $state(''), termOut = $state(''), browserUrl = $state('');
   let openSubId = $state(''), subLog = $state<Array<Record<string, unknown>>>([]), subCursor = $state(0), showPast = $state(false);
+  let lastAutoSubKey = '';
+  $effect(() => {
+    if (activeTab?.kind !== 'subagents') { if (openSubId) openSubId = ''; lastAutoSubKey = ''; return; }
+    if (activeTab.subagentId) {
+      const key = `${activeTab.id}:${activeTab.subagentId}`;
+      if (lastAutoSubKey !== key) {
+        const hit = subagents.find((s) => s.id === activeTab.subagentId);
+        if (hit) { lastAutoSubKey = key; void openSub(hit); }
+      }
+    }
+  });
   $effect(() => {
     if (initialFiles) { files = sortProjectFilesGitFirst(initialFiles); return; }
     if (activeTab?.kind !== 'files' || !projectSlug) return;
@@ -45,6 +56,11 @@
     window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up);
   }
 </script>
+{#snippet backNewTabBtn(tabId: string, onClick?: () => void)}
+  <button type="button" class="icon-btn" data-rp-back-new-tab="1" aria-label="Back to New Tab" title="Back to New Tab" onclick={() => { if (onClick) onClick(); else onback?.(tabId); }}>
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+  </button>
+{/snippet}
 <aside class={['rp-aside', panel.fullscreen && 'fullscreen']} style={`width:${panel.width}px`} data-right-panel={projectSlug} aria-label="Project sidebar">
   <div class="rp-resize" onpointerdown={startResize} role="presentation"></div>
   <div class="rp-tabs">
@@ -56,7 +72,7 @@
       <div class="rp-scroll" data-rp-launcher="1"><div class="flat-list">{#each LAUNCHER_ITEMS as it (it.kind)}<button type="button" class="flat-row" data-launcher-item={it.kind} onclick={() => onlaunch(it.kind)}><span class="row-title">{it.label}</span></button>{/each}</div></div>
     {:else if activeTab.kind === 'files'}
       <div class="rp-body" data-rp-files="1">
-        <div style="padding:8px 12px;border-bottom:1px solid var(--line)"><input class="in-field" type="search" placeholder="Filter files…" bind:value={fileFilter} aria-label="Filter project files" /></div>
+        <div style="display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line)">{#if activeTab.fromNewTab}{@render backNewTabBtn(activeTab.id)}{/if}<input class="in-field" type="search" placeholder="Filter files…" bind:value={fileFilter} aria-label="Filter project files" /></div>
         <div class="rp-scroll"><div class="flat-list">
           {#each fileRows as r (r.f.path)}
             <button type="button" class="flat-row" data-file-entry={r.f.path} onclick={() => onopenfile({ path: r.f.path })}><span class="step-main"><FileTypeIcon path={r.f.path} /><code class="step-path">{r.f.path}</code></span><span class="row-end tabular">{#if r.f.added}<span class="diff-add">+{r.f.added}</span>{/if}{#if r.f.removed}<span class="diff-del">-{r.f.removed}</span>{/if}{#if r.gb}<span class="pill accent" data-git-badge={r.gb}>{r.gb}</span>{/if}</span></button>
@@ -66,15 +82,22 @@
     {:else if activeTab.kind === 'file' && activeTab.path}
       <FullFileDiffViewer path={activeTab.path} {projectSlug} taskId={activeTab.taskId} commit={activeTab.commit} inlineDiff={activeTab.inlineDiff} initialLine={activeTab.line} {onquote} />
     {:else if activeTab.kind === 'terminal'}
-      <div class="rp-scroll" style="display:flex;flex-direction:column;gap:8px" data-rp-terminal="1"><form style="display:flex;gap:6px" onsubmit={(e) => { e.preventDefault(); void runCmd(); }}><input class="in-field" bind:value={termCmd} placeholder="Run command in project…" /><button type="submit" class="btn primary">Run</button></form>{#if termOut}<pre class="step-out" style="flex:1">{termOut}</pre>{/if}</div>
+      <div class="rp-body" data-rp-terminal="1">
+        {#if activeTab.fromNewTab}<div style="display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line)">{@render backNewTabBtn(activeTab.id)}<span class="muted">Terminal</span></div>{/if}
+        <div class="rp-scroll" style="display:flex;flex-direction:column;gap:8px"><form style="display:flex;gap:6px" onsubmit={(e) => { e.preventDefault(); void runCmd(); }}><input class="in-field" bind:value={termCmd} placeholder="Run command in project…" /><button type="submit" class="btn primary">Run</button></form>{#if termOut}<pre class="step-out" style="flex:1">{termOut}</pre>{/if}</div>
+      </div>
     {:else if activeTab.kind === 'browser'}
-      <div class="rp-body" data-rp-browser="1"><form style="display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line)" onsubmit={(e) => { e.preventDefault(); browserUrl = browserUrl.trim(); }}><input class="in-field" bind:value={browserUrl} placeholder="https://localhost:3000" /><button type="submit" class="btn">Go</button></form>{#if browserUrl}<iframe title="Browser preview" src={browserUrl.startsWith('/') ? browserUrl : `/api/browser/proxy?url=${encodeURIComponent(browserUrl)}`} style="flex:1;border:0;background:var(--bg)"></iframe>{:else}<div class="rp-scroll muted">Enter a URL or local server address.</div>{/if}</div>
+      <div class="rp-body" data-rp-browser="1"><form style="display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line)" onsubmit={(e) => { e.preventDefault(); browserUrl = browserUrl.trim(); }}>{#if activeTab.fromNewTab}{@render backNewTabBtn(activeTab.id)}{/if}<input class="in-field" bind:value={browserUrl} placeholder="https://localhost:3000" /><button type="submit" class="btn">Go</button></form>{#if browserUrl}<iframe title="Browser preview" src={browserUrl.startsWith('/') ? browserUrl : `/api/browser/proxy?url=${encodeURIComponent(browserUrl)}`} style="flex:1;border:0;background:var(--bg)"></iframe>{:else}<div class="rp-scroll muted">Enter a URL or local server address.</div>{/if}</div>
     {:else if activeTab.kind === 'subagents'}
       <div class="rp-scroll" data-rp-subagents="1">
         {#if openSubId}
-          <div style="display:flex;justify-content:space-between;margin-bottom:8px"><button type="button" class="btn ghost" onclick={() => { openSubId = ''; onfocussubagent(null); }}>Back</button><button type="button" class="btn ghost" onclick={async () => { const s = subagents.find((x) => x.id === openSubId); if (s?.task_id) try { const r = await fetchSubagentHistory(s.task_id, s.id, subCursor); subLog = [...subLog, ...(r.log ?? [])]; subCursor = r.cursor ?? subCursor; } catch {} }}>Refresh</button></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            {#if activeTab.fromNewTab && activeTab.subagentId === openSubId}{@render backNewTabBtn(activeTab.id, () => { openSubId = ''; onfocussubagent(null); onback?.(activeTab.id); })}{:else}<button type="button" class="btn ghost" onclick={() => { openSubId = ''; onfocussubagent(null); }}>Back</button>{/if}
+            <button type="button" class="btn ghost" onclick={async () => { const s = subagents.find((x) => x.id === openSubId); if (s?.task_id) try { const r = await fetchSubagentHistory(s.task_id, s.id, subCursor); subLog = [...subLog, ...(r.log ?? [])]; subCursor = r.cursor ?? subCursor; } catch {} }}>Refresh</button>
+          </div>
           <ActivityTimeline steps={normalizeActivitySteps(undefined, subLog)} defaultOpen={true} {onopenfile} />
         {:else}
+          {#if activeTab.fromNewTab}<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">{@render backNewTabBtn(activeTab.id)}<span class="muted">Subagents</span></div>{/if}
           <div class="flat-list">{#each activeSubs as s (s.id)}<button type="button" class="flat-row" onclick={() => openSub(s)}><span class="row-title">{cleanLabel(s.name)}</span><span class="pill accent">{s.status === 'needs' ? 'Needs input' : 'Working'}</span></button>{:else}<div class="muted" style="padding:8px 0">No active subagents.</div>{/each}</div>
           {#if pastSubs.length > 0}<button type="button" class="drawer-toggle" style="margin-top:10px" aria-expanded={showPast} onclick={() => { showPast = !showPast; }}><span>View past subagents</span><ChevronIcon rotated={showPast} /></button>{#if showPast}<div class="flat-list">{#each pastSubs as s (s.id)}<button type="button" class="flat-row is-read" onclick={() => openSub(s)}><span class="row-title">{cleanLabel(s.name)}</span><span class="muted">Done</span></button>{/each}</div>{/if}{/if}
         {/if}
