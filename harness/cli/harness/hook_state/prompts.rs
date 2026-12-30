@@ -8,7 +8,12 @@ use std::path::Path;
 pub const HIVE_APP_CHANNEL_TAG: &str = "[Channel: Hive App — owner is reading Hive Task outcomes, NOT IDE chat. Deliver every answer/explanation directly inside a Task outcome via end_tasks (not IDE chat prose). Keep any IDE turn text minimal/empty.]";
 
 fn norm_words(s: &str) -> String { s.replace("@[Quote]", " ").chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
-fn prompt_fp(s: &str) -> String { let n = norm_words(s); if n.is_empty() { String::new() } else { format!("{:016x}", fnv1a(&n)) } }
+fn prompt_fp(s: &str) -> String {
+    let n = norm_words(s);
+    if !n.is_empty() { return format!("{:016x}", fnv1a(&n)); }
+    let raw = s.replace("@[Quote]", " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if raw.is_empty() { String::new() } else { format!("raw:{:016x}", fnv1a(&raw)) }
+}
 fn push_cleared(s: &mut serde_json::Map<String, Value>, fp: &str) {
     if fp.is_empty() { return; }
     let mut cur = str_list(s.get("cleared_prompts").unwrap_or(&Value::Null));
@@ -130,6 +135,28 @@ pub fn prompt_tracked_in_tasks(prompt: &str, tasks: &[Value]) -> bool {
             !pn.is_empty() && qn == pn && pn.len() >= 20
         } else { quote_matches(q, prompt) }
     })
+}
+pub fn is_repeated_owner_prompt(p: &Path, prompt_sid: &str, session: &str, prompt: &str, prompt_hash: &str, allow_legacy_fallback: bool) -> bool {
+    if prompt_sid.trim().is_empty() || prompt_hash.is_empty() { return false; }
+    let doc = read_doc(p);
+    let ps = &doc["sessions"][sid_key(prompt_sid)];
+    if ps["last_owner_prompt_hash"].as_str() == Some(prompt_hash) { return true; }
+    if allow_legacy_fallback && ps.get("last_owner_prompt_hash").is_none() {
+        let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !clean.is_empty() {
+            for sid in unique_sessions(&[prompt_sid, session]) {
+                if doc["sessions"][sid_key(sid)]["prompts"].as_array().and_then(|a| a.last()).and_then(Value::as_str) == Some(clean.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+pub fn record_last_owner_prompt(p: &Path, prompt_sid: &str, prompt_hash: &str) {
+    if !prompt_sid.trim().is_empty() && !prompt_hash.is_empty() {
+        mutate(p, prompt_sid, |s, _| { s.insert("last_owner_prompt_hash".into(), json!(prompt_hash)); });
+    }
 }
 pub fn record_prompt(p: &Path, session: &str, prompt: &str) {
     if is_system_only_prompt(prompt) { return; }

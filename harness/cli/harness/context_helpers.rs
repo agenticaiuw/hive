@@ -5,6 +5,8 @@ use hive_rules::select_context_rules;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+const SEEN_CACHE_CAP: usize = 256;
+
 pub(super) struct SeenCache { pub(super) path: Option<PathBuf>, pub(super) list: Vec<String>, pub(super) dirty: bool }
 impl SeenCache {
     pub(super) fn load(path: Option<&Path>) -> Self {
@@ -13,9 +15,12 @@ impl SeenCache {
     pub(super) fn has(&self, key: &str) -> bool { self.path.is_some() && self.list.iter().any(|k| k == key) }
     pub(super) fn mark_once(&mut self, key: &str) -> bool {
         if self.path.is_none() { return false; }
-        if self.list.iter().any(|k| k == key) { return true; }
+        if let Some(pos) = self.list.iter().position(|k| k == key) {
+            if pos + 1 < self.list.len() { let item = self.list.remove(pos); self.list.push(item); self.dirty = true; }
+            return true;
+        }
         self.list.push(key.into());
-        if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
+        if self.list.len() > SEEN_CACHE_CAP { self.list.drain(0..self.list.len() - SEEN_CACHE_CAP); }
         self.dirty = true; false
     }
     pub(super) fn clear_compacted(&mut self, session: &str) {
@@ -31,10 +36,13 @@ impl SeenCache {
     pub(super) fn key_repeated(&mut self, prefix: &str, val: &str) -> bool {
         if self.path.is_none() { return false; }
         let entry = format!("{prefix}{val}");
-        if self.list.iter().any(|k| k == &entry) { return true; }
+        if let Some(pos) = self.list.iter().position(|k| k == &entry) {
+            if pos + 1 < self.list.len() { let item = self.list.remove(pos); self.list.push(item); self.dirty = true; }
+            return true;
+        }
         self.list.retain(|k| !k.starts_with(prefix));
         self.list.push(entry);
-        if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
+        if self.list.len() > SEEN_CACHE_CAP { self.list.drain(0..self.list.len() - SEEN_CACHE_CAP); }
         self.dirty = true; false
     }
     pub(super) fn inbox_due(&mut self, session: &str, ttl_secs: u64) -> bool {

@@ -166,3 +166,70 @@ fn hive_session_override_binds_cli_wake_hooks_without_duplicating_prompt_or_hija
     assert!(cont_calls.borrow().iter().any(|c| c.contains("session=desk-parent-1") && c.contains("runtime=cont-desk-4&primary=1&kind=desktop&continuation=1")) && hook_state::session_alias(&sp, "cont-desk-4").as_deref() == Some("desk-parent-1"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn preinvocation_never_replays_stale_or_punctuation_prompt_after_seen_eviction_or_compaction() {
+    let dir = std::env::temp_dir().join(format!("hive-stale-replay-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let (dir_s, seen_p) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
+    let state_p = seen_p.with_file_name("hook-state.json");
+    let posts = std::cell::RefCell::new(Vec::<(String, Value)>::new());
+    let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+        if m == "POST" && p.starts_with("/api/tasks/") { posts.borrow_mut().push((p.to_string(), b.cloned().unwrap_or(Value::Null))); }
+        if p.starts_with("/api/tasks?") { return Ok(json!([{"id":77,"status":"needs","title":"Pick deep-link tier"}])); }
+        if p.starts_with("/api/inbox") { return Ok(json!({"messages":[],"tasks":[]})); }
+        Ok(json!([]))
+    };
+    let send = |e: &Value, ev: &str| handle_with_seen(e, "antigravity", ev, &hive, Some(&seen_p));
+
+    // 1. Initial punctuation-only prompt ("???") fires once and gets cleared via add_tasks / mark_task_recorded.
+    assert!(send(&json!({"hookEventName":"PreInvocation","conversationId":"rep-1","workspacePaths":[&dir_s],"lastUserInput":"???","invocationNum":0}), "PreInvocation").is_some());
+    assert_eq!(posts.borrow().len(), 1);
+    hook_state::mark_task_recorded(&state_p, "rep-1", false);
+    // Punctuation-only prompt must now have a non-empty fingerprint in cleared_prompts so set_pending_prompt ignores repeats.
+    hook_state::set_pending_prompt(&state_p, "rep-1", "???");
+    assert!(hook_state::pending_prompt(&state_p, "rep-1").is_none());
+
+    // 2. Overflow SeenCache beyond 256 entries, run PreCompact + <CONTEXT_SUMMARY>, and delete seen.json.
+    {
+        let mut sc = SeenCache::load(Some(&seen_p));
+        for i in 0..300 { let _ = sc.mark_once(&format!("toolrule:rep-1:{i}")); }
+    }
+    let _ = send(&json!({"hookEventName":"PreCompact","conversationId":"rep-1","workspacePaths":[&dir_s]}), "PreCompact");
+    let _ = send(&json!({"hookEventName":"PreInvocation","conversationId":"rep-1","workspacePaths":[&dir_s],"lastUserInput":"<CONTEXT_SUMMARY>summary</CONTEXT_SUMMARY>","invocationNum":11}), "PreInvocation");
+    let _ = std::fs::remove_file(&seen_p);
+    posts.borrow_mut().clear();
+
+    // 3. Replaying the stale "???" prompt (both continuationActive=false and true) must NEVER resume #77 or arm pending_prompt.
+    assert!(send(&json!({"hookEventName":"PreInvocation","conversationId":"rep-1","workspacePaths":[&dir_s],"lastUserInput":"???","invocationNum":12,"continuationActive":false}), "PreInvocation").is_none());
+    assert!(send(&json!({"hookEventName":"PreInvocation","conversationId":"rep-1","workspacePaths":[&dir_s],"lastUserInput":"???","invocationNum":13,"continuationActive":true}), "PreInvocation").is_none());
+    assert!(posts.borrow().is_empty(), "stale replay must never resume waiting tasks: {:?}", posts.borrow());
+    assert!(hook_state::pending_prompt(&state_p, "rep-1").is_none());
+
+    // 4. Cold-state continuationActive=true on PreInvocation must never treat lastUserInput as a fresh owner message.
+    assert!(send(&json!({"hookEventName":"PreInvocation","conversationId":"rep-cold","workspacePaths":[&dir_s],"lastUserInput":"Old turn ask","invocationNum":4,"continuationActive":true}), "PreInvocation").is_none());
+    assert!(posts.borrow().is_empty() && hook_state::pending_prompt(&state_p, "rep-cold").is_none());
+
+    // 5. Mid-session upgrade compatibility: legacy hook-state.json without last_owner_prompt_hash still suppresses replay via prompts tail when inv > 0.
+    hook_state::record_prompt(&state_p, "rep-legacy", "???");
+    assert!(send(&json!({"hookEventName":"PreInvocation","conversationId":"rep-legacy","workspacePaths":[&dir_s],"lastUserInput":"???","invocationNum":5}), "PreInvocation").is_none());
+    assert!(posts.borrow().is_empty());
+
+    // 6. A genuinely new owner prompt after compaction still processes normally and resumes waiting tasks.
+    assert!(send(&json!({"hookEventName":"PreInvocation","conversationId":"rep-1","workspacePaths":[&dir_s],"lastUserInput":"Implement Tier 1 deep-links","invocationNum":14,"continuationActive":false}), "PreInvocation").is_some());
+    assert_eq!(posts.borrow().len(), 1);
+    assert_eq!(posts.borrow()[0].1["resume"], json!(true));
+    assert!(hook_state::pending_prompt(&state_p, "rep-1").is_some());
+
+    // 7. SeenCache LRU refresh retains actively matched keys past eviction pressure.
+    let lru_p = dir.join("lru-seen.json");
+    {
+        let mut sc = SeenCache::load(Some(&lru_p));
+        assert!(!sc.key_repeated("hot:", "v1"));
+        for i in 0..200 { let _ = sc.mark_once(&format!("cold:{i}")); }
+        assert!(sc.key_repeated("hot:", "v1")); // refreshes to tail
+        for i in 200..320 { let _ = sc.mark_once(&format!("cold:{i}")); }
+        assert!(sc.has("hot:v1"), "hot key refreshed via LRU must survive eviction");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

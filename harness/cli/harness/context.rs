@@ -76,10 +76,19 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
             out += "Hive: Last turn echoed long text in chat after closing tasks — put the full direct answer, root causes, fixes, and visuals visibly in `end_tasks` outcomes (`<details>` ONLY for raw logs/stack traces/SHA dumps) and keep visible chat replies to <=1–2 pointer lines.\n";
         }
     }
-    let from_owner = !prompt.is_empty() && (ctx.harness == "codex" || e["permission_mode"] != "bypassPermissions") && !hook_state::is_system_only_prompt(prompt);
-    if matches!(ctx.event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{prompt_sid}="), &format!("{:016x}", fnv1a(prompt))) {
+    let from_owner = !prompt.is_empty()
+        && (ctx.harness == "codex" || e["permission_mode"] != "bypassPermissions")
+        && !(ctx.event == "PreInvocation" && e["continuationActive"] == true)
+        && !hook_state::is_system_only_prompt(prompt);
+    let prompt_hash = if from_owner { format!("{:016x}", fnv1a(prompt)) } else { String::new() };
+    let prompt_seen = matches!(ctx.event, "UserPromptSubmit" | "PreInvocation") && from_owner && (
+        seen.key_repeated(&format!("last_prompt:{prompt_sid}="), &prompt_hash)
+        || (seen.path.is_some() && hook_state::is_repeated_owner_prompt(state_path, prompt_sid, session, prompt, &prompt_hash, inv > 0))
+    );
+    if matches!(ctx.event, "UserPromptSubmit" | "PreInvocation") && from_owner && !prompt_seen {
         let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, (state_path, &[session, raw_sid, prompt_sid]), (folder, project, session), agy, rt_ctx);
         if let Some(c) = conflict { seen.dirty = false; hook_state::mark_task_recorded(state_path, prompt_sid, false); hook_state::prune_prompts(state_path, session); return emit(agy, out_event, &c); }
+        if seen.path.is_some() { hook_state::record_last_owner_prompt(state_path, prompt_sid, &prompt_hash); }
         if !folder.is_empty() { hook_state::advance_base_head_if_clean(state_path, folder, session); }
         let already_init = !session.is_empty() && seen.has(&format!("rules_init:{session}"));
         let need_full = session.is_empty() || !reachable || !seen.mark_once(&format!("rules:{session}"));

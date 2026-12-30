@@ -24,11 +24,12 @@ pub use git_state::{
 pub(super) use git_state::{extract_added_edit_text, normalize_path_prefix};
 pub use prompts::{
     atomic_commit_reminder, clear_pending_rule_cue, conflict_notice, inbox_must_stand_down,
-    inbox_ownership_transferred, is_system_only_prompt, live_inbox_steer_header,
-    mark_ownership_transferred, mark_prompt_cleared, mark_task_recorded, mark_task_recorded_with,
-    observe_prompt_rule_cue, pending_prompt_full, prompt_tracked_in_tasks, prune_prompts,
-    record_prompt, set_pending_prompt, stop_rule_cue_nudge, sync_transfer_flag, tool_saves_rule,
-    track_inbox_owner_prompts, HIVE_APP_CHANNEL_TAG,
+    inbox_ownership_transferred, is_repeated_owner_prompt, is_system_only_prompt,
+    live_inbox_steer_header, mark_ownership_transferred, mark_prompt_cleared, mark_task_recorded,
+    mark_task_recorded_with, observe_prompt_rule_cue, pending_prompt_full, prompt_tracked_in_tasks,
+    prune_prompts, record_last_owner_prompt, record_prompt, set_pending_prompt,
+    stop_rule_cue_nudge, sync_transfer_flag, tool_saves_rule, track_inbox_owner_prompts,
+    HIVE_APP_CHANNEL_TAG,
 };
 #[cfg(test)]
 pub use prompts::{
