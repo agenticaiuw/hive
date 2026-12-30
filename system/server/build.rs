@@ -58,7 +58,7 @@ fn run_npm(bin: &str, extra_path: Option<&str>, app_dir: &Path, args: &[&str]) {
     let out = cmd.output().unwrap_or_else(|e| panic!("failed to spawn {bin} {}: {e}", args.join(" ")));
     if !out.status.success() {
         panic!(
-            "product-design/app build failed (`{bin} {}` exited with {}):\n{}{}",
+            "apps/ui build failed (`{bin} {}` exited with {}):\n{}{}",
             args.join(" "),
             out.status,
             String::from_utf8_lossy(&out.stdout),
@@ -71,8 +71,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HIVE_SKIP_APP_BUILD");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.join("../..");
-    let app_dir = repo_root.join("product-design/app");
-    let tokens_path = repo_root.join("product-design/tokens.json");
+    let app_dir = repo_root.join("apps/ui");
+    let tokens_path = repo_root.join("apps/ui/tokens.json");
 
     let mut newest_input: Option<SystemTime> = None;
     for rel in ["index.html", "package.json", "package-lock.json", "vite.config.ts", "tsconfig.json"] {
@@ -136,7 +136,7 @@ fn main() {
     }
 
     let (npm_bin, extra_path) = resolve_npm().unwrap_or_else(|| {
-        panic!("npm was not found on PATH; install Node.js/npm to build product-design/app (or prebuild dist/ and set HIVE_SKIP_APP_BUILD=1)")
+        panic!("npm was not found on PATH; install Node.js/npm to build apps/ui (or prebuild dist/ and set HIVE_SKIP_APP_BUILD=1)")
     });
     if !app_dir.join("node_modules").is_dir() {
         run_npm(&npm_bin, extra_path.as_deref(), &app_dir, &["ci"]);

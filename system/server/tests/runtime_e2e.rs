@@ -552,7 +552,7 @@ fn repo_hygiene_dark_css_loc_cap_no_dead_code_allow_and_no_tailnet() {
         }
     }
     let mut files = Vec::new();
-    for sub in ["contracts", "system", "harness", "automation", "product-design"] {
+    for sub in ["contracts", "system", "harness", "apps"] {
         let d = root.join(sub);
         if d.is_dir() { walk(&d, &mut files); }
     }

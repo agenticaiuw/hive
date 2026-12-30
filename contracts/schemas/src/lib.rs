@@ -86,7 +86,7 @@ mod tests {
             .parent()
             .and_then(Path::parent)
             .expect("workspace root")
-            .join("product-design/app/src/lib/contracts/generated.ts");
+            .join("apps/ui/src/lib/contracts/generated.ts");
         let committed = std::fs::read_to_string(&target)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", target.display()));
         assert_eq!(committed, first, "generated.ts drifted: {:?}", first_diff_summary(&first, &committed));

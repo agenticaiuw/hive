@@ -916,10 +916,10 @@ fn repo_rules_json_blocks_disclosure_group_and_triangle_markers() {
     let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("rules.json");
     std::fs::copy(&repo_rules, root.join("rules.json")).unwrap();
     for rel in [
-        "automation/desktop/mac/View.swift",
-        "automation/phone/ios/ui/App.swift",
-        "product-design/web/panel.js",
-        "product-design/app/src/Panel.svelte",
+        "apps/mac/View.swift",
+        "apps/ios/ui/App.swift",
+        "apps/ui/web/panel.js",
+        "apps/ui/src/Panel.svelte",
     ] {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -928,10 +928,10 @@ fn repo_rules_json_blocks_disclosure_group_and_triangle_markers() {
     git_cmd(&root, &["add", "."]);
     git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
 
-    std::fs::write(root.join("automation/desktop/mac/View.swift"), format!("{}(\"More\") {{}}\n", concat!("Disclosure", "Group"))).unwrap();
-    std::fs::write(root.join("automation/phone/ios/ui/App.swift"), format!("{}(\"Details\") {{}}\n", concat!("Disclosure", "Group"))).unwrap();
-    std::fs::write(root.join("product-design/web/panel.js"), "const icon = '\u{25BE}';\n").unwrap();
-    std::fs::write(root.join("product-design/app/src/Panel.svelte"), "<span>\u{25BC}</span>\n").unwrap();
+    std::fs::write(root.join("apps/mac/View.swift"), format!("{}(\"More\") {{}}\n", concat!("Disclosure", "Group"))).unwrap();
+    std::fs::write(root.join("apps/ios/ui/App.swift"), format!("{}(\"Details\") {{}}\n", concat!("Disclosure", "Group"))).unwrap();
+    std::fs::write(root.join("apps/ui/web/panel.js"), "const icon = '\u{25BE}';\n").unwrap();
+    std::fs::write(root.join("apps/ui/src/Panel.svelte"), "<span>\u{25BC}</span>\n").unwrap();
 
     let hits: Vec<String> = verifiers::check_repo_rules_json(&root, "HEAD")
         .into_iter()
@@ -939,10 +939,10 @@ fn repo_rules_json_blocks_disclosure_group_and_triangle_markers() {
         .map(|v| v.file)
         .collect();
     for rel in [
-        "automation/desktop/mac/View.swift",
-        "automation/phone/ios/ui/App.swift",
-        "product-design/web/panel.js",
-        "product-design/app/src/Panel.svelte",
+        "apps/mac/View.swift",
+        "apps/ios/ui/App.swift",
+        "apps/ui/web/panel.js",
+        "apps/ui/src/Panel.svelte",
     ] {
         assert!(hits.iter().any(|f| f == rel), "expected disclosure-triangle violation for {rel}, got {hits:?}");
     }

@@ -48,16 +48,16 @@ run_cargo() {
 
 echo "==> [1/8] Shared Svelte 5 app check, contracts TS codegen, tests & build"
 run_cargo run -p hive-contracts --bin gen-ts -- --check
-[ -d product-design/app/node_modules ] || npm --prefix product-design/app ci
-npm --prefix product-design/app run check
-npm --prefix product-design/app run test
-npm --prefix product-design/app run build
+[ -d apps/ui/node_modules ] || npm --prefix apps/ui ci
+npm --prefix apps/ui run check
+npm --prefix apps/ui run test
+npm --prefix apps/ui run build
 
 echo "==> [2/8] Privacy, browser extension, headless browser, mockup & structural unit tests"
 node --test \
   .github/privacy.test.mjs \
   harness/browser/*.test.cjs \
-  product-design/verify/*.test.mjs \
+  apps/ui/verify/*.test.mjs \
   .hive/*.test.mjs \
   system/edge/cf-releases/tests/*.test.mjs
 
@@ -74,9 +74,9 @@ node .hive/verify-rules.mjs --check-product-invariants
 node .hive/check-boundaries.mjs --strict
 
 echo "==> [4/8] Desktop static & bridge guards, workflow/CI tests & script syntax checks"
-bash automation/desktop/chat_static.test.sh
-bash automation/desktop/windows_bridge.test.sh
-bash -n automation/desktop/package.sh
+bash apps/mac/chat_static.test.sh
+bash apps/windows/windows_bridge.test.sh
+bash -n apps/mac/package.sh
 bash -n scripts/dev-setup.sh
 bash scripts/verify-ci.test.sh
 
@@ -129,8 +129,8 @@ fi
 
 if [ "$(uname -s)" = "Darwin" ]; then
   echo "==> [8/8] macOS Swift compile + chat.test.sh + ServerApp typecheck"
-  bash automation/desktop/chat.test.sh
-  swiftc -parse-as-library -target "$(uname -m)-apple-macos13" -typecheck system/server/ServerApp.swift
+  bash apps/mac/chat.test.sh
+  swiftc -parse-as-library -target "$(uname -m)-apple-macos13" -typecheck apps/mac/server/ServerApp.swift
 else
   CHANGED_SWIFT="$(git diff --name-only "$BASE"..HEAD -- '*.swift' 2>/dev/null || true)"
   if [ -n "$CHANGED_SWIFT" ]; then

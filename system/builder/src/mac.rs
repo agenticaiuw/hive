@@ -48,7 +48,7 @@ pub(crate) fn execute_mac_job(
             "bash",
             &[
                 "-c",
-                "scripts/cargo-locked.sh clippy --workspace --all-targets -- -D dead_code && scripts/cargo-locked.sh test --workspace && scripts/cargo-locked.sh test --manifest-path harness/phone/ios/Cargo.toml && bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck system/server/ServerApp.swift",
+                "scripts/cargo-locked.sh clippy --workspace --all-targets -- -D dead_code && scripts/cargo-locked.sh test --workspace && scripts/cargo-locked.sh test --manifest-path harness/phone/ios/Cargo.toml && bash apps/mac/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck apps/mac/server/ServerApp.swift",
             ],
             stage,
             &envs,
@@ -77,7 +77,7 @@ for p in hive hive-server; do
 done
 id=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application/ {{ print $2; exit }}')
 [ -n "$id" ] || {{ echo "Missing Developer ID Application certificate"; exit 1; }}
-CI=1 HIVE_SKIP_NOTARIZE=1 automation/desktop/package.sh mac out/Hive.app out/hive-macos out/hive-server-macos
+CI=1 HIVE_SKIP_NOTARIZE=1 apps/mac/package.sh mac out/Hive.app out/hive-macos out/hive-server-macos
 ditto -c -k --keepParent out/Hive.app out/app.zip
 codesign -f -s "$id" -o runtime --timestamp out/hive-server-macos
 system/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
@@ -129,7 +129,7 @@ xcrun stapler validate out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Mac.dmg
 spctl -a -vv -t open --context context:primary-signature out/Hive-Server.dmg
 rm -rf out/app.zip out/server.zip out/notary-*.log out/s out/dmg out/sdmg
-cp product-design/inter.woff2 harness/browser/
+cp apps/ui/inter.woff2 harness/browser/
 (cd harness/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'SPECS.md')
 "#,
             td = target_dir,
@@ -142,10 +142,10 @@ cp product-design/inter.woff2 harness/browser/
         || std::env::var("HIVE_BUILD_PHONE").is_ok_and(|v| v == "1")
         || changed_files.is_empty()
         || changed_files.iter().any(|f| {
-            f.starts_with("automation/phone/ios/")
-                || f == "automation/phone/provision.rs"
+            f.starts_with("apps/ios/")
+                || f == "harness/phone/provision.rs"
                 || f.starts_with("harness/browser/")
-                || f == "product-design/icon.png"
+                || f == "apps/ui/icon.png"
         });
 
     let mut ios_updated = false;
@@ -190,7 +190,7 @@ fi
 CARGO_TARGET_DIR="{td}/phone-launcher" scripts/cargo-locked.sh build --locked --release --target aarch64-apple-ios --manifest-path harness/phone/ios/Cargo.toml
 export CARGO_TARGET_DIR="{td}/phone-launcher" HIVE_OTA_SITE="{wurl}"
 [ -f target/HivePhone/profiles/app.hive.xctrunner.mobileprovision ] && export HIVE_IOS_IDENTITY="$ios_id" || true
-automation/phone/ios/build.sh
+apps/ios/build.sh
 [ -f target/Hive.ipa ] && cp target/Hive.ipa out/Hive.ipa || true
 [ -f target/Hive-Unsigned.ipa ] && cp target/Hive-Unsigned.ipa out/Hive-Unsigned.ipa || true
 if [ -d target/pages ]; then

@@ -140,11 +140,11 @@ export function checkFrontendBoundary(root) {
     for (const m of clean.matchAll(importRe)) {
       const spec = m[1];
       if (!spec) continue;
-      if (/(?:^|\/)product-design\/web(?:\/|$)/.test(spec)) { violations.push(`[boundaries.frontend] ${rel}: forbidden import from legacy product-design/web ("${spec}")`); continue; }
+      if (/(?:^|\/)(?:product-design|apps\/ui)\/web(?:\/|$)/.test(spec)) { violations.push(`[boundaries.frontend] ${rel}: forbidden import from legacy web templates ("${spec}")`); continue; }
       if (!spec.startsWith('.')) continue;
       const target = path.relative(root, path.resolve(path.dirname(abs), spec)).replace(/\\/g, '/');
-      if (target === 'product-design/web' || target.startsWith('product-design/web/')) violations.push(`[boundaries.frontend] ${rel}: forbidden import from legacy product-design/web ("${spec}" -> ${target})`);
-      else if (!target.startsWith(`${appRel}/`) && target !== 'product-design/tokens.json' && !target.startsWith('contracts/ts/')) violations.push(`[boundaries.frontend] ${rel}: import escapes ${appRel}/ ("${spec}" -> ${target})`);
+      if (target === 'product-design/web' || target.startsWith('product-design/web/') || target === 'apps/ui/web' || target.startsWith('apps/ui/web/')) violations.push(`[boundaries.frontend] ${rel}: forbidden import from legacy web templates ("${spec}" -> ${target})`);
+      else if (!target.startsWith(`${appRel}/`) && target !== 'apps/ui/tokens.json' && target !== 'product-design/tokens.json' && !target.startsWith('contracts/ts/')) violations.push(`[boundaries.frontend] ${rel}: import escapes ${appRel}/ ("${spec}" -> ${target})`);
     }
   }
   return { violations, tracked: [] };

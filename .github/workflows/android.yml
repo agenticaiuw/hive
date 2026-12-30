@@ -1,4 +1,4 @@
-# Hive for Android (automation/phone/android/): direct APK, Google Play AAB, and F-Droid APK.
+# Hive for Android (apps/android/): direct APK, Google Play AAB, and F-Droid APK.
 # Secrets: HIVE_ANDROID_KEYSTORE + HIVE_ANDROID_KEY_PASSWORD (optional HIVE_ANDROID_PLAY_KEYSTORE / _PASSWORD).
 name: android
 on:
@@ -12,7 +12,7 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     defaults:
-      run: { working-directory: automation/phone/android }
+      run: { working-directory: apps/android }
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0, ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
@@ -62,7 +62,7 @@ jobs:
             echo "::error::Store APK must not declare REQUEST_INSTALL_PACKAGES" && exit 1
           fi
       - uses: actions/upload-artifact@v7
-        with: { name: android, path: automation/phone/android/out }
+        with: { name: android, path: apps/android/out }
       - name: Publish
         if: github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && env.HIVE_ANDROID_KEYSTORE != ''
         env: { GH_TOKEN: "${{ github.token }}" }

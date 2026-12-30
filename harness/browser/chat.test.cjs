@@ -6,8 +6,8 @@ const vm = require('node:vm');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
-const WEB_DIR = path.join(__dirname, '../../product-design/web');
-const APP_DIR = path.join(__dirname, '../../product-design/app');
+const WEB_DIR = path.join(__dirname, '../../apps/ui/web');
+const APP_DIR = path.join(__dirname, '../../apps/ui');
 const APP_SRC = path.join(APP_DIR, 'src');
 
 function readAllSrc(dir, out = []) {

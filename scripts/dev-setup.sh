@@ -55,9 +55,9 @@ else
   run_or_plan node .hive/verify-rules.mjs --install-hooks
 fi
 
-[ -f "$ROOT/product-design/app/package.json" ] || { echo "FAIL: missing product-design/app/package.json" >&2; exit 1; }
-[ -d "$ROOT/product-design/app/node_modules" ] && echo "==> [ok] product-design/app/node_modules present" || run_or_plan npm --prefix product-design/app ci
-run_or_plan npm --prefix product-design/app run build
+[ -f "$ROOT/apps/ui/package.json" ] || { echo "FAIL: missing apps/ui/package.json" >&2; exit 1; }
+[ -d "$ROOT/apps/ui/node_modules" ] && echo "==> [ok] apps/ui/node_modules present" || run_or_plan npm --prefix apps/ui ci
+run_or_plan npm --prefix apps/ui run build
 
 [ -f "$ROOT/Cargo.toml" ] || { echo "FAIL: missing root Cargo.toml" >&2; exit 1; }
 if [ "$DRY_RUN" = "1" ]; then

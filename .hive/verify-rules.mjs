@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { findChrome, runManagedCommand } from '../product-design/verify/headless-browser.mjs';
+import { findChrome, runManagedCommand } from '../apps/ui/verify/headless-browser.mjs';
 import { checkStructureAddedLines } from './check-structure.mjs';
 
 const ROOT = execGit('rev-parse --show-toplevel') || process.cwd();
@@ -96,7 +96,7 @@ function parseGitDiff(diffText) {
 }
 
 const STRICT_POLICY_GLOBS = ['**/prompts/**', 'rules.json', '.hive/**'];
-const CODE_POLICY_GLOBS = ['**/scheduler*.rs', '**/gates.rs', '**/tool_schema.rs', '**/rules_ops.rs', '**/compiler.rs', 'product-design/web/**', 'product-design/app/src/**', 'automation/desktop/mac/**'];
+const CODE_POLICY_GLOBS = ['**/scheduler*.rs', '**/gates.rs', '**/tool_schema.rs', '**/rules_ops.rs', '**/compiler.rs', 'apps/ui/web/**', 'apps/ui/src/**', 'apps/mac/**'];
 
 function isSubstantivePolicyLine(line) {
   const t = String(line || '').trim();
@@ -457,11 +457,11 @@ function checkEvalSuiteInvariants() {
 
 export function checkVisualClutterInvariants() {
   return [
-    [['product-design/app/src/components/shell/Sidebar.svelte', 'product-design/app/src/styles/app.css'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
-    [['product-design/app/src/components/right-panel/RightPanel.svelte'], /Reply to subagent|v5-sub-actions/, 'forbidden legacy Reply to subagent composer'],
-    [['product-design/app/src/components/views/PromptTimeline.svelte'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
-    [['product-design/app/src/styles/app.css', 'product-design/app/src/components/views/PromptTimeline.svelte'], /\.(?:step-box|step-detail|step-out|tl-think-body|v5-tl-step(?:-out)?|v5-tl-think-body|v5-thought-body)\b[^{]*\{[^}]*border(?:-left)?\s*:\s*(?!0(?:\b|;|px\b)|none\b)/i, 'forbidden border-left/border on expanded step or thought output CSS rule'],
-    [['product-design/app/src/components/views/PromptTimeline.svelte'], /v5-tl-replies|v5-tl-reply\b/, 'forbidden Lead prose reply rendering in Prompt Timeline'],
+    [['apps/ui/src/components/shell/Sidebar.svelte', 'apps/ui/src/styles/app.css'], /\.v5-proj-dot\b/, 'forbidden .v5-proj-dot sidebar dot'],
+    [['apps/ui/src/components/right-panel/RightPanel.svelte'], /Reply to subagent|v5-sub-actions/, 'forbidden legacy Reply to subagent composer'],
+    [['apps/ui/src/components/views/PromptTimeline.svelte'], />Open agent\b|Button\("Open agent/, 'forbidden Open agent button'],
+    [['apps/ui/src/styles/app.css', 'apps/ui/src/components/views/PromptTimeline.svelte'], /\.(?:step-box|step-detail|step-out|tl-think-body|v5-tl-step(?:-out)?|v5-tl-think-body|v5-thought-body)\b[^{]*\{[^}]*border(?:-left)?\s*:\s*(?!0(?:\b|;|px\b)|none\b)/i, 'forbidden border-left/border on expanded step or thought output CSS rule'],
+    [['apps/ui/src/components/views/PromptTimeline.svelte'], /v5-tl-replies|v5-tl-reply\b/, 'forbidden Lead prose reply rendering in Prompt Timeline'],
   ].flatMap(([rels, rx, msg]) => rels.filter(r => rx.test(readRel(r))).map(r => `[hive.visual-clutter] ${r}: ${msg}`));
 }
 
@@ -606,8 +606,8 @@ export function checkProductInvariants(readFn = readRel) {
       .join('\n');
   };
   const macPrefix = stem => readGroup(
-    `automation/desktop/mac/${stem}.swift`,
-    'automation/desktop/mac',
+    `apps/mac/${stem}.swift`,
+    'apps/mac',
     new RegExp(`^${stem}.*\\.swift$`)
   );
   const browserWorker = readGroup(
@@ -625,31 +625,31 @@ export function checkProductInvariants(readFn = readRel) {
     if (re.test(src)) errs.push(`[hive.product-invariants] ${rel}: ${msg}`);
   };
   // 1. Offline durable outbox (Mac + Web)
-  must('automation/desktop/mac/DurableOutbox.swift', /class DurableOutboxStore[\s\S]*mac-outbox\.json[\s\S]*options:\s*\.atomic/, 'missing atomic DurableOutboxStore persistence');
-  must('product-design/app/src/lib/stores/hive.svelte.ts', /OUTBOX_KEY\s*=\s*'hive\.outbox\.v1'[\s\S]*async function flushOutbox\b/, 'missing Web durable outbox in hive.svelte.ts');
-  must('product-design/app/src/App.svelte', /flushOutbox\(\)/, 'missing reconnect outbox flush in App.svelte');
+  must('apps/mac/DurableOutbox.swift', /class DurableOutboxStore[\s\S]*mac-outbox\.json[\s\S]*options:\s*\.atomic/, 'missing atomic DurableOutboxStore persistence');
+  must('apps/ui/src/lib/stores/hive.svelte.ts', /OUTBOX_KEY\s*=\s*'hive\.outbox\.v1'[\s\S]*async function flushOutbox\b/, 'missing Web durable outbox in hive.svelte.ts');
+  must('apps/ui/src/App.svelte', /flushOutbox\(\)/, 'missing reconnect outbox flush in App.svelte');
   // 2. Voice WAV preservation across crash/shutdown/chunking
-  must('automation/desktop/mac/VoiceEngine.swift', [/recoverPendingRecordingIfAny/, /recoveryMarkerURL/, /activeMarkerURL/], 'missing VoiceEngine WAV recovery/preservation markers', macPrefix('VoiceEngine'));
-  must('automation/desktop/mac/VoiceChunker.swift', [/func planWavChunks\b/, /func extractSingleChunk\b/], 'missing VoiceChunker lossless WAV chunking', macPrefix('VoiceChunker'));
+  must('apps/mac/VoiceEngine.swift', [/recoverPendingRecordingIfAny/, /recoveryMarkerURL/, /activeMarkerURL/], 'missing VoiceEngine WAV recovery/preservation markers', macPrefix('VoiceEngine'));
+  must('apps/mac/VoiceChunker.swift', [/func planWavChunks\b/, /func extractSingleChunk\b/], 'missing VoiceChunker lossless WAV chunking', macPrefix('VoiceChunker'));
   // 3. No "You" sender bubble labels in chat bubbles & no fabricated owner-prompt subject headers
-  mustNot('product-design/app/src/components/views/PromptTimeline.svelte', />You</, 'forbidden "You" sender label in PromptTimeline');
-  mustNot('product-design/app/src/components/views/PromptTimeline.svelte', /\b(?:v5-tl-subject|OwnerSubjectHeader|promptSubjectHeader|fabricatedSubject)\b/, 'forbidden fabricated subject header above owner prompt');
+  mustNot('apps/ui/src/components/views/PromptTimeline.svelte', />You</, 'forbidden "You" sender label in PromptTimeline');
+  mustNot('apps/ui/src/components/views/PromptTimeline.svelte', /\b(?:v5-tl-subject|OwnerSubjectHeader|promptSubjectHeader|fabricatedSubject)\b/, 'forbidden fabricated subject header above owner prompt');
   // 4. Single sticky project nav tabs (shared Svelte 5 UI) + Mac thin-WKWebView cutover
-  must('product-design/app/src/styles/app.css', /\.topbar\s*\{[^}]*position\s*:\s*sticky[^}]*top\s*:\s*0/, 'missing sticky .topbar project header');
-  must('product-design/app/src/components/shell/TopBar.svelte', /role="tablist"[\s\S]*?\{#each TABS as t/, 'project view must pin filter tabs directly in sticky header');
+  must('apps/ui/src/styles/app.css', /\.topbar\s*\{[^}]*position\s*:\s*sticky[^}]*top\s*:\s*0/, 'missing sticky .topbar project header');
+  must('apps/ui/src/components/shell/TopBar.svelte', /role="tablist"[\s\S]*?\{#each TABS as t/, 'project view must pin filter tabs directly in sticky header');
   const hiveIde = macPrefix('HiveIDE');
-  must('automation/desktop/mac/HiveIDE.swift', /HiveWebShellView\s*\(/, 'Mac main window must host shared Svelte 5 UI via HiveWebShellView()', hiveIde);
-  must('automation/desktop/package.sh', /Contents\/Resources\/web/, 'package.sh must bundle shared Svelte 5 web assets into Contents/Resources/web');
+  must('apps/mac/HiveIDE.swift', /HiveWebShellView\s*\(/, 'Mac main window must host shared Svelte 5 UI via HiveWebShellView()', hiveIde);
+  must('apps/mac/package.sh', /Contents\/Resources\/web/, 'package.sh must bundle shared Svelte 5 web assets into Contents/Resources/web');
   // 5. Dedicated Safari isolation + localhost/file-picker upload guard
   must('harness/browser/worker.js', [/shouldUseDedicatedAgentWindow/, /createDedicatedSafariTab/, /hiveAgentWindowId/], 'missing dedicated Safari isolation', browserWorker);
   must('harness/browser/worker.js', [/isLocalhostUrl/, /showOpenFilePicker/, /Refused to click a file input/], 'missing browser_js/browser_click upload guard', browserWorker);
   mustNot('harness/browser/worker.js', /chrome\.windows\??\.update\b|tabs\.update\([^)]*active:\s*true/, 'forbidden focus/tab activation in browser worker', browserWorker);
   // 6. Safe atomic updater (Mac app + package.sh + RuntimeSync)
-  must('automation/desktop/mac/HiveIDE.swift', /replaceItemAt\([\s\S]*\.usingNewMetadataOnly/, 'missing atomic replaceItemAt self-installer', hiveIde);
-  must('automation/desktop/package.sh', /replaceItemAt[\s\S]*usingNewMetadataOnly/, 'missing atomic replaceItemAt in package.sh');
-  mustNot('automation/desktop/package.sh', /open -g -n /, 'forbidden duplicate-instance launch (open -g -n) in package.sh');
+  must('apps/mac/HiveIDE.swift', /replaceItemAt\([\s\S]*\.usingNewMetadataOnly/, 'missing atomic replaceItemAt self-installer', hiveIde);
+  must('apps/mac/package.sh', /replaceItemAt[\s\S]*usingNewMetadataOnly/, 'missing atomic replaceItemAt in package.sh');
+  mustNot('apps/mac/package.sh', /open -g -n /, 'forbidden duplicate-instance launch (open -g -n) in package.sh');
   const rsInstall = (macPrefix('RuntimeSync').match(/func installMacApp\([\s\S]*?(?=\n    (?:func |private func |static func |@MainActor)|func restartToApplyMacUpdate\(\)|$)/)?.[0]) || '';
-  if (/\b(?:quitCompletely|NSApp\.terminate)\b/.test(rsInstall)) errs.push('[hive.product-invariants] automation/desktop/mac/RuntimeSync.swift: installMacApp() must stage safely without terminating the active app');
+  if (/\b(?:quitCompletely|NSApp\.terminate)\b/.test(rsInstall)) errs.push('[hive.product-invariants] apps/mac/RuntimeSync.swift: installMacApp() must stage safely without terminating the active app');
   return errs;
 }
 

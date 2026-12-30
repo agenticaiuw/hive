@@ -327,7 +327,7 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
     Ok(res)
 }
 
-const KB_HTML: &str = include_str!("../../../product-design/web/knowledge.html");
+const KB_HTML: &str = include_str!("../../../apps/ui/web/knowledge.html");
 
 pub fn render_html(snap: &Value, initial_tab: &str) -> String {
     render_html_with_chrome(snap, initial_tab, false)

@@ -25,10 +25,10 @@
       "spec_ref": "product-design/SPECS.md#L3",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Keep Hive's own app UI aligned with product-design/tokens.json obsidian dark tokens (never imposed on user projects); avoid light-mode or theme override toggles in Hive's own shell.",
+      "summary": "Keep Hive's own app UI aligned with apps/ui/tokens.json obsidian dark tokens (never imposed on user projects); avoid light-mode or theme override toggles in Hive's own shell.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/**|automation/desktop/**|automation/phone/**|system/server/{db,hive}/settings_catalog**"
+        "diff_glob": "apps/ui/web/**|apps/mac/**|apps/windows/**|apps/ios/**|apps/android/**|system/server/{db,hive}/settings_catalog**"
       },
       "check": {
         "kind": "diff_ban",
@@ -41,13 +41,13 @@
     },
     {
       "id": "hive.no-yellow-accents",
-      "spec_ref": "product-design/tokens.json",
+      "spec_ref": "apps/ui/tokens.json",
       "severity": "block",
       "exempt_tag": true,
       "summary": "Keep Hive's own app UI aligned with obsidian dark + crisp blue (#5B9BF8) and Inter tokens (scoped strictly to Hive's own UI, not user projects).",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift|automation/desktop/windows/*.cs"
+        "diff_glob": "apps/ui/web/**/*.{html,css,js,ts,svelte}|apps/ui/src/**/*.{html,css,js,ts,svelte}|apps/mac/*.swift|apps/ios/ui/*.swift|apps/windows/*.cs"
       },
       "check": {
         "kind": "diff_ban",
@@ -63,7 +63,7 @@
       "summary": "Every modal, popup, or detail overlay in Hive must dismiss on outside clicks; never add SwiftUI .sheet() modals that ignore outside clicks.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/*.swift"
+        "diff_glob": "apps/mac/*.swift"
       },
       "check": {
         "kind": "diff_ban",
@@ -78,7 +78,7 @@
       "summary": "Never call raw JSONSerialization.data(withJSONObject:) directly in Swift (uncatchable ObjC NSInvalidArgumentException crashes actors); use safeJSONData/safeJSONString.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/**/*.swift"
+        "diff_glob": "apps/**/*.swift"
       },
       "check": {
         "kind": "diff_ban",
@@ -93,7 +93,7 @@
       "summary": "Non-developer onboarding UI must be download-and-click, never terminal install commands.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/setup.html"
+        "diff_glob": "apps/ui/web/setup.html"
       },
       "check": {
         "kind": "diff_ban",
@@ -109,7 +109,7 @@
       "summary": "Confirmation buttons must state their exact verb+target consequence, never bare OK/Confirm/Proceed.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/Approvals*.swift|automation/desktop/windows/*.cs|system/server/hive/approvals**|product-design/web/*.{html,js}|product-design/app/src/**/*.{ts,svelte}"
+        "diff_glob": "apps/mac/Approvals*.swift|apps/windows/*.cs|system/server/hive/approvals**|apps/ui/web/*.{html,js}|apps/ui/src/**/*.{ts,svelte}"
       },
       "check": {
         "kind": "diff_ban",
@@ -155,11 +155,11 @@
       "summary": "Verify dark-mode luminance, Inter font, zero yellow accents, and zero overflow across mobile, tablet, and desktop viewports.",
       "when": {
         "events": ["stop", "ci"],
-        "diff_glob": "product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|product-design/tokens.json"
+        "diff_glob": "apps/ui/web/**/*.{html,css,js,ts,svelte}|apps/ui/src/**/*.{html,css,js,ts,svelte}|apps/ui/tokens.json"
       },
       "check": {
         "kind": "ui_dom",
-        "script": "product-design/verify/ui-verify.mjs"
+        "script": "apps/ui/verify/ui-verify.mjs"
       }
     },
     {
@@ -274,11 +274,11 @@
       "summary": "Keep Hive Tasks-first (no restored agent chat replies in Logs) and hide internal orchestrator messages from user-facing feeds.",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/*.swift|product-design/web/**|system/server/api/**"
+        "diff_glob": "apps/mac/*.swift|apps/ui/web/**|system/server/api/**"
       },
       "check": {
         "kind": "command",
-        "cmd": "bash automation/desktop/chat_static.test.sh"
+        "cmd": "bash apps/mac/chat_static.test.sh"
       }
     },
     {
@@ -288,7 +288,7 @@
       "summary": "Enforce graduated Hive Calm Rail static visual-clutter invariants across Web and Mac.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/**|automation/desktop/mac/*.swift|.hive/verify-rules.mjs"
+        "diff_glob": "apps/ui/web/**|apps/mac/*.swift|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",
@@ -302,11 +302,11 @@
       "summary": "Keep UI surfaces free of nested floating modals, redundant row subtitles, and sprawling multi-line decision walls across changed UI files.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"
+        "diff_glob": "apps/ui/web/**/*.{html,css,js}|apps/mac/*.swift"
       },
       "check": {
         "kind": "command",
-        "cmd": "node product-design/verify/deslop-verify.mjs --diff"
+        "cmd": "node apps/ui/verify/deslop-verify.mjs --diff"
       }
     },
     {
@@ -330,7 +330,7 @@
       "summary": "Never render primitive default disclosure triangles (▸/▾/▶/▼/►/◄) or SwiftUI DisclosureGroup in Hive UI.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/*.{html,css,js,ts,svelte}|product-design/web/**/*.{html,css,js,ts,svelte}|product-design/app/src/*.{html,css,js,ts,svelte}|product-design/app/src/**/*.{html,css,js,ts,svelte}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift"
+        "diff_glob": "apps/ui/web/*.{html,css,js,ts,svelte}|apps/ui/web/**/*.{html,css,js,ts,svelte}|apps/ui/src/*.{html,css,js,ts,svelte}|apps/ui/src/**/*.{html,css,js,ts,svelte}|apps/mac/*.swift|apps/ios/ui/*.swift"
       },
       "check": {
         "kind": "diff_ban",
@@ -344,7 +344,7 @@
       "summary": "Maintain ONE canonical Unified Calm Rail UI (3 tabs: Not started, In progress, Done); never reintroduce Unread tab, View unread, Your tasks, or Classic/Focus layout toggles.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/calm-rail*.{html,js}|product-design/app/src/**/*.{ts,svelte}|automation/desktop/mac/CalmRail*.swift"
+        "diff_glob": "apps/ui/web/calm-rail*.{html,js}|apps/ui/src/**/*.{ts,svelte}|apps/mac/CalmRail*.swift"
       },
       "check": {
         "kind": "diff_ban",
@@ -358,7 +358,7 @@
       "summary": "Keep Approval Cards minimal (no Always allow) and keep all file links inline inside Task Outcomes (no InteractiveDeliverablesBar).",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/*.swift|product-design/web/calm-rail*.js|product-design/app/src/**/*.{ts,svelte}"
+        "diff_glob": "apps/mac/*.swift|apps/ui/web/calm-rail*.js|apps/ui/src/**/*.{ts,svelte}"
       },
       "check": {
         "kind": "diff_ban",
@@ -435,7 +435,7 @@
       "summary": "Enforce durable Hive product invariants (offline outbox, voice WAV preservation, clean sender bubbles, sticky project nav tabs, Safari isolation/upload guard, safe atomic updater).",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "product-design/web/**|automation/desktop/**|harness/browser/*.js|.hive/verify-rules.mjs"
+        "diff_glob": "apps/ui/web/**|apps/mac/**|apps/windows/**|harness/browser/*.js|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",
@@ -449,7 +449,7 @@
       "summary": "Solve the general underlying problem class with composable primitives rather than hardcoded patches or keyword hacks.",
       "when": {
         "events": ["session_start", "before_edit"],
-        "diff_glob": "cloud/**|automation/**"
+        "diff_glob": "contracts/**|system/**|harness/**|apps/**"
       },
       "check": {
         "kind": "rubric",

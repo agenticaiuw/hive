@@ -14,8 +14,8 @@ pub use swift_shell::render_swift_source;
 pub use ui::{render_ui_bundle, UiBundle};
 
 /// Single source of truth for Hive dark-mode design tokens (`product-design/tokens.json`).
-pub const DESIGN_TOKENS_JSON: &str = include_str!("../../product-design/tokens.json");
-const INTER_WOFF2: &[u8] = include_bytes!("../../product-design/inter.woff2");
+pub const DESIGN_TOKENS_JSON: &str = include_str!("../../apps/ui/tokens.json");
+const INTER_WOFF2: &[u8] = include_bytes!("../../apps/ui/inter.woff2");
 
 #[derive(Clone, Debug)]
 pub struct AppSpec {

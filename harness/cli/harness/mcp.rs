@@ -24,10 +24,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 pub(super) const MCP_TASKS_URI: &str = "ui://hive/tasks.html";
-const MCP_TASKS_HTML: &str = include_str!("../../../product-design/web/mcp-tasks.html");
-const HIVE_KIT_HTML: &str = include_str!("../../../product-design/web/hive-kit.html");
-pub(super) const HIVE_ICON_PNG: &[u8] = include_bytes!("../../../product-design/icon.png");
-pub(super) const CODEX_PANEL_HTML: &[u8] = include_bytes!("../../../product-design/web/codex-panel.html");
+const MCP_TASKS_HTML: &str = include_str!("../../../apps/ui/web/mcp-tasks.html");
+const HIVE_KIT_HTML: &str = include_str!("../../../apps/ui/web/hive-kit.html");
+pub(super) const HIVE_ICON_PNG: &[u8] = include_bytes!("../../../apps/ui/icon.png");
+pub(super) const CODEX_PANEL_HTML: &[u8] = include_bytes!("../../../apps/ui/web/codex-panel.html");
 pub const HTTP_MCP_ADDR: &str = "127.0.0.1:8793";
 pub const HTTP_MCP_URL: &str = "http://127.0.0.1:8793/mcp";
 pub(super) const MCP_SCHEMA_VER: u64 = 2;

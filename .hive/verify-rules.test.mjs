@@ -44,7 +44,7 @@ test('checkCorePurity allows universal deslop-verify checks and rejects maintain
   const goodDoc = {
     version: 1,
     rules: [
-      { id: 'hive.anti-slop-ui', severity: 'block', summary: 'Run universal anti-slop structural UI checks (light & dark safe)', when: { events: ['ci'] }, check: { kind: 'command', cmd: 'node product-design/verify/deslop-verify.mjs --diff' } },
+      { id: 'hive.anti-slop-ui', severity: 'block', summary: 'Run universal anti-slop structural UI checks (light & dark safe)', when: { events: ['ci'] }, check: { kind: 'command', cmd: 'node apps/ui/verify/deslop-verify.mjs --diff' } },
     ],
   };
   assert.deepEqual(checkCorePurity(goodDoc), [], 'universal deslop-verify structural check must be allowed in core rules.json');
@@ -53,8 +53,8 @@ test('checkCorePurity allows universal deslop-verify checks and rejects maintain
     version: 1,
     rules: [
       { id: 'hive.no-git-worktrees', severity: 'block', summary: 'Ban git worktree', when: { events: ['pre_tool'] }, check: { kind: 'cmd_guard', deny_regex: 'git worktree' } },
-      { id: 'hive.mockup-pixel-hygiene', severity: 'block', summary: `Verify mockups (${rawRuleA})`, when: { events: ['ci'] }, check: { kind: 'command', cmd: 'node product-design/verify/mockup-verify.mjs' } },
-      { id: 'hive.taste-deslop', severity: 'block', summary: 'Force personal style pack in core', when: { events: ['ci'] }, check: { kind: 'command', cmd: 'node product-design/verify/deslop-verify.mjs --diff --style-pack obsidian-minimal' } },
+      { id: 'hive.mockup-pixel-hygiene', severity: 'block', summary: `Verify mockups (${rawRuleA})`, when: { events: ['ci'] }, check: { kind: 'command', cmd: 'node apps/ui/verify/mockup-verify.mjs' } },
+      { id: 'hive.taste-deslop', severity: 'block', summary: 'Force personal style pack in core', when: { events: ['ci'] }, check: { kind: 'command', cmd: 'node apps/ui/verify/deslop-verify.mjs --diff --style-pack obsidian-minimal' } },
       { id: 'hive.no-primitive-disclosure-triangles', severity: 'block', summary: 'No triangles', when: { events: ['ci'] }, check: { kind: 'diff_ban', added_literals: ['▸', 'Show details'] } },
       { id: 'hive.bad-kind', severity: 'block', summary: `No raw ${rawRuleB} or ${rawTask} IDs`, when: { events: ['ci'] }, check: { kind: 'unknown_kind' } },
       { id: 'hive.deprecated-yellow', severity: 'block', summary: 'Old yellow primitive', when: { events: ['ci'] }, check: { kind: 'diff_ban', ban_yellow_hex: true } },
@@ -78,11 +78,11 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
   const bad = checkNoHardcodedPersonalRuleIds({
     added: [
       { file: 'system/server/api/tests_extra.rs', line: 952, text: `assert!(ok, "${p730}: omit lead replies");` },
-      { file: 'automation/desktop/mac/TaskOutcomes.swift', line: 12, text: `// honor ${p1042}` },
+      { file: 'apps/mac/TaskOutcomes.swift', line: 12, text: `// honor ${p1042}` },
       { file: 'scripts/harness-evals.py', line: 44, text: `# ${p113} scope filter` },
       { file: 'contracts/rules/guards.rs', line: 623, text: `// ${hiveTag}` },
       { file: 'system/server/hive/scheduler_dispatch.rs', line: 1067, text: `// ${immTag}` },
-      { file: 'automation/desktop/windows/HiveIDE.cs', line: 14, text: `// fix ${rawTask}` },
+      { file: 'apps/windows/HiveIDE.cs', line: 14, text: `// fix ${rawTask}` },
     ],
   });
   assert.equal(bad.length, 6, `expected all 6 personal ID forms caught: ${bad}`);
@@ -90,7 +90,7 @@ test('checkNoHardcodedPersonalRuleIds catches personal 3/4-digit rule/task IDs a
   const ok = checkNoHardcodedPersonalRuleIds({
     added: [
       { file: 'contracts/rules/copy_verifiers.rs', line: 208, text: 'assert!(check("Enforced R123 and [R12] and R99 and #1234 and DeepSeek R1 and Cloudflare R2").is_some());' },
-      { file: 'product-design/web/app.css', line: 20, text: 'color: #2020;' },
+      { file: 'apps/ui/web/app.css', line: 20, text: 'color: #2020;' },
       { file: '.hive/decisions.jsonl', line: 10, text: `{"note":"${p730} audit entry"}` },
       { file: 'system/server/api/tests_extra.rs', line: 952, text: 'assert!(ok, "Prompt Timeline must omit Lead prose replies");' },
     ],
@@ -149,9 +149,9 @@ test('checkUpgradePurity and checkProductInvariants catch regressions on mock fi
     assert.ok(upErrs.some(e => e.includes(needle)), `expected checkUpgradePurity hit for ${needle}: ${upErrs}`);
   }
   const brokenProd = checkProductInvariants(rel => ({
-    'product-design/app/src/components/views/PromptTimeline.svelte': '<span>You</span>',
-    'automation/desktop/mac/HiveIDE.swift': 'struct ContentView: View { var body: some View { EmptyView() } }',
-    'automation/desktop/mac/RuntimeSync.swift': 'func installMacApp() { NSApp.terminate(nil) } func restartToApplyMacUpdate() {}',
+    'apps/ui/src/components/views/PromptTimeline.svelte': '<span>You</span>',
+    'apps/mac/HiveIDE.swift': 'struct ContentView: View { var body: some View { EmptyView() } }',
+    'apps/mac/RuntimeSync.swift': 'func installMacApp() { NSApp.terminate(nil) } func restartToApplyMacUpdate() {}',
     'harness/browser/worker.js': 'chrome.windows.update(1, { focused: true })',
   }[rel] || ''));
   assert.ok(brokenProd.some(e => e.includes('DurableOutbox.swift')) && brokenProd.some(e => e.includes('PromptTimeline.svelte')) && brokenProd.some(e => e.includes('HiveIDE.swift')) && brokenProd.some(e => e.includes('RuntimeSync.swift')) && brokenProd.some(e => e.includes('worker.js')));
@@ -236,23 +236,23 @@ test('check-boundaries passes on current repo and catches synthetic crate, serve
     writeFixtures(tmp, {
       'system/server/db/new_repo.rs': 'use crate::api::hash;\npub fn k() { let _ = hash("x"); }',
       'system/server/db/clean_repo.rs': 'pub fn ok() {}\n#[cfg(test)]\nmod tests { use crate::api::hash; }',
-      'product-design/app/src/bad.ts': "import legacy from '../../web/setup.html';\nexport { legacy };",
-      'product-design/app/src/escape.ts': "import serverCode from '../../../system/server/foo.ts';\nexport { serverCode };",
-      'product-design/app/src/ok.ts': "import tokens from '../../tokens.json';\nimport type { TaskDto } from '../../../contracts/ts/generated/index.ts';\nexport { tokens };",
+      'apps/ui/src/bad.ts': "import legacy from '../web/setup.html';\nexport { legacy };",
+      'apps/ui/src/escape.ts': "import serverCode from '../../../system/server/foo.ts';\nexport { serverCode };",
+      'apps/ui/src/ok.ts': "import tokens from '../tokens.json';\nimport type { TaskDto } from '../../../contracts/ts/generated/index.ts';\nexport { tokens };",
     });
     const serverRes = checkServerLayerDag(tmp);
     assert.ok(serverRes.violations.some(v => v.includes('db/new_repo.rs -> api')));
     assert.ok(!serverRes.violations.some(v => v.includes('clean_repo.rs')));
     const uiRes = checkFrontendBoundary(tmp);
-    assert.ok(uiRes.violations.some(v => v.includes('bad.ts') && v.includes('product-design/web')));
+    assert.ok(uiRes.violations.some(v => v.includes('bad.ts') && v.includes('apps/ui/web')));
     assert.ok(uiRes.violations.some(v => v.includes('escape.ts')));
     assert.ok(!uiRes.violations.some(v => v.includes('ok.ts')));
     const crateRes = checkWorkspaceCrates(tmp, {
       metadata: {
         workspace_members: ['p1', 'p2', 'p3'],
         packages: [
-          { id: 'p1', name: 'hive-protocol', manifest_path: path.join(tmp, 'cloud/Cargo.toml'), dependencies: [{ name: 'hive', kind: null }] },
-          { id: 'p2', name: 'hive', manifest_path: path.join(tmp, 'automation/desktop/Cargo.toml'), dependencies: [{ name: 'hive-server', kind: null }] },
+          { id: 'p1', name: 'hive-protocol', manifest_path: path.join(tmp, 'contracts/protocol/Cargo.toml'), dependencies: [{ name: 'hive', kind: null }] },
+          { id: 'p2', name: 'hive', manifest_path: path.join(tmp, 'harness/cli/Cargo.toml'), dependencies: [{ name: 'hive-server', kind: null }] },
           { id: 'p3', name: 'hive-server', manifest_path: path.join(tmp, 'system/server/Cargo.toml'), dependencies: [{ name: 'hive-protocol', kind: null }] },
         ],
       },
@@ -266,21 +266,21 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-split-product-'));
   try {
     writeFixtures(tmp, {
-      'automation/desktop/mac/DurableOutbox.swift': 'final class DurableOutboxStore { let p = "mac-outbox.json"; func save() { try? Data().write(to: url, options: .atomic) } }',
-      'product-design/app/src/lib/stores/hive.svelte.ts': "const OUTBOX_KEY = 'hive.outbox.v1'; export async function flushOutbox() {}",
-      'product-design/app/src/App.svelte': '<script>flushOutbox();</script>',
-      'product-design/app/src/components/views/PromptTimeline.svelte': '<div class="tl">ok</div>',
-      'product-design/app/src/styles/app.css': '.topbar { position: sticky; top: 0; }',
-      'product-design/app/src/components/shell/TopBar.svelte': '<div role="tablist">{#each TABS as t}{t}{/each}</div>',
-      'automation/desktop/package.sh': 'cp -R dist Contents/Resources/web\nreplaceItemAt(dest, withItemAt: src, options: [.usingNewMetadataOnly])',
-      'automation/desktop/mac/VoiceEngine.swift': 'let recoveryMarkerURL = u1\nlet activeMarkerURL = u2',
-      'automation/desktop/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine { func recoverPendingRecordingIfAny() {} }',
-      'automation/desktop/mac/VoiceChunker.swift': 'struct VoiceChunker { static func extractSingleChunk() {} }',
-      'automation/desktop/mac/VoiceChunkerWorker.swift': 'extension VoiceChunker { static func planWavChunks() {} }',
-      'automation/desktop/mac/HiveIDE.swift': 'struct MainView { var body: some View { HiveWebShellView() } }',
-      'automation/desktop/mac/HiveIDEShell.swift': 'func swap() { _ = try fm.replaceItemAt(dest, withItemAt: staged, options: [.usingNewMetadataOnly]) }',
-      'automation/desktop/mac/RuntimeSync.swift': 'final class RuntimeSync {}',
-      'automation/desktop/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { stageUpdate() }\n    private func runMacInstall() {}\n    func restartToApplyMacUpdate() { AppDelegate.quitCompletely() }\n}',
+      'apps/mac/DurableOutbox.swift': 'final class DurableOutboxStore { let p = "mac-outbox.json"; func save() { try? Data().write(to: url, options: .atomic) } }',
+      'apps/ui/src/lib/stores/hive.svelte.ts': "const OUTBOX_KEY = 'hive.outbox.v1'; export async function flushOutbox() {}",
+      'apps/ui/src/App.svelte': '<script>flushOutbox();</script>',
+      'apps/ui/src/components/views/PromptTimeline.svelte': '<div class="tl">ok</div>',
+      'apps/ui/src/styles/app.css': '.topbar { position: sticky; top: 0; }',
+      'apps/ui/src/components/shell/TopBar.svelte': '<div role="tablist">{#each TABS as t}{t}{/each}</div>',
+      'apps/mac/package.sh': 'cp -R dist Contents/Resources/web\nreplaceItemAt(dest, withItemAt: src, options: [.usingNewMetadataOnly])',
+      'apps/mac/VoiceEngine.swift': 'let recoveryMarkerURL = u1\nlet activeMarkerURL = u2',
+      'apps/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine { func recoverPendingRecordingIfAny() {} }',
+      'apps/mac/VoiceChunker.swift': 'struct VoiceChunker { static func extractSingleChunk() {} }',
+      'apps/mac/VoiceChunkerWorker.swift': 'extension VoiceChunker { static func planWavChunks() {} }',
+      'apps/mac/HiveIDE.swift': 'struct MainView { var body: some View { HiveWebShellView() } }',
+      'apps/mac/HiveIDEShell.swift': 'func swap() { _ = try fm.replaceItemAt(dest, withItemAt: staged, options: [.usingNewMetadataOnly]) }',
+      'apps/mac/RuntimeSync.swift': 'final class RuntimeSync {}',
+      'apps/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { stageUpdate() }\n    private func runMacInstall() {}\n    func restartToApplyMacUpdate() { AppDelegate.quitCompletely() }\n}',
       'harness/browser/worker.js': '// service worker coordinator',
       'harness/browser/agent_tabs.js': 'export let hiveAgentWindowId = null; export const shouldUseDedicatedAgentWindow = () => true;',
       'harness/browser/safari_isolation.js': 'export async function createDedicatedSafariTab(url) { return url; }',
@@ -292,8 +292,8 @@ test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines w
 
     // Catch regressions inside split sibling files
     writeFixtures(tmp, {
-      'automation/desktop/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine {}',
-      'automation/desktop/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { NSApp.terminate(nil) }\n    func restartToApplyMacUpdate() {}\n}',
+      'apps/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine {}',
+      'apps/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { NSApp.terminate(nil) }\n    func restartToApplyMacUpdate() {}\n}',
       'harness/browser/safari_isolation.js': 'export async function createDedicatedSafariTab() { chrome.windows.update(1, { focused: true }); }',
       'system/server/hive/ops/feedback.rs': 'pub fn send() { let _ = ["--repo", "agenticaiuw/hive"]; }',
     });

@@ -19,31 +19,31 @@ jobs:
           rust=false; mac=false; windows=false
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! files=$(git diff --name-only "$base" HEAD 2>/dev/null); then rust=true; mac=true; windows=true
           elif [ -n "$files" ]; then
-            printf '%s\n' "$files" | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|scripts/verify-ci\.sh|\.github/workflows/check\.yml)' && rust=true || true
-            printf '%s\n' "$files" | grep -vE '^automation/desktop/windows/' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/(tokens\.json|app/)|automation/desktop/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|\.github/workflows/check\.yml)' && mac=true || true
-            printf '%s\n' "$files" | grep -vE '^(automation/desktop/(mac/|mac.*\.rs$|chat\.test\.sh$|chat_static\.test\.sh$|mac_fast_update\.test\.sh$)|cloud/server/ServerApp\.swift)' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/(tokens\.json|app/)|automation/desktop/|\.github/workflows/check\.yml)' && windows=true || true
+            printf '%s\n' "$files" | grep -qE '^(Cargo\.(toml|lock)|contracts/|system/|apps/ui/|harness/(cli|phone|browser)/|scripts/verify-ci\.sh|\.github/workflows/check\.yml)' && rust=true || true
+            printf '%s\n' "$files" | grep -vE '^apps/windows/' | grep -qE '^(Cargo\.(toml|lock)|contracts/|system/server/|apps/(ui|mac|ios)/|harness/|\.github/workflows/check\.yml)' && mac=true || true
+            printf '%s\n' "$files" | grep -vE '^(apps/(mac|ios|android)/|harness/cli/mac.*\.rs$)' | grep -qE '^(Cargo\.(toml|lock)|contracts/|system/|apps/(ui|windows)/|harness/cli/|\.github/workflows/check\.yml)' && windows=true || true
           fi
           printf 'base=%s\nrust=%s\nmac=%s\nwindows=%s\n' "$base" "$rust" "$mac" "$windows" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: product-design/app/package-lock.json
+          cache-dependency-path: apps/ui/package-lock.json
       - run: |
-          npm --prefix product-design/app ci
-          npm --prefix product-design/app run check
-          npm --prefix product-design/app run test
-          npm --prefix product-design/app run build
-          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs .hive/*.test.mjs
+          npm --prefix apps/ui ci
+          npm --prefix apps/ui run check
+          npm --prefix apps/ui run test
+          npm --prefix apps/ui run build
+          node --test .github/privacy.test.mjs harness/browser/browser.test.cjs harness/browser/chat.test.cjs apps/ui/verify/headless-browser.test.mjs .hive/*.test.mjs
           node .hive/verify-rules.mjs --ci --base "${{ steps.s.outputs.base }}"
           node .hive/verify-rules.mjs --check-core-gates
           node .hive/verify-rules.mjs --check-core-purity
           node .hive/verify-rules.mjs --check-visual-clutter
           node .hive/verify-rules.mjs --check-eval-suite
-          bash automation/desktop/chat_static.test.sh
-          bash -n automation/desktop/package.sh
+          bash apps/mac/chat_static.test.sh
+          bash -n apps/mac/package.sh
           bash scripts/verify-ci.test.sh
-          node -e 'const raw = require("fs").readFileSync("cloud/prompts/worker.md", "utf8"), n = Buffer.byteLength(raw.replace(/\r?\n/g, "\r\n"), "utf8"); if (n >= 4500) { console.error(`FAIL: cloud/prompts/worker.md CRLF length ${n} >= 4500`); process.exit(1); }'
+          node -e 'const raw = require("fs").readFileSync("system/prompts/worker.md", "utf8"), n = Buffer.byteLength(raw.replace(/\r?\n/g, "\r\n"), "utf8"); if (n >= 4500) { console.error(`FAIL: system/prompts/worker.md CRLF length ${n} >= 4500`); process.exit(1); }'
   linux:
     needs: [check]
     if: needs.check.outputs.rust == 'true'
@@ -55,7 +55,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: product-design/app/package-lock.json
+          cache-dependency-path: apps/ui/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -65,13 +65,13 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-linux-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-linux-
-      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
+      - run: npm --prefix apps/ui ci && npm --prefix apps/ui run build
       - run: |
-          cargo clippy -p hive-protocol -p hive-server -p hive-phone -p hive-phone-launcher --all-targets -- -D dead_code
-          cargo test -p hive-protocol -p hive-server -p hive-phone -p hive-phone-launcher
-          cargo test --manifest-path automation/phone/ios/Cargo.toml
-          cargo rustc --profile=check --manifest-path automation/phone/ios/Cargo.toml --lib -- -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"'
-          cargo rustc --profile=check --manifest-path automation/phone/ios/Cargo.toml --tests -- -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"' --cfg 'target_os="macos"'
+          cargo clippy -p hive-protocol -p hive-rules -p hive-server -p hive-phone -p hive-phone-launcher --all-targets -- -D dead_code
+          cargo test -p hive-protocol -p hive-rules -p hive-server -p hive-phone -p hive-phone-launcher
+          cargo test --manifest-path harness/phone/ios/Cargo.toml
+          cargo rustc --profile=check --manifest-path harness/phone/ios/Cargo.toml --lib -- -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"'
+          cargo rustc --profile=check --manifest-path harness/phone/ios/Cargo.toml --tests -- -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"' --cfg 'target_os="macos"'
   # On main pushes in agenticaiuw/hive, release.yml (or phone.yml for iOS-only changes) runs Mac verification and signed packaging in a single macos-15 pass instead of a serial double-Mac waterfall.
   mac:
     needs: [check]
@@ -84,7 +84,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: product-design/app/package-lock.json
+          cache-dependency-path: apps/ui/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -94,10 +94,10 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-mac-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-mac-
-      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
-      - run: cargo clippy --workspace --all-targets -- -D dead_code && cargo test --workspace && cargo test --manifest-path automation/phone/ios/Cargo.toml
-      - run: bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
-      - run: cargo build -p hive -p hive-server && automation/desktop/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server && test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive && rm -rf target/Hive-ci.app
+      - run: npm --prefix apps/ui ci && npm --prefix apps/ui run build
+      - run: cargo clippy --workspace --all-targets -- -D dead_code && cargo test --workspace && cargo test --manifest-path harness/phone/ios/Cargo.toml
+      - run: bash apps/mac/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck apps/mac/server/ServerApp.swift
+      - run: cargo build -p hive -p hive-server && apps/mac/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server && test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive && rm -rf target/Hive-ci.app
   windows:
     needs: [check]
     if: needs.check.outputs.windows == 'true'
@@ -111,7 +111,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: product-design/app/package-lock.json
+          cache-dependency-path: apps/ui/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -121,15 +121,15 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-windows-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-windows-
-      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
+      - run: npm --prefix apps/ui ci && npm --prefix apps/ui run build
       - run: cargo build -p hive
-      - run: cargo test -p hive -p hive-protocol -p hive-server
-      - run: dotnet build automation/desktop/windows/HiveIDE.csproj -c Release
+      - run: cargo test -p hive -p hive-protocol -p hive-rules -p hive-server
+      - run: dotnet build apps/windows/HiveIDE.csproj -c Release
       - shell: pwsh
         run: |
-          [xml]$m = Get-Content automation/desktop/windows/Package.appxmanifest -Raw; if (-not $m.Package.Identity.Name) { throw "Missing MSIX Identity Name" }
-          foreach ($a in @("StoreLogo.png","Square44x44Logo.png","Square150x150Logo.png","SmallTile.png","LargeTile.png","Wide310x150Logo.png")) { if (-not (Test-Path "automation/desktop/windows/Assets/$a")) { throw "Missing MSIX asset: $a" } }
-          $wg = Get-Content automation/desktop/windows/manifests/hive.yaml -Raw
+          [xml]$m = Get-Content apps/windows/Package.appxmanifest -Raw; if (-not $m.Package.Identity.Name) { throw "Missing MSIX Identity Name" }
+          foreach ($a in @("StoreLogo.png","Square44x44Logo.png","Square150x150Logo.png","SmallTile.png","LargeTile.png","Wide310x150Logo.png")) { if (-not (Test-Path "apps/windows/Assets/$a")) { throw "Missing MSIX asset: $a" } }
+          $wg = Get-Content apps/windows/manifests/hive.yaml -Raw
           foreach ($r in @("PackageIdentifier:","PackageVersion:","ManifestType: singleton","ManifestVersion: 1.6.0","InstallerType: zip","NestedInstallerType: portable")) { if ($wg -notmatch [regex]::Escape($r)) { throw "WinGet manifest missing $r" } }
-          $exe = Get-ChildItem automation/desktop/windows/bin/Release -Recurse -Filter HiveIDE.exe | Select-Object -First 1
+          $exe = Get-ChildItem apps/windows/bin/Release -Recurse -Filter HiveIDE.exe | Select-Object -First 1
           $app = Start-Process $exe.FullName -PassThru; Start-Sleep 8; if ($app.HasExited) { throw "HiveIDE closed ($($app.ExitCode))" }; Stop-Process -Id $app.Id -Force

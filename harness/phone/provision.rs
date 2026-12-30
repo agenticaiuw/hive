@@ -205,9 +205,9 @@ mod tests {
     }
     #[test]
     fn ios_bundle_targets_both_iphone_and_ipad() {
-        let pbx = include_str!("../../automation/phone/ios/HivePhone.xcodeproj/project.pbxproj");
+        let pbx = include_str!("../../apps/ios/HivePhone.xcodeproj/project.pbxproj");
         assert!(pbx.contains("TARGETED_DEVICE_FAMILY = \"1,2\";"), "project.pbxproj must target iPhone and iPad");
-        let build = include_str!("../../automation/phone/ios/build.sh");
+        let build = include_str!("../../apps/ios/build.sh");
         assert!(!build.contains("<key>UIDeviceFamily</key><array><integer>1</integer></array>"), "appex plist must include iPad (2)");
         assert!(!build.contains("\"UIDeviceFamily\": [1]"), "appstore Info.plist must include iPad (2)");
         assert!(build.matches("<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>").count() >= 2);

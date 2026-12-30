@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const PAGE: &str = include_str!("../../../product-design/web/setup.html");
+const PAGE: &str = include_str!("../../../apps/ui/web/setup.html");
 
 pub struct Window {
     step: Mutex<Value>,
@@ -73,10 +73,10 @@ pub fn window(
             match (req.method.as_str(), req.path.as_str()) {
                 ("GET", "/") => Res::new(200, "text/html; charset=utf-8", PAGE),
                 ("GET", "/icon.png") => {
-                    Res::new(200, "image/png", include_bytes!("../../../product-design/icon.png").as_slice())
+                    Res::new(200, "image/png", include_bytes!("../../../apps/ui/icon.png").as_slice())
                 }
                 ("GET", "/inter.woff2") => {
-                    Res::new(200, "font/woff2", include_bytes!("../../../product-design/inter.woff2").as_slice())
+                    Res::new(200, "font/woff2", include_bytes!("../../../apps/ui/inter.woff2").as_slice())
                 }
                 (_, _) if !ok => Res::err(403, "Forbidden"),
                 ("GET", "/step") => {

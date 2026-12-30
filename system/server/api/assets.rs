@@ -2,11 +2,11 @@
 
 use crate::http::{Req, Res};
 
-const DASHBOARD: &str = include_str!("../../../product-design/app/dist/index.html");
-const APP_JS: &str = include_str!("../../../product-design/app/dist/assets/app.js");
-const STYLE_CSS: &str = include_str!("../../../product-design/app/dist/assets/style.css");
-const INTER_WOFF2: &[u8] = include_bytes!("../../../product-design/inter.woff2");
-const ICON: &[u8] = include_bytes!("../../../product-design/icon.png");
+const DASHBOARD: &str = include_str!("../../../apps/ui/dist/index.html");
+const APP_JS: &str = include_str!("../../../apps/ui/dist/assets/app.js");
+const STYLE_CSS: &str = include_str!("../../../apps/ui/dist/assets/style.css");
+const INTER_WOFF2: &[u8] = include_bytes!("../../../apps/ui/inter.woff2");
+const ICON: &[u8] = include_bytes!("../../../apps/ui/icon.png");
 const MANIFEST: &str = r##"{"name":"Hive","short_name":"Hive","start_url":"./","display":"standalone","background_color":"#0e0f12","theme_color":"#0e0f12","icons":[{"src":"icon.png","sizes":"180x180","type":"image/png"}]}"##;
 
 /// Serves the embedded dashboard shell and static web assets (`GET` only); `None` falls through to the router.
@@ -58,7 +58,7 @@ mod tests {
         for asset in required {
             let segs: Vec<&str> = asset.split('/').collect();
             let res = serve(&dummy, "GET", &segs);
-            assert!(res.as_ref().is_some_and(|r| r.status == 200 && !r.body.is_empty()), "dashboard asset {asset} must be registered in cloud/server/api/assets.rs");
+            assert!(res.as_ref().is_some_and(|r| r.status == 200 && !r.body.is_empty()), "dashboard asset {asset} must be registered in system/server/api/assets.rs");
         }
         for route in [
             &["assets", "inter.woff2"][..],

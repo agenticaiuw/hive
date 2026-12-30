@@ -10,7 +10,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
+const KIT: &str = include_str!("../../../apps/ui/web/hive-kit.html");
 
 pub(in crate::api) fn s(v: &Value) -> String {
     v.as_str().map(String::from).unwrap_or_default()

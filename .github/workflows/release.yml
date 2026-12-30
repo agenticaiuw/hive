@@ -60,7 +60,7 @@ jobs:
                 echo "Skipping release: latest ($cur) already includes ${sha::12}."; run=false
               elif git merge-base --is-ancestor "$prev_full" HEAD 2>/dev/null; then
                 files=$(git diff --name-only "$prev_full" HEAD 2>/dev/null || true)
-                release_files=$(printf '%s\n' "$files" | grep -vE '(^product-design/verify/|(^|/)SPECS\.md$|\.(test)\.(cjs|mjs|js|sh)$)' | grep -E '^(Cargo\.(toml|lock)|cloud/|automation/desktop/|automation/phone/(Cargo\.toml|lib\.rs)|automation/browser/|product-design/)' || true)
+                release_files=$(printf '%s\n' "$files" | grep -vE '(^apps/ui/verify/|(^|/)SPECS\.md$|\.(test)\.(cjs|mjs|js|sh)$)' | grep -E '^(Cargo\.(toml|lock)|contracts/|system/|harness/|apps/(ui|mac|windows)/)' || true)
                 if [ -z "$release_files" ]; then
                   echo "No desktop/server/browser release files changed between $cur and ${sha::12}; skipping release build."
                   run=false
@@ -88,7 +88,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: product-design/app/package-lock.json
+          cache-dependency-path: apps/ui/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -98,14 +98,14 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-release-mac-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-release-mac-
-      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
+      - run: npm --prefix apps/ui ci && npm --prefix apps/ui run build
       - name: Verify macOS workspace, standalone iOS launcher & Swift targets
         run: |
           cargo clippy --workspace --all-targets -- -D dead_code
           cargo test --workspace
-          cargo test --manifest-path automation/phone/ios/Cargo.toml
-          bash automation/desktop/chat.test.sh
-          swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
+          cargo test --manifest-path harness/phone/ios/Cargo.toml
+          bash apps/mac/chat.test.sh
+          swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck apps/mac/server/ServerApp.swift
       - run: |
           cargo build --release -p hive -p hive-server --target aarch64-apple-darwin
           cargo build --release -p hive -p hive-server --target x86_64-apple-darwin
@@ -139,12 +139,12 @@ jobs:
           }
           echo "Packaging & signing Hive.app..."
           security unlock-keychain -p ci ci.keychain
-          automation/desktop/package.sh mac out/Hive.app out/hive-macos out/hive-server-macos
+          apps/mac/package.sh mac out/Hive.app out/hive-macos out/hive-server-macos
           ditto -c -k --keepParent out/Hive.app app.zip
           echo "Packaging & signing Hive Server.app..."
           security unlock-keychain -p ci ci.keychain
           codesign -f -s "$id" --keychain ci.keychain -o runtime --timestamp out/hive-server-macos
-          cloud/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
+          system/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
           mkdir s && cp -R out/hive-server-macos "out/Hive Server.app" s/ && ditto -c -k s server.zip
           echo "Notarizing Hive.app and Hive Server.app in parallel..."
           notarize_pair app.zip notary-app.log server.zip notary-server.log
@@ -153,11 +153,11 @@ jobs:
           xcrun stapler staple "out/Hive Server.app"
           ditto -c -k --keepParent "out/Hive Server.app" out/hive-server-macos.zip
           # What people download: a disk image with Hive Server alone, to double-click: it installs itself into Applications,
-          # puts the disk image away and opens (cloud/server/ServerApp.swift). The app never lands in Downloads, as a zip's would.
+          # puts the disk image away and opens (apps/mac/server/ServerApp.swift). The app never lands in Downloads, as a zip's would.
           mkdmg() { for i in 1 2 3; do rm -f "$3" && hdiutil create -volname "$1" -srcfolder "$2" -format UDZO "$3" && return 0; sleep 3; done; return 1; }
           mkdir sdmg && mv "out/Hive Server.app" sdmg/
           mkdmg "Install Hive Server" sdmg out/Hive-Server.dmg
-          # The same for the Hive app: double-clicked, it installs itself, puts the disk image away and opens (automation/desktop/mac.rs).
+          # The same for the Hive app: double-clicked, it installs itself, puts the disk image away and opens (harness/cli/mac.rs).
           mkdir dmg && mv out/Hive.app dmg/
           mkdmg "Install Hive" dmg out/Hive-Mac.dmg
           security unlock-keychain -p ci ci.keychain
@@ -181,7 +181,7 @@ jobs:
             approved -t open --context context:primary-signature "$d" && xcrun stapler validate "$d"
           done
           rm -rf "$v" check.log
-      - run: cp product-design/inter.woff2 automation/browser/ && cd automation/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'upload-guard.test.cjs' 'SPECS.md'
+      - run: cp apps/ui/inter.woff2 harness/browser/ && cd harness/browser && zip -qr ../../out/Hive-Browser.zip . -x '.*' 'browser.test.cjs' 'chat.test.cjs' 'upload-guard.test.cjs' 'SPECS.md'
       - uses: actions/upload-artifact@v7
         with: { name: mac, path: out }
   windows:
@@ -197,7 +197,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: product-design/app/package-lock.json
+          cache-dependency-path: apps/ui/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -207,10 +207,10 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-release-windows-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-release-windows-
-      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
+      - run: npm --prefix apps/ui ci && npm --prefix apps/ui run build
       - run: cargo build --release -p hive -p hive-server
       - shell: bash
-        run: automation/desktop/package.sh windows out && cloud/server/package.sh windows out
+        run: apps/mac/package.sh windows out && system/server/package.sh windows out
       - name: Build Microsoft Store MSIX and WinGet manifest
         shell: pwsh
         env:
@@ -238,7 +238,7 @@ jobs:
             $params.CertPassword = $env:WINDOWS_CERT_PASSWORD
           }
           try {
-            & automation/desktop/windows/package-msix.ps1 @params
+            & apps/windows/package-msix.ps1 @params
           } finally {
             if ($certFile -and (Test-Path $certFile)) { Remove-Item $certFile -Force }
           }
@@ -257,7 +257,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: product-design/app/package-lock.json
+          cache-dependency-path: apps/ui/package-lock.json
       - uses: actions/cache@v4
         with:
           path: |
@@ -267,7 +267,7 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-release-linux-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-release-linux-
-      - run: npm --prefix product-design/app ci && npm --prefix product-design/app run build
+      - run: npm --prefix apps/ui ci && npm --prefix apps/ui run build
       - run: cargo build --release -p hive-server && mkdir out && cp target/release/hive-server out/hive-server-linux-$(uname -m)
       - uses: actions/upload-artifact@v7
         with: { name: "linux-${{ matrix.os }}", path: out }
@@ -291,7 +291,7 @@ jobs:
           log=$([ -n "$prev" ] && git log --oneline "${prev}..HEAD" -n 15 2>/dev/null || git log --oneline -n 10)
           git tag -f "$TAG" && git push -f origin "$TAG" || echo "::warning::tag $TAG stays where it was"
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" $PRE --title "Hive ($TAG)" --notes "Automated release."
-          (cd cloud/vm/terraform && zip -qr ../../../out/hive-oracle-stack.zip main.tf schema.yaml)
+          (cd system/vm/terraform && zip -qr ../../../out/hive-oracle-stack.zip main.tf schema.yaml)
           gh release upload "$TAG" out/* --clobber
           echo "${SHA::12}" > version && gh release upload "$TAG" version --clobber
           gh release edit "$TAG" $PRE --title "Hive ($TAG), built $(date -u '+%b %-d %H:%M UTC') from ${SHA::7}" --notes "$(printf 'Built from %s at %s.\n\n### Changes\n%s' "${GITHUB_REF_NAME}" "${SHA::12}" "$log")"

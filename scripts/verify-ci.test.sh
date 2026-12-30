@@ -65,8 +65,8 @@ steps_run = "\n".join(s.get("run", "") for s in mac["steps"])
 for needle in [
     "cargo clippy --workspace --all-targets -- -D dead_code",
     "cargo test --workspace",
-    "cargo test --manifest-path automation/phone/ios/Cargo.toml",
-    "bash automation/desktop/chat.test.sh",
+    "cargo test --manifest-path harness/phone/ios/Cargo.toml",
+    "bash apps/mac/chat.test.sh",
     "ServerApp.swift",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -112,8 +112,8 @@ steps_run = mac["steps"].map { |s| s["run"].to_s }.join("\n")
 [
   "cargo clippy --workspace --all-targets -- -D dead_code",
   "cargo test --workspace",
-  "cargo test --manifest-path automation/phone/ios/Cargo.toml",
-  "bash automation/desktop/chat.test.sh",
+  "cargo test --manifest-path harness/phone/ios/Cargo.toml",
+  "bash apps/mac/chat.test.sh",
   "ServerApp.swift",
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",

@@ -15,9 +15,9 @@ struct CliOptions {
 fn default_output_path() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     if let Some(root) = manifest.parent().and_then(Path::parent) {
-        return root.join("product-design/app/src/lib/contracts/generated.ts");
+        return root.join("apps/ui/src/lib/contracts/generated.ts");
     }
-    PathBuf::from("product-design/app/src/lib/contracts/generated.ts")
+    PathBuf::from("apps/ui/src/lib/contracts/generated.ts")
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, String> {
@@ -64,7 +64,7 @@ fn main() -> ExitCode {
     if opts.show_help {
         println!("Usage: gen-ts [--check] [--out <path>]");
         println!("  --check        Verify existing generated.ts matches hive-contracts byte-for-byte");
-        println!("  --out <path>   Override output path (default: product-design/app/src/lib/contracts/generated.ts)");
+        println!("  --out <path>   Override output path (default: apps/ui/src/lib/contracts/generated.ts)");
         return ExitCode::SUCCESS;
     }
 

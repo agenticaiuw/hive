@@ -1,5 +1,5 @@
 /target/
-/automation/phone/ios/HivePhone.xcodeproj/xcshareddata/
+/apps/ios/HivePhone.xcodeproj/xcshareddata/
 /wearable/
 .env
 .env.*

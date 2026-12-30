@@ -106,15 +106,15 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
     }
     let commit = head_sha(repo);
     let changes = recent_changes(repo, &previous, 8);
-    let app_dir = repo.join("product-design/app");
+    let app_dir = repo.join("apps/ui");
     if app_dir.join("package.json").is_file() {
         if !app_dir.join("node_modules").is_dir() {
-            let (ok, ci_out) = run_npm(&["--prefix", "product-design/app", "ci"], repo);
+            let (ok, ci_out) = run_npm(&["--prefix", "apps/ui", "ci"], repo);
             if !ok {
                 return Err(format!("Web app npm ci failed:\n{}", tail(&ci_out, 3000)));
             }
         }
-        let (ok, app_out) = run_npm(&["--prefix", "product-design/app", "run", "build"], repo);
+        let (ok, app_out) = run_npm(&["--prefix", "apps/ui", "run", "build"], repo);
         if !ok {
             return Err(format!("Web app build failed:\n{}", tail(&app_out, 3000)));
         }
