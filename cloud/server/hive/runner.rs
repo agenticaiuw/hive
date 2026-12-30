@@ -243,7 +243,7 @@ fn enrich_live_files_log(cwd: &Path, raw: String) -> String {
         if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
             if v["added"].as_u64().unwrap_or(0) == 0 && v["removed"].as_u64().unwrap_or(0) == 0 {
                 let p = hive_protocol::edit_diff::extract_edit_path(&v);
-                if let Some((gd, ga, gr)) = (!p.is_empty()).then(|| crate::db::catchup_view::git_diff_for_file(Some(cwd), &p, None)).flatten() {
+                if let Some((gd, ga, gr)) = (!p.is_empty()).then(|| crate::hive::catchup_view::git_diff_for_file(Some(cwd), &p, None)).flatten() {
                     if ga > 0 || gr > 0 { v["added"] = json!(ga); v["removed"] = json!(gr); }
                     if v["diff"].as_str().unwrap_or("").trim().is_empty() && !gd.is_empty() { v["diff"] = json!(gd); }
                     return v.to_string();
@@ -254,7 +254,7 @@ fn enrich_live_files_log(cwd: &Path, raw: String) -> String {
     }
     let l0 = raw.trim().lines().next().unwrap_or("").trim();
     let fp = ["Edited ", "Updated ", "Created ", "Wrote ", "Modified ", "Patched "].iter().find_map(|p| l0.strip_prefix(p)).and_then(|r| r.split(',').next().unwrap_or(r).trim().split_whitespace().next()).filter(|t| t.contains('/') || t.contains('.')).unwrap_or("");
-    if let Some((gd, ga, gr)) = (!fp.is_empty()).then(|| crate::db::catchup_view::git_diff_for_file(Some(cwd), fp, None)).flatten() {
+    if let Some((gd, ga, gr)) = (!fp.is_empty()).then(|| crate::hive::catchup_view::git_diff_for_file(Some(cwd), fp, None)).flatten() {
         return json!({"path": fp, "file_path": fp, "kind": if l0.starts_with("Created ") || l0.starts_with("Wrote ") { "create" } else { "edit" }, "label": l0, "added": ga, "removed": gr, "diff": gd}).to_string();
     }
     raw
@@ -761,7 +761,7 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
         Engine::Antigravity { cmd, env } => {
             let pool = super::warm_pool::shared_for_state(state);
             let sf = pool.cached_schema("plan", &schema.to_string())?;
-            let (_agy_lease, e) = pool.acquire_agy_home(env, &crate::api::random(12), mcp_url)?;
+            let (_agy_lease, e) = pool.acquire_agy_home(env, &crate::util::random(12), mcp_url)?;
             let mut c = worker_cmd(cmd, &e, env, cwd, state);
             c.env("BROWSER", "/usr/bin/false");
             c.args(["--output-format", "json", "--json-schema", &sf.to_string_lossy(), "--disable-slash-commands"]);
@@ -1054,7 +1054,7 @@ impl Hive {
             ev.created_approvals.clear();
         });
         let eng = self.resolve_engine(&s(&task["provider"]))?;
-        let (cwd, token) = (self.cwd(&task), crate::api::random(24));
+        let (cwd, token) = (self.cwd(&task), crate::util::random(24));
         if let Ok(o) = Command::new("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", "HEAD"]).output() {
             if o.status.success() {
                 let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();

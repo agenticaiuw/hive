@@ -1,7 +1,7 @@
 //! Lazy Dev-Mode Glass-Box Inspector (`GET /api/tasks/:id/inspector`), bookkeeping-free
 //! outcome step normalization, and historical task/commit diff slicing for `/api/file-preview`.
 use super::s;
-use crate::{args, db::catchup_view::{count_unified_diff_lines, git_diff_for_file_at}, hive::{model_routing::{classify_routing_tier, RoutingTier}, Hive}, http::Res, ops};
+use crate::{args, hive::catchup_view::{count_unified_diff_lines, git_diff_for_file_at}, hive::{model_routing::{classify_routing_tier, RoutingTier}, Hive}, http::Res, ops};
 use hive_protocol::short;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -98,7 +98,7 @@ pub(super) fn handle_task_inspector(hive: &Hive, tid: i64) -> Res {
     let Some(t) = hive.db.get("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.project,'') as project, coalesce(t.title,'') as title, coalesce(t.quote,'') as quote, coalesce(t.mode,'worker') as mode, coalesce(t.provider,'') as t_provider, coalesce(t.model,'') as t_model, coalesce(t.effort,'') as t_effort, coalesce(a.kind,'') as a_provider, coalesce(a.model,'') as a_model, coalesce(a.effort,'') as a_effort, coalesce(a.role,'') as agent_role, coalesce(json_extract(r.context,'$.folder'),'') as folder, coalesce(r.context,'{}') as req_ctx from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(tid)) else { return Res::err(404, "No such task."); };
     let (aid, project, mut folder) = (t["agent_id"].as_i64().unwrap_or(0), s(&t["project"]), s(&t["folder"]));
     if folder.trim().is_empty() { folder = hive.task_folder(tid); }
-    let context_brief = crate::db::brief::compile_context_brief(hive, &folder, &project, None);
+    let context_brief = crate::hive::brief::compile_context_brief(hive, &folder, &project, None);
     let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten().unwrap_or_else(|| json!({"total":0,"input":0,"output":0,"cached":0}));
     let token_usage = json!({"total": usage["total"].as_i64().unwrap_or(0), "input": usage["input"].as_i64().unwrap_or(0), "output": usage["output"].as_i64().unwrap_or(0), "cached": usage["cached"].as_i64().unwrap_or(0), "active_thread": if aid > 0 { hive.db.active_thread_tokens(aid) } else { 0 }, "brief_tokens": context_brief["token_estimate"].as_i64().unwrap_or(0)});
     let (mut guards, mut fallbacks) = (Vec::new(), Vec::new());
@@ -126,7 +126,7 @@ pub(super) fn handle_task_inspector(hive: &Hive, tid: i64) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{api::{handle, new_token, tests::{req, test_hive}}, db::{catchup_view::record_influences, now}};
+    use crate::{api::{handle, new_token, tests::{req, test_hive}}, db::now, hive::catchup_view::record_influences};
     #[test]
     fn outcome_influences_normalized_steps_subagent_cursor_historical_diff_and_inspector() {
         let (hive, dir) = test_hive("inspector-8a", true);

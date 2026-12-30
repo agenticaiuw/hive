@@ -2,7 +2,7 @@
 //! Compiles a frozen, cache-stable, passively framed Session Brief once per session
 //! (partitioned cleanly by workspace vs. personal context) plus a compact Living Atlas
 //! for tail-appended on-demand pull — replacing noisy per-turn FTS5 injection.
-use crate::{db::now, hive::Hive, memory, ops};
+use crate::{args, db::now, hive::Hive, memory, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 

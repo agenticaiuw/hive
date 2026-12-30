@@ -73,7 +73,7 @@ impl Hive {
         let mut promoted = 0usize;
         for row in queued {
             let cid = row["id"].as_i64().unwrap_or(0);
-            if cid <= 0 || row["run_at"].as_i64().unwrap_or(0) > ts || row["resume_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&row)).is_empty() || crate::db::catchup_view::backing_target_has_unmet_deps(self, cid) {
+            if cid <= 0 || row["run_at"].as_i64().unwrap_or(0) > ts || row["resume_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&row)).is_empty() || crate::hive::catchup_view::backing_target_has_unmet_deps(self, cid) {
                 continue;
             }
             let ro = self.is_readonly_subagent_task(cid);
@@ -127,16 +127,16 @@ impl Hive {
                 }
                 let (mut last_prune, mut last_hyg, mut last_hyg_ev) = (std::time::Instant::now(), Option::<std::time::Instant>::None, 0i64);
                 loop {
-                    let seen = *me.changed.0.lock().unwrap();
+                    let seen = me.db.change_seq();
                     let next_due_ms = me.db.get("select min(due) as m from (select cast(json_extract(r.context,'$.run_at') as integer) as due from tasks t join requests r on r.id=t.request_id where t.status='queued' and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)>0 union all select resume_at as due from tasks where status='queued' and coalesce(resume_at,0)>0)", &[])
                         .and_then(|r| r["m"].as_i64()).map(|ts| (ts - now()).clamp(1000, 300_000) as u64).unwrap_or(300_000);
-                    me.wait_until(next_due_ms, || (*me.changed.0.lock().unwrap() != seen).then_some(()));
+                    me.wait_until(next_due_ms, || (me.db.change_seq() != seen).then_some(()));
                     if me.is_stub() { continue; }
                     if last_prune.elapsed() >= Duration::from_secs(3600) { me.db.prune_ephemeral(); let _ = me.cleanup_ephemeral_state_dir(); last_prune = std::time::Instant::now(); }
                     let (pending, latest) = me.db.get("select count(*) as n, coalesce(max(updated),0) as latest from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'", &[])
                         .map(|r| (r["n"].as_i64().unwrap_or(0), r["latest"].as_i64().unwrap_or(0))).unwrap_or((0, 0));
                     if pending > 0 && latest > last_hyg_ev && last_hyg.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
-                        let _ = crate::db::manager::run_hygiene(&me);
+                        let _ = crate::hive::manager::run_hygiene(&me);
                         last_hyg = Some(std::time::Instant::now());
                         last_hyg_ev = latest;
                     }
@@ -185,12 +185,30 @@ impl Hive {
                 std::thread::sleep(Duration::from_secs(20));
             });
         }
-        crate::db::embeddings::spawn_background_backfill(self);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if me.is_stub() { return; }
+            std::thread::sleep(Duration::from_secs(5));
+            loop {
+                let mut repos: Vec<(String, std::path::PathBuf)> = crate::db::project_paths(&me.db)
+                    .into_iter()
+                    .map(|(sl, p)| (sl, std::path::PathBuf::from(p)))
+                    .filter(|(_, p)| p.is_dir())
+                    .collect();
+                if let Some(r) = me.repo.clone().filter(|p| p.is_dir()) {
+                    if !repos.iter().any(|(sl, _)| sl.eq_ignore_ascii_case("hive")) {
+                        repos.push(("hive".into(), r));
+                    }
+                }
+                let res = crate::db::embeddings::backfill_selective_corpus(&me.db, &repos, 48, 30, 800);
+                std::thread::sleep(Duration::from_secs(if res["remaining"].as_u64().unwrap_or(0) > 0 { 2 } else { 600 }));
+            }
+        });
         loop {
             self.tick();
-            let seen = *self.changed.0.lock().unwrap();
+            let seen = self.db.change_seq();
             std::thread::sleep(Duration::from_millis(200));
-            self.wait_until(3000, || (*self.changed.0.lock().unwrap() != seen).then_some(()));
+            self.wait_until(3000, || (self.db.change_seq() != seen).then_some(()));
         }
     }
 
@@ -278,7 +296,7 @@ impl Hive {
     pub(super) fn is_dup_owner_msg(&self, task_id: i64, text: &str, scope: &str) -> bool {
         let trimmed = text.trim();
         if trimmed.is_empty() { return false; }
-        let key = format!("owner_dedup:{scope}:{task_id}:{}", crate::api::hash(trimmed));
+        let key = format!("owner_dedup:{scope}:{task_id}:{}", crate::util::hash(trimmed));
         let mut g = self.sent_ids.lock().unwrap();
         g.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
         if g.get(&key).is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(5)) { return true; }
@@ -322,7 +340,7 @@ impl Hive {
                 let (dep, dep_json) = (kept.first().copied().unwrap_or(0), if kept.is_empty() { String::new() } else { json!(kept).to_string() });
                 if kept.is_empty() && !matches!(mode.as_str(), "checklist" | "external") {
                     let is_sub = self.is_subagent_task(aid, tid);
-                    let next_st = if is_sub { if crate::db::catchup_view::backing_target_has_unmet_deps(self, tid) { "waiting_on" } else { "queued" } } else { "open" };
+                    let next_st = if is_sub { if crate::hive::catchup_view::backing_target_has_unmet_deps(self, tid) { "waiting_on" } else { "queued" } } else { "open" };
                     let dead_working_sub = is_sub && next_st == "queued" && (aid <= 0 || !self.running.lock().unwrap().contains_key(&aid));
                     self.db.run("update tasks set depends_on=0, depends_on_json='', agent_id=case when coalesce(agent_id,0)<=0 or ? then null else agent_id end, status=case when status='waiting_on' or (status='working' and ?) then ? else status end, progress=case when (status='waiting_on' or (status='working' and ?)) and ?!='waiting_on' and lower(coalesce(progress,'')) like 'waiting%' then '' else progress end where id=?", args!(dead_working_sub as i64, dead_working_sub as i64, next_st, dead_working_sub as i64, next_st, tid));
                 } else {
@@ -362,7 +380,7 @@ impl Hive {
         let (mut healed_ids, ts) = (Vec::<i64>::new(), now());
         let deps_pruned = self.prune_deadlocked_deps();
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
-        crate::db::catchup_view::heal_demoted_waiting_subagents(self, &live, ts, &mut healed_ids);
+        crate::hive::catchup_view::heal_demoted_waiting_subagents(self, &live, ts, &mut healed_ids);
         // Self-heal already-completed tasks stuck in 'working' before any idle demotion pass.
         for row in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as a_task_id, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t left join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!=''", &[]) {
             let (tid, aid, mode, a_status, a_task_id) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0), s(&row["mode"]), s(&row["a_status"]), row["a_task_id"].as_i64().unwrap_or(0));
@@ -682,7 +700,7 @@ impl Hive {
             let can_start_queued = matches!(st_now.as_str(), "queued" | "waiting_on") && run_at <= now() && resume_at <= now() && (parent_tid > 0 || (st_now == "queued" && run_at > 0)) && !super::parking::is_parked_or_paused_progress(&s(&t["progress"]));
             if can_start_queued && parent_tid > 0 && aid > 0 {
                 if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
-                if crate::db::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
+                if crate::hive::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
                 let ro = self.is_readonly_subagent_task(id);
                 if self.session_subagent_pool_counts(parent_tid).running_for(ro) < SubagentPoolCounts::cap_for(ro) {
                     let _ = self.resume_task(id);
@@ -724,7 +742,7 @@ impl Hive {
                 if run_at > now() { self.db.run("update tasks set status='queued', agent_id=null, updated=? where id=?", args!(now(), id)); continue; }
                 if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
                 if parent_tid > 0 {
-                    if crate::db::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
+                    if crate::hive::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
                     let ro = self.is_readonly_subagent_task(id);
                     let cap = SubagentPoolCounts::cap_for(ro);
                     if self.session_subagent_pool_counts(parent_tid).running_for(ro) >= cap {
@@ -896,20 +914,7 @@ impl Hive {
     }
 
     pub fn parse_depends_on(v: &Value) -> Vec<i64> {
-        let mut out = Vec::new();
-        let mut push = |n: i64| { if n > 0 && !out.contains(&n) { out.push(n); } };
-        if let Some(n) = v.as_i64() {
-            push(n);
-        } else if let Some(arr) = v.as_array() {
-            for item in arr { if let Some(n) = item.as_i64() { push(n); } }
-        } else if let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                for n in Self::parse_depends_on(&parsed) { push(n); }
-            } else {
-                for tok in raw.split([',', ' ']) { if let Ok(n) = tok.trim().parse::<i64>() { push(n); } }
-            }
-        }
-        out
+        crate::domain::parse_depends_on(v)
     }
 
     pub(crate) fn task_deps(&self, row: &Value) -> Vec<i64> {
@@ -1053,7 +1058,7 @@ impl Hive {
         );
         ops::touch_project(self, &proj, &nodes);
         let (assignee, raw_est, ts) = (Self::normalize_assignee(&t["assignee"]), t["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080), now());
-        let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &proj, raw_est) } else if s(&t["quote"]) != "Imported session" { crate::db::timing_analytics::default_estimate_mins(self, &proj) } else { 0 };
+        let est_mins = if raw_est > 0 { crate::hive::timing_analytics::calibrate_estimate_mins(self, &proj, raw_est) } else if s(&t["quote"]) != "Imported session" { crate::hive::timing_analytics::default_estimate_mins(self, &proj) } else { 0 };
         let (folder_norm, mut writes, reads) = (crate::db::canonical_folder(&s(&req_ctx["folder"])), Self::parse_footprints(&t["writes"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))), Self::parse_footprints(&t["reads"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))));
         let is_ro_sub = s(&t["subagent_mode"]).trim().eq_ignore_ascii_case("readonly") || Self::is_readonly_subagent_ctx(&req_ctx, writes.is_empty());
         if assignee != "owner" && s(&t["quote"]) != "Imported session" { Self::merge_inferred_shared_compute_writes(&mut writes, &reads, &s(&t["title"]), &s(&t["quote"]), is_ro_sub); }

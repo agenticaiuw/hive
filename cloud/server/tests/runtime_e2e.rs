@@ -3,8 +3,8 @@
 
 use hive_server::{
     api,
-    db::{self, memory, ops::{self, Actor}, Db},
-    hive::{Engine, Hive},
+    db::{self, memory, Db},
+    hive::{ops::{self, Actor}, Engine, Hive},
     http,
 };
 use proptest::prelude::*;

@@ -21,27 +21,16 @@ pub mod search;
 pub(crate) mod session_sync;
 mod state;
 mod timeline;
+pub(crate) use crate::domain::is_external_session_row;
+pub(crate) use crate::hive::quotas::provider_quotas;
+pub use crate::util::{hash, random};
 pub(crate) use devices::task_device_label;
-pub(crate) use state::provider_quotas;
 #[cfg(test)] use state::{subagent_history, subagent_tail_activity};
 use state::{handle_autonomy, handle_complete_task, handle_dismiss_paused_subagents, handle_post_tasks, handle_resume_paused_subagents, handle_start_task, handle_state, handle_state_popup, handle_task_progress, subagent_history_since, task_subagents};
 
 const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
 
-/// Authoritative external-session check: once an agent has a non-empty role (`worker`, `subagent`, `orchestrator`),
-/// its role overrides any legacy `tasks.mode='external'` row left behind before Transfer to Hive.
-pub(crate) fn is_external_session_row(agent_id: i64, agent_role: &str, mode: &str) -> bool {
-    let role = agent_role.trim();
-    if agent_id > 0 && !role.is_empty() {
-        role == "external"
-    } else {
-        mode.trim() == "external"
-    }
-}
-
 fn s(v: &Value) -> String { v.as_str().map(String::from).unwrap_or_default() }
-pub fn hash(t: &str) -> String { Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() }
-pub fn random(n: usize) -> String { let mut b = vec![0u8; n]; ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).ok(); b.iter().map(|x| format!("{x:02x}")).collect() }
 fn token(req: &Req) -> String { req.headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).map(String::from).or_else(|| req.cookie("hive")).unwrap_or_else(|| req.q("key").into()) }
 fn with_token_cache<R>(hive: &Hive, f: impl FnOnce(&crate::hive::TokenCache) -> R) -> R {
     let rev = hive.db.tokens_rev();
@@ -78,7 +67,7 @@ fn file_key(token_hash: &str) -> String { hash(&format!("files:{token_hash}")) }
 /// A task view or mini-app as served: Hive's Design Kit and SDK come first (so the page's own styles win), told which
 /// task or app this is and the state its controls were left in.
 fn with_kit(hive: &Hive, html: &str, mut about: Value) -> String {
-    if let Some(o) = about.as_object_mut() { o.entry("drafts").or_insert_with(|| crate::db::catchup_view::get_drafts(&hive.db)); }
+    if let Some(o) = about.as_object_mut() { o.entry("drafts").or_insert_with(|| crate::hive::catchup_view::get_drafts(&hive.db)); }
     format!("<!doctype html>{}{html}", KIT.replace("/*hive*/{}", &about.to_string().replace('<', "\\u003c")))
 }
 /// A stored file, or only the slice a `Range: bytes=a-b` request asks for, read from disk without loading the rest:
@@ -297,7 +286,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         if req.headers.get("host").is_some_and(|h| h.chars().any(|c| c.is_whitespace() || c.is_control() || c == ';')) {
             return Res::err(400, "Malformed host header.");
         }
-        if let Some(res) = crate::mdm::handle_public(hive, &req, &parts) {
+        if let Some(res) = crate::mdm::handle_public(&hive.db, &hive.state, hive.repo.as_deref(), &req, &parts) {
             return res;
         }
     }
@@ -443,9 +432,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply,project) values(?,?,?,?,?,'external',?,?)", args!(now(), node.clone(), agent, text, c.clone(), reply, req_proj));
                 return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":req_rules(node)}));
             }
-            crate::db::catchup_view::clear_draft(hive, "chat:new");
+            crate::hive::catchup_view::clear_draft(hive, "chat:new");
             let mut folder = s(&c["folder"]);
-            if !folder.trim().is_empty() { crate::db::catchup_view::clear_draft(hive, &format!("folder:{}", folder.trim())); }
+            if !folder.trim().is_empty() { crate::hive::catchup_view::clear_draft(hive, &format!("folder:{}", folder.trim())); }
             let (ext_sender, caller_sess, explicit_proj, explicit_tid) = (s(&c["external_agent"]), s(&c["caller_session"]), s(&c["project"]), c["target_task"].as_i64().unwrap_or(0));
             let is_ext_handoff = !ext_sender.trim().is_empty() || !caller_sess.trim().is_empty() || !c["handoff"].is_null();
             let msg_from = if is_ext_handoff { "agent" } else { "owner" };
@@ -508,9 +497,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "state"]) => handle_state(hive, &req),
         ("GET", ["api", "search"]) => search::handle_search(hive, &req),
         ("GET", ["api", "projects"]) => Res::json(&json!(ops::list_projects(hive))),
-        ("POST", ["api", "projects"]) if !s(&b["from_slug"]).trim().is_empty() => ok_or(crate::db::project_rename::rename_project_body(hive, &s(&b["from_slug"]), &b), 400),
+        ("POST", ["api", "projects"]) if !s(&b["from_slug"]).trim().is_empty() => ok_or(crate::hive::project_rename::rename_project_body(hive, &s(&b["from_slug"]), &b), 400),
         ("POST", ["api", "projects"]) => ok_or(ops::upsert_project_full(hive, Actor::owner(), &s(&b["slug"]), &s(&b["title"]), &s(&b["summary"]), b.get("default_nodes"), (b["path"].as_str(), b["node"].as_str())), 400),
-        ("POST", ["api", "projects", slug, "rename"]) => ok_or(crate::db::project_rename::rename_project_body(hive, &crate::http::decode(slug), &b), 400),
+        ("POST", ["api", "projects", slug, "rename"]) => ok_or(crate::hive::project_rename::rename_project_body(hive, &crate::http::decode(slug), &b), 400),
         ("POST", ["api", "projects", slug, "archive"]) => {
             let target = { let bs = s(&b["slug"]); if !bs.trim().is_empty() { bs } else { crate::http::decode(slug) } };
             ok_or(ops::archive_project(hive, &target), 400)
@@ -688,7 +677,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "tasks", _, "timeline"]) => timeline::handle_task_timeline(hive, id(2), &req),
         ("GET", ["api", "prompts", pid, "trace"]) => timeline::handle_prompt_trace(hive, &crate::http::decode(pid), &req),
-        ("GET", ["api", "tasks", _, "outcome"]) => match crate::db::catchup_view::task_outcome_payload(hive, id(2)) {
+        ("GET", ["api", "tasks", _, "outcome"]) => match crate::hive::catchup_view::task_outcome_payload(hive, id(2)) {
             Some(mut row) => {
                 done_tasks::enrich_outcome_payload(hive, id(2), &mut row);
                 let bytes = serde_json::to_vec(&row).unwrap_or_default();
@@ -705,7 +694,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             None => Res::err(404, "Task not found."),
         },
         ("GET", ["api", "tasks", _, "outcome", "view"]) => {
-            match crate::db::catchup_view::task_outcome_view_row(hive, id(2), req.q("rev").parse::<i64>().unwrap_or(0)) {
+            match crate::hive::catchup_view::task_outcome_view_row(hive, id(2), req.q("rev").parse::<i64>().unwrap_or(0)) {
                 Some(r) if !s(&r["outcome_html"]).trim().is_empty() => {
                     let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
                     let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
@@ -755,9 +744,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
         }
         ("POST", ["api", "nodes", "power"]) => Res::json(&hive.handle_node_power(&s(&b["node"]), &s(&b["state"]))),
-        ("GET", ["api", "setup", "export"]) => Res::json(&crate::db::setup::export_setup(hive))
+        ("GET", ["api", "setup", "export"]) => Res::json(&crate::hive::setup::export_setup(hive))
             .header("Content-Disposition", "attachment; filename=\"my-hive.hive-setup.json\""),
-        ("POST", ["api", "setup", "import"]) => ok_or(crate::db::setup::import_setup(hive, &b), 400),
+        ("POST", ["api", "setup", "import"]) => ok_or(crate::hive::setup::import_setup(hive, &b), 400),
         ("GET", ["api", "tasks", _, "inputs", _]) => {
             match hive.db.get("select text from log where id=? and task_id=? and who in ('session input','model input')", args!(id(4), id(2))) {
                 Some(row) => Res::json(&row).header("Cache-Control", "no-store"),
@@ -822,7 +811,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 hive.send_task_message(tid, &txt, sender, fu_id, desktop_delivered, send_now)
             };
             ok_or(res.map(|out| {
-                if sender == "owner" { crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}")); }
+                if sender == "owner" { crate::hive::catchup_view::clear_draft(hive, &format!("chat:{tid}")); }
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("msg:{tid}:{cmid}"), out.clone()); }
                 out
             }), 409)
@@ -837,7 +826,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             let desktop_delivered = s(&b["delivery"]) == "desktop_ui";
             ok_or(ops::answer_clarification_with_delivery(hive, tid, &b, desktop_delivered).inspect(|out| {
-                crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}"));
+                crate::hive::catchup_view::clear_draft(hive, &format!("chat:{tid}"));
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("clarify:{tid}:{cmid}"), out.clone()); }
             }), 400)
         }
@@ -937,9 +926,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
                 let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
                 let raw_html = if req.q("composer") == "1" {
-                    crate::db::catchup_view::custom_task_view(hive, &r)
+                    crate::hive::catchup_view::custom_task_view(hive, &r)
                 } else {
-                    crate::db::catchup_view::task_view_with_summary(hive, &r)
+                    crate::hive::catchup_view::task_view_with_summary(hive, &r)
                 };
                 if req.q("raw") == "1" {
                     return Res::json(&json!({"task": tid, "title": s(&r["title"]), "html": raw_html, "state": st, "rev": r["view_rev"].as_i64().unwrap_or(0)}));
@@ -980,9 +969,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 if let Some(cached) = hive.dedup_sent_get(&format!("sess:{cmid}")) { return Res::json(&cached); }
             }
             ok_or(hive.start_direct_session(&b).inspect(|out| {
-                crate::db::catchup_view::clear_draft(hive, "chat:new");
+                crate::hive::catchup_view::clear_draft(hive, "chat:new");
                 let folder = s(&b["folder"]);
-                if !folder.trim().is_empty() { crate::db::catchup_view::clear_draft(hive, &format!("folder:{}", folder.trim())); }
+                if !folder.trim().is_empty() { crate::hive::catchup_view::clear_draft(hive, &format!("folder:{}", folder.trim())); }
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("sess:{cmid}"), out.clone()); }
             }), 400)
         }
@@ -1060,28 +1049,28 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             None => Res::err(404, "No such app."),
         },
         ("GET", ["api", "drafts"]) => Res::json(&if req.q("with_ts") == "1" {
-            crate::db::catchup_view::get_drafts_with_ts(&hive.db)
+            crate::hive::catchup_view::get_drafts_with_ts(&hive.db)
         } else {
-            crate::db::catchup_view::get_drafts(&hive.db)
+            crate::hive::catchup_view::get_drafts(&hive.db)
         }),
-        ("POST", ["api", "drafts"]) => ok_or(crate::db::catchup_view::set_draft_at(hive, &s(&b["key"]), &s(&b["text"]), b["client_ts"].as_i64()), 400),
+        ("POST", ["api", "drafts"]) => ok_or(crate::hive::catchup_view::set_draft_at(hive, &s(&b["key"]), &s(&b["text"]), b["client_ts"].as_i64()), 400),
         ("GET", ["api", "changelog"]) => {
             let changes = hive.repo.as_deref().map(|r| crate::vm::recent_changes(r, "", 10)).unwrap_or_default();
             Res::json(&json!({"commit": hive.version, "changes": changes}))
         }
         ("GET", ["api", "rules"]) => {
             let st_q = req.q("status").trim().to_ascii_lowercase();
-            if st_q == "proposed" { return Res::json(&json!(crate::db::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project")))); }
+            if st_q == "proposed" { return Res::json(&json!(crate::hive::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project")))); }
             let base = if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) { all_active_rules(hive) } else { ops::rules_for(hive, &[req.q("node").into()], req.q("site"), req.q("app"), req.q("folder"), req.q("project")) };
             let mut out = rules_payload(hive, base, req.q("folder"), req.q("project"), req.q("include_refs") == "1");
-            if st_q == "all" { out.extend(crate::db::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project"))); }
+            if st_q == "all" { out.extend(crate::hive::rule_proposals::list_proposed_rules(hive, req.q("folder"), req.q("project"))); }
             Res::json(&json!(out))
         }
-        ("GET", ["api", "rules", "triage"]) => Res::json(&crate::db::rule_triage::triage_payload(hive)),
-        ("POST", ["api", "rules", "triage", "resolve"]) => ok_or(crate::db::rule_triage::resolve_triage_cluster(hive, &b), 400),
-        ("POST", ["api", "rules", _, "dry-run"]) => ok_or(crate::db::rule_proposals::dry_run_proposal(hive, id(2), &b), 400),
-        ("POST", ["api", "rules", _, "confirm"]) => ok_or(crate::db::rule_proposals::confirm_rule_proposal(hive, id(2), &b), 400),
-        ("POST", ["api", "rules", _, "dismiss"]) => ok_or(crate::db::rule_proposals::dismiss_rule_proposal(hive, id(2)), 400),
+        ("GET", ["api", "rules", "triage"]) => Res::json(&crate::hive::rule_triage::triage_payload(hive)),
+        ("POST", ["api", "rules", "triage", "resolve"]) => ok_or(crate::hive::rule_triage::resolve_triage_cluster(hive, &b), 400),
+        ("POST", ["api", "rules", _, "dry-run"]) => ok_or(crate::hive::rule_proposals::dry_run_proposal(hive, id(2), &b), 400),
+        ("POST", ["api", "rules", _, "confirm"]) => ok_or(crate::hive::rule_proposals::confirm_rule_proposal(hive, id(2), &b), 400),
+        ("POST", ["api", "rules", _, "dismiss"]) => ok_or(crate::hive::rule_proposals::dismiss_rule_proposal(hive, id(2)), 400),
         ("POST", ["api", "rules", _, "override"]) => ok_or(ops::override_rule(hive, id(2)), 404),
         ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
         ("POST", ["api", "approvals"]) => ok_or(ops::request_external_approval(hive, &b), 400),
@@ -1091,26 +1080,26 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "approvals", "resolve-event"]) => ok_or(ops::resolve_matching_approvals(hive, &s(&b["event"]), &s(&b["detail"]), &s(&b["target"])), 400),
         // @synthesis: preserves 2a59a6fe rule provenance enforcement on active rules while routing status="proposed" to non-blocking rule_proposals::propose_rule
         ("POST", ["api", "rules"]) => ok_or(if s(&b["status"]).trim().eq_ignore_ascii_case("proposed") {
-            crate::db::rule_proposals::propose_rule(hive, &b)
+            crate::hive::rule_proposals::propose_rule(hive, &b)
         } else {
             let ns = { let v = s(&b["namespace"]); if !v.trim().is_empty() { v } else { s(&b["when"]["namespace"]) } };
             let sk = { let v = s(&b["source_kind"]); if !v.trim().is_empty() { v } else { s(&b["when"]["source_kind"]) } };
             let su = { let v = s(&b["source_url"]); if !v.trim().is_empty() { v } else { s(&b["when"]["source_url"]) } };
-            let (cmd, wj) = crate::db::rule_proposals::merge_when_meta(&b, "", "", false);
-            ops::add_rule_replacing_with_rationale(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&b["rationale"]), failure_mode: &s(&b["failure_mode"]), tradeoff: &s(&b["tradeoff"]), synthesis_note: &s(&b["synthesis_note"]), origin_task_id: b["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&b["source_quote"]), enforce_provenance: sk.trim() != "system", allow_downgrade: b["allow_downgrade"] == true }).map(|rid| { ops::set_rule_meta(hive, rid, &cmd, &json!(wj)); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) })
+            let (cmd, wj) = crate::hive::rule_proposals::merge_when_meta(&b, "", "", false);
+            ops::add_rule_replacing_with_rationale(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&b["rationale"]), failure_mode: &s(&b["failure_mode"]), tradeoff: &s(&b["tradeoff"]), synthesis_note: &s(&b["synthesis_note"]), origin_task_id: b["origin_task_id"].as_i64().unwrap_or(0), namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&b["source_quote"]), enforce_provenance: sk.trim() != "system", allow_downgrade: b["allow_downgrade"] == true }).map(|rid| { ops::set_rule_meta(hive, rid, &cmd, &json!(wj)); json!({"id":rid,"open_decisions":crate::hive::manager::open_decisions(hive, &s(&b["scope"])).len()}) })
         }, 400),
-        ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::db::manager::health_report(hive)),
-        ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::kb_view::render_html_with_focus(&crate::db::kb_view::snapshot_for_view(hive, req.q("tab")), req.q("tab"), req.q("chrome") == "single", req.q("focus")), json!({"home":"/api/knowledge"})))
+        ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::hive::manager::health_report(hive)),
+        ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::hive::kb_view::render_html_with_focus(&crate::hive::kb_view::snapshot_for_view(hive, req.q("tab")), req.q("tab"), req.q("chrome") == "single", req.q("focus")), json!({"home":"/api/knowledge"})))
             .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'"),
-        ("GET", ["api", "knowledge", "slice"]) => Res::json(&crate::db::kb_view::slice(hive, req.q("tab"), req.q("item").parse::<i64>().unwrap_or(0))),
-        ("POST", ["api", "knowledge", "action"]) => ok_or(crate::db::kb_view::handle_action(hive, &b), 400),
-        ("POST", ["api", "knowledge", "consolidate"]) => Res::json(&if s(&b["mode"]) == "hygiene" { crate::db::manager::run_hygiene(hive) } else { crate::db::manager::run_manager_cycle(hive) }),
-        ("POST", ["api", "knowledge", "resolve"]) => ok_or(crate::db::manager::resolve_decision(hive, b["id"].as_i64().unwrap_or(0), &s(&b["choice"])), 400),
-        ("POST", ["api", "knowledge", "restore"]) => ok_or(crate::db::manager::restore_item(hive, &s(&b["kind"]), b["id"].as_i64().unwrap_or(0)), 400),
+        ("GET", ["api", "knowledge", "slice"]) => Res::json(&crate::hive::kb_view::slice(hive, req.q("tab"), req.q("item").parse::<i64>().unwrap_or(0))),
+        ("POST", ["api", "knowledge", "action"]) => ok_or(crate::hive::kb_view::handle_action(hive, &b), 400),
+        ("POST", ["api", "knowledge", "consolidate"]) => Res::json(&if s(&b["mode"]) == "hygiene" { crate::hive::manager::run_hygiene(hive) } else { crate::hive::manager::run_manager_cycle(hive) }),
+        ("POST", ["api", "knowledge", "resolve"]) => ok_or(crate::hive::manager::resolve_decision(hive, b["id"].as_i64().unwrap_or(0), &s(&b["choice"])), 400),
+        ("POST", ["api", "knowledge", "restore"]) => ok_or(crate::hive::manager::restore_item(hive, &s(&b["kind"]), b["id"].as_i64().unwrap_or(0)), 400),
         ("PUT" | "PATCH", ["api", "rules", _]) => ok_or(if hive.db.get("select 1 from rules where id=? and active=0 and status='proposed' and coalesce(archived_at,0)=0", args!(id(2))).is_some() {
-            crate::db::rule_proposals::edit_rule_proposal(hive, id(2), &b)
+            crate::hive::rule_proposals::edit_rule_proposal(hive, id(2), &b)
         } else {
-            ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).inspect(|_| { if b.get("check_cmd").is_some() || b.get("when").is_some() || b.get("path_glob").is_some() || b.get("verifier_snippet").is_some() { let (cmd, wj) = crate::db::rule_proposals::merge_when_meta(&b, "", "", false); ops::set_rule_meta(hive, id(2), &cmd, &json!(wj)); } })
+            ops::update_rule(hive, Actor::owner(), id(2), b.get("text").and_then(Value::as_str), b.get("scope").and_then(Value::as_str)).inspect(|_| { if b.get("check_cmd").is_some() || b.get("when").is_some() || b.get("path_glob").is_some() || b.get("verifier_snippet").is_some() { let (cmd, wj) = crate::hive::rule_proposals::merge_when_meta(&b, "", "", false); ops::set_rule_meta(hive, id(2), &cmd, &json!(wj)); } })
         }, 400),
         ("DELETE", ["api", "rules", _]) => ok_or(ops::delete_rule(hive, Actor::owner(), id(2)).map(|()| json!({"ok":true})), 403),
         ("POST", ["api", "rules", "telemetry"]) => {
@@ -1128,7 +1117,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             ops::record_telemetry_event(hive, tid, aid, &trigger, if kind.is_empty() { "shown" } else { &kind }, &ids, &mids, &s(&b["note"]));
             if let Some(infs) = b["influences"].as_array().filter(|a| !a.is_empty()) {
-                crate::db::catchup_view::record_influences(hive, aid, tid, &trigger, infs);
+                crate::hive::catchup_view::record_influences(hive, aid, tid, &trigger, infs);
             }
             Res::json(&json!({"ok":true,"task_id":tid,"rules":ids.len(),"memories":mids.len()}))
         }
@@ -1146,13 +1135,13 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("DELETE", ["api", "nodes", node]) => { hive.db.run("delete from tokens where node=? or node_id=?", args!(node, node)); hive.db.run("delete from nodes where id=?", args!(node)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "memory"]) => ok_or(ops::memory(hive, &{ let k = { let x = req.q("kind"); if !x.is_empty() { x } else { req.q("tier") } }; if req.q("q").is_empty() { json!({"action":"get","kind":k,"key":req.q("key"),"host":req.q("host")}) } else { json!({"action":"search","query":req.q("q"),"kind":k,"mode":req.q("mode"),"project":req.q("project"),"folder":req.q("folder"),"include_personal":req.q("include_personal") == "1","limit":req.q("limit").parse::<i64>().unwrap_or(10)}) } }), 400),
-        ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b).inspect(|_| { if matches!(s(&b["action"]).as_str(), "save_profile" | "save_contact" | "save_playbook") { crate::db::manager::emit_event(hive, "memory_saved", "", 0, &format!("{}: {}", s(&b["key"]), s(&b["value"]))); } }), 400),
-        ("GET", ["api", "context", "brief"]) => Res::json(&crate::db::brief::compile_context_brief(hive, req.q("folder"), req.q("project"), req.q("max_tokens").parse().ok())),
-        ("POST", ["api", "context", "brief"]) => ok_or(crate::db::brief::save_config_or_override(hive, &b), 400),
+        ("POST", ["api", "memory"]) => ok_or(ops::memory(hive, &b).inspect(|_| { if matches!(s(&b["action"]).as_str(), "save_profile" | "save_contact" | "save_playbook") { crate::hive::manager::emit_event(hive, "memory_saved", "", 0, &format!("{}: {}", s(&b["key"]), s(&b["value"]))); } }), 400),
+        ("GET", ["api", "context", "brief"]) => Res::json(&crate::hive::brief::compile_context_brief(hive, req.q("folder"), req.q("project"), req.q("max_tokens").parse().ok())),
+        ("POST", ["api", "context", "brief"]) => ok_or(crate::hive::brief::save_config_or_override(hive, &b), 400),
         ("GET", ["api", "autonomy"]) => handle_autonomy(hive),
         ("POST", ["api", "autonomy"]) => ok_or(ops::set_autonomy_mode(hive, &s(&b["mode"])), 400),
-        ("GET", ["api", "settings", "catalog"]) => Res::json(&crate::db::settings_catalog::catalog(hive)),
-        ("POST", ["api", "settings", "apply"]) => ok_or(crate::db::settings_catalog::apply_setting(hive, &b), 400),
+        ("GET", ["api", "settings", "catalog"]) => Res::json(&crate::hive::settings_catalog::catalog(hive)),
+        ("POST", ["api", "settings", "apply"]) => ok_or(crate::hive::settings_catalog::apply_setting(hive, &b), 400),
         ("GET", ["api", "dev-mode"]) => {
             let on = hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true);
             Res::json(&json!({"enabled": on}))
@@ -1323,7 +1312,15 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if let Some(res) = crate::edge::handle_api(hive, &req, &parts, &b) {
                 return res;
             }
-            if let Some(res) = crate::mdm::handle_admin(hive, &req, &parts, &b) {
+            let mdm_ctx = crate::mdm::MdmCtx {
+                db: &hive.db,
+                state: &hive.state,
+                repo: hive.repo.as_deref(),
+                local: &hive.local,
+                version: &hive.version,
+                call_node: &|n, t, a, aid, secs| hive.call_node(n, t, a, aid, secs),
+            };
+            if let Some(res) = crate::mdm::handle_admin(&mdm_ctx, &req, &parts, &b) {
                 return res;
             }
             Res::err(404, "no such route")

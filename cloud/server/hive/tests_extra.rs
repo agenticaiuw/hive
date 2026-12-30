@@ -23,7 +23,7 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Build multi-store release\"\n\nGo ahead and start", "owner", f1_id).unwrap();
     let (f2_id, s1_id, s2_id) = (add_t("Open store portals in Safari", "Open store portals"), add_t("UI task A", "UI A"), add_t("UI task B", "UI B"));
     let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap();
-    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0));
+    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::hive::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0));
     // 2nd-hop explicit follow-up stays 1-hop under f2 (not f1), depends_on a done task never hijacks follows_up_id, and a fresh non-followup prompt clears stale pending_follows_up.
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Open store portals in Safari\"\n\nVerify App Store login screen", "owner", f2_id).unwrap();
     let f3_id = add_t("Verify App Store login screen", "Verify App Store login screen");
@@ -771,7 +771,7 @@ fn approval_single_surface_clears_waiting_and_prevents_race_reprompt() {
     assert_eq!(paused["updated"][0]["waiting_on_approval"], json!(true));
     assert!(ops::open_clarify_for(&hive, ck_tid).is_null());
     let root_row = hive.db.get("select * from tasks where id=?", args!(root_tid)).unwrap();
-    assert!(!crate::db::catchup_view::task_view_with_summary(&hive, &root_row).contains("id=\"hive-decision\""));
+    assert!(!crate::hive::catchup_view::task_view_with_summary(&hive, &root_row).contains("id=\"hive-decision\""));
 
     // 2. Race condition: owner approves in floating window WHILE worker is still mid-turn (in `running`).
     let slot = Arc::new(std::sync::Mutex::new(None));
@@ -802,7 +802,7 @@ fn approval_single_surface_clears_waiting_and_prevents_race_reprompt() {
     assert_eq!(s(&cl["question"]), long_q, "open_clarify_for must return untruncated question instead of 160-char title");
     hive.db.run("update tasks set status='needs', why='Need choice', need=?, view_html='<div id=\"app\">Custom</div>' where id=?", args!(long_q, ck_tid));
     let ck_row = hive.db.get("select * from tasks where id=?", args!(ck_tid)).unwrap();
-    let rendered = crate::db::catchup_view::task_view_with_summary(&hive, &ck_row);
+    let rendered = crate::hive::catchup_view::task_view_with_summary(&hive, &ck_row);
     assert!(rendered.contains("Custom") && !rendered.contains("id=\"hive-decision\""), "custom HTML Workspace must not inject duplicate #hive-decision");
 }
 
@@ -1072,7 +1072,7 @@ fn external_waiting_on_and_idle_abandoned_task_guards() {
     let aid = hive.db.get("select agent_id from tasks where id=?", args!(t1)).unwrap()["agent_id"].as_i64().unwrap();
     let (t_dep, t_own) = (hive.add_task(0, &json!({"title":"Donations UX","mode":"external","agent":sess,"depends_on":[t1]})), hive.add_task(0, &json!({"title":"Owner review","mode":"external","agent":sess,"assignee":"owner"})));
     hive.reconcile_statuses();
-    assert_eq!((s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str(), hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"].as_i64(), crate::db::ops::session_tasks(&hive, sess, true).iter().find(|t| t["id"] == t_own).unwrap()["assignee"].as_str()), ("working", Some(t2), Some("owner")));
+    assert_eq!((s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str(), hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"].as_i64(), crate::ops::session_tasks(&hive, sess, true).iter().find(|t| t["id"] == t_own).unwrap()["assignee"].as_str()), ("working", Some(t2), Some("owner")));
     hive.end_task(t2, &json!({"done":false,"why":"Review","need":"Approve"})).unwrap(); hive.reconcile_statuses();
     assert_eq!((s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str(), hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"].as_i64()), ("working", Some(t1)));
     hive.db.run("update tasks set status='open' where id=?", args!(t2)); hive.external_idle(aid);
@@ -1127,7 +1127,7 @@ fn orphaned_external_sibling_tasks_demote_to_open_while_active_subagents_stay_wo
     // Enriched timing stays frozen on demoted open tasks (no fake growing stopwatch).
     let mut snap = vec![wr.clone(), row(t_fresh)];
     snap[0]["id"] = json!(t_worked); snap[1]["id"] = json!(t_fresh);
-    crate::db::manager_autopsy::enrich_tasks_timing(&hive, &mut snap, ts + 20 * m);
+    crate::hive::manager_autopsy::enrich_tasks_timing(&hive, &mut snap, ts + 20 * m);
     assert_eq!((snap[0]["active_ms"].as_i64(), snap[1]["active_ms"].as_i64()), (wr["active_ms"].as_i64(), Some(0)));
     std::fs::remove_dir_all(state).ok();
 }
@@ -1415,14 +1415,14 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     assert_eq!(st_of(c3), "open");
     hive.db.run("update agents set status='working' where id=?", args!(aid2));
     let (s1, s2, s3) = (mk_ck("S1", "open", 1), mk_ck("S2", "open", 1), mk_ck("S3", "open", 1));
-    assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
-    assert_eq!((crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s2})).unwrap()["demoted_to_open"].clone(), st_of(s1).as_str(), st_of(s2).as_str()), (json!([s1]), "open", "working"));
+    assert!(crate::hive::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
+    assert_eq!((crate::hive::catchup_view::start_tasks_batch(&hive, &json!({"task": s2})).unwrap()["demoted_to_open"].clone(), st_of(s1).as_str(), st_of(s2).as_str()), (json!([s1]), "open", "working"));
     let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','vm',?,'direct',?)", args!(json!({"parent_task_id": root2}).to_string(), ts));
     hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req, ts, ts));
-    assert_eq!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].clone(), json!([s2]));
+    assert_eq!(crate::hive::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].clone(), json!([s2]));
     let sub_req2 = hive.db.run("insert into requests(text,node,context,status,at) values('Sub2','vm',?,'direct',?)", args!(json!({"parent_task_id": root2}).to_string(), ts));
     hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub2','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req2, ts, ts));
-    assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s3})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
+    assert!(crate::hive::catchup_view::start_tasks_batch(&hive, &json!({"task": s3})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
     assert_eq!((st_of(s2).as_str(), st_of(s1).as_str(), st_of(s3).as_str()), ("open", "working", "working"));
     // 3. New owner prompt NEVER demotes active working checklists while still injecting the session task reminder; ALL dropped prereqs auto-clear to open with zero owner needs escalation.
     let aid3 = mk_a("idle", ts);

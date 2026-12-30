@@ -280,7 +280,7 @@ fn format_model_annotations(
 }
 
 fn format_provider_catalog(hive: &Hive, prov: &str, limit: usize) -> String {
-    let quotas = crate::api::provider_quotas(hive, false);
+    let quotas = crate::hive::quotas::provider_quotas(hive, false);
     let db_drops = super::router::recent_db_quota_drops(hive);
     let scorecard = super::router::empirical_model_scorecard_14d(hive);
     format_provider_catalog_with_state(hive, prov, limit, &quotas, &db_drops, &scorecard)
@@ -316,7 +316,7 @@ fn format_provider_catalog_with_state(
 /// Builds a concise live quota + 14-day empirical model scorecard block for Orchestrator,
 /// Consolidation Manager, and Lead Agents so all control-plane agents route around exhausted buckets.
 pub fn build_quota_and_scorecard_summary(hive: &Hive) -> String {
-    let quotas = crate::api::provider_quotas(hive, false);
+    let quotas = crate::hive::quotas::provider_quotas(hive, false);
     let db_drops = super::router::recent_db_quota_drops(hive);
     let scorecard = super::router::empirical_model_scorecard_14d(hive);
     let provs = configured_providers(hive, hive.engine_name());
@@ -633,7 +633,7 @@ fn pick_healthy_fast_model(hive: &Hive, provider: &str) -> Option<String> {
     let prov = provider.trim().to_ascii_lowercase();
     let fams = ranked_fast_families(&prov, &hive.provider_models(&prov));
     if prov.is_empty() || fams.is_empty() { return None; }
-    let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
+    let (quotas, db_drops, quarantined) = (crate::hive::quotas::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
     fams.into_iter().find(|fam| !quarantined.contains(&(prov.clone(), fam.to_ascii_lowercase())) && matches!(scoped_model_quota_status(hive, &prov, fam, &quotas, &db_drops), super::router::ModelQuotaState::Healthy { .. }))
 }
 fn ranked_available_verifier_models(hive: &Hive, prov: &str, quotas: &Value, db_drops: &std::collections::HashMap<String, (String, i64)>, quarantined: Option<&std::collections::HashSet<(String, String)>>) -> Vec<String> {
@@ -666,7 +666,7 @@ pub(crate) fn select_fast_verifier_model(hive: &Hive, eng: &super::Engine, effor
         let r = s(&super::router::provider_health(hive, prov)["reason"]);
         return Err(if r.is_empty() { format!("{prov} provider is unavailable") } else { format!("{prov} provider unavailable: {r}") });
     }
-    let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
+    let (quotas, db_drops, quarantined) = (crate::hive::quotas::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
     for fam in ranked_available_verifier_models(hive, prov, &quotas, &db_drops, Some(&quarantined)) {
         if let Ok(sel) = hive.resolve_worker_selection(eng, &fam, effort) { return Ok(sel); }
     }
@@ -828,7 +828,7 @@ pub(crate) fn step_up_subagent_tier(hive: &Hive, cur_prov: &str, cur_model: &str
     if !cur_fast && next_effort.is_empty() { return None; }
     let target_eff = if !next_effort.is_empty() { next_effort.to_string() } else { eff_low };
     if !cur_fast { return Some((cur_prov.to_string(), cur_model.to_string(), target_eff)); }
-    let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
+    let (quotas, db_drops, quarantined) = (crate::hive::quotas::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
     let cur_fam = canonicalize_display_model(strip_effort_suffix(cur_model)).to_ascii_lowercase();
     let mut seen = Vec::<String>::new();
     let mut best: Option<(u8, usize, String)> = None;

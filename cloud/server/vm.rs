@@ -467,7 +467,7 @@ pub mod setup {
     #[cfg(all(test, windows))]
     #[test]
     fn windows_cli_uses_the_batch_launcher_after_shell_shims() {
-        let state = std::env::temp_dir().join(format!("hive cli {}", crate::api::random(12)));
+        let state = std::env::temp_dir().join(format!("hive cli {}", crate::util::random(12)));
         std::fs::create_dir(&state).unwrap();
         let posix = state.join("codex");
         let powershell = state.join("codex.ps1");
@@ -829,7 +829,7 @@ pub mod setup {
             step: Mutex::new(json!({ "step": "checking" })),
             engine: (Mutex::new(None), Condvar::new()),
             pasted: Mutex::new(None),
-            token: crate::api::random(16),
+            token: crate::util::random(16),
             polled: Mutex::new(Instant::now()),
         });
         let (quit_tx, quit_rx) = mpsc::channel::<Closed>();

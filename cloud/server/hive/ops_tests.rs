@@ -47,7 +47,7 @@ fn dedups_replaces_rescopes_and_organizes_rules() {
     let d1 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','folder:/Users/you/hive',3,'',1)", &[]);
     let d2 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','project:hive',2,'{\"event\":\"before_edit\"}',2)", &[]);
     let _d3 = hive.db.run("insert into rules(text,quote,scope,at) values('Media rule','c','folder:/Users/you/media_tools',1)", &[]);
-    let cr = crate::db::consolidate_rules(&hive, &json!({"project_paths":{"media_lab":"/Users/you/media_lab"},"aliases":{"/Users/you/media_tools":"/Users/you/media_lab"}}));
+    let cr = crate::db::consolidate_rules(&hive.db, &json!({"project_paths":{"media_lab":"/Users/you/media_lab"},"aliases":{"/Users/you/media_tools":"/Users/you/media_lab"}}));
     assert!(cr["rescoped"].as_u64().unwrap_or(0) >= 2 && cr["deduped"].as_u64().unwrap_or(0) >= 1 && cr["projects_cleaned"].as_u64().unwrap_or(0) >= 1);
     let kept_rust = hive.db.get("select id,scope,hits,when_json from rules where active=1 and text='Write Hive in Rust'", &[]).unwrap();
     assert_eq!((kept_rust["id"].as_i64(), kept_rust["scope"].as_str(), kept_rust["hits"].as_i64()), (Some(d2), Some("project:hive"), Some(5)));
@@ -107,7 +107,7 @@ fn retires_builtin_addons_preserves_custom_apps_and_migrates_kokoro_to_system() 
     ).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), Some(fake_repo.clone()), Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
     // core_bundles ignores repo/addons/ completely (reads only HIVE_ADDONS_DIR if set).
-    assert!(crate::db::builtin_apps::core_bundles(Some(&fake_repo)).is_empty());
+    assert!(crate::hive::builtin_apps::core_bundles(Some(&fake_repo)).is_empty());
     assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons").exists());
 
     // Seed retired builtin apps, a custom user app reusing a retired slug (builtin=false), another custom app, and a legacy kokoro-tts addon with saved state_json.
@@ -118,7 +118,7 @@ fn retires_builtin_addons_preserves_custom_apps_and_migrates_kokoro_to_system() 
     hive.db.run("insert into apps(slug,title,description,html,state_json,meta,updated) values('custom-notes','Custom Notes','custom','<p>n</p>','{}',?,12)", args!(json!({"kind":"interface"}).to_string()));
     hive.db.run("insert into apps(slug,title,description,html,state_json,meta,updated) values('kokoro-tts','Read Aloud','tts','<p>old</p>',?,?,13)", args!(json!({"speed":1.35,"voice_id":3,"run_on":"vm"}).to_string(), json!({"kind":"addon","builtin":true}).to_string()));
 
-    crate::db::builtin_apps::seed_builtin_apps(&hive);
+    crate::hive::builtin_apps::seed_builtin_apps(&hive);
 
     let apps = list_apps(&hive);
     let slugs: Vec<&str> = apps.iter().filter_map(|a| a["slug"].as_str()).collect();

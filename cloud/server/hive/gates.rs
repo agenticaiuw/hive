@@ -319,14 +319,14 @@ impl Hive {
                 t += &format!("{hint}\n");
             }
         }
-        let brief = crate::db::brief::compile_context_brief(self, &target_path, &proj, None);
+        let brief = crate::hive::brief::compile_context_brief(self, &target_path, &proj, None);
         let mids: Vec<i64> = brief["memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
         let brief_txt = s(&brief["brief_text"]);
         if !brief_txt.is_empty() {
             if !mids.is_empty() { crate::memory::record_exposures(&self.db, &mids); }
             t += &format!("\n{brief_txt}\n");
         }
-        if !brief_txt.contains("Learned playbooks:") { let pb = crate::db::brief::format_scoped_playbooks_block(self, &nodes, &site, &app, &target_path, &proj, 4); if !pb.is_empty() { t += &format!("\n{pb}\n"); } }
+        if !brief_txt.contains("Learned playbooks:") { let pb = crate::hive::brief::format_scoped_playbooks_block(self, &nodes, &site, &app, &target_path, &proj, 4); if !pb.is_empty() { t += &format!("\n{pb}\n"); } }
         if !is_subagent { if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(&prompt_low, !target_path.is_empty()) { t += &format!("\n{pf}\n"); } }
         let (ss_count, ss_text) = active_session_state(self, &nodes, &site, &app, &folder, &proj);
         if ss_count > 0 { t += &format!("\nActive session constraints (`session_state`):\n{ss_text}"); }

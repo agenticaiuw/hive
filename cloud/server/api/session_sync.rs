@@ -5,46 +5,7 @@ use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::{collections::HashSet, sync::Arc};
 
-const LEASE_TTL_MS: i64 = 180_000;
-
-pub(crate) fn clear_lease_hard(hive: &Hive, aid: i64) {
-    if aid > 0 {
-        hive.external_active.lock().unwrap().remove(&aid);
-        hive.coordinator_leases.lock().unwrap().remove(&aid);
-        hive.coordinator_meta.lock().unwrap().remove(&aid);
-        hive.external_wake_inflight.lock().unwrap().remove(&aid);
-        hive.last_cli_wake_msgs.lock().unwrap().remove(&aid);
-        hive.sent_ids.lock().unwrap().remove(&format!("ext_sweep:{aid}"));
-    }
-}
-pub(crate) fn clear_external_active(hive: &Hive, aid: i64) {
-    if aid <= 0 { return; }
-    let ts = now(); hive.external_active.lock().unwrap().remove(&aid);
-    let mut g = hive.coordinator_leases.lock().unwrap();
-    match g.get_mut(&aid) { Some((_, true, seen)) => { *seen = (*seen).min(ts.saturating_sub(165_000)); } Some((_, false, _)) => { g.remove(&aid); hive.coordinator_meta.lock().unwrap().remove(&aid); } None => { hive.coordinator_meta.lock().unwrap().remove(&aid); } }
-}
-pub(crate) fn active_coordinator(hive: &Hive, aid: i64) -> Option<(String, bool)> {
-    if aid <= 0 { return None; }
-    let (ts, mut g) = (now(), hive.coordinator_leases.lock().unwrap());
-    match g.get(&aid) { Some((rt, p, seen)) if ts.saturating_sub(*seen) <= LEASE_TTL_MS => Some((rt.clone(), *p)), Some(_) => { g.remove(&aid); hive.coordinator_meta.lock().unwrap().remove(&aid); None } None => None }
-}
-pub(crate) fn attach_coordinator_lease(hive: &Hive, row: &mut Value, aid: i64) {
-    if let Some((coord, primary)) = active_coordinator(hive, aid) {
-        row["active_coordinator"] = json!(coord); row["coordinator_primary"] = json!(primary);
-        if let Some(k) = hive.coordinator_meta.lock().unwrap().get(&aid).map(|m| m.kind.clone()).filter(|k| !k.is_empty()) { row["coordinator_kind"] = json!(k); }
-    }
-}
-pub(crate) fn annotate_session_coordinators(hive: &Hive, rows: &mut [Value]) {
-    if hive.coordinator_leases.lock().unwrap().is_empty() { return; }
-    for r in rows { let aid = r["agent_id"].as_i64().filter(|&a| a > 0).or_else(|| ops::resolve_session_agent(hive, &s(&r["agent_name"])).map(|(a, _)| a)).unwrap_or(0); attach_coordinator_lease(hive, r, aid); }
-}
-pub(crate) fn annotate_inspect_coordinator(hive: &Hive, mut v: Value) -> Value {
-    if hive.coordinator_leases.lock().unwrap().is_empty() { return v; }
-    if let Some(aid) = v["task"]["agent_id"].as_i64().filter(|&a| a > 0) { attach_coordinator_lease(hive, &mut v["task"], aid); }
-    if let Some(aid) = v["worker"]["id"].as_i64().filter(|&a| a > 0) { attach_coordinator_lease(hive, &mut v["worker"], aid); }
-    if let Some(ws) = v["workers"].as_array_mut() { for w in ws { if let Some(aid) = w["id"].as_i64().filter(|&a| a > 0) { attach_coordinator_lease(hive, w, aid); } } }
-    v
-}
+pub(crate) use crate::hive::session_leases::{clear_lease_hard, continuity_prompt, LEASE_TTL_MS};
 pub(crate) fn annotate_task(row: &mut Value) { let ext = crate::api::is_external_session_row(row["agent_id"].as_i64().unwrap_or(0), &s(&row["agent_role"]), &s(&row["mode"])); row["can_transfer_to_hive"] = json!(ext); row["can_transfer_to_external"] = json!(!ext); }
 pub(crate) fn annotate_sessions(rows: &mut [Value]) { for r in rows { annotate_task(r); } }
 
@@ -147,13 +108,7 @@ pub(crate) fn handle_inbox(hive: &Arc<Hive>, req: &Req) -> Res {
     Res::json(&body)
 }
 
-pub(crate) fn continuity_prompt(hive: &Hive, agent_id: i64, sid: &str, folder: &str, msgs: &[String]) -> String {
-    let (f_in, f_arg) = if folder.is_empty() { (String::new(), String::new()) } else { (format!(" in folder \"{folder}\""), format!(", folder=\"{folder}\"")) };
-    let mut out = format!("[Hive Seamless Continuation] Continuing Hive session \"{sid}\"{f_in}. Always pass session=\"{sid}\"{f_arg} to every hive_hive MCP tool (add_tasks, end_tasks, ui, ask_owner, task_status) so all updates stay in this exact session.\n");
-    let recent = if agent_id > 0 { hive.db.all("select id, status, title, substr(coalesce(nullif(outcome,''),nullif(need,''),progress,''),1,160) as note from tasks where agent_id=? and status!='dropped' and coalesce(quote,'')!='Imported session' order by id desc limit 8", args!(agent_id)) } else { Vec::new() };
-    if !recent.is_empty() { out += "\nRecent Hive tasks in this session:\n"; for r in recent.iter().rev() { let n = s(&r["note"]).replace('\n', " "); out += &format!("- #{} [{}] {}{}\n", r["id"], s(&r["status"]), s(&r["title"]), if n.trim().is_empty() { String::new() } else { format!(" — {}", short(n.trim(), 140)) }); } }
-    if msgs.is_empty() { out } else { format!("{out}\nNew owner message(s) from Hive to address right now:\n{}\n", msgs.join("\n")) }
-}
+
 
 fn new_uuid_v4() -> String { let h = crate::api::random(16); if h.len() < 32 { return format!("hive-{}", now()); } format!("{}-{}-4{}-{:02x}{}-{}", &h[0..8], &h[8..12], &h[13..16], (u8::from_str_radix(&h[16..18], 16).unwrap_or(0x80) & 0x3f) | 0x80, &h[18..20], &h[20..32]) }
 fn norm_harness(raw: &str) -> Option<&'static str> { match raw.trim().to_ascii_lowercase().as_str() { "antigravity" | "agy" => Some("antigravity"), "claude" | "claude-code" | "claude_code" => Some("claude"), "codex" => Some("codex"), _ => None } }
@@ -167,8 +122,8 @@ fn resolve_target(hive: &Hive, raw_id: &str, b: &Value) -> Result<(i64, i64), St
     }
     if let Some(aid) = b["agent_id"].as_i64().filter(|&n| n > 0) { if let Some(a) = hive.db.get("select id, coalesce(task_id,0) as tid from agents where id=?", args!(aid)) { return Ok((aid, a["tid"].as_i64().unwrap_or(0))); } }
     if !raw.is_empty() {
-        let (ra, bare) = crate::db::ops::session_args(raw);
-        let sql = format!("select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status!='dropped' order by case t.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, t.id desc limit 1), coalesce(a.task_id,0)) as tid from agents a where {} order by a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL);
+        let (ra, bare) = crate::ops::session_args(raw);
+        let sql = format!("select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status!='dropped' order by case t.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, t.id desc limit 1), coalesce(a.task_id,0)) as tid from agents a where {} order by a.id desc limit 1", crate::ops::SESSION_NAME_SQL);
         if let Some(r) = hive.db.get(&sql, args!(ra, bare)) { return Ok((r["id"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0))); }
     }
     Err("Session not found.".into())

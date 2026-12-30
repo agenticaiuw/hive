@@ -93,7 +93,7 @@ fn done_timing_stamp(task: &Value) -> DoneTimingStamp {
 
 fn enrich_tasks_timing_cached(hive: &Hive, tasks: &mut [Value], ts: i64, cacheable: bool) {
     if !cacheable {
-        crate::db::manager_autopsy::enrich_tasks_timing(hive, tasks, ts);
+        crate::hive::manager_autopsy::enrich_tasks_timing(hive, tasks, ts);
         return;
     }
     let hive_ptr = hive as *const Hive as usize;
@@ -122,12 +122,12 @@ fn enrich_tasks_timing_cached(hive: &Hive, tasks: &mut [Value], ts: i64, cacheab
             }
         }
     } else {
-        crate::db::manager_autopsy::enrich_tasks_timing(hive, tasks, ts);
+        crate::hive::manager_autopsy::enrich_tasks_timing(hive, tasks, ts);
         return;
     }
     if miss_indices.is_empty() { return; }
     let mut miss_rows: Vec<Value> = miss_indices.iter().map(|&idx| tasks[idx].clone()).collect();
-    crate::db::manager_autopsy::enrich_tasks_timing(hive, &mut miss_rows, ts);
+    crate::hive::manager_autopsy::enrich_tasks_timing(hive, &mut miss_rows, ts);
     if let Ok(mut g) = DONE_TIMING_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
         if g.len() >= 4096 { g.clear(); }
         for ((idx, (tid, stamp)), enriched) in miss_indices.into_iter().zip(miss_stamps).zip(miss_rows) {
@@ -152,7 +152,7 @@ fn enrich_tasks_timing_cached(hive: &Hive, tasks: &mut [Value], ts: i64, cacheab
 }
 
 fn cached_always_on_agents(hive: &Hive, dash: bool, cacheable: bool) -> Value {
-    let build = || if dash { crate::db::manager::always_on_agents_summary(hive) } else { crate::db::manager::always_on_agents(hive) };
+    let build = || if dash { crate::hive::manager::always_on_agents_summary(hive) } else { crate::hive::manager::always_on_agents(hive) };
     if !cacheable { return build(); }
     let key = (hive as *const Hive as usize, hive.state.clone(), dash);
     let cur = now();
@@ -497,7 +497,7 @@ pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
     tasks.retain(|t| t["is_subagent"] != true || extra_ids.contains(&t["id"].as_i64().unwrap_or(0)));
     crate::hive::session_naming::disambiguate_session_titles(&mut tasks);
     let ts = now();
-    crate::db::manager_autopsy::enrich_tasks_timing(hive, &mut tasks, ts);
+    crate::hive::manager_autopsy::enrich_tasks_timing(hive, &mut tasks, ts);
     Res::json(&json!({"now": ts, "tasks": tasks, "approvals": ops::list_approvals(hive, "pending")})).header("ETag", &etag)
 }
 
@@ -593,9 +593,9 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
                 if !is_err {
                     task["has_view"] = json!(1);
                     if let Some(row) = hive.db.get("select agent_id,updated,view_html,view_state from tasks where id=?", args!(tid)) {
-                        let custom = crate::db::catchup_view::custom_task_view(hive, &row);
+                        let custom = crate::hive::catchup_view::custom_task_view(hive, &row);
                         task["has_custom_view"] = json!(!custom.trim().is_empty());
-                        task["workspace_decision"] = json!(crate::db::catchup_view::needs_decision(&custom, &s(&row["view_state"]), &task["clarify"]));
+                        task["workspace_decision"] = json!(crate::hive::catchup_view::needs_decision(&custom, &s(&row["view_state"]), &task["clarify"]));
                     }
                 }
             }
@@ -796,10 +796,10 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": projects_list, "locks": hive.locks(), "now": ts, "owner_tz": owner_tz,
         "always_on_agents": always_on, "waiting_counts": Value::Object(waiting_counts_map), "home_waiting_count": home_waiting_count,
         "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
-        "anti_slop_ui_verification": crate::db::settings_catalog::anti_slop_ui_verification_enabled(hive),
+        "anti_slop_ui_verification": crate::hive::settings_catalog::anti_slop_ui_verification_enabled(hive),
         "tasks": tasks, "approvals": pending_approvals, "auto_allows": objs("approval_allow", "open", 40, false), "approval_policies": ops::approval_policies(hive), "autonomy_mode": ops::autonomy_mode(hive),
         "rules": rules_payload(hive, all_active_rules(hive), "", "", refs).into_iter().map(|r| compact_state_rule(r, dash, refs)).collect::<Vec<_>>(),
-        "rules_review_counts": {"proposed": crate::db::rule_proposals::count_proposed_rules(hive), "triage": crate::db::rule_triage::count_triage_clusters(hive)},
+        "rules_review_counts": {"proposed": crate::hive::rule_proposals::count_proposed_rules(hive), "triage": crate::hive::rule_triage::count_triage_clusters(hive)},
         "objects": objs("", "", 60, full_objs), "nudges": objs("nudge", "open", 6, false), "object_kinds": ops::object_kinds_summary(hive), "apps": ops::list_apps(hive),
         "agents": agents, "nodes": nodes, "requests": if dash { vec![] } else { hive.db.all("select * from requests order by id desc limit 30", &[]) },
     })).unwrap_or_default();
@@ -809,13 +809,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     state_res(&etag, &raw, gz.as_deref())
 }
 
-fn codex_homes(hive: &Hive) -> Vec<std::path::PathBuf> {
-    let mut dirs = vec![hive.state.join("codex")];
-    for (k, v) in crate::setup::engine_env(&hive.state, "codex") { if k == "CODEX_HOME" && !v.is_empty() { dirs.insert(0, std::path::PathBuf::from(v)); } }
-    if let Ok(home) = std::env::var("HOME") { dirs.push(std::path::PathBuf::from(home).join(".codex")); }
-    let mut seen = std::collections::HashSet::new();
-    dirs.into_iter().filter(|d| d.is_dir() && seen.insert(d.clone())).collect()
-}
+use crate::hive::quotas::codex_homes;
 fn is_generic_sub_summary(v: &str) -> bool { matches!(v.trim().to_ascii_lowercase().as_str(), "" | "completed" | "inprogress" | "in_progress" | "running" | "working" | "done" | "pending" | "closed") }
 
 pub(super) fn subagent_tail_activity(path: &std::path::Path) -> String {
@@ -965,58 +959,7 @@ pub(crate) fn live_transcript_subagent_ids(hive: &Hive, aid: i64) -> Vec<String>
     subs.into_iter().filter_map(|(sub, _)| (s(&sub["status"]) == "working").then(|| s(&sub["id"])).filter(|id| !id.is_empty() && id != &thread)).collect()
 }
 
-pub(crate) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(i64, Value)>> = OnceLock::new();
-    let (cache, ts) = (CACHE.get_or_init(|| Mutex::new((0, Value::Null))), now());
-    if !hive.is_stub() && !refresh { if let Ok(g) = cache.lock() { if g.0 > 0 && ts - g.0 < 60_000 && g.1.is_object() { return g.1.clone(); } } }
-    let mut providers = serde_json::Map::new();
-    if let Some(snap) = hive.db.get("select data_json from objects where kind='quota_snapshot' and status!='deleted' order by updated desc, id desc limit 1", &[]).and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()) {
-        if let Some(pm) = snap["providers"].as_object() {
-            for (k, v) in pm { providers.insert(k.clone(), v.clone()); }
-        }
-    }
-    if !hive.is_stub() {
-        let agy_bin = std::env::var("HIVE_AGY_BIN").ok().filter(|v| !v.is_empty()).or_else(|| crate::setup::find_bin(&hive.state, "agy").map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| "agy".into());
-        let agy_ready = std::process::Command::new(&agy_bin).args(["login", "--status"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-        let mut cmd = std::process::Command::new(&agy_bin); cmd.args(["usage", "--json"]);
-        if agy_ready { if let Ok((true, out, _)) = hive_protocol::run_timed_cmd(cmd, 8) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
-                let mut buckets = Vec::new();
-                for g in parsed["command"]["data"]["groups"].as_array().into_iter().flatten() {
-                    let gname = s(&g["name"]);
-                    for b in g["buckets"].as_array().into_iter().flatten().filter(|b| b["disabled"] != true) { buckets.push(json!({"group": gname, "id": s(&b["id"]), "label": format!("{gname} {}", s(&b["name"]).replace(" Limit Remaining", "")), "window": s(&b["window"]), "remaining_pct": (b["remaining_fraction"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) * 100.0).round() as i64, "reset_time": s(&b["reset_time"]), "description": s(&b["description"])})); }
-                }
-                providers.insert("antigravity".into(), json!({"available": true, "source": "agy usage --json", "buckets": buckets}));
-            }
-        } }
-        let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-        for home in codex_homes(hive) { for y in std::fs::read_dir(home.join("sessions")).into_iter().flatten().flatten() { for m in std::fs::read_dir(y.path()).into_iter().flatten().flatten() { for d in std::fs::read_dir(m.path()).into_iter().flatten().flatten() { for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() { let p = f.path(); if p.extension().and_then(|e| e.to_str()) == Some("jsonl") { if let Ok(mt) = p.metadata().and_then(|md| md.modified()) { if newest.as_ref().is_none_or(|(prev, _)| mt > *prev) { newest = Some((mt, p)); } } } } } } } }
-        if let Some((_, p)) = newest {
-            use std::io::{Read, Seek, SeekFrom};
-            if let Ok(mut f) = std::fs::File::open(&p) {
-                let _ = f.seek(SeekFrom::Start(f.metadata().map(|m| m.len()).unwrap_or(0).saturating_sub(262_144)));
-                let mut buf = Vec::new();
-                if f.read_to_end(&mut buf).is_ok() {
-                    for line in String::from_utf8_lossy(&buf).lines().rev().filter(|l| l.contains("rate_limits")) {
-                        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                        let rl = if v["payload"]["rate_limits"].is_object() { &v["payload"]["rate_limits"] } else if v["rate_limits"].is_object() { &v["rate_limits"] } else { continue };
-                        let buckets: Vec<Value> = [("primary", "Primary"), ("secondary", "Secondary")].into_iter().filter_map(|(k, label)| {
-                            let obj = rl[k].as_object()?;
-                            let (rem, mins) = ((100.0 - obj.get("used_percent").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0)).round() as i64, obj.get("window_minutes").and_then(Value::as_i64).unwrap_or(0));
-                            let win = if mins >= 10080 { format!("{}d", mins / 1440) } else if mins >= 60 { format!("{}h", mins / 60) } else { format!("{mins}m") };
-                            Some(json!({"group": "Codex", "id": format!("codex-{k}"), "label": format!("Codex {label} ({win})"), "window": win, "remaining_pct": rem, "resets_at": obj.get("resets_at").and_then(Value::as_i64).unwrap_or(0)}))
-                        }).collect();
-                        if !buckets.is_empty() { providers.insert("codex".into(), json!({"available": true, "source": "codex rollout rate_limits", "plan": s(&rl["plan_type"]), "credits": rl["credits"], "sampled_at": s(&v["timestamp"]), "buckets": buckets})); break; }
-                    }
-                }
-            }
-        }
-    }
-    let out = json!({"updated_at": ts, "providers": providers});
-    if !hive.is_stub() { if let Ok(mut g) = cache.lock() { *g = (ts, out.clone()); } }
-    out
-}
+
 
 fn task_session_kind_thread(t: &Value) -> (String, String) {
     let (kind, thread, aname) = (s(&t["agent_kind"]), s(&t["agent_thread"]), s(&t["agent_name"]));
@@ -1376,11 +1319,11 @@ pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
     }
     // Never bump `updated` (or overwrite progress) on already-settled (`done`/`needs`/`dropped`) tasks from background heartbeats or log-only posts; only explicit `resume: true` transitions `needs` -> `working`.
     if !is_settled && (b["log_only"] != true || reopen_sub || new_prog.is_some()) {
-        let refresh_start = prev_started <= 0 || (reopen_sub && crate::db::catchup_view::should_refresh_started_at(hive, tid, &cur_st, prev_started, prev_active_ms, ts));
+        let refresh_start = prev_started <= 0 || (reopen_sub && crate::hive::catchup_view::should_refresh_started_at(hive, tid, &cur_st, prev_started, prev_active_ms, ts));
         if let Some(p) = new_prog { hive.db.run("update tasks set status=case when ?1=1 then 'working' else status end, progress=?2, started_at=case when ?3=1 then ?4 else started_at end, active_ms=case when ?1=1 and ?3=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 and ?3=1 then 0 else human_wait_ms end, phase_changed_at=case when ?1=1 then ?4 else phase_changed_at end, updated=?4 where id=?5", args!(i64::from(reopen_sub), p, i64::from(refresh_start), ts, tid)); }
         else { hive.db.run("update tasks set status=case when ?1=1 then 'working' else status end, started_at=case when ?2=1 then ?3 else started_at end, active_ms=case when ?1=1 and ?2=1 then 0 else active_ms end, human_wait_ms=case when ?1=1 and ?2=1 then 0 else human_wait_ms end, phase_changed_at=case when ?1=1 then ?3 else phase_changed_at end, updated=?3 where id=?4", args!(i64::from(reopen_sub), i64::from(refresh_start), ts, tid)); }
     }
-    let live_saved = match crate::db::outcome_diff::apply_live_working_outcome(hive, tid, aid, &cur_st, prev_started, b, ts) { Ok(v) => v, Err(e) => return Res::err(400, &e) };
+    let live_saved = match crate::hive::outcome_live::apply_live_working_outcome(hive, tid, aid, &cur_st, prev_started, b, ts) { Ok(v) => v, Err(e) => return Res::err(400, &e) };
     if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, updated=? where id=? and status='needs'", args!(now(), tid)); }
     if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
     if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
@@ -1391,7 +1334,7 @@ pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {
     if hive.db.get("select coalesce(assignee,'agent') as a from tasks where id=?", args!(tid)).is_some_and(|r| s(&r["a"]) != "owner") {
         if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
     }
-    match crate::db::catchup_view::start_tasks_batch(hive, &json!({"task": tid, "estimated_mins": b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080)})) {
+    match crate::hive::catchup_view::start_tasks_batch(hive, &json!({"task": tid, "estimated_mins": b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080)})) {
         Ok(mut v) => {
             hive.attach_bug_classes_to_start_tasks(0, tid, &mut v);
             let item = &v["started"][0];

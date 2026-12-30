@@ -10,11 +10,7 @@ use std::time::Duration;
 
 fn s(v: &Value) -> String { v.as_str().unwrap_or("").to_string() }
 
-#[derive(Clone, Debug, Default)]
-pub struct EdgeConfig {
-    pub enabled: bool, pub worker_url: String, pub edge_token: String, pub cf_account_id: String,
-    pub cf_api_token: String, pub tunnel_id: String, pub connected_at: i64, pub last_publish_at: i64,
-}
+pub use crate::db::config::{load_edge_config as load_config, EdgeConfig};
 
 struct TunnelMgr { gen: u64, device_id: String, handler: Arc<dyn Fn(EdgeHttpReq) -> EdgeHttpRes + Send + Sync>, active: Option<(String, String, EdgeHostHandle)> }
 static TUNNEL_MGR: OnceLock<Mutex<HashMap<usize, TunnelMgr>>> = OnceLock::new();
@@ -50,7 +46,7 @@ fn maybe_gzip_edge_res(status: u16, headers: &mut HashMap<String, String>, body:
 pub fn start_tunnel(hive: Arc<Hive>, handler: Arc<dyn Fn(Req) -> Res + Send + Sync>) {
     let id_path = hive.state.join("edge-host-id");
     let device_id = std::fs::read_to_string(&id_path).ok().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| {
-        let id = format!("host-{}", crate::api::random(8));
+        let id = format!("host-{}", crate::util::random(8));
         let _ = hive_protocol::write_private_atomic(&id_path, id.as_bytes());
         id
     });
@@ -92,47 +88,8 @@ fn clean_slug(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() { Err("Provide a valid app slug (lowercase letters, digits, hyphens).".into()) } else { Ok(trimmed) }
 }
 
-fn validate_worker_url(raw: &str) -> Result<String, String> {
-    let u = raw.trim().trim_end_matches('/');
-    if u.is_empty() { return Ok(String::new()); }
-    if u.chars().any(|c| c.is_whitespace() || c.is_control()) { return Err("Cloudflare Edge Worker URL contains invalid whitespace or control characters.".into()); }
-    if !(u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")) {
-        return Err("Worker URL must start with https:// (or http://127.0.0.1 for local dev).".into());
-    }
-    Ok(u.to_string())
-}
-
-pub fn load_config(db: &Db) -> EdgeConfig {
-    let row = db.get("select data_json from objects where kind='edge_config' order by id desc limit 1", &[]);
-    let Some(d) = row.and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()) else { return EdgeConfig::default(); };
-    EdgeConfig {
-        enabled: d["enabled"].as_bool().unwrap_or(false),
-        worker_url: s(&d["worker_url"]).trim().trim_end_matches('/').to_string(),
-        edge_token: s(&d["edge_token"]).trim().to_string(),
-        cf_account_id: s(&d["cf_account_id"]).trim().to_string(),
-        cf_api_token: s(&d["cf_api_token"]).trim().to_string(),
-        tunnel_id: s(&d["tunnel_id"]).trim().to_string(),
-        connected_at: d["connected_at"].as_i64().unwrap_or(0),
-        last_publish_at: d["last_publish_at"].as_i64().unwrap_or(0),
-    }
-}
-
 pub fn save_config(db: &Db, patch: &Value) -> Result<EdgeConfig, String> {
-    let mut cfg = load_config(db);
-    if let Some(v) = patch["enabled"].as_bool() { cfg.enabled = v; }
-    if let Some(v) = patch["worker_url"].as_str() { cfg.worker_url = validate_worker_url(v)?; }
-    if let Some(v) = patch["edge_token"].as_str() { cfg.edge_token = v.trim().to_string(); }
-    if let Some(v) = patch["cf_account_id"].as_str() { cfg.cf_account_id = v.trim().to_string(); }
-    if let Some(v) = patch["cf_api_token"].as_str() { cfg.cf_api_token = v.trim().to_string(); }
-    if let Some(v) = patch["tunnel_id"].as_str() { cfg.tunnel_id = v.trim().to_string(); }
-    let ts = now();
-    if cfg.connected_at == 0 && (!cfg.worker_url.is_empty() || !cfg.cf_api_token.is_empty()) { cfg.connected_at = ts; }
-    let stored = json!({"enabled": cfg.enabled, "worker_url": cfg.worker_url, "edge_token": cfg.edge_token, "cf_account_id": cfg.cf_account_id, "cf_api_token": cfg.cf_api_token, "tunnel_id": cfg.tunnel_id, "connected_at": cfg.connected_at, "last_publish_at": cfg.last_publish_at});
-    if let Some(row) = db.get("select id from objects where kind='edge_config' order by id desc limit 1", &[]) {
-        db.run("update objects set data_json=?, updated=? where id=?", args!(stored.to_string(), ts, row["id"].as_i64().unwrap_or(0)));
-    } else {
-        db.run("insert into objects(kind, scope, status, title, data_json, created, updated) values('edge_config', 'owner', 'open', 'Cloudflare Edge Config', ?, ?, ?)", args!(stored.to_string(), ts, ts));
-    }
+    let cfg = crate::db::config::save_edge_config_db(db, patch)?;
     apply_tunnel_config(db, &cfg);
     Ok(cfg)
 }
@@ -235,7 +192,7 @@ fn build_portable_bundle(slug: &str, title: &str, description: &str, html: &str,
         "title": title,
         "description": description,
         "version": version,
-        "sha256": crate::api::hash(&standalone),
+        "sha256": crate::util::hash(&standalone),
         "exported_at": now(),
         "zero_lock_in": true,
         "files": {
@@ -292,7 +249,7 @@ fn publish_to_edge(hive: &Hive, b: &Value) -> Result<Value, (u16, String)> {
     let app_url = format!("{}/app/{slug}", cfg.worker_url);
     let ws_url = format!("{ws_base}/app/{slug}/ws");
     let export_url = format!("{}/api/export/{slug}", cfg.worker_url);
-    let sha = crate::api::hash(&html);
+    let sha = crate::util::hash(&html);
     let ts = now();
     let rec = json!({
         "slug": slug, "title": title, "url": app_url, "ws_url": ws_url, "export_url": export_url,
@@ -441,9 +398,9 @@ mod tests {
         assert_eq!((exp_v["format"].as_str(), exp_v["zero_lock_in"].as_bool()), (Some("hive-portable-app-v1"), Some(true)));
         for f in ["index.html", "state.json", "server.mjs", "package.json", "Dockerfile", "README.md"] { assert!(exp_v["files"][f].as_str().is_some_and(|x| !x.is_empty()), "missing {f}"); }
         assert!(exp_v["files"]["state.json"].as_str().unwrap().contains("\"question\": 1"));
-        let cat = crate::db::settings_catalog::catalog(&hive);
+        let cat = crate::hive::settings_catalog::catalog(&hive);
         assert_eq!(cat["settings"].as_array().unwrap().iter().find(|x| x["key"] == "cloudflare_edge_enabled").unwrap()["current"], json!(true));
-        assert_eq!(crate::db::settings_catalog::apply_setting(&hive, &json!({"key": "cloudflare_edge_enabled", "value": false})).unwrap()["value"], json!(false));
+        assert_eq!(crate::hive::settings_catalog::apply_setting(&hive, &json!({"key": "cloudflare_edge_enabled", "value": false})).unwrap()["value"], json!(false));
         let files_dir = dir.join("files");
         std::fs::create_dir_all(&files_dir).unwrap(); std::fs::write(files_dir.join("verify-proof.png"), b"PNGDATA").unwrap();
         let direct_res = crate::api::handle(&hive, req("GET", "/api/files/verify-proof.png", &tok, Value::Null));

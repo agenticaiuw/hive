@@ -2,14 +2,17 @@
 pub mod api;
 pub mod cred;
 pub mod db;
+pub mod domain;
 pub mod edge;
 pub mod hive;
 pub mod mdm;
+pub mod util;
 pub mod vitals;
 mod vm;
-pub use api::random;
+pub use util::random;
 pub use hive::tools_schema as tools;
-pub use db::{memory, ops};
+pub use db::memory;
+pub use hive::ops;
 pub use hive::planner;
 pub use vm::{migrate, setup};
 
@@ -351,7 +354,7 @@ pub mod pairing {
                 .filter(|v| v["expires"].as_i64().unwrap_or(0) > now + 60_000 && v["code"].as_str().is_some_and(|c| c.len() >= 12))
         };
         let entry = existing.unwrap_or_else(|| {
-            let v = json!({ "code": crate::api::random(10), "at": now, "expires": now + TICKET_TTL_MS });
+            let v = json!({ "code": crate::util::random(10), "at": now, "expires": now + TICKET_TTL_MS });
             let _ = hive_protocol::write_private_atomic(&path, v.to_string().as_bytes());
             v
         });

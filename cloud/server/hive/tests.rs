@@ -1169,9 +1169,9 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     }
     // Answering a one-shot clarify decision view auto-clears the ephemeral clarify HTML so dead decision cards never linger.
     let cl_tid = hive.add_task(p_req, &json!({"title":"Pick rollout","quote":"rollout","status":"needs","need":"Pick one"}));
-    let _ = crate::db::ops::set_task_view_checked(&hive, cl_tid, r#"<svg><rect width="12" height="12"/></svg><button onclick="hive.action({kind:'clarify',choice:'A'})">A</button>"#, &Value::Null, true);
+    let _ = crate::ops::set_task_view_checked(&hive, cl_tid, r#"<svg><rect width="12" height="12"/></svg><button onclick="hive.action({kind:'clarify',choice:'A'})">A</button>"#, &Value::Null, true);
     assert!(!s(&hive.db.get("select view_html from tasks where id=?", args!(cl_tid)).unwrap()["view_html"]).is_empty());
-    let _ = crate::db::approvals::answer_clarification(&hive, cl_tid, &json!({"choice":"A"})).unwrap();
+    let _ = crate::hive::approvals::answer_clarification(&hive, cl_tid, &json!({"choice":"A"})).unwrap();
     assert!(s(&hive.db.get("select coalesce(view_html,'') as v from tasks where id=?", args!(cl_tid)).unwrap()["v"]).is_empty(), "clarify-only view_html must auto-clear once answered");
     // API 400 / INVALID_ARGUMENT clears corrupted provider thread and auto-recovers cleanly (up to 2 attempts, then stops).
     let a400_tid = hive.add_task(p_req, &json!({"title":"Subagent 400 recovery","quote":"work","nodes":["vm"]}));

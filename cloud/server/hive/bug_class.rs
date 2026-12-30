@@ -462,7 +462,7 @@ impl Hive {
             let saved = self.upsert_bug_class(&item["bug_class"], &proj, &folder, tid, "end_tasks.bug_class", true)?;
             let mut bc = json!({"id":saved["id"],"scope":saved["scope"],"deduplicated":saved["deduplicated"]});
             if saved["sweep"].is_object() { bc["scanned_projects"] = saved["sweep"]["scanned_projects"].clone(); bc["affected_projects"] = saved["sweep"]["affected_projects"].clone(); }
-            if let Some(pr) = crate::db::rule_proposals::maybe_stage_from_bug_class(self, &item["bug_class"], &s(&saved["scope"]), tid) {
+            if let Some(pr) = crate::hive::rule_proposals::maybe_stage_from_bug_class(self, &item["bug_class"], &s(&saved["scope"]), tid) {
                 entry["proposed_rule"] = json!({"id": pr["id"], "status": "proposed", "dry_run_summary": pr["dry_run"]["summary"]});
             }
             entry["bug_class"] = bc;

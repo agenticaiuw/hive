@@ -1056,7 +1056,7 @@ fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Value, enrich_g
         let (tl, lbl) = (s(&obj["tool"]), { let l = s(&obj["label"]); if !l.is_empty() { l } else { s(&obj["command"]) } });
         if is_bookkeeping_step(&tl, &lbl, &txt) { return; }
         if enrich_git {
-            crate::db::catchup_view::enrich_step_edit_fields(sc.project_dir.as_deref(), &mut obj, &mut tr.git_cache);
+            crate::hive::catchup_view::enrich_step_edit_fields(sc.project_dir.as_deref(), &mut obj, &mut tr.git_cache);
             normalize_trace_step_paths(&mut obj, sc.project_dir.as_deref());
         }
         let (cur_lbl, cur_bucket) = (step_match_label(&obj), step_kind_bucket(&obj));

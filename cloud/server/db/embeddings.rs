@@ -826,37 +826,6 @@ pub fn backfill_selective_corpus(
     })
 }
 
-/// Spawns a throttled, non-blocking background backfill worker that defers past server startup
-/// so `/health` stays <500ms and yields between small batches so HTTP & SQLite WAL never stall.
-pub fn spawn_background_backfill(hive: &Arc<crate::hive::Hive>) {
-    let me = hive.clone();
-    std::thread::spawn(move || {
-        if me.is_stub() {
-            return;
-        }
-        std::thread::sleep(Duration::from_secs(5));
-        loop {
-            let mut repos: Vec<(String, PathBuf)> = crate::db::project_paths(&me.db)
-                .into_iter()
-                .map(|(sl, p)| (sl, PathBuf::from(p)))
-                .filter(|(_, p)| p.is_dir())
-                .collect();
-            if let Some(r) = me.repo.clone().filter(|p| p.is_dir()) {
-                if !repos.iter().any(|(sl, _)| sl.eq_ignore_ascii_case("hive")) {
-                    repos.push(("hive".into(), r));
-                }
-            }
-            let res = backfill_selective_corpus(&me.db, &repos, 48, 30, 800);
-            let remaining = res["remaining"].as_u64().unwrap_or(0);
-            if remaining > 0 {
-                std::thread::sleep(Duration::from_secs(2));
-            } else {
-                std::thread::sleep(Duration::from_secs(600));
-            }
-        }
-    });
-}
-
 /// Returns selective embedding index observability stats without blocking `/health`.
 pub fn embedding_stats(db: &Db) -> Value {
     let (backend, model_id, dims) = active_embedder_info(db);

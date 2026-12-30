@@ -54,7 +54,7 @@ pub(super) fn handle_project_done(hive: &Hive, raw_slug: &str, req: &Req) -> Res
     let mut rows = hive.db.all(&format!("select {cols} from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where {base_where}{cursor} order by coalesce(t.updated,0) desc, t.id desc limit {}", limit + 1), &[]);
     let has_more = rows.len() > limit;
     if has_more { rows.truncate(limit); }
-    crate::db::manager_autopsy::enrich_tasks_timing(hive, &mut rows, now());
+    crate::hive::manager_autopsy::enrich_tasks_timing(hive, &mut rows, now());
     for task in &mut rows {
         if let Some(title) = task["title"].as_str().filter(|t| t.chars().count() > 240) { task["title"] = json!(short(title, 240)); }
         let (is_ck, out_len, raw_out, rev_count) = (s(&task["mode"]) == "checklist", task["outcome_len"].as_i64().unwrap_or(0), s(&task["outcome"]), task["outcome_rev_count"].as_i64().unwrap_or(0));

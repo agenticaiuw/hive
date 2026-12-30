@@ -397,7 +397,7 @@ pub(super) fn handle_browser_proxy(hive: &Hive, req: &Req) -> Res {
     if let Some(id_s) = raw_url.strip_prefix("/api/tasks/").and_then(|r| r.split('?').next()).and_then(|r| r.strip_suffix("/view")) {
         if let Ok(tid) = id_s.parse::<i64>() {
             let Some(row) = hive.db.get("select agent_id,updated,view_html,view_state from tasks where id=?", args!(tid)) else { return Res::err(404, "Task view not found."); };
-            let html = crate::db::catchup_view::custom_task_view(hive, &row);
+            let html = crate::hive::catchup_view::custom_task_view(hive, &row);
             if html.trim().is_empty() { return Res::err(404, "Task has no interactive view."); }
             return Res::new(200, "text/html; charset=utf-8", inject_proxy_html(&html, raw_url)).header("Cache-Control", "no-store");
         }
@@ -583,7 +583,7 @@ pub(super) fn working_tree_diff_for_file(base_dir: Option<&Path>, raw_path: &str
         truncate_diff_utf8(combined)
     };
     if diff.trim().is_empty() { return None; }
-    let (added, removed) = crate::db::catchup_view::count_unified_diff_lines(&diff);
+    let (added, removed) = crate::hive::catchup_view::count_unified_diff_lines(&diff);
     Some((diff, added, removed))
 }
 

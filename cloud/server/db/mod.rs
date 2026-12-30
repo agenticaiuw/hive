@@ -2,9 +2,11 @@
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text, project text default '');
@@ -114,7 +116,10 @@ pub struct Db {
     readers: Vec<Mutex<Connection>>,
     rr: AtomicU64,
     tokens_rev: AtomicU64,
+    state_ver: AtomicU64,
+    changed: (Mutex<u64>, Condvar),
     slow_sql: Mutex<VecDeque<(i64, u64, String)>>,
+    pub(crate) hive_rules_cache: Mutex<HashMap<PathBuf, (u128, Vec<Value>)>>,
     pub(crate) embeddings: embeddings::EmbeddingState,
 }
 
@@ -308,7 +313,10 @@ impl Db {
             readers,
             rr: AtomicU64::new(0),
             tokens_rev: AtomicU64::new(0),
+            state_ver: AtomicU64::new(0),
+            changed: (Mutex::new(0), Condvar::new()),
             slow_sql: Mutex::new(VecDeque::with_capacity(64)),
+            hive_rules_cache: Mutex::new(HashMap::new()),
             embeddings: embeddings::EmbeddingState::new(path),
         };
         crate::memory::sync_fts(&db);
@@ -320,6 +328,53 @@ impl Db {
         let _ = crate::memory::backfill_origins(&db);
         let _ = Self::backfill_historical_prompt_provenance(&db);
         db
+    }
+
+    pub fn state_ver(&self) -> u64 {
+        self.state_ver.load(Ordering::Acquire)
+    }
+
+    pub fn change_seq(&self) -> u64 {
+        *self.changed.0.lock().unwrap()
+    }
+
+    pub fn bump(&self) {
+        self.state_ver.fetch_add(1, Ordering::Release);
+        *self.changed.0.lock().unwrap() += 1;
+        self.changed.1.notify_all();
+    }
+
+    pub fn bump_quiet(&self) {
+        *self.changed.0.lock().unwrap() += 1;
+        self.changed.1.notify_all();
+    }
+
+    pub fn wait_until<T>(&self, ms: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let seen = *self.changed.0.lock().unwrap();
+            if let Some(v) = f() {
+                return Some(v);
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let g = self.changed.0.lock().unwrap();
+            if *g != seen {
+                continue;
+            }
+            let _ = self.changed.1.wait_timeout(g, left.min(Duration::from_secs(5))).unwrap();
+        }
+    }
+
+    pub fn log_row(&self, agent: i64, task: i64, request: i64, who: &str, text: &str) {
+        let body = hive_protocol::short(text, 20000);
+        self.run(
+            "insert into log(at, agent_id, task_id, request_id, who, text) values(?,?,?,?,?,?)",
+            args!(now(), agent, task, request, who, body),
+        );
+        self.bump();
     }
 
     /// Idempotently normalize legacy 10-digit Unix-second timestamps to milliseconds and
@@ -765,53 +820,53 @@ pub fn project_paths(db: &Db) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
+pub fn consolidate_rules(db: &Db, b: &Value) -> Value {
     use hive_protocol::{rules::canonical_scope_with_projects, str_val as s};
     let mut projects_cleaned = 0usize;
     if let Some(map) = b["project_paths"].as_object() {
         for (slug, path_v) in map {
             let p = canonical_folder(&s(path_v));
             if !slug.trim().is_empty() && !p.is_empty() {
-                hive.db.run(
+                db.run(
                     "insert into projects(slug,title,summary,default_nodes,status,path,updated) values(?,?,'','[]','active',?,?) on conflict(slug) do update set path=excluded.path, updated=excluded.updated",
                     args!(slug.trim(), slug.trim(), p, now()),
                 );
             }
         }
     }
-    for row in hive.db.all("select slug, coalesce(path,'') as path from projects", &[]) {
+    for row in db.all("select slug, coalesce(path,'') as path from projects", &[]) {
         let (sl, p) = (s(&row["slug"]), s(&row["path"]));
         let is_junk = sl.starts_with('/') || sl.contains("scratch") || sl.contains("/tmp/") || sl.contains("/.");
         if is_junk {
-            hive.db.run("delete from projects where slug=?", args!(sl));
+            db.run("delete from projects where slug=?", args!(sl));
             projects_cleaned += 1;
         } else if p.trim().is_empty() {
             let key: String = sl.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
-            let has_named = project_paths(&hive.db).iter().any(|(os, _)| os != &sl && os.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>() == key);
+            let has_named = project_paths(db).iter().any(|(os, _)| os != &sl && os.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>() == key);
             if has_named {
-                hive.db.run("delete from projects where slug=?", args!(sl));
+                db.run("delete from projects where slug=?", args!(sl));
                 projects_cleaned += 1;
             }
         }
     }
-    let projs = project_paths(&hive.db);
+    let projs = project_paths(db);
     let aliases: Vec<(String, String)> = b["aliases"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), s(v))).collect();
     let mut rescoped = 0usize;
-    for r in hive.db.all("select id, scope from rules where active=1 order by id", &[]) {
+    for r in db.all("select id, scope from rules where active=1 order by id", &[]) {
         let (id, old) = (r["id"].as_i64().unwrap_or(0), s(&r["scope"]));
         if let Ok(new_sc) = canonical_scope_with_projects(&old, &projs, &aliases) {
             if new_sc != old {
-                hive.db.run("update rules set scope=? where id=?", args!(new_sc, id));
+                db.run("update rules set scope=? where id=?", args!(new_sc, id));
                 rescoped += 1;
             }
         }
     }
     let mut deduped = 0usize;
     let mut kept: Vec<Value> = Vec::new();
-    for r in hive.db.all("select id, text, scope, coalesce(code,'') as code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits from rules where active=1 order by id", &[]) {
+    for r in db.all("select id, text, scope, coalesce(code,'') as code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits from rules where active=1 order by id", &[]) {
         if !s(&r["code"]).trim().is_empty() { continue; }
         let (sc, txt) = (s(&r["scope"]), s(&r["text"]));
-        if let Some(ex) = kept.iter_mut().find(|k| s(&k["scope"]).eq_ignore_ascii_case(&sc) && ops::is_duplicate_rule(&s(&k["text"]), &txt)) {
+        if let Some(ex) = kept.iter_mut().find(|k| s(&k["scope"]).eq_ignore_ascii_case(&sc) && rules_ops::is_duplicate_rule(&s(&k["text"]), &txt)) {
             let score = |x: &Value| -> (i64, i64, usize) {
                 ((!s(&x["check_cmd"]).trim().is_empty() as i64) * 4 + (!s(&x["when_json"]).trim().is_empty() as i64) * 2, x["hits"].as_i64().unwrap_or(0), s(&x["text"]).len())
             };
@@ -821,8 +876,8 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
             let hits = win["hits"].as_i64().unwrap_or(0) + lose["hits"].as_i64().unwrap_or(0);
             let chk = if s(&win["check_cmd"]).trim().is_empty() { s(&lose["check_cmd"]) } else { s(&win["check_cmd"]) };
             let wj = if s(&win["when_json"]).trim().is_empty() { s(&lose["when_json"]) } else { s(&win["when_json"]) };
-            hive.db.run("update rules set hits=?, check_cmd=?, when_json=? where id=?", args!(hits, chk, wj, wid));
-            hive.db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(now(), wid, lid));
+            db.run("update rules set hits=?, check_cmd=?, when_json=? where id=?", args!(hits, chk, wj, wid));
+            db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(now(), wid, lid));
             if win_is_new { *ex = r; }
             ex["hits"] = json!(hits);
             ex["check_cmd"] = json!(chk);
@@ -832,29 +887,17 @@ pub fn consolidate_rules(hive: &crate::hive::Hive, b: &Value) -> Value {
             kept.push(r);
         }
     }
-    if rescoped + deduped + projects_cleaned > 0 { if deduped > 0 { manager::prune_stale_decisions(hive); } hive.bump(); }
+    if rescoped + deduped + projects_cleaned > 0 { if deduped > 0 { objects::prune_stale_decisions_db(db); } db.bump(); }
     json!({"ok": true, "rescoped": rescoped, "deduped": deduped, "projects_cleaned": projects_cleaned})
 }
 
-pub mod approvals;
-pub mod brief;
-pub mod builtin_apps;
-pub mod catchup_view;
+pub mod config;
 pub mod embeddings;
-pub mod kb_view;
-pub mod manager;
-pub mod manager_autopsy;
 pub mod memory;
+pub mod objects;
 pub mod ops;
 pub(crate) mod outcome_diff;
-pub mod project_rename;
-pub mod rule_proposals;
-pub mod rule_triage;
 pub mod rules_ops;
-pub mod settings_catalog;
-pub mod setup;
-pub mod voice_tts;
-pub mod timing_analytics;
 pub mod view_guard;
 
 #[cfg(test)]

@@ -74,7 +74,7 @@ impl Hive {
 
     pub(crate) fn verifier_candidate_providers(&self, cur: &str) -> Vec<&'static str> {
         let (all, mut out) = (["claude", "codex", "antigravity"], Vec::with_capacity(3));
-        let quotas = crate::api::provider_quotas(self, false);
+        let quotas = crate::hive::quotas::provider_quotas(self, false);
         let db_drops = super::router::recent_db_quota_drops(self);
         let healthy = |p: &str| super::model_routing::provider_has_available_verifier_model(self, p, &quotas, &db_drops);
         let signed_in = |p: &str| crate::setup::probe_account_swr(&self.state, p).1;

@@ -1,5 +1,5 @@
 //! End-to-end invariant tests for 1:1 subagent == In progress parity, Vitals auto-repair, and live subagent outcome logs.
-use hive_server::{api, db::{self, catchup_view, Db}, hive::{Engine, Hive}, http::Req};
+use hive_server::{api, db::{self, Db}, hive::{catchup_view, Engine, Hive}, http::Req};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::{atomic::{AtomicU64, Ordering}, Arc}};
 

@@ -118,8 +118,8 @@ fn read_done_and_needs_tasks_stay_read_across_heartbeats_logs_and_metadata_touch
         assert_eq!(handle_task_progress(&hive, tid, &json!({"who":"subagent","text":json!({"id":"sub-bg-1","name":"Background Worker","status":"done","summary":"Finished"}).to_string()})).status, 200);
         assert_eq!(handle_task_progress(&hive, tid, &json!({"who":"agent","text":"Trailing log line","log_only":true})).status, 200);
         assert_eq!(handle_task_progress(&hive, tid, &json!({"who":"tool-item","text":"{\"tool\":\"shell\",\"status\":\"completed\"}"})).status, 200);
-        assert!(ops::report_progress(&hive, crate::db::ops::Actor { agent_id: aid, task_id: tid, role: crate::db::ops::Role::Worker }, "working", "Stray progress", "").is_ok());
-        assert!(ops::grant_nodes(&hive, crate::db::ops::Actor { agent_id: 0, task_id: 0, role: crate::db::ops::Role::Owner }, tid, &["mac".into()]).is_ok());
+        assert!(ops::report_progress(&hive, crate::ops::Actor { agent_id: aid, task_id: tid, role: crate::ops::Role::Worker }, "working", "Stray progress", "").is_ok());
+        assert!(ops::grant_nodes(&hive, crate::ops::Actor { agent_id: 0, task_id: 0, role: crate::ops::Role::Owner }, tid, &["mac".into()]).is_ok());
         assert!(hive.update_task_depends_on(tid, &json!([])).is_ok());
         assert!(hive.handoff_task_node(tid, "vm", "test").is_ok());
     }
@@ -127,7 +127,7 @@ fn read_done_and_needs_tasks_stay_read_across_heartbeats_logs_and_metadata_touch
     assert!(ops::set_task_view(&hive, t_work, "<main><h2>Live Board</h2></main>", &json!({})).is_ok());
     // No-op clear_view on done task and start_tasks on already-done task must also leave updated untouched.
     assert!(ops::set_task_view(&hive, t_done, "", &Value::Null).is_ok());
-    assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": t_done, "estimated_mins": 5})).is_ok());
+    assert!(crate::hive::catchup_view::start_tasks_batch(&hive, &json!({"task": t_done, "estimated_mins": 5})).is_ok());
     // Idempotent duplicate end_tasks with identical outcome/need must preserve read state.
     let opts2 = json!([{"label":"Option A"},{"label":"Option B"}]);
     hive.tool_inner("end_tasks", &json!({"tasks":[{"task":t_done,"done":true,"outcome":"Verified parser output."},{"task":t_needs,"done":false,"outcome":"Initial scope proposal.","why":"Need direction","need":"Pick option A or B","options":opts2}]}), aid, t_work).unwrap();
@@ -464,7 +464,7 @@ fn state_cache_coalesces_waiters_across_mid_build_bumps_and_caches_done_timing()
     let mut cached_rows = vec![json!({"id": tid, "status": "done", "started_at": t0, "completed_at": t0 + 300_000, "updated": t0 + 300_000, "active_ms": 0, "human_wait_ms": 0, "phase_changed_at": 0})];
     let mut direct_rows = cached_rows.clone();
     enrich_tasks_timing_cached(&hive, &mut cached_rows, t0 + 400_000, true);
-    crate::db::manager_autopsy::enrich_tasks_timing(&hive, &mut direct_rows, t0 + 400_000);
+    crate::hive::manager_autopsy::enrich_tasks_timing(&hive, &mut direct_rows, t0 + 400_000);
     assert_eq!(cached_rows, direct_rows);
     assert_eq!((cached_rows[0]["active_ms"].as_i64(), cached_rows[0]["human_wait_ms"].as_i64()), (Some(180_000), Some(120_000)));
     // Second call serves from DONE_TIMING_CACHE even if log rows are deleted, until updated stamp changes.
@@ -521,7 +521,7 @@ fn project_unread_done_count_stays_consistent_with_primary_session_and_exposes_a
 
     // When primary session completes a new unread task, unread_done_count increments cleanly to 1.
     hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated,completed_at,reviewed_at) values(0,'alpha-app','New primary done','q','[\"vm\"]','normal','done',?,'checklist','Shipped',?,?,?,0)", args!(lead_aid, ts + 100, ts + 100, ts + 100));
-    crate::db::settings_catalog::set_anti_slop_ui_verification(&hive, false).unwrap();
+    crate::hive::settings_catalog::set_anti_slop_ui_verification(&hive, false).unwrap();
     let st2 = get_state();
     assert_eq!(st2["anti_slop_ui_verification"], json!(false));
     let proj2 = st2["projects"].as_array().unwrap().iter().find(|p| s(&p["slug"]) == "alpha-app").unwrap();
@@ -551,9 +551,9 @@ fn state_skips_triage_recompute_on_unrelated_bumps_caps_dashboard_done_outcomes_
         assert_eq!(res.status, 200);
         serde_json::from_slice(&res.body).unwrap()
     };
-    let c0 = crate::db::rule_triage::triage_compute_count_for_test(&hive);
+    let c0 = crate::hive::rule_triage::triage_compute_count_for_test(&hive);
     let v1 = call(true);
-    let c1 = crate::db::rule_triage::triage_compute_count_for_test(&hive);
+    let c1 = crate::hive::rule_triage::triage_compute_count_for_test(&hive);
     assert!(c1 > c0 && v1["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 1);
     // Dashboard view caps long already-reviewed done outcomes to 320 chars (`outcome_complete=false`),
     // while keeping unread done outcomes inline up to 4096 chars (`outcome_complete=true`) for instant open.
@@ -564,19 +564,19 @@ fn state_skips_triage_recompute_on_unrelated_bumps_caps_dashboard_done_outcomes_
     let v_full = call(false);
     let f_row = v_full["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_done)).unwrap();
     assert_eq!(f_row["outcome_complete"], json!(true));
-    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(&hive), c1, "cached triage must not recompute across dashboard/full /api/state");
+    assert_eq!(crate::hive::rule_triage::triage_compute_count_for_test(&hive), c1, "cached triage must not recompute across dashboard/full /api/state");
     // Unrelated task completion + hive.bump() immediately flips status='done' in /api/state WITHOUT re-running rule_triage clustering!
     hive.db.run("update tasks set status='done', outcome='Completed cleanly', completed_at=?, updated=? where id=?", args!(ts + 50, ts + 50, t_work));
     hive.bump();
     let v2 = call(true);
     let w_row = v2["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_work)).unwrap();
     assert_eq!((w_row["status"].as_str(), w_row["outcome_complete"].as_bool()), (Some("done"), Some(true)));
-    assert_eq!(crate::db::rule_triage::triage_compute_count_for_test(&hive), c1, "unrelated task/log hive.bump() must NEVER re-run rule_triage clustering");
+    assert_eq!(crate::hive::rule_triage::triage_compute_count_for_test(&hive), c1, "unrelated task/log hive.bump() must NEVER re-run rule_triage clustering");
     // Mutating a rule invalidates the triage fingerprint and recomputes accurately.
     hive.db.run("insert into rules(text,quote,scope,at,active,status) values('Prefer dark glass panels for modal sheets','q','',?,1,'active'),('Prefer dark glass panels for modal sheet','q','',?,1,'active')", args!(ts + 60, ts + 61));
     hive.bump();
     let v3 = call(true);
-    assert!(crate::db::rule_triage::triage_compute_count_for_test(&hive) > c1 && v3["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 2);
+    assert!(crate::hive::rule_triage::triage_compute_count_for_test(&hive) > c1 && v3["rules_review_counts"]["triage"].as_u64().unwrap_or(0) >= 2);
     std::fs::remove_dir_all(&dir).ok();
 }
 

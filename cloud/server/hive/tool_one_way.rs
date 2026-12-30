@@ -408,7 +408,7 @@ impl Hive {
     }
     pub(crate) fn one_way_hash(name: &str, a: &Value) -> String {
         let clean = Self::clean_one_way_args(a);
-        crate::api::hash(&format!("{name}:{clean}"))
+        crate::util::hash(&format!("{name}:{clean}"))
     }
     pub(crate) fn exec_direct_approval(self: &Arc<Self>, id: &str, task: i64, agent: i64, tool: &str, args: &Value, summary: &str, silent: bool, comment: &str) {
         // The owner explicitly approved this exact tool call; bypass the prompt-recording `add_tasks`

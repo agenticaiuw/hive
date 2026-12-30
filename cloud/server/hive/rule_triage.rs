@@ -1,6 +1,6 @@
 //! Deterministic legacy rule & memory confirmation cluster triage (zero LLM, 100% reversible).
 // @synthesis: keyed triage cache on a lightweight (rules, memory, projects, triage_ack) DB fingerprint with singleflight guard, reused pre-computed semantic_embeddings vectors instead of synchronous ONNX forward passes, and pre-normalized O(N) text/scope keys before union-find clustering
-use crate::{db::{embeddings, manager, now, rules_ops}, hive::Hive, ops};
+use crate::{args, db::{embeddings, now, rules_ops}, hive::{manager, Hive}, ops};
 use hive_protocol::{embeddings::{cosine_i8_unit, ENTITY_MEMORY, ENTITY_RULE}, rules::{content_words, prose_tokens_overlap}, short, str_val as s};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
@@ -154,7 +154,7 @@ pub fn resolve_triage_cluster(hive: &Hive, body: &Value) -> Result<Value, String
     match act {
         "confirm_all" => save_acked(hive, &cid),
         "narrow_scope" => {
-            if !is_mem { let sc = rules_ops::validate_scope(hive, scope_opt.unwrap_or(""))?; for &rid in &ids { hive.db.run("update rules set scope=?, at=? where id=? and active=1", args!(sc.as_str(), ts, rid)); reindex_rule(rid); } }
+            if !is_mem { let sc = ops::validate_scope(hive, scope_opt.unwrap_or(""))?; for &rid in &ids { hive.db.run("update rules set scope=?, at=? where id=? and active=1", args!(sc.as_str(), ts, rid)); reindex_rule(rid); } }
             save_acked(hive, &cid);
         }
         "merge_keep_primary" => {
@@ -162,7 +162,7 @@ pub fn resolve_triage_cluster(hive: &Hive, body: &Value) -> Result<Value, String
                 if !txt.is_empty() { let _ = crate::memory::update_entry(&hive.db, prim, &json!({"value": txt})); }
                 for &mid in ids.iter().filter(|&&x| x != prim) { let _ = crate::memory::archive_row(&hive.db, mid, prim, "triage cluster merged"); }
             } else {
-                let sc = match scope_opt { Some(raw) => Some(rules_ops::validate_scope(hive, raw)?), None => None };
+                let sc = match scope_opt { Some(raw) => Some(ops::validate_scope(hive, raw)?), None => None };
                 if !txt.is_empty() || sc.is_some() { hive.db.run("update rules set text=case when ?!='' then ? else text end, scope=case when ?=1 then ? else scope end, at=? where id=? and active=1", args!(txt.as_str(), txt.as_str(), i64::from(sc.is_some()), sc.as_deref().unwrap_or(""), ts, prim)); reindex_rule(prim); }
                 for &rid in ids.iter().filter(|&&x| x != prim) { hive.db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(ts, prim, rid)); reindex_rule(rid); }
             }

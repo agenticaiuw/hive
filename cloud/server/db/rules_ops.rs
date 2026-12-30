@@ -1,10 +1,12 @@
 //! Rule CRUD, repo `rules.json` loading, exposure/ack telemetry, and usage attribution.
 use crate::{
-    db::{now, ops::{resolve_project, Actor}, scope_applies},
-    hive::Hive,
+    args,
+    db::{now, objects, ops::resolve_project_db, scope_applies, Db},
+    domain::Actor,
 };
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
+use std::path::Path;
 
 fn scope_rank(scope: &str) -> u8 {
     ["site:", "app:", "folder:", "project:", "node:"].iter().position(|p| scope.trim().starts_with(p)).unwrap_or(5) as u8
@@ -30,23 +32,23 @@ pub fn hydrate_rule(mut r: Value) -> Value {
     r
 }
 
-pub fn override_rule(hive: &Hive, id: i64) -> Result<Value, String> {
-    let row = hive.db.get(
+pub fn override_rule(db: &Db, id: i64) -> Result<Value, String> {
+    let row = db.get(
         "update rules set overrides=coalesce(overrides,0)+1 where id=? and active=1 returning id, coalesce(hits,0) as hits, coalesce(overrides,0) as overrides",
         args!(id),
     ).ok_or_else(|| format!("No active rule R{id}."))?;
     let (hits, overrides) = (row["hits"].as_i64().unwrap_or(0), row["overrides"].as_i64().unwrap_or(0));
-    hive.bump();
+    db.bump();
     Ok(json!({"ok": true, "id": id, "overrides": overrides, "noisy": rule_is_noisy(hits, overrides)}))
 }
 
-fn load_shared_rules(hive: &Hive, folder: &str) -> Vec<Value> {
+fn load_shared_rules(db: &Db, folder: &str) -> Vec<Value> {
     let dir = std::path::Path::new(folder.trim());
     let primary = dir.join("rules.json");
     let p = if primary.is_file() { primary } else { dir.join(".hive-rules.json") };
     let Ok(meta) = std::fs::metadata(&p) else { return vec![] };
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
-    if let Some((cached_mt, cached)) = hive.hive_rules_cache.lock().unwrap().get(&p) {
+    if let Some((cached_mt, cached)) = db.hive_rules_cache.lock().unwrap().get(&p) {
         if *cached_mt == mtime { return cached.clone(); }
     }
     let parsed: Vec<Value> = std::fs::read_to_string(&p).ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).map(|v| {
@@ -64,22 +66,22 @@ fn load_shared_rules(hive: &Hive, folder: &str) -> Vec<Value> {
             arr.clone()
         } else { vec![] }
     }).unwrap_or_default();
-    let mut cache = hive.hive_rules_cache.lock().unwrap();
+    let mut cache = db.hive_rules_cache.lock().unwrap();
     if cache.len() >= 64 { cache.clear(); }
     cache.insert(p, (mtime, parsed.clone()));
     parsed
 }
 
-pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
-    let resolved_proj = resolve_project(hive, folder, project);
+pub fn rules_for(db: &Db, nodes: &[String], site: &str, app: &str, folder: &str, project: &str) -> Vec<Value> {
+    let resolved_proj = resolve_project_db(db, folder, project);
     let folder_proj = hive_protocol::infer_project(folder);
     let eff_proj = if !resolved_proj.is_empty() { resolved_proj } else { folder_proj.clone() };
-    let projects = crate::db::project_paths(&hive.db);
+    let projects = crate::db::project_paths(db);
     let proj_path = (!eff_proj.is_empty()).then(|| projects.iter().find(|(sl, _)| sl.eq_ignore_ascii_case(&eff_proj)).map(|(_, p)| p.clone())).flatten().unwrap_or_default();
     let folder_canon_proj = hive_protocol::rules::canonical_project_scope_from_folder(folder, &projects)
         .and_then(|s| s.strip_prefix("project:").map(String::from))
         .unwrap_or_default();
-    let mut rows: Vec<Value> = hive.db
+    let mut rows: Vec<Value> = db
         .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides, coalesce(exposures,0) as exposures, coalesce(acks,0) as acks, coalesce(last_ack,0) as last_ack, coalesce(enforcement_mode,'') as enforcement_mode, coalesce(verifier_kind,'') as verifier_kind, coalesce(verifier_config,'') as verifier_config, coalesce(rationale,'') as rationale, coalesce(origin_task_id,0) as origin_task_id, coalesce(failure_mode,'') as failure_mode, coalesce(tradeoff,'') as tradeoff, coalesce(namespace,'') as namespace, coalesce(source_kind,'') as source_kind, coalesce(source_url,'') as source_url, coalesce(source_quote,'') as source_quote from rules where active=1 order by id", &[])
         .into_iter()
         .filter(|r| {
@@ -109,7 +111,7 @@ pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &
         .collect();
     // Teammate-shared repo rules: optional tracked `rules.json` / `.hive-rules.json` merges alongside personal rules.
     if !folder.trim().is_empty() {
-        for (i, item) in load_shared_rules(hive, folder).into_iter().enumerate() {
+        for (i, item) in load_shared_rules(db, folder).into_iter().enumerate() {
             let txt = s(&item["text"]);
             if txt.trim().is_empty() || rows.iter().any(|r| is_duplicate_rule(&s(&r["text"]), &txt)) { continue; }
             let sc = { let v = s(&item["scope"]); if v.is_empty() { format!("folder:{}", folder.trim()) } else { v } };
@@ -159,10 +161,10 @@ pub fn resolve_rule_scope(requested_scope: &str, folder: &str, quote: &str, owne
         .unwrap_or_else(|| format!("folder:{canon}"));
     (scoped.clone(), Some(format!("Scoped to {scoped} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects.")))
 }
-pub(crate) fn validate_scope(hive: &Hive, scope: &str) -> Result<String, String> {
-    let projects = crate::db::project_paths(&hive.db);
+pub(crate) fn validate_scope(db: &Db, repo: Option<&Path>, scope: &str) -> Result<String, String> {
+    let projects = crate::db::project_paths(db);
     let mut eff = scope.trim().to_string();
-    if let Some(f) = eff.strip_prefix("folder:") { eff = format!("folder:{}", canonicalize_scratch_folder(f, &projects, hive.repo.as_deref())?); }
+    if let Some(f) = eff.strip_prefix("folder:") { eff = format!("folder:{}", canonicalize_scratch_folder(f, &projects, repo)?); }
     hive_protocol::rules::canonical_scope_with_projects(&eff, &projects, &[])
 }
 #[derive(Default, Clone, Copy)]
@@ -180,56 +182,56 @@ pub struct RuleRationale<'a> {
     pub allow_downgrade: bool,
 }
 
-fn collect_owner_prompt_corpus(hive: &Hive, task_id: i64, replaces: i64, include_global: bool) -> Vec<String> {
+fn collect_owner_prompt_corpus(db: &Db, task_id: i64, replaces: i64, include_global: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |txt: String| {
         let t = txt.trim();
         if !t.is_empty() { out.push(t.to_string()); }
     };
     if task_id > 0 {
-        if let Some(t) = hive.db.get("select request_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(quote,'') as quote, coalesce(mode,'') as mode from tasks where id=?", args!(task_id)) {
+        if let Some(t) = db.get("select request_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(quote,'') as quote, coalesce(mode,'') as mode from tasks where id=?", args!(task_id)) {
             let (rid, root_id) = (t["request_id"].as_i64().unwrap_or(0), t["thread_root_id"].as_i64().unwrap_or(0));
             if s(&t["mode"]) != "subagent" { push(s(&t["quote"])); }
             if rid > 0 {
-                if let Some(r) = hive.db.get("select text, coalesce(node,'') as node, coalesce(context,'') as context from requests where id=?", args!(rid)) {
+                if let Some(r) = db.get("select text, coalesce(node,'') as node, coalesce(context,'') as context from requests where id=?", args!(rid)) {
                     let node = s(&r["node"]);
                     if !node.starts_with("worker:") && !node.starts_with("monitor:") { push(s(&r["text"])); }
                     if let Ok(ctx) = serde_json::from_str::<Value>(&s(&r["context"])) {
                         let ptid = ctx["parent_task_id"].as_i64().unwrap_or(0);
                         if ptid > 0 {
-                            for l in hive.db.all("select text from log where task_id=? and who='owner' order by id desc limit 80", args!(ptid)) { push(s(&l["text"])); }
-                            if let Some(pr) = hive.db.get("select r.text, coalesce(r.node,'') as node from tasks t join requests r on r.id=t.request_id where t.id=?", args!(ptid)) {
+                            for l in db.all("select text from log where task_id=? and who='owner' order by id desc limit 80", args!(ptid)) { push(s(&l["text"])); }
+                            if let Some(pr) = db.get("select r.text, coalesce(r.node,'') as node from tasks t join requests r on r.id=t.request_id where t.id=?", args!(ptid)) {
                                 let pnode = s(&pr["node"]);
                                 if !pnode.starts_with("worker:") && !pnode.starts_with("monitor:") { push(s(&pr["text"])); }
                             }
                         }
                     }
                 }
-                for l in hive.db.all("select text from log where request_id=? and who='owner' order by id desc limit 80", args!(rid)) { push(s(&l["text"])); }
+                for l in db.all("select text from log where request_id=? and who='owner' order by id desc limit 80", args!(rid)) { push(s(&l["text"])); }
             }
-            for l in hive.db.all("select text from log where (task_id=? or (?2>0 and task_id=?2)) and who='owner' order by id desc limit 100", args!(task_id, root_id)) { push(s(&l["text"])); }
+            for l in db.all("select text from log where (task_id=? or (?2>0 and task_id=?2)) and who='owner' order by id desc limit 100", args!(task_id, root_id)) { push(s(&l["text"])); }
         }
     }
     if replaces > 0 {
-        if let Some(old) = hive.db.get("select coalesce(quote,'') as quote, coalesce(source_quote,'') as source_quote, coalesce(origin_task_id,0) as origin_task_id from rules where id=?", args!(replaces)) {
+        if let Some(old) = db.get("select coalesce(quote,'') as quote, coalesce(source_quote,'') as source_quote, coalesce(origin_task_id,0) as origin_task_id from rules where id=?", args!(replaces)) {
             push(s(&old["source_quote"]));
             push(s(&old["quote"]));
             let otid = old["origin_task_id"].as_i64().unwrap_or(0);
             if otid > 0 && otid != task_id {
-                for l in hive.db.all("select text from log where task_id=? and who='owner' order by id desc limit 40", args!(otid)) { push(s(&l["text"])); }
+                for l in db.all("select text from log where task_id=? and who='owner' order by id desc limit 40", args!(otid)) { push(s(&l["text"])); }
             }
         }
     }
     if include_global {
-        for l in hive.db.all("select text from log where who='owner' order by id desc limit 400", &[]) { push(s(&l["text"])); }
-        for r in hive.db.all("select text from requests where coalesce(node,'') not like 'worker:%' and coalesce(node,'') not like 'monitor:%' order by id desc limit 400", &[]) { push(s(&r["text"])); }
+        for l in db.all("select text from log where who='owner' order by id desc limit 400", &[]) { push(s(&l["text"])); }
+        for r in db.all("select text from requests where coalesce(node,'') not like 'worker:%' and coalesce(node,'') not like 'monitor:%' order by id desc limit 400", &[]) { push(s(&r["text"])); }
     }
     out
 }
 
-fn verify_rule_provenance(hive: &Hive, prov: &hive_protocol::rules::NormalizedProvenance, task_id: i64, replaces: i64) -> Result<(), String> {
+fn verify_rule_provenance(db: &Db, prov: &hive_protocol::rules::NormalizedProvenance, task_id: i64, replaces: i64) -> Result<(), String> {
     if prov.source_kind == "system" { return Ok(()); }
-    let local = collect_owner_prompt_corpus(hive, task_id, replaces, false);
+    let local = collect_owner_prompt_corpus(db, task_id, replaces, false);
     let matches_corpus = |corpus: &[String]| {
         if prov.source_kind == "external_reference" {
             hive_protocol::rules::external_reference_grounded_in_corpus(&prov.source_url, &prov.source_quote, corpus)
@@ -238,7 +240,7 @@ fn verify_rule_provenance(hive: &Hive, prov: &hive_protocol::rules::NormalizedPr
         }
     };
     if !local.is_empty() && matches_corpus(&local) { return Ok(()); }
-    let global = collect_owner_prompt_corpus(hive, task_id, replaces, true);
+    let global = collect_owner_prompt_corpus(db, task_id, replaces, true);
     if global.is_empty() { return Ok(()); }
     if matches_corpus(&global) { return Ok(()); }
     if prov.source_kind == "external_reference" {
@@ -261,9 +263,9 @@ fn rule_polarity(text: &str) -> (bool, bool) {
     (neg, pos)
 }
 
-fn check_rule_reversal_conflict(hive: &Hive, scope: &str, text: &str, replaces: i64, synthesis_note: &str) -> Result<Option<i64>, String> {
+fn check_rule_reversal_conflict(db: &Db, scope: &str, text: &str, replaces: i64, synthesis_note: &str) -> Result<Option<i64>, String> {
     let cutoff = now().saturating_sub(30 * 86_400_000);
-    let rows = hive.db.all(
+    let rows = db.all(
         "select id, text, coalesce(quote,'') as quote, coalesce(failure_mode,'') as failure_mode, coalesce(rationale,'') as rationale, active, coalesce(archived_at,0) as archived_at, coalesce(superseded_by,0) as superseded_by from rules where lower(scope)=lower(?) and (active=1 or coalesce(archived_at,0)>=?) order by id desc",
         args!(scope, cutoff),
     );
@@ -281,14 +283,14 @@ fn check_rule_reversal_conflict(hive: &Hive, scope: &str, text: &str, replaces: 
                 || (ow.len().min(w.len()) >= 6 && ow.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count() >= 5)
         })).count();
         let min_l = new_toks.len().min(old_toks.len());
-        let sem_thresh = if crate::db::embeddings::active_embedder_info(&hive.db).1 == crate::db::embeddings::MINILM_MODEL_ID {
+        let sem_thresh = if crate::db::embeddings::active_embedder_info(db).1 == crate::db::embeddings::MINILM_MODEL_ID {
             0.38f32
         } else {
             0.46f32
         };
         let topic_hit = hive_protocol::rules::prose_tokens_overlap(&new_toks, &old_toks)
             || (min_l >= 3 && inter >= 3 && (inter as f64 / min_l as f64) >= 0.5)
-            || crate::db::embeddings::text_similarity(&hive.db, text, &otext) >= sem_thresh;
+            || crate::db::embeddings::text_similarity(db, text, &otext) >= sem_thresh;
         if !topic_hit && replaces != oid { continue; }
         let (old_neg, old_pos) = rule_polarity(&otext);
         let reverses = (old_neg && !new_neg && new_pos) || (new_neg && !old_neg && old_pos);
@@ -313,37 +315,38 @@ fn check_rule_reversal_conflict(hive: &Hive, scope: &str, text: &str, replaces: 
     Ok(active_conflict)
 }
 
-pub fn add_rule(hive: &Hive, text: &str, quote: &str, scope: &str) -> Result<i64, String> { add_rule_replacing(hive, text, quote, scope, 0) }
-pub fn add_rule_in_folder(hive: &Hive, text: &str, quote: &str, scope: &str, folder: &str, owner_confirmed_global: bool, replaces: i64) -> Result<(i64, String, Option<String>), String> {
-    add_rule_in_folder_with_rationale(hive, text, quote, scope, folder, owner_confirmed_global, replaces, RuleRationale::default())
+pub fn add_rule(db: &Db, repo: Option<&Path>, text: &str, quote: &str, scope: &str) -> Result<i64, String> { add_rule_replacing(db, repo, text, quote, scope, 0) }
+#[allow(clippy::too_many_arguments)]
+pub fn add_rule_in_folder(db: &Db, repo: Option<&Path>, text: &str, quote: &str, scope: &str, folder: &str, owner_confirmed_global: bool, replaces: i64) -> Result<(i64, String, Option<String>), String> {
+    add_rule_in_folder_with_rationale(db, repo, text, quote, scope, folder, owner_confirmed_global, replaces, RuleRationale::default())
 }
 #[allow(clippy::too_many_arguments)]
-pub fn add_rule_in_folder_with_rationale(hive: &Hive, text: &str, quote: &str, scope: &str, folder: &str, owner_confirmed_global: bool, replaces: i64, meta: RuleRationale<'_>) -> Result<(i64, String, Option<String>), String> {
+pub fn add_rule_in_folder_with_rationale(db: &Db, repo: Option<&Path>, text: &str, quote: &str, scope: &str, folder: &str, owner_confirmed_global: bool, replaces: i64, meta: RuleRationale<'_>) -> Result<(i64, String, Option<String>), String> {
     let (mut eff_scope, mut note) = resolve_rule_scope(scope, folder, quote, owner_confirmed_global);
     if eff_scope.is_empty() && scope.trim().is_empty() && !owner_confirmed_global && !quote_requests_global(quote) {
-        if let Some(canon) = hive.repo.as_deref().map(|p| hive_protocol::canonical_folder(&p.to_string_lossy())).filter(|s| !s.is_empty()) {
-            eff_scope = hive_protocol::rules::canonical_project_scope_from_folder(&canon, &crate::db::project_paths(&hive.db))
+        if let Some(canon) = repo.map(|p| hive_protocol::canonical_folder(&p.to_string_lossy())).filter(|s| !s.is_empty()) {
+            eff_scope = hive_protocol::rules::canonical_project_scope_from_folder(&canon, &crate::db::project_paths(db))
                 .unwrap_or_else(|| format!("folder:{canon}"));
             note = Some(format!("Scoped to {eff_scope} (not global); confirm with owner via ask_owner and pass owner_confirmed_global=true only if it applies across all projects."));
         }
     }
-    let saved_scope = validate_scope(hive, &eff_scope)?;
-    Ok((add_rule_replacing_with_rationale(hive, text, quote, &saved_scope, replaces, meta)?, saved_scope, note))
+    let saved_scope = validate_scope(db, repo, &eff_scope)?;
+    Ok((add_rule_replacing_with_rationale(db, repo, text, quote, &saved_scope, replaces, meta)?, saved_scope, note))
 }
-pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64) -> Result<i64, String> {
-    add_rule_replacing_with_rationale(hive, text, quote, scope, replaces, RuleRationale::default())
+pub fn add_rule_replacing(db: &Db, repo: Option<&Path>, text: &str, quote: &str, scope: &str, replaces: i64) -> Result<i64, String> {
+    add_rule_replacing_with_rationale(db, repo, text, quote, scope, replaces, RuleRationale::default())
 }
-pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64, meta: RuleRationale<'_>) -> Result<i64, String> {
+pub fn add_rule_replacing_with_rationale(db: &Db, repo: Option<&Path>, text: &str, quote: &str, scope: &str, replaces: i64, meta: RuleRationale<'_>) -> Result<i64, String> {
     let text = text.trim();
     let prov = hive_protocol::rules::normalize_provenance(meta.source_kind, meta.source_url, quote, meta.source_quote, !meta.enforce_provenance)?;
     let quote = prov.source_quote.as_str();
     if text.is_empty() { return Err("give the rule and the owner's exact words".into()); }
     let namespace = hive_protocol::rules::normalize_namespace(meta.namespace)?;
-    let scope = validate_scope(hive, scope)?;
+    let scope = validate_scope(db, repo, scope)?;
     if meta.enforce_provenance {
-        verify_rule_provenance(hive, &prov, meta.origin_task_id, replaces)?;
+        verify_rule_provenance(db, &prov, meta.origin_task_id, replaces)?;
     }
-    let active_conflict = check_rule_reversal_conflict(hive, &scope, text, replaces, meta.synthesis_note)?;
+    let active_conflict = check_rule_reversal_conflict(db, &scope, text, replaces, meta.synthesis_note)?;
     let mode = hive_protocol::rules::infer_enforcement_mode(text, "");
     let (mut v_kind, mut v_cfg) = hive_protocol::rules::verifiers::compile_verifier_for_rule(text)
         .map(|(k, c)| (k.to_string(), c.to_string()))
@@ -359,22 +362,22 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
     };
     let (fm, tr) = (meta.failure_mode.trim(), meta.tradeoff.trim());
     if replaces == 0 {
-        for row in hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
+        for row in db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
             if is_duplicate_rule(&s(&row["text"]), text) {
                 let id = row["id"].as_i64().unwrap_or(0);
                 let allow_dg = i64::from(meta.allow_downgrade);
-                hive.db.run(
+                db.run(
                     "update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=case when ?!='' or ?=1 then ? else verifier_kind end, verifier_config=case when ?!='' or ?=1 then ? else verifier_config end, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, origin_task_id=case when coalesce(origin_task_id,0)=0 and ?>0 then ? else origin_task_id end, namespace=case when ?!='' then ? else namespace end, source_kind=case when ?!='' then ? else source_kind end, source_url=case when ?!='' then ? else source_url end, source_quote=?, at=? where id=?",
                     args!(text, quote, mode, v_kind, allow_dg, v_kind, v_kind, allow_dg, v_cfg, eff_rat, eff_rat, fm, fm, tr, tr, meta.origin_task_id, meta.origin_task_id, namespace, namespace, prov.source_kind, prov.source_kind, prov.source_url, prov.source_url, prov.source_quote, now(), id),
                 );
-                if let Some(rr) = hive.db.get("select * from rules where id=?", args!(id)) {
-                    crate::db::embeddings::index_rule_row(&hive.db, &rr);
+                if let Some(rr) = db.get("select * from rules where id=?", args!(id)) {
+                    crate::db::embeddings::index_rule_row(db, &rr);
                 }
-                hive.bump(); return Ok(id);
+                db.bump(); return Ok(id);
             }
         }
     }
-    let supersede_target = if replaces > 0 && hive.db.get("select 1 from rules where id=?", args!(replaces)).is_some() {
+    let supersede_target = if replaces > 0 && db.get("select 1 from rules where id=?", args!(replaces)).is_some() {
         Some(replaces)
     } else if !meta.synthesis_note.trim().is_empty() {
         active_conflict
@@ -384,7 +387,7 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
     let (mut inherited_check_cmd, mut inherited_when_json) = (String::new(), String::new());
     if !meta.allow_downgrade {
         if let Some(old_id) = supersede_target {
-            if let Some(old_row) = hive.db.get(
+            if let Some(old_row) = db.get(
                 "select coalesce(check_cmd,'') as check_cmd, coalesce(verifier_kind,'') as verifier_kind, coalesce(verifier_config,'') as verifier_config, coalesce(when_json,'') as when_json from rules where id=? and active=1",
                 args!(old_id),
             ) {
@@ -406,39 +409,39 @@ pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, s
         }
     }
     let ts = now();
-    let rid = hive.db.run(
+    let rid = db.run(
         "insert into rules(text, quote, scope, check_cmd, when_json, enforcement_mode, verifier_kind, verifier_config, rationale, origin_task_id, failure_mode, tradeoff, namespace, source_kind, source_url, source_quote, at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         args!(text, quote, scope, inherited_check_cmd, inherited_when_json, mode, v_kind, v_cfg, eff_rat, meta.origin_task_id, fm, tr, namespace, prov.source_kind, prov.source_url, prov.source_quote, ts),
     );
     if rid <= 0 { return Err("Hive could not save this rule.".into()); }
     if let Some(old_id) = supersede_target.filter(|&n| n > 0 && n != rid) {
-        hive.db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(ts, rid, old_id));
-        if let Some(old_row) = hive.db.get("select * from rules where id=?", args!(old_id)) {
-            crate::db::embeddings::index_rule_row(&hive.db, &old_row);
+        db.run("update rules set active=0, status='archived', archived_at=?, superseded_by=? where id=?", args!(ts, rid, old_id));
+        if let Some(old_row) = db.get("select * from rules where id=?", args!(old_id)) {
+            crate::db::embeddings::index_rule_row(db, &old_row);
         }
-        crate::db::manager::prune_stale_decisions(hive);
+        objects::prune_stale_decisions_db(db);
     }
-    if let Some(new_row) = hive.db.get("select * from rules where id=?", args!(rid)) {
-        crate::db::embeddings::index_rule_row(&hive.db, &new_row);
+    if let Some(new_row) = db.get("select * from rules where id=?", args!(rid)) {
+        crate::db::embeddings::index_rule_row(db, &new_row);
     }
-    hive.log(0, 0, 0, "hive", &format!("New rule R{rid} [{scope}]: {text}"));
-    crate::db::manager::emit_event(hive, "rule_added", &scope, rid, text);
-    hive.bump(); Ok(rid)
+    db.log_row(0, 0, 0, "hive", &format!("New rule R{rid} [{scope}]: {text}"));
+    objects::emit_event_db(db, "rule_added", &scope, rid, text);
+    db.bump(); Ok(rid)
 }
 
-pub fn update_rule(hive: &Hive, actor: Actor, id: i64, text: Option<&str>, scope: Option<&str>) -> Result<Value, String> {
+pub fn update_rule(db: &Db, repo: Option<&Path>, actor: Actor, id: i64, text: Option<&str>, scope: Option<&str>) -> Result<Value, String> {
     if !actor.is_control_plane() { return Err("Only the owner or orchestrator can edit rules.".into()); }
-    let ex = hive.db.get("select * from rules where id=? and active=1", args!(id)).ok_or_else(|| format!("no active rule R{id}"))?;
+    let ex = db.get("select * from rules where id=? and active=1", args!(id)).ok_or_else(|| format!("no active rule R{id}"))?;
     let next_text = text.map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| s(&ex["text"]));
-    let next_scope = match scope { Some(sc) => validate_scope(hive, sc)?, None => s(&ex["scope"]) };
-    hive.db.run("update rules set text=?, scope=?, at=? where id=?", args!(next_text, next_scope, now(), id));
-    let updated = hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(ex);
-    crate::db::embeddings::index_rule_row(&hive.db, &updated);
-    hive.bump();
+    let next_scope = match scope { Some(sc) => validate_scope(db, repo, sc)?, None => s(&ex["scope"]) };
+    db.run("update rules set text=?, scope=?, at=? where id=?", args!(next_text, next_scope, now(), id));
+    let updated = db.get("select * from rules where id=?", args!(id)).unwrap_or(ex);
+    crate::db::embeddings::index_rule_row(db, &updated);
+    db.bump();
     Ok(updated)
 }
 
-pub fn set_rule_meta(hive: &Hive, id: i64, check_cmd: &str, when: &Value) {
+pub fn set_rule_meta(db: &Db, id: i64, check_cmd: &str, when: &Value) {
     if id <= 0 { return; }
     let cmd = check_cmd.trim();
     let wj = match when {
@@ -447,35 +450,35 @@ pub fn set_rule_meta(hive: &Hive, id: i64, check_cmd: &str, when: &Value) {
         _ => String::new(),
     };
     if !cmd.is_empty() || !wj.is_empty() {
-        hive.db.run("update rules set check_cmd=case when ?!='' then ? else check_cmd end, when_json=case when ?!='' then ? else when_json end where id=?", args!(cmd, cmd, wj, wj, id));
-        hive.bump();
+        db.run("update rules set check_cmd=case when ?!='' then ? else check_cmd end, when_json=case when ?!='' then ? else when_json end where id=?", args!(cmd, cmd, wj, wj, id));
+        db.bump();
     }
 }
 
-fn bump_rule_counters(hive: &Hive, ids: &[i64], sql: &str, extra: &[Value]) {
+fn bump_rule_counters(db: &Db, ids: &[i64], sql: &str, extra: &[Value]) {
     let mut changed = false;
     for &id in ids.iter().filter(|&&i| i > 0) {
         let mut a = extra.to_vec(); a.push(json!(id));
-        hive.db.run(sql, &a); changed = true;
+        db.run(sql, &a); changed = true;
     }
-    if changed { hive.bump(); }
+    if changed { db.bump(); }
 }
-pub fn record_rule_exposures(hive: &Hive, ids: &[i64]) { bump_rule_counters(hive, ids, "update rules set exposures=coalesce(exposures,0)+1, last_hit=? where id=?", args!(now())); }
-pub fn record_rule_acks(hive: &Hive, ids: &[i64], passed: bool) { let ts = now(); bump_rule_counters(hive, ids, "update rules set acks=coalesce(acks,0)+?, hits=coalesce(hits,0)+1, fails=coalesce(fails,0)+?, last_ack=?, last_hit=? where id=?", args!(i64::from(passed), i64::from(!passed), ts, ts)); }
-pub fn record_rule_telemetry(hive: &Hive, ids: &[i64], passed: bool) { bump_rule_counters(hive, ids, "update rules set hits=coalesce(hits,0)+1, exposures=coalesce(exposures,0)+1, fails=coalesce(fails,0)+?, last_hit=? where id=?", args!(i64::from(!passed), now())); }
+pub fn record_rule_exposures(db: &Db, ids: &[i64]) { bump_rule_counters(db, ids, "update rules set exposures=coalesce(exposures,0)+1, last_hit=? where id=?", args!(now())); }
+pub fn record_rule_acks(db: &Db, ids: &[i64], passed: bool) { let ts = now(); bump_rule_counters(db, ids, "update rules set acks=coalesce(acks,0)+?, hits=coalesce(hits,0)+1, fails=coalesce(fails,0)+?, last_ack=?, last_hit=? where id=?", args!(i64::from(passed), i64::from(!passed), ts, ts)); }
+pub fn record_rule_telemetry(db: &Db, ids: &[i64], passed: bool) { bump_rule_counters(db, ids, "update rules set hits=coalesce(hits,0)+1, exposures=coalesce(exposures,0)+1, fails=coalesce(fails,0)+?, last_hit=? where id=?", args!(i64::from(!passed), now())); }
 
 #[allow(clippy::too_many_arguments)]
-pub fn record_telemetry_event(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, kind: &str, rule_ids: &[i64], memory_ids: &[i64], note: &str) {
+pub fn record_telemetry_event(db: &Db, task_id: i64, agent_id: i64, trigger: &str, kind: &str, rule_ids: &[i64], memory_ids: &[i64], note: &str) {
     if rule_ids.is_empty() && memory_ids.is_empty() && task_id <= 0 { return; }
     let k = match kind.trim() { "exposure" | "" => "shown", other => other };
-    hive.log(agent_id, task_id, 0, "context", &json!({"trigger": trigger, "kind": k, "rule_ids": rule_ids, "memory_ids": memory_ids, "note": short(note.trim(), 400)}).to_string());
+    db.log_row(agent_id, task_id, 0, "context", &json!({"trigger": trigger, "kind": k, "rule_ids": rule_ids, "memory_ids": memory_ids, "note": short(note.trim(), 400)}).to_string());
 }
 
-pub fn record_context_inject(hive: &Hive, task_id: i64, agent_id: i64, trigger: &str, rule_ids: &[i64], note: &str) {
-    record_telemetry_event(hive, task_id, agent_id, trigger, "shown", rule_ids, &[], note);
+pub fn record_context_inject(db: &Db, task_id: i64, agent_id: i64, trigger: &str, rule_ids: &[i64], note: &str) {
+    record_telemetry_event(db, task_id, agent_id, trigger, "shown", rule_ids, &[], note);
 }
 
-pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
+pub fn telemetry_usage(db: &Db, kind: &str, id: i64) -> Value {
     let want_mem = kind.trim().eq_ignore_ascii_case("memory");
     let field = if want_mem { "memory_ids" } else { "rule_ids" };
     let mut events = Vec::new();
@@ -485,7 +488,7 @@ pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
         while !frontier.is_empty() && ids.len() < 16 {
             let mut next = Vec::new();
             for cur in frontier {
-                for r in hive.db.all(&format!("select id from {tbl} where superseded_by=?"), args!(cur)) {
+                for r in db.all(&format!("select id from {tbl} where superseded_by=?"), args!(cur)) {
                     let prev = r["id"].as_i64().unwrap_or(0);
                     if prev > 0 && !ids.contains(&prev) { ids.push(prev); next.push(prev); }
                 }
@@ -494,7 +497,7 @@ pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
         }
         let lc = ids.iter().map(|i| format!("instr(l.text,'{i}')>0")).collect::<Vec<_>>().join(" or ");
         let mut dedup: std::collections::HashSet<(i64, String, String, String)> = std::collections::HashSet::new();
-        for r in hive.db.all(&format!("select l.id as log_id, l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who in ('context','influence') and ({lc}) order by l.id desc limit 200"), &[]) {
+        for r in db.all(&format!("select l.id as log_id, l.at, l.task_id, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who in ('context','influence') and ({lc}) order by l.id desc limit 200"), &[]) {
             let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
             let inf = v["influences"].as_array().or_else(|| v["items"].as_array()).and_then(|arr| arr.iter().find(|x| x["id"].as_i64().is_some_and(|n| ids.contains(&n)) && x["kind"].as_str().unwrap_or("rule").eq_ignore_ascii_case(if want_mem { "memory" } else { "rule" })));
             if inf.is_none() && !v[field].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_i64().is_some_and(|n| ids.contains(&n)))) { continue; }
@@ -508,7 +511,7 @@ pub fn telemetry_usage(hive: &Hive, kind: &str, id: i64) -> Value {
         if !want_mem && events.len() < 30 {
             let mut seen: std::collections::HashSet<(i64, String)> = events.iter().map(|e| (e["task_id"].as_i64().unwrap_or(0), s(&e["kind"]))).collect();
             let hc = ids.iter().map(|i| format!("instr(l.text,'[R{i}]')>0 or instr(l.text,'- R{i} ')>0")).collect::<Vec<_>>().join(" or ");
-            for r in hive.db.all(&format!("select l.id as log_id, l.at, l.task_id, l.who, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.id > (select coalesce(max(id),0) - 10000 from log) and l.who in ('session input','orchestrator input','model','agent','hive') and ({hc}) order by l.id desc limit 120"), &[]) {
+            for r in db.all(&format!("select l.id as log_id, l.at, l.task_id, l.who, l.text, coalesce(t.title,'') as title, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.id > (select coalesce(max(id),0) - 10000 from log) and l.who in ('session input','orchestrator input','model','agent','hive') and ({hc}) order by l.id desc limit 120"), &[]) {
                 let (txt, tid, who) = (s(&r["text"]), r["task_id"].as_i64().unwrap_or(0), s(&r["who"]));
                 let is_ack = ids.iter().any(|i| txt.contains(&format!("[R{i}]")));
                 let is_shown = ids.iter().any(|i| txt.contains(&format!("- R{i} ")));

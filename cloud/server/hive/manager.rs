@@ -1,18 +1,15 @@
 //! Out-of-band Ambient Hive Manager: deterministic Knowledge Base hygiene and decision management.
 //! Never modifies, merges, or deletes the owner's raw Ideas/Notes (`kind='note'`) or transcripts.
-use crate::{db::now, hive::Hive, ops};
+use crate::{args, db::now, hive::Hive, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub fn index_life_config(_hive: &Hive) -> Value { json!({"enabled": false, "retired": true}) }
 pub fn save_index_life_config(_hive: &Hive, _patch: &Value) -> Result<Value, String> { Err("Continuous Index My Life runner has been retired.".into()) }
 pub fn research_backing() -> Value { json!([{"area":"Active Acknowledgments","summary":"Counts only active agent citations, check_cmd passes, and memory acks instead of passive prompt injections, while exempting negative guardrails from silent-compliance bias.","sources":["MemRL (2025)","ACE Utility (2025)","ACT-R Activation"]},{"area":"Knowledge Base & Soft-Archive","summary":"Stores durable facts with free-form categories and bi-temporal soft-archiving so synthesized or superseded entries remain auditable and 1-click restorable.","sources":["Graphiti Bi-Temporal Memory (arXiv:2501.13956)","Letta MemFS"]},{"area":"Deterministic Hygiene","summary":"Reconciles duplicate rules, memories, contacts, and scopes deterministically over shared state without background LLM polling.","sources":["Google/MIT Multi-Agent Scaling (arXiv:2512.08296)"]},{"area":"Proactive Clarification","summary":"Decouples pre-flight ambiguity detection from execution before committing work, compounding answers into preference memory and logging trajectories.","sources":["Su & Cardie Action-Judgment Dissociation (arXiv:2605.25284)","UserBench (arXiv:2507.22034)","InteractComp (arXiv:2510.24668)"]}]) }
 pub fn emit_event(hive: &Hive, kind: &str, scope: &str, ref_id: i64, summary: &str) {
-    let ts = now(); let data = json!({"event_kind": kind, "ref_id": ref_id, "summary": short(summary, 240), "at": ts});
-    hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('hive_event',?,'open',?,?,?,?)", args!(scope.trim(), short(&format!("{kind}: {summary}"), 120), data.to_string(), ts, ts));
-    hive.db.run("delete from objects where kind='hive_event' and id not in (select id from objects where kind='hive_event' order by id desc limit 200)", &[]);
+    crate::db::objects::emit_event_db(&hive.db, kind, scope, ref_id, summary);
 }
 pub fn open_decisions(hive: &Hive, scope_filter: &str) -> Vec<Value> {
     prune_stale_decisions(hive); let sf = scope_filter.trim().to_ascii_lowercase();
@@ -71,7 +68,7 @@ fn always_on_agents_inner(hive: &Hive, summary_only: bool) -> Value {
     if summary_only { if let Some(m) = last_sum.as_object_mut() { m.remove("changes"); } }
     let mut cm = json!({"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run{"consolidating"}else{"watching"},"status_label":if cm_run{"Consolidating…"}else{"Watching"},"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_dec,"summary":cm_sum,"last_summary":last_sum,"history":history});
     if !summary_only {
-        let (live_overruns, friction_themes, scorecard) = crate::db::manager_autopsy::autopsy_bundle(hive);
+        let (live_overruns, friction_themes, scorecard) = crate::hive::manager_autopsy::autopsy_bundle(hive);
         for (k, v) in [("adaptation_scorecard", scorecard), ("live_overruns", json!(live_overruns)), ("friction_themes", json!(friction_themes)), ("workflow_preferences", json!([]))] { cm[k] = v; }
     }
     json!([cm])
@@ -95,25 +92,8 @@ pub fn health_report(hive: &Hive) -> Value {
     json!({"rules":{"active":cnt("select count(*) as n from rules where active=1 and (code is null or code='')"),"archived":cnt("select count(*) as n from rules where active=0 and coalesce(archived_at,0)>0"),"unused_exposed":cnt("select count(*) as n from rules where active=1 and (code is null or code='') and coalesce(acks,0)=0 and coalesce(exposures,hits,0)>=5 and coalesce(enforcement_mode,'')!='negative_guardrail'"),"guardrails":cnt("select count(*) as n from rules where active=1 and coalesce(enforcement_mode,'')='negative_guardrail'")},"memories":{"active":cnt("select count(*) as n from memory where tier='profile' and coalesce(archived_at,0)=0"),"contacts":cnt("select count(*) as n from memory where tier='contact' and coalesce(archived_at,0)=0"),"archived":cnt("select count(*) as n from memory where coalesce(archived_at,0)>0")},"embeddings":crate::db::embeddings::embedding_stats(&hive.db),"pending_events":cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'"),"open_decisions":open_decisions(hive,""),"archived":archived_items(hive),"index_life":index_life_config(hive),"adaptation_scorecard":agents[0]["adaptation_scorecard"],"live_overruns":agents[0]["live_overruns"],"friction_themes":agents[0]["friction_themes"],"workflow_preferences":[],"always_on_agents":agents,"spare_quota_suggestions":[],"research_backing":research_backing()})
 }
 fn item_active(hive: &Hive, itype: &str, id: i64) -> bool { id <= 0 || if itype == "memory" { hive.db.get("select 1 from memory where id=? and coalesce(archived_at,0)=0", args!(id)).is_some() } else { hive.db.get("select 1 from rules where id=? and active=1", args!(id)).is_some() } }
-fn norm_decision_title(t: &str) -> String { t.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !(w.is_empty() || matches!(*w, "rule" | "rules") || w.chars().all(|c| c.is_ascii_digit()) || (w.starts_with('r') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit())))).collect::<Vec<_>>().join(" ") }
-pub fn prune_stale_decisions(hive: &Hive) -> usize {
-    let (ts, mut pruned, mut seen_keys, mut seen_titles, mut seen_prop) = (now(), 0usize, BTreeSet::<String>::new(), BTreeSet::<String>::new(), Vec::<(String, String)>::new());
-    for r in hive.db.all("select id, title, created, updated, data_json from objects where kind='manager_decision' and status='open' order by id desc", &[]) {
-        let (id, title, created, updated) = (r["id"].as_i64().unwrap_or(0), s(&r["title"]), r["created"].as_i64().unwrap_or(0), r["updated"].as_i64().unwrap_or(0));
-        let mut d = serde_json::from_str::<Value>(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
-        let (itype, a, b, dk, dkey) = (s(&d["item_type"]), d["item_a_id"].as_i64().unwrap_or(0), d["item_b_id"].as_i64().unwrap_or(0), s(&d["decision_kind"]), s(&d["dedup_key"]).trim().to_ascii_lowercase());
-        let scoped = dk == "rule_scope" && a > 0 && hive.db.get("select scope from rules where id=? and active=1", args!(a)).is_some_and(|x| !s(&x["scope"]).trim().is_empty());
-        let (age_at, nt, pscope, ptext) = (if updated > 0 { updated } else { created }, norm_decision_title(&title), s(&d["proposed_scope"]), s(&d["proposed_text"]));
-        let is_dup = (!dkey.is_empty() && !seen_keys.insert(dkey.clone())) || (!nt.is_empty() && !seen_titles.insert(nt)) || (dk == "proposed_rule" && !ptext.trim().is_empty() && seen_prop.iter().any(|(sc, tx)| sc.eq_ignore_ascii_case(&pscope) && ops::is_duplicate_rule(tx, &ptext)));
-        let choice = if (a > 0 && a == b) || !item_active(hive, &itype, a) || !item_active(hive, &itype, b) || scoped { Some("auto_pruned") }
-            else if title.trim().starts_with("Overrun check:") || title.trim().starts_with("Recurring overruns") || dkey.starts_with("overrun_pattern:") { Some("auto_pruned_overrun") }
-            else if age_at > 0 && ts.saturating_sub(age_at) > 14 * 86_400_000 { Some("auto_expired_14d") }
-            else if is_dup { Some("auto_pruned_dup") } else { None };
-        if let Some(ch) = choice { d["choice"] = json!(ch); hive.db.run("update objects set status='dismissed', data_json=?, updated=? where id=?", args!(d.to_string(), ts, id)); pruned += 1; }
-        else if dk == "proposed_rule" && !ptext.trim().is_empty() { seen_prop.push((pscope, ptext)); }
-    }
-    pruned
-}
+fn norm_decision_title(t: &str) -> String { crate::db::objects::norm_decision_title(t) }
+pub fn prune_stale_decisions(hive: &Hive) -> usize { crate::db::objects::prune_stale_decisions_db(&hive.db) }
 fn contains_token(hay: &str, tok: &str) -> bool {
     let t = tok.trim().to_ascii_lowercase(); if t.len() < 3 { return false; }
     let (b, mut off) = (hay.as_bytes(), 0);
@@ -148,7 +128,7 @@ fn audit_global_rule_scopes(hive: &Hive) -> usize {
     flagged
 }
 pub fn run_hygiene(hive: &Hive) -> Value {
-    let (rc, bf) = (crate::db::consolidate_rules(hive, &json!({})), crate::memory::backfill_origins(&hive.db));
+    let (rc, bf) = (crate::db::consolidate_rules(&hive.db, &json!({})), crate::memory::backfill_origins(&hive.db));
     let (contacts_merged, orgs_unified) = crate::memory::dedup_contacts_and_orgs(&hive.db);
     let (mut mem_deduped, mut opp_deduped, mut seen) = (0usize, 0usize, std::collections::HashMap::<String, (i64, i64)>::new());
     for r in hive.db.all("select id, value, coalesce(acks,0) as acks from memory where tier='profile' and coalesce(archived_at,0)=0 order by id asc", &[]) {
@@ -161,7 +141,7 @@ pub fn run_hygiene(hive: &Hive) -> Value {
         let (oid, title) = (o["id"].as_i64().unwrap_or(0), s(&o["title"]));
         if kept_opps.iter().any(|k| title_overlap(k, &title) >= 0.50) { hive.db.run("update objects set status='archived', updated=? where id=?", args!(now(), oid)); opp_deduped += 1; } else { kept_opps.push(title); }
     }
-    let (pruned, scope_flagged, (ov_q, fr_q), b) = (prune_stale_decisions(hive), audit_global_rule_scopes(hive), crate::db::manager_autopsy::queue_autopsy_decisions(hive), crate::db::brief::compile_context_brief(hive, "", "", None));
+    let (pruned, scope_flagged, (ov_q, fr_q), b) = (prune_stale_decisions(hive), audit_global_rule_scopes(hive), crate::hive::manager_autopsy::queue_autopsy_decisions(hive), crate::hive::brief::compile_context_brief(hive, "", "", None));
     if mem_deduped + contacts_merged + orgs_unified + opp_deduped + pruned + scope_flagged + ov_q + fr_q > 0 { hive.bump(); }
     json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "opportunities_deduped": opp_deduped, "decisions_pruned": pruned, "rule_scope_flagged": scope_flagged, "autopsy_decisions_queued": ov_q, "friction_decisions_queued": fr_q, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified, "brief_tokens": b["token_estimate"], "raw_kb_tokens": b["raw_kb_tokens"], "compression_pct": b["compression_pct"]})
 }

@@ -58,7 +58,7 @@ impl Hive {
                 );
             }
             if let Some(infs) = norm["influences"].as_array().filter(|x| !x.is_empty()) {
-                crate::db::catchup_view::record_influences(self, agent, tid, "end_turn", infs);
+                crate::hive::catchup_view::record_influences(self, agent, tid, "end_turn", infs);
             }
             let st = s(&norm["session_title"]);
             if !st.trim().is_empty() && tid > 0 { ops::refine_initial_session_title(self, tid, &st); }
@@ -240,7 +240,7 @@ impl Hive {
     }
     fn run_tool_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> (bool, String, Vec<String>) {
         let call_epoch = self.runner_epoch(agent);
-        let (id, arguments) = (crate::api::random(12), if name.contains("password") { json!({}) } else { a.clone() });
+        let (id, arguments) = (crate::util::random(12), if name.contains("password") { json!({}) } else { a.clone() });
         let edit_meta = hive_protocol::edit_diff::is_edit_tool(name).then(|| {
             let (p, low) = (hive_protocol::edit_diff::extract_edit_path(&arguments), name.to_ascii_lowercase());
             let (d, add, rem) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&p, &arguments, low.starts_with("write") || low.ends_with("_put_file") || low == "create_file", "");
@@ -377,7 +377,7 @@ impl Hive {
         } else {
             a
         };
-        let loop_sig = crate::api::hash(&format!("{name}:{a}"));
+        let loop_sig = crate::util::hash(&format!("{name}:{a}"));
         self.check_loop_breaker(agent, &loop_sig)?;
         if matches!(name, "mac_shell" | "windows_shell" | "shell" | "run_command" | "bash") {
             let cmd = ["command", "cmd"].iter().map(|k| s(&a[*k])).find(|v| !v.is_empty()).unwrap_or_default();
@@ -764,7 +764,7 @@ impl Hive {
                 if !st.trim().is_empty() && task > 0 {
                     ops::refine_initial_session_title(self, task, &st);
                 }
-                let mut msg = crate::db::outcome_diff::handle_worker_report_progress(self, actor, a)?;
+                let mut msg = crate::hive::outcome_live::handle_worker_report_progress(self, actor, a)?;
                 // Zero-token deterministic milestone diff-growth check (avoids per-edit token burn while catching bloat before done=true).
                 if task > 0 && !self.is_stub() {
                     let ev = self.current_evidence(agent);
@@ -958,7 +958,7 @@ impl Hive {
                         }
                     }
                     let raw_est = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
-                    let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { crate::db::timing_analytics::default_estimate_mins(self, &parent_proj) };
+                    let est_mins = if raw_est > 0 { crate::hive::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { crate::hive::timing_analytics::default_estimate_mins(self, &parent_proj) };
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
                     let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } }
                         else if !auto_deps.is_empty() || (unmet_dep && (!spec["depends_on"].is_null() || !writes.is_empty() || !reads.is_empty())) { "waiting_on" }
@@ -1051,7 +1051,7 @@ impl Hive {
                 let rats = self.collect_writes_rationale(agent, task, &parent_proj, &folder, &all_writes);
                 if !rats.is_empty() { resp["file_rationale"] = json!(rats); }
                 self.attach_generalization_context(&parent_proj, &folder, &task_pairs, &mut resp);
-                if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
+                if let Some(h) = crate::hive::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
                     let pools = self.session_subagent_pool_counts(task);
                     let (active_subs, queued_subs, cap) = (pools.total_running(), pools.total_queued(), super::scheduler::MAX_CONCURRENT_WRITERS);
@@ -1066,7 +1066,7 @@ impl Hive {
                 }
                 return Ok(json!(resp.to_string()));
             }
-            "start_tasks" => return crate::db::catchup_view::start_tasks_batch(self, a).map(|mut v| { self.attach_bug_classes_to_start_tasks(agent, task, &mut v); json!(v.to_string()) }),
+            "start_tasks" => return crate::hive::catchup_view::start_tasks_batch(self, a).map(|mut v| { self.attach_bug_classes_to_start_tasks(agent, task, &mut v); json!(v.to_string()) }),
             "end_tasks" => {
                 if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
                 let mut raw_items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
@@ -1120,7 +1120,7 @@ impl Hive {
                     } else if s(&item["status"]) == "parked" {
                         closed.push(self.park_checklist_task_from_tool(owner_agent, tid, &item, ts)?);
                     } else if crate::db::outcome_diff::is_live_working_end_item(&item) {
-                        closed.push(crate::db::outcome_diff::publish_worker_live_outcome(self, agent, task, tid, &item, ts)?);
+                        closed.push(crate::hive::outcome_live::publish_worker_live_outcome(self, agent, task, tid, &item, ts)?);
                     } else {
                         closed.push(self.pause_checklist_task(owner_agent, tid, &row, &item, ts)?);
                     }
@@ -1191,7 +1191,7 @@ impl Hive {
                 if s(&a["status"]).trim().eq_ignore_ascii_case("proposed") {
                     let mut pay = a.clone();
                     if let Some(m) = pay.as_object_mut() { m.insert("origin_task_id".into(), json!(task)); if !folder.is_empty() && m.get("scope").and_then(Value::as_str).unwrap_or("").trim().is_empty() { if let Some(cs) = hive_protocol::rules::canonical_project_scope_from_folder(&folder, &crate::db::project_paths(&self.db)) { m.insert("scope".into(), json!(cs)); } } }
-                    let res = crate::db::rule_proposals::propose_rule(self, &pay)?;
+                    let res = crate::hive::rule_proposals::propose_rule(self, &pay)?;
                     return Ok(json!(if res["already_active"] == true { format!("Already covered by active rule R{}.", res["id"]) } else { format!("Staged non-blocking rule proposal #{} in Settings -> Rules & Vault ({}).", res["id"], s(&res["dry_run"]["summary"])) }));
                 }
                 let ns = { let v = s(&a["namespace"]); if !v.trim().is_empty() { v } else { s(&a["when"]["namespace"]) } };
@@ -1199,7 +1199,7 @@ impl Hive {
                 let su = { let v = s(&a["source_url"]); if !v.trim().is_empty() { v } else { s(&a["when"]["source_url"]) } };
                 let meta = crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: task, namespace: &ns, source_kind: &sk, source_url: &su, source_quote: &s(&a["source_quote"]), enforce_provenance: true, allow_downgrade: a["allow_downgrade"] == true };
                 let (rid, _, note) = ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &folder, a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), meta)?;
-                let (cmd, wj) = crate::db::rule_proposals::merge_when_meta(a, "", "", false);
+                let (cmd, wj) = crate::hive::rule_proposals::merge_when_meta(a, "", "", false);
                 ops::set_rule_meta(self, rid, &cmd, &json!(wj));
                 return Ok(json!(match note { Some(n) => format!("Saved as R{rid}. {n}"), None => format!("Saved as R{rid}.") }));
             }
@@ -1429,7 +1429,7 @@ impl Hive {
             "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             "search_addons" => Ok(ops::search_addons(self, &s(&a["query"])).to_string()),
             "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
-            "settings_catalog" => Ok(crate::db::settings_catalog::catalog(self).to_string()),
+            "settings_catalog" => Ok(crate::hive::settings_catalog::catalog(self).to_string()),
             other => Err(format!("Unknown ui action '{other}' (use publish_app|update_app_meta|publish_addon|list_apps|export_addon|search_addons|install_addon|settings_catalog).")),
         }
     }

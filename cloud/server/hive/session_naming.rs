@@ -192,7 +192,7 @@ fn harness_tag(task: &Value) -> &'static str {
     let name = s(&task["agent_name"]).to_ascii_lowercase();
     let role = s(&task["agent_role"]).to_ascii_lowercase();
     let mode = s(&task["mode"]).to_ascii_lowercase();
-    let is_ext = crate::api::is_external_session_row(task["agent_id"].as_i64().unwrap_or(0), &role, &mode);
+    let is_ext = crate::domain::is_external_session_row(task["agent_id"].as_i64().unwrap_or(0), &role, &mode);
     if is_ext || (role != "worker" && name.contains(':')) {
         if name.starts_with("antigravity") { return "Antigravity"; }
         if name.starts_with("claude") { return "Claude Code"; }

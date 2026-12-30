@@ -561,16 +561,16 @@ pub fn find_or_touch_dedup_life_signal(db: &Db, data_val: &mut Value) -> Option<
 
 /// Emits a single deduplicated, calm, actionable connector/export gap notice (never silent failure,
 /// never repeated spam across Index My Life runs).
-pub fn upsert_connector_gap_notice(hive: &crate::hive::Hive, connector: &str, gap_kind: &str, title: &str, summary: &str, action_hint: &str) -> Result<Value, String> {
+pub fn upsert_connector_gap_notice_db(db: &Db, connector: &str, gap_kind: &str, title: &str, summary: &str, action_hint: &str) -> Result<Value, String> {
     let (c_slug, g_slug) = (gap_slug(connector), gap_slug(gap_kind));
     if c_slug.is_empty() || g_slug.is_empty() { return Err("Give non-empty connector and gap_kind.".into()); }
     let dkey = format!("connector_gap:{c_slug}:{g_slug}");
     let mut probe = json!({"dedup_key": dkey, "one_time_notice": true});
-    if let Some(eid) = find_or_touch_dedup_life_signal(&hive.db, &mut probe) {
-        let obj = crate::ops::list_objects(hive, "life_signal", "", "all", "", 200).into_iter().find(|o| o["id"].as_i64() == Some(eid)).unwrap_or_else(|| json!({"id": eid}));
+    if let Some(eid) = find_or_touch_dedup_life_signal(db, &mut probe) {
+        let obj = crate::db::objects::list_objects_db(db, "life_signal", "", "all", "", 200).into_iter().find(|o| o["id"].as_i64() == Some(eid)).unwrap_or_else(|| json!({"id": eid}));
         return Ok(json!({"created": false, "deduplicated": true, "dedup_key": dkey, "object": obj}));
     }
-    let obj = crate::ops::put_object(hive, &json!({
+    let obj = crate::db::objects::put_object_db(db, &json!({
         "kind": "life_signal", "scope": "obligations", "status": "open", "title": short(title.trim(), 160),
         "source": format!("Index My Life ({connector})"), "context": format!("One-time deduplicated connector gap notice ({dkey})"),
         "data": {"dedup_key": dkey, "connector": c_slug, "gap_kind": g_slug, "one_time_notice": true, "signal": short(summary.trim(), 500), "action_needed": short(action_hint.trim(), 320), "last_checked_at": now()}

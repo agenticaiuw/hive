@@ -527,7 +527,7 @@ pub fn model_quota_status(
 }
 
 pub fn is_model_available(hive: &Hive, provider: &str, model: &str) -> bool {
-    let quotas = crate::api::provider_quotas(hive, false);
+    let quotas = crate::hive::quotas::provider_quotas(hive, false);
     let drops = recent_db_quota_drops(hive);
     !matches!(model_quota_status(hive, provider, model, &quotas, &drops), ModelQuotaState::Exhausted { .. })
 }
@@ -651,7 +651,7 @@ fn pick_best_failover_target_inner(hive: &Hive, cur_provider: &str, cur_model: &
     let cur_fam = norm_model_family(cur_model);
     let cur_is_default = super::provider_default(&cur_p).is_some_and(|(dm, _)| cur_fam.eq_ignore_ascii_case(&norm_model_family(dm)));
     let want_heavy = !prefer_fast && (matches!(cur_effort.trim().to_ascii_lowercase().as_str(), "high" | "xhigh" | "max" | "ultra") || cur_is_default || (!cur_fam.is_empty() && !super::model_routing::is_fast_tier_model(&cur_fam) && matches!(cur_effort.trim().to_ascii_lowercase().as_str(), "" | "default")));
-    let quotas = crate::api::provider_quotas(hive, false);
+    let quotas = crate::hive::quotas::provider_quotas(hive, false);
     let db_drops = recent_db_quota_drops(hive);
     let scorecard = empirical_model_scorecard_14d(hive);
     let quarantined = quarantined_models_7d(hive);

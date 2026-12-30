@@ -488,7 +488,7 @@ impl Hive {
         ops::resolve_open_clarifications(self, tid, agent, "task_done");
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
         self.close_agent_tabs(tid, "end_tasks");
-        if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) { crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs); }
+        if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) { crate::hive::catchup_view::record_influences(self, agent, tid, "end_tasks", infs); }
         let unblocked = self.unblock_dependents(tid);
         let mut entry = json!({"id": tid, "status": "done"});
         if preserve_existing { entry["kept_outcome"] = json!(true); }
@@ -1291,7 +1291,7 @@ impl Hive {
     }
 
     pub(super) fn protected_file_hash(cwd: &std::path::Path, rel: &str) -> Option<String> {
-        std::fs::read(cwd.join(rel)).ok().map(|b| crate::api::hash(&String::from_utf8_lossy(&b)))
+        std::fs::read(cwd.join(rel)).ok().map(|b| crate::util::hash(&String::from_utf8_lossy(&b)))
     }
 
     pub(super) fn snapshot_protected_files(cwd: &std::path::Path, base_ref: &str) -> std::collections::HashMap<String, Option<String>> {

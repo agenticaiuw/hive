@@ -227,7 +227,8 @@ test('check-boundaries passes on current repo and catches synthetic crate, serve
   const report = JSON.parse(execFileSync(process.execPath, [BOUNDARIES, '--json'], { cwd: ROOT, encoding: 'utf8' }));
   assert.equal(report.ok, true, `expected 0 new boundary violations: ${JSON.stringify(report.violations)}`);
   assert.equal(report.summary.trackedCrates, 1);
-  assert.ok(report.summary.trackedServerEdges > 0);
+  assert.equal(report.summary.trackedServerEdges, 0);
+  assert.equal(report.summary.removableAllowlist, 0);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-boundaries-test-'));
   try {

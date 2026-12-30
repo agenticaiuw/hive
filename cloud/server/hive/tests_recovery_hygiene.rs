@@ -54,7 +54,7 @@ fn subagent_stalls_route_to_project_lead_capability_grants_are_deterministic_and
     assert!(crate::ops::request_help(&hive, actor, "orchestrator", "Old escalation", "").unwrap().contains("retired") && hive.db.get("select 1 from requests where node like 'worker:#%'", &[]).is_none());
     hive.tick(); hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash("tok-orch"), "t", ts)); hive.log(0, t_lead, 0, "orchestrator", "Internal chatter");
     let res = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: "/api/orchestrator".into(), query: Default::default(), headers: [("authorization".into(), "Bearer tok-orch".into()), ("host".into(), "127.0.0.1:8790".into())].into(), body: vec![], peer: "127.0.0.1:1".into() });
-    let ao = crate::db::manager::always_on_agents_summary(&hive);
+    let ao = crate::hive::manager::always_on_agents_summary(&hive);
     assert!(hive.db.get("select 1 from log where task_id=? and who='orchestrator'", args!(t_q)).is_none() && res.status == 404 && !ao.to_string().contains("Internal chatter"));
 }
 
@@ -91,7 +91,7 @@ fn index_my_life_persists_durable_memory_dedups_health_gap_and_retires_legacy_pl
     assert_eq!(hive.db.get("select count(*) as n from objects where kind='life_goal'", &[]).unwrap()["n"].as_i64(), Some(0));
     assert!(crate::memory::search(&hive.db, "Jordan Lee grant", "", 10).iter().any(|r| r["tier"] == "contact" && r["name"] == "Jordan Lee"));
     assert!(crate::memory::search(&hive.db, "caffeine cutoff matcha", "profile", 10).iter().any(|r| r["key"] == "caffeine_cutoff"));
-    let brief = crate::db::brief::compile_context_brief(&hive, "", "", None);
+    let brief = crate::hive::brief::compile_context_brief(&hive, "", "", None);
     assert!(s(&brief["brief_text"]).contains("caffeine") || s(&brief["brief_text"]).contains("Operations Grant"));
 
     // 2. One-time deduplicated Health Export gap notice never spams across runs and propagates to known_gaps.
@@ -122,8 +122,8 @@ fn core_vs_personal_rule_separation_gates_personal_worktree_and_utc_rules_by_act
     assert!(!wt_err_without_rule.contains("Blocked command by compiled rule"), "unexpected worktree block without rule: {wt_err_without_rule}");
 
     // Once user activates their personal local-timezone and git worktree rules, Hive enforces both deterministically.
-    crate::db::rules_ops::add_rule(&hive, "Never report timestamps, timelines, or ETAs in UTC; always display times in the local timezone of the device.", "never report timestamps in UTC", "").unwrap();
-    crate::db::rules_ops::add_rule(&hive, "Never create or use Git worktrees in any project.", "never use git worktrees", "").unwrap();
+    crate::ops::add_rule(&hive, "Never report timestamps, timelines, or ETAs in UTC; always display times in the local timezone of the device.", "never report timestamps in UTC", "").unwrap();
+    crate::ops::add_rule(&hive, "Never create or use Git worktrees in any project.", "never use git worktrees", "").unwrap();
     let cid2 = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Document caching','Document caching','working',?,'checklist',1,1)", args!(req, aid));
     assert!(hive.tool_inner("end_tasks", &json!({"task": cid2, "done": true, "outcome": utc_out}), aid, root).unwrap_err().contains("UTC"));
     assert_eq!(hive.check_end_turn_copy_gates(root, utc_out, "").unwrap_err().0, "raw utc timestamp");

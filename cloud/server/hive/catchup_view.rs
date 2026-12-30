@@ -1,6 +1,6 @@
 //! Floating Agent Catch-Up view (since-last-checked progress review), cloud-synced UI input drafts,
 //! normalized contrastive rule/memory influence capture, and task workspace decision/summary wrappers.
-use crate::{db::{now, Db}, hive::Hive, ops};
+use crate::{args, db::{now, Db}, hive::Hive, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -785,7 +785,7 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     }
     if let Some(ref sub) = backing_sub {
         let (sub_tid, sub_aid, sub_name) = (sub["id"].as_i64().unwrap_or(0), sub["agent_id"].as_i64().unwrap_or(0), s(&sub["title"]));
-        let (s_act, _, _) = crate::db::manager_autopsy::resolve_timing(sub, crate::db::timing_analytics::task_duration(hive, sub, ts_now), ts_now);
+        let (s_act, _, _) = crate::hive::manager_autopsy::resolve_timing(sub, crate::hive::timing_analytics::task_duration(hive, sub, ts_now), ts_now);
         backing_sub_act_ms = s_act.max(0);
         let mut sub_steps = if sub_aid > 0 && sub_aid != aid { hive.db.all("select id, at, who, text from log where (task_id=?1 or agent_id=?2) and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','agent') and who!='orchestrator' order by id desc limit 120", args!(sub_tid, sub_aid)) } else { hive.db.all("select id, at, who, text from log where task_id=?1 and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','agent') and who!='orchestrator' order by id desc limit 120", args!(sub_tid)) };
         sub_steps.reverse();
@@ -828,7 +828,7 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
         if fu["non_blocking"] == true { row["follow_up"] = fu; }
     }
     ops::enrich_task_deps(hive, &mut row);
-    crate::db::manager_autopsy::enrich_task_timing(hive, &mut row, ts_now);
+    crate::hive::manager_autopsy::enrich_task_timing(hive, &mut row, ts_now);
     if let Some(ref sub) = backing_sub {
         row["timing_paused"] = json!(false);
         let sub_start = sub["started_at"].as_i64().filter(|&v| v > 0).or_else(|| sub["at"].as_i64().filter(|&v| v > 0)).unwrap_or(0);
@@ -840,7 +840,7 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
             row["active_mins"] = json!(((total_act as f64 / 60_000.0) * 100.0).round() / 100.0);
         }
     }
-    let controls = crate::db::settings_catalog::hydrate_controls(hive, &s(&row["controls_json"]));
+    let controls = crate::hive::settings_catalog::hydrate_controls(hive, &s(&row["controls_json"]));
     row["controls"] = json!(controls);
     let folder_pb = { let f = hive.task_folder(tid); (!f.trim().is_empty()).then(|| std::path::PathBuf::from(f)) };
     let mut git_cache: HashMap<String, Option<(String, usize, usize)>> = HashMap::new();

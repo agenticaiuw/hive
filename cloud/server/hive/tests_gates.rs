@@ -114,17 +114,17 @@ fn pause_outcome_rejects_dangling_pointers_and_preserves_rich_prior_drafts() {
     assert_eq!((s(&after_bad["status"]), s(&after_bad["outcome"])), ("working".into(), rich.clone()));
     let delta = "1. First form submitted.\n2. Remaining application drafts are ready for approval.";
     assert_eq!(post_end(ext_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
-    let p1 = crate::db::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap();
+    let p1 = crate::hive::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap();
     let h1 = p1["outcome_history"].as_array().unwrap();
     assert_eq!((s(&p1["outcome"]).as_str(), h1.len(), p1["outcome_rev_count"].as_i64()), (delta, 2, Some(2)));
     assert_eq!((s(&h1[0]["outcome"]).as_str(), h1[0]["rev"].as_i64(), h1[0]["is_current"].as_bool()), (rich.as_str(), Some(1), Some(false)));
     assert_eq!((s(&h1[1]["outcome"]).as_str(), h1[1]["rev"].as_i64(), h1[1]["is_current"].as_bool()), (delta, Some(2), Some(true)));
     // Idempotent repeat of identical outcome must NOT create a duplicate archived revision.
     assert_eq!(post_end(ext_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
-    assert_eq!(crate::db::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap()["outcome_history"].as_array().unwrap().len(), 2);
+    assert_eq!(crate::hive::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap()["outcome_history"].as_array().unwrap().len(), 2);
     // Completing the task archives v2 (with its outcome_html) and serves archived HTML via ?rev=<id>.
     assert_eq!(post_end(ext_tid, json!({"done": true, "outcome": "All applications submitted.", "outcome_html": "<div>v3 final</div>"})).status, 200);
-    let p2 = crate::db::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap();
+    let p2 = crate::hive::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap();
     let h2 = p2["outcome_history"].as_array().unwrap();
     assert_eq!((h2.len(), s(&h2[0]["outcome"]).as_str(), s(&h2[1]["outcome"]).as_str(), s(&h2[2]["outcome"]).as_str()), (3, rich.as_str(), delta, "All applications submitted."));
     let v2_id = h2[1]["id"].as_i64().unwrap();
@@ -135,7 +135,7 @@ fn pause_outcome_rejects_dangling_pointers_and_preserves_rich_prior_drafts() {
     let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Review grant drafts", "quote": "Grant drafts", "estimated_mins": 10}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
     hive.db.run("update tasks set outcome=? where id=?", args!(rich.clone(), sub_tid));
     hive.tool_inner("end_tasks", &json!({"task": sub_tid, "done": false, "why": "Updated status", "need": "Approve Draft B", "outcome": "Second status note: budget line verified.", "options": [{"label": "Approve Draft B", "recommended": true}]}), aid, root_tid).unwrap();
-    let sub_p = crate::db::catchup_view::task_outcome_payload(&hive, sub_tid).unwrap();
+    let sub_p = crate::hive::catchup_view::task_outcome_payload(&hive, sub_tid).unwrap();
     let sub_h = sub_p["outcome_history"].as_array().unwrap();
     assert_eq!((sub_h.len(), s(&sub_h[0]["outcome"]).as_str(), s(&sub_h[1]["outcome"]).as_str()), (2, rich.as_str(), "Second status note: budget line verified."));
     let empty_tid = hive.add_task(req_id, &json!({"title": "Email outreach", "quote": "Draft outreach", "nodes": ["vm"], "mode": "direct"}));
@@ -202,7 +202,7 @@ fn native_ask_owner_and_end_tasks_support_structured_fields_and_backwards_compat
     let ask_res = hive.tool_inner("ask_owner", &json!({"question": "Confirm application details", "grounded_in": "Mapped 20 SMApply fields", "fields": fields}), aid, root_tid).unwrap();
     assert!(s(&ask_res).contains("Paused and presented options"));
     let root_cl = ops::open_clarify_for(&hive, root_tid);
-    let root_out = crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
+    let root_out = crate::hive::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
     assert_eq!((root_cl["fields"].as_array().map(Vec::len), s(&root_cl["fields"][1]["default"]), root_cl["options"].as_array().map(Vec::len), root_out["clarify"]["fields"].as_array().map(Vec::len)), (Some(4), "12 months".into(), Some(1), Some(4)));
 
     // 2. Native end_tasks(done=false, fields=...) on a checklist sibling isolates per-task clarify payloads
@@ -1023,11 +1023,11 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     let sub_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,depends_on,at,updated) values(?,'demo','OpenSub','q','[\"vm\"]','normal','open','direct',?,?,?)", args!(open_sub_req, cap_root, ts, ts));
     let mk_ck = |title: &str| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo',?,'q','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(title, cap_aid, ts, ts));
     let (k1, k2, k3) = (mk_ck("Step 1"), mk_ck("Step 2"), mk_ck("Step 3"));
-    let st_batch = crate::db::catchup_view::start_tasks_batch(&hive, &json!({"tasks": [k1, k2, k3]})).unwrap();
+    let st_batch = crate::hive::catchup_view::start_tasks_batch(&hive, &json!({"tasks": [k1, k2, k3]})).unwrap();
     assert_eq!((st_of(k1).as_str(), st_of(k2).as_str(), st_of(k3).as_str(), st_batch["queued_overflow"].as_array().unwrap().len()), ("working", "open", "open", 2));
     // Even if k1 logged 1 second ago, starting k2 immediately demotes k1 with zero 120s lag.
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Working right now')", args!(ts - 1_000, cap_aid, k1));
-    let st_swap = crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": k2})).unwrap();
+    let st_swap = crate::hive::catchup_view::start_tasks_batch(&hive, &json!({"task": k2})).unwrap();
     assert_eq!((st_of(k1).as_str(), st_of(k2).as_str(), &st_swap["demoted_to_open"]), ("open", "working", &json!([k1])));
     // Force 3 fresh working tasks (2s old) -> tick() immediately demotes 2 without waiting 180s.
     hive.db.run("update tasks set status='working', started_at=?, phase_changed_at=?, updated=? where id in (?,?,?)", args!(ts - 2_000, ts - 2_000, ts - 2_000, k1, k2, k3));

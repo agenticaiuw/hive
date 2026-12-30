@@ -1,14 +1,32 @@
 //! Hive's brain: task scheduling, unified Codex/Claude subprocess runner, HTTP MCP server, and orchestrator planner.
 
+pub mod approvals;
+pub mod brief;
 mod browser_tabs;
 mod bug_class;
+pub mod builtin_apps;
+pub mod catchup_view;
 mod gates;
+pub mod kb_view;
+pub mod manager;
+pub mod manager_autopsy;
+pub mod ops;
 mod outcome_gate;
+pub(crate) mod outcome_live;
 mod parking;
 pub mod model_routing;
 pub mod planner;
 pub mod project_lead;
+pub mod project_rename;
+pub(crate) mod quotas;
+pub mod rule_proposals;
+pub mod rule_triage;
+pub(crate) mod session_leases;
 pub mod session_naming;
+pub mod settings_catalog;
+pub mod setup;
+pub mod timing_analytics;
+pub mod voice_tts;
 pub mod router;
 pub mod runner;
 pub(crate) mod scheduler;
@@ -41,8 +59,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,8 +134,6 @@ pub struct Hive {
     pub(super) planning: AtomicBool,
     pub(crate) pending_restart: AtomicBool,
     pub(crate) reinstall_lock: Mutex<()>,
-    pub(super) changed: (Mutex<u64>, Condvar),
-    state_ver: AtomicU64,
     pub(crate) mcp: Mutex<HashMap<String, (i64, u64)>>,
     pub(crate) runner_epoch: Mutex<HashMap<i64, u64>>,
     pub moved_to: Mutex<Option<String>>,
@@ -128,7 +144,6 @@ pub struct Hive {
     pub(super) ui_elements: Mutex<UiElementsCache>,
     pub(super) agent_tabs: Mutex<HashMap<i64, Vec<browser_tabs::TrackedAgentTab>>>,
     pub(crate) token_cache: Mutex<TokenCache>,
-    pub(crate) hive_rules_cache: Mutex<HashMap<PathBuf, (u128, Vec<Value>)>>,
     pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
     pub(crate) sent_ids: Mutex<HashMap<String, (Instant, Value)>>,
     pub(crate) external_active: Mutex<HashMap<i64, i64>>,
@@ -160,19 +175,8 @@ pub(crate) fn node_online(n: &Value) -> bool {
     n["seen"].as_i64().unwrap_or(0) > now() - 90_000 && (n["id"] != PHONE_ID || hive_phone::connected())
 }
 
-pub(crate) fn list_values(v: &Value) -> Vec<Value> {
-    match v {
-        Value::String(t) => serde_json::from_str(t).unwrap_or(Value::Null),
-        o => o.clone(),
-    }
-    .as_array()
-    .cloned()
-    .unwrap_or_default()
-}
-
-pub fn list(v: &Value) -> Vec<String> {
-    list_values(v).iter().filter_map(|x| x.as_str().map(String::from)).collect()
-}
+pub(crate) use crate::domain::{ended, list_values, split_trailing_end_turn};
+pub use crate::domain::list;
 
 pub(super) fn names(tools: &[Value]) -> String {
     let mut n: Vec<String> = tools.iter().map(|t| s(&t["name"])).collect();
@@ -192,23 +196,7 @@ pub(super) fn end_schema() -> Value {
     })
 }
 
-pub(super) fn ended(text: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(text.trim()).ok().filter(|v| v["done"].is_boolean())
-}
 
-pub(crate) fn split_trailing_end_turn(text: &str) -> (&str, Option<String>) {
-    let trimmed = text.trim();
-    if ended(trimmed).is_some() { return ("", Some(trimmed.into())); }
-    if !trimmed.ends_with('}') { return (trimmed, None); }
-    for (idx, _) in trimmed.rmatch_indices('{') {
-        let tail = &trimmed[idx..];
-        if !tail.contains("\"done\"") { continue; }
-        if ended(tail).is_some() {
-            return (trimmed[..idx].trim_end(), Some(tail.into()));
-        }
-    }
-    (trimmed, None)
-}
 
 impl Hive {
     pub fn new(
@@ -238,8 +226,6 @@ impl Hive {
             planning: AtomicBool::new(false),
             pending_restart: AtomicBool::new(false),
             reinstall_lock: Mutex::new(()),
-            changed: (Mutex::new(0), Condvar::new()),
-            state_ver: AtomicU64::new(0),
             mcp: Mutex::new(HashMap::new()),
             runner_epoch: Mutex::new(HashMap::new()),
             moved_to: Mutex::new(None),
@@ -250,7 +236,6 @@ impl Hive {
             ui_elements: Mutex::new(HashMap::new()),
             agent_tabs: Mutex::new(HashMap::new()),
             token_cache: Mutex::new(TokenCache { rev: u64::MAX, ..Default::default() }),
-            hive_rules_cache: Mutex::new(HashMap::new()),
             rule_refs_cache: Mutex::new(HashMap::new()),
             sent_ids: Mutex::new(HashMap::new()),
             external_active: Mutex::new(HashMap::new()),
@@ -262,7 +247,7 @@ impl Hive {
             vitals: Mutex::new(crate::vitals::VitalsCache::default()),
             warm_pool,
         });
-        crate::db::builtin_apps::seed_builtin_apps(&hive);
+        crate::hive::builtin_apps::seed_builtin_apps(&hive);
         hive.hydrate_agent_tabs();
         project_lead::dedupe_projects(&hive);
         project_lead::merge_duplicate_session_agents(&hive);
@@ -312,7 +297,7 @@ impl Hive {
     }
 
     pub fn state_ver(&self) -> u64 {
-        self.state_ver.load(Ordering::Acquire)
+        self.db.state_ver()
     }
 
     pub(super) fn is_stub(&self) -> bool {
@@ -364,7 +349,7 @@ impl Hive {
             None if root.as_object_mut().is_some_and(|m| m.remove(provider).is_some()) => {}
             _ => return,
         }
-        let tmp = state.join(format!("provider-catalog-cache.{}.tmp", crate::api::random(8)));
+        let tmp = state.join(format!("provider-catalog-cache.{}.tmp", crate::util::random(8)));
         if std::fs::write(&tmp, root.to_string()).is_ok() && std::fs::rename(&tmp, &path).is_err() { let _ = std::fs::remove_file(&tmp); }
     }
 
@@ -608,11 +593,11 @@ impl Hive {
     pub fn start_phone(&self) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let token = crate::api::random(24);
+            let token = crate::util::random(24);
             self.db.run("delete from tokens where node='phone:iPhone'", &[]);
             self.db.run(
                 "insert into tokens(hash, node, at) values(?,?,?)",
-                args!(crate::api::hash(&token), "phone:iPhone", now()),
+                args!(crate::util::hash(&token), "phone:iPhone", now()),
             );
             hive_phone::start(
                 self.state.clone(),
@@ -622,33 +607,15 @@ impl Hive {
     }
 
     pub fn bump(&self) {
-        self.state_ver.fetch_add(1, Ordering::Release);
-        *self.changed.0.lock().unwrap() += 1;
-        self.changed.1.notify_all();
+        self.db.bump();
     }
 
     pub fn bump_quiet(&self) {
-        *self.changed.0.lock().unwrap() += 1;
-        self.changed.1.notify_all();
+        self.db.bump_quiet();
     }
 
-    pub fn wait_until<T>(&self, ms: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
-        let end = Instant::now() + Duration::from_millis(ms);
-        loop {
-            let seen = *self.changed.0.lock().unwrap();
-            if let Some(v) = f() {
-                return Some(v);
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            let g = self.changed.0.lock().unwrap();
-            if *g != seen {
-                continue;
-            }
-            let _ = self.changed.1.wait_timeout(g, left.min(Duration::from_secs(5))).unwrap();
-        }
+    pub fn wait_until<T>(&self, ms: u64, f: impl FnMut() -> Option<T>) -> Option<T> {
+        self.db.wait_until(ms, f)
     }
 
     fn device_tool_domain(tool: &str) -> Option<&'static str> { ["mac_", "browser_", "phone_", "windows_"].into_iter().find(|p| tool.starts_with(p)).map(|p| p.trim_end_matches('_')) }
@@ -987,12 +954,12 @@ impl Hive {
 
     pub(crate) fn note_external_active(&self, aid: i64) { if aid <= 0 || self.is_hive_managed_worker(aid) || self.is_worker_running(aid) { return; } let mut g = self.external_active.lock().unwrap(); let ts = now(); if g.len() > 256 { g.retain(|_, v| ts.saturating_sub(*v) <= 300_000); } g.insert(aid, ts); }
     pub(crate) fn trigger_worker_turn(self: &Arc<Self>, agent: i64, text: String) { self.spawn_turn(agent, text); }
-    pub(crate) fn clear_external_active(&self, aid: i64) { crate::api::session_sync::clear_external_active(self, aid); }
+    pub(crate) fn clear_external_active(&self, aid: i64) { session_leases::clear_external_active(self, aid); }
     pub(crate) fn is_external_recently_active(&self, aid: i64, window_ms: i64) -> bool { aid > 0 && self.external_active.lock().unwrap().get(&aid).is_some_and(|&ts| now().saturating_sub(ts) <= window_ms) }
-    pub(crate) fn active_coordinator(&self, aid: i64) -> Option<(String, bool)> { crate::api::session_sync::active_coordinator(self, aid) }
-    pub(crate) fn attach_coordinator_lease(&self, row: &mut Value, aid: i64) { crate::api::session_sync::attach_coordinator_lease(self, row, aid); }
-    pub(crate) fn annotate_session_coordinators(&self, rows: &mut [Value]) { crate::api::session_sync::annotate_session_coordinators(self, rows); }
-    pub(crate) fn annotate_inspect_coordinator(&self, v: Value) -> Value { crate::api::session_sync::annotate_inspect_coordinator(self, v) }
+    pub(crate) fn active_coordinator(&self, aid: i64) -> Option<(String, bool)> { session_leases::active_coordinator(self, aid) }
+    pub(crate) fn attach_coordinator_lease(&self, row: &mut Value, aid: i64) { session_leases::attach_coordinator_lease(self, row, aid); }
+    pub(crate) fn annotate_session_coordinators(&self, rows: &mut [Value]) { session_leases::annotate_session_coordinators(self, rows); }
+    pub(crate) fn annotate_inspect_coordinator(&self, v: Value) -> Value { session_leases::annotate_inspect_coordinator(self, v) }
 
     pub fn sync_external_agent_meta(&self, aid: i64, provider: &str, model: &str, effort: &str) -> bool {
         let (prov, mdl, eff) = (short(provider.trim(), 48), short(model.trim(), 96), short(effort.trim(), 32));
@@ -1033,7 +1000,7 @@ impl Hive {
         })
     }
 
-    pub(crate) fn build_agy_continuity_prompt(&self, agent_id: i64, sid: &str, folder: &str, msgs: &[String]) -> String { crate::api::session_sync::continuity_prompt(self, agent_id, sid, folder, msgs) }
+    pub(crate) fn build_agy_continuity_prompt(&self, agent_id: i64, sid: &str, folder: &str, msgs: &[String]) -> String { session_leases::continuity_prompt(self, agent_id, sid, folder, msgs) }
 
     pub(crate) fn parse_agy_wake_result(exit_ok: bool, out: &str) -> Result<Option<String>, &'static str> {
         if out.contains("HIVE_WAKE_BUSY") || out.contains("HIVE_BUSY") { Err("busy") }
@@ -1110,7 +1077,7 @@ impl Hive {
         let mut folder = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id)).and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok()).and_then(|c| c["folder"].as_str().map(String::from)).unwrap_or_default();
         if folder.trim().is_empty() { folder = self.db.get("select p.path from tasks t join projects p on lower(p.slug)=lower(t.project) where t.id=?", args!(task_id)).map(|r| s(&r["path"])).unwrap_or_default(); }
         let agent_row = self.db.get("select a.id, coalesce(a.role,'') as role, coalesce(a.kind,'') as kind, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id))
-            .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.role,'') as role, coalesce(a.kind,'') as kind, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where coalesce(a.role,'')!='subagent' and {} order by case when a.role='external' or a.kind='claude' then 0 else 1 end, a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
+            .or_else(|| { let (raw, bare) = crate::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.role,'') as role, coalesce(a.kind,'') as kind, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where coalesce(a.role,'')!='subagent' and {} order by case when a.role='external' or a.kind='claude' then 0 else 1 end, a.id desc limit 1", crate::ops::SESSION_NAME_SQL), args!(raw, bare)) });
         let (aid, saved_thread) = (agent_row.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0), agent_row.as_ref().map(|r| s(&r["thread"])).unwrap_or_default());
         if aid > 0 && (agent_row.as_ref().is_some_and(|r| s(&r["role"]) != "external" && s(&r["kind"]) != "claude") || self.is_worker_running(aid)) {
             return Err("transferred");

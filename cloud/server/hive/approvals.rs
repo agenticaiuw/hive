@@ -1,5 +1,5 @@
 //! Owner approval gates, always-allow policies, and structured clarification trajectories.
-use crate::{db::now, hive::Hive};
+use crate::{args, db::now, hive::Hive};
 use super::ops::{delete_object, list_objects, put_object, save_object, update_object};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
@@ -528,7 +528,7 @@ pub fn create_approval_with_context(hive: &Hive, ids: (i64, i64), what: (&str, &
         }
         return ex;
     }
-    let id = format!("apr-{}", crate::api::random(8));
+    let id = format!("apr-{}", crate::util::random(8));
     hive.db.run("insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,preview_html,exec_json,payload_hash,target_app,target_url,project,folder,purpose,status) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')", args!(id.clone(), now(), task_id, agent_id, tool, action, summary, detail, html, exec_s, payload_hash, target_app.trim(), target_url.trim(), project, folder, purpose));
     hive.log(agent_id, task_id, 0, "needs you", &format!("Approval {id}: {}", short(summary, 220)));
     hive.bump();
@@ -932,7 +932,7 @@ pub fn answer_clarification_with_delivery(hive: &Arc<Hive>, task_id: i64, b: &Va
     hive.db.run("update tasks set status='working', needs_kind='', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status='needs'", args!(ts, task_id));
     resolve_open_clarifications(hive, task_id, 0, "answered");
     if crate::db::view_guard::is_clarify_only_view(&prior_view) {
-        let _ = crate::db::ops::set_task_view_checked(hive, task_id, "", &Value::Null, false);
+        let _ = crate::ops::set_task_view_checked(hive, task_id, "", &Value::Null, false);
     } else {
         hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(ts, task_id));
     }

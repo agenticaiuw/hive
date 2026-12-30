@@ -17,19 +17,11 @@ export const TRACKED_CRATE_EDGES = new Map([
   ['hive-server -> hive-phone', 'Phase 4: move phone wire/link protocol types into hive-protocol'],
 ]);
 
-// Ratchet-locked Phase 2 debt allowlist for cloud/server/ (may only shrink to 0; any NEW edge fails).
-export const TRACKED_SERVER_EDGES = new Set([
-  ...Object.entries({
-    'db/approvals.rs': ['api', 'hive'], 'db/builtin_apps.rs': ['api', 'edge', 'hive'],
-    'db/ops.rs': ['api', 'edge', 'hive', 'vm'], 'db/settings_catalog.rs': ['edge', 'hive', 'mdm'],
-    'mdm/mod.rs': ['hive'], 'edge.rs': ['api'], 'vitals.rs': ['api'], 'vm.rs': ['api'],
-  }).flatMap(([f, ds]) => ds.map(d => `${f} -> ${d}`)),
-  ...['brief', 'catchup_view', 'embeddings', 'kb_view', 'manager', 'manager_autopsy', 'memory', 'mod', 'outcome_diff', 'project_rename', 'rule_proposals', 'rule_triage', 'rules_ops', 'setup', 'timing_analytics', 'voice_tts'].map(f => `db/${f}.rs -> hive`),
-  ...['mod', 'model_routing', 'project_lead', 'router', 'runner', 'scheduler', 'session_naming', 'tool_helpers', 'tool_one_way', 'tools', 'verifier'].map(f => `hive/${f}.rs -> api`),
-]);
+// Ratchet-locked Phase 2 debt allowlist for cloud/server/ (cleanly retired: 43 -> 0).
+export const TRACKED_SERVER_EDGES = new Set([]);
 
 const SERVER_LAYERS = new Set(['api', 'cred', 'db', 'edge', 'hive', 'mdm', 'vitals', 'vm', 'http', 'pairing', 'util', 'domain', 'routing', 'verifier', 'scheduler', 'runtime']);
-const ROOT_ALIASES = { memory: 'db', ops: 'db', tools: 'hive', planner: 'hive', random: 'api', setup: 'vm', migrate: 'vm' };
+const ROOT_ALIASES = { memory: 'db', ops: 'hive', tools: 'hive', planner: 'hive', random: 'util', setup: 'vm', migrate: 'vm' };
 const DB_FORBIDDEN = new Set(['api', 'hive', 'edge', 'mdm', 'vm', 'vitals', 'cred', 'http', 'pairing', 'scheduler', 'routing', 'verifier', 'runtime']);
 const MDM_FORBIDDEN = new Set(['api', 'hive', 'scheduler']);
 const TEST_RS_RE = /(?:^|\/)(?:tests?(?:_[^/]*)?|[^/]+_tests?)\.rs$/;

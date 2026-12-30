@@ -1105,8 +1105,8 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     let apr = ops::create_approval(&hive, (parent_tid, aid), ("mac_shell", "restart_hive"), ("Restart and reinstall Hive.app on your Mac", "package.sh mac-install", "h-restart"), ("Hive", ""));
     let res_v = call_j("POST", "/api/approvals/resolve-event", &[], br#"{"event":"restart_hive","detail":"Owner clicked Install Update in Hive for Mac"}"#);
     assert_eq!((res_v["resolved_count"].as_u64(), res_v["resolved_ids"].as_array().unwrap().iter().any(|x| x == &apr["id"]), ops::list_approvals(&hive, "pending").len()), (Some(1), true, 0));
-    assert!(crate::db::builtin_apps::marketplace_urls_from(&hive, None).is_empty() && crate::db::builtin_apps::marketplace_urls_from(&hive, Some("https://a.example/index.json, https://b.example/api/marketplace/index.json, https://a.example/index.json")) == vec!["https://a.example/index.json", "https://b.example/api/marketplace/index.json"]);
-    assert!(crate::db::builtin_apps::core_bundles(None).is_empty());
+    assert!(crate::hive::builtin_apps::marketplace_urls_from(&hive, None).is_empty() && crate::hive::builtin_apps::marketplace_urls_from(&hive, Some("https://a.example/index.json, https://b.example/api/marketplace/index.json, https://a.example/index.json")) == vec!["https://a.example/index.json", "https://b.example/api/marketplace/index.json"]);
+    assert!(crate::hive::builtin_apps::core_bundles(None).is_empty());
     {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1131,7 +1131,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
             }
         });
         crate::edge::save_config(&hive.db, &json!({"enabled": false, "worker_url": format!("http://127.0.0.1:{port}"), "edge_token": "edge-mkt-tok"})).unwrap();
-        assert_eq!(crate::db::builtin_apps::marketplace_urls_from(&hive, None), vec![format!("http://127.0.0.1:{port}/api/marketplace/index.json")]);
+        assert_eq!(crate::hive::builtin_apps::marketplace_urls_from(&hive, None), vec![format!("http://127.0.0.1:{port}/api/marketplace/index.json")]);
         ops::save_app(&hive, &json!({"slug":"clip-kit","title":"Clip Kit","description":"By alice@example.com","html":"<main>Key sk-live9876543210abcd</main>"})).unwrap();
         let patched_meta = call_j("PATCH", "/api/apps/clip-kit", &[], br#"{"repo_url":"https://github.com/example/clip-kit"}"#);
         assert_eq!(patched_meta["repo_url"].as_str(), Some("https://github.com/example/clip-kit"));
@@ -1142,7 +1142,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
         assert_eq!((pub_v["ok"].as_bool(), pub_v["slug"].as_str(), pub_v["sha256"].as_str(), pub_v["url"].as_str(), pub_v["stripped_count"].as_u64().unwrap_or(0) >= 3), (Some(true), Some("clip-kit"), Some(bsha.as_str()), Some(format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit").as_str()), true));
         assert!(call_j("GET", "/api/addons/marketplace", &[("q", "clip")], b"")["addons"].as_array().unwrap().iter().any(|a| a["slug"] == "clip-kit"));
         assert_eq!(ops::install_addon(&hive, &format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit")).unwrap()["app"]["slug"], "clip-kit");
-        assert!(crate::db::builtin_apps::download_addon_bundle(&json!({"url": format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit"), "sha256": bsha}), "").is_err());
+        assert!(crate::hive::builtin_apps::download_addon_bundle(&json!({"url": format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit"), "sha256": bsha}), "").is_err());
         srv.join().unwrap();
     }
     // 9-11. Built-in Kokoro TTS settings, native Index My Life config, mark-all-read, external-checklist device propagation, and slim /api/state.

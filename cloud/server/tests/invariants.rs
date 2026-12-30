@@ -1,7 +1,7 @@
 //! Formal DAG, scope-isolation, citation panic-freedom, bugfix-gate, and HTTP latency invariants.
 
 use hive_protocol::rules::{extract_rule_citations, is_protected_path};
-use hive_server::{api, db::{self, ops, Db}, hive::{Engine, Hive}, http};
+use hive_server::{api, db::{self, Db}, hive::{self, ops, Engine, Hive}, http};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use stateright::{Checker, Model, Property};
@@ -107,7 +107,7 @@ proptest! {
         for (step, op) in ops_seq.into_iter().enumerate() {
             let ck = cks[step % cks.len()];
             match op {
-                0 => { let _ = db::catchup_view::start_tasks_batch(&hive, &json!({"task": ck})); }
+                0 => { let _ = hive::catchup_view::start_tasks_batch(&hive, &json!({"task": ck})); }
                 1 => { let (ok, txt, _) = hive.run_tool("spawn_subagent", &json!({"title": format!("S{step}"), "prompt": "Work", "provider": "codex", "model": "gpt-6.1-sol", "effort": "low", "target_tasks": [ck]}), aid, root); if ok { if let Some(id) = serde_json::from_str::<Value>(&txt).ok().and_then(|v| v["task_id"].as_i64()) { subs.push(id); } } }
                 2 => { if let Some(sid) = subs.pop() { let _ = hive.pause_task(sid); } }
                 3 => { if let Some(sid) = subs.pop() { let _ = hive.end_task(sid, &json!({"done": false, "is_error": true, "why": "Err", "need": "Fix"})); } }

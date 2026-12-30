@@ -316,7 +316,7 @@ fn observability_health_and_embeddings_http_endpoints_work() {
     let srj: Value = serde_json::from_slice(&sr.body).unwrap();
     assert!(srj["count"].as_u64().unwrap_or(0) >= 1, "srj={srj}");
 
-    let kh = crate::db::manager::health_report(&hive);
+    let kh = crate::hive::manager::health_report(&hive);
     assert!(kh["embeddings"]["total"].as_i64().unwrap_or(0) >= 1);
 }
 

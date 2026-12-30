@@ -79,14 +79,14 @@ impl Hive {
             let _ = self.apply_parked_row(aid, task_id, &json!({}), ts, false); self.bump();
         }
         for uid in to_unblock { self.unblock_dependents(uid); }
-        let unblocked = crate::db::catchup_view::unblock_dependents_released(self, task_id, Some("parked"));
+        let unblocked = crate::hive::catchup_view::unblock_dependents_released(self, task_id, Some("parked"));
         if pid > 0 && pid != task_id { self.drain_ready_subagent_slots(pid); }
         Ok(json!({"ok": true, "id": task_id, "status": "idle", "progress": PARKED_PROGRESS, "unblocked": unblocked}))
     }
 
     pub(crate) fn park_checklist_task_from_tool(self: &Arc<Self>, agent: i64, tid: i64, item: &Value, ts: i64) -> Result<Value, String> {
         self.apply_parked_row(agent, tid, item, ts, true)?;
-        let unblocked = crate::db::catchup_view::unblock_dependents_released(self, tid, Some("parked"));
+        let unblocked = crate::hive::catchup_view::unblock_dependents_released(self, tid, Some("parked"));
         let mut entry = json!({"id": tid, "status": "idle", "parked": true, "progress": PARKED_PROGRESS});
         if !unblocked.is_empty() { entry["unblocked"] = json!(unblocked); }
         Ok(entry)
@@ -97,7 +97,7 @@ impl Hive {
         if self.apply_parked_row(agent, task, e, ts, false).is_err() { return false; }
         ops::expire_takeover_approvals(self, agent); self.advance_or_set_agent_status(agent, "idle");
         self.release_all(agent); self.demote_assigned_target_tasks(task, ts);
-        let _ = crate::db::catchup_view::unblock_dependents_released(self, task, Some("parked"));
+        let _ = crate::hive::catchup_view::unblock_dependents_released(self, task, Some("parked"));
         self.monitors.lock().unwrap().remove(&task); self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent); self.evidence.lock().unwrap().remove(&agent);
         self.bump(); true

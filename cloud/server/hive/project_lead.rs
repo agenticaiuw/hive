@@ -140,16 +140,7 @@ pub fn dedupe_projects(hive: &Hive) -> usize {
     merged
 }
 
-pub fn is_named_project(slug: &str) -> bool {
-    let trimmed = slug.trim();
-    !trimmed.is_empty()
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && !matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "general" | "_general" | "scratch"
-        )
-}
+pub use crate::domain::project::{canonical_project_slug_from_list, is_named_project};
 
 fn norm_path(raw: &str) -> String {
     let t = raw.trim();
@@ -158,34 +149,6 @@ fn norm_path(raw: &str) -> String {
     } else {
         t.to_string()
     }
-}
-
-/// Resolves a raw project string (slug, title, or folder path) against a project list.
-pub fn canonical_project_slug_from_list(raw: &str, projects: &[Value]) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let low = trimmed.to_ascii_lowercase();
-    let np = norm_path(trimmed).to_ascii_lowercase();
-    for p in projects {
-        let slug = s(&p["slug"]).trim().to_string();
-        if slug.is_empty() {
-            continue;
-        }
-        if slug.to_ascii_lowercase() == low {
-            return slug;
-        }
-        let title = s(&p["title"]).trim().to_string();
-        if !title.is_empty() && title.to_ascii_lowercase() == low {
-            return slug;
-        }
-        let path = norm_path(&s(&p["path"]));
-        if !path.is_empty() && path.to_ascii_lowercase() == np {
-            return slug;
-        }
-    }
-    trimmed.to_string()
 }
 
 /// Looks up `(canonical_slug, title, normalized_path)` for a project slug, title, or path.
@@ -814,10 +777,10 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             s(&rep["need"]),
         );
         let sr = first_nonempty(&[&log_txt, &out_s, &why_s, &prog_s, &need_s]);
-        let dev = crate::api::task_device_label(&rep, nodes);
-        let is_err = crate::db::ops::is_needs_error_row(&rep);
-        let has_apr = crate::db::ops::has_pending_approval(hive, aid, rep_tid);
-        let nk = if has_apr { "owner" } else { crate::db::ops::row_needs_kind(&rep, true) };
+        let dev = crate::domain::task_device_label(&rep, nodes);
+        let is_err = crate::ops::is_needs_error_row(&rep);
+        let has_apr = crate::ops::has_pending_approval(hive, aid, rep_tid);
+        let nk = if has_apr { "owner" } else { crate::ops::row_needs_kind(&rep, true) };
         let raw_st = s(&rep["eff_status"]);
         let st = if is_err {
             "error".to_string()
@@ -839,13 +802,13 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             "has_pending_approval": has_apr,
             "human_required": human_req,
             "why": short(why_s.trim(), 320),
-            "need": short(crate::db::ops::summary_text(&need_s), 500),
+            "need": short(crate::ops::summary_text(&need_s), 500),
             "model": s(&r["model"]),
             "effort": s(&r["effort"]),
             "has_history": true,
             "prompt": s(&rep["quote"]),
-            "summary": crate::db::ops::summary_text(sr),
-            "activity": crate::db::ops::summary_text(sr),
+            "summary": crate::ops::summary_text(sr),
+            "activity": crate::ops::summary_text(sr),
             "device": dev,
             "started_at": rep["started_at"].as_i64().unwrap_or(0),
             "at": rep["at"].as_i64().unwrap_or(0),
@@ -891,9 +854,9 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             s(&t["need"]),
         );
         let sr = first_nonempty(&[&log_txt, &out_s, &why_s, &prog_s, &need_s]);
-        let is_err = crate::db::ops::is_needs_error_row(&t);
-        let has_apr = crate::db::ops::has_pending_approval(hive, 0, tid);
-        let nk = if has_apr { "owner" } else { crate::db::ops::row_needs_kind(&t, true) };
+        let is_err = crate::ops::is_needs_error_row(&t);
+        let has_apr = crate::ops::has_pending_approval(hive, 0, tid);
+        let nk = if has_apr { "owner" } else { crate::ops::row_needs_kind(&t, true) };
         let st = if is_err {
             "error".to_string()
         } else {
@@ -912,14 +875,14 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             "has_pending_approval": has_apr,
             "human_required": human_req,
             "why": short(why_s.trim(), 320),
-            "need": short(crate::db::ops::summary_text(&need_s), 500),
+            "need": short(crate::ops::summary_text(&need_s), 500),
             "model": s(&t["model"]),
             "effort": s(&t["effort"]),
             "has_history": true,
             "prompt": s(&t["quote"]),
-            "summary": crate::db::ops::summary_text(sr),
-            "activity": crate::db::ops::summary_text(sr),
-            "device": crate::api::task_device_label(&t, nodes),
+            "summary": crate::ops::summary_text(sr),
+            "activity": crate::ops::summary_text(sr),
+            "device": crate::domain::task_device_label(&t, nodes),
             "updated": t["updated"].as_i64().or_else(|| t["at"].as_i64()).unwrap_or_else(now),
         }));
     }
@@ -938,7 +901,7 @@ pub fn agent_subagent_logs(hive: &Hive, aid: i64) -> Vec<Value> {
     let mut git_cache = std::collections::HashMap::new();
     for r in &mut rows {
         hive_protocol::compact_log_row(r);
-        crate::db::catchup_view::enrich_step_edit_fields(proj_dir.as_deref(), r, &mut git_cache);
+        crate::hive::catchup_view::enrich_step_edit_fields(proj_dir.as_deref(), r, &mut git_cache);
     }
     if !rows.iter().any(|r| s(&r["who"]) == "owner") {
         if let Some(ft) = hive.db.get(

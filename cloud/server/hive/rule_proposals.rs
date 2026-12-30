@@ -1,5 +1,5 @@
 //! Non-blocking rule proposals, counterfactual dry-run evaluation, and Glass-Box activation.
-use crate::{db::{now, rules_ops}, hive::Hive};
+use crate::{args, db::{now, rules_ops}, hive::Hive, ops};
 use hive_protocol::{rules::{dry_run_rule, DryRunOptions}, short, str_val as s};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -73,7 +73,7 @@ pub fn propose_rule(hive: &Hive, body: &Value) -> Result<Value, String> {
     let text = { let t = s(&body["text"]); if !t.trim().is_empty() { t } else { s(&body["rule"]) } };
     let text = text.trim();
     if text.is_empty() { return Err("Give non-empty rule `text` to stage a proposal.".into()); }
-    let scope = rules_ops::validate_scope(hive, &s(&body["scope"]))?;
+    let scope = ops::validate_scope(hive, &s(&body["scope"]))?;
     let quote = { let q = s(&body["quote"]); if !q.trim().is_empty() { q } else { s(&body["source_quote"]) } };
     let (cmd, wj) = merge_when_meta(body, "", "", false);
     let (rat, fm, tr, ns) = (s(&body["rationale"]).trim().to_string(), s(&body["failure_mode"]).trim().to_string(), s(&body["tradeoff"]).trim().to_string(), s(&body["namespace"]).trim().to_string());
@@ -109,7 +109,7 @@ pub fn maybe_stage_from_bug_class(hive: &Hive, spec: &Value, scope: &str, origin
 
 fn patch_candidate(hive: &Hive, row: &Value, patch: &Value) -> Result<(String, String, String, String), String> {
     let text = patch.get("text").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from).unwrap_or_else(|| s(&row["text"]));
-    let scope = match patch.get("scope").and_then(Value::as_str) { Some(sc) => rules_ops::validate_scope(hive, sc)?, None => s(&row["scope"]) };
+    let scope = match patch.get("scope").and_then(Value::as_str) { Some(sc) => ops::validate_scope(hive, sc)?, None => s(&row["scope"]) };
     let (cmd, wj) = merge_when_meta(patch, &s(&row["check_cmd"]), &s(&row["when_json"]), patch.get("when").is_some() || patch.get("check_cmd").is_some());
     Ok((text, scope, cmd, wj))
 }
@@ -146,7 +146,7 @@ pub fn confirm_rule_proposal(hive: &Hive, id: i64, patch: &Value) -> Result<Valu
     hive.db.run("update rules set text=?, scope=?, check_cmd=?, when_json=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, dry_run_json=?, active=1, status='active', archived_at=0, at=? where id=?", args!(text.as_str(), scope.as_str(), cmd.as_str(), wj.as_str(), mode, vk.as_str(), vc.as_str(), dr.to_string(), now(), id));
     let act = hive.db.get("select * from rules where id=?", args!(id)).unwrap_or(row);
     crate::db::embeddings::index_rule_row(&hive.db, &act);
-    crate::db::manager::emit_event(hive, "rule_added", &scope, id, &text);
+    crate::hive::manager::emit_event(hive, "rule_added", &scope, id, &text);
     hive.bump();
     let slug: String = text.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
     let mut rj = json!({"id":format!("custom.{}", short(&slug, 36)),"severity":"block","summary":text,"when":{"events":["stop"]}});
@@ -164,7 +164,7 @@ pub fn dismiss_rule_proposal(hive: &Hive, id: i64) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{db::{manager, Db}, hive::Engine};
+    use crate::{db::Db, hive::{manager, Engine}};
     #[test]
     fn proposal_lifecycle_isolation_dry_run_guard_and_bug_class_staging() {
         let dir = std::env::temp_dir().join(format!("hive-prop-{}", std::process::id()));
@@ -177,7 +177,7 @@ mod tests {
         let p1 = propose_rule(&hive, &json!({"text":"Never call `noisy_legacy_call()`","scope":"","path_glob":"**/*.rs","verifier_snippet":{"kind":"diff_ban","added_literals":["noisy_legacy_call"]}})).unwrap();
         let pid = p1["id"].as_i64().unwrap();
         assert_eq!((p1["status"].as_str(), p1["dry_run"]["clean"].as_bool(), count_proposed_rules(&hive)), (Some("proposed"), Some(false), 1));
-        assert!(p1["dry_run"]["matches"].as_array().is_some_and(|a| !a.is_empty()) && rules_ops::rules_for(&hive, &[], "", "", "", "").is_empty() && manager::archived_items(&hive)["rules"].as_array().unwrap().is_empty() && hive.db.get("select 1 from semantic_embeddings where entity_id=?", args!(format!("rule:{pid}"))).is_none());
+        assert!(p1["dry_run"]["matches"].as_array().is_some_and(|a| !a.is_empty()) && ops::rules_for(&hive, &[], "", "", "", "").is_empty() && manager::archived_items(&hive)["rules"].as_array().unwrap().is_empty() && hive.db.get("select 1 from semantic_embeddings where entity_id=?", args!(format!("rule:{pid}"))).is_none());
         let dup = propose_rule(&hive, &json!({"text":"Never call `noisy_legacy_call()`","scope":""})).unwrap();
         assert_eq!((dup["id"].as_i64(), dup["deduplicated"].as_bool()), (Some(pid), Some(true)));
         assert!(confirm_rule_proposal(&hive, pid, &json!({})).unwrap_err().contains("Counterfactual dry-run blocked"));
@@ -185,7 +185,7 @@ mod tests {
         let dr = dry_run_proposal(&hive, pid, &json!({"check_cmd":"true"})).unwrap();
         assert_eq!((&dr["clean"], &dr["check_cmd_passed"]), (&json!(true), &json!(true)));
         let act = confirm_rule_proposal(&hive, pid, &json!({"text":"Never call `clean_future_ban()`","check_cmd":"true","path_glob":"**/*.rs","when":{"check":{"kind":"diff_ban","added_literals":["clean_future_ban"]}}})).unwrap();
-        assert_eq!((act["ok"].as_bool(), count_proposed_rules(&hive), rules_ops::rules_for(&hive, &[], "", "", "", "").len()), (Some(true), 0, 1));
+        assert_eq!((act["ok"].as_bool(), count_proposed_rules(&hive), ops::rules_for(&hive, &[], "", "", "", "").len()), (Some(true), 0, 1));
         assert!(hive.db.get("select 1 from semantic_embeddings where entity_id=?", args!(format!("rule:{pid}"))).is_some());
         let p2 = propose_rule(&hive, &json!({"text":"Dismissible proposal","scope":""})).unwrap()["id"].as_i64().unwrap();
         assert_eq!(dismiss_rule_proposal(&hive, p2).unwrap()["status"], json!("dismissed"));

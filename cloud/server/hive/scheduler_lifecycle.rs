@@ -338,7 +338,7 @@ impl Hive {
         let mut to_unblock = Vec::new();
         let res = { let _lock = self.assignments.lock().unwrap(); self.halt_task_locked(task_id, false, &mut to_unblock, &mut Vec::new()) };
         for uid in to_unblock { self.unblock_dependents(uid); }
-        if res.is_ok() { let _ = crate::db::catchup_view::unblock_dependents_released(self, task_id, Some("paused")); }
+        if res.is_ok() { let _ = crate::hive::catchup_view::unblock_dependents_released(self, task_id, Some("paused")); }
         if res.is_ok() && pid > 0 && pid != task_id { self.drain_ready_subagent_slots(pid); }
         res
     }
@@ -456,7 +456,7 @@ impl Hive {
     }
 
     pub fn unblock_dependents(self: &Arc<Self>, completed_tid: i64) -> Vec<i64> {
-        crate::db::catchup_view::unblock_dependents(self, completed_tid)
+        crate::hive::catchup_view::unblock_dependents(self, completed_tid)
     }
 
     pub(super) fn advance_or_set_agent_status(&self, agent: i64, fallback_status: &str) {
@@ -1087,7 +1087,7 @@ impl Hive {
                     let mut steps = self.db.all("select id, at, who, text from log where task_id=? and who in ('tool-item','tool','command','files','edit') order by id desc limit 80", args!(task));
                     steps.reverse();
                     let mut gc = std::collections::HashMap::new();
-                    for sr in &mut steps { hive_protocol::compact_log_row(sr); crate::db::catchup_view::enrich_step_edit_fields(repo_dir, sr, &mut gc); }
+                    for sr in &mut steps { hive_protocol::compact_log_row(sr); crate::hive::catchup_view::enrich_step_edit_fields(repo_dir, sr, &mut gc); }
                     let ev = (agent > 0).then(|| self.current_evidence(agent));
                     let edited: Vec<String> = ev.as_ref().map(|v| v.edited_files.iter().cloned().collect()).unwrap_or_default();
                     let base = ev.as_ref().and_then(|v| v.base_head.clone());
@@ -1283,7 +1283,7 @@ impl Hive {
                 let _ = self.apply_bug_class_on_task_done(agent, agent, task, &task_row_for_bc, e, &s(&e["outcome"]), &mut entry);
             }
             if let Some(infs) = e["influences"].as_array().filter(|x| !x.is_empty()) {
-                crate::db::catchup_view::record_influences(self, agent, task, "end_tasks", infs);
+                crate::hive::catchup_view::record_influences(self, agent, task, "end_tasks", infs);
             }
             Ok(())
         } else {
@@ -1398,7 +1398,7 @@ impl Hive {
     }
 
     pub(crate) fn drain_ready_subagent_slots(self: &Arc<Self>, parent_task_id: i64) -> usize {
-        crate::db::catchup_view::drain_ready_subagent_slots(self, parent_task_id)
+        crate::hive::catchup_view::drain_ready_subagent_slots(self, parent_task_id)
     }
 
     pub(crate) fn session_subagent_counts(&self, parent_task_id: i64) -> (i64, i64) {
