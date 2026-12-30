@@ -5,6 +5,7 @@ import { resetStateEtag } from '../../lib/api/client.js';
 import { createHiveStore } from '../../lib/stores/hive.svelte.js';
 import { createRightPanelStore } from '../../lib/stores/rightPanel.svelte.js';
 import type { TimelinePrompt } from '../../lib/types/hive.js';
+import PromptTimeline from './PromptTimeline.svelte';
 
 const mkPrompt = (id: string, at: number, text: string): TimelinePrompt => ({ id, at, text, tasks: [] });
 
@@ -226,5 +227,37 @@ describe('PromptTimeline scroll anchoring & stability (Svelte 5)', () => {
     expect(host.querySelector('[data-view="project"]')).not.toBeNull();
     expect(host.querySelector('[data-view="settings"]')).toBeNull();
     unmount(app);
+  });
+
+  it('preserves exact interspersed inline order of quotes, text, and images (even when duplicated in attachments[]) and copies structured Hive chips', () => {
+    const now = 1_777_000_000_000;
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const prompts = [{
+      id: 'req:order',
+      at: now,
+      text: '> Quote A\nreply A\n> Quote B\nreply B\nAttachment: /api/files/1-shot.png\ncaption',
+      attachments: ['/api/files/1-shot.png'],
+      tasks: [],
+    }] as unknown as TimelinePrompt[];
+    const comp = mount(PromptTimeline, {
+      target: host,
+      props: { projectSlug: 'hive', prompts, tasks: [], now, onopentask: vi.fn(), onopenfile: vi.fn(), oncontextmenu: vi.fn() },
+    });
+    flushSync();
+
+    const bubble = host.querySelector<HTMLElement>('[data-prompt-id="req:order"] [data-prompt-body="1"]')!;
+    const tokens = [...bubble.children].map((el) => el.getAttribute('data-quote-kind') || (el.classList.contains('tl-text') ? 'tl-text' : el.className));
+    expect(tokens).toEqual(['text', 'tl-text', 'text', 'tl-text', 'image', 'tl-text']);
+    expect([...bubble.children].map((el) => el.textContent?.trim())).toEqual(['Quote A', 'reply A', 'Quote B', 'reply B', 'Image 1', 'caption']);
+
+    const r = document.createRange(); r.selectNodeContents(bubble);
+    const sel = window.getSelection()!; sel.removeAllRanges(); sel.addRange(r);
+    const data = new Map<string, string>();
+    const copyEv = Object.assign(new Event('copy', { bubbles: true, cancelable: true }), { clipboardData: { setData: (t: string, v: string) => data.set(t, v) } });
+    bubble.dispatchEvent(copyEv);
+    expect(copyEv.defaultPrevented).toBe(true);
+    expect(data.get('application/x-hive-chips')).toContain('Quote B');
+    expect(data.get('text/plain')).toContain('Image 1 (/api/files/1-shot.png)');
+    unmount(comp);
   });
 });

@@ -31,9 +31,12 @@
 .prompt-group{display:flex;flex-direction:column;gap:10px;padding:14px 0;border-bottom:1px solid var(--line)}
 .owner-bubble{align-self:flex-end;max-width:86%;padding:9px 13px;border-radius:var(--r-card);background:var(--surface-2);color:var(--text);font-size:var(--t-body);line-height:1.5;white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text} .owner-meta{align-self:flex-end;font-size:var(--t-meta);color:var(--faint)}
 .iq-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:1px 7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--line);color:var(--text);font-size:var(--t-meta);line-height:1.4;vertical-align:baseline;user-select:none}
-.owner-bubble .iq-chip{background:var(--surface-3)} .iq-chip[data-quote-kind='text']{color:var(--muted)} .owner-bubble .iq-chip[data-prompt-quote='1']{user-select:text;-webkit-user-select:text}
+.owner-bubble .iq-chip{background:var(--surface-3);user-select:text;-webkit-user-select:text} .iq-chip[data-quote-kind='text']{color:var(--muted)} .owner-bubble .iq-chip[data-prompt-quote='1']{user-select:text;-webkit-user-select:text}
 .iq-chip[data-quote-kind='image'],.iq-chip[data-quote-kind='task'],.iq-chip[data-quote-kind='decision'],.iq-chip[data-composer-target-chip]{background:var(--accent-bg);border-color:rgb(91 155 248 / 0.35);color:var(--link)}
 .iq-chip-btn{cursor:pointer} .iq-chip-btn:hover{border-color:var(--strong)}
+.dock-editor .iq-chip{user-select:text;-webkit-user-select:text;-webkit-user-drag:none}
+.dock-editor .iq-chip .iq-x{user-select:none;-webkit-user-select:none}
+.dock-editor .iq-chip::selection,.dock-editor .iq-chip .iq-lbl::selection{background:var(--accent);color:var(--on-accent)}
 .iq-x{color:var(--muted);cursor:pointer;font-size:13px;line-height:1;padding:0 2px} .iq-x:hover{color:var(--text)}
 .outcome-card{display:flex;flex-direction:column;gap:12px;padding:2px 0}
 .outcome-visuals{display:flex;flex-wrap:wrap;gap:10px} .visual-thumb{max-width:280px;max-height:200px;border-radius:var(--r-control);border:1px solid var(--line);object-fit:contain;display:block}

@@ -27,6 +27,7 @@
   import type { HiveTask, NormalizedStep, TaskContextMenuState, TimelinePrompt } from '../../lib/types/hive.js';
   import { cleanLabel, formatRelativeTime, formatWallClockElapsed, isTaskDone, isTaskUnread, linkifyPlainText, taskDisplayTime } from '../../lib/utils/format.js';
   import { handleHiveLinkClick } from '../../lib/utils/hive-links.js';
+  import { HIVE_CLIPBOARD_MIME, serializePromptBubbleSelection } from '../../lib/utils/inline-quotes.js';
   import { normalizeActivitySteps } from '../../lib/utils/steps.js';
   import ActivityTimeline from '../inspector/ActivityTimeline.svelte';
   import ChevronIcon from '../shared/ChevronIcon.svelte';
@@ -65,8 +66,6 @@
       const isImg = Boolean(forceImg || o?.is_image || /^blob:|^data:image\//i.test(normUrl) || IMG_RE.test(normUrl) || IMG_RE.test(rawPath) || IMG_RE.test(name));
       return isImg ? { kind: 'img', url: normUrl || rawPath, name, label: `Image ${++imgN}` } : { kind: 'file', path: normUrl || rawPath, name };
     };
-    const preAtts: InlinePart[] = [];
-    if (Array.isArray(rawP.attachments)) rawP.attachments.forEach((a) => { const p = mkAtt(a); if (p) preAtts.push(p); });
     let rawText = String(rawP.text || '').replace(/\r\n/g, '\n').trim(), handoff: { sender: string; taskId: number } | null = null;
     if ((rawP.who && rawP.who !== 'owner') || rawP.sender_name || rawP.sender_project || Number(rawP.sender_task_id || 0) > 0) handoff = { sender: cleanLabel(rawP.sender_name || (rawP.sender_project ? `${rawP.sender_project} Lead` : 'Agent')), taskId: Number(rawP.sender_task_id || 0) };
     const hm = rawText.match(/^(?:Message from\s+([^:\n]+?)|\[handoff:[a-z0-9_-]+\s+from\s+(?:subagent|worker|agent)\s+#(\d+)(?:\s+\(([^)\n]+)\))?\]):\s*([\s\S]*)$/i);
@@ -86,9 +85,11 @@
       flQ(); if (inlineImgs.length) { flT(); parts.push(...inlineImgs); } if (cleaned.trim() || tBuf.length) tBuf.push(cleaned);
     }
     flQ(); flT();
+    const extraAtts: InlinePart[] = [];
+    if (Array.isArray(rawP.attachments)) rawP.attachments.forEach((a) => { const p = mkAtt(a); if (p) extraAtts.push(p); });
     const fuTaskId = Number(rawP.followup_task_id || 0) || (fuTitle ? (tasks.find((t) => cleanLabel(t.title).toLowerCase() === fuTitle.toLowerCase())?.id ?? 0) : 0);
     if (fuTitle) parts.unshift({ kind: 'fu', title: fuTitle, taskId: fuTaskId });
-    if (preAtts.length) parts.push(...preAtts);
+    if (extraAtts.length) parts.push(...extraAtts);
     const textLines = parts.map((p) => (p.kind === 'text' || p.kind === 'quote' ? p.text : p.kind === 'fu' ? `Follow up on ${p.title}` : '')).filter(Boolean);
     const plainText = textLines.join('\n').trim() || String(rawP.text || '').trim();
     const preview = (textLines.join(' ') || parts.map((p) => (p.kind === 'img' ? p.label : p.kind === 'file' ? p.name : '')).filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
@@ -221,6 +222,13 @@
   const toggleThink = (k: string): void => { openThink = { ...openThink, [k]: !openThink[k] }; };
   const toggleHandoff = (pid: string): void => { openHandoffs = { ...openHandoffs, [pid]: !openHandoffs[pid] }; };
   const onBubbleClick = (e: MouseEvent): void => { handleHiveLinkClick(e, { onopenhivelink, onopenfile, onopentask }); };
+  const onBubbleCopy = (e: ClipboardEvent): void => {
+    const bubble = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    if (!bubble || !e.clipboardData) return;
+    const data = serializePromptBubbleSelection(bubble);
+    if (!data) return;
+    e.preventDefault(); e.clipboardData.setData('text/plain', data.text); e.clipboardData.setData('text/html', data.html); e.clipboardData.setData(HIVE_CLIPBOARD_MIME, data.json);
+  };
 </script>
 <svelte:window onkeydown={handleKeydown} />
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -238,7 +246,7 @@
       {/if}
       {#if !item.parsed.handoff || item.isHandoffOpen}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class={['owner-bubble', item.parsed.handoff && 'is-handoff']} data-prompt-body="1" oncontextmenu={(e) => openPromptCtx(e, item.parsed.plainText)}>
+        <div class={['owner-bubble', item.parsed.handoff && 'is-handoff']} data-prompt-body="1" oncopy={onBubbleCopy} oncontextmenu={(e) => openPromptCtx(e, item.parsed.plainText)}>
           {#each item.parsed.parts as pt, pi (pi)}{#if pi > 0}{' '}{/if}{#if pt.kind === 'fu'}{#if pt.taskId > 0}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="task" data-followup-chip={pt.taskId} onclick={() => onopentask(pt.taskId)}>Follow up on {pt.title}</button>{:else}<span class="iq-chip" data-quote-kind="task" data-followup-chip="0">Follow up on {pt.title}</span>{/if}{:else if pt.kind === 'quote'}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="iq-chip" data-quote-kind="text" data-prompt-quote="1" onclick={onBubbleClick}>{@html linkifyPlainText(pt.text)}</span>{:else if pt.kind === 'img'}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="image" data-prompt-image={pt.url} title={pt.name} onclick={() => openImg({ src: pt.url, alt: pt.name })}><span>{pt.label}</span></button>{:else if pt.kind === 'file'}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="file-line" data-prompt-file={pt.path} title={pt.path} onclick={() => onopenfile({ path: pt.path })}><FileTypeIcon path={pt.path} size={12} /><span>{pt.name}</span></button>{:else}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="tl-text" onclick={onBubbleClick}>{@html linkifyPlainText(pt.text)}</span>{/if}{/each}
         </div>
       {/if}

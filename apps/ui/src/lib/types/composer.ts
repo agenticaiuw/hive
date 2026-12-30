@@ -25,6 +25,6 @@ export interface ComposerRuntimeSelection {
   provider: string; model: string; effort: string;
 }
 export interface ComposerSubmitPayload {
-  target: ComposerTarget; text: string; inlineQuotes: InlineQuotePayload[]; attachments: File[]; provider?: string; model?: string; effort?: string;
+  target: ComposerTarget; text: string; inlineQuotes: InlineQuotePayload[]; attachments: File[]; composedText?: string; provider?: string; model?: string; effort?: string;
 }
 export interface ComposerDraft { html: string; quotes: InlineQuotePayload[]; }

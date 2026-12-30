@@ -225,6 +225,124 @@ describe('BottomDockComposer Antigravity hover Send/Queue selector', () => {
     flushSync();
     expect(host.querySelector('.dock-editor')?.textContent).toContain('check this shot');
     expect(host.querySelector('.iq-chip[data-quote-kind="image"]')).not.toBeNull();
+    expect(host.querySelector('[data-draft-saved="1"]')?.textContent).toContain('Draft saved');
     unmount(dec);
+  });
+
+  it('shows Draft saved whisper when persisted, hides when empty/cleared/error, selects+copies+cuts+pastes chips across composers, keeps exact inline composedText order, and preserves caret on replacement', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const sent: ComposerSubmitPayload[] = [];
+    const previews: Array<{ src: string; alt: string }> = [];
+    const compA = mount(BottomDockComposer, {
+      target: host,
+      props: {
+        target: { kind: 'project', slug: 'alpha' },
+        onsubmit: (p: ComposerSubmitPayload) => sent.push(p),
+        onpreviewimage: (img: { src: string; alt: string }) => previews.push(img),
+      },
+    }) as { insertInlineQuote: (q: { id: string; kind: 'text' | 'image'; label: string; text?: string; src?: string }) => void };
+    flushSync();
+
+    const hint = host.querySelector<HTMLElement>('.dock-draft-hint')!;
+    expect(hint.getAttribute('data-draft-saved')).toBe('0');
+    expect(hint.classList.contains('is-visible')).toBe(false);
+
+    const edA = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    expect(edA.getAttribute('autocorrect')).toBe('off');
+
+    // Type [Quote A] reply A [Quote B] reply B [Image 1] caption
+    const typeAtEnd = (s: string): void => {
+      const tn = document.createTextNode(s); edA.appendChild(tn);
+      const cr = document.createRange(); cr.setStart(tn, s.length); cr.collapse(true);
+      const cs = window.getSelection()!; cs.removeAllRanges(); cs.addRange(cr);
+      edA.dispatchEvent(new Event('keyup', { bubbles: true }));
+    };
+    compA.insertInlineQuote({ id: 'qa', kind: 'text', label: 'Quote A', text: 'First quoted' });
+    typeAtEnd('reply A ');
+    compA.insertInlineQuote({ id: 'qb', kind: 'text', label: 'Quote B', text: 'Second quoted' });
+    typeAtEnd('reply B ');
+    const img = new File(['png-bytes'], 'shot.png', { type: 'image/png' });
+    edA.dispatchEvent(Object.assign(new Event('paste', { bubbles: true, cancelable: true }), { clipboardData: { items: [], files: [img], getData: () => '' } }));
+    typeAtEnd('caption');
+    edA.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    expect(hint.getAttribute('data-draft-saved')).toBe('1');
+    expect(hint.classList.contains('is-visible')).toBe(true);
+
+    // Cmd+A selects all text + quotes + image chips
+    Object.defineProperty(window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+    edA.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', metaKey: true, bubbles: true, cancelable: true }));
+    const sel = window.getSelection()!;
+    expect(sel.isCollapsed).toBe(false);
+
+    // Drag-selecting over an image chip must NOT trigger lightbox preview
+    const imgLbl = edA.querySelector<HTMLElement>('.iq-chip[data-quote-kind="image"] .iq-lbl')!;
+    imgLbl.click();
+    expect(previews).toHaveLength(0);
+
+    // Copy serializes text/plain, text/html, and application/x-hive-chips
+    const store = new Map<string, string>();
+    const makeClip = () => ({
+      setData: (t: string, v: string) => { store.set(t, v); },
+      getData: (t: string) => store.get(t) ?? '',
+      items: [],
+      files: [],
+    });
+    const copyEv = Object.assign(new Event('copy', { bubbles: true, cancelable: true }), { clipboardData: makeClip() });
+    edA.dispatchEvent(copyEv);
+    expect(copyEv.defaultPrevented).toBe(true);
+    expect(store.get('text/plain')).toContain('> First quoted');
+    expect(store.get('text/plain')).toContain('reply A');
+    expect(store.get('text/html')).toContain('data-hive-quote=');
+    expect(store.get('application/x-hive-chips')).toContain('Second quoted');
+
+    // Cut removes content and hides Draft saved hint
+    const cutEv = Object.assign(new Event('cut', { bubbles: true, cancelable: true }), { clipboardData: makeClip() });
+    edA.dispatchEvent(cutEv);
+    flushSync();
+    expect(edA.querySelectorAll('.iq-chip')).toHaveLength(0);
+    expect(hint.getAttribute('data-draft-saved')).toBe('0');
+    unmount(compA);
+
+    // Paste into a completely different composer (even when custom MIME is stripped, HTML fallback works!)
+    store.delete('application/x-hive-chips');
+    const compB = mount(BottomDockComposer, {
+      target: host,
+      props: { target: { kind: 'project', slug: 'beta' }, onsubmit: (p: ComposerSubmitPayload) => sent.push(p) },
+    });
+    flushSync();
+    const edB = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    edB.dispatchEvent(Object.assign(new Event('paste', { bubbles: true, cancelable: true }), { clipboardData: makeClip() }));
+    flushSync();
+    expect([...edB.querySelectorAll<HTMLElement>('.iq-chip')].map((c) => c.dataset.quoteKind)).toEqual(['text', 'text', 'image']);
+    expect(host.querySelector('[data-draft-saved="1"]')).not.toBeNull();
+
+    // Submitting emits exact inline composedText order AND preserves attached File!
+    edB.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    expect(sent[0]?.composedText).toBe('> First quoted\nreply A\n> Second quoted\nreply B\nAttachment: __hive_att_0__\ncaption');
+    expect(sent[0]?.attachments).toEqual([img]);
+    expect(host.querySelector('[data-draft-saved="0"]')).not.toBeNull();
+
+    // beforeinput insertReplacementText (youre -> you’re) keeps caret after 'e' (offset 6, never 5)
+    edB.textContent = 'youre';
+    const tr = document.createRange(); tr.setStart(edB.firstChild!, 0); tr.setEnd(edB.firstChild!, 5);
+    const bi = new Event('beforeinput', { bubbles: true, cancelable: true }) as Event & { inputType: string; data: string; isComposing: boolean; getTargetRanges: () => Range[] };
+    Object.assign(bi, { inputType: 'insertReplacementText', data: 'you’re', isComposing: false, getTargetRanges: () => [tr] });
+    edB.dispatchEvent(bi);
+    flushSync();
+    expect(edB.textContent).toBe('you’re');
+    expect(window.getSelection()?.getRangeAt(0).startOffset).toBe(6);
+
+    // Draft saved stays 0 when localStorage.setItem throws (quota / blocked storage)
+    const errSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    edB.textContent = 'unsavable';
+    edB.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    expect(host.querySelector('[data-draft-saved="0"]')).not.toBeNull();
+    errSpy.mockRestore();
+    unmount(compB);
   });
 });
