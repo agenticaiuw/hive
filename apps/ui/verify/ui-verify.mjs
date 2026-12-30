@@ -63,7 +63,7 @@ if (klmOnly) {
   process.exit(0);
 }
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const DIST = path.join(ROOT, 'apps/ui/dist'), PD = path.join(ROOT, 'apps/ui');
 if (!fs.existsSync(path.join(DIST, 'index.html'))) {
   execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['--prefix', 'apps/ui', 'run', 'build'], { cwd: ROOT, stdio: 'inherit' });
