@@ -28,7 +28,7 @@
       "summary": "Keep Hive's own app UI aligned with product-design/tokens.json obsidian dark tokens (never imposed on user projects); avoid light-mode or theme override toggles in Hive's own shell.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/**|automation/desktop/**|automation/phone/**|cloud/server/db/settings_catalog.rs"
+        "diff_glob": "product-design/web/**|automation/desktop/**|automation/phone/**|cloud/server/{db,hive}/settings_catalog**"
       },
       "check": {
         "kind": "diff_ban",
@@ -109,7 +109,7 @@
       "summary": "Confirmation buttons must state their exact verb+target consequence, never bare OK/Confirm/Proceed.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/Approvals*.swift|automation/desktop/windows/*.cs|cloud/server/db/approvals.rs|product-design/web/*.{html,js}|product-design/app/src/**/*.{ts,svelte}"
+        "diff_glob": "automation/desktop/mac/Approvals*.swift|automation/desktop/windows/*.cs|cloud/server/hive/approvals**|product-design/web/*.{html,js}|product-design/app/src/**/*.{ts,svelte}"
       },
       "check": {
         "kind": "diff_ban",
@@ -188,7 +188,7 @@
       "summary": "Subagent liveness/staleness windows in scheduler and state API must never exceed 120_000 ms (120s).",
       "when": {
         "events": ["pre_tool", "stop", "pre_commit", "ci"],
-        "diff_glob": "cloud/server/hive/scheduler*.rs|cloud/server/api/state.rs"
+        "diff_glob": "cloud/server/hive/scheduler*.rs|cloud/server/api/state**"
       },
       "check": {
         "kind": "diff_ban",
@@ -246,7 +246,7 @@
       "summary": "Enforce core structured-decision, raw-ID hygiene, and task-outcome alignment gates while keeping personal workflow rules decoupled from core server defaults.",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "cloud/server/hive/**/*.rs|automation/desktop/harness/mod.rs|rules.json|.hive/verify-rules.mjs"
+        "diff_glob": "cloud/server/hive/**/*.rs|automation/desktop/harness/**|rules.json|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",
@@ -418,7 +418,7 @@
       "summary": "Never hardcode an upstream GitHub repository slug in report_feedback; configure it via environment or user settings.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "cloud/server/db/ops.rs"
+        "diff_glob": "cloud/server/{db,hive}/ops**"
       },
       "check": {
         "kind": "diff_ban",
@@ -435,7 +435,7 @@
       "summary": "Enforce durable Hive product invariants (offline outbox, voice WAV preservation, clean sender bubbles, sticky project nav tabs, Safari isolation/upload guard, safe atomic updater).",
       "when": {
         "events": ["pre_commit", "ci"],
-        "diff_glob": "product-design/web/**|automation/desktop/**|automation/browser/worker.js|.hive/verify-rules.mjs"
+        "diff_glob": "product-design/web/**|automation/desktop/**|automation/browser/*.js|.hive/verify-rules.mjs"
       },
       "check": {
         "kind": "command",

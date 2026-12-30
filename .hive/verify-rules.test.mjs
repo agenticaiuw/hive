@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkCoreGates, checkCorePurity, checkNoHardcodedPersonalRuleIds, checkProductInvariants, checkSayItOnceInvariants, checkSubagentParityInvariants, checkTangibleOutcomeInvariants, checkUpgradePurity, checkVisualClutterInvariants, readRustModule } from './verify-rules.mjs';
 import { checkFrontendBoundary, checkServerLayerDag, checkWorkspaceCrates } from './check-boundaries.mjs';
+import { checkStructureAddedLines } from './check-structure.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERIFY = path.join(ROOT, '.hive/verify-rules.mjs');
@@ -259,4 +260,65 @@ test('check-boundaries passes on current repo and catches synthetic crate, serve
     assert.ok(crateRes.violations.some(v => v.includes('hive-protocol -> hive')));
     assert.ok(crateRes.violations.some(v => v.includes('hive -> hive-server')));
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('checkProductInvariants, checkUpgradePurity, and checkStructureAddedLines work cleanly on split modules', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-split-product-'));
+  try {
+    writeFixtures(tmp, {
+      'automation/desktop/mac/DurableOutbox.swift': 'final class DurableOutboxStore { let p = "mac-outbox.json"; func save() { try? Data().write(to: url, options: .atomic) } }',
+      'product-design/app/src/lib/stores/hive.svelte.ts': "const OUTBOX_KEY = 'hive.outbox.v1'; export async function flushOutbox() {}",
+      'product-design/app/src/App.svelte': '<script>flushOutbox();</script>',
+      'product-design/app/src/components/views/PromptTimeline.svelte': '<div class="tl">ok</div>',
+      'product-design/app/src/styles/app.css': '.topbar { position: sticky; top: 0; }',
+      'product-design/app/src/components/shell/TopBar.svelte': '<div role="tablist">{#each TABS as t}{t}{/each}</div>',
+      'automation/desktop/package.sh': 'cp -R dist Contents/Resources/web\nreplaceItemAt(dest, withItemAt: src, options: [.usingNewMetadataOnly])',
+      'automation/desktop/mac/VoiceEngine.swift': 'let recoveryMarkerURL = u1\nlet activeMarkerURL = u2',
+      'automation/desktop/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine { func recoverPendingRecordingIfAny() {} }',
+      'automation/desktop/mac/VoiceChunker.swift': 'struct VoiceChunker { static func extractSingleChunk() {} }',
+      'automation/desktop/mac/VoiceChunkerWorker.swift': 'extension VoiceChunker { static func planWavChunks() {} }',
+      'automation/desktop/mac/HiveIDE.swift': 'struct MainView { var body: some View { HiveWebShellView() } }',
+      'automation/desktop/mac/HiveIDEShell.swift': 'func swap() { _ = try fm.replaceItemAt(dest, withItemAt: staged, options: [.usingNewMetadataOnly]) }',
+      'automation/desktop/mac/RuntimeSync.swift': 'final class RuntimeSync {}',
+      'automation/desktop/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { stageUpdate() }\n    private func runMacInstall() {}\n    func restartToApplyMacUpdate() { AppDelegate.quitCompletely() }\n}',
+      'automation/browser/worker.js': '// service worker coordinator',
+      'automation/browser/agent_tabs.js': 'export let hiveAgentWindowId = null; export const shouldUseDedicatedAgentWindow = () => true;',
+      'automation/browser/safari_isolation.js': 'export async function createDedicatedSafariTab(url) { return url; }',
+      'automation/browser/upload_guard.js': 'export const isLocalhostUrl = () => false; const re = /showOpenFilePicker/; const err = "Refused to click a file input";',
+      'cloud/server/hive/ops/mod.rs': 'pub fn report_feedback() { let _ = std::env::var("HIVE_UPSTREAM_FEEDBACK_REPO"); }',
+    });
+    assert.deepEqual(checkProductInvariants(tmp), []);
+    assert.deepEqual(checkUpgradePurity(tmp), []);
+
+    // Catch regressions inside split sibling files
+    writeFixtures(tmp, {
+      'automation/desktop/mac/VoiceEngineRecovery.swift': 'extension VoiceEngine {}',
+      'automation/desktop/mac/RuntimeSyncUpdater.swift': 'extension RuntimeSync {\n    func installMacApp() { NSApp.terminate(nil) }\n    func restartToApplyMacUpdate() {}\n}',
+      'automation/browser/safari_isolation.js': 'export async function createDedicatedSafariTab() { chrome.windows.update(1, { focused: true }); }',
+      'cloud/server/hive/ops/feedback.rs': 'pub fn send() { let _ = ["--repo", "agenticaiuw/hive"]; }',
+    });
+    const prodErrs = checkProductInvariants(tmp);
+    assert.ok(prodErrs.some(e => e.includes('VoiceEngine.swift')), `expected VoiceEngine regression: ${prodErrs}`);
+    assert.ok(prodErrs.some(e => e.includes('RuntimeSync.swift')), `expected RuntimeSync regression: ${prodErrs}`);
+    assert.ok(prodErrs.some(e => e.includes('worker.js')), `expected browser worker regression: ${prodErrs}`);
+    assert.ok(checkUpgradePurity(tmp).some(e => e.includes('cloud/server/hive/ops.rs')), 'expected checkUpgradePurity to inspect cloud/server/hive/ops');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+
+  const badLines = [
+    { line: 10, text: 'let layer_1 = true;' },
+    { line: 11, text: 'const WORDS: &[&str] = &["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"];' },
+  ];
+  for (const scopedFile of [
+    'cloud/rules/guards/shell.rs',
+    'contracts/rules/verifiers/hygiene.rs',
+    'cloud/server/hive/gates/completion.rs',
+    'system/server/hive/gates/completion.rs',
+    'automation/desktop/harness/pretool.rs',
+    'harness/cli/harness/stop.rs',
+  ]) {
+    const errs = checkStructureAddedLines(scopedFile, badLines);
+    assert.ok(errs.some(e => e.includes('hive.no-numbered-taxonomies')), `expected taxonomy hit in ${scopedFile}: ${errs}`);
+    assert.ok(errs.some(e => e.includes('hive.no-hardcoded-phrase-lists')), `expected phrase-list hit in ${scopedFile}: ${errs}`);
+  }
+  assert.deepEqual(checkStructureAddedLines('cloud/server/api/mod.rs', badLines), []);
 });

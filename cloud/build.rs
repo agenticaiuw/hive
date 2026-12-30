@@ -31,9 +31,9 @@ fn main() {
             ":/product-design/app/vite.config.ts",
             ":/product-design/tokens.json",
             ":/product-design/inter.woff2",
-            ":/cloud/lib.rs",
-            ":/cloud/rules.rs",
-            ":/cloud/p2p.rs",
+            ":/contracts",
+            ":/cloud/*.rs",
+            ":/cloud/rules",
             ":/cloud/Cargo.toml",
             ":/Cargo.lock"
         ])

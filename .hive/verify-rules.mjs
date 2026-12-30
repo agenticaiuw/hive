@@ -170,6 +170,7 @@ function collectDiff(mode, baseRef) {
     nameList = execGit(`diff --name-only ${ref} --`, { cwd: ROOT });
   }
   const parsed = parseGitDiff(diff);
+  parsed.removedLinesSet = new Set(parsed.removed.map(r => String(r.text || '').trim()).filter(Boolean));
   for (const f of nameList.split('\n').map(x => x.trim()).filter(Boolean)) {
     if (!parsed.files.includes(f)) parsed.files.push(f);
   }
@@ -260,8 +261,10 @@ async function runDiffChecks(doc, eventName, diffData, opts = {}) {
         if (!byFile.has(row.file)) byFile.set(row.file, []);
         byFile.get(row.file).push(row);
       }
+      const removedLinesSet = diffData.removedLinesSet
+        || new Set((diffData.removed || []).map(r => String(r.text || '').trim()).filter(Boolean));
       for (const [f, lines] of byFile.entries()) {
-        for (const msg of checkStructureAddedLines(f, lines)) bucket.push(msg);
+        for (const msg of checkStructureAddedLines(f, lines, removedLinesSet)) bucket.push(msg);
       }
     } else if (check.kind === 'ui_dom' && check.script) {
       const uiChanged = opts.forceUi || diffData.files.some(f => globMatches(diffGlob, f));
@@ -585,34 +588,67 @@ export function checkCoreGates(readOrRoot = ROOT) {
   return errs;
 }
 
+// @synthesis: support flat-prefix Swift and split browser/server module groups in product and upgrade invariants
 export function checkProductInvariants(readFn = readRel) {
+  const isRootMode = readFn === readRel || typeof readFn === 'string';
+  const rootDir = typeof readFn === 'string' ? readFn : ROOT;
+  const readOne = typeof readFn === 'function'
+    ? rel => String(readFn(rel) || '')
+    : rel => { const p = path.join(rootDir, rel); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
+  const readGroup = (rel, dir, matchRe) => {
+    if (!isRootMode) return readOne(rel);
+    const absDir = path.join(rootDir, dir);
+    if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) return readOne(rel);
+    return fs.readdirSync(absDir)
+      .filter(f => matchRe.test(f))
+      .sort()
+      .map(f => fs.readFileSync(path.join(absDir, f), 'utf8'))
+      .join('\n');
+  };
+  const macPrefix = stem => readGroup(
+    `automation/desktop/mac/${stem}.swift`,
+    'automation/desktop/mac',
+    new RegExp(`^${stem}.*\\.swift$`)
+  );
+  const browserWorker = readGroup(
+    'automation/browser/worker.js',
+    'automation/browser',
+    /^(?:worker|upload_guard|agent_tabs|safari_isolation|agent_reaper|dom_actions|clipper)\.js$/
+  );
+
   const errs = [];
-  const must = (rel, re, msg) => { if (!re.test(String(readFn(rel) || ''))) errs.push(`[hive.product-invariants] ${rel}: ${msg}`); };
-  const mustNot = (rel, re, msg) => { if (re.test(String(readFn(rel) || ''))) errs.push(`[hive.product-invariants] ${rel}: ${msg}`); };
+  const must = (rel, re, msg, src = readOne(rel)) => {
+    const ok = Array.isArray(re) ? re.every(r => r.test(src)) : re.test(src);
+    if (!ok) errs.push(`[hive.product-invariants] ${rel}: ${msg}`);
+  };
+  const mustNot = (rel, re, msg, src = readOne(rel)) => {
+    if (re.test(src)) errs.push(`[hive.product-invariants] ${rel}: ${msg}`);
+  };
   // 1. Offline durable outbox (Mac + Web)
   must('automation/desktop/mac/DurableOutbox.swift', /class DurableOutboxStore[\s\S]*mac-outbox\.json[\s\S]*options:\s*\.atomic/, 'missing atomic DurableOutboxStore persistence');
   must('product-design/app/src/lib/stores/hive.svelte.ts', /OUTBOX_KEY\s*=\s*'hive\.outbox\.v1'[\s\S]*async function flushOutbox\b/, 'missing Web durable outbox in hive.svelte.ts');
   must('product-design/app/src/App.svelte', /flushOutbox\(\)/, 'missing reconnect outbox flush in App.svelte');
   // 2. Voice WAV preservation across crash/shutdown/chunking
-  must('automation/desktop/mac/VoiceEngine.swift', /recoverPendingRecordingIfAny[\s\S]*recoveryMarkerURL[\s\S]*activeMarkerURL/, 'missing VoiceEngine WAV recovery/preservation markers');
-  must('automation/desktop/mac/VoiceChunker.swift', /func planWavChunks\b[\s\S]*func extractSingleChunk\b/, 'missing VoiceChunker lossless WAV chunking');
+  must('automation/desktop/mac/VoiceEngine.swift', [/recoverPendingRecordingIfAny/, /recoveryMarkerURL/, /activeMarkerURL/], 'missing VoiceEngine WAV recovery/preservation markers', macPrefix('VoiceEngine'));
+  must('automation/desktop/mac/VoiceChunker.swift', [/func planWavChunks\b/, /func extractSingleChunk\b/], 'missing VoiceChunker lossless WAV chunking', macPrefix('VoiceChunker'));
   // 3. No "You" sender bubble labels in chat bubbles & no fabricated owner-prompt subject headers
   mustNot('product-design/app/src/components/views/PromptTimeline.svelte', />You</, 'forbidden "You" sender label in PromptTimeline');
   mustNot('product-design/app/src/components/views/PromptTimeline.svelte', /\b(?:v5-tl-subject|OwnerSubjectHeader|promptSubjectHeader|fabricatedSubject)\b/, 'forbidden fabricated subject header above owner prompt');
   // 4. Single sticky project nav tabs (shared Svelte 5 UI) + Mac thin-WKWebView cutover
   must('product-design/app/src/styles/app.css', /\.topbar\s*\{[^}]*position\s*:\s*sticky[^}]*top\s*:\s*0/, 'missing sticky .topbar project header');
   must('product-design/app/src/components/shell/TopBar.svelte', /role="tablist"[\s\S]*?\{#each TABS as t/, 'project view must pin filter tabs directly in sticky header');
-  must('automation/desktop/mac/HiveIDE.swift', /HiveWebShellView\s*\(/, 'Mac main window must host shared Svelte 5 UI via HiveWebShellView()');
+  const hiveIde = macPrefix('HiveIDE');
+  must('automation/desktop/mac/HiveIDE.swift', /HiveWebShellView\s*\(/, 'Mac main window must host shared Svelte 5 UI via HiveWebShellView()', hiveIde);
   must('automation/desktop/package.sh', /Contents\/Resources\/web/, 'package.sh must bundle shared Svelte 5 web assets into Contents/Resources/web');
   // 5. Dedicated Safari isolation + localhost/file-picker upload guard
-  must('automation/browser/worker.js', /shouldUseDedicatedAgentWindow[\s\S]*createDedicatedSafariTab[\s\S]*hiveAgentWindowId/, 'missing dedicated Safari isolation');
-  must('automation/browser/worker.js', /isLocalhostUrl[\s\S]*showOpenFilePicker[\s\S]*Refused to click a file input/, 'missing browser_js/browser_click upload guard');
-  mustNot('automation/browser/worker.js', /chrome\.windows\??\.update\b|tabs\.update\([^)]*active:\s*true/, 'forbidden focus/tab activation in browser worker');
+  must('automation/browser/worker.js', [/shouldUseDedicatedAgentWindow/, /createDedicatedSafariTab/, /hiveAgentWindowId/], 'missing dedicated Safari isolation', browserWorker);
+  must('automation/browser/worker.js', [/isLocalhostUrl/, /showOpenFilePicker/, /Refused to click a file input/], 'missing browser_js/browser_click upload guard', browserWorker);
+  mustNot('automation/browser/worker.js', /chrome\.windows\??\.update\b|tabs\.update\([^)]*active:\s*true/, 'forbidden focus/tab activation in browser worker', browserWorker);
   // 6. Safe atomic updater (Mac app + package.sh + RuntimeSync)
-  must('automation/desktop/mac/HiveIDE.swift', /replaceItemAt\([\s\S]*\.usingNewMetadataOnly/, 'missing atomic replaceItemAt self-installer');
+  must('automation/desktop/mac/HiveIDE.swift', /replaceItemAt\([\s\S]*\.usingNewMetadataOnly/, 'missing atomic replaceItemAt self-installer', hiveIde);
   must('automation/desktop/package.sh', /replaceItemAt[\s\S]*usingNewMetadataOnly/, 'missing atomic replaceItemAt in package.sh');
   mustNot('automation/desktop/package.sh', /open -g -n /, 'forbidden duplicate-instance launch (open -g -n) in package.sh');
-  const rsInstall = (String(readFn('automation/desktop/mac/RuntimeSync.swift') || '').match(/func installMacApp\(\)[\s\S]*?func restartToApplyMacUpdate\(\)/)?.[0]) || '';
+  const rsInstall = (macPrefix('RuntimeSync').match(/func installMacApp\([\s\S]*?(?=\n    (?:func |private func |static func |@MainActor)|func restartToApplyMacUpdate\(\)|$)/)?.[0]) || '';
   if (/\b(?:quitCompletely|NSApp\.terminate)\b/.test(rsInstall)) errs.push('[hive.product-invariants] automation/desktop/mac/RuntimeSync.swift: installMacApp() must stage safely without terminating the active app');
   return errs;
 }
@@ -621,8 +657,10 @@ export function checkUpgradePurity(readOrRoot = ROOT) {
   const errs = [];
   const readMod = makeModuleReader(readOrRoot);
   const prod = rel => readMod(rel, { prodOnly: true });
-  if (/"agenticaiuw\/hive"|\"--repo\"\s*,\s*\"[a-z0-9_.-]+\/[a-z0-9_.-]+\"/i.test(prod('cloud/server/db/ops.rs'))) {
-    errs.push('[hive.upgrade-purity] cloud/server/db/ops.rs: hardcoded upstream feedback repository slug must be removed');
+  for (const rel of ['cloud/server/db/ops.rs', 'cloud/server/hive/ops.rs']) {
+    if (/"agenticaiuw\/hive"|\"--repo\"\s*,\s*\"[a-z0-9_.-]+\/[a-z0-9_.-]+\"/i.test(prod(rel))) {
+      errs.push(`[hive.upgrade-purity] ${rel}: hardcoded upstream feedback repository slug must be removed`);
+    }
   }
   for (const rel of ['cloud/server/hive/tool_helpers.rs', 'cloud/server/hive/gates.rs']) {
     if (/\b(?:no_n_layer_prose|check_n_layer_framing|check_no_n_layer_prose)\b/.test(prod(rel))) {
