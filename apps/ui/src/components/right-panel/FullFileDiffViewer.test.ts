@@ -239,4 +239,51 @@ describe('FullFileDiffViewer (zero hover quote shift + Cursor-style diff hunk na
     expect(host.querySelector('[data-empty-diff-fallback="1"]')?.textContent).toContain('deleted');
     unmount(deleted);
   });
+
+  it('toggles word wrap via button and Option+Z / Alt+Z, ignores search input, and persists across remounts', () => {
+    localStorage.clear();
+    const longLine = 'const longSentence = "' + 'word '.repeat(40) + '";';
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const first = mount(FullFileDiffViewer, {
+      target: host,
+      props: { path: 'src/long.ts', initialData: { path: 'src/long.ts', name: 'long.ts', kind: 'code', content: longLine, diff: '' } },
+    });
+    flushSync();
+
+    const btn = host.querySelector<HTMLButtonElement>('[data-wrap-toggle="1"]')!;
+    const scroller = host.querySelector<HTMLDivElement>('[data-inline-diff-lines="1"]')!;
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(scroller.classList.contains('is-wrap')).toBe(false);
+
+    btn.click();
+    flushSync();
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+    expect(scroller.classList.contains('is-wrap')).toBe(true);
+    expect(localStorage.getItem('hive.rp.wordWrap')).toBe('1');
+
+    const findInput = host.querySelector<HTMLInputElement>('input[type="search"]')!;
+    findInput.focus();
+    findInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Ω', code: 'KeyZ', altKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(scroller.classList.contains('is-wrap')).toBe(true);
+
+    findInput.blur();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Ω', code: 'KeyZ', altKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(scroller.classList.contains('is-wrap')).toBe(false);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', altKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    unmount(first);
+
+    const second = mount(FullFileDiffViewer, {
+      target: host,
+      props: { path: 'src/long.ts', initialData: { path: 'src/long.ts', name: 'long.ts', kind: 'code', content: longLine, diff: '' } },
+    });
+    flushSync();
+    expect(host.querySelector('[data-inline-diff-lines="1"]')?.classList.contains('is-wrap')).toBe(true);
+    unmount(second);
+    localStorage.clear();
+  });
 });

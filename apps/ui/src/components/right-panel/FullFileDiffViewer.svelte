@@ -8,8 +8,11 @@
   import FileTypeIcon from '../shared/FileTypeIcon.svelte';
 
   let { path, projectSlug = '', taskId, commit, inlineDiff, initialLine, initialData = null, onquote }: { path: string; projectSlug?: string; taskId?: number; commit?: string; inlineDiff?: string; initialLine?: number; initialData?: FilePreviewResponse | null; onquote?: (q: InlineQuotePayload) => void } = $props();
+  const WRAP_KEY = 'hive.rp.wordWrap';
   let data = $state<FilePreviewResponse | null>(null), loading = $state(false), error = $state(''), findQuery = $state(''), hunkIdx = $state(0);
+  let wordWrap = $state(typeof localStorage !== 'undefined' ? (() => { try { return localStorage.getItem(WRAP_KEY) === '1'; } catch { return false; } })() : false);
   let hunkMenu = $state<{ right: number; top: number } | null>(null);
+  const toggleWordWrap = (): void => { wordWrap = !wordWrap; try { localStorage.setItem(WRAP_KEY, wordWrap ? '1' : '0'); } catch {} };
   let ctxMenu = $state<{ x: number; y: number; rowIdx: number; line: number; text: string; hunkIndex: number } | null>(null);
   let selPill = $state<{ x: number; y: number; text: string; line: number } | null>(null), codeScrollEl = $state<HTMLDivElement | null>(null), lastAutoKey = '';
 
@@ -44,7 +47,13 @@
   })));
   const scrollRow = (rowIdx: number, behavior: ScrollBehavior = 'smooth'): void => {
     const el = codeScrollEl?.querySelector<HTMLElement>(`[data-row-idx="${rowIdx}"]`) ?? document.getElementById(`diff-row-${rowIdx}`);
-    if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', behavior });
+    if (!el) return;
+    if (codeScrollEl && typeof codeScrollEl.scrollTo === 'function' && codeScrollEl.clientHeight > 0) {
+      const top = Math.max(0, el.offsetTop - Math.max(0, (codeScrollEl.clientHeight - el.offsetHeight) / 2));
+      codeScrollEl.scrollTo({ top, left: 0, behavior });
+      return;
+    }
+    if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'start', behavior });
   };
   function jumpToHunk(targetIdx: number, behavior: ScrollBehavior = 'smooth'): void {
     const n = merged.hunks.length; if (!n) return;
@@ -97,10 +106,12 @@
   function handleWindowKeydown(e: KeyboardEvent): void {
     if (e.key === 'Escape' && (ctxMenu || hunkMenu || selPill)) { e.preventDefault(); ctxMenu = null; hunkMenu = null; selPill = null; return; }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'e' && commitSelectionQuote()) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+    const el = e.target instanceof HTMLElement ? e.target : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const inEdit = Boolean(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable));
+    if (!isMedia && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && !inEdit && (e.code === 'KeyZ' || e.key.toLowerCase() === 'z' || e.key === 'Ω')) { e.preventDefault(); toggleWordWrap(); return; }
     if (!merged.hunks.length) return;
     if (e.key === 'F7' && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); stepHunk(e.shiftKey ? -1 : 1); return; }
-    const el = e.target instanceof HTMLElement ? e.target : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable))) { e.preventDefault(); stepHunk(e.key === 'ArrowDown' ? 1 : -1); }
+    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !inEdit) { e.preventDefault(); stepHunk(e.key === 'ArrowDown' ? 1 : -1); }
   }
 </script>
 <svelte:window onkeydown={handleWindowKeydown} />
@@ -109,6 +120,7 @@
     <span class="step-main"><FileTypeIcon {path} /><code class="step-path" title={path}>{path}</code></span>
     <span class="row-end tabular">
       {#if merged.added > 0}<span class="diff-add">+{merged.added}</span>{/if}{#if merged.removed > 0}<span class="diff-del">-{merged.removed}</span>{/if}
+      {#if !isMedia}<button type="button" class={['icon-btn', wordWrap && 'active']} data-wrap-toggle="1" aria-pressed={wordWrap} aria-label="Toggle word wrap" title="Toggle word wrap (⌥Z)" onclick={toggleWordWrap}><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><path d="M3 12h15a3 3 0 0 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/><line x1="3" y1="18" x2="10" y2="18"/></svg></button>{/if}
       {#if merged.hunks.length > 0}
         <span class="hunk-nav">
           <button type="button" class="hunk-count tabular" data-hunk-picker-trigger="1" aria-haspopup="menu" aria-expanded={Boolean(hunkMenu)} title="Jump to diff hunk" onclick={toggleHunkMenu}><span>{safeHunkIdx + 1} / {merged.hunks.length}</span><ChevronIcon size={10} rotated={Boolean(hunkMenu)} /></button>
@@ -128,7 +140,7 @@
   {:else}
     <div class="code-stage">
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="code-scroll" bind:this={codeScrollEl} data-inline-diff-lines="1" onmouseup={() => { selPill = inspectSelection(); }} onkeyup={() => { selPill = inspectSelection(); }} onscroll={() => { if (selPill) selPill = null; }}>
+      <div class={['code-scroll', wordWrap && 'is-wrap']} bind:this={codeScrollEl} data-inline-diff-lines="1" data-word-wrap={wordWrap ? '1' : '0'} onmouseup={() => { selPill = inspectSelection(); }} onkeyup={() => { selPill = inspectSelection(); }} onscroll={() => { if (selPill) selPill = null; }}>
         {#each diffRows as r (r.idx)}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div id={`diff-row-${r.idx}`} data-row-idx={r.idx} data-line-number={r.ln ?? ''} data-diff-kind={r.row.kind} data-active-hunk={r.isActiveHunk ? '1' : undefined} class={['code-line', r.isAdd && 'is-add', r.isDel && 'is-del', r.isActiveHunk && 'is-active-hunk', r.hit && 'is-hit']} oncontextmenu={(e) => { if (r.row.kind !== 'sep') openRowMenu(e, r.idx, r.ln, r.row.text, r.hunkIndex); }}><span class="code-ln tabular">{r.ln ?? ''}</span><span class={['code-sig', r.isAdd && 'diff-add', r.isDel && 'diff-del']}>{r.isAdd ? '+' : r.isDel ? '-' : ''}</span><code class="code-txt">{@html highlightCodeLine(r.row.text, path)}</code></div>

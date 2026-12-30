@@ -47,16 +47,18 @@
     if (tab === 'general') {
       void fetchAutonomySettings().then((r) => { autonomy = normMode(r.autonomy_mode); policies = Array.isArray(r.approval_policies) ? r.approval_policies : []; }).catch(() => {});
       void fetchSettingsCatalog().then((c) => { catalog = c.filter((s) => s.kind === 'toggle' && s.key && !SKIP.has(s.key) && !s.key.startsWith('approval_policy:')); }).catch(() => {});
-    } else { void fetchDeviceNodes().then((n) => { nodes = n; }).catch(() => {}); void fetchVitals(false).then((v) => { vitals = v; }).catch(() => {}); void fetchPairingLink(false).then((l) => { pairLink = l; }).catch(() => {}); void hiveNative.host.status().then((st) => { host = st; }).catch(() => {}); }
+    }
+    void fetchDeviceNodes().then((n) => { nodes = n; }).catch(() => {}); void fetchVitals(false).then((v) => { vitals = v; }).catch(() => {}); void fetchPairingLink(false).then((l) => { pairLink = l; }).catch(() => {}); void hiveNative.host.status().then((st) => { host = st; }).catch(() => {});
   });
-  $effect(() => { if (tab !== 'devices' || !focusDev || !focusedDevice || autoFocusKey === focus) return; autoFocusKey = focus; if (!expandedIds.includes(focusedDevice.id)) expandedIds = [...expandedIds, focusedDevice.id]; scrollSettingsFocus('data-device-id', focusedDevice.id); });
+  $effect(() => { if (!focusDev || !focusedDevice || autoFocusKey === focus) return; autoFocusKey = focus; if (!expandedIds.includes(focusedDevice.id)) expandedIds = [...expandedIds, focusedDevice.id]; scrollSettingsFocus('data-device-id', focusedDevice.id); });
   const allowed = (p: ApprovalPolicyItem): boolean => Boolean(p.allowed ?? p.allow), polId = (p: ApprovalPolicyItem): string => `${p.tool}:${p.action}`, isOn = (s: CatalogSetting): boolean => s.current === true || s.current === 1 || String(s.current).toLowerCase() === 'true';
   const setMode = async (m: string): Promise<void> => { autonomy = m; try { const r = await saveAutonomyMode(m); if (r?.approval_policies) policies = r.approval_policies; } catch {} };
   const setPolicy = async (p: ApprovalPolicyItem, allow: boolean): Promise<void> => { openPolicy = ''; policies = policies.map((x) => (x.tool === p.tool && x.action === p.action ? { ...x, allow, allowed: allow } : x)); try { const r = await saveApprovalPolicy(p.tool, p.action, allow); if (r?.approval_policies) policies = r.approval_policies; } catch {} };
   const toggleCat = async (s: CatalogSetting): Promise<void> => { const n = !isOn(s); catalog = catalog.map((x) => (x.key === s.key ? { ...x, current: n } : x)); try { await applyCatalogSetting(s.key, n); } catch {} };
 </script>
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape' && openPolicy) openPolicy = ''; }} onclick={(e) => { if (openPolicy && !(e.target as Element | null)?.closest?.('.pop-wrap')) openPolicy = ''; }} />
-{#if tab === 'general'}
+{#if tab === 'general' || tab === 'devices'}
+  {#if tab === 'general'}
   <section class="gd-sec" data-settings-section="general">
     <h2 class="sec-h">Mode &amp; Approvals</h2>
     <div class="flat-list">
@@ -70,7 +72,7 @@
     <div class="flat-row"><span>Share &amp; Migrate Setup</span><div class="seg"><button type="button" class="btn" data-setup-export="1" onclick={() => void hiveNative.fs.exportSetup()}>Export Setup</button><button type="button" class="btn" data-setup-import="1" onclick={() => void hiveNative.fs.importSetup()}>Import Setup</button></div></div>
     </div>
   </section>
-{:else}
+  {/if}
   {#if host?.tccMissing?.length}<section class="flat-list" data-tcc-banner="1"><div class="flat-row"><span>Permissions needed: {host.tccMissing.join(', ')}</span><div class="seg"><button type="button" class="btn primary" onclick={() => void hiveNative.host.openPrivacySettings()}>Open Privacy</button><button type="button" class="btn ghost" onclick={() => { host = host ? { ...host, tccMissing: [] } : null; void hiveNative.host.dismissTcc(); }}>Dismiss</button></div></div></section>{/if}
   <section class="gd-sec" data-settings-section="devices">
     <div class="bar-row"><h2 class="sec-h">Devices &amp; Vitals</h2><button type="button" class="btn" data-vitals-refresh="1" onclick={() => void fetchVitals(true).then((v) => { vitals = v; }).catch(() => {})}>Refresh vitals</button></div>

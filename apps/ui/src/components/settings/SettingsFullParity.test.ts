@@ -6,7 +6,7 @@ import AddonsView from '../views/AddonsView.svelte';
 
 const jsonRes = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status });
 
-describe('SettingsView 7-tab hub parity', () => {
+describe('SettingsView 5-tab hub parity', () => {
   beforeEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks(); });
 
   it('renders General & Devices with custom policy popover, catalog toggles, pairing QR, and native bridge calls', async () => {
@@ -27,8 +27,11 @@ describe('SettingsView 7-tab hub parity', () => {
 
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(SettingsView, { target: host, props: { tab: 'general', devMode: false, ontab: () => {}, ondevmode } });
-    expect(host.querySelectorAll('[role="tab"]').length).toBe(7);
+    expect(host.querySelectorAll('[role="tab"]').length).toBe(5);
     expect(host.querySelector('[data-settings-tab="design"]')).toBeNull();
+    expect(host.querySelector('[data-settings-tab="devices"]')).toBeNull();
+    expect(host.querySelector('[data-settings-tab="advanced"]')).toBeNull();
+    expect(host.querySelector('[data-settings-section="advanced"]')).toBeNull();
     expect(host.querySelectorAll('select').length).toBe(0);
     expect(host.querySelectorAll('.btn.primary').length).toBeLessThanOrEqual(1);
 
@@ -50,9 +53,7 @@ describe('SettingsView 7-tab hub parity', () => {
     expect(updateCheckSpy).toHaveBeenCalled();
     expect(exportSpy).toHaveBeenCalled();
 
-    // Switch to Devices tab
-    host.querySelector<HTMLButtonElement>('[data-settings-tab="devices"]')!.click();
-    flushSync();
+    // Devices & Vitals renders directly inside General (no separate Devices tab)
     await vi.waitFor(() => { expect(host.querySelector('[data-device-node="mac-1"]')).not.toBeNull(); });
     expect(hostStatusSpy).toHaveBeenCalled();
     expect(host.querySelector('[data-tcc-banner="1"]')?.textContent).toContain('Accessibility');
@@ -129,7 +130,7 @@ describe('SettingsView 7-tab hub parity', () => {
     await vi.waitFor(() => { expect(host.querySelector('[data-vault-row="example.com"]')).toBeNull(); });
     expect(fetchSpy).toHaveBeenCalledWith('/api/vault/v1', expect.objectContaining({ method: 'DELETE' }));
 
-    host.querySelector<HTMLButtonElement>('[data-settings-tab="advanced"]')!.click();
+    host.querySelector<HTMLButtonElement>('[data-settings-tab="general"]')!.click();
     flushSync();
     await vi.waitFor(() => { expect(host.textContent).toContain('crx-demo'); });
     host.querySelector<HTMLButtonElement>('[data-dl-macos="1"]')!.click();
@@ -191,12 +192,13 @@ describe('SettingsView 7-tab hub parity', () => {
       }));
     });
 
-    // Consumer mode hides CRX3 Extension ID on Advanced tab.
-    host.querySelector<HTMLButtonElement>('[data-settings-tab="advanced"]')!.click();
-    flushSync();
-    await vi.waitFor(() => { expect(host.querySelector('[data-settings-section="advanced"]')).not.toBeNull(); });
-    expect(host.textContent).not.toContain('crx-hidden');
-    expect(host.querySelector('[data-crx-ext-id]')).toBeNull();
+    // Advanced deep-link still renders inside General while hiding CRX3 Extension ID in consumer mode.
+    const hostAdv = document.createElement('div'); document.body.appendChild(hostAdv);
+    const appAdv = mount(SettingsView, { target: hostAdv, props: { tab: 'advanced', devMode: false, ontab: () => {}, ondevmode: () => {} } });
+    await vi.waitFor(() => { expect(hostAdv.querySelector('[data-settings-section="advanced"]')).not.toBeNull(); });
+    expect(hostAdv.textContent).not.toContain('crx-hidden');
+    expect(hostAdv.querySelector('[data-crx-ext-id]')).toBeNull();
+    unmount(appAdv);
     unmount(app);
   });
 });
