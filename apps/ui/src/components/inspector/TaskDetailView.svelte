@@ -282,7 +282,7 @@
     </section>
   {/if}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div onclick={handleActClick}>{#key task.id}<ActivityTimeline {steps} defaultOpen={isSubLive} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} oneditsettings={(f) => oneditsettings(f.replace(/^rule:/i, 'r:'))} onopenhivelink={(h) => openHiveTarget(h)} />{/key}</div>
+  <div onclick={handleActClick}>{#key task.id}<ActivityTimeline {steps} {now} defaultOpen={isSubLive} onopenfile={(o) => onopenfile({ ...o, taskId: task.id })} oneditsettings={(f) => oneditsettings(f.replace(/^rule:/i, 'r:'))} onopenhivelink={(h) => openHiveTarget(h)} />{/key}</div>
 </div>
 {#if selPill}<button type="button" class="sel-quote-pill" data-selection-quote-pill="1" style={`left:${selPill.x}px;top:${selPill.y}px`} onmousedown={(e) => e.preventDefault()} onclick={() => { commitSelectionQuote(); }}><span>Quote</span><span class="sel-quote-kbd">⌘E</span></button>{/if}
 <style>

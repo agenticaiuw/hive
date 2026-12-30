@@ -21,7 +21,7 @@ export interface DesignPackData { schema_version?: string; name?: string; descri
 export interface DesignPackResponse { ok?: boolean; found?: boolean; path?: string; name?: string; description?: string; anti_slop_enabled?: boolean; pack?: DesignPackData; design_rules?: ActiveRuleItem[]; }
 export const DEFAULT_DESIGN_PACK: DesignPackData = {
   schema_version: '1.0.0', name: 'default-design-style-pack', description: 'Default open-source design style pack for Hive UI craft verification.',
-  palette: { dark_mode_default: true, enforce_dark_canvas: false, primary_accent: '#5B9BF8', ban_yellow_accents: { enabled: false, h_min: 36, h_max: 68, s_min: 0.35, l_min: 0.25, l_max: 0.82 } },
+  palette: { dark_mode_default: false, enforce_dark_canvas: false, ban_yellow_accents: { enabled: false } },
   typography: { primary_font: 'Inter', max_font_sizes: 5, target_font_sizes: 4, ban_uppercase_eyebrows: false, ban_mono_nav_controls: false, require_tabular_nums_on_numeric: true, text_wrap_balance_on_subtitles: true },
   borders_and_layout: { max_nested_border_depth: 1, max_card_bordered_boxes: 5, ban_left_accent_bars: true, concentric_corner_radii: true, ban_nested_modals: true },
   controls_and_interaction: { max_primary_buttons_per_view: 1, ban_native_select: false, pointing_hand_cursor: true, ban_lightbox_chrome: false, ban_row_inline_delete_x: false },

@@ -442,17 +442,18 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(host.querySelector('[data-outcome-card="1"]')?.textContent).toContain('Working on your request…');
     unmount(dupTitleView);
 
-    // ActivityTimeline displays local step timestamps when step.at is present
+    // ActivityTimeline displays compact relative age without "ago" when step.at is present
     const timeView = mount(TaskDetailView, {
       target: host,
       props: {
         ...props,
-        task: { id: 76, title: 'Live log timestamps', status: 'working' },
-        outcome: { id: 76, title: 'Live log timestamps', status: 'working', outcome: 'Running checks', steps: [{ id: 1, at: 1_700_000_000_000, who: 'command', text: 'cargo test' }] },
+        now: 1_700_000_180_000,
+        task: { id: 76, title: 'Live log ages', status: 'working' },
+        outcome: { id: 76, title: 'Live log ages', status: 'working', outcome: 'Running checks', steps: [{ id: 1, at: 1_700_000_000_000, who: 'command', text: 'cargo test' }] },
       },
     });
     flushSync();
-    expect(host.querySelector('[data-step-time="1"]')?.textContent?.trim()).toBeTruthy();
+    expect(host.querySelector('[data-step-time="1"]')?.textContent?.trim()).toBe('3m');
     unmount(timeView);
   });
 });

@@ -19,10 +19,8 @@ pub fn default_pack() -> Value {
         "name": DEFAULT_NAME,
         "description": DEFAULT_DESC,
         "palette": {
-            "dark_mode_default": true, "enforce_dark_canvas": false, "ban_light_mode_media": false,
-            "max_bg_luminance": 0.055, "obsidian_surfaces": ["#0a0c10", "#0e0f12", "#12161e", "#161b24"],
-            "primary_accent": "#5B9BF8",
-            "ban_yellow_accents": {"enabled": false, "h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25, "l_max": 0.82}
+            "dark_mode_default": false, "enforce_dark_canvas": false, "ban_light_mode_media": false,
+            "ban_yellow_accents": {"enabled": false}
         },
         "typography": {
             "primary_font": "Inter", "max_font_sizes": 5, "target_font_sizes": 4,
