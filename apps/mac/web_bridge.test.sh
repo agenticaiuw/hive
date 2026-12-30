@@ -88,7 +88,8 @@ struct WebBridgeTests {
         bridge.dispatch(id: 1, method: "host.info", params: [:])
         precondition(results[1]?.0 == true && (results[1]?.1 as? [String: Any])?["platform"] as? String == "mac")
         bridge.dispatch(id: 2, method: "host.status", params: [:])
-        precondition(results[2]?.0 == true && (results[2]?.1 as? [String: Any])?["connected"] is Bool)
+        let hostSt = results[2]?.1 as? [String: Any]
+        precondition(results[2]?.0 == true && hostSt?["connected"] is Bool && hostSt?["updateInstalling"] is Bool && hostSt?["updateDetail"] is String)
         bridge.dispatch(id: 3, method: "tts.status", params: [:])
         precondition(results[3]?.0 == true && (results[3]?.1 as? [String: Any])?["speaking"] is Bool)
         bridge.dispatch(id: 4, method: "no.such.method", params: [:])

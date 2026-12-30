@@ -166,6 +166,12 @@ SWIFT_TEST="$TMP/updater_behavior_test.swift"
         precondition(TestHUD.primaryActionTitle(newerAvailable: true, installing: false) == "Install to Update")
         precondition(TestHUD.primaryActionTitle(newerAvailable: false, installing: false) == "Restart to Update")
         precondition(!TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: true))
+
+        // Guarantee 4: Stale downloaded Hive-Mac.zip (older than installed) is rejected cleanly instead of silently pruned
+        let staleErr = TestNS.downloadedReleaseRejection(unpackedSha: "b9bcc6267841", unpackedVersion: "1.0.1417", unpackedDate: t0, installedSha: "41d75d352173", installedVersion: "1.0.1424", installedDate: t0.addingTimeInterval(60), runningSha: "41d75d352173", runningVersion: "1.0.1424", runningDate: t0.addingTimeInterval(60), unpackedIsAncestorOfInstalled: true)
+        precondition(staleErr != nil && staleErr!.contains("stale"))
+        let okNewer = TestNS.downloadedReleaseRejection(unpackedSha: "437cf2aded97", unpackedVersion: "1.0.1450", unpackedDate: t0.addingTimeInterval(120), installedSha: "41d75d352173", installedVersion: "1.0.1424", installedDate: t0.addingTimeInterval(60), runningSha: "41d75d352173", runningVersion: "1.0.1424", runningDate: t0.addingTimeInterval(60), unpackedIsAncestorOfInstalled: false)
+        precondition(okNewer == nil)
         print("UPDATER_OK")
     }
 }

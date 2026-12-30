@@ -509,8 +509,18 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     expect(host.querySelector('[data-host-banner-kind="local"]')).not.toBeNull();
     host.querySelector<HTMLButtonElement>('[data-host-action="reconnect-vm"]')!.click();
 
-    // Connected cloud mode with empty TCC hides banner completely
-    mockWin.__hiveNativeEvent?.('host:status', { connected: true, mode: 'cloud', tccMissing: [], updateAvailable: true, updateVersion: '' });
+    // Connected cloud mode with empty TCC hides banner completely; live updateInstalling/updateDetail state reflected on sidebar button
+    mockWin.__hiveNativeEvent?.('host:status', { connected: true, mode: 'cloud', tccMissing: [], updateAvailable: true, updateVersion: 'Update', updateInstalling: true, updateDetail: '[phase 2/4] Building Swift UI…' });
+    flushSync();
+    const updBtn = host.querySelector<HTMLButtonElement>('[data-install-update="1"]')!;
+    expect(updBtn.disabled).toBe(true);
+    expect(updBtn.textContent).toContain('Building update…');
+    mockWin.__hiveNativeEvent?.('host:status', { connected: true, mode: 'cloud', tccMissing: [], updateAvailable: true, updateVersion: 'Update', updateInstalling: false, updateDetail: 'Install failed: remote release archive is stale' });
+    flushSync();
+    expect(updBtn.disabled).toBe(false);
+    expect(updBtn.textContent).toContain('Install to Update');
+    expect(updBtn.classList.contains('is-error')).toBe(true);
+    mockWin.__hiveNativeEvent?.('host:status', { connected: true, mode: 'cloud', tccMissing: [], updateAvailable: true, updateVersion: '', updateInstalling: false, updateDetail: '' });
     flushSync();
     expect(host.querySelector('[data-mac-host-banner="1"]')).toBeNull();
     expect(host.querySelector('[data-install-update="1"]')?.textContent).toContain('Restart to Update');
