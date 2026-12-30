@@ -727,8 +727,10 @@ test('Web fixes: step diff stats & click-to-diff, SVG language logos, clamped Le
   assert.deepEqual(cleanedRows.map(r => r.text), ['Switched provider: openai → claude.', 'Verified layout.']);
   const runDetail = renderRightPanelHtml({ open: true, tab: 'subagent', subagents: [{ id: 's-run', task_id: 401, name: 'Live Helper', status: 'working' }], openSubId: 's-run', openSubTranscript: { loading: false, name: 'Live Helper', html: '<div>Verified layout.</div>', subagent: { id: 's-run', task_id: 401, status: 'working' } }, esc });
   assert.ok(!runDetail.includes('data-v5-sub-retry=') && runDetail.includes('data-v5-sub-dismiss="401"') && !runDetail.includes('v5-sub-reply-form') && !runDetail.includes('v5-sub-comp') && !runDetail.includes('>Send reply<'));
+  const waitDetail = renderRightPanelHtml({ open: true, tab: 'subagent', subagents: [{ id: 's-wait', task_id: 402, name: 'Waiting Helper', status: 'needs', needs_kind: 'owner', human_required: true, need: 'Pick option' }], openSubId: 's-wait', openSubTranscript: { loading: false, name: 'Waiting Helper', html: '<div>Need decision</div>', subagent: { id: 's-wait', task_id: 402, status: 'needs', needs_kind: 'owner', human_required: true, need: 'Pick option' } }, esc });
+  assert.ok(waitDetail.includes('data-v5-task="402"') && waitDetail.includes('>Open task</button>') && !waitDetail.includes('v5-sub-reply-form') && !waitDetail.includes('v5-sub-reply-inp'));
   const v5CssEnd = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.css'), 'utf8');
-  assert.ok(v5CssEnd.includes('#v5-root .sub-live-card { padding:6px 0 !important; border:0 !important;') && v5CssEnd.includes('#v5-root .sub-live-card small { display:none !important; }'));
+  assert.ok(!v5CssEnd.includes('v5-sub-reply-form') && v5CssEnd.includes('#v5-root .sub-live-card { padding:6px 0 !important; border:0 !important;') && v5CssEnd.includes('#v5-root .sub-live-card small { display:none !important; }'));
 
   // 6. Not started & In progress expand follow-up groups by default (still collapsible), while Done keeps read follow-up groups collapsed
   const stFu = {

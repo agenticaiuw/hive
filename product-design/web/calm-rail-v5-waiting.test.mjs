@@ -102,23 +102,23 @@ test('Load earlier logs pagination, Transfer visibility & context-menu routing, 
   assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
   assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('data-v5-rp-toggle="1"') && !sessPausedHtml.includes('v5-rp-alert-dot'), 'icon-only rpToggleBtn must omit alert dot when only parent/harness pauses exist');
 
-  // 5. Owner-waiting subagent detail renders pause summary, Open task button, header Retry/Dismiss, and clean .v5-sess-comp reply composer
+  // 5. Owner-waiting subagent detail renders pause summary, Open task button, and header Retry/Dismiss (zero separate right-panel reply bar)
   const subDetailHtml = renderRightPanelHtml({
     open: true, tab: 'subagents', subagents: [subOwner], openSubId: 'task-3789',
     openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
     esc,
   });
   assert.ok(subDetailHtml.includes('Waiting on you') && subDetailHtml.includes('Choose read or write scope') && subDetailHtml.includes('Need API scope'));
-  assert.ok(subDetailHtml.includes('data-v5-task="3789"') && subDetailHtml.includes('>Open task</button>') && subDetailHtml.includes('id="v5-sub-reply-form"') && subDetailHtml.includes('class="v5-sess-comp v5-sub-reply-form"') && subDetailHtml.includes('class="v5-send"'));
+  assert.ok(subDetailHtml.includes('data-v5-task="3789"') && subDetailHtml.includes('>Open task</button>') && !subDetailHtml.includes('v5-sub-reply-form') && !subDetailHtml.includes('v5-sub-reply-inp'));
   assert.ok(subDetailHtml.includes('data-v5-sub-retry="3789"') && subDetailHtml.includes('data-v5-sub-dismiss="3789"') && subDetailHtml.includes('>Retry</button>') && subDetailHtml.includes('>Dismiss</button>'));
 
-  // Even when opened by bare task id before subagents[] list arrives, transcript subagent metadata renders header actions, pause summary & reply composer
+  // Even when opened by bare task id before subagents[] list arrives, transcript subagent metadata renders header actions, pause summary & Open task (without v5-sub-reply-form)
   const subDetailHydratedHtml = renderRightPanelHtml({
     open: true, tab: 'subagents', subagents: [], openSubId: '3789',
     openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
     esc,
   });
-  assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-sub-retry="3789"') && subDetailHydratedHtml.includes('id="v5-sub-reply-form"'));
+  assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-task="3789"') && subDetailHydratedHtml.includes('data-v5-sub-retry="3789"') && !subDetailHydratedHtml.includes('v5-sub-reply-form') && !subDetailHydratedHtml.includes('v5-sub-reply-inp'));
 
   // 6. Controller wires subagent actions & transfer routing & document.title (standalone Logs tab removed)
   const rootListeners = new Map(), apiCalls = [];
@@ -174,12 +174,10 @@ test('Load earlier logs pagination, Transfer visibility & context-menu routing, 
     assert.ok(apiCalls.some(c => c.url === '/api/sessions/2908/transfer'), 'handoff-vm on external session must call /transfer');
     assert.ok(!apiCalls.some(c => c.url.includes('/handoff-node')), 'handoff-vm on external session must NOT call /handoff-node');
 
-    // Open subagent via bare waiting_subagent_ids string "3789" -> matches task-3789 and renders Open task + reply composer + retry/dismiss actions
+    // Open subagent via bare waiting_subagent_ids string "3789" -> matches task-3789 and renders Open task + retry/dismiss actions without v5-sub-reply-form
     ctl.openSubagent('3789');
     await new Promise(r => setTimeout(r, 0));
-    assert.ok(htmlNow.includes('id="v5-sub-reply-form"') && htmlNow.includes('data-v5-task="3789"') && htmlNow.includes('data-v5-sub-retry="3789"') && htmlNow.includes('data-v5-sub-dismiss="3789"'));
-    for (const fn of rootListeners.get('submit') || []) await fn({ preventDefault() {}, target: { id: 'v5-sub-reply-form', dataset: { v5SubTaskId: '3789' }, querySelector: () => ({ value: 'Use read scope' }) } });
-    assert.ok(apiCalls.some(c => c.url === '/api/tasks/3789/message' && c.body?.text === 'Use read scope'), 'subagent reply composer must POST message to /api/tasks/:id/message');
+    assert.ok(!htmlNow.includes('v5-sub-reply-form') && !htmlNow.includes('v5-sub-reply-inp') && htmlNow.includes('data-v5-task="3789"') && htmlNow.includes('>Open task</button>') && htmlNow.includes('data-v5-sub-retry="3789"') && htmlNow.includes('data-v5-sub-dismiss="3789"'));
 
     await clickAttr({ v5SubRetry: '3789' });
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/3789/resume'));
@@ -192,6 +190,9 @@ test('Load earlier logs pagination, Transfer visibility & context-menu routing, 
 
     await clickAttr({ v5SubDismissAll: '1' });
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/2908/subagents/dismiss-paused'));
+
+    await clickAttr({ v5Task: '3789' });
+    assert.equal(ctl.getTaskId(), 3789, 'Clicking Open task on a waiting subagent opens task detail directly');
   } finally {
     globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
   }

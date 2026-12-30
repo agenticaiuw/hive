@@ -67,11 +67,8 @@ struct SidebarStateTests {
         var updatedWaitTasks = waitParsed.tasks!; updatedWaitTasks[0].updated = 9999
         let freshBatch = IdeStore.ownerWaitingNotificationCandidates(tasks: updatedWaitTasks, approvals: [], seen: &seenNotif, seeded: &seededNotif)
         precondition(freshBatch.count == 1 && freshBatch[0].key == "100:9999" && freshBatch[0].subagentId == "3789", "Newly updated owner-waiting subagent must emit one notification keyed by taskId:updated")
-        // Empty named project always resolves a composer target with isolated project:<slug> draft + project/folder payload
+        // Empty project session request body preserves cloud vs local project/folder payload
         let emptyProjs = [ProjectItem(slug: "empty-local", title: "Empty Local", path: "/Users/you/empty-local"), ProjectItem(slug: "empty-cloud", title: "Empty Cloud", path: "", vmPath: "/opt/empty-cloud")]
-        let onlyOwner = [TaskItem(id: 8781, title: "Human todo", status: "open", project: "empty-local", need: "", updated: 5000, assignee: "owner")], emptyTarget = CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: nil, allTasks: onlyOwner, projects: emptyProjs)
-        precondition(emptyTarget?.slug == "empty-local" && emptyTarget?.label == "empty-local" && emptyTarget?.folder == "/Users/you/empty-local" && emptyTarget?.draftKey == "project:empty-local")
-        precondition(CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: 8781, allTasks: onlyOwner, projects: emptyProjs) == nil && CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: nil, allTasks: [TaskItem(id: 8782, title: "Live lead", status: "working", project: "empty-local", need: "", updated: 6000)], projects: emptyProjs) == nil && CalmRailModel.emptyProjectComposerTarget(route: .project(""), overlayTaskId: nil, allTasks: [], projects: emptyProjs) == nil)
         let emptyCloudBody = IdeStore.newSessionRequestBody(prompt: "Start cloud work", project: "empty-cloud", folder: "", provider: "claude", model: "", effort: "", mode: "build", onMac: false, workspaceTransferred: false, clientMsgId: "cid-878"), emptyLocalBody = IdeStore.newSessionRequestBody(prompt: "Start local work", project: "empty-local", folder: "/Users/you/empty-local", provider: "claude", model: "", effort: "", mode: "build", onMac: true, workspaceTransferred: false, clientMsgId: "cid-879")
         precondition((emptyCloudBody["project"] as? String) == "empty-cloud" && (emptyCloudBody["folder"] as? String) == "" && (emptyCloudBody["edit_on_device"] as? Bool) == false && (emptyLocalBody["project"] as? String) == "empty-local" && (emptyLocalBody["folder"] as? String) == "/Users/you/empty-local" && (emptyLocalBody["edit_on_device"] as? Bool) == true)
         // Home Ready to review selection, formatting, cap, and global 1-click Mark all read
@@ -199,7 +196,52 @@ struct SidebarStateTests {
         let em2 = rpStore.openEmptyTab(projectSlug: "demo")
         let reusedFiles = rpStore.replaceRightPanelTab(id: em2.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: "demo", fromNewTab: true))
         precondition(reusedFiles.fromNewTab == true, "replaceRightPanelTab must propagate fromNewTab when reusing an existing tab from New Tab")
-        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty composer, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions, right-panel fromNewTab)")
+        // Strict same-project and standalone-session isolation for Task Detail left/right stepper, Cmd+Shift+U, and adjacent prefetch
+        let navProjs = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", leadAgentId: 10), ProjectItem(slug: "alpha", title: "Alpha", path: "/Users/you/alpha", leadAgentId: 20)]
+        var navTasks: [TaskItem] = [
+            TaskItem(id: 6101, title: "H1", status: "done", project: "/Users/you/hive", need: "", updated: 4000, agentId: 10, reviewedAt: 0),
+            TaskItem(id: 6102, title: "H2", status: "done", project: "hive", need: "", updated: 7000, agentId: 10, reviewedAt: 0),
+            TaskItem(id: 6103, title: "H Read", status: "done", project: "hive", need: "", updated: 8000, agentId: 10, reviewedAt: 8000),
+            TaskItem(id: 6110, title: "A1", status: "needs", project: "alpha", need: "Approve", updated: 6500, agentId: 20, reviewedAt: 0),
+            TaskItem(id: 6111, title: "A2", status: "done", project: "alpha", need: "", updated: 5000, agentId: 20, reviewedAt: 0),
+            TaskItem(id: 6150, title: "Solo A1", status: "done", project: "", need: "", updated: 6800, agentId: 50, reviewedAt: 0),
+            TaskItem(id: 6151, title: "Solo A2", status: "done", project: "general", need: "", updated: 5500, agentId: 50, reviewedAt: 0),
+            TaskItem(id: 6160, title: "Solo B1", status: "done", project: "", need: "", updated: 7500, agentId: 60, reviewedAt: 0),
+        ]
+        var unav = UnreadReviewSession()
+        unav.open(6102, tasks: navTasks, projects: navProjs, project: "hive")
+        let snapHStart = unav.snapshot(tid: 6102, tasks: navTasks, projects: navProjs)
+        precondition(unav.queue == [6102, 6101] && snapHStart.position == 1 && snapHStart.total == 2 && snapHStart.prevId == nil && snapHStart.nextId == 6101, "Named project stepper must only include current project tasks (including canonical path aliases)")
+        precondition(unav.step(-1, from: 6102, tasks: navTasks, projects: navProjs) == nil, "Left arrow must stop at first task in project")
+        navTasks[1].reviewedAt = 9000
+        precondition(unav.step(1, from: 6102, tasks: navTasks, projects: navProjs) == 6101, "Right arrow must step to next task in same project")
+        let snapHEnd = unav.snapshot(tid: 6101, tasks: navTasks, projects: navProjs)
+        precondition(snapHEnd.position == 2 && snapHEnd.total == 2 && snapHEnd.prevId == 6102 && snapHEnd.nextId == nil, "Right arrow must disable at last task in project")
+        precondition(unav.step(1, from: 6101, tasks: navTasks, projects: navProjs) == nil, "Right arrow must never jump to alpha at end of hive")
+        navTasks.append(TaskItem(id: 6199, title: "New Alpha", status: "done", project: "alpha", need: "", updated: 9500, agentId: 20, reviewedAt: 0))
+        unav.sync(navTasks, navProjs)
+        precondition(unav.queue == [6102, 6101], "Sync must never append newly arrived unread tasks from another project")
+        navTasks.append(TaskItem(id: 6198, title: "New Hive", status: "done", project: "hive", need: "", updated: 9600, agentId: 10, reviewedAt: 0))
+        unav.sync(navTasks, navProjs)
+        precondition(unav.queue == [6102, 6101, 6198] && unav.step(1, from: 6101, tasks: navTasks, projects: navProjs) == 6198, "Sync must append newly arrived same-project unread task")
+        // Opening a read task when current project has 0 unread must not fall back to another project
+        navTasks[0].reviewedAt = 9700; navTasks[navTasks.count - 1].reviewedAt = 9700
+        unav.reset(); unav.open(6103, tasks: navTasks, projects: navProjs, project: "hive")
+        let snapEmpty = unav.snapshot(tid: 6103, tasks: navTasks, projects: navProjs)
+        precondition(unav.queue.isEmpty && snapEmpty.total == 0 && snapEmpty.prevId == nil && snapEmpty.nextId == nil, "Read task in project with 0 unread must not jump to another project")
+        precondition(UnreadReviewSession.firstUnreadId(tasks: navTasks, projects: navProjs, project: "hive") == nil, "Cmd+Shift+U inside hive with 0 unread must not jump to alpha")
+        precondition(navTasks[5].groupKey == "a50" && UnreadReviewSession.firstUnreadId(tasks: navTasks, projects: navProjs, project: "", agentKey: "a50") == 6150, "Cmd+Shift+U inside standalone session must stay in that session")
+        precondition(UnreadReviewSession.firstUnreadId(tasks: navTasks, projects: navProjs, project: "") == 6199, "Cmd+Shift+U on Home picks newest unread overall")
+        // Opening a task from Home (empty project/agentKey) still locks stepper strictly to that task's canonical project
+        unav.reset(); unav.open(6110, tasks: navTasks, projects: navProjs, project: "", agentKey: "")
+        precondition(unav.queue == [6199, 6110, 6111] && !unav.queue.contains(6150) && !unav.queue.contains(6160), "Home-opened task must scope stepper strictly to active task project")
+        // Standalone session isolation: opening task in a:50 steps only within a:50, never into a:60 or named projects
+        unav.reset(); unav.open(6150, tasks: navTasks, projects: navProjs, project: "", agentKey: "")
+        precondition(unav.queue == [6150, 6151] && unav.step(1, from: 6150, tasks: navTasks, projects: navProjs) == 6151 && unav.step(1, from: 6151, tasks: navTasks, projects: navProjs) == nil, "Standalone session stepper must stay strictly in same standalone session")
+        // Adjacent outcome prefetch stays strictly same-project
+        let adjIds = CalmRailModel.adjacentPrefetchTaskIds(around: 6102, allTasks: navTasks, projects: navProjs)
+        precondition(!adjIds.contains(6110) && !adjIds.contains(6111) && !adjIds.contains(6199) && !adjIds.contains(6150), "adjacentPrefetchTaskIds must never prefetch cross-project tasks: \(adjIds)")
+        print("PASS: sidebar_state.test.sh (sidebar menu, subagent wait, ready-to-review, empty project, ordering, transfer, read sync, approval context, overlay nav, quote Cmd+E, clarify guard, canonical counts, live subagent refresh, needs-error dedup, collapsed instructions, right-panel fromNewTab, same-project task stepper isolation)")
     }
 }
 SWIFT

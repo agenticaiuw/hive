@@ -12,7 +12,6 @@ const editorScopeKey = ed => {
   if (explicit) return explicit;
   if (ed.id === 'v5-compose-inp') return 'home';
   const f = ed.closest?.('form');
-  if (ed.id === 'v5-lead-start-inp') return `lead:${f?.dataset?.v5ProjSlug ?? f?.getAttribute?.('data-v5-proj-slug') ?? ''}`;
   const assoc = f?.dataset?.v5AssocTask ?? f?.getAttribute?.('data-v5-assoc-task') ?? '';
   return assoc ? `task:${assoc}` : '';
 };
@@ -437,7 +436,7 @@ export const getComposerFieldValue = form => {
   return typeof inp?.value === 'string' ? inp.value : '';
 };
 
-export const isComposerEditorEl = el => Boolean(el && (el.classList?.contains?.('v5-comp-editor') || ['v5-session-inp', 'v5-compose-inp', 'v5-lead-start-inp'].includes(el.id)));
+export const isComposerEditorEl = el => Boolean(el && (el.classList?.contains?.('v5-comp-editor') || ['v5-session-inp', 'v5-compose-inp'].includes(el.id)));
 export const saveEditorCaret = ed => { const r = getCaretIn(ed); try { return r?.cloneRange?.() || null; } catch { return null; } };
 export const revokeComposerPreviews = batch => { for (const it of batch || []) if (it?.preview) URL.revokeObjectURL?.(it.preview); };
 

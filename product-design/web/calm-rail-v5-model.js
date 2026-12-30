@@ -1125,44 +1125,85 @@ export function createOptimisticWaitingGuard(graceMs = 15000) {
 
 export const isUnreadQueueTask = (t, projects = []) => Boolean(t && t.status !== 'dropped' && t.assignee !== 'owner' && !isSub(t, projects) && (!isBg(t) || t.status === 'needs') && (isPanelTaskUnread(t) || isTaskUnreadDone(t)));
 const byUnreadRecency = (a, b) => (+(b?.updated || b?.at || 0) - +(a?.updated || a?.at || 0)) || ((Number(b?.id) || 0) - (Number(a?.id) || 0));
-export function buildUnreadTaskQueue(tasks = [], projects = [], { preferredProjectSlug = '', preferredAgentKey = '' } = {}) {
-  const prefP = canonicalProjectSlug(preferredProjectSlug, projects), prefA = String(preferredAgentKey || '').trim();
+function resolveUnreadScope(tasks = [], projects = [], { taskId = 0, preferredProjectSlug = '', preferredAgentKey = '' } = {}) {
+  const numId = Number(taskId) || 0;
+  if (numId > 0) {
+    const cur = (tasks || []).find(t => Number(t?.id) === numId);
+    if (cur) {
+      const sl = canonicalProjectSlug(cur.project, projects);
+      if (isNamedProject(sl)) return { kind: 'project', slug: sl, agentKey: '' };
+      const ak = String(sessionGroupKey(cur) || '').trim();
+      return ak ? { kind: 'session', slug: '', agentKey: ak } : { kind: 'none', slug: '', agentKey: '' };
+    }
+  }
+  const prefP = canonicalProjectSlug(preferredProjectSlug, projects);
+  if (isNamedProject(prefP)) return { kind: 'project', slug: prefP, agentKey: '' };
+  const prefA = String(preferredAgentKey || '').trim();
+  if (prefA) return { kind: 'session', slug: '', agentKey: prefA };
+  return { kind: 'none', slug: '', agentKey: '' };
+}
+const matchesUnreadScope = (t, scope, projects = []) => {
+  if (!t || !scope || scope.kind === 'none') return false;
+  const sl = canonicalProjectSlug(t.project, projects);
+  if (scope.kind === 'project') return isNamedProject(sl) && sl.toLowerCase() === scope.slug.toLowerCase();
+  if (scope.kind === 'session') return !isNamedProject(sl) && sessionGroupKey(t) === scope.agentKey;
+  return false;
+};
+export function buildUnreadTaskQueue(tasks = [], projects = [], { taskId = 0, preferredProjectSlug = '', preferredAgentKey = '' } = {}) {
+  const scope = resolveUnreadScope(tasks, projects, { taskId, preferredProjectSlug, preferredAgentKey });
   const unread = (tasks || []).filter(t => isUnreadQueueTask(t, projects));
-  const pri = unread.filter(t => (prefA && sessionGroupKey(t) === prefA) || (isNamedProject(prefP) && canonicalProjectSlug(t.project, projects) === prefP));
-  const priIds = new Set(pri.map(t => Number(t.id)));
-  return [...pri.sort(byUnreadRecency), ...unread.filter(t => !priIds.has(Number(t.id))).sort(byUnreadRecency)].map(t => Number(t.id)).filter(n => n > 0);
+  if (scope.kind !== 'none') return unread.filter(t => matchesUnreadScope(t, scope, projects)).sort(byUnreadRecency).map(t => Number(t.id)).filter(n => n > 0);
+  if (Number(taskId) > 0) return [];
+  return unread.sort(byUnreadRecency).map(t => Number(t.id)).filter(n => n > 0);
 }
 export function createUnreadReviewSession() {
-  let active = false, queue = [], currentTaskId = 0, originSlug = '';
-  const findStep = (from, delta, byId) => {
-    for (let i = from === -1 ? (delta > 0 ? 0 : -1) : from + delta; i >= 0 && i < queue.length; i += delta) if (byId.get(queue[i]) && byId.get(queue[i]).status !== 'dropped') return i;
+  let active = false, queue = [], currentTaskId = 0, scope = { kind: 'none', slug: '', agentKey: '' };
+  const ensureScope = (tasks = [], projects = []) => {
+    if (scope.kind === 'none' && currentTaskId > 0) scope = resolveUnreadScope(tasks, projects, { taskId: currentTaskId });
+    return scope;
+  };
+  const findStep = (from, delta, byId, sc, projects) => {
+    if (!sc || sc.kind === 'none') return -1;
+    for (let i = from === -1 ? (delta > 0 ? 0 : -1) : from + delta; i >= 0 && i < queue.length; i += delta) {
+      const t = byId.get(queue[i]);
+      if (t && t.status !== 'dropped' && matchesUnreadScope(t, sc, projects)) return i;
+    }
     return -1;
   };
   const merge = (tasks = [], projects = []) => {
     if (!active) return;
+    const sc = ensureScope(tasks, projects);
+    if (sc.kind === 'none') return;
     const seen = new Set(queue);
-    for (const t of (tasks || []).filter(x => isUnreadQueueTask(x, projects) && !seen.has(Number(x.id))).sort(byUnreadRecency)) if (Number(t.id) > 0) { seen.add(Number(t.id)); queue.push(Number(t.id)); }
+    for (const t of (tasks || []).filter(x => isUnreadQueueTask(x, projects) && matchesUnreadScope(x, sc, projects) && !seen.has(Number(x.id))).sort(byUnreadRecency)) {
+      if (Number(t.id) > 0) { seen.add(Number(t.id)); queue.push(Number(t.id)); }
+    }
   };
-  const pName = (t, projs) => { if (!t) return ''; const sl = canonicalProjectSlug(t.project, projs); return projectDisplayLabel(sl, (projs || []).find(p => String(p?.slug || '').toLowerCase() === sl.toLowerCase())); };
+  const pName = (t, projs) => { if (!t) return ''; const sl = canonicalProjectSlug(t.project, projs); return isNamedProject(sl) ? projectDisplayLabel(sl, (projs || []).find(p => String(p?.slug || '').toLowerCase() === sl.toLowerCase())) : ''; };
   const snapshot = (tasks = [], projects = []) => {
-    if (!active) return { total: 0, position: 0, queue: [], prevId: 0, nextId: 0, prevTip: 'No unread tasks', nextTip: 'No unread tasks', curProjLabel: '' };
+    if (!active) return { total: 0, position: 0, queue: [], prevId: 0, nextId: 0, prevTip: 'No unread tasks', nextTip: 'No unread tasks' };
+    const sc = ensureScope(tasks, projects);
     const byId = new Map((tasks || []).filter(Boolean).map(t => [Number(t.id), t]));
-    const idx = queue.indexOf(currentTaskId), pI = findStep(idx, -1, byId), nI = findStep(idx, 1, byId), curT = byId.get(currentTaskId);
+    const idx = queue.indexOf(currentTaskId), pI = findStep(idx, -1, byId, sc, projects), nI = findStep(idx, 1, byId, sc, projects);
     const tip = (prev, i) => {
       const t = i >= 0 ? byId.get(queue[i]) : null;
       if (!t) return queue.length ? (prev ? 'At first unread task' : 'At last unread task') : 'No unread tasks';
       const p = pName(t, projects), ttl = cleanLabel(t.title || t.session_title || '');
       return `${prev ? 'Previous' : 'Next'} unread${p ? ` in ${p}` : ''} (${prev ? '← or ⌥←' : '→ or ⌥→'})${ttl ? ` — ${ttl}` : ''}`;
     };
-    const showP = Boolean(queue.length && curT && (!isNamedProject(originSlug) || canonicalProjectSlug(curT.project, projects) !== originSlug));
-    return { total: queue.length, position: idx >= 0 ? idx + 1 : 0, queue: [...queue], prevId: pI >= 0 ? queue[pI] : 0, nextId: nI >= 0 ? queue[nI] : 0, prevTip: tip(true, pI), nextTip: tip(false, nI), curProjLabel: showP ? pName(curT, projects) : '' };
+    return { total: queue.length, position: idx >= 0 ? idx + 1 : 0, queue: [...queue], prevId: pI >= 0 ? queue[pI] : 0, nextId: nI >= 0 ? queue[nI] : 0, prevTip: tip(true, pI), nextTip: tip(false, nI) };
   };
   return {
-    isActive: () => active, snapshot, reset() { active = false; queue = []; currentTaskId = 0; originSlug = ''; },
-    open(tid, tasks = [], projs = [], opts = {}) { active = true; currentTaskId = Number(tid) || 0; originSlug = canonicalProjectSlug(opts.preferredProjectSlug, projs); queue = buildUnreadTaskQueue(tasks, projs, { preferredProjectSlug: originSlug, preferredAgentKey: opts.preferredAgentKey }); return snapshot(tasks, projs); },
+    isActive: () => active, snapshot, reset() { active = false; queue = []; currentTaskId = 0; scope = { kind: 'none', slug: '', agentKey: '' }; },
+    open(tid, tasks = [], projs = [], opts = {}) {
+      active = true; currentTaskId = Number(tid) || 0;
+      scope = resolveUnreadScope(tasks, projs, { taskId: currentTaskId, preferredProjectSlug: opts.preferredProjectSlug, preferredAgentKey: opts.preferredAgentKey });
+      queue = scope.kind === 'none' ? [] : buildUnreadTaskQueue(tasks, projs, { taskId: currentTaskId, preferredProjectSlug: scope.slug, preferredAgentKey: scope.agentKey });
+      return snapshot(tasks, projs);
+    },
     focus(tid, tasks = [], projs = []) { if (!active) return this.open(tid, tasks, projs); currentTaskId = Number(tid) || 0; merge(tasks, projs); return snapshot(tasks, projs); },
     sync(tasks = [], projs = [], tid = currentTaskId) { if (!active) return null; if (Number(tid) > 0) currentTaskId = Number(tid); merge(tasks, projs); return snapshot(tasks, projs); },
-    step(delta, tasks = [], projs = []) { if (!active || !delta) return 0; merge(tasks, projs); const next = findStep(queue.indexOf(currentTaskId), delta > 0 ? 1 : -1, new Map((tasks || []).filter(Boolean).map(t => [Number(t.id), t]))); return next >= 0 ? queue[next] : 0; },
+    step(delta, tasks = [], projs = []) { if (!active || !delta) return 0; merge(tasks, projs); const sc = ensureScope(tasks, projs); const next = findStep(queue.indexOf(currentTaskId), delta > 0 ? 1 : -1, new Map((tasks || []).filter(Boolean).map(t => [Number(t.id), t])), sc, projs); return next >= 0 ? queue[next] : 0; },
   };
 }
 export const isEditableKeyTarget = el => Boolean(el && (['INPUT', 'TEXTAREA', 'SELECT'].includes(String(el.tagName || '').toUpperCase()) || el.isContentEditable || el.getAttribute?.('contenteditable') === 'true' || el.getAttribute?.('contenteditable') === '' || el.closest?.('.v5-comp-editor,[contenteditable="true"],[contenteditable=""]')));
@@ -1251,7 +1292,7 @@ export function resolveAgentNavTarget(id, state, { byId = null, sessionSubs = nu
 export const firstUnreadTaskId = (tasks = [], projects = [], opts = {}) => buildUnreadTaskQueue(tasks, projects, opts)[0] || 0;
 const stepChev = pts => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="${pts}"/></svg>`;
 export function renderUnreadStepperHtml(nav, esc) {
-  const n = nav || { total: 0, position: 0, prevId: 0, nextId: 0, prevTip: 'No unread tasks', nextTip: 'No unread tasks', curProjLabel: '' };
+  const n = nav || { total: 0, position: 0, prevId: 0, nextId: 0, prevTip: 'No unread tasks', nextTip: 'No unread tasks' };
   const btn = (attr, id, tip, pts) => `<button type="button" class="v5-ov-step-btn" ${attr}="1"${id > 0 ? '' : ' disabled'} aria-label="${esc(tip)}" title="${esc(tip)}">${stepChev(pts)}</button>`;
-  return `<div class="v5-ov-unread-nav" role="group" aria-label="Unread task navigation">${n.curProjLabel ? `<span class="v5-ov-unread-proj" title="${esc(n.curProjLabel)}">${esc(n.curProjLabel)}</span>` : ''}${n.total > 0 ? `<span class="v5-ov-unread-pos" aria-live="polite">${n.position} / ${n.total}</span>` : ''}<div class="v5-ov-stepper">${btn('data-v5-unread-prev', n.prevId, n.prevTip, '15 18 9 12 15 6')}${btn('data-v5-unread-next', n.nextId, n.nextTip, '9 18 15 12 9 6')}</div></div>`;
+  return `<div class="v5-ov-unread-nav" role="group" aria-label="Unread task navigation">${n.total > 0 ? `<span class="v5-ov-unread-pos" aria-live="polite">${n.position} / ${n.total}</span>` : ''}<div class="v5-ov-stepper">${btn('data-v5-unread-prev', n.prevId, n.prevTip, '15 18 9 12 15 6')}${btn('data-v5-unread-next', n.nextId, n.nextTip, '9 18 15 12 9 6')}</div></div>`;
 }

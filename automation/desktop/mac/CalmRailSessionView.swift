@@ -263,6 +263,9 @@ extension CalmRailV5RootView {
         let mutedRt = isXfer ? (transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText) : (rt.location.isEmpty ? rt.label : rt.location)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
+                if item == nil && isNamedProjectLead {
+                    Text(projLabel).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1)
+                }
                 HStack(spacing: 4) {
                     ForEach(Array(filterTabs.enumerated()), id: \.element.id) { idx, tab in
                         if tab.id == "prompts" {
@@ -294,7 +297,7 @@ extension CalmRailV5RootView {
                 rightPanelToggleButton(ownerWaiting: ownerWaitingSubs.count, activeSubs: activeSubs.count)
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
-            if item != nil || isNamedProjectLead {
+            if item != nil {
                 let timelineScopeKey = PromptTimelineStore.scopeKey(projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id)
                 if eff == "prompts" {
                     SessionTimelineScrollWrapper(
@@ -355,6 +358,16 @@ extension CalmRailV5RootView {
                         }
                     }
                     .id("tasks-scroll:\(scopeKey):\(eff)")
+                }
+            } else if isNamedProjectLead {
+                centeredCanvas {
+                    FlatHairlineList {
+                        HStack(spacing: 12) {
+                            Text("No active session for this folder yet").font(Ink.bodyFont).foregroundStyle(Ink.faint)
+                            Spacer()
+                            Button("Start from Home") { openHome() }.buttonStyle(Pill())
+                        }.padding(.vertical, 14)
+                    }
                 }
             } else {
                 VStack(spacing: 10) { Spinner(); Text("Loading agent session…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)

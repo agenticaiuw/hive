@@ -4,7 +4,7 @@ import SwiftUI
 struct UnreadReviewSnapshot: Equatable {
     let total, position: Int
     let prevId, nextId: Int?
-    let prevTip, nextTip, curProjLabel: String
+    let prevTip, nextTip: String
 }
 
 @MainActor struct FastProjectIndex {
@@ -79,9 +79,13 @@ enum TaskStepDisplayHelpers {
 }
 
 @MainActor struct UnreadReviewSession {
+    private enum Scope: Equatable {
+        case none, project(String), session(String)
+    }
     private(set) var queue: [Int] = []
     private(set) var active = false
-    private(set) var originSlug = ""
+    private var scope: Scope = .none
+    private var openedTaskId = 0
     private static let byRecency: (TaskItem, TaskItem) -> Bool = { ($0.updated, $0.id) > ($1.updated, $1.id) }
 
     static func isUnread(_ t: TaskItem, lookup: CalmRailModel.ProjectLookup) -> Bool {
@@ -92,53 +96,99 @@ enum TaskStepDisplayHelpers {
     }
     static func isUnread(_ t: TaskItem, projects: [ProjectItem]) -> Bool { isUnread(t, lookup: CalmRailModel.projectLookup(for: projects)) }
 
-    private func merged(_ tasks: [TaskItem], _ lookup: CalmRailModel.ProjectLookup) -> [Int] {
-        var seen = Set(queue)
-        return queue + tasks.filter { Self.isUnread($0, lookup: lookup) && seen.insert($0.id).inserted }.sorted(by: Self.byRecency).map(\.id)
+    private static func resolveScope(taskId: Int, tasks: [TaskItem], lookup: CalmRailModel.ProjectLookup, project: String = "", agentKey: String = "") -> Scope {
+        if taskId > 0, let cur = tasks.first(where: { $0.id == taskId }) {
+            let sl = CalmRailModel.canonicalProjectSlug(cur.project, lookup: lookup)
+            if CalmRailModel.isNamedProject(sl) { return .project(sl) }
+            let gk = cur.groupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            return gk.isEmpty ? .none : .session(gk)
+        }
+        let prefP = CalmRailModel.canonicalProjectSlug(project, lookup: lookup)
+        if CalmRailModel.isNamedProject(prefP) { return .project(prefP) }
+        let prefA = agentKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefA.isEmpty ? .none : .session(prefA)
     }
 
-    private static func findStep(_ list: [Int], from idx: Int?, delta: Int, byId: [Int: TaskItem]) -> Int? {
+    private static func matchesScope(_ t: TaskItem, scope: Scope, lookup: CalmRailModel.ProjectLookup) -> Bool {
+        switch scope {
+        case .none: return false
+        case .project(let slug):
+            return CalmRailModel.canonicalProjectSlug(t.project, lookup: lookup).caseInsensitiveCompare(slug) == .orderedSame
+        case .session(let gk):
+            return !CalmRailModel.isNamedProject(CalmRailModel.canonicalProjectSlug(t.project, lookup: lookup)) && t.groupKey == gk
+        }
+    }
+
+    private func resolvedScope(_ tasks: [TaskItem], _ lookup: CalmRailModel.ProjectLookup, tid: Int = 0) -> Scope {
+        if scope != .none { return scope }
+        let probe = tid > 0 ? tid : openedTaskId
+        return probe > 0 ? Self.resolveScope(taskId: probe, tasks: tasks, lookup: lookup) : .none
+    }
+
+    private func merged(_ tasks: [TaskItem], _ lookup: CalmRailModel.ProjectLookup, effScope: Scope) -> [Int] {
+        guard effScope != .none else { return queue }
+        var seen = Set(queue)
+        return queue + tasks.filter { Self.isUnread($0, lookup: lookup) && Self.matchesScope($0, scope: effScope, lookup: lookup) && seen.insert($0.id).inserted }.sorted(by: Self.byRecency).map(\.id)
+    }
+
+    private static func findStep(_ list: [Int], from idx: Int?, delta: Int, byId: [Int: TaskItem], scope: Scope, lookup: CalmRailModel.ProjectLookup) -> Int? {
+        guard scope != .none else { return nil }
         var i = idx.map { $0 + delta } ?? (delta > 0 ? 0 : -1)
-        while i >= 0 && i < list.count { if let t = byId[list[i]], t.status != "dropped" { return i }; i += delta }
+        while i >= 0 && i < list.count {
+            if let t = byId[list[i]], t.status != "dropped", matchesScope(t, scope: scope, lookup: lookup) { return i }
+            i += delta
+        }
         return nil
     }
 
     static func firstUnreadId(tasks: [TaskItem], projects: [ProjectItem], project: String = "", agentKey: String = "") -> Int? {
-        var tmp = UnreadReviewSession(); tmp.open(0, tasks: tasks, projects: projects, project: project, agentKey: agentKey); return tmp.queue.first
+        let pl = CalmRailModel.projectLookup(for: projects)
+        let sc = resolveScope(taskId: 0, tasks: tasks, lookup: pl, project: project, agentKey: agentKey)
+        let unread = tasks.filter { isUnread($0, lookup: pl) }
+        if sc != .none { return unread.filter { matchesScope($0, scope: sc, lookup: pl) }.sorted(by: byRecency).first?.id }
+        return unread.sorted(by: byRecency).first?.id
     }
 
     mutating func open(_ id: Int, tasks: [TaskItem], projects: [ProjectItem], project: String = "", agentKey: String = "") {
         let pl = CalmRailModel.projectLookup(for: projects)
-        active = true; originSlug = CalmRailModel.canonicalProjectSlug(project, lookup: pl)
-        let prefA = agentKey.trimmingCharacters(in: .whitespacesAndNewlines), hasP = CalmRailModel.isNamedProject(originSlug)
-        let unread = tasks.filter { Self.isUnread($0, lookup: pl) }
-        let pri = unread.filter { (!prefA.isEmpty && $0.groupKey == prefA) || (hasP && CalmRailModel.canonicalProjectSlug($0.project, lookup: pl) == originSlug) }
-        let priIds = Set(pri.map(\.id))
-        queue = (pri.sorted(by: Self.byRecency) + unread.filter { !priIds.contains($0.id) }.sorted(by: Self.byRecency)).map(\.id)
+        active = true; openedTaskId = id
+        scope = Self.resolveScope(taskId: id, tasks: tasks, lookup: pl, project: project, agentKey: agentKey)
+        guard scope != .none else { queue = []; return }
+        queue = tasks.filter { Self.isUnread($0, lookup: pl) && Self.matchesScope($0, scope: scope, lookup: pl) }.sorted(by: Self.byRecency).map(\.id)
     }
 
-    mutating func sync(_ tasks: [TaskItem], _ projects: [ProjectItem]) { if active { queue = merged(tasks, CalmRailModel.projectLookup(for: projects)) } }
-    mutating func reset() { active = false; queue.removeAll(); originSlug = "" }
+    mutating func sync(_ tasks: [TaskItem], _ projects: [ProjectItem]) {
+        guard active else { return }
+        let pl = CalmRailModel.projectLookup(for: projects)
+        if scope == .none && openedTaskId > 0 { scope = Self.resolveScope(taskId: openedTaskId, tasks: tasks, lookup: pl) }
+        queue = merged(tasks, pl, effScope: scope)
+    }
+    mutating func reset() { active = false; queue.removeAll(); scope = .none; openedTaskId = 0 }
 
     mutating func step(_ delta: Int, from tid: Int, tasks: [TaskItem], projects: [ProjectItem]) -> Int? {
         guard active, delta != 0 else { return nil }
-        queue = merged(tasks, CalmRailModel.projectLookup(for: projects))
-        let byId = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
-        return Self.findStep(queue, from: queue.firstIndex(of: tid), delta: delta > 0 ? 1 : -1, byId: byId).map { queue[$0] }
+        let pl = CalmRailModel.projectLookup(for: projects)
+        if scope == .none { scope = resolvedScope(tasks, pl, tid: tid) }
+        queue = merged(tasks, pl, effScope: scope)
+        let byId = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return Self.findStep(queue, from: queue.firstIndex(of: tid), delta: delta > 0 ? 1 : -1, byId: byId, scope: scope, lookup: pl).map { queue[$0] }
     }
 
     func snapshot(tid: Int, tasks: [TaskItem], projects: [ProjectItem]) -> UnreadReviewSnapshot {
-        guard active else { return .init(total: 0, position: 0, prevId: nil, nextId: nil, prevTip: "No unread tasks", nextTip: "No unread tasks", curProjLabel: "") }
+        guard active else { return .init(total: 0, position: 0, prevId: nil, nextId: nil, prevTip: "No unread tasks", nextTip: "No unread tasks") }
         let pl = CalmRailModel.projectLookup(for: projects)
-        let eff = merged(tasks, pl), byId = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) }), idx = eff.firstIndex(of: tid)
-        let pI = Self.findStep(eff, from: idx, delta: -1, byId: byId), nI = Self.findStep(eff, from: idx, delta: 1, byId: byId)
+        let effScope = resolvedScope(tasks, pl, tid: tid)
+        let eff = merged(tasks, pl, effScope: effScope), byId = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }), idx = eff.firstIndex(of: tid)
+        let pI = Self.findStep(eff, from: idx, delta: -1, byId: byId, scope: effScope, lookup: pl)
+        let nI = Self.findStep(eff, from: idx, delta: 1, byId: byId, scope: effScope, lookup: pl)
         let tip: (Bool, Int?) -> String = { prev, i in
             guard let t = i.flatMap({ byId[eff[$0]] }) else { return eff.isEmpty ? "No unread tasks" : (prev ? "At first unread task" : "At last unread task") }
-            let p = CalmRailModel.projectLabel(for: t.project, lookup: pl), title = CalmRailModel.cleanTitle(t.title.isEmpty ? t.displayTitle : t.title)
+            let sl = CalmRailModel.canonicalProjectSlug(t.project, lookup: pl)
+            let p = CalmRailModel.isNamedProject(sl) ? CalmRailModel.projectLabel(for: sl, lookup: pl) : ""
+            let title = CalmRailModel.cleanTitle(t.title.isEmpty ? t.displayTitle : t.title)
             return "\(prev ? "Previous" : "Next") unread\(p.isEmpty ? "" : " in \(p)") (\(prev ? "←, ⌥←, or ⌘[" : "→, ⌥→, or ⌘]"))\(title.isEmpty ? "" : " — \(title)")"
         }
-        let curT = byId[tid], showP = !eff.isEmpty && curT != nil && (!CalmRailModel.isNamedProject(originSlug) || CalmRailModel.canonicalProjectSlug(curT!.project, lookup: pl) != originSlug)
-        return .init(total: eff.count, position: idx.map { $0 + 1 } ?? 0, prevId: pI.map { eff[$0] }, nextId: nI.map { eff[$0] }, prevTip: tip(true, pI), nextTip: tip(false, nI), curProjLabel: showP ? CalmRailModel.projectLabel(for: curT!.project, lookup: pl) : "")
+        return .init(total: eff.count, position: idx.map { $0 + 1 } ?? 0, prevId: pI.map { eff[$0] }, nextId: nI.map { eff[$0] }, prevTip: tip(true, pI), nextTip: tip(false, nI))
     }
 }
 
@@ -153,7 +203,6 @@ private struct UnreadNavStepper: View {
     }
     var body: some View {
         HStack(spacing: 6) {
-            if !nav.curProjLabel.isEmpty { Text(nav.curProjLabel).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.tail).frame(maxWidth: 110, alignment: .trailing) }
             if nav.total > 0 { Text("\(nav.position) / \(nav.total)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
             HStack(spacing: 0) { btn(true); Rectangle().fill(Ink.line).frame(width: 1, height: 32); btn(false) }
                 .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line)).clipShape(RoundedRectangle(cornerRadius: 7))

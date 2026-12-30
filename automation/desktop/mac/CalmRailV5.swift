@@ -132,25 +132,12 @@ enum CalmRailRoute: Equatable {
         let ago = t.updated > 0 ? IdeStore.ago(now, t.updated) : ""
         return [proj, ago].filter { !$0.isEmpty }.joined(separator: ", ")
     }
-    static func projectDraftKey(for slug: String) -> String {
-        let clean = slug.trimmingCharacters(in: .whitespacesAndNewlines)
-        return clean.isEmpty ? "chat:new" : "project:\(clean)"
-    }
     static func showsRightPanel(for route: CalmRailRoute, overlayTaskId: Int?) -> Bool {
         if overlayTaskId != nil { return true }
         switch route {
         case .project, .agent, .task: return true
         case .home, .addons: return false
         }
-    }
-    static func emptyProjectComposerTarget(route: CalmRailRoute, overlayTaskId: Int?, allTasks: [TaskItem], projects: [ProjectItem]) -> (slug: String, label: String, folder: String, draftKey: String)? {
-        guard overlayTaskId == nil, case .project(let rawSlug) = route else { return nil }
-        let canon = canonicalProjectSlug(rawSlug, projects: projects)
-        guard isNamedProject(canon) else { return nil }
-        let lead = buildProjectLead(slug: canon, allTasks: allTasks, projects: projects)
-        guard lead.leadAgent?.representative == nil else { return nil }
-        let folder = projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame })?.path.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return (canon, lead.label, folder, projectDraftKey(for: canon))
     }
 
 }
@@ -255,10 +242,6 @@ struct CalmRailV5RootView: View {
             return s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) ?? s.task
         default: return nil
         }
-    }
-
-    var emptyProjectComposerTarget: (slug: String, label: String, folder: String, draftKey: String)? {
-        CalmRailModel.emptyProjectComposerTarget(route: route, overlayTaskId: overlayTaskId, allTasks: s.allTasks, projects: s.projects)
     }
 
     func markOpenedTaskReadIfNeeded(_ tid: Int) {
@@ -367,8 +350,14 @@ struct CalmRailV5RootView: View {
 
     func openTask(_ id: Int, keepUnreadSnapshot: Bool = false) {
         if !keepUnreadSnapshot || !unreadNav.active {
-            let prefA: String = { if case .agent(let k, _) = route { return k }; return "" }()
-            unreadNav.open(id, tasks: s.allTasks, projects: s.projects, project: route == .home ? "" : (activeProjectSlug ?? ""), agentKey: prefA)
+            let target = s.allTasks.first(where: { $0.id == id }) ?? (s.loadedTask?.id == id ? s.loadedTask : nil) ?? s.olderDoneTask(id: id)
+            let targetSlug = target.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) } ?? (route == .home ? "" : (activeProjectSlug ?? ""))
+            let prefA: String = {
+                if let t = target { return CalmRailModel.isNamedProject(targetSlug) ? "" : t.groupKey }
+                if case .agent(let k, _) = route { return k }
+                return ""
+            }()
+            unreadNav.open(id, tasks: s.allTasks, projects: s.projects, project: targetSlug, agentKey: prefA)
         } else { unreadNav.sync(s.allTasks, s.projects) }
         if let prevId = overlayTaskId, prevId != id {
             overlayPendingQuote = nil; overlayPendingElement = nil; overlayPendingAttachments.removeAll()
@@ -382,12 +371,6 @@ struct CalmRailV5RootView: View {
 
     func stepUnread(_ delta: Int) {
         guard let cur = overlayTaskId, let tid = unreadNav.step(delta, from: cur, tasks: s.allTasks, projects: s.projects) else { return }
-        if route != .home, let t = s.allTasks.first(where: { $0.id == tid }) {
-            let tSlug = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects), curSlug = activeProjectSlug ?? ""
-            let curA: String = { if case .agent(let k, _) = route { return k }; return "" }()
-            if CalmRailModel.isNamedProject(tSlug), tSlug != curSlug { route = .project(tSlug); agentTaskFilter = CalmRailModel.savedTaskFilter(for: "proj:\(tSlug.lowercased())") }
-            else if !CalmRailModel.isNamedProject(tSlug), !t.isOwnerTask, (tSlug != curSlug || curA != t.groupKey) { route = .agent(t.groupKey, tid); agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(t.groupKey)") }
-        }
         openTask(tid, keepUnreadSnapshot: true)
     }
 
@@ -461,11 +444,15 @@ struct CalmRailV5RootView: View {
     }
 
     func reviewFirstUnread() {
-        let prefA: String = { if case .agent(let k, _) = route { return k }; return "" }()
+        let prefA: String = {
+            if case .agent(let k, _) = route { return k }
+            if case .task(let tid) = route, let t = s.allTasks.first(where: { $0.id == tid }) { return t.groupKey }
+            return ""
+        }()
         if let tid = UnreadReviewSession.firstUnreadId(tasks: s.allTasks, projects: s.projects, project: route == .home ? "" : (activeProjectSlug ?? ""), agentKey: prefA) { openTask(tid) }
     }
     func focusActiveComposer() {
-        if overlayTaskId != nil || sessionComposerTask != nil || emptyProjectComposerTarget != nil { focusToken += 1 }
+        if overlayTaskId != nil || sessionComposerTask != nil { focusToken += 1 }
         else if route == .home { NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }
     }
     func switchFilterTab(index: Int) {
@@ -536,10 +523,6 @@ struct CalmRailV5RootView: View {
                         let assoc: TaskItem? = { if case .task = route { return composerTask }; return nil }()
                         let composerFilesKey = assoc.map { IdeStore.taskDetailDraftKey(for: $0.id) } ?? s.sessionDraftKey
                         Composer(s: s, files: s.filesBinding(for: composerFilesKey), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true, associatedTask: assoc)
-                            .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
-                    } else if let target = emptyProjectComposerTarget {
-                        EmptyProjectComposer(s: s, slug: target.slug, label: target.label, folder: target.folder, draftKey: target.draftKey, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken)
-                            .id(target.draftKey)
                             .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
                     }
                 }

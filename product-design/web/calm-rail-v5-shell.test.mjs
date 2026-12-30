@@ -488,7 +488,7 @@ test('Empty project right-click context menu renders actionable items, archives 
     for (const fn of rootListeners.get('click') || []) {
       await fn({ target: { closest: sel => sel.includes('data-v5-ctx-act') ? { dataset: { v5CtxAct: 'open-project' } } : null } });
     }
-    assert.ok(htmlNow.includes('No agent tasks in empty-proj yet.'));
+    assert.ok(htmlNow.includes('No active session for this folder yet') && htmlNow.includes('Start from Home') && !htmlNow.includes('v5-lead-start-composer'));
 
     for (const fn of rootListeners.get('contextmenu') || []) {
       fn({ preventDefault() {}, clientX: 40, clientY: 90, target: { closest: () => ({ dataset: { v5Proj: 'empty-proj' } }) } });
@@ -511,19 +511,19 @@ test('Empty project right-click context menu renders actionable items, archives 
   }
 });
 
-test('Empty project composer (named + general) and Home Ready to review section (cap, disclosure, 1-click Mark all read, auto-hide when empty)', async () => {
+test('Empty project clean fallback (named + general, zero separate start composer) and Home Ready to review section (cap, disclosure, 1-click Mark all read, auto-hide when empty)', async () => {
   const now = 1_767_400_000_000;
   const projects = [
     { slug: 'empty-app', name: 'Empty App', path: '/Users/you/empty-app', has_folder: true, unread_done_count: 0 },
     { slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, done_count: 8, unread_done_count: 7 },
   ];
-  // 1. Empty named project (route === 'agent' && !agent && namedSlug) AND general/empty project (route === 'project') both render working start composer
+  // 1. Empty named project (route === 'agent' && !agent && namedSlug) AND general/empty project (route === 'project') omit separate start composer and show clean fallback + Start from Home
   const emptySt = { now, projects, tasks: [], approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
   const derivedEmpty = deriveProjects(emptySt);
   const emptyNamedHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'agent', projectSlug: 'empty-app' }, projects: derivedEmpty, views: [], market: [], esc });
-  assert.ok(emptyNamedHtml.includes('id="v5-lead-start-composer"') && emptyNamedHtml.includes('id="v5-lead-start-inp"') && emptyNamedHtml.includes('data-v5-proj-slug="empty-app"') && emptyNamedHtml.includes('Message empty-app lead agent…'), 'empty named project must render start composer');
+  assert.ok(!emptyNamedHtml.includes('v5-lead-start-composer') && !emptyNamedHtml.includes('v5-lead-start-inp') && emptyNamedHtml.includes('No active session for this folder yet') && emptyNamedHtml.includes('data-v5-route="home"') && emptyNamedHtml.includes('>Start from Home</button>'), 'empty named project must show clean fallback without separate start composer');
   const generalProjHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'project', projectSlug: '' }, projects: derivedEmpty, views: [], market: [], esc });
-  assert.ok(generalProjHtml.includes('id="v5-lead-start-composer"') && generalProjHtml.includes('id="v5-lead-start-inp"') && generalProjHtml.includes('data-v5-proj-slug=""') && generalProjHtml.includes('Start a new session in General…'), 'general/empty route === project must render start composer');
+  assert.ok(!generalProjHtml.includes('v5-lead-start-composer') && !generalProjHtml.includes('v5-lead-start-inp') && generalProjHtml.includes('No active session for this folder yet') && generalProjHtml.includes('data-v5-route="home"') && generalProjHtml.includes('>Start from Home</button>'), 'general/empty route === project must show clean fallback without separate start composer');
 
   // 2. Home Ready to review auto-hides completely when no unread completed agent tasks exist (zero 0-count chrome)
   const emptyHomeHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'home' }, projects: derivedEmpty, views: [], market: [], esc });
@@ -583,51 +583,67 @@ test('Empty project composer (named + general) and Home Ready to review section 
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/mark-all-read' && Object.keys(c.body || {}).length === 0), 'Home Mark all read must post {} to /api/tasks/mark-all-read');
     assert.ok(st.projects.every(p => p.unread_done_count === 0) && !htmlNow.includes('Ready to review'), 'Home Mark all read must immediately clear all unread done counts and auto-hide Ready to review');
 
-    // Empty named project composer submit sends project slug
+    // Empty named project shows clean fallback (no separate start composer) and Start from Home navigates cleanly to Home
     ctl.openProject('empty-app');
-    assert.ok(htmlNow.includes('id="v5-lead-start-composer"') && htmlNow.includes('data-v5-proj-slug="empty-app"'));
-    for (const fn of rootListeners.get('submit') || []) {
-      await fn({ preventDefault() {}, target: { id: 'v5-lead-start-composer', dataset: { v5ProjSlug: 'empty-app' }, querySelector: () => ({ value: 'Kick off empty-app' }) } });
-    }
-    assert.ok(apiCalls.some(c => c.url === '/api/sessions' && c.body?.project === 'empty-app' && c.body?.prompt === 'Kick off empty-app'));
+    assert.ok(!htmlNow.includes('v5-lead-start-composer') && !htmlNow.includes('v5-lead-start-inp') && htmlNow.includes('No active session for this folder yet') && htmlNow.includes('Start from Home'));
+    await clickAttr({ v5Route: 'home' });
+    assert.ok(htmlNow.includes('id="v5-home-composer"'), 'Start from Home must return cleanly to Home composer');
 
-    // General project (route === 'project') composer submit works with empty slug
+    // General project (route === 'project') omits separate start composer cleanly
     ctl.openProject('');
-    assert.ok(htmlNow.includes('id="v5-lead-start-composer"') && htmlNow.includes('data-v5-proj-slug=""'));
-    for (const fn of rootListeners.get('submit') || []) {
-      await fn({ preventDefault() {}, target: { id: 'v5-lead-start-composer', dataset: { v5ProjSlug: '' }, querySelector: () => ({ value: 'Start general session' }) } });
-    }
-    const genCall = apiCalls.find(c => c.url === '/api/sessions' && c.body?.prompt === 'Start general session');
-    assert.ok(genCall && !genCall.body.project, 'General project composer must start a session without requiring a named project slug');
+    assert.ok(!htmlNow.includes('v5-lead-start-composer') && !htmlNow.includes('v5-lead-start-inp'));
   } finally {
     globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
   }
 });
 
-test('Unread task left/right arrow navigation: ordering, snapshot stability, cross-project stepping, bounds, keyboard guards, and stepper UI', async () => {
+test('Unread task left/right arrow navigation: strict same-project & standalone-session isolation, Home scoping, bounds, keyboard guards, and stepper UI', async () => {
   const now = 1_767_500_000_000, projects = [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }, { slug: 'alpha', name: 'Alpha', path: '/Users/you/alpha', has_folder: true, lead_agent_id: 20, lead_task_id: 10 }];
   const makeTasks = () => [
-    { id: 1, agent_id: 10, project: 'hive', title: 'H1', status: 'done', updated: now - 40_000, reviewed_at: 0 }, { id: 2, agent_id: 10, project: 'hive', title: 'H2', status: 'done', updated: now - 10_000, reviewed_at: 0 },
+    { id: 1, agent_id: 10, project: '/Users/you/hive', title: 'H1', status: 'done', updated: now - 40_000, reviewed_at: 0 }, { id: 2, agent_id: 10, project: 'hive', title: 'H2', status: 'done', updated: now - 10_000, reviewed_at: 0 },
     { id: 3, agent_id: 10, project: 'hive', title: 'Read', status: 'done', updated: now - 5_000, reviewed_at: now - 1_000 }, { id: 4, agent_id: 10, project: 'hive', title: 'Owner', assignee: 'owner', status: 'done', updated: now - 2_000, reviewed_at: 0 },
     { id: 5, agent_id: 10, project: 'hive', title: 'Drop', status: 'dropped', updated: now - 1_000, reviewed_at: 0 }, { id: 6, agent_id: 11, project: 'hive', parent_task_id: 2, is_subagent: true, title: 'Sub', status: 'done', updated: now - 1_000, reviewed_at: 0 },
     { id: 10, agent_id: 20, project: 'alpha', title: 'A1', status: 'needs', updated: now - 15_000, reviewed_at: 0 }, { id: 11, agent_id: 20, project: 'alpha', title: 'A2', status: 'done', updated: now - 30_000, reviewed_at: 0 },
+    { id: 50, agent_id: 50, project: '', title: 'Solo A1', status: 'done', updated: now - 12_000, reviewed_at: 0 }, { id: 51, agent_id: 50, project: 'general', title: 'Solo A2', status: 'done', updated: now - 25_000, reviewed_at: 0 },
+    { id: 60, agent_id: 60, project: '', title: 'Solo B1', status: 'done', updated: now - 8_000, reviewed_at: 0 },
   ];
   const tasks = makeTasks(), nav = createUnreadReviewSession();
-  assert.deepEqual([buildUnreadTaskQueue(tasks, projects, { preferredProjectSlug: 'hive' }), buildUnreadTaskQueue(tasks, projects, { preferredProjectSlug: 'alpha' }), buildUnreadTaskQueue(tasks, projects)], [[2, 1, 10, 11], [10, 11, 2, 1], [2, 10, 11, 1]]);
+  assert.deepEqual([
+    buildUnreadTaskQueue(tasks, projects, { preferredProjectSlug: 'hive' }),
+    buildUnreadTaskQueue(tasks, projects, { preferredProjectSlug: 'alpha' }),
+    buildUnreadTaskQueue(tasks, projects, { taskId: 10 }),
+    buildUnreadTaskQueue(tasks, projects, { preferredAgentKey: 'a:50' }),
+    buildUnreadTaskQueue(tasks, projects, { taskId: 50 }),
+    buildUnreadTaskQueue(tasks, projects),
+  ], [[2, 1], [10, 11], [10, 11], [50, 51], [50, 51], [60, 2, 50, 10, 51, 11, 1]]);
+  // Opening inside project 'hive' strictly includes only 'hive' tasks (including canonical path alias), never 'alpha' or standalone
   let s = nav.open(2, tasks, projects, { preferredProjectSlug: 'hive' });
-  assert.deepEqual([s.position, s.total, s.prevId, s.nextId, s.curProjLabel], [1, 4, 0, 1, '']);
+  assert.deepEqual([s.position, s.total, s.prevId, s.nextId, s.queue], [1, 2, 0, 1, [2, 1]]);
+  assert.equal(nav.step(-1, tasks, projects), 0, 'cannot step before first task in project');
   tasks[1].reviewed_at = now; assert.equal(nav.step(1, tasks, projects), 1); s = nav.focus(1, tasks, projects);
-  assert.deepEqual([s.position, s.total, s.prevId, s.nextId], [2, 4, 2, 10]);
-  tasks[0].reviewed_at = now; assert.equal(nav.step(-1, tasks, projects), 2); s = nav.focus(10, tasks, projects);
-  assert.deepEqual([s.position, s.curProjLabel], [3, 'alpha']);
-  tasks.push({ id: 99, agent_id: 20, project: 'alpha', title: 'New', status: 'done', updated: now, reviewed_at: 0 });
-  assert.deepEqual(nav.sync(tasks, projects, 10).queue, [2, 1, 10, 11, 99]);
-  s = nav.focus(99, tasks, projects); assert.deepEqual([s.position, s.nextId, s.prevId], [5, 0, 11]);
-  nav.reset(); s = nav.open(3, tasks, projects, { preferredProjectSlug: 'hive' }); assert.deepEqual([s.position, s.total, s.prevId, s.nextId], [0, 3, 0, 99]);
+  assert.deepEqual([s.position, s.total, s.prevId, s.nextId], [2, 2, 2, 0]);
+  assert.equal(nav.step(1, tasks, projects), 0, 'must stop at last task in project and never jump to alpha');
+  tasks[0].reviewed_at = now; assert.equal(nav.step(-1, tasks, projects), 2);
+  // Syncing newly arrived tasks ignores other projects/sessions and appends only same-project unread
+  tasks.push({ id: 99, agent_id: 20, project: 'alpha', title: 'New Alpha', status: 'done', updated: now, reviewed_at: 0 });
+  assert.deepEqual(nav.sync(tasks, projects, 1).queue, [2, 1], 'new alpha task must never enter active hive stepper queue');
+  tasks.push({ id: 98, agent_id: 10, project: 'hive', title: 'New Hive', status: 'done', updated: now + 1000, reviewed_at: 0 });
+  assert.deepEqual(nav.sync(tasks, projects, 1).queue, [2, 1, 98]);
+  assert.equal(nav.step(1, tasks, projects), 98);
+  tasks[tasks.length - 1].reviewed_at = now + 2000;
+  // Opening a read task in 'hive' when 'hive' has 0 unread must NOT fall back to 'alpha'
+  nav.reset(); s = nav.open(3, tasks, projects, { preferredProjectSlug: 'hive' });
+  assert.deepEqual([s.position, s.total, s.prevId, s.nextId], [0, 0, 0, 0]);
+  // Opening an 'alpha' task from Home (no preferredProjectSlug) locks stepper strictly to 'alpha'
+  nav.reset(); s = nav.open(10, makeTasks(), projects, { preferredProjectSlug: '' });
+  assert.deepEqual([s.position, s.total, s.prevId, s.nextId, s.queue], [1, 2, 0, 11, [10, 11]]);
+  // Standalone session isolation: opening task 50 (a:50) never includes a:60 or named projects
+  nav.reset(); s = nav.open(50, makeTasks(), projects, { preferredProjectSlug: '' });
+  assert.deepEqual([s.position, s.total, s.prevId, s.nextId, s.queue], [1, 2, 0, 51, [50, 51]]);
   assert.deepEqual([isEditableKeyTarget({ tagName: 'INPUT' }), isEditableKeyTarget({ tagName: 'DIV', isContentEditable: true }), isEditableKeyTarget({ tagName: 'BUTTON' })], [true, true, false]);
   assert.deepEqual([unreadShortcutDelta({ key: 'ArrowRight', target: { tagName: 'DIV' } }), unreadShortcutDelta({ key: 'ArrowLeft', altKey: true, target: { tagName: 'BODY' } }), unreadShortcutDelta({ key: 'ArrowRight', target: { tagName: 'INPUT' } }), unreadShortcutDelta({ key: 'ArrowLeft', altKey: true, target: { tagName: 'TEXTAREA' } }), unreadShortcutDelta({ key: 'ArrowRight', metaKey: true, target: { tagName: 'DIV' } }), unreadShortcutDelta({ key: 'ArrowLeft', shiftKey: true, target: { tagName: 'DIV' } }), unreadShortcutDelta({ key: 'n', target: { tagName: 'DIV' } })], [1, -1, 0, 0, 0, 0, 0]);
-  const eH = renderUnreadStepperHtml(null, esc), cH = renderUnreadStepperHtml(nav.open(10, makeTasks(), projects, { preferredProjectSlug: 'hive' }), esc);
-  assert.ok(eH.includes('data-v5-unread-prev="1" disabled') && eH.includes('data-v5-unread-next="1" disabled') && cH.includes('3 / 4') && cH.includes('alpha') && cH.includes('⌥←') && cH.includes('⌥→') && !eH.includes('·') && !cH.includes('·'));
+  const eH = renderUnreadStepperHtml(null, esc), cH = renderUnreadStepperHtml(nav.open(10, makeTasks(), projects, { preferredProjectSlug: '' }), esc);
+  assert.ok(eH.includes('data-v5-unread-prev="1" disabled') && eH.includes('data-v5-unread-next="1" disabled') && cH.includes('1 / 2') && cH.includes('data-v5-unread-prev="1" disabled') && !cH.includes('data-v5-unread-next="1" disabled') && !cH.includes('v5-ov-unread-proj') && cH.includes('⌥→') && !eH.includes('·') && !cH.includes('·'));
   const ct = makeTasks(), rl = new Map(), dl = new Map(); let html = '';
   const root = { id: 'v5-root', hidden: false, get innerHTML() { return html; }, set innerHTML(v) { html = v; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [], addEventListener: (t, f) => (rl.get(t) || rl.set(t, []).get(t)).push(f) };
   const od = globalThis.document, oh = globalThis.history, ol = globalThis.location;
@@ -637,15 +653,26 @@ test('Unread task left/right arrow navigation: ordering, snapshot stability, cro
     const byId = new Map(ct.map(t => [t.id, t])), st = { now, projects, tasks: ct, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
     const ctl = createCalmRailV5Controller({ api: async () => ({ ok: true, log: [], subagents: [] }), esc, byId: () => byId, getState: () => st, markTaskRead: id => { byId.get(id).reviewed_at = now; }, renderSessionLogs: () => '', renderTaskOutcome: t => `<div>Outcome ${t?.id}</div>`, renderApprovals: () => '', renderSettingsBody: () => '' });
     ctl.openProject('hive'); ctl.openTask(2);
-    assert.ok(html.includes('1 / 4') && html.includes('data-v5-unread-prev="1" disabled') && byId.get(2).reviewed_at > 0);
+    assert.ok(html.includes('1 / 2') && html.includes('data-v5-unread-prev="1" disabled') && !html.includes('v5-ov-unread-proj') && byId.get(2).reviewed_at > 0);
     for (const f of rl.get('click') || []) await f({ preventDefault() {}, stopPropagation() {}, target: { closest: x => (x.includes('data-v5-') ? { dataset: { v5UnreadNext: '1' } } : null) } });
-    assert.ok(ctl.getTaskId() === 1 && html.includes('2 / 4') && !html.includes('data-v5-unread-prev="1" disabled'));
+    assert.ok(ctl.getTaskId() === 1 && html.includes('2 / 2') && !html.includes('data-v5-unread-prev="1" disabled') && html.includes('data-v5-unread-next="1" disabled'));
+    // Pressing ArrowRight / Alt+ArrowRight at last task of 'hive' MUST NOT jump to 'alpha'
     for (const f of dl.get('keydown') || []) f({ preventDefault() {}, key: 'ArrowRight', target: { tagName: 'DIV' } });
-    assert.ok(ctl.getTaskId() === 10 && ctl.getActiveProject() === 'alpha' && html.includes('3 / 4') && html.includes('v5-ov-unread-proj'));
+    for (const f of dl.get('keydown') || []) f({ preventDefault() {}, key: 'ArrowRight', altKey: true, target: { tagName: 'DIV' } });
+    assert.deepEqual([ctl.getTaskId(), ctl.getActiveProject()], [1, 'hive'], 'Right arrow at project boundary must stay on task 1 in hive');
     for (const f of dl.get('keydown') || []) f({ preventDefault() {}, key: 'ArrowLeft', altKey: true, target: { tagName: 'DIV' } });
-    assert.deepEqual([ctl.getTaskId(), ctl.getActiveProject()], [1, 'hive']);
-    ctl.closeTaskOverlay(); ctl.openTask(11);
-    assert.ok(html.includes('1 / 1') && html.includes('data-v5-unread-prev="1" disabled') && html.includes('data-v5-unread-next="1" disabled'));
+    assert.deepEqual([ctl.getTaskId(), ctl.getActiveProject()], [2, 'hive']);
+    // Closing overlay in 'hive' when all 'hive' unread tasks are read: ⌘⇧U must NOT jump into 'alpha'
+    ctl.closeTaskOverlay();
+    assert.equal(ctl.reviewUnread(), false, '⌘⇧U inside hive with 0 unread must not jump to alpha');
+    assert.equal(ctl.getActiveProject(), 'hive');
+    // Opening a task from Home still scopes < > strictly to that task's project ('alpha')
+    ctl.openRoute('home'); ctl.openTask(10);
+    assert.ok(ctl.getTaskId() === 10 && html.includes('1 / 2') && html.includes('data-v5-unread-prev="1" disabled') && !html.includes('data-v5-unread-next="1" disabled'));
+    for (const f of dl.get('keydown') || []) f({ preventDefault() {}, key: 'ArrowRight', target: { tagName: 'DIV' } });
+    assert.ok(ctl.getTaskId() === 11 && html.includes('2 / 2') && html.includes('data-v5-unread-next="1" disabled'));
+    for (const f of dl.get('keydown') || []) f({ preventDefault() {}, key: 'ArrowRight', target: { tagName: 'DIV' } });
+    assert.equal(ctl.getTaskId(), 11, 'Home-opened task stepper must stop at last unread task in alpha');
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; }
 });
 

@@ -59,7 +59,6 @@ export function createCalmRailV5Controller(deps) {
   const liveEditorForKey = key => {
     if (!root?.querySelector) return null;
     if (key === '__home__') return root.querySelector('#v5-compose-inp');
-    if (key.startsWith('__lead__:')) return root.querySelector('#v5-lead-start-inp');
     if (key.startsWith('task:') && ui.overlayTaskId) return root.querySelector('#v5-task-canvas #v5-session-inp') || root.querySelector('#v5-session-inp');
     return root.querySelector('#v5-session-inp');
   };
@@ -128,7 +127,7 @@ export function createCalmRailV5Controller(deps) {
     rightPanel.openFile(hit.path, { ...(line ? { line } : {}), ...(lineEnd ? { lineEnd } : {}) });
     return true;
   };
-  const mentionKeyForEditor = ed => ed?.id === 'v5-compose-inp' ? '__home__' : (ed?.id === 'v5-lead-start-inp' ? `__lead__:${ed.closest?.('form')?.dataset?.v5ProjSlug ?? ui.projectSlug ?? ''}` : (Number(ed?.closest?.('form')?.dataset?.v5AssocTask || 0) > 0 ? taskDraftKey(Number(ed.closest('form').dataset.v5AssocTask)) : composerDraftKey()));
+  const mentionKeyForEditor = ed => ed?.id === 'v5-compose-inp' ? '__home__' : (Number(ed?.closest?.('form')?.dataset?.v5AssocTask || 0) > 0 ? taskDraftKey(Number(ed.closest('form').dataset.v5AssocTask)) : composerDraftKey());
   const mentionMenu = createMentionMenuController({
     getFiles: getQuickOpenFiles,
     allowFiles: () => isNamedProject(getActiveProject()) || getQuickOpenFiles().length > 0,
@@ -147,7 +146,7 @@ export function createCalmRailV5Controller(deps) {
     }
     return (fallbackAgent || findAgent())?.key || '';
   };
-  const attachKeyFor = (target = activeAttachTarget) => target === 'home' ? '__home__' : target === 'lead' ? `__lead__:${ui.projectSlug || ''}` : composerDraftKey();
+  const attachKeyFor = (target = activeAttachTarget) => target === 'home' ? '__home__' : composerDraftKey();
   const ensureFilePicker = () => {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
     if (filePicker && filePicker.isConnected) return filePicker;
@@ -340,9 +339,13 @@ export function createCalmRailV5Controller(deps) {
   const prefetch = ids => deps.fetchOutcome && prefetchTaskOutcomes(ids, deps.fetchOutcome, { isCached: deps.isOutcomeCached });
   const loadTask = id => {
     deps.fetchOutcome?.(id);
-    const st = deps.getState?.() || {}, t = deps.byId?.().get(+id);
+    const st = getState(), t = lookupTask(id);
     if (t && t.assignee !== 'owner') loadSessionData(sessionGroupKey(t), t.id, false);
-    prefetch(adjacentPrefetchIds(id, unreadNav.isActive() ? unreadNav.snapshot(st.tasks || [], st.projects || []).queue : [], findAgent()?.tasks || st.tasks || []));
+    const sameScopeTasks = t ? (st.tasks || []).filter(x => {
+      const sl = canonicalProjectSlug(t.project, st.projects || []), xSl = canonicalProjectSlug(x?.project, st.projects || []);
+      return isNamedProject(sl) ? xSl.toLowerCase() === sl.toLowerCase() : (!isNamedProject(xSl) && sessionGroupKey(x) === sessionGroupKey(t));
+    }) : [];
+    prefetch(adjacentPrefetchIds(id, unreadNav.isActive() ? unreadNav.snapshot(st.tasks || [], st.projects || []).queue : [], findAgent()?.tasks || sameScopeTasks));
   };
   const loadMarket = () => { if (!market) deps.api('/api/addons/marketplace').then(r => { market = r?.addons || []; render(); }).catch(() => { market = []; }); };
 
@@ -426,27 +429,24 @@ export function createCalmRailV5Controller(deps) {
     setHash(buildHash()); markVisitReadIfNeeded(num); loadTask(num); render(true);
   };
   const stepUnread = delta => {
-    const st = deps.getState?.() || {}, tasks = st.tasks || [], projs = st.projects || [];
+    const st = getState(), tasks = st.tasks || [], projs = st.projects || [];
     const targetId = unreadNav.step(delta, tasks, projs); if (!targetId) return false;
-    const target = tasks.find(x => +x.id === targetId), tSlug = target ? canonicalProjectSlug(target.project, projs) : '', tKey = target && target.assignee !== 'owner' ? sessionGroupKey(target) : '';
-    if (ui.route !== 'home' && target && ((tSlug !== ui.projectSlug) || (!isNamedProject(tSlug) && tKey && tKey !== ui.agentKey))) {
-      scrolledTimelineKey = ''; savedScrollByScope.delete(`${isNamedProject(tSlug) ? `project:${tSlug}` : `agent:${tKey}`}:prompts`);
-      ui.projectSlug = tSlug; ui.agentKey = tKey; ui.agentRepId = targetId; ui.openSubId = ''; ui.taskLimit = 60; ui.route = 'agent'; ui.agentTab = 'tasks';
-      if (isNamedProject(tSlug)) { const lead = deriveProjectLead(tSlug, st); ui.agentKey = lead.leadAgent?.key || tKey; ui.agentRepId = Number(lead.leadAgent?.rep?.id || targetId); ui.agentTaskFilter = loadSavedTaskFilter(`project:${tSlug}`, filterMem); }
-      else if (tKey) ui.agentTaskFilter = loadSavedTaskFilter(`agent:${tKey}`, filterMem);
-      rightPanel.syncProject(tSlug); if (ui.agentRepId) loadSessionData(ui.agentKey, ui.agentRepId, false);
-    }
     openTaskOverlay(targetId, true); return true;
   };
   const closeTaskOverlay = () => { if (!ui.overlayTaskId) return; leaveTaskId(ui.overlayTaskId, 0); ui.overlayTaskId = 0; unreadNav.reset(); setHash(buildHash()); render(true); };
   const reviewUnread = () => {
-    const st = deps.getState?.() || {};
-    const tid = firstUnreadTaskId(st.tasks || [], st.projects || [], { preferredProjectSlug: ui.route === 'home' ? '' : (ui.projectSlug || getActiveProject()), preferredAgentKey: ui.route === 'agent' ? ui.agentKey : '' });
+    const st = getState();
+    const curTid = ui.route === 'task' ? ui.taskId : 0;
+    const tid = firstUnreadTaskId(st.tasks || [], st.projects || [], {
+      ...(curTid > 0 ? { taskId: curTid } : {}),
+      preferredProjectSlug: ui.route === 'home' ? '' : (ui.projectSlug || getActiveProject()),
+      preferredAgentKey: ui.route === 'agent' ? ui.agentKey : '',
+    });
     if (tid) openTaskOverlay(tid);
     return Boolean(tid);
   };
   const focusComposer = () => {
-    const sel = ui.overlayTaskId > 0 ? '#v5-task-canvas #v5-session-inp, #v5-session-inp' : (ui.route === 'home' ? '#v5-compose-inp' : '#v5-session-inp, #v5-lead-start-inp');
+    const sel = ui.overlayTaskId > 0 ? '#v5-task-canvas #v5-session-inp, #v5-session-inp' : (ui.route === 'home' ? '#v5-compose-inp' : '#v5-session-inp');
     const el = root?.querySelector?.(sel);
     if (el?.focus) { el.focus(); return true; }
     return false;
@@ -546,7 +546,7 @@ export function createCalmRailV5Controller(deps) {
     for (const { idx } of added) if (arr[idx]) startAttachmentUpload(arr[idx]);
     const liveEd = liveEditorForKey(key);
     if (liveEd?.classList?.contains?.('v5-comp-editor') && added.length) {
-      const target = key === '__home__' ? 'home' : (key.startsWith('__lead__:') ? 'lead' : 'session'), saved = savedCaretByKey.get(key) || null, built = buildComposerChips({ atts: arr, target, cleanLabel, esc });
+      const target = key === '__home__' ? 'home' : 'session', saved = savedCaretByKey.get(key) || null, built = buildComposerChips({ atts: arr, target, cleanLabel, esc });
       for (const { idx } of added) if (built[idx]) insertChipIntoEditor(liveEd, decorateAttChipHtml(built[idx].html, arr[idx], idx, target, esc), saved);
       savedCaretByKey.delete(key); invalidateComposerCache();
     }
@@ -665,7 +665,7 @@ export function createCalmRailV5Controller(deps) {
       }
       if (handleInlineComposerKeydown(e, {
         onRemoveChip: (info, ed) => { removeChipByInfo(info, ed); render(true); },
-        onRestoreMeta: (m, ed) => { const dk = ed.id === 'v5-compose-inp' ? '__home__' : (ed.id === 'v5-lead-start-inp' ? `__lead__:${ed.closest?.('form')?.dataset?.v5ProjSlug ?? ui.projectSlug ?? ''}` : editorDraftKey(ed)); if (!dk || !m) return; if (m.atts) sessFiles.set(dk, m.atts.map(it => ({ ...it, preview: it.isImage && it.file && typeof URL?.createObjectURL === 'function' ? URL.createObjectURL(it.file) : it.preview }))); if (m.fus) sessFollowUps.set(dk, [...m.fus]); if (m.qs) sessQuotes.set(dk, [...m.qs]); if (m.els) sessElements.set(dk, [...m.els]); },
+        onRestoreMeta: (m, ed) => { const dk = ed.id === 'v5-compose-inp' ? '__home__' : editorDraftKey(ed); if (!dk || !m) return; if (m.atts) sessFiles.set(dk, m.atts.map(it => ({ ...it, preview: it.isImage && it.file && typeof URL?.createObjectURL === 'function' ? URL.createObjectURL(it.file) : it.preview }))); if (m.fus) sessFollowUps.set(dk, [...m.fus]); if (m.qs) sessQuotes.set(dk, [...m.qs]); if (m.els) sessElements.set(dk, [...m.els]); },
       })) return;
       if (e.key !== 'Enter' && e.key !== ' ') return;
       const lbl = e.target?.closest?.('[data-v5-attach]');
@@ -912,8 +912,7 @@ export function createCalmRailV5Controller(deps) {
     });
     const currentDropKey = () => {
       if (ui.overlayTaskId || ui.route === 'task') return composerDraftKey();
-      if (ui.route === 'agent') return findAgent()?.key || (ui.projectSlug ? `__lead__:${ui.projectSlug}` : '');
-      if (ui.route === 'project') return `__lead__:${ui.projectSlug || ''}`;
+      if (ui.route === 'agent') return findAgent()?.key || '';
       if (ui.route === 'home') return '__home__';
       return '';
     };
@@ -925,7 +924,7 @@ export function createCalmRailV5Controller(deps) {
       const ed = e.target?.closest?.('.v5-comp-editor');
       if (ed && cd?.getData) {
         const plain = cd.getData('text/plain');
-        if (plain) { e.preventDefault(); insertPlainTextIntoEditor(ed, plain); syncDraftFromEditor(ed, ed.id === 'v5-compose-inp' ? '__home__' : (ed.id === 'v5-lead-start-inp' ? `__lead__:${ed.closest?.('form')?.dataset?.v5ProjSlug ?? ui.projectSlug ?? ''}` : editorDraftKey(ed))); }
+        if (plain) { e.preventDefault(); insertPlainTextIntoEditor(ed, plain); syncDraftFromEditor(ed, ed.id === 'v5-compose-inp' ? '__home__' : editorDraftKey(ed)); }
       }
     });
     root.addEventListener('dragover', e => { if (currentDropKey() && Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
@@ -942,7 +941,7 @@ export function createCalmRailV5Controller(deps) {
       if (e.target.id === 'v5-qopen-inp') { ui.quickOpenQuery = e.target.value; ui.quickOpenIdx = 0; render(true); }
       else if (e.target.id === 'v5-proj-q') { ui.projQuery = e.target.value; render(true); }
       else if (e.target.id === 'v5-view-q') { ui.viewQuery = e.target.value; render(true); }
-      else if (e.target.id === 'v5-session-inp' || e.target.id === 'v5-compose-inp' || e.target.id === 'v5-lead-start-inp') {
+      else if (e.target.id === 'v5-session-inp' || e.target.id === 'v5-compose-inp') {
         const dk = mentionKeyForEditor(e.target);
         if (dk) syncDraftFromEditor(e.target, dk);
         if (isNamedProject(getActiveProject()) && !rightPanel.getProjectFiles().length && readInlineComposerText(e.target).includes('@')) rightPanel.ensureProjectFiles();
@@ -970,22 +969,6 @@ export function createCalmRailV5Controller(deps) {
             revokeComposerPreviews(batch); await deps.tick?.();
             if (s?.id) { openAgentForTask(s.id); ui.agentTaskFilter = 'in_progress'; saveTaskFilter(filterScopeKey(), 'in_progress', filterMem); return render(true); }
           } catch (err) { if (payload && isTransientOutboxError(err)) outboxCtl.enqueuePrompt({ id: payload.client_msg_id, client_msg_id: payload.client_msg_id, scopeKey: '__home__', target: 'home', endpoint: '/api/sessions', payload, text: payload.prompt, at: Date.now() }); else { sessDrafts.set('__home__', val); sessFiles.set('__home__', batch); sessMentions.set('__home__', mPaths); invalidateComposerCache(); ui.toast = { title: 'Could not upload photo', detail: err.message }; } }
-        }
-        else if (fid === 'v5-lead-start-composer') {
-          const projSlug = String(e.target.dataset?.v5ProjSlug ?? ui.projectSlug ?? '').trim(), lk = `__lead__:${projSlug}`, batch = [...(sessFiles.get(lk) || [])], mPaths = collectMentions(e.target, lk), fullVal = prependMentions(val, mPaths);
-          if (!fullVal && !batch.length) return;
-          const cid = makeClientMsgId(), optScope = isNamedProject(projSlug) ? `project:${projSlug}` : filterScopeKey(), optId = pushOptimistic(optScope, fullVal, batch, cid);
-          clearLiveComposer(e.target, activePicker(), { atts: batch });
-          sessDrafts.set(lk, ''); sessFiles.set(lk, []); sessMentions.set(lk, []); invalidateComposerCache(); render(true); scrollTimelineToLatest(true);
-          let payload = null;
-          try {
-            const attText = batch.length ? await resolveBatchAttachments(batch) : '', body = [fullVal, attText].filter(Boolean).join('\n\n');
-            payload = { prompt: body, client_msg_id: cid, ...(projSlug ? { project: projSlug } : {}), node: typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard' };
-            const s = await deps.api('/api/sessions', payload, 'POST', { idempotent: true });
-            await deps.tick?.();
-            if (isNamedProject(projSlug)) { openProject(projSlug); loadPromptTimeline(`project:${projSlug}`, { slug: projSlug, repId: ui.agentRepId || Number(s?.id || 0), force: true }); return; }
-            if (s?.id) { dropOptimistic(optScope, optId, true); openAgentForTask(s.id); ui.agentTaskFilter = 'in_progress'; saveTaskFilter(filterScopeKey(), 'in_progress', filterMem); return render(true); }
-          } catch (err) { if (payload && isTransientOutboxError(err)) outboxCtl.enqueuePrompt({ id: cid, client_msg_id: cid, scopeKey: optScope, target: 'lead', projectSlug: projSlug, endpoint: '/api/sessions', payload, text: fullVal, at: Date.now() }, optId); else { dropOptimistic(optScope, optId, false); sessDrafts.set(lk, val); sessFiles.set(lk, batch); sessMentions.set(lk, mPaths); invalidateComposerCache(); ui.toast = { title: 'Could not upload photo', detail: err.message }; } }
         }
         else if (fid === 'v5-session-composer') {
           const a = findAgent(), queueMode = consumeComposerQueueMode(e.target); if (!a) return;
@@ -1051,19 +1034,6 @@ export function createCalmRailV5Controller(deps) {
             loadPromptTimeline(optScope, { slug: ui.projectSlug || a.projectSlug, repId: a.rep.id, force: true });
           } catch (err) { if (payload && isTransientOutboxError(err)) outboxCtl.enqueuePrompt({ id: cid, client_msg_id: cid, scopeKey: optScope, target: 'session', projectSlug: ui.projectSlug || a.projectSlug || '', repId: a.rep.id, endpoint: `/api/tasks/${targetId}/message`, payload, text: [qPrefix, elPrefix, fullVal].filter(Boolean).join('\n\n'), fu: effFus[0] ? { id: effFus[0].id, title: effFus[0].title } : null, at: Date.now() }, optId); else { dropOptimistic(optScope, optId, false); sessDrafts.set(dk, val); sessFiles.set(dk, batch); sessFollowUps.set(dk, fus); sessQuotes.set(dk, qs); sessElements.set(dk, els); sessMentions.set(dk, mPaths); invalidateComposerCache(); ui.toast = { title: 'Could not send message', detail: err.message }; } }
         }
-        else if (fid === 'v5-sub-reply-form') {
-          const subTid = Number(e.target.dataset.v5SubTaskId || 0);
-          if (!subTid || !val) return;
-          inp.value = '';
-          const wg = deps.markWaitingCleared?.({ taskIds: [subTid] });
-          try { await deps.api(`/api/tasks/${subTid}/message`, { text: val, client_msg_id: makeClientMsgId() }, 'POST', { idempotent: true }); } catch (err) { deps.rollbackWaitingCleared?.(wg); throw err; }
-          await deps.tick?.();
-          const a = findAgent();
-          if (a) {
-            loadSessionData(a.key, a.rep.id, true);
-            if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => matchSub(x, ui.openSubId)));
-          }
-        }
         else if (fid === 'v5-decision-reply' && activeTaskId()) {
           if (!val) return;
           const tid = activeTaskId();
@@ -1088,9 +1058,9 @@ export function createCalmRailV5Controller(deps) {
     const overlayKey = `${ui.overlayTaskId}`;
     const sameShellKey = shellKey === lastShellKey, sameShell = sameShellKey && Boolean(root.querySelector('.v5-shell'));
     const sameOverlay = overlayKey === lastOverlayKey;
-    const isFocusedComposerId = fid === 'v5-session-inp' || fid === 'v5-compose-inp' || fid === 'v5-lead-start-inp';
+    const isFocusedComposerId = fid === 'v5-session-inp' || fid === 'v5-compose-inp';
     const keepComposerLive = !force && sameShell && isFocusedComposerId && Boolean(root.querySelector('.v5-composer-dock, #v5-home-composer'));
-    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || isFocusedComposerId || ['v5-decision-inp', 'v5-sub-reply-inp', 'v5-new-session-prompt', 'v5-new-session-folder', 'v5-browser-url', 'v5-files-q', 'v5-file-find-inp', 'v5-file-line-inp', 'v5-term-inp', 'v5-qopen-inp'].includes(fid))) || ui.ctxMenu)) return;
+    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || isFocusedComposerId || ['v5-decision-inp', 'v5-new-session-prompt', 'v5-new-session-folder', 'v5-browser-url', 'v5-files-q', 'v5-file-find-inp', 'v5-file-line-inp', 'v5-term-inp', 'v5-qopen-inp'].includes(fid))) || ui.ctxMenu)) return;
     const ss = fid && !isCompFocus ? ae.selectionStart : 0, se = fid && !isCompFocus ? ae.selectionEnd : 0;
     const bgScrollEl = root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
     const bgTop = bgScrollEl?.scrollTop || 0, bgAtBottom = Boolean(bgScrollEl && isNearBottom(bgScrollEl));
@@ -1196,8 +1166,7 @@ export function createCalmRailV5Controller(deps) {
       taskChoicesChip, expandedThreads, collapsedThreads,
       promptTimeline, promptTimelineLoading: timelineLoading.has(tlScopeKey), promptTimelineLoadingOlder: timelineLoadingOlder.has(tlScopeKey),
       expandedTraces, expandedSteps, expandedReplies, traceCache, sessionLogsRows: activeA ? (sessionLogs.get(activeA.key) || []) : [], optimisticPrompts: optimisticPromptsByScope.get(tlScopeKey) || [],
-      homeAttachments: sessFiles.get('__home__') || [], homeMentions: sessMentions.get('__home__') || [], homeDraft: sessDrafts.get('__home__') || '',
-      leadAttachments: sessFiles.get(`__lead__:${ui.projectSlug || ''}`) || [], leadMentions: sessMentions.get(`__lead__:${ui.projectSlug || ''}`) || [], leadDraft: sessDrafts.get(`__lead__:${ui.projectSlug || ''}`) || '', quickOpenHtml, esc: deps.esc,
+      homeAttachments: sessFiles.get('__home__') || [], homeMentions: sessMentions.get('__home__') || [], homeDraft: sessDrafts.get('__home__') || '', quickOpenHtml, esc: deps.esc,
     });
     if (isTouchMobileDevice()) nextHtml = nextHtml.replace(/enterkeyhint="send"/g, 'enterkeyhint="enter"');
     nextHtml = decorateSessionComposerQueueHtml(nextHtml, Boolean(!taskChoicesChip && (activeA?.working > 0 || activeA?.rep?.status === 'working' || (detailTid > 0 && (st.tasks || []).find(x => +x.id === detailTid)?.status === 'working'))));
@@ -1206,7 +1175,7 @@ export function createCalmRailV5Controller(deps) {
       const slug = activeA?.projectSlug || ui.projectSlug, doneCnt = (activeA?.tasks || []).filter(t => t && t.assignee !== 'owner' && isTaskDone(t)).length;
       nextHtml = decorateOlderDoneHtml(nextHtml, olderDoneCtl.getFooterMeta(slug, st, doneCnt), deps.esc);
     }
-    for (const [tgt, list] of [['home', sessFiles.get('__home__') || []], ['lead', sessFiles.get(`__lead__:${ui.projectSlug || ''}`) || []], ['session', (ovAtt ?? sessAttList) || []]]) list.forEach((it, idx) => {
+    for (const [tgt, list] of [['home', sessFiles.get('__home__') || []], ['session', (ovAtt ?? sessAttList) || []]]) list.forEach((it, idx) => {
       if (!it || (!it.preview && it.uploadState !== 'uploading' && it.uploadState !== 'error')) return;
       const tPat = tgt === 'session' ? '(?![^>]*data-v5-att-target)' : ` data-v5-att-target="${deps.esc(tgt)}"`;
       nextHtml = nextHtml.replace(new RegExp(`<span class="[^"]*v5-inline-chip"[^>]*data-v5-chip-key="att:${idx}"[^>]*>[\\s\\S]*?data-v5-att-rm="${idx}"${tPat}[^>]*>×<\\/button><\\/span>`, 'g'), m => decorateAttChipHtml(m, it, idx, tgt, deps.esc));
@@ -1276,7 +1245,7 @@ export function createCalmRailV5Controller(deps) {
       if (opts.overlayOnly) {
         patchOvSlot(tpl);
         const bgDock = root.querySelector('.v5-shell .v5-composer-dock'), nxtBgDock = tpl.content.querySelector('.v5-shell .v5-composer-dock');
-        const bgFocused = Boolean(bgDock && (fid === 'v5-session-inp' || fid === 'v5-lead-start-inp') && bgDock.contains?.(ae));
+        const bgFocused = Boolean(bgDock && fid === 'v5-session-inp' && bgDock.contains?.(ae));
         if (bgDock && nxtBgDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtBgDock.outerHTML) { bgDock.outerHTML = nxtBgDock.outerHTML; patchCache.set('bg-dock', nxtBgDock.outerHTML); } else if (bgFocused) syncChips(bgDock, nxtBgDock, 'bg-dock', true); }
         for (const row of root.querySelectorAll('.v5-shell [data-v5-task]')) {
           const nxtRow = tpl.content.querySelector(`.v5-shell [data-v5-task="${row.dataset.v5Task}"]`);
@@ -1302,7 +1271,7 @@ export function createCalmRailV5Controller(deps) {
         }
         else patchInner('bg-scroll', curAgentScroll, nxtAgentScroll, { scrollHost: curAgentScroll, keepDetails: true, pinBottom: pinPrompts });
         const curDock = root.querySelector('.v5-shell .v5-composer-dock'), nxtDock = tpl.content.querySelector('.v5-shell .v5-composer-dock');
-        const bgFocused = Boolean(curDock && ['v5-session-inp', 'v5-lead-start-inp', 'v5-compose-inp'].includes(fid) && curDock.contains?.(ae));
+        const bgFocused = Boolean(curDock && ['v5-session-inp', 'v5-compose-inp'].includes(fid) && curDock.contains?.(ae));
         if (curDock && nxtDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtDock.outerHTML) { curDock.outerHTML = nxtDock.outerHTML; patchCache.set('bg-dock', nxtDock.outerHTML); } else if (bgFocused) syncChips(curDock, nxtDock, 'bg-dock', true); }
         else if (!curDock && nxtDock) { curAgentScroll.parentElement?.appendChild?.(nxtDock.cloneNode(true)); patchCache.set('bg-dock', nxtDock.outerHTML); }
         else if (curDock && !nxtDock) { curDock.remove(); patchCache.delete('bg-dock'); }

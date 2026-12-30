@@ -1196,11 +1196,17 @@ extension CalmRailModel {
             guard let i = list.firstIndex(where: { $0.id == id }) else { return }
             for d in [-1, 1, 2] where list.indices.contains(i + d) && list[i + d].id > 0 && !list[i + d].outcomeComplete && seen.insert(list[i + d].id).inserted { out.append(list[i + d].id) }
         }
-        let cur = allTasks.first(where: { $0.id == id }) ?? (loadedTask?.id == id ? loadedTask : nil), curSlug = cur.map { canonicalProjectSlug($0.project, projects: projects) } ?? "", curGroup = cur?.groupKey ?? ""
-        let unread = allTasks.filter { $0.status != "dropped" && !$0.isOwnerTask && !$0.isSubagentTask && !isSecondaryProjectSubagent($0, projects: projects) && (!$0.isBackgroundService || $0.status == "needs") && (IdeStore.isPanelTaskUnread($0) || isTaskUnreadDone($0)) }
-        let pri = unread.filter { (!curGroup.isEmpty && $0.groupKey == curGroup) || (isNamedProject(curSlug) && canonicalProjectSlug($0.project, projects: projects) == curSlug) }
-        let priIds = Set(pri.map(\.id)), byRec: (TaskItem, TaskItem) -> Bool = { ($0.updated, $0.id) > ($1.updated, $1.id) }
-        pushAdj(pri.sorted(by: byRec) + unread.filter { !priIds.contains($0.id) }.sorted(by: byRec))
+        let pl = projectLookup(for: projects)
+        let cur = allTasks.first(where: { $0.id == id }) ?? (loadedTask?.id == id ? loadedTask : nil), curSlug = cur.map { canonicalProjectSlug($0.project, lookup: pl) } ?? "", curGroup = cur?.groupKey ?? ""
+        let scopedUnread = allTasks.filter {
+            $0.status != "dropped" && !$0.isOwnerTask && !$0.isSubagentTask && !isSecondaryProjectSubagent($0, lookup: pl)
+                && (!$0.isBackgroundService || $0.status == "needs") && (IdeStore.isPanelTaskUnread($0) || isTaskUnreadDone($0))
+                && (isNamedProject(curSlug)
+                    ? canonicalProjectSlug($0.project, lookup: pl).caseInsensitiveCompare(curSlug) == .orderedSame
+                    : (!curGroup.isEmpty && !isNamedProject(canonicalProjectSlug($0.project, lookup: pl)) && $0.groupKey == curGroup))
+        }
+        let byRec: (TaskItem, TaskItem) -> Bool = { ($0.updated, $0.id) > ($1.updated, $1.id) }
+        pushAdj(scopedUnread.sorted(by: byRec))
         if let cur { pushAdj(IdeStore.sortPanelTasks(allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && $0.groupKey == cur.groupKey })) }
         return out
     }

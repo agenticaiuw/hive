@@ -55,14 +55,11 @@ test('All v5 composers render inline contenteditable pills inside the textbox (n
   assert.ok(homeHtml.includes('Image 1') && homeHtml.includes('Image 2') && homeHtml.includes('notes.pdf'));
   assert.ok(homeHtml.includes('data-v5-att-preview="0"') && homeHtml.includes('data-v5-att-rm="0"'));
 
-  // Lead / project start composer
-  const leadHtml = renderCalmRailShellHtml({
-    state: st, ui: { route: 'project', projectSlug: '' }, projects, views: [], market: [],
-    leadAttachments: atts.slice(0, 1), leadDraft: '', esc,
+  // Empty project route omits separate start composer cleanly (uses unified Home / Session composers)
+  const emptyProjHtml = renderCalmRailShellHtml({
+    state: st, ui: { route: 'project', projectSlug: '' }, projects, views: [], market: [], esc,
   });
-  assert.ok(!leadHtml.includes('class="v5-comp-chips"'), 'Lead composer must NOT render a separate .v5-comp-chips strip');
-  assert.match(leadHtml, /id="v5-lead-start-inp"[^>]*contenteditable="true"[^>]*data-empty="0"/);
-  assert.ok(leadHtml.includes('contenteditable="false"') && leadHtml.includes('Image 1'));
+  assert.ok(!emptyProjHtml.includes('v5-lead-start-composer') && !emptyProjHtml.includes('v5-lead-start-inp'), 'Empty project view must NOT render separate v5-lead-start-composer');
 
   // Session composer with all 5 chip types inline
   const sessHtml = renderCalmRailShellHtml({
@@ -377,16 +374,17 @@ test('Send button uses vivid Hive cobalt blue on Web and cobalt-tinted resting s
   assert.match(v5Css, /\.v5-send:hover\s*\{[^}]*background:var\(--honey-hover\)/);
   assert.match(v5Css, /\.v5-send:active\s*\{/);
 
-  for (const macPath of ['automation/desktop/mac/ComposerSendQueueButton.swift', 'automation/desktop/mac/CalmRailPages.swift']) {
+  for (const macPath of ['automation/desktop/mac/ComposerSendQueueButton.swift']) {
     const src = readRepo(macPath);
     assert.ok(src.includes('Ink.honey.opacity(0.28)'), `${macPath} must give blank send button a clear cobalt-tinted circle`);
     assert.ok(src.includes('foregroundStyle(blank ? Ink.honey : Ink.onHoney)'), `${macPath} must use Ink.honey arrow when blank and Ink.onHoney when ready`);
   }
-  for (const macPath of ['automation/desktop/mac/Composer.swift', 'automation/desktop/mac/CalmRailPages.swift']) {
+  for (const macPath of ['automation/desktop/mac/Composer.swift']) {
     const src = readRepo(macPath);
     assert.ok(!src.includes('if overrideText == nil { editorRef.view?.clearLiveText() }'), `${macPath} must clear live editor unconditionally on send`);
     assert.ok(src.includes('pendingAttachments.removeAll()'), `${macPath} must clear pendingAttachments on send`);
   }
+  assert.ok(!readRepo('automation/desktop/mac/CalmRailPages.swift').includes('EmptyProjectComposer') && !readRepo('automation/desktop/mac/CalmRailV5.swift').includes('EmptyProjectComposer') && !readRepo('automation/desktop/mac/CalmRailRightPanel.swift').includes('SubagentWaitingReplyBar'), 'Deprecated Mac EmptyProjectComposer and SubagentWaitingReplyBar must stay deleted');
 });
 
 test('All image containers preserve aspect ratio without vertical stretching', () => {

@@ -349,44 +349,6 @@ extension IdeStore {
     }
 }
 
-private struct SubagentWaitingReplyBar: View {
-    @ObservedObject var s: IdeStore
-    let sub: SubagentItem
-    let taskId: Int
-    @State private var draft = ""
-    @State private var sending = false
-    @FocusState private var focused: Bool
-
-    private var cleanDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var blank: Bool { cleanDraft.isEmpty || sending || taskId <= 0 }
-    private func send() {
-        let text = cleanDraft; guard !text.isEmpty, taskId > 0, !sending else { return }
-        let saved = draft; draft = ""; sending = true
-        s.replyToSubagent(taskId: taskId, text: text) { ok in sending = false; if !ok && draft.isEmpty { draft = saved } }
-    }
-    var body: some View {
-        let name = sub.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        VStack(spacing: 0) {
-            Hair()
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(name.isEmpty ? "Write a reply…" : "Reply to \(name)…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain).font(Ink.bodyFont).foregroundStyle(Ink.text).lineLimit(1...4)
-                    .focused($focused).onSubmit { send() }.padding(.vertical, 5).padding(.leading, 4)
-                Button(action: send) {
-                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 28, height: 28)
-                        .background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
-                }.buttonStyle(HandPlain()).handCursor().disabled(blank).help("Send reply")
-            }
-            .padding(.leading, 10).padding(.trailing, 7).padding(.vertical, 6)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Ink.strong))
-            .padding(.horizontal, 12).padding(.vertical, 10).background(Ink.bg)
-        }
-        .onAppear { focused = true }.onChange(of: sub.id) { _, _ in draft = ""; sending = false }
-    }
-}
-
 struct RightPanelResizeHandle: View {
     @ObservedObject var s: IdeStore
     @State private var dragStartWidth: CGFloat? = nil
@@ -816,8 +778,6 @@ struct CalmRailRightPanel: View {
     }
     @ViewBuilder private func subagentDetailBody(_ sub: SubagentItem) -> some View {
         SubagentHistoryBody(sub: sub, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
-        let tid = subagentTaskId(sub), replyTid = tid > 0 ? tid : (sessionItem?.id ?? 0)
-        if sub.isOwnerWaiting && replyTid > 0 { SubagentWaitingReplyBar(s: s, sub: sub, taskId: replyTid) }
     }
     private func subIconBtn(_ icon: String, size: CGFloat = 13, help: String, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
