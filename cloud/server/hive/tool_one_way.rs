@@ -130,7 +130,12 @@ impl Hive {
             if drop_db {
                 effects.push("Drop a database. This deletes all its tables and records.".into());
             }
-            if let Some(why) = hive_protocol::rules::is_hive_restart_shell(&cmd) {
+            if let Some(why) = hive_protocol::rules::is_production_deploy_shell(&cmd) {
+                if effects.is_empty() {
+                    return Some(("publish_action", format!("{where_lbl}: {why} (requires explicit owner approval).")));
+                }
+                effects.push(format!("{why} (requires explicit owner approval)."));
+            } else if let Some(why) = hive_protocol::rules::is_hive_restart_shell(&cmd) {
                 if effects.is_empty() {
                     return Some(("restart_hive", format!("{where_lbl}: {why}.")));
                 }
@@ -502,5 +507,25 @@ mod tests {
         assert!(hive.check_browser_localhost_upload_guard("browser_click", &json!({"browser":"b1","tab":41,"i":3})).is_some());
         assert!(hive.check_browser_localhost_upload_guard("browser_click", &json!({"browser":"b1","tab":41,"i":1})).is_none());
         assert!(hive.check_browser_localhost_upload_guard("browser_click", &json!({"browser":"b1","tab":41,"i":4})).is_none());
+    }
+
+    #[test]
+    fn production_deploy_shell_classifies_as_mandatory_publish_action() {
+        for (tool, pfx, cmd) in [
+            ("mac_shell", "Run on Mac:", "npx wrangler deploy"), ("vm_shell", "Run on VM:", "HOME=/root npx wrangler deploy"),
+            ("windows_shell", "Run on Windows:", "npm run deploy"), ("mac_shell", "Run on Mac:", "git push origin staging && npx wrangler deploy"),
+            ("mac_shell", "Run on Mac:", "npx wrangler pages deploy dist --project-name app"), ("mac_shell", "Run on Mac:", "npx wrangler d1 migrations apply app --remote"),
+            ("mac_shell", "Run on Mac:", "vercel --prod"), ("mac_shell", "Run on Mac:", "cargo publish"),
+        ] {
+            let (act, msg) = Hive::classify_one_way_door(tool, &json!({"command": cmd})).unwrap_or_else(|| panic!("must gate {tool}: {cmd}"));
+            assert_eq!(act, "publish_action");
+            assert!(msg.starts_with(pfx) && msg.contains("(requires explicit owner approval)."), "msg={msg}");
+        }
+        for safe in ["HOME=/root npx wrangler deploy --env staging", "npx wrangler deploy -e preview", "npx wrangler deploy --dry-run", "npm run deploy:staging", "npx wrangler pages deploy dist --branch preview", "npx wrangler deployments list", "npx wrangler d1 migrations apply app --local", "echo \"wrangler deploy\"", "vercel"] {
+            assert_eq!(Hive::classify_one_way_door("mac_shell", &json!({"command": safe})), None, "unexpected gate: {safe}");
+        }
+        let hive = Hive::new(crate::db::Db::open(":memory:"), std::env::temp_dir(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), String::new());
+        assert!(ops::ASK_FIRST.contains(&"publish_action") && ops::set_autonomy_mode(&hive, "autopilot").is_ok());
+        assert!(!ops::is_always_allowed(&hive, "mac_shell", "publish_action") && !ops::is_always_allowed(&hive, "vm_shell", "publish_action") && ops::set_approval_policy(&hive, "mac_shell", "publish_action", true).is_err());
     }
 }

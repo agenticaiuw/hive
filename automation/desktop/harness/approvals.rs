@@ -1,6 +1,6 @@
 //! External-harness PreToolUse floating 1-click Approval HUD gate (`POST /api/approvals` + poll).
 use super::{canonical_folder, hook::{deny_pretool, PRETOOL_CACHE_TTL}, hook_state, mcp::Hive, urlencode};
-use hive_protocol::rules::{analyze_shell_paths, check_mac_apple_foreground, check_mac_background_window_cmd, check_mac_background_window_cmd_local, classify_external_mcp_outbound, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell, is_protected_path};
+use hive_protocol::rules::{analyze_shell_paths, check_mac_apple_foreground, check_mac_background_window_cmd, check_mac_background_window_cmd_local, classify_external_mcp_outbound, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell, is_production_deploy_shell, is_protected_path};
 use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
@@ -69,7 +69,7 @@ pub(super) fn derive_project_name(folder: &str) -> String {
 fn harness_label(h: &str) -> &str { match h.trim().to_ascii_lowercase().as_str() { "antigravity" => "Antigravity", "claude" => "Claude Code", "codex" => "Codex", "cursor" => "Cursor", "gemini" => "Gemini CLI", _ if !h.trim().is_empty() => h.trim(), _ => "External Agent" } }
 fn session_ref(h: &str, s: &str) -> String { let s = s.trim(); if s.is_empty() || s.contains(':') || h.trim().is_empty() { s.into() } else { format!("{}:{s}", h.trim()) } }
 fn action_auto_allowed(state_path: &Path, hive: Hive, action: &str) -> bool {
-    if matches!(action, "destructive_shell" | "outbound_message" | "one_way_door") { return false; }
+    if matches!(action, "destructive_shell" | "outbound_message" | "one_way_door" | "publish_action") { return false; }
     let st = hook_state::cached_get(state_path, "autonomy_policies", PRETOOL_CACHE_TTL, || {
         let v = match hive("GET", "/api/autonomy", None) { Ok(v) if v.get("autonomy_mode").is_some() || v.get("approval_policies").is_some() => v, _ => hive("GET", "/api/state", None)? };
         Ok(json!({"autonomy_mode": v["autonomy_mode"], "approval_policies": v["approval_policies"]}))
@@ -154,15 +154,25 @@ fn classify_gated_shell(state_path: &Path, hive: Hive, sessions: &[&str], folder
         let sum = if dd { "Drop a database (deletes all tables and records)" } else { "Drop a database table (deletes its records)" };
         return (Some(("destructive_shell", "destructive SQL drop".into(), sum.into())), created_paths);
     }
-    if let Some((false, dest)) = git_push_target(cmd) {
-        if action_auto_allowed(state_path, hive, "git_push") { return (None, created_paths); }
-        let suf = if dest.is_empty() { String::new() } else { format!(" ({dest})") };
-        return (Some(("git_push", format!("non-force git push{suf}"), format!("Push Git commits to remote{suf}"))), created_paths);
+    if let Some(why) = is_production_deploy_shell(cmd) {
+        return (Some(("publish_action", why.into(), format!("{why} (requires explicit owner approval)"))), created_paths);
     }
-    let Some(why) = is_one_way_shell(cmd) else { return (None, created_paths); };
-    if why.contains("git push") && action_auto_allowed(state_path, hive, "git_push") { return (None, created_paths); }
-    if is_hive_restart_shell(cmd).is_some() { return ((!action_auto_allowed(state_path, hive, "restart_hive")).then(|| ("restart_hive", why.into(), why.into())), created_paths); }
-    (Some((if why.starts_with("outbound email/message") { "outbound_message" } else { "one_way_door" }, why.into(), why.into())), created_paths)
+    if let Some(why) = is_one_way_shell(cmd) {
+        if is_hive_restart_shell(cmd).is_some() {
+            if !action_auto_allowed(state_path, hive, "restart_hive") {
+                return (Some(("restart_hive", why.into(), why.into())), created_paths);
+            }
+        } else if !(why.contains("git push") && action_auto_allowed(state_path, hive, "git_push")) {
+            return (Some((if why.starts_with("outbound email/message") { "outbound_message" } else { "one_way_door" }, why.into(), why.into())), created_paths);
+        }
+    }
+    if let Some((false, dest)) = git_push_target(cmd) {
+        if !action_auto_allowed(state_path, hive, "git_push") {
+            let suf = if dest.is_empty() { String::new() } else { format!(" ({dest})") };
+            return (Some(("git_push", format!("non-force git push{suf}"), format!("Push Git commits to remote{suf}"))), created_paths);
+        }
+    }
+    (None, created_paths)
 }
 enum PollRow { Found(Value), Missing, Unreachable }
 fn fetch_approval(hive: Hive, aid: &str) -> PollRow {
@@ -203,7 +213,7 @@ fn run_approval_hud_gate(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &
         None => {
             let body = json!({"session": session_ref(harness, session), "tool": tool, "action": action, "summary": summary, "detail": detail, "payload_hash": hash, "target_app": harness_label(harness), "target_url": "", "folder": folder, "project": derive_project_name(folder), "purpose": purpose.trim()});
             let Ok(res) = hive("POST", "/api/approvals", Some(&body)) else { return Some(waiting_deny(agy, why)); };
-            if action != "outbound_message" && (res["allowed"] == true || res["always_allowed"] == true) { return None; }
+            if !matches!(action, "outbound_message" | "publish_action") && (res["allowed"] == true || res["always_allowed"] == true) { return None; }
             let Some(id) = res["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else { return Some(waiting_deny(agy, why)); };
             match interpret_row(state_path, session, hash, &id, &res, agy) { Decision::Allow => return None, Decision::Deny(v) => return Some(v), Decision::Pending => { hook_state::set_pending_approval(state_path, session, hash, &id); id } }
         }
@@ -445,6 +455,32 @@ mod tests {
         *status.borrow_mut() = "approved";
         assert!(gate_external_mcp_outbound_with(&st, &hive, true, ("antigravity", &["s-out"], "/Users/you/demo"), &ev, "call_mcp_tool", (Duration::ZERO, Duration::ZERO, 1)).is_none() && posts.borrow().len() == 1);
         assert!(gate_external_mcp_outbound_with(&st, &hive, true, ("antigravity", &["s-out"], "/Users/you/demo"), &json!({"toolCall":{"name":"send_message","args":{"Recipient":"sub-1","Message":"ok"}}}), "send_message", (Duration::ZERO, Duration::ZERO, 1)).is_none() && posts.borrow().len() == 1);
+        let _ = std::fs::remove_file(&st);
+    }
+
+    #[test]
+    fn production_deploy_shell_gates_as_publish_action_and_never_auto_skips() {
+        let st = std::env::temp_dir().join(format!("hive-prod-dep-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_file(&st);
+        let (posts, status) = (RefCell::new(Vec::<Value>::new()), RefCell::new("pending"));
+        let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+            if m == "GET" && p == "/api/autonomy" { return Ok(json!({"autonomy_mode": "autopilot", "approval_policies": [{"action": "publish_action", "allowed": true}, {"action": "git_push", "allowed": true}]})); }
+            if m == "POST" && p == "/api/approvals" { posts.borrow_mut().push(b.cloned().unwrap_or(Value::Null)); return Ok(json!({"id": format!("apr-dep-{}", posts.borrow().len()), "status": *status.borrow(), "always_allowed": true})); }
+            Ok(if p.starts_with("/api/approvals/") { json!({"id": p.rsplit('/').next().unwrap_or(""), "status": *status.borrow()}) } else { json!([]) })
+        };
+        assert!(!action_auto_allowed(&st, &hive, "publish_action") && action_auto_allowed(&st, &hive, "git_push"));
+        let denied = gate_shell_command_with(&st, &hive, true, ("antigravity", &["s-dep"], "/Users/you/my-app"), "HOME=/root npx wrangler deploy", "Deploy worker", (Duration::ZERO, Duration::ZERO, 1)).unwrap();
+        assert_eq!((denied["decision"].as_str(), posts.borrow().len(), posts.borrow()[0]["tool"].as_str(), posts.borrow()[0]["action"].as_str(), posts.borrow()[0]["project"].as_str(), posts.borrow()[0]["folder"].as_str(), posts.borrow()[0]["purpose"].as_str(), posts.borrow()[0]["detail"].as_str()), (Some("deny"), 1, Some("shell"), Some("publish_action"), Some("my-app"), Some("/Users/you/my-app"), Some("Deploy worker"), Some("HOME=/root npx wrangler deploy")));
+        // Chained git push + prod deploy under autopilot must NOT bypass via auto-allowed git_push.
+        assert_eq!(gate_shell_command_with(&st, &hive, true, ("claude", &["s-dep2"], "/Users/you/my-app"), "git push origin main && npx wrangler deploy", "Push and deploy", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["decision"], "deny");
+        assert_eq!((posts.borrow().len(), posts.borrow()[1]["action"].as_str()), (2, Some("publish_action")));
+        *status.borrow_mut() = "approved";
+        assert!(gate_shell_command_with(&st, &hive, true, ("antigravity", &["s-dep"], "/Users/you/my-app"), "HOME=/root npx wrangler deploy", "Deploy worker", (Duration::ZERO, Duration::ZERO, 1)).is_none() && posts.borrow().len() == 2);
+        *status.borrow_mut() = "pending";
+        for safe in ["HOME=/root npx wrangler deploy --env staging", "npx wrangler deploy -e preview", "npx wrangler deploy --dry-run", "npm run deploy:staging", "npx wrangler pages deploy dist --branch preview", "npx wrangler deployments list", "npx wrangler whoami", "npx wrangler d1 migrations apply app --local", "echo \"wrangler deploy\"", "grep \"wrangler deploy\" package.json", "vercel"] {
+            assert!(gate_shell_command_with(&st, &hive, true, ("antigravity", &["s-safe"], "/Users/you/my-app"), safe, "", (Duration::ZERO, Duration::ZERO, 1)).is_none(), "false positive: {safe}");
+        }
+        assert_eq!(posts.borrow().len(), 2);
         let _ = std::fs::remove_file(&st);
     }
 }

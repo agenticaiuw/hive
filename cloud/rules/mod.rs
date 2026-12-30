@@ -262,9 +262,19 @@ pub fn classify_tool_effect(tool: &str, args: &Value) -> EffectClass {
         "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "mac_put_file" => EffectClass::WorkspaceWrite,
         "type_password" => if args.get("card").is_some() || args.get("payment").is_some() { EffectClass::ExternalOutbound } else { EffectClass::SystemConfig },
         "mac_apple" => if { let a = args["action"].as_str().unwrap_or("").to_ascii_lowercase(); a.contains("delete") || a.contains("remove") } { EffectClass::SystemConfig } else { EffectClass::ReversibleLocal },
-        "mac_shell" | "run_command" | "windows_shell" => {
+        "mac_shell" | "run_command" | "windows_shell" | "vm_shell" => {
             let cmd = args["command"].as_str().or_else(|| args["CommandLine"].as_str()).unwrap_or("");
-            if is_reversible_trash_cmd(cmd) { EffectClass::ReversibleLocal } else if is_destructive_shell(cmd).is_some() || git_push_target(cmd).is_some_and(|(f, _)| f) { EffectClass::IrreversibleDestructive } else if git_push_target(cmd).is_some() || is_one_way_shell(cmd).is_some() { EffectClass::SystemConfig } else { EffectClass::WorkspaceWrite }
+            if is_destructive_shell(cmd).is_some() || git_push_target(cmd).is_some_and(|(f, _)| f) {
+                EffectClass::IrreversibleDestructive
+            } else if is_production_deploy_shell(cmd).is_some() {
+                EffectClass::ExternalOutbound
+            } else if is_reversible_trash_cmd(cmd) {
+                EffectClass::ReversibleLocal
+            } else if git_push_target(cmd).is_some() || is_one_way_shell(cmd).is_some() {
+                EffectClass::SystemConfig
+            } else {
+                EffectClass::WorkspaceWrite
+            }
         }
         "browser_click" | "browser_js" => if ["publish", "send", "post", "submit payment", "place order", "purchase"].iter().any(|k| format!("{} {} {}", args["selector"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or(""), args["code"].as_str().unwrap_or("")).to_ascii_lowercase().contains(k)) { EffectClass::ExternalOutbound } else { EffectClass::ReversibleLocal },
         _ => EffectClass::ReversibleLocal,

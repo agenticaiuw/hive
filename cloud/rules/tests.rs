@@ -235,6 +235,137 @@ fn precision_globs_jit_triggers_stopword_filtering_and_one_way_guards() {
 }
 
 #[test]
+fn production_deploy_shell_blocks_prod_and_allows_staging_preview_local_readonly() {
+    for prod_cmd in [
+        "wrangler deploy",
+        "npx wrangler deploy",
+        "HOME=/root npx wrangler deploy",
+        "env HOME=/root npx --yes wrangler@3 deploy",
+        "pnpm dlx wrangler deploy",
+        "bunx wrangler deploy",
+        "yarn wrangler deploy",
+        "cf deploy",
+        "npx wrangler publish",
+        "npx wrangler versions deploy",
+        "npx wrangler deploy --env production",
+        "npx wrangler deploy --env staging --env prod",
+        "npx wrangler pages deploy dist --project-name app",
+        "npx wrangler pages deploy dist --branch main",
+        "npx wrangler d1 migrations apply app --remote",
+        "npx wrangler secret put API_KEY",
+        "echo secret | npx wrangler secret put API_KEY",
+        "npx wrangler secret delete API_KEY",
+        "npx wrangler secret bulk secrets.json",
+        "npm run deploy",
+        "npm run deploy:prod",
+        "pnpm deploy",
+        "pnpm run deploy",
+        "yarn deploy",
+        "yarn workspace web deploy",
+        "bun run deploy",
+        "vercel --prod",
+        "vercel deploy --prod",
+        "vercel --target production",
+        "netlify deploy --prod",
+        "fly deploy",
+        "flyctl deploy --remote-only",
+        "firebase deploy",
+        "firebase deploy --only hosting:preview,functions",
+        "railway up",
+        "railway deploy",
+        "terraform apply",
+        "terraform -chdir=infra apply -auto-approve",
+        "gh release create v1.0",
+        "cargo publish",
+        "npm publish",
+        "pnpm publish",
+        "twine upload dist/*",
+        "python3 -m twine upload dist/*",
+        "huggingface-cli upload org/repo ./out",
+        "hf upload org/repo ./out",
+        "bash -c 'cd web && HOME=/root npx wrangler deploy'",
+        "sh -c 'npm run deploy'",
+        "ssh prod-vm 'cd /srv/app && npx wrangler deploy'",
+        "(cd web && npx wrangler deploy) 2>&1",
+    ] {
+        assert!(is_production_deploy_shell(prod_cmd).is_some(), "expected prod deploy blocked: {prod_cmd}");
+        assert!(is_one_way_shell(prod_cmd).is_some(), "expected is_one_way_shell to catch prod deploy: {prod_cmd}");
+        let eff = classify_tool_effect("mac_shell", &json!({"command": prod_cmd}));
+        assert_eq!(eff, EffectClass::ExternalOutbound, "expected ExternalOutbound for: {prod_cmd}");
+        assert!(eff.requires_gate_always());
+    }
+    assert_eq!(classify_tool_effect("vm_shell", &json!({"command": "HOME=/root npx wrangler deploy"})), EffectClass::ExternalOutbound);
+    assert_eq!(classify_tool_effect("windows_shell", &json!({"command": "npm run deploy"})), EffectClass::ExternalOutbound);
+    assert_eq!(classify_tool_effect("run_command", &json!({"CommandLine": "vercel --prod"})), EffectClass::ExternalOutbound);
+
+    for safe_cmd in [
+        "HOME=/root npx wrangler deploy --env staging",
+        "npx wrangler deploy --env staging",
+        "npx wrangler deploy --env=staging",
+        "npx wrangler deploy -e preview",
+        "npx wrangler deploy --env dev",
+        "npx wrangler deploy --env development",
+        "npx wrangler deploy --env test",
+        "npx wrangler deploy --env local",
+        "npx wrangler deploy --dry-run",
+        "cf deploy --env staging",
+        "npx wrangler versions deploy --env staging",
+        "npx wrangler versions list",
+        "npx wrangler pages deploy dist --branch preview",
+        "npx wrangler pages deploy dist --branch=staging",
+        "npx wrangler pages deploy dist --branch dev",
+        "npx wrangler pages deploy dist --dry-run",
+        "npx wrangler secret put API_KEY --env staging",
+        "npx wrangler secret list",
+        "npx wrangler deployments list",
+        "npx wrangler whoami",
+        "npx wrangler tail",
+        "npx wrangler dev",
+        "npx wrangler d1 execute app --remote --command \"SELECT count(*) FROM items\"",
+        "npx wrangler d1 migrations apply app --local",
+        "npx wrangler d1 migrations apply app",
+        "npm run deploy:staging",
+        "npm run deploy:preview",
+        "npm run deploy:dev",
+        "npm run deploy -- --env staging",
+        "npm run deploy -- --dry-run",
+        "pnpm run deploy:staging",
+        "yarn deploy:preview",
+        "bun run deploy:local",
+        "vercel",
+        "vercel deploy",
+        "vercel ls --prod",
+        "netlify deploy",
+        "fly deploy --app my-app-staging",
+        "fly deploy --config fly.staging.toml",
+        "fly deploy --dry-run",
+        "firebase deploy --project my-app-staging",
+        "firebase deploy --only hosting:preview",
+        "railway up --environment staging",
+        "railway deploy -e preview",
+        "terraform plan",
+        "gh release create v1.0 --draft",
+        "cargo publish --dry-run",
+        "cargo publish -n",
+        "npm publish --dry-run",
+        "twine upload --repository testpypi dist/*",
+        "hf download org/repo",
+        "echo \"wrangler deploy\"",
+        "grep \"wrangler deploy\" package.json",
+        "rg \"wrangler deploy\" src/",
+        "sqlite3 app.db \"SELECT * FROM logs WHERE cmd = 'wrangler deploy'\"",
+        "git log --grep=\"wrangler deploy\"",
+        "bash -c 'echo \"wrangler deploy\"'",
+        "bash -c 'npx wrangler deploy --env staging'",
+        "ssh prod-vm 'npx wrangler deploy --env staging'",
+    ] {
+        assert!(is_production_deploy_shell(safe_cmd).is_none(), "false positive on safe cmd: {safe_cmd}");
+        assert!(is_one_way_shell(safe_cmd).is_none(), "unexpected is_one_way_shell on safe cmd: {safe_cmd}");
+    }
+    assert_eq!(classify_tool_effect("mac_shell", &json!({"command": "npx wrangler deploy --env staging"})), EffectClass::WorkspaceWrite);
+}
+
+#[test]
 fn verify_command_accepts_any_repo_runner_and_skips_read_only_shell() {
     assert!(is_verify_command("cargo test"));
     assert!(is_verify_command("make test"));
@@ -321,6 +452,7 @@ proptest! {
     ) {
         let _ = is_destructive_shell(&arb);
         let _ = is_one_way_shell(&arb);
+        let _ = is_production_deploy_shell(&arb);
 
         for bad_destr in [
             format!("{prefix}rm{ws}-rf{ws}/"),
