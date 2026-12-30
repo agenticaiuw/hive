@@ -113,7 +113,7 @@ pub fn is_research_or_audit_task(title: &str, quote: &str) -> bool {
         ws.iter().enumerate().any(|(i, &w)| {
             let (next, prev) = (ws.get(i + 1).copied().unwrap_or(""), i.checked_sub(1).and_then(|k| ws.get(k)).copied().unwrap_or(""));
             match w {
-                "research" | "audit" | "analyze" | "analyse" | "investigate" | "recommend" | "recommendation" | "recommendations" => !matches!(next, "log" | "logs" | "table" | "schema" | "endpoint" | "tab" | "view") && !matches!(prev, "fix" | "fixing"),
+                "research" | "audit" | "analyze" | "analyse" | "investigate" | "recommend" | "recommendation" | "recommendations" | "propose" | "proposal" | "proposals" | "evaluate" | "assess" | "survey" => !matches!(next, "log" | "logs" | "table" | "schema" | "endpoint" | "tab" | "view") && !matches!(prev, "fix" | "fixing"),
                 "report" => matches!(next, "on" | "about" | "findings" | "results") || matches!(prev, "audit" | "research" | "findings" | "status" | "write" | "generate"),
                 _ => false,
             }

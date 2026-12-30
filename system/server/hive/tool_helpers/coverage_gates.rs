@@ -84,7 +84,7 @@ impl Hive {
             return Err("Audit/cleanup discovery gate: outcome reports unexecuted cleanup/deletion findings or tiered candidates without asking the owner what to execute. Either pause in Waiting on you (`end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` or `ask_owner`), attach a non-blocking `follow_up={question, options}` decision card on `end_tasks(done=true)` so the owner gets 1-click choices, or execute the cleanup (`removed in ...` / `deleted in ...`) / confirm `no action required`.".into());
         }
         if outcome.contains("hive://task/") { return Ok(()); }
-        const SEC_HDRS: &[&str] = &["recommendations", "recommendation", "recommended fixes", "recommended changes", "recommended actions", "recommended next steps", "proposed fixes", "proposed changes", "proposed plan", "proposed next steps", "proposals", "next steps", "suggested fixes", "suggested changes", "suggested next steps", "action items", "follow-up actions", "followup actions", "follow up actions"];
+        const SEC_HDRS: &[&str] = &["recommendations", "recommendation", "recommended fixes", "recommended changes", "recommended actions", "recommended next steps", "proposed fixes", "proposed changes", "proposed plan", "proposed next steps", "proposals", "next steps", "suggested fixes", "suggested changes", "suggested next steps", "action items", "follow-up actions", "followup actions", "follow up actions", "concrete gaps", "actionable gaps", "gaps found", "known gaps", "remaining gaps", "concrete options", "simplification options", "concrete simplification options"];
         let (mut in_fence, mut in_rec) = (false, false);
         for line in outcome.lines() {
             let t = line.trim();
@@ -92,12 +92,12 @@ impl Hive {
             if in_fence { continue; }
             let clean = t.trim_start_matches(|c: char| matches!(c, '#' | '*' | '_' | '>' | ' ' | '\t')).trim_end_matches(|c: char| matches!(c, '*' | '_' | ':' | ' ' | '\t')).to_ascii_lowercase();
             let hdr_like = t.starts_with('#') || t.starts_with("**") || t.ends_with(':') || (t.starts_with("__") && t.ends_with("__"));
-            if hdr_like && SEC_HDRS.iter().any(|h| clean == *h || clean.starts_with(&format!("{h} "))) { in_rec = true; continue; }
+            if hdr_like && SEC_HDRS.iter().any(|h| clean == *h || clean.starts_with(&format!("{h} ")) || clean.contains(&format!(" {h}"))) { in_rec = true; continue; }
             if in_rec {
                 if t.starts_with('#') { in_rec = false; continue; }
                 let low_l = t.trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' ' | '\t' | '0'..='9' | '.' | ')')).to_ascii_lowercase();
                 if !low_l.is_empty() && !matches!(low_l.as_str(), "none" | "none." | "n/a" | "n/a." | "nothing" | "nothing.") {
-                    return Err("Audit/recommendation gate: outcome contains a Recommendations / Proposed fixes / Next steps section proposing unimplemented work without owner choices or tracked execution tasks. Either pause in Waiting on you (`end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` or `ask_owner`), attach `follow_up={question, options}` on `end_tasks(done=true)`, link tracked execution tasks (`hive://task/<id>`) created via `add_tasks`, or explicitly state `fixed in ...` / `no action required` if no work remains.".into());
+                    return Err("Audit/recommendation gate: outcome identifies actionable gaps, options, or unimplemented next steps without asking the owner whether to act. Pause in Waiting on you (`end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` or `ask_owner`, including a low-pressure \"Not now — keep report\" option) or attach `follow_up={question, options}` on `end_tasks(done=true)`, link tracked execution tasks (`hive://task/<id>`) created via `add_tasks`, or explicitly state `fixed in ...` / `no action required` if no work remains.".into());
                 }
             }
         }

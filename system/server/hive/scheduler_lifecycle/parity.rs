@@ -74,10 +74,15 @@ impl Hive {
         out
     }
 
-    pub(crate) fn has_registered_followup(&self, agent: i64, tid: i64, outcome: &str) -> bool {
-        let Some(row) = self.db.get("select request_id, at, coalesce(started_at,0) as started_at from tasks where id=?", args!(tid)) else { return false; };
-        let (req_id, since_at) = (row["request_id"].as_i64().unwrap_or(0), row["started_at"].as_i64().filter(|&v| v > 0).unwrap_or_else(|| row["at"].as_i64().unwrap_or(0)));
-        if self.db.get("select 1 from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and (t.follows_up_id=?1 or t.depends_on=?1 or instr(coalesce(t.depends_on_json,''),?2)>0 or cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1 or (t.id>?1 and ((?3>0 and t.request_id=?3) or (?4>0 and t.agent_id=?4)) and (?5=0 or t.at>=?5))) limit 1", args!(tid, tid.to_string(), req_id, agent, since_at)).is_some() { return true; }
+    pub(crate) fn has_registered_followup(&self, _agent: i64, tid: i64, outcome: &str) -> bool {
+        if self.db.get("select 1 from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and (t.follows_up_id=?1 or t.depends_on=?1 or instr(coalesce(t.depends_on_json,''),?2)>0 or cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1) limit 1", args!(tid, tid.to_string())).is_some() { return true; }
+        let mut scan = outcome;
+        while let Some(pos) = scan.find("hive://task/") {
+            let after = &scan[pos + 12..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.parse::<i64>().is_ok_and(|cid| cid > 0 && cid != tid && self.db.get("select 1 from tasks where id=? and status!='dropped' limit 1", args!(cid)).is_some()) { return true; }
+            scan = &after[digits.len()..];
+        }
         let (b, mut i) = (outcome.as_bytes(), 0);
         while i < b.len() {
             if b[i] == b'#' {

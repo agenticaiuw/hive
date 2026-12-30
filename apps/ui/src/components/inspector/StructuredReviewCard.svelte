@@ -32,6 +32,7 @@
   const emptyVal = (f: ClarifyField): string => (f.kind === 'confirm' ? 'false' : '');
 
   let vals = $state<Record<string, string>>({}), attempted = $state(false), busy = $state(false), err = $state(''), doneMsg = $state('');
+  let customOpen = $state(false), customText = $state(''), customInputEl = $state<HTMLInputElement | null>(null);
   let localStatus = $state<'' | 'idle' | 'resumed'>(''), accounts = $state<ProviderAccountInfo[]>([]), lastKey = '';
 
   const fields = $derived<ClarifyField[]>((clarify?.fields ?? []).map((f, i) => normField(f as Record<string, unknown>, i)));
@@ -50,7 +51,7 @@
 
   $effect(() => {
     const key = `${task.id}:${String(clarify?.id ?? '')}:${promptText}:${fields.map((f) => f.id).join(',')}`;
-    if (key !== lastKey) { lastKey = key; vals = { ...emptyVals }; attempted = false; err = ''; doneMsg = ''; localStatus = ''; }
+    if (key !== lastKey) { lastKey = key; vals = { ...emptyVals }; attempted = false; err = ''; doneMsg = ''; localStatus = ''; customOpen = false; customText = ''; }
   });
   $effect(() => { if (localStatus === 'resumed' && task.status === 'working') localStatus = ''; });
   $effect(() => { if (!showError) return; let ok = true; void fetchProviderAccounts().then((l) => { if (ok) accounts = l; }); return () => { ok = false; }; });
@@ -70,6 +71,12 @@
   const submitFields = (): Promise<void> => { attempted = true; err = ''; if (missingIds.size > 0) return Promise.resolve(); if (!hasAnyInput) { err = 'Select an option or enter a response.'; return Promise.resolve(); } return submitMap(vals); };
   const approveRecommended = (): Promise<void> => { if (!canApproveRecommended) return Promise.resolve(); vals = { ...recVals }; attempted = true; err = ''; return submitMap(recVals); };
   const pickOption = (opt: ClarifyOption, idx: number): Promise<void> => onchoose ? (onchoose(opt, idx), Promise.resolve()) : runBusy(async () => { await submitStructuredClarify(task.id, { choice: opt.value ?? opt.label, answer: opt.value ?? opt.label, detail: opt.detail, option_index: idx }); doneMsg = 'Choice submitted'; onsubmitted?.(task.id); }, 'Unable to send choice.');
+  const toggleCustom = (): void => { customOpen = !customOpen; err = ''; if (customOpen) queueMicrotask(() => customInputEl?.focus()); };
+  const submitCustom = (): Promise<void> => {
+    const txt = customText.trim();
+    if (!txt) { err = 'Describe what to do instead.'; customInputEl?.focus(); return Promise.resolve(); }
+    return runBusy(async () => { await submitStructuredClarify(task.id, { choice: txt, answer: txt, custom: true, option_index: null }); doneMsg = 'Alternative sent'; customText = ''; customOpen = false; onsubmitted?.(task.id); }, 'Unable to send response.');
+  };
   const handlePark = (): Promise<void> => runBusy(async () => { await parkTask(task.id); localStatus = 'idle'; onpark?.(task.id); }, 'Unable to park task.');
   const handleResume = (): Promise<void> => runBusy(async () => { await resumeTask(task.id); localStatus = 'resumed'; doneMsg = 'Task resumed'; onresume?.(task.id); }, 'Unable to resume task.');
   const handleRetry = (prov: string): Promise<void> => runBusy(async () => { if (prov) await updateTaskProviderAndResume(task.id, prov); else await resumeTask(task.id, true); localStatus = 'resumed'; doneMsg = 'Retrying task'; onresume?.(task.id); }, 'Unable to retry task.');
@@ -116,9 +123,15 @@
           </div>
         {/each}
       </div>
-      <div class="sr-acts"><button type="button" class="btn primary" data-submit-review="1" disabled={busy} onclick={() => void submitFields()}>{busy ? 'Submitting…' : 'Submit response'}</button>{#if canApproveRecommended}<button type="button" class="btn" data-approve-recommended="1" disabled={busy} onclick={() => void approveRecommended()}>Approve recommended</button>{/if}</div>
+      <div class="sr-acts"><button type="button" class="btn primary" data-submit-review="1" disabled={busy} onclick={() => void submitFields()}>{busy ? 'Submitting…' : 'Submit response'}</button>{#if canApproveRecommended}<button type="button" class="btn" data-approve-recommended="1" disabled={busy} onclick={() => void approveRecommended()}>Approve recommended</button>{/if}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button></div>
     {:else if options.length > 0}
-      <div class="sr-acts">{#each options as opt, i (opt.label)}<button type="button" class="btn sr-opt" data-clarify-option={opt.value ?? opt.label} title={opt.detail || undefined} disabled={busy} onclick={() => void pickOption(opt, i)}><span>{opt.label}</span>{#if opt.recommended}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}</div>
+      <div class="sr-acts">{#each options as opt, i (opt.label)}<button type="button" class="btn sr-opt" data-clarify-option={opt.value ?? opt.label} title={opt.detail || undefined} disabled={busy} onclick={() => void pickOption(opt, i)}><span>{opt.label}</span>{#if opt.recommended}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button></div>
+    {/if}
+    {#if customOpen || (fields.length === 0 && options.length === 0 && effStatus === 'needs')}
+      <div class="sr-custom" data-clarify-custom-form="1">
+        <input bind:this={customInputEl} type="text" class="in-field sr-custom-inp" data-clarify-custom-input="1" placeholder="Describe what to do instead…" aria-label="What to do instead" bind:value={customText} onkeydown={(e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void submitCustom(); } else if (e.key === 'Escape' && (options.length > 0 || fields.length > 0)) { e.preventDefault(); customOpen = false; err = ''; } }} />
+        <button type="button" class="btn primary" data-clarify-custom-submit="1" disabled={busy} onclick={() => void submitCustom()}>{busy ? 'Sending…' : 'Send & continue'}</button>
+      </div>
     {/if}
     {#if err}<div class="sr-err-txt" role="alert">{err}</div>{/if}
   </section>
@@ -133,5 +146,6 @@
   .sr-alert-lbl, .sr-err-txt { font-size: var(--t-meta); color: var(--alert); } .sr-ok { font-size: var(--t-meta); color: var(--good); font-weight: 500; }
   .sr-opt { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; } .sr-rec-badge { font-size: 11px; font-weight: 500; color: var(--muted); background: var(--surface-2); padding: 1px 6px; border-radius: 999px; line-height: 1.4; }
   .sr-picked { background: var(--accent-bg); color: var(--link); border-color: var(--accent); } .sr-ta { resize: vertical; min-height: 64px; } .sr-mono { font-family: var(--mono); }
+  .sr-custom { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .sr-custom-inp { flex: 1; min-width: 180px; }
   .sr-wrap :global(.hive-link) { color: var(--link); text-decoration: none; } .sr-wrap :global(.hive-link:hover) { text-decoration: underline; }
 </style>

@@ -118,19 +118,30 @@ pub fn check_unexplained_internal_ids(text: &str) -> Option<String> {
     })
 }
 
-/// Catches plain-prose decision forks (a question followed by >= 2 option bullets/numbered items)
-/// buried inside an outcome instead of structured `ask_owner` or `end_tasks.follow_up` choices.
+/// Catches plain-prose decision forks (a question or imperative choice prompt paired with >= 2 option
+/// bullets/numbered items) buried inside an outcome instead of structured `ask_owner` or `end_tasks.follow_up` choices.
 pub fn check_buried_decision_prose(text: &str) -> Option<String> {
     let clean = strip_markdown_code(text);
     let lines: Vec<&str> = clean.lines().map(str::trim).collect();
+    let is_opt_line = |l: &str| {
+        let t = l.trim_start();
+        t.starts_with("- ") || t.starts_with("* ") || t.starts_with("Option ") || t.starts_with("**Option ")
+            || t.bytes().take_while(u8::is_ascii_digit).count().checked_sub(0).is_some_and(|n| n > 0 && n <= 2 && matches!(t.as_bytes().get(n), Some(b'.' | b')')))
+    };
     for (i, line) in lines.iter().enumerate() {
         if !line.ends_with('?') { continue; }
-        let opts = lines[i + 1..].iter().take_while(|l| !l.is_empty()).filter(|l| {
-            let t = l.trim_start();
-            t.starts_with("- ") || t.starts_with("* ") || t.starts_with("1.") || t.starts_with("2.") || t.starts_with("Option ") || t.starts_with("**Option ")
-        }).count();
+        let opts = lines[i + 1..].iter().take_while(|l| !l.is_empty()).filter(|l| is_opt_line(l)).count();
         if opts >= 2 {
             return Some(format!("Buried prose decision fork detected (`{}`) with {opts} inline options; surface choices via `ask_owner` or `end_tasks(..., follow_up={{question, options}})` instead.", hive_protocol::short(line, 80)));
+        }
+    }
+    const IMPERATIVE_FORK: &[&str] = &["tell me which", "let me know which", "pick which", "choose which", "reply with which", "specify which", "say which option", "which numbered items"];
+    for (i, line) in lines.iter().enumerate() {
+        let low = line.to_ascii_lowercase();
+        if !IMPERATIVE_FORK.iter().any(|p| low.contains(p)) { continue; }
+        let total_opts = lines[..i].iter().chain(lines[i + 1..].iter()).filter(|l| is_opt_line(l)).count();
+        if total_opts >= 2 {
+            return Some(format!("Buried prose decision fork detected (`{}`) with {total_opts} inline options; surface choices via `ask_owner` or `end_tasks(..., follow_up={{question, options}})` instead.", hive_protocol::short(line, 80)));
         }
     }
     None
