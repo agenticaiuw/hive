@@ -96,7 +96,9 @@ describe('Wave 2 shared Svelte 5 app + Two-Depth Glass-Box Inspector', () => {
     flushSync();
     expect(host.querySelectorAll('.code-line.is-add').length).toBe(1); expect(host.querySelectorAll('.code-line.is-del').length).toBe(1);
     expect(host.querySelectorAll('.code-line').length).toBe(4); expect(host.textContent).not.toContain('Diffs only');
-    host.querySelector<HTMLButtonElement>('.code-line.is-add .line-quote')!.click();
+    expect(host.querySelector('.line-quote')).toBeNull();
+    host.querySelector<HTMLElement>('.code-line.is-add')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 })); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-ctx-action="quote-line"]')!.click();
     expect(quotes[0]).toMatchObject({ kind: 'file-line', path: 'src/app.ts', line: 2 }); unmount(fv);
     const vfv = mount(FullFileDiffViewer, { target: host, props: { path: '/api/files/demo.mp4', initialData: { path: '/api/files/demo.mp4', name: 'demo.mp4', kind: 'video', content: null, raw_url: '/api/files/demo.mp4' } } });
     flushSync();

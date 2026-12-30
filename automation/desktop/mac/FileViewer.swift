@@ -843,46 +843,35 @@ enum SyntaxHighlighter {
 }
 
 private struct FileViewerCodeView: NSViewRepresentable {
-    let text: String; var ext: String = ""
+    let text: String; var ext: String = ""; var path: String = ""; var onQuote: ((String) -> Void)? = nil
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    private func quoteHandler() -> (String) -> Void { { snippet in onQuote?("> \(path.isEmpty ? "" : "`\(path)` ")\(snippet.prefix(240))") } }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = true
-        scroll.backgroundColor = NSColor(Ink.bg)
-        scroll.borderType = .noBorder
-
+        let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = false; scroll.autohidesScrollers = true; scroll.drawsBackground = true; scroll.backgroundColor = NSColor(Ink.bg); scroll.borderType = .noBorder
         let tv = ReplyTextView(frame: .zero)
-        tv.isEditable = false
-        tv.isSelectable = true
-        tv.isRichText = false
-        tv.drawsBackground = true
-        tv.backgroundColor = NSColor(Ink.bg)
-        tv.textContainerInset = NSSize(width: 24, height: 20)
-        tv.textContainer?.widthTracksTextView = true
-        tv.isVerticallyResizable = true
-        tv.isHorizontallyResizable = false
-        tv.autoresizingMask = [.width]
-        tv.isCode = true
-        tv.wraps = true
-        scroll.documentView = tv
-        apply(tv)
-        return scroll
+        tv.isEditable = false; tv.isSelectable = true; tv.isRichText = false; tv.drawsBackground = true; tv.backgroundColor = NSColor(Ink.bg)
+        tv.textContainerInset = NSSize(width: 24, height: 20); tv.textContainer?.widthTracksTextView = true; tv.isVerticallyResizable = true; tv.isHorizontallyResizable = false; tv.autoresizingMask = [.width]; tv.isCode = true; tv.wraps = true
+        tv.delegate = context.coordinator; tv.onQuote = quoteHandler(); scroll.documentView = tv; apply(tv); return scroll
     }
-
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let tv = scroll.documentView as? ReplyTextView else { return }
-        if tv.sourceText != text { apply(tv) }
+        tv.onQuote = quoteHandler(); if tv.sourceText != text { apply(tv) }
     }
-
     private func apply(_ tv: ReplyTextView) {
         tv.sourceText = text
         tv.textStorage?.setAttributedString(text.count <= 450_000 ? SyntaxHighlighter.highlightNS(text, ext: ext) : {
             let ps = NSMutableParagraphStyle(); ps.lineSpacing = 4
             return NSAttributedString(string: text, attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular), .foregroundColor: NSColor(Ink.text), .paragraphStyle: ps])
         }())
+    }
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? ReplyTextView else { return }
+            let snip = view.selectedSnippet
+            if snip.isEmpty { QuoteFloatingPanel.shared.hide(ifOwner: view); if ReplyTextView.active === view { ReplyTextView.active = nil } }
+            else { if ReplyTextView.active !== view { ReplyTextView.active?.clearSelection() }; ReplyTextView.active = view; QuoteFloatingPanel.shared.show(for: view, snippet: snip) }
+        }
     }
 }
 
@@ -1177,7 +1166,6 @@ struct FileViewerContentView: View {
 
     private func headerBar(_ diffRes: UnifiedInlineDiff.Result) -> some View {
         let crumbs = breadcrumbSegments, dirPrefix = crumbs.count > 1 ? crumbs.dropLast().joined(separator: "/") + "/" : ""
-        let changeCount = diffRes.changeRowIds.count
         return HStack(spacing: embedded ? 6 : 8) {
             if !embedded { Spacer().frame(width: 58) }
             if !model.history.isEmpty {
@@ -1191,17 +1179,8 @@ struct FileViewerContentView: View {
                 if diffRes.removed > 0 { Text("-\(diffRes.removed)").font(mono(11)).foregroundStyle(Ink.alert).fixedSize() }
             }.help(model.resolvedPath)
             Spacer(minLength: 4)
-            if changeCount > 0 {
-                HStack(spacing: 2) {
-                    let displayIdx = ((activeChangeIndex % changeCount) + changeCount) % changeCount + 1
-                    Text("\(displayIdx)/\(changeCount)").font(mono(10.5).monospacedDigit()).foregroundStyle(Ink.faint).padding(.horizontal, 4)
-                    Button { activeChangeIndex -= 1; changeJumpTrigger += 1 } label: {
-                        Image(systemName: "chevron.up").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 22, height: 22).contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).handCursor().help("Previous change")
-                    Button { activeChangeIndex += 1; changeJumpTrigger += 1 } label: {
-                        Image(systemName: "chevron.down").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 22, height: 22).contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).handCursor().help("Next change")
-                }.padding(.horizontal, 3).background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+            DiffHunkNavBar(hunks: diffRes.hunks, activeChangeIndex: $activeChangeIndex) { _ in
+                changeJumpTrigger &+= 1
             }
             OverflowMenuButton(help: "File actions") { close in
                 if model.localURL != nil { DarkPopoverRow(title: "Reveal in Finder", icon: "folder") { model.revealInFinder(); close() } }
@@ -1228,7 +1207,7 @@ struct FileViewerContentView: View {
             VStack(spacing: 10) { Spinner(); Text("Loading \(model.displayName)…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let err = model.error {
             if !diffRes.rows.isEmpty {
-                UnifiedInlineDiffLinesView(result: diffRes, path: displayPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, activeChangeIndex: activeChangeIndex, changeJumpTrigger: changeJumpTrigger, autoJumpToFirstChange: true, onQuote: { sendQuote($0) })
+                UnifiedInlineDiffLinesView(result: diffRes, path: displayPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, activeChangeIndex: activeChangeIndex, changeJumpTrigger: changeJumpTrigger, autoJumpToFirstChange: activeLineRange == nil, onSelectHunk: { activeChangeIndex = $0 }, onQuote: { sendQuote($0) })
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "doc.questionmark").font(.system(size: 24)).foregroundStyle(Ink.faint)
@@ -1258,8 +1237,8 @@ struct FileViewerContentView: View {
                 case .markdown, .code, .text:
                     let qActive = !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     if !diffRes.changeRowIds.isEmpty || qActive || activeLineRange != nil || model.content.count <= 160_000 {
-                        UnifiedInlineDiffLinesView(result: diffRes, path: displayPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, activeChangeIndex: activeChangeIndex, changeJumpTrigger: changeJumpTrigger, autoJumpToFirstChange: model.showDiff, onQuote: { sendQuote($0) })
-                    } else { FileViewerCodeView(text: model.content, ext: fileExt) }
+                        UnifiedInlineDiffLinesView(result: diffRes, path: displayPath, query: findLineRange == nil ? findQuery : "", ext: fileExt, highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, activeChangeIndex: activeChangeIndex, changeJumpTrigger: changeJumpTrigger, autoJumpToFirstChange: activeLineRange == nil, onSelectHunk: { activeChangeIndex = $0 }, onQuote: { sendQuote($0) })
+                    } else { FileViewerCodeView(text: model.content, ext: fileExt, path: displayPath, onQuote: { sendQuote($0) }) }
                 case .pdf, .html: FileViewerWebView(localURL: model.localURL, remoteURL: model.remoteRawURL)
                 case .image: FileViewerImageView(localURL: model.localURL, remoteURL: model.remoteRawURL, name: model.displayName)
                 case .video: FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, fileName: model.displayName, isAudio: false, onOpenExternal: { model.openInExternalApp() }).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)

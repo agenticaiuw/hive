@@ -673,7 +673,7 @@ struct DiffOutcomeView: View {
                                     if sec.removed > 0 { Text("-\(sec.removed)").font(mono(11.5)).foregroundStyle(Ink.alert).fixedSize() }
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path) in right panel")
-                            if (hoveredId == sec.id || selectMode), (onPickElement != nil || onQuote != nil) {
+                            if selectMode, (onPickElement != nil || onQuote != nil) {
                                 Button("Quote") { commentDiff(sec) }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).handCursor().help("Quote \(sec.path) diff")
                             }
                         }
@@ -779,13 +779,12 @@ private struct OutcomeImageCard: View {
                                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selectMode && hovering ? Ink.honey : Ink.line.opacity(0.45)))
                                 .contentShape(RoundedRectangle(cornerRadius: 10))
                         }.buttonStyle(HandPlain()).handCursor().help(selectMode ? "Click to quote image" : "Click to view full size (⌥Click to quote)")
-                        if (hovering || selectMode), (onPickElement != nil || onQuote != nil) {
+                        if selectMode, (onPickElement != nil || onQuote != nil) {
                             Button("Quote") { commentImage(title: title, src: source, localURL: existingLocal) }
                                 .buttonStyle(HandPlain()).handCursor()
                                 .font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
                                 .padding(.horizontal, 9).frame(height: 24)
-                                .background(Ink.bg.opacity(0.88), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Ink.strong))
+                                .background(Ink.card.opacity(0.94), in: Capsule())
                                 .padding(8).zIndex(2)
                                 .help("Quote this image")
                         }
@@ -802,7 +801,7 @@ private struct OutcomeImageCard: View {
                 }.onHover { hovering = $0 }.contextMenu {
                     if onPickElement != nil || onQuote != nil { Button("Quote image") { commentImage(title: title, src: source, localURL: existingLocal) } }
                     Button("View Full Size") { openLightbox(picture: picture, title: title, localURL: existingLocal) }
-                    Button("Open in Preview") {
+                    Button("Open in Default App") {
                         if let loc = existingLocal { NSWorkspace.shared.open(loc) }
                         else if let api = resolved.apiPath ?? resolved.localURL.map({ OutcomeImageSource.filePreviewAPIPath(for: $0.path) }),
                                 let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token) { NSWorkspace.shared.open(u) }
@@ -927,7 +926,7 @@ struct TaskOutcomeWorkspaceView: View {
     @State private var expandedRecalledIds: Set<String> = []; @State private var openRecalledMenuId: String? = nil
     @State private var showEarlierRevisions = false; @State private var showSteps = false
     @State private var expandedStepIds: Set<Int> = []; @State private var htmlLoading = false; @State private var loadTimedOut = false
-    @State private var pinnedRev: Int? = nil; @State private var hoveringWidget = false
+    @State private var pinnedRev: Int? = nil
 
     struct OutcomeRevisionViewState: Equatable {
         let history: [TaskOutcomeRevision]; let displayed, latest: TaskOutcomeRevision?; let selectedRev: Int?; let showAll, hasNewerUpdate: Bool
@@ -969,16 +968,15 @@ struct TaskOutcomeWorkspaceView: View {
     @ViewBuilder private func outcomeEmbed(html: String, path: String, version: Int64, loading: Binding<Bool>) -> some View {
         if !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let widgetLabel = CalmRailModel.cleanTitle(item.title.isEmpty ? "HTML widget" : item.title)
-            ZStack(alignment: .topTrailing) {
-                TaskDashboard(id: item.id, version: version, customPath: path, loading: loading, onQuote: onQuote, onPickElement: commitPickedElement)
-                    .frame(minHeight: 380, idealHeight: 500).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
-                if hoveringWidget {
-                    Button("Quote") { commitPickedElement(WorkspaceElementRef(label: widgetLabel, selector: "widget", tag: "widget", text: widgetLabel, frameHref: path, cropPath: "")) }
-                        .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).padding(.horizontal, 9).frame(height: 24)
-                        .background(Ink.bg.opacity(0.88), in: Capsule()).overlay(Capsule().strokeBorder(Ink.strong)).padding(10)
-                        .help("Quote this HTML widget (or select any text inside)")
+            TaskDashboard(id: item.id, version: version, customPath: path, loading: loading, onQuote: onQuote, onPickElement: commitPickedElement)
+                .frame(minHeight: 380, idealHeight: 500)
+                .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                .contextMenu {
+                    Button("Quote widget") {
+                        commitPickedElement(WorkspaceElementRef(label: widgetLabel, selector: "widget", tag: "widget", text: widgetLabel, frameHref: path, cropPath: ""))
+                    }
                 }
-            }.onHover { hoveringWidget = $0 }
         }
     }
     @ViewBuilder private func outcomeDiffBlock(_ diff: String) -> some View {
@@ -1296,7 +1294,7 @@ struct TaskOutcomeWorkspaceView: View {
             Spacer(minLength: 8)
             Button { pinnedRev = latest.rev } label: {
                 Text("View latest").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).padding(.horizontal, 10).frame(height: 28)
-                    .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45))).contentShape(Capsule())
+                    .background(Ink.card, in: Capsule()).contentShape(Capsule())
             }.buttonStyle(HandPlain()).handCursor()
         }.padding(.horizontal, 12).padding(.vertical, 6).background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35)))
     }
