@@ -4,7 +4,7 @@ import type { ComposerRuntimeCatalog, ComposerRuntimeSelection, ComposerSubmitPa
 import type { AuthStatus, HiveApproval, HiveProject, HiveState, HiveSubagent, HiveTask, MainRoute, OutboxEntry, ProjectTab, SettingsTab, SidebarSessionSummary, TaskContextMenuState, TaskOutcome, TimelinePrompt } from '../types/hive.js';
 import { EMPTY_RUNTIME_CATALOG, loadSavedRuntimeSelection, normalizeProviderId, saveRuntimeSelection } from '../utils/composer-runtime.js';
 import { formatLocalPathRef } from '../utils/inline-quotes.js';
-import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel } from '../utils/format.js';
+import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel, taskDisplayTime } from '../utils/format.js';
 
 const OUTBOX_KEY = 'hive.outbox.v1', STANDALONE_SLUGS = new Set(['', 'general', '_general', 'scratch']);
 const TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|timeout|timed out|abort|econn|socket|unreachable|connection|refused|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
@@ -222,10 +222,17 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   }
   async function toggleTaskRead(tid: number, reviewed: boolean): Promise<void> {
     stateMutationEpoch += 1;
-    const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, reviewed_at: reviewed ? Date.now() : 0 } : t)) };
-    try { await markTaskReviewed(tid, reviewed); } catch { state = { ...state, tasks: prev }; }
+    const prev = state.tasks, ts = Date.now();
+    state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, reviewed_at: reviewed ? Math.max(ts, taskDisplayTime(t) + 1, Number(t.updated ?? 0) + 1) : 0 } : t)) };
+    try {
+      const res = await markTaskReviewed(tid, reviewed);
+      resetStateEtag();
+      if (reviewed && typeof res?.reviewed_at === 'number' && res.reviewed_at > 0) {
+        state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, reviewed_at: Math.max(res.reviewed_at!, taskDisplayTime(t)) } : t)) };
+      }
+    } catch { state = { ...state, tasks: prev }; }
   }
-  async function markAllReadAction(slug?: string): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks, low = slug?.toLowerCase() ?? '', ts = Date.now(); state = { ...state, tasks: state.tasks.map((t) => (isTaskDone(t) && (!low || canonicalProjectSlug(t.project, state.projects).toLowerCase() === low) ? { ...t, reviewed_at: Math.max(ts, Number(t.updated ?? 0) + 1) } : t)) }; try { await markAllDoneRead(slug); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
+  async function markAllReadAction(slug?: string): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks, low = slug?.toLowerCase() ?? '', ts = Date.now(); state = { ...state, tasks: state.tasks.map((t) => (isTaskDone(t) && (!low || canonicalProjectSlug(t.project, state.projects).toLowerCase() === low) ? { ...t, reviewed_at: Math.max(ts, taskDisplayTime(t) + 1, Number(t.updated ?? 0) + 1) } : t)) }; try { await markAllDoneRead(slug); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
   async function parkTaskAction(tid: number): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, status: 'idle', need: '', why: '' } : t)) }; try { await parkTask(tid); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
   const resumeTaskAction = async (tid: number): Promise<void> => { stateMutationEpoch += 1; await resumeTask(tid); resetStateEtag(); void refreshState(true); }, endTaskAction = async (tid: number): Promise<void> => { stateMutationEpoch += 1; await endTask(tid); resetStateEtag(); void refreshState(true); };
   const transferSessionAction = async (tid: number, targetNode: string): Promise<void> => { stateMutationEpoch += 1; await transferSession(tid, targetNode); resetStateEtag(); void refreshState(true); }, assignFolderAction = async (tid: number, folder: string): Promise<void> => { stateMutationEpoch += 1; await assignFolder(tid, folder); resetStateEtag(); void refreshState(true); }, pinTaskAction = async (tid: number, pinned: boolean): Promise<void> => { stateMutationEpoch += 1; await pinTask(tid, pinned); resetStateEtag(); void refreshState(true); };

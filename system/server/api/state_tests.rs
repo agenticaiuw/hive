@@ -100,11 +100,20 @@ fn read_done_and_needs_tasks_stay_read_across_heartbeats_logs_and_metadata_touch
     hive.log(aid, t_done, 0, "done", "Verified parser output.");
     hive.log(aid, t_needs, 0, "needs you", "Pick option A or B");
 
-    // 1. Marking done & needs read persists reviewed_at >= updated, advances checked_log_id, and clears unread_updates.
+    // 1. Marking done & needs read persists reviewed_at >= max(updated, completed_at, outcome_at), advances checked_log_id, and clears unread_updates.
     for tid in [t_done, t_needs] {
         let (st, v) = api("POST", &format!("/api/tasks/{tid}/review"), json!({"reviewed": true}));
         assert_eq!((st, v["ok"].as_bool(), v["reviewed_at"].as_i64()), (200, Some(true), Some(old)));
     }
+    // 1b. When completed_at > updated (e.g. preserved-timestamp finish_done), both /review and /mark-all-read MUST advance reviewed_at >= completed_at so the task never reverts to unread.
+    let later = old + 27_000;
+    let t_lag = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,outcome,progress,at,updated,completed_at,outcome_at,reviewed_at,mode) values(1,'demo','Lagging completed_at','q','done',?,'Done','[done] Done',?,?,?,?,?,'checklist')", args!(aid, old, old, later, old, old));
+    let (st_lag, v_lag) = api("POST", &format!("/api/tasks/{t_lag}/review"), json!({"reviewed": true}));
+    assert_eq!((st_lag, v_lag["ok"].as_bool(), v_lag["reviewed_at"].as_i64()), (200, Some(true), Some(later)));
+    let t_lag2 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,outcome,progress,at,updated,completed_at,outcome_at,reviewed_at,mode) values(1,'demo','Lagging completed_at mark-all','q','done',?,'Done','[done] Done',?,?,?,?,?,'checklist')", args!(aid, old, old, later, old, old));
+    let (st_mar, v_mar) = api("POST", "/api/tasks/mark-all-read", json!({"project": "demo"}));
+    assert_eq!((st_mar, v_mar["ok"].as_bool(), v_mar["updated"].as_i64()), (200, Some(true), Some(1)));
+    assert!(hive.db.get("select reviewed_at from tasks where id=?", args!(t_lag2)).unwrap()["reviewed_at"].as_i64().unwrap() >= later);
     let (_, st0) = api("GET", "/api/state", Value::Null);
     let find_t = |st: &Value, id: i64| st["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(id)).unwrap().clone();
     for tid in [t_done, t_needs] {

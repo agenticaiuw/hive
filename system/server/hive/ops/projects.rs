@@ -141,7 +141,7 @@ pub fn mark_all_done_read(hive: &Hive, project: &str, agent_id: i64) -> Value {
         && (agent_id <= 0
             || crate::hive::project_lead::resolve_project_lead(hive, &canon)
                 .is_some_and(|(lead_aid, _)| lead_aid == agent_id));
-    let unread_cond = "(coalesce(reviewed_at,0)<=0 or reviewed_at<coalesce(updated,0))";
+    let unread_cond = "(coalesce(reviewed_at,0)<=0 or reviewed_at<max(coalesce(updated,0),coalesce(completed_at,0),coalesce(outcome_at,0)))";
     let affected = if use_project_scope {
         hive.db.all(
             &format!("select id from tasks where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond} and (lower(trim(coalesce(project,'')))=lower(?1) or (?2!='' and lower(trim(coalesce(project,'')))=lower(?2)) or (?3!='' and lower(rtrim(trim(coalesce(project,'')),'/'))=lower(?3)) or (?4>0 and agent_id=?4))"),
@@ -156,13 +156,13 @@ pub fn mark_all_done_read(hive: &Hive, project: &str, agent_id: i64) -> Value {
     if count > 0 {
         if use_project_scope {
             hive.db.run(
-                &format!("update tasks set reviewed_at=max(coalesce(updated,1),?1), checked_at=max(coalesce(checked_at,0),?1) where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond} and (lower(trim(coalesce(project,'')))=lower(?2) or (?3!='' and lower(trim(coalesce(project,'')))=lower(?3)) or (?4!='' and lower(rtrim(trim(coalesce(project,'')),'/'))=lower(?4)) or (?5>0 and agent_id=?5))"),
+                &format!("update tasks set reviewed_at=max(coalesce(updated,1),coalesce(completed_at,0),coalesce(outcome_at,0),?1), checked_at=max(coalesce(checked_at,0),?1) where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond} and (lower(trim(coalesce(project,'')))=lower(?2) or (?3!='' and lower(trim(coalesce(project,'')))=lower(?3)) or (?4!='' and lower(rtrim(trim(coalesce(project,'')),'/'))=lower(?4)) or (?5>0 and agent_id=?5))"),
                 args!(ts, canon, title, path, agent_id),
             );
         } else if agent_id > 0 {
-            hive.db.run(&format!("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?) where agent_id=? and status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"), args!(ts, ts, agent_id));
+            hive.db.run(&format!("update tasks set reviewed_at=max(coalesce(updated,1),coalesce(completed_at,0),coalesce(outcome_at,0),?), checked_at=max(coalesce(checked_at,0),?) where agent_id=? and status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"), args!(ts, ts, agent_id));
         } else {
-            hive.db.run(&format!("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?) where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"), args!(ts, ts));
+            hive.db.run(&format!("update tasks set reviewed_at=max(coalesce(updated,1),coalesce(completed_at,0),coalesce(outcome_at,0),?), checked_at=max(coalesce(checked_at,0),?) where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"), args!(ts, ts));
         }
         hive.bump();
     }

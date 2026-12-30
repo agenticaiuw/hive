@@ -203,17 +203,17 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         ("POST", ["api", "tasks", _, "review"]) => {
             let Some(reviewed) = b["reviewed"].as_bool() else { return Some(Res::err(400, "Choose whether to mark reviewed.")); };
             let tid = id(2);
-            let Some(row) = hive.db.get("select status, updated, mode, agent_id from tasks where id=?", args!(tid)) else { return Some(Res::err(404, "Unknown task.")); };
+            let Some(row) = hive.db.get("select status, updated, coalesce(completed_at,0) as completed_at, coalesce(outcome_at,0) as outcome_at, mode, agent_id from tasks where id=?", args!(tid)) else { return Some(Res::err(404, "Unknown task.")); };
             let (is_checklist, st, aid) = (row["mode"] == "checklist", s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0));
             let allow_status = matches!(st.as_str(), "done" | "needs" | "idle" | "open" | "waiting_on" | "queued");
             if reviewed && (!allow_status || (!matches!(st.as_str(), "done" | "needs") && hive.has_unanswered_owner_messages(tid, aid)) || (!is_checklist && b["review_updated"].is_number() && b["review_updated"] != row["updated"])) {
                 return Some(Res::err(409, "This result changed. Review it again."));
             }
-            if reviewed { let v0 = row["updated"].as_i64().unwrap_or(1).max(1); hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?), checked_log_id=max(coalesce(checked_log_id,0),coalesce((select max(id) from log where task_id=?),0)) where id=?", args!(v0, now(), tid, tid)); } else { hive.db.run("update tasks set reviewed_at=0 where id=?", args!(tid)); }
+            if reviewed { let v0 = row["updated"].as_i64().unwrap_or(1).max(row["completed_at"].as_i64().unwrap_or(0)).max(row["outcome_at"].as_i64().unwrap_or(0)).max(1); hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),coalesce(completed_at,0),coalesce(outcome_at,0),?), checked_at=max(coalesce(checked_at,0),?), checked_log_id=max(coalesce(checked_log_id,0),coalesce((select max(id) from log where task_id=?),0)) where id=?", args!(v0, now(), tid, tid)); } else { hive.db.run("update tasks set reviewed_at=0 where id=?", args!(tid)); }
             let v = hive.db.get("select coalesce(reviewed_at,0) as v from tasks where id=?", args!(tid)).and_then(|r| r["v"].as_i64()).unwrap_or(0);
             if reviewed && (is_checklist || row["mode"] == "external") && aid > 0 {
-                let rem = hive.db.get("select 1 from tasks where agent_id=? and mode in ('checklist','external') and status in ('done','needs') and (coalesce(reviewed_at,0)=0 or reviewed_at<updated) limit 1", args!(aid)).is_some();
-                if !rem { hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),1) where agent_id=? and mode not in ('checklist','external') and status='done'", args!(aid)); }
+                let rem = hive.db.get("select 1 from tasks where agent_id=? and mode in ('checklist','external') and status in ('done','needs') and (coalesce(reviewed_at,0)=0 or reviewed_at<max(coalesce(updated,0),coalesce(completed_at,0),coalesce(outcome_at,0))) limit 1", args!(aid)).is_some();
+                if !rem { hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),coalesce(completed_at,0),coalesce(outcome_at,0),1) where agent_id=? and mode not in ('checklist','external') and status='done'", args!(aid)); }
             }
             hive.bump(); Res::json(&json!({"ok":true,"reviewed_at":v}))
         }

@@ -80,7 +80,7 @@ impl Hive {
             let new_reviewed = if meta.is_repeating && already_reviewed { ts } else if engaged_or_followup {
                 if s(&info["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
             } else { existing_reviewed };
-            self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, task));
+            self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, new_updated, new_reviewed, new_updated, task));
         } else {
             if out_diff.trim().is_empty() {
                 let folder_pb = { let f = self.task_folder(task); (!f.trim().is_empty()).then(|| std::path::PathBuf::from(f)) };

@@ -142,7 +142,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         if let Some(title) = task["title"].as_str().filter(|t| t.chars().count() > TITLE_CAP) { task["title"] = json!(hive_protocol::short(title, TITLE_CAP)); }
         let (is_ck, out_len, raw_out, rev_count) = (s(&task["mode"]) == "checklist", task["outcome_len"].as_i64().unwrap_or(0), s(&task["outcome"]), task["outcome_rev_count"].as_i64().unwrap_or(0));
         let has_rich = task["has_outcome_html"].as_i64().unwrap_or(0) != 0 || task["has_outcome_diff"].as_i64().unwrap_or(0) != 0 || task["has_controls"].as_i64().unwrap_or(0) != 0;
-        let is_read_done = s(&task["status"]) == "done" && { let (rev, upd) = (task["reviewed_at"].as_i64().unwrap_or(0), task["updated"].as_i64().unwrap_or(0)); rev > 0 && rev >= upd };
+        let is_read_done = s(&task["status"]) == "done" && { let (rev, ref_ts) = (task["reviewed_at"].as_i64().unwrap_or(0), task["updated"].as_i64().unwrap_or(0).max(task["completed_at"].as_i64().unwrap_or(0)).max(task["outcome_at"].as_i64().unwrap_or(0))); rev > 0 && rev >= ref_ts };
         let cap = if dash && is_read_done { DASH_DONE_OUTCOME_CAP } else { OUTCOME_CAP };
         if out_len <= cap as i64 { task["outcome"] = json!(raw_out); task["outcome_complete"] = json!(!has_rich && rev_count == 0); }
         else { let clean_out = if is_ck { raw_out } else { ops::summary_text(&raw_out).to_owned() }; task["outcome"] = json!(hive_protocol::short(&clean_out, cap)); task["outcome_complete"] = json!(false); }
