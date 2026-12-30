@@ -80,11 +80,12 @@ build_appstore() {
   cat > "$proto_file" <<'PROTOS'
 ["AppIntent","AppShortcutsProvider","AppEntity","AppEnum","TransientAppEntity","EntityQuery","ForegroundContinuableIntent","OpenIntent","ShowInAppSearchResultsIntent","URLRepresentableIntent","URLRepresentableEntity","URLRepresentableEnum","AssistantIntent","AssistantEntity","AssistantEnum","AppIntentMigration"]
 PROTOS
+  ui_other=$(find automation/phone/ios/ui -maxdepth 1 -name '*.swift' ! -name 'App.swift' | sort)
   xcrun --sdk "$sdk" swiftc -O -DHIVE_APPSTORE -parse-as-library -module-name Hive \
     -target "$target" -sdk "$sdk_path" \
     -Xfrontend -emit-const-values-path -Xfrontend "$as_out/App.swiftconstvalues" \
     -Xfrontend -const-gather-protocols-file -Xfrontend "$proto_file" \
-    automation/phone/ios/ui/App.swift automation/phone/ios/ui/Pairing.swift \
+    $ui_other automation/phone/ios/ui/App.swift \
     -framework UIKit -framework SwiftUI -framework Foundation -framework WebKit \
     -framework AppIntents -framework AVFoundation -framework Speech -framework AudioToolbox \
     -framework UserNotifications -framework CoreText \
