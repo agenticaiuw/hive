@@ -725,6 +725,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hive-phone"
 version = "0.1.0"
 dependencies = [

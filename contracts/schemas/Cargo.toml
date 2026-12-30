@@ -1,0 +1,16 @@
+[package]
+name = "hive-contracts"
+edition.workspace = true
+version.workspace = true
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gen-ts"
+path = "src/bin/gen_ts.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
