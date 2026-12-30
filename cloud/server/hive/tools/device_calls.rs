@@ -1,0 +1,168 @@
+//! Device tool enumeration, remote node RPC calls, and logged tool execution wrappers.
+use super::super::{list, list_values, node_online, Hive, PHONE_ID};
+use crate::{args, db::now, ops, tools};
+use hive_protocol::{b64, short, str_val as s};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+impl Hive {
+    pub(crate) fn kinds(&self) -> Vec<String> {
+        let mut k = vec!["vm".to_string()];
+        if self.repo.is_some() { k.push("hive".into()); }
+        k.extend(self.db.all("select distinct kind from nodes order by kind", &[]).iter().map(|r| s(&r["kind"])));
+        k
+    }
+
+    pub(crate) fn task_kinds(&self, task: &Value) -> Vec<String> { let k = list(&task["nodes"]); if k.is_empty() { vec!["vm".into()] } else { k } }
+
+    pub(crate) fn tools_for(&self, kinds: &[String]) -> Vec<Value> {
+        const HIDDEN: &[&str] = &["browser_type_password", "mac_type_password", "windows_type_password", "mac_hand_back", "mac_restore_phone_passcode"];
+        let mut out = tools::worker(kinds);
+        Self::augment_bug_class_schemas(&mut out);
+        let mut seen: HashSet<String> = out.iter().map(|t| s(&t["name"])).collect();
+        for n in self.db.all("select kind, tools from nodes order by seen desc", &[]) {
+            if !kinds.contains(&s(&n["kind"])) { continue; }
+            for mut t in list_values(&n["tools"]) {
+                let name = s(&t["name"]);
+                if HIDDEN.contains(&name.as_str()) { continue; }
+                if n["kind"] == "browser" { t["inputSchema"]["properties"]["browser"] = json!({"type":"string","description":"Browser device ID from browser_devices."}); }
+                if seen.insert(name) { out.push(t); }
+            }
+        }
+        out
+    }
+
+    fn is_device_tool_name(n: &str) -> bool {
+        n.starts_with("browser_") || n.starts_with("mac_") || n.starts_with("phone_") || n.starts_with("windows_") || matches!(n, "type_password" | "page_code")
+    }
+
+    pub fn device_tools(&self) -> Value {
+        let devices: Vec<Value> = self.db.all("select id, kind, coalesce(display_name,name) as name, seen from nodes order by seen desc", &[]).into_iter().map(|n| json!({"id": n["id"], "kind": n["kind"], "name": n["name"], "online": node_online(&n)})).collect();
+        let kinds = ["browser", "mac", "phone", "windows"].map(String::from);
+        let tools: Vec<Value> = self.tools_for(&kinds).into_iter().filter(|t| Self::is_device_tool_name(&s(&t["name"]))).collect();
+        json!({"devices": devices, "tools": tools})
+    }
+
+    pub fn call_device_tool(self: &Arc<Self>, tool: &str, args: &Value, session: &str) -> Result<(String, Vec<String>), String> {
+        let name = tool.trim();
+        let allowed = Self::is_device_tool_name(name) && !matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password" | "mac_restore_phone_passcode");
+        if !allowed {
+            return Err(format!("'{name}' is not an exposed device tool. Call device(action=\"list\") to see available browser/mac/phone/windows tools."));
+        }
+        let sname = if session.trim().is_empty() { "external:mcp" } else { session.trim() };
+        self.fence_external_session(sname)?;
+        let (aid, tid) = ops::resolve_active_session_task(self, sname).map(|(t, a)| (a, t))
+            .or_else(|| ops::resolve_session_agent(self, sname))
+            .unwrap_or_else(|| (self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(sname, now(), now())), 0));
+        self.fence_external_agent(aid)?;
+        let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
+        let (ok, text, images) = self.run_tool_opts(name, args, aid, tid, false);
+        let hand_back = args["action"].as_str() == Some("hand_back") || matches!(name, "mac_hand_back" | "windows_hand_back");
+        if hand_back { ops::expire_takeover_approvals(self, aid); }
+        if hand_back || (!had_dev_lock && !matches!(name, "mac_take_over" | "windows_take_over")) {
+            self.locks.lock().unwrap().retain(|k, (h, _)| *h != aid || k.starts_with("file "));
+            self.bump();
+        }
+        if ok && matches!(name, "mac_take_over" | "windows_take_over") {
+            self.notify_agent_event(aid, tid, name, "Owner approved native mouse & keyboard control — live now (auto-closes after 45s idle); act immediately and call mac_input(action=\"hand_back\") as soon as you finish.");
+        }
+        if ok { Ok((text, images)) } else { Err(text) }
+    }
+
+    pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
+        let (id, kind) = (s(&node["id"]), s(&node["kind"]));
+        if id == PHONE_ID && !hive_phone::connected() && self.wait_until(3_000, || hive_phone::connected().then_some(())).is_none() {
+            return Err("The iPhone is offline. Open Hive Phone first.".into());
+        }
+        let seen = || self.db.get("select seen from nodes where id=?", args!(id)).and_then(|n| n["seen"].as_i64()).unwrap_or(0);
+        let here = || { let t = seen(); (t >= now() - 90_000).then_some(t) };
+        if here().is_none() {
+            let wait = if seen() >= now() - 300_000 { 30_000 } else { 0 };
+            if wait == 0 || self.wait_until(wait, here).is_none() {
+                return Err(format!("The owner's {kind} ({}) is offline, so {tool} can't run right now.", s(&node["name"])));
+            }
+        }
+        let call = self.db.run("insert into calls(node,tool,args,agent_id,at) values(?,?,?,?,?)", args!(id, tool, args.clone(), agent, now()));
+        self.bump();
+        let done = self.wait_until(secs * 1000, || self.db.get("select result from calls where id=? and status='done'", args!(call)).map(|r| s(&r["result"])));
+        self.db.run("update calls set args='{}' where id=?", args!(call));
+        match done {
+            Some(r) => Ok(serde_json::from_str(&r).unwrap_or(json!({ "text": r }))),
+            None => {
+                self.db.run("update calls set status='timeout' where id=?", args!(call));
+                Err(if here().is_none() { format!("The {kind} went offline during {tool}: check, then try again.") } else { format!("The {kind} didn't answer {tool} within {secs}s.") })
+            }
+        }
+    }
+
+    pub fn run_tool(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> (bool, String, Vec<String>) {
+        self.run_tool_opts(name, a, agent, task, true)
+    }
+
+    fn run_tool_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> (bool, String, Vec<String>) {
+        let call_epoch = self.runner_epoch(agent);
+        let (id, arguments) = (crate::util::random(12), if name.contains("password") { json!({}) } else { a.clone() });
+        let edit_meta = hive_protocol::edit_diff::is_edit_tool(name).then(|| {
+            let (p, low) = (hive_protocol::edit_diff::extract_edit_path(&arguments), name.to_ascii_lowercase());
+            let (d, add, rem) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&p, &arguments, low.starts_with("write") || low.ends_with("_put_file") || low == "create_file", "");
+            (p, d, add, rem)
+        });
+        let rec = |st: &str, out: &str| {
+            let mut row = json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out});
+            if let Some((ref p, ref d, add, rem)) = edit_meta {
+                if !p.is_empty() { row["path"] = json!(p); }
+                if add > 0 || rem > 0 { row["added"] = json!(add); row["removed"] = json!(rem); }
+                if !d.is_empty() { row["diff"] = json!(d); }
+            }
+            self.log(agent, task, 0, "tool-item", &row.to_string());
+        };
+        rec("inProgress", "");
+        let is_remote_put = matches!(name, "mac_put_file" | "windows_put_file");
+        let is_remote_shell = matches!(name, "mac_shell" | "windows_shell");
+        let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else if is_remote_put { s(&a["path"]) } else { name.into() };
+        let (ok, mut text, images) = match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }) {
+            Ok(v) => {
+                self.record_evidence_for_epoch(agent, call_epoch, is_remote_put, &ev_cmd, None);
+                if is_remote_shell && hive_protocol::rules::is_remote_shell_mutating(&ev_cmd) {
+                    if let Some(rfolder) = hive_protocol::rules::extract_remote_repo_folder(&ev_cmd, &self.task_folder(task)) {
+                        self.record_evidence_for_epoch(agent, call_epoch, false, &format!("git -C \"{rfolder}\" apply"), None);
+                        if agent > 0 && self.runner_epoch(agent) == call_epoch { self.with_evidence_mut(agent, |ev| { ev.edited_files.insert(rfolder); }); }
+                    }
+                }
+                let images: Vec<String> = v["images"].as_array().map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                for img in &images {
+                    if let Some((hdr, enc)) = img.split_once(',') {
+                        let ext = match hdr { "data:image/png;base64" => "png", "data:image/jpeg;base64" => "jpg", "data:image/webp;base64" => "webp", _ => continue };
+                        if let Some(bytes) = b64::decode(enc) {
+                            let p = self.save_file(&format!("{name}.{ext}"), &bytes, "agent");
+                            if let Some(fid) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('-').next()) {
+                                self.log(agent, task, 0, "image", &json!({"url": format!("api/files/{fid}"), "tool": name}).to_string());
+                            }
+                        }
+                    }
+                }
+                let raw = if v.is_string() { s(&v) } else { s(&v["text"]) };
+                let text = if raw.chars().count() <= 6_000 { raw } else {
+                    let path = self.save_file(&format!("{name}-output.txt"), raw.as_bytes(), "tool");
+                    format!("{}\n\n[Output truncated: full {} chars saved at {}.]", raw.chars().take(5_000).collect::<String>(), raw.chars().count(), path.display())
+                };
+                rec("completed", &text);
+                (true, text, images)
+            }
+            Err(e) => {
+                if !Self::is_policy_gate_error(&e) {
+                    self.record_evidence_for_epoch(agent, call_epoch, false, &ev_cmd, Some(format!("{name}: {}", short(&e, 200))));
+                }
+                rec("failed", &e);
+                (false, e, vec![])
+            }
+        };
+        if agent > 0 && name != "end_turn" && !self.is_external_agent(agent) {
+            if let Some(steer_banner) = self.consume_live_owner_steers(agent, task) {
+                text = if text.trim().is_empty() { steer_banner } else { format!("{text}\n\n{steer_banner}") };
+            }
+        }
+        (ok, text, images)
+    }
+}
