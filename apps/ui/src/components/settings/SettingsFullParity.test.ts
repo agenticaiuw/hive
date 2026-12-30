@@ -126,6 +126,9 @@ describe('SettingsView 5-tab hub parity', () => {
     flushSync();
     host.querySelector<HTMLButtonElement>('[data-vault-save="1"]')!.click();
     await vi.waitFor(() => { expect(host.querySelector('[data-vault-row="demo-app.example.com"]')).not.toBeNull(); });
+    expect(host.querySelector('[data-vault-delete="example.com"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-vault-toggle="example.com"]')!.click();
+    flushSync();
     host.querySelector<HTMLButtonElement>('[data-vault-delete="example.com"]')!.click();
     await vi.waitFor(() => { expect(host.querySelector('[data-vault-row="example.com"]')).toBeNull(); });
     expect(fetchSpy).toHaveBeenCalledWith('/api/vault/v1', expect.objectContaining({ method: 'DELETE' }));
@@ -176,6 +179,13 @@ describe('SettingsView 5-tab hub parity', () => {
     expect(host.textContent).not.toContain('|');
     expect(host.textContent).not.toContain('R41');
     expect(host.querySelector('[data-design-rule="41"]')?.textContent).toContain('studio');
+    expect(host.querySelectorAll('[data-design-rule] .btn').length).toBe(0);
+    host.querySelector<HTMLButtonElement>('[data-design-rule-edit="41"]')!.click();
+    flushSync();
+    expect(host.querySelector('[data-design-rule-remove="41"]')?.textContent?.trim()).toBe('Remove rule');
+    host.querySelector<HTMLButtonElement>('[data-design-rule="41"] .btn.ghost:not([data-design-rule-remove])')!.click();
+    flushSync();
+    expect(host.querySelectorAll('textarea').length).toBe(0);
 
     host.querySelector<HTMLButtonElement>('[data-design-toggle="enforce_dark_canvas"]')!.click();
     await vi.waitFor(() => {

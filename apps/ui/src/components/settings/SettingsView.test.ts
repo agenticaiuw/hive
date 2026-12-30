@@ -46,13 +46,17 @@ describe('SettingsView active rule inline editing and deep-link focus', () => {
     expect(row42.textContent).toContain('Keep spacing calm and scannable');
     expect(row42.textContent).not.toContain('Global');
 
-    // Clicking Edit on row 99 opens inline editor with explicit labels (no raw R99 header) and Cancel restores display row.
+    // Idle row 99 shows clean text with zero repeated action buttons; clicking row opens inline editor with Remove rule inside.
+    const idle99 = host.querySelector('[data-active-rule="99"]')!;
+    expect(idle99.querySelectorAll('.btn').length).toBe(0);
+    expect(idle99.textContent).not.toContain('Remove rule');
     host.querySelector<HTMLButtonElement>('[data-rule-edit="99"]')!.click();
     flushSync();
     const editRow99 = host.querySelector('[data-editing-rule="99"]')!;
     expect(editRow99).not.toBeNull();
     expect(editRow99.textContent).not.toContain('R99');
     expect(Array.from(editRow99.querySelectorAll('label')).map((l) => l.textContent)).toEqual(['Rule', 'Applies to']);
+    expect(editRow99.querySelector('[data-rule-remove="99"]')?.textContent?.trim()).toBe('Remove rule');
     host.querySelector<HTMLButtonElement>('[data-rule-cancel="99"]')!.click();
     flushSync();
     expect(host.querySelector('[data-editing-rule="99"]')).toBeNull();
@@ -96,6 +100,18 @@ describe('SettingsView active rule inline editing and deep-link focus', () => {
     expect(host.querySelector('[data-proposed-rule="13"]')).toBeNull();
     expect(host.textContent).not.toContain('check_cmd');
     expect(host.textContent).not.toContain('/workspace/demo/');
+
+    // Idle Layer-1 rows never repeat action buttons; clicking one proposed rule reveals actions only for that row.
+    expect(host.querySelectorAll('[data-proposed-actions], [data-triage-actions]').length).toBe(0);
+    expect(host.querySelectorAll('[data-proposed-rule] .btn, [data-active-rule] .btn').length).toBe(0);
+    host.querySelector<HTMLButtonElement>('[data-proposed-rule="11"] button')!.click();
+    flushSync();
+    expect(host.querySelectorAll('[data-proposed-actions]').length).toBe(1);
+    expect(Array.from(host.querySelectorAll('[data-proposed-actions="11"] button')).map((b) => b.textContent?.trim())).toEqual(['Confirm rule', 'Dry run', 'Dismiss']);
+    expect(host.querySelector('[data-proposed-actions="12"]')).toBeNull();
+    host.querySelector<HTMLButtonElement>('[data-proposed-rule="11"] button')!.click();
+    flushSync();
+    expect(host.querySelector('[data-proposed-actions="11"]')).toBeNull();
 
     const chipLabels = Array.from(host.querySelectorAll('[data-rules-scope-chip]')).map((b) => b.textContent);
     expect(chipLabels).toEqual(['All', 'Global', 'alpha', 'beta']);

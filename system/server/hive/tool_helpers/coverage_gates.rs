@@ -56,6 +56,10 @@ impl Hive {
     }
 
     pub(crate) fn check_audit_recommendation_waiting_gate(title: &str, quote: &str, outcome: &str, has_follow_up_options: bool) -> Result<(), String> {
+        Self::check_audit_recommendation_waiting_gate_with_policy(title, quote, outcome, has_follow_up_options, Self::personal_gates_enabled())
+    }
+
+    pub(crate) fn check_audit_recommendation_waiting_gate_with_policy(title: &str, quote: &str, outcome: &str, has_follow_up_options: bool, personal: bool) -> Result<(), String> {
         if has_follow_up_options { return Ok(()); }
         let (task_low, out_low) = (format!("{title} {quote}").to_ascii_lowercase(), outcome.to_ascii_lowercase());
         let vis_low = out_low.split("<details").next().unwrap_or(&out_low);
@@ -70,7 +74,7 @@ impl Hive {
         if !AUDIT_CUES.iter().any(|cue| task_low.contains(cue)) { return Ok(()); }
         const READ_ONLY: &[&str] = &["read-only", "read only", "zero edits", "no edits", "no files modified", "no changes made", "audit only", "discovery only", "nothing deleted", "nothing removed", "not yet deleted", "not yet removed", "not yet pruned", "none touched"];
         let is_read_only = READ_ONLY.iter().any(|p| out_low.contains(p));
-        let has_unactioned = ["remaining follow-up", "remaining follow up", "remaining gap", "remaining item", "unactioned", "not yet implemented", "does not exist yet", "not yet tracked", "still missing", "still unfixed", "left open"].iter().any(|p| vis_low.contains(p)); if !is_read_only && !has_unactioned && EXECUTED_IN.iter().any(|p| vis_low.contains(p)) { return Ok(()); }
+        let has_unactioned = personal && ["remaining follow-up", "remaining follow up", "remaining gap", "remaining item", "unactioned", "not yet implemented", "does not exist yet", "not yet tracked", "still missing", "still unfixed", "left open"].iter().any(|p| vis_low.contains(p)); if !is_read_only && !has_unactioned && EXECUTED_IN.iter().any(|p| vis_low.contains(p)) { return Ok(()); }
         const TIERED: &[&str] = &["risk tier", "tier 1 (", "tier 1:", "tier 2 (", "tier 2:", "tier 3", "verify clients first", "verify callers first", "verify before deleting", "verify before removing", "safe to delete", "safe to remove", "safe to prune", "zero-risk dead"];
         const CANDIDATES: &[&str] = &["candidates to", "candidates for", "cleanup candidate", "deletion candidate", "pruning candidate", "to prune", "to remove", "to delete", "to clean up", "can be removed", "can be deleted", "can be pruned", "ready to remove", "ready to delete", "ready to prune", "recommended for removal", "recommended for deletion", "should be removed", "should be deleted", "should be pruned"];
         const NOUNS: &[&str] = &["dead code", "dead-only", "dead handler", "dead route", "dead file", "dead endpoint", "unreachable", "unused", "uncalled", "unmounted", "orphan", "legacy", "duplicate", "redundant", "obsolete", "stale ", "bloat"];
@@ -83,7 +87,7 @@ impl Hive {
         if (has_tiers && (is_read_only || !has_exec) && (has_noun || has_pos || is_read_only)) || (is_read_only && has_pos && has_noun) || (has_cands && !has_exec && (has_noun || has_pos)) || (has_found && has_pos && has_noun && !has_exec) {
             return Err("Audit/cleanup discovery gate: outcome reports unexecuted cleanup/deletion findings or tiered candidates without asking the owner what to execute. Either pause in Waiting on you (`end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` or `ask_owner`), attach a non-blocking `follow_up={question, options}` decision card on `end_tasks(done=true)` so the owner gets 1-click choices, or execute the cleanup (`removed in ...` / `deleted in ...`) / confirm `no action required`.".into());
         }
-        if outcome.contains("hive://task/") { return Ok(()); } if has_unactioned { return Err("Diagnose/fix follow-up gate: outcome mentions remaining unactioned items or gaps without asking the owner what to do next or linking tracked follow-up tasks. Pause with `end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` (including a \"Not now\" option), attach `follow_up={question, options}`, or register explicit tasks via `add_tasks` and link `hive://task/<id>`.".into()); }
+        if !personal || outcome.contains("hive://task/") { return Ok(()); } if has_unactioned { return Err("Diagnose/fix follow-up gate: outcome mentions remaining unactioned items or gaps without asking the owner what to do next or linking tracked follow-up tasks. Pause with `end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` (including a \"Not now\" option), attach `follow_up={question, options}`, or register explicit tasks via `add_tasks` and link `hive://task/<id>`.".into()); }
         const SEC_HDRS: &[&str] = &["recommendations", "recommendation", "recommended fixes", "recommended changes", "recommended actions", "recommended next steps", "proposed fixes", "proposed changes", "proposed plan", "proposed next steps", "proposals", "next steps", "suggested fixes", "suggested changes", "suggested next steps", "action items", "follow-up actions", "followup actions", "follow up actions", "concrete gaps", "actionable gaps", "gaps found", "known gaps", "remaining gaps", "concrete options", "simplification options", "concrete simplification options"];
         let (mut in_fence, mut in_rec) = (false, false);
         for line in outcome.lines() {

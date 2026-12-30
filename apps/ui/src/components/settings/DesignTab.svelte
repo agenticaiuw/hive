@@ -117,17 +117,17 @@
           <div class="field-col"><label class="field-lbl" for={`dr-text-${r.id}`}>Rule</label><textarea id={`dr-text-${r.id}`} rows={3} class="in-field" bind:value={editText} placeholder="Design rule wording"></textarea></div>
           <div class="field-col"><label class="field-lbl" for={`dr-scope-${r.id}`}>Applies to</label><input id={`dr-scope-${r.id}`} type="text" class="in-field" bind:value={editScope} placeholder="Blank for Global" /></div>
           {#if ruleErr}<div class="err-msg">{ruleErr}</div>{/if}
-          <div class="seg"><button type="button" class="btn primary" disabled={ruleSaving || !editText.trim()} onclick={() => void saveRule(r.id)}>{ruleSaving ? 'Saving...' : 'Save'}</button><button type="button" class="btn ghost" disabled={ruleSaving} onclick={() => { editRuleId = null; ruleErr = ''; }}>Cancel</button></div>
+          <div class="bar-row"><div class="seg"><button type="button" class="btn primary" disabled={ruleSaving || !editText.trim()} onclick={() => void saveRule(r.id)}>{ruleSaving ? 'Saving...' : 'Save'}</button><button type="button" class="btn ghost" disabled={ruleSaving} onclick={() => { editRuleId = null; ruleErr = ''; }}>Cancel</button></div><button type="button" class="btn ghost del-btn" data-design-rule-remove={r.id} disabled={ruleSaving} onclick={() => void removeRule(r.id)}>Remove rule</button></div>
         </div>
-      {:else}<div class="flat-row rv-row" data-design-rule={r.id}><span class="dp-txt">{r.text}</span><span class="row-end">{#if devMode}<span class="faint tabular">R{r.id}</span>{/if}{#if formatScopeLabel(r.scope).key !== 'global'}<span class="muted">{formatScopeLabel(r.scope).label}</span>{/if}<button type="button" class="btn ghost" onclick={() => startEditRule(r)}>Edit</button><button type="button" class="btn ghost" onclick={() => void removeRule(r.id)}>Remove</button></span></div>{/if}
+      {:else}<div class="flat-row rv-click" data-design-rule={r.id}><button type="button" class="rv-hit" data-design-rule-edit={r.id} onclick={() => startEditRule(r)}><span class="dp-txt">{r.text}</span>{#if devMode || formatScopeLabel(r.scope).key !== 'global'}<span class="row-end">{#if devMode}<span class="faint tabular">R{r.id}</span>{/if}{#if formatScopeLabel(r.scope).key !== 'global'}<span class="muted">{formatScopeLabel(r.scope).label}</span>{/if}</span>{/if}</button></div>{/if}
     {:else}<div class="muted pad">No saved UI design rules yet.</div>{/each}
   </div></section>
 </div>
 <style>
   .dp-wrap{display:flex;flex-direction:column;gap:22px} .dp-sec{display:flex;flex-direction:column;gap:8px} .dp-sec .sec-h{font-size:var(--t-meta);font-weight:600;color:var(--muted)} .bar-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
-  .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .stack{flex-direction:column;align-items:stretch;gap:8px} .field-col{display:flex;flex-direction:column;gap:4px} .rv-row{align-items:flex-start;gap:12px} .dp-txt{flex:1;min-width:0;line-height:1.45;overflow-wrap:break-word}
+  .seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap} .stack{flex-direction:column;align-items:stretch;gap:8px} .field-col{display:flex;flex-direction:column;gap:4px} .rv-click{padding:0} .rv-hit{width:100%;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 4px;text-align:left} .dp-txt{flex:1;min-width:0;line-height:1.45;overflow-wrap:break-word}
   .field-lbl{font-size:var(--t-meta);color:var(--muted)} .row-lbl{font-size:var(--t-body);color:var(--text)} .hex-in{width:112px} .font-in{width:180px}
   .swatch{width:20px;height:20px;border-radius:6px;flex:none} .step-btn{width:26px;justify-content:center;padding:2px 0} .step-val{min-width:26px;text-align:center;font-size:var(--t-meta);color:var(--text)}
   .dp-sw{position:relative;width:32px;height:18px;border-radius:999px;background:var(--surface-2);padding:2px;flex:none;cursor:pointer;transition:background .12s ease} .dp-sw.on{background:var(--accent)} .dp-knob{display:block;width:14px;height:14px;border-radius:50%;background:var(--text);transition:transform .12s ease} .dp-sw.on .dp-knob{transform:translateX(14px)}
-  .err-msg{font-size:var(--t-meta);color:var(--alert)} .pad{padding:8px 4px}
+  .err-msg,.del-btn:hover{color:var(--alert)} .err-msg{font-size:var(--t-meta)} .pad{padding:8px 4px}
 </style>

@@ -17,6 +17,13 @@ import { findChrome } from './headless-browser.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, 'deslop-verify.mjs');
+const CUSTOM_PROFILE = Object.freeze({
+  max_bg_luminance: 0.05,
+  banned_hue_bands: [{ name: 'yellow', min_hue: 34, max_hue: 68, min_sat: 0.35, min_lum: 0.25, max_lum: 0.85 }],
+  ban_middle_dot: true, ban_native_select: true, ban_uppercase_eyebrows: true, ban_gradients: true,
+  ban_glows: true, ban_emoji_sparkles: true, ban_curved_charts: true, ban_button_arrows: true,
+  ban_zero_padded_markers: true, max_primary_buttons: 1, max_font_sizes: 5, ban_mono_nav: true, ban_unstyled_scrollbars: true,
+});
 
 const SLOP_HTML = `<!doctype html>
 <html lang="en">
@@ -292,11 +299,13 @@ test('universal anti-slop static audit runs ON BY DEFAULT on light & dark UIs wi
   }
 });
 
-test('configurable style-pack profile cleanly activates maintainer aesthetic knobs on light & slop UIs', () => {
-  const lightStrict = auditStaticSource(CLEAN_LIGHT_BRANDED_HTML, 'light-app.html', { stylePack: 'obsidian-minimal' });
+test('user-supplied --profile JSON overrides cleanly activate optional style-pack knobs on light & slop UIs', () => {
+  assert.equal(STYLE_PACKS['obsidian-minimal'], undefined, 'obsidian-minimal preset must not be hardcoded in core');
+  assert.ok(STYLE_PACKS.none, 'neutral default pack must remain available');
+  const lightStrict = auditStaticSource(CLEAN_LIGHT_BRANDED_HTML, 'light-app.html', { profile: CUSTOM_PROFILE });
   const lightCodes = new Set(lightStrict.violations.map(v => v.code));
   for (const expected of ['bg-luminance-cap', 'banned-color-hue', 'raw-select', 'uppercase-eyebrow', 'decorative-gradient', 'emoji-icon', 'middle-dot-separator', 'curved-or-gradient-chart']) {
-    assert.ok(lightCodes.has(expected), `expected style-pack violation "${expected}" on light app, got: ${[...lightCodes].join(', ')}`);
+    assert.ok(lightCodes.has(expected), `expected profile violation "${expected}" on light app, got: ${[...lightCodes].join(', ')}`);
   }
   // Custom partial JSON profile enables ONLY the requested knobs
   const partial = auditStaticSource(CLEAN_LIGHT_BRANDED_HTML, 'light-app.html', { profile: { ban_native_select: true } });
@@ -316,7 +325,7 @@ test('Swift static checks catch universal SwiftUI slop by default and style-pack
     assert.ok(!codes.has(styleOnly), `Swift style-pack check "${styleOnly}" must be OFF by default`);
   }
 
-  const strictSwift = auditStaticSource(SLOP_SWIFT, 'SlopPanel.swift', { stylePack: 'obsidian-minimal' });
+  const strictSwift = auditStaticSource(SLOP_SWIFT, 'SlopPanel.swift', { profile: CUSTOM_PROFILE });
   const strictCodes = new Set(strictSwift.violations.map(v => v.code));
   for (const expected of ['bg-luminance-cap', 'banned-color-hue', 'middle-dot-separator', 'decorative-gradient', 'chromatic-glow', 'sparkle-icon', 'emoji-icon']) {
     assert.ok(strictCodes.has(expected), `expected Swift style-pack violation "${expected}", got: ${[...strictCodes].join(', ')}`);
@@ -329,7 +338,7 @@ test('opt-out via --disable-anti-slop and HIVE_ANTI_SLOP=0 skips universal check
     const slopPath = path.join(tmp, 'slop.html');
     const profilePath = path.join(tmp, 'profile.json');
     fs.writeFileSync(slopPath, SLOP_HTML);
-    fs.writeFileSync(profilePath, JSON.stringify({ ban_middle_dot: true, ban_native_select: true }));
+    fs.writeFileSync(profilePath, JSON.stringify({ ban_middle_dot: true, ban_native_select: true, max_bg_luminance: 0.05, banned_hue_bands: CUSTOM_PROFILE.banned_hue_bands }));
 
     const flagOut = execFileSync(process.execPath, [CLI, '--static', slopPath, '--disable-anti-slop'], { encoding: 'utf8' });
     assert.match(flagOut, /SKIPPED/);
@@ -342,7 +351,7 @@ test('opt-out via --disable-anti-slop and HIVE_ANTI_SLOP=0 skips universal check
     try {
       execFileSync(process.execPath, [CLI, '--static', slopPath, '--profile', profilePath, '--check', 'style-pack'], { encoding: 'utf8', stdio: 'pipe' });
     } catch (err) {
-      failed = err.status === 1 && String(err.stderr).includes('middle-dot-separator') && String(err.stderr).includes('raw-select');
+      failed = err.status === 1 && String(err.stderr).includes('middle-dot-separator') && String(err.stderr).includes('raw-select') && String(err.stderr).includes('banned-color-hue');
     }
     assert.ok(failed, 'expected CLI --profile JSON to enforce configured style-pack checks');
   } finally {
@@ -379,8 +388,8 @@ test('DOM/CSS geometry audit verifies universal checks on light & dark UIs and o
     }
     assert.ok(!defCodes.has('raw-select') && !defCodes.has('decorative-gradient') && !defCodes.has('banned-color-hue'), 'style-pack checks must not fire by default');
 
-    // 3. Opt-in obsidian-minimal style pack activates taste checks on both slop and light UIs
-    const slopStrict = await auditDeslopUrl(slopPath, { chromePath: chrome, stylePack: 'obsidian-minimal' });
+    // 3. Opt-in JSON profile activates style-pack checks on both slop and light UIs
+    const slopStrict = await auditDeslopUrl(slopPath, { chromePath: chrome, profile: CUSTOM_PROFILE });
     const strictCodes = new Set(slopStrict.violations.map(v => v.code));
     for (const expected of [
       'banned-color-hue', 'middle-dot-separator', 'raw-select', 'uppercase-eyebrow',
@@ -393,7 +402,7 @@ test('DOM/CSS geometry audit verifies universal checks on light & dark UIs and o
     const lightStrict = await auditDeslopUrl(cleanLightPath, { chromePath: chrome, profile: { max_bg_luminance: 0.05 } });
     assert.deepEqual(lightStrict.violations.map(v => v.code), ['bg-luminance-cap']);
     assert.equal(CHECK_GROUPS.length, 5);
-    assert.ok(STYLE_PACKS['obsidian-minimal']);
+    assert.equal(STYLE_PACKS['obsidian-minimal'], undefined);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

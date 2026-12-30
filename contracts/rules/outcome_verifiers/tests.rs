@@ -247,3 +247,25 @@ fn before_after_visual_gate_stays_strict_for_genuine_ui_and_visual_proof_tasks()
     // Backend-worded title that explicitly targets a UI surface still requires Before/After screenshots.
     assert!(is_ui_visual_task_with_touched("Fix queued task row badge in sidebar", "sidebar badge stays stale", deliv_diff, &[]));
 }
+
+#[test]
+fn passive_waiting_ml_keywords_are_opt_in_only() {
+    use super::task_kind::check_passive_waiting_placeholder_with_config;
+    use serde_json::json;
+
+    let opt = [json!({"label": "Continue"})];
+    for (why, need) in [
+        ("Waiting for Colab", "Continue after Colab finishes"),
+        ("Waiting on epoch 3", "Wait until epoch 3 completes"),
+        ("Pending checkpoint", "Proceed after checkpoint is ready"),
+        ("Notebook still running", "Waiting for notebook to finish"),
+        ("H100 busy", "Waiting on H100 until free"),
+    ] {
+        assert!(check_passive_waiting_placeholder_with_config(why, need, &opt, &[], false, "").is_none(), "core default must not block ML keyword case: ({why:?}, {need:?})");
+        assert!(check_passive_waiting_placeholder_with_config(why, need, &opt, &[], true, "").is_some(), "HIVE_PERSONAL_GATES=1 must block ML keyword case: ({why:?}, {need:?})");
+    }
+    assert!(check_passive_waiting_placeholder_with_config("Waiting on epoch 3", "Wait until epoch 3 completes", &opt, &[], false, "a100, epoch").is_some());
+    assert!(check_passive_waiting_placeholder_with_config("Waiting on Colab", "Wait until Colab is free", &opt, &[], false, "colab").is_some());
+    assert!(check_passive_waiting_placeholder_with_config("Waiting on compute pod", "Wait until compute pod is ready", &opt, &[], false, "compute pod").is_some());
+    assert!(check_passive_waiting_placeholder_with_config("Waiting on epoch 3", "Wait until epoch 3 completes", &opt, &[], false, "tpu").is_none());
+}

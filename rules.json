@@ -52,27 +52,6 @@
       }
     },
     {
-      "id": "hive.no-yellow-accents",
-      "spec_ref": "apps/ui/tokens.json",
-      "severity": "block",
-      "exempt_tag": true,
-      "summary": "Keep Hive's own app UI aligned with obsidian dark + crisp blue (#5B9BF8) and Inter tokens (scoped strictly to Hive's own UI, not user projects).",
-      "when": {
-        "events": [
-          "stop",
-          "pre_commit",
-          "ci"
-        ],
-        "diff_glob": "apps/ui/web/**/*.{html,css,js,ts,svelte}|apps/ui/src/**/*.{html,css,js,ts,svelte}|apps/mac/*.swift|apps/ios/ui/*.swift|apps/windows/*.cs"
-      },
-      "check": {
-        "kind": "diff_ban",
-        "added_regexes": [
-          "#(?:[def][0-9a-f][a-f][0-9a-f][0-5][0-9a-f]|[ef][0-9a-f]9[0-9a-f][0-3][0-9a-f]|ca8a04|d97706|eab308|eab354|facc15|fbbf24|fde047|f59e0b|ffd700|[def][a-f][0-5])(?![0-9a-f])"
-        ]
-      }
-    },
-    {
       "id": "hive.modal-outside-click-dismissal",
       "severity": "block",
       "exempt_tag": true,
@@ -206,7 +185,7 @@
       "spec_ref": "SPECS.md#L10",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Verify dark-mode luminance, Inter font, zero yellow accents, and zero overflow across mobile, tablet, and desktop viewports.",
+      "summary": "Verify Inter font, zero overflow, accessible hit targets, and no nested modals across mobile, tablet, and desktop viewports.",
       "when": {
         "events": [
           "stop",

@@ -10,14 +10,14 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  CHECK_GROUPS, DEFAULT_PROFILE, STYLE_PACKS, UI_EXT_RE, YELLOW_HUE_BAND,
+  CHECK_GROUPS, DEFAULT_PROFILE, STYLE_PACKS, UI_EXT_RE,
   hasActiveStyleKnobs, isAntiSlopDisabled, normGrp, resolveProfile,
 } from './deslop-profile.mjs';
 import { auditDeslopUrl, buildDeslopDomExpression, collectDomViolations } from './deslop-dom.mjs';
 import { auditStaticFiles, auditStaticSource } from './deslop-static.mjs';
 
 export {
-  CHECK_GROUPS, DEFAULT_PROFILE, STYLE_PACKS, YELLOW_HUE_BAND,
+  CHECK_GROUPS, DEFAULT_PROFILE, STYLE_PACKS,
   hasActiveStyleKnobs, isAntiSlopDisabled, resolveProfile,
   auditDeslopUrl, buildDeslopDomExpression, collectDomViolations,
   auditStaticFiles, auditStaticSource,
@@ -130,7 +130,7 @@ export function auditGitDiff(baseRef = '', opts = {}) {
 function parseCliOpts(argv) {
   const argVal = f => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; }, overrides = {};
   if (argVal('--max-bg-luminance') !== undefined) overrides.max_bg_luminance = Number(argVal('--max-bg-luminance'));
-  for (const [f, k] of [['--ban-yellow', 'ban_yellow'], ['--ban-middle-dot', 'ban_middle_dot'], ['--ban-native-select', 'ban_native_select'], ['--ban-uppercase-eyebrows', 'ban_uppercase_eyebrows'], ['--ban-gradients', 'ban_gradients'], ['--ban-glows', 'ban_glows'], ['--ban-emoji-sparkles', 'ban_emoji_sparkles'], ['--ban-curved-charts', 'ban_curved_charts']]) if (argv.includes(f)) overrides[k] = true;
+  for (const [f, k] of [['--ban-middle-dot', 'ban_middle_dot'], ['--ban-native-select', 'ban_native_select'], ['--ban-uppercase-eyebrows', 'ban_uppercase_eyebrows'], ['--ban-gradients', 'ban_gradients'], ['--ban-glows', 'ban_glows'], ['--ban-emoji-sparkles', 'ban_emoji_sparkles'], ['--ban-curved-charts', 'ban_curved_charts']]) if (argv.includes(f)) overrides[k] = true;
   return { jsonOut: argv.includes('--json'), check: normGrp(argVal('--check') || 'all'), profile: argVal('--profile'), stylePack: argVal('--style-pack'), disableAntiSlop: argv.includes('--disable-anti-slop'), profileOverrides: overrides };
 }
 

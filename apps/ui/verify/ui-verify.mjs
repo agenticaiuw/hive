@@ -121,7 +121,7 @@ const server = http.createServer((req, res) => {
     '/api/tasks/106/outcome': { ...FIXTURE_TASKS[6], recalled: [], steps: [] },
     '/api/tasks/101/outcome': { ...FIXTURE_TASKS[1], recalled: [], steps: [] },
     '/api/tasks/102/outcome': { ...FIXTURE_TASKS[2],
-      recalled: [{ kind: 'rule', id: 1, title: 'Use Inter and obsidian palette', changed_to: 'Applied obsidian blue tokens', source: 'influence' }],
+      recalled: [{ kind: 'rule', id: 1, title: 'Use Inter and dark theme palette', changed_to: 'Applied dark surface blue tokens', source: 'influence' }],
       steps: [
         { id: 1, at: now - 15000, who: 'files', text: JSON.stringify({ path: 'contracts/rules/mod.rs', kind: 'edit', added: 10, removed: 4 }) },
         { id: 2, at: now - 12000, who: 'command', text: 'cargo test\nPASS 12 tests' },
@@ -148,7 +148,7 @@ const server = http.createServer((req, res) => {
       }],
     },
     '/api/prompts/p-106/trace': {
-      thinking: [{ id: 'th-1', text: 'Checking dark obsidian contrast across desktop, tablet, and mobile.' }],
+      thinking: [{ id: 'th-1', text: 'Checking dark theme contrast across desktop, tablet, and mobile.' }],
       steps: [
         { id: 'st-1', tool: 'edit', path: 'apps/ui/src/styles/app.css', added: 8, removed: 2, duration_ms: 12, status: 'done' },
         { id: 'st-2', tool: 'bash', command: 'cargo test', output: 'test result: ok. 12 passed', duration_ms: 42, status: 'done' },
@@ -202,14 +202,6 @@ try {
   const parseRgb = c => { const m = String(c || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
   const isChromatic = c => !!c && c[3] >= 0.05 && (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2])) >= 25;
   const relLum = ([r, g, b]) => { const f = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.7152 * 0 + 0.0722 * f(b); };
-  const isYellow = ([r, g, b, a]) => {
-    if (a < 0.05) return false;
-    const rn = r / 255, gn = g / 255, bn = b / 255, mx = Math.max(rn, gn, bn), mn = Math.min(rn, gn, bn), d = mx - mn;
-    if (d < 0.05) return false;
-    const l = (mx + mn) / 2, s = d / (1 - Math.abs(2 * l - 1));
-    let h = mx === rn ? ((gn - bn) / d) % 6 : mx === gn ? (bn - rn) / d + 2 : (rn - gn) / d + 4;
-    h = (h * 60 + 360) % 360; return h >= 34 && h <= 60 && s >= 0.45 && l >= 0.35 && l <= 0.78;
-  };
   const vis = el => {
     if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
     const s = getComputedStyle(el); if (s.display === 'none' || s.visibility === 'hidden' || +s.opacity === 0) return false;
@@ -220,7 +212,6 @@ try {
   const font = bs.fontFamily, interLoaded = document.fonts ? document.fonts.check('14px Inter') : true;
   const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
   const els = [...document.querySelectorAll('*')].filter(vis);
-  const yellowCount = els.filter(el => { const s = getComputedStyle(el); return [s.color, s.backgroundColor, s.borderTopColor, s.borderLeftColor].some(c => { const p = parseRgb(c); return p && isYellow(p); }); }).length;
   const rawSelects = els.filter(el => el.tagName === 'SELECT').length;
   const middleDots = [], emojiIcons = [];
   const EMOJI_RE = /[\\u{1F300}-\\u{1FAFF}\\u2728\\u2B50\\u26A1\\u2705\\u274C\\u274E\\u26A0\\u2764\\uFE0F]/u;
@@ -301,7 +292,7 @@ try {
   const visibleSidebars = [...document.querySelectorAll('aside.sidebar')].filter(vis).length;
   const openAgentBtns = [...document.querySelectorAll('[data-prompt-timeline] button,[data-prompt-timeline] a')].filter(vis).filter(el => /^open agent\\b/i.test((el.innerText || '').trim())).length;
   const mobileClutter = ${mobile} ? [...document.querySelectorAll('.cmdk-trigger,.kbd-hint,kbd')].filter(vis).length : 0;
-  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, stepLeftBorders, leadReplyBlocks, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, unexpandableEllipsis, severeOverlaps, visibleSidebars, openAgentBtns, mobileClutter, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, detailsMarkers, showDetailsBtns, routineBadges, monoControls, nestedModals };
+  return { bgLum, font, interLoaded, overflow, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, stepLeftBorders, leadReplyBlocks, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, unexpandableEllipsis, severeOverlaps, visibleSidebars, openAgentBtns, mobileClutter, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, detailsMarkers, showDetailsBtns, routineBadges, monoControls, nestedModals };
 })()`;
 
   const waitReady = async (selector, timeoutMs = 5000) => {
@@ -341,7 +332,6 @@ try {
         [r.bgLum > 0.035, `bg lum ${r.bgLum} > 0.035`],
         [!r.font.includes('Inter') || !r.interLoaded, `Inter not loaded (${r.font})`],
         [r.overflow > 1, `overflow ${r.overflow}px`],
-        [r.yellowCount > 0, `${r.yellowCount} yellow accent(s)`],
         [r.rawSelects > 0, `${r.rawSelects} raw <select>`],
         [r.middleDots.length, `separator leak (·/¶/§): ${r.middleDots.join(', ')}`],
         [r.emojiIcons.length, `emoji/sparkle UI icon: ${r.emojiIcons.join(', ')}`],

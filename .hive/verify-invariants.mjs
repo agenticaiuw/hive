@@ -174,6 +174,7 @@ const PERSONAL_RULE_IDS = new Set([
   'hive.no-git-worktrees',
   'hive.no-paid-api-keys',
   'hive.no-middle-dot-ui',
+  'hive.no-yellow-accents',
   'hive.no-sparkle-slop-icons',
   'hive.mockup-pixel-hygiene',
   'hive.no-native-dropdowns-or-sheets',

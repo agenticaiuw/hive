@@ -158,11 +158,22 @@ impl Hive {
         true
     }
 
-    pub(crate) fn has_before_after_screenshot_rule(&self, row: &Value) -> bool {
+    pub(crate) fn personal_gates_enabled() -> bool {
+        std::env::var("HIVE_PERSONAL_GATES").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    pub(crate) fn has_before_after_screenshot_rule_with_policy(&self, row: &Value, personal: bool) -> bool {
         let ctx: Value = self.db.get("select context from requests where id=?", args!(row["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({}));
         ops::rules_for(self, &self.task_kinds(row), &s(&ctx["site"]), &s(&ctx["app"]), &s(&ctx["folder"]), &s(&row["project"])).iter().any(|r| {
-            let (vk, low) = (s(&r["verifier_kind"]).to_ascii_lowercase(), s(&r["text"]).to_ascii_lowercase());
-            vk == "require_before_after_screenshots" || (low.contains("before") && low.contains("after") && (low.contains("screenshot") || low.contains("visual")))
+            let vk = s(&r["verifier_kind"]).to_ascii_lowercase();
+            if vk == "require_before_after_screenshots" { return true; }
+            if !personal { return false; }
+            let low = s(&r["text"]).to_ascii_lowercase();
+            low.contains("before") && low.contains("after") && (low.contains("screenshot") || low.contains("visual"))
         })
+    }
+
+    pub(crate) fn has_before_after_screenshot_rule(&self, row: &Value) -> bool {
+        self.has_before_after_screenshot_rule_with_policy(row, Self::personal_gates_enabled())
     }
 }

@@ -323,8 +323,10 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
 
     // Option A Updates: open by default while working with compact age (no v1/v2); collapsible yet viewable when done
     expect(host.querySelector('[data-earlier-updates-toggle="1"]')?.textContent).toContain('Updates');
-    expect(host.querySelector('[data-earlier-rev="1"]')?.textContent).toContain('Draft v1');
-    expect(host.querySelector('[data-earlier-rev="1"] .td-upd-age')?.textContent?.trim()).toBe('1m');
+    const updRow1 = host.querySelector('[data-earlier-rev="1"]')!;
+    expect(updRow1.textContent).toContain('Draft v1');
+    expect(updRow1.querySelector('.td-upd-age')?.textContent?.trim()).toBe('1m');
+    expect(Array.from(updRow1.children).map((el) => el.classList.contains('td-upd-age'))).toEqual([false, true]);
     // Duplicate revision matching current outcome is never shown in Updates, and done tasks keep Updates collapsible yet viewable
     unmount(view);
     const dedupView = mount(TaskDetailView, {

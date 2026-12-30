@@ -273,7 +273,7 @@
     <section class="drawer" data-earlier-updates="1">
       <button type="button" class="drawer-toggle" data-earlier-updates-toggle="1" aria-expanded={isUpdatesOpen} onclick={() => { showEarlier = !isUpdatesOpen; }}><span>Updates</span><span class="faint tabular">{earlierRevs.length}</span><ChevronIcon rotated={isUpdatesOpen} /></button>
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      {#if isUpdatesOpen}<div class="td-updates-list">{#each earlierRevs as rev (rev.id || rev.rev)}<div class="td-upd-row" data-earlier-rev={rev.rev}><button type="button" class="td-upd-age faint tabular" onclick={() => { pinnedRev = rev.rev; }}>{fmtRevAge(rev.at) || 'now'}</button>{#if rev.outcome}<div class="rich-md muted" onclick={handleRichClick}>{@html renderRichMarkdown(rev.outcome, { stripDiffs: true })}</div>{/if}</div>{/each}</div>{/if}
+      {#if isUpdatesOpen}<div class="td-updates-list">{#each earlierRevs as rev (rev.id || rev.rev)}<div class="td-upd-row" data-earlier-rev={rev.rev}><div class="td-upd-body">{#if rev.outcome}<div class="rich-md muted" onclick={handleRichClick}>{@html renderRichMarkdown(rev.outcome, { stripDiffs: true })}</div>{/if}</div><button type="button" class="td-upd-age faint tabular" onclick={() => { pinnedRev = rev.rev; }}>{fmtRevAge(rev.at) || 'now'}</button></div>{/each}</div>{/if}
     </section>
   {/if}
   {#if origQuote && !isDupQuote && !inlineQuoteFallback}
@@ -296,7 +296,7 @@
   .td-inline-quote { color: var(--muted); font-size: var(--t-body); line-height: 1.55; white-space: pre-wrap; overflow-wrap: break-word; }
   .td-banner { padding: 8px 12px; border-radius: var(--r-control); background: var(--accent-bg); color: var(--link); font-size: var(--t-meta); }
   .outcome-frame { width: 100%; min-height: 360px; border: 0; border-radius: 8px; background: var(--bg); display: block; } .coll-body[hidden] { display: none; }
-  .td-updates-list { display: flex; flex-direction: column; gap: 12px; padding: 6px 0 2px; } .td-upd-row { display: flex; flex-direction: column; gap: 4px; } .td-upd-age { align-self: flex-start; font-size: var(--t-meta); padding: 0; cursor: pointer; } .td-upd-age:hover { color: var(--text); } .accent-on { background: var(--accent-bg); color: var(--link); border-color: var(--accent); }
+  .td-updates-list { display: flex; flex-direction: column; gap: 12px; padding: 6px 0 2px; } .td-upd-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 0 4px; } .td-upd-body { flex: 1; min-width: 0; } .td-upd-age { flex: none; white-space: nowrap; text-align: right; font-size: var(--t-meta); line-height: 1.5; padding: 0; cursor: pointer; } .td-upd-age:hover { color: var(--text); } .accent-on { background: var(--accent-bg); color: var(--link); border-color: var(--accent); }
   .td-changes-toggle { width: 100%; justify-content: space-between; } .td-changes-l { display: inline-flex; align-items: center; gap: 6px; }
   .td-orig { padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); white-space: pre-wrap; font-size: var(--t-meta); }
   .rich-md :global(.hive-link), .td-progress :global(.hive-link), .td-inline-quote :global(.hive-link), .td-orig :global(.hive-link) { color: var(--link); text-decoration: none; }

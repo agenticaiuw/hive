@@ -2,16 +2,15 @@
 // Deterministic zero-dependency Anti-AI-Slop UI verifier (DOM/CSS + static HTML/CSS/JS/Svelte/TSX/Vue/Swift).
 // Built-In Universal Anti-AI-Slop Checks (ON BY DEFAULT; safe for both light & dark UIs):
 //   nested-borders, density, layout-geometry, interaction
-// Configurable Style Pack / Profile Knobs (OFF BY DEFAULT; via --profile <json>, --style-pack <name>, or flags):
+// Configurable Style Profile Knobs (OFF BY DEFAULT; supplied via --profile <json> or flags):
 //   style-pack (max_bg_luminance, banned_hue_bands, ban_middle_dot, ban_native_select, ban_uppercase_eyebrows, ban_gradients, ban_glows, ban_emoji_sparkles, ban_curved_charts)
 // Opt-out: --disable-anti-slop or HIVE_ANTI_SLOP=0.
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const CHECK_GROUPS = ['nested-borders', 'density', 'layout-geometry', 'interaction', 'style-pack'];
-export const YELLOW_HUE_BAND = Object.freeze({ name: 'yellow', min_hue: 34, max_hue: 68, min_sat: 0.35, min_lum: 0.25, max_lum: 0.85 });
 export const DEFAULT_PROFILE = Object.freeze({
-  anti_slop: true, max_bg_luminance: null, banned_hue_bands: [], ban_yellow: false,
+  anti_slop: true, max_bg_luminance: null, banned_hue_bands: [],
   ban_middle_dot: false, ban_native_select: false, ban_uppercase_eyebrows: false,
   ban_gradients: false, ban_glows: false, ban_emoji_sparkles: false, ban_curved_charts: false,
   ban_button_arrows: false, ban_zero_padded_markers: false, max_primary_buttons: null,
@@ -19,12 +18,6 @@ export const DEFAULT_PROFILE = Object.freeze({
 });
 export const STYLE_PACKS = Object.freeze({
   none: Object.freeze({ ...DEFAULT_PROFILE }),
-  'obsidian-minimal': Object.freeze({
-    ...DEFAULT_PROFILE, max_bg_luminance: 0.05, ban_yellow: true, banned_hue_bands: [YELLOW_HUE_BAND],
-    ban_middle_dot: true, ban_native_select: true, ban_uppercase_eyebrows: true, ban_gradients: true,
-    ban_glows: true, ban_emoji_sparkles: true, ban_curved_charts: true, ban_button_arrows: true,
-    ban_zero_padded_markers: true, max_primary_buttons: 1, max_font_sizes: 5, ban_mono_nav: true, ban_unstyled_scrollbars: true,
-  }),
 });
 
 export const UI_EXT_RE = /\.(?:html|htm|css|js|mjs|jsx|ts|tsx|svelte|vue|swift)$/i;
@@ -57,9 +50,7 @@ export function resolveProfile(opts = {}, env = process.env) {
   const pack = opts.stylePack || raw?.style_pack || raw?.base || 'none';
   if (!STYLE_PACKS[pack]) throw new Error(`Unknown style pack "${pack}". Expected: ${Object.keys(STYLE_PACKS).join(', ')}`);
   const merged = { ...STYLE_PACKS[pack], ...(raw && typeof raw === 'object' ? raw : {}), ...(opts.profileOverrides || {}) };
-  const bands = Array.isArray(merged.banned_hue_bands) ? [...merged.banned_hue_bands] : [];
-  if (merged.ban_yellow && !bands.some(b => b?.name === 'yellow')) bands.push(YELLOW_HUE_BAND);
-  merged.banned_hue_bands = bands;
+  merged.banned_hue_bands = Array.isArray(merged.banned_hue_bands) ? [...merged.banned_hue_bands] : [];
   merged.anti_slop = !isAntiSlopDisabled({ disableAntiSlop: opts.disableAntiSlop, profile: merged }, env);
   return merged;
 }

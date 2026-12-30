@@ -10,10 +10,13 @@ fn population_audit_and_before_after_gates_enforce_policy() {
     assert!(Hive::check_population_coverage_gate("Convert all prose rules to deterministic verifiers", "make rules deterministic", "Converted 259/259 rules (0 remaining).", "", "").is_ok());
     assert!(Hive::check_population_coverage_gate("Backfill slugs across all projects", "backfill", "Fixed in commit abc1234 — 42 projects migrated, 0 remaining.", "", "").is_ok());
     assert!(Hive::check_population_coverage_gate("Fix button alignment", "align login button", "Adjusted padding.", "", "").is_ok());
-    assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Recommendations\n- Add index cap", false).unwrap_err().contains("Waiting on you"));
-    assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Proposed fixes\n- Tracked in [Cap scan](hive://task/1234)", false).is_ok());
-    assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Fixed in `timeline.rs`.\n\n## Next steps\n- Watch p95", false).is_ok());
-    assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "All indexed; no action required.\n\n## Recommendations\n- Keep current indexes.", false).is_ok());
+    // Core default leaves English SEC_HDRS prose-header matching off while keeping Option A/B and tiered cleanup gates active.
+    assert!(Hive::check_audit_recommendation_waiting_gate("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Recommendations\n- Add index cap", false).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate("Choose rollout", "compare rollout options", "Option A: canary 10%. Option B: full rollout.", false).unwrap_err().contains("Owner-decision UI gate"));
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Recommendations\n- Add index cap", false, true).unwrap_err().contains("Waiting on you"));
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Audit timeline latency", "investigate slow timeline", "Found scan.\n\n## Proposed fixes\n- Tracked in [Cap scan](hive://task/1234)", false, true).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Audit timeline latency", "investigate slow timeline", "Fixed in `timeline.rs`.\n\n## Next steps\n- Watch p95", false, true).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Audit timeline latency", "investigate slow timeline", "All indexed; no action required.\n\n## Recommendations\n- Keep current indexes.", false, true).is_ok());
     let tiered_audit = "Audit complete (read-only, zero edits): Found ~4,056 LOC of zero-risk dead code (Tier 1) — 20 unreachable frontend files (2,423 LOC) and 12 dead backend handlers (~1,134 LOC).\n• Tier 2 (verify clients first): 57 uncalled legacy backend route aliases, 13 unmounted endpoints (~357 LOC).";
     assert!(Hive::check_audit_recommendation_waiting_gate("Deep audit of legacy backend code and dead unrendered frontend files to prune", "audit dead code to prune", tiered_audit, false).unwrap_err().contains("Waiting on you"));
     assert!(Hive::check_audit_recommendation_waiting_gate("Deep audit of legacy backend code and dead unrendered frontend files to prune", "audit dead code to prune", &format!("{tiered_audit}\nTracked in [Consolidate](hive://task/99)."), false).is_err());
@@ -32,8 +35,14 @@ fn population_audit_and_before_after_gates_enforce_policy() {
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','w','working',?,?)", args!(ts, ts));
     let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Root','q','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
     let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Adjust button padding in modal','adjust button padding','[]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
-    ops::add_rule(&hive, "Always show Before and After screenshots for UI changes", "always show before and after screenshots", "project:demo").unwrap();
+    let rule_id = ops::add_rule(&hive, "Always show Before and After screenshots for UI changes", "always show before and after screenshots", "project:demo").unwrap();
+    let ck_row = hive.db.get("select * from tasks where id=?", args!(ck)).unwrap();
+    assert!(!hive.has_before_after_screenshot_rule(&ck_row), "core default must not scan prose-only rule text");
+    assert!(hive.has_before_after_screenshot_rule_with_policy(&ck_row, true), "opt-in personal mode must scan prose-only rule text");
     let ui_diff = "--- a/web/modal.css\n+++ b/web/modal.css\n@@ -1 +1 @@\n-.btn{padding:2px}\n+.btn{padding:8px}\n";
+    // Explicit verifier_kind='require_before_after_screenshots' always enforces the gate even with HIVE_PERSONAL_GATES unset.
+    hive.db.run("update rules set verifier_kind='require_before_after_screenshots' where id=?", args!(rule_id));
+    assert!(hive.has_before_after_screenshot_rule(&ck_row));
     assert!(hive.tool_inner("end_tasks", &json!({"task": ck, "done": true, "outcome": "Before -> After: increased modal button padding from 2px to 8px.", "outcome_diff": ui_diff}), aid, root).unwrap_err().contains("Before & After"));
     assert!(hive.tool_inner("end_tasks", &json!({"task": ck, "done": true, "outcome": format!("Updated modal padding.\n\n![After]({u_after})"), "outcome_diff": ui_diff}), aid, root).unwrap_err().contains("Before"));
     assert!(hive.tool_inner("end_tasks", &json!({"task": ck, "done": true, "outcome": format!("Updated modal padding.\n\n![Before]({u_before})\n![After]({u_after})"), "outcome_diff": ui_diff}), aid, root).is_ok());
@@ -152,13 +161,16 @@ fn unrelated_sibling_does_not_waive_audit_or_proposal_followup_gates() {
     assert!(hive.has_registered_followup(aid, audit_tid, "Summary without inline link."));
     assert!(hive.has_registered_followup(aid, unrelated, &format!("Tracked in [Lineage](hive://task/{linked}).")));
     let gaps_out = "Found 197 exact matches across 6,877 rows.\n\n### Concrete gaps:\n- No README.md or DATA_LINEAGE.md at repo root.\n- 209 faculty rooms missing from floor plans.";
-    assert!(Hive::check_audit_recommendation_waiting_gate("Audit office coverage", "audit office coverage", gaps_out, false).is_err());
-    assert!(Hive::check_audit_recommendation_waiting_gate("Audit office coverage", "audit office coverage", gaps_out, true).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate("Audit office coverage", "audit office coverage", gaps_out, false).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Audit office coverage", "audit office coverage", gaps_out, false, true).is_err());
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Audit office coverage", "audit office coverage", gaps_out, true, true).is_ok());
     assert!(hive_rules::verifiers::check_outcome_hygiene_for_task("Propose dramatic simplification of tabs", "simplify navigation tabs", "We can cut chrome almost in half across five areas.").is_some());
-    assert!(Hive::check_audit_recommendation_waiting_gate("Propose dramatic simplification of tabs", "simplify navigation tabs", "### Concrete Simplification Options\n1. Merge surfaces\n2. Reduce tabs", false).is_err());
+    assert!(Hive::check_audit_recommendation_waiting_gate("Propose dramatic simplification of tabs", "simplify navigation tabs", "### Concrete Simplification Options\n1. Merge surfaces\n2. Reduce tabs", false).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Propose dramatic simplification of tabs", "simplify navigation tabs", "### Concrete Simplification Options\n1. Merge surfaces\n2. Reduce tabs", false, true).is_err());
     let diag_fix = "Fixed in commit abc1234. Two remaining follow-ups are still missing: client_sent_at telemetry does not exist yet.";
-    assert!(Hive::check_audit_recommendation_waiting_gate("Diagnose why audits close silently and fix", "diagnose and fix", diag_fix, false).unwrap_err().contains("Diagnose/fix follow-up gate"));
-    assert!(Hive::check_audit_recommendation_waiting_gate("Diagnose why audits close silently and fix", "diagnose and fix", diag_fix, true).is_ok());
-    assert!(Hive::check_audit_recommendation_waiting_gate("Diagnose why audits close silently and fix", "diagnose and fix", &format!("{diag_fix} Tracked in [Telemetry](hive://task/{linked})."), false).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate("Diagnose why audits close silently and fix", "diagnose and fix", diag_fix, false).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Diagnose why audits close silently and fix", "diagnose and fix", diag_fix, false, true).unwrap_err().contains("Diagnose/fix follow-up gate"));
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Diagnose why audits close silently and fix", "diagnose and fix", diag_fix, true, true).is_ok());
+    assert!(Hive::check_audit_recommendation_waiting_gate_with_policy("Diagnose why audits close silently and fix", "diagnose and fix", &format!("{diag_fix} Tracked in [Telemetry](hive://task/{linked})."), false, true).is_ok());
     std::fs::remove_dir_all(&dir).ok();
 }
