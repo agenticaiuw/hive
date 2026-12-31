@@ -592,4 +592,58 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
     await Promise.resolve();
     unmount(app);
   });
+
+  it('opens full task list for standalone session with unread done items and returns Back to session instead of Home', async () => {
+    const calls: Array<{ url: string; body: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push({ url: String(input), body: String(init?.body ?? '') });
+      return okJson({ ok: true, id: 5818, title: 'Point user to billing UI', status: 'done', outcome: 'Found it.', prompts: [] });
+    });
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [
+        { id: 5818, agent_id: 77, session_title: 'How to find', title: 'Point user to billing UI', status: 'done', completed_at: 5000, updated: 5000, reviewed_at: 0 },
+        { id: 5817, agent_id: 77, session_title: 'How to find', title: 'Check GCP credits', status: 'done', completed_at: 4000, updated: 4000, reviewed_at: 0 },
+        { id: 5816, agent_id: 77, session_title: 'How to find', title: 'Locate AI Studio dashboard', status: 'done', completed_at: 3000, updated: 3000, reviewed_at: 0 },
+        { id: 5815, agent_id: 77, session_title: 'How to find', title: 'Verify tier limits', status: 'done', completed_at: 2000, updated: 2000, reviewed_at: 0 },
+        { id: 5814, agent_id: 77, session_title: 'How to find', title: 'Initial question', status: 'done', completed_at: 1000, updated: 1000, reviewed_at: 1500 },
+        { id: 9001, project: 'alpha', title: 'Project done unread', status: 'done', completed_at: 6000, updated: 6000, reviewed_at: 0 },
+      ],
+      subagents: [], approvals: [],
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+
+    host.querySelector<HTMLButtonElement>('[data-sidebar-seg="sessions"]')!.click(); flushSync();
+    expect(host.querySelector('[data-session-key="a:77"] [data-row-unread]')?.textContent).toBe('4');
+    host.querySelector<HTMLButtonElement>('[data-session-key="a:77"]')!.click(); flushSync();
+
+    expect(store.route).toBe('project');
+    expect(store.selectedTaskId).toBeNull();
+    expect(store.projectTab).toBe('done');
+    expect(host.querySelector('[data-project-tab="prompts"]')).toBeNull();
+    expect(host.querySelectorAll('[data-task-row]').length).toBe(5);
+    expect(host.querySelectorAll('[data-task-unread="1"]').length).toBe(4);
+
+    // Clicking into one task shows "< How to find" and returns back to the session list (NOT Home)
+    host.querySelector<HTMLButtonElement>('[data-task-row="5818"]')!.click(); flushSync();
+    expect(store.selectedTaskId).toBe(5818);
+    const backBtn = host.querySelector<HTMLButtonElement>('[data-topbar-back="1"]')!;
+    expect(backBtn.textContent?.trim()).toBe('How to find');
+    backBtn.click(); flushSync();
+    expect(store.route).toBe('project');
+    expect(store.selectedTaskId).toBeNull();
+    expect(store.selectedSessionKey).toBe('a:77');
+    expect(host.querySelectorAll('[data-task-row]').length).toBe(5);
+
+    // Mark all read scopes strictly to this standalone session (agent_id=77), leaving project alpha unread intact
+    host.querySelector<HTMLButtonElement>('[data-topbar-mark-all-read="1"]')!.click(); flushSync();
+    expect(store.state.tasks.find((t) => t.id === 9001)?.reviewed_at).toBe(0);
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url === '/api/tasks/mark-all-read' && c.body === JSON.stringify({ agent_id: 77 }))).toBe(true);
+    });
+    unmount(app);
+  });
 });

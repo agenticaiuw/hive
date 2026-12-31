@@ -10,8 +10,8 @@
   type OlderRes = HiveTask[] | { tasks?: HiveTask[]; has_more?: boolean } | void;
   type RowItem = { t: ThreadTask; done: boolean; unread: boolean; elapsed: string; parked: boolean };
 
-  let { projectSlug, tab, tasks, prompts, now, unreadDoneCount = 0, draftTaskIds, hasMorePrompts, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, onopenhivelink, oncontextmenu, onmarkallread, onresume, onlightbox, onopensubagent, onquote }: {
-    projectSlug: string; tab: ProjectTab; tasks: HiveTask[]; prompts: TimelinePrompt[]; now: number; unreadDoneCount?: number; draftTaskIds?: ReadonlySet<number>; hasMorePrompts?: boolean;
+  let { projectSlug, tab, tasks, prompts, now, unreadDoneCount = 0, draftTaskIds, hasMorePrompts, canLoadOlder = true, onloadearlierprompts, onloadolderdone, onopentask, onopenfile, onopenhivelink, oncontextmenu, onmarkallread, onresume, onlightbox, onopensubagent, onquote }: {
+    projectSlug: string; tab: ProjectTab; tasks: HiveTask[]; prompts: TimelinePrompt[]; now: number; unreadDoneCount?: number; draftTaskIds?: ReadonlySet<number>; hasMorePrompts?: boolean; canLoadOlder?: boolean;
     onloadearlierprompts?: (beforeAt: number) => Promise<TimelinePrompt[] | { prompts?: TimelinePrompt[]; has_more?: boolean } | void> | void;
     onloadolderdone?: (opts: { beforeId: number; beforeUpdated: number }) => Promise<OlderRes> | OlderRes;
     onopentask: (id: number) => void; onopenfile: (opts: { path: string; commit?: string; diff?: string; line?: number }) => void; onopenhivelink?: (href: string) => void; oncontextmenu: (m: TaskContextMenuState) => void;
@@ -93,7 +93,7 @@
         </div>
       {/each}
     </div>
-    {#if tab === 'done' && doneTasks.length >= 15 && moreDone}<div class="pv-more-wrap"><button type="button" class="btn ghost" data-load-older-done="1" disabled={loadingOlder} onclick={() => void handleLoadOlderDone()}>{loadingOlder ? 'Loading older completed tasks…' : 'Load older completed tasks'}</button></div>{/if}
+    {#if canLoadOlder && tab === 'done' && doneTasks.length >= 15 && moreDone}<div class="pv-more-wrap"><button type="button" class="btn ghost" data-load-older-done="1" disabled={loadingOlder} onclick={() => void handleLoadOlderDone()}>{loadingOlder ? 'Loading older completed tasks…' : 'Load older completed tasks'}</button></div>{/if}
   {/if}
 </div>
 <style>
