@@ -31,12 +31,21 @@ pub fn dispatch(args: &[String]) {
         }
         Some("mcp") => mcp::serve(),
         Some("handoff-worker") => { if let Some(spec) = args.get(1) { mcp::run_handoff_worker(spec); } }
-        Some("detect") => println!("{}", connect::detect_json()),
+        Some("detect") => if args.get(1).map(String::as_str) == Some("--status") { println!("{}", connect::status_json()); } else { println!("{}", connect::detect_json()); },
         Some("doctor") => println!("{}", daemon::status::doctor_json()),
         Some("wait-inbox") => wait_inbox::run_wait_inbox(args, fail),
         Some("local-start") => match local::start_headless() { Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})), Err(e) => fail(e) },
         Some("reconnect-vm") => match local::reconnect_vm() { Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})), Err(e) => fail(e) },
-        Some("connect") => match connect::run(args.get(1).map(|s| s.as_str()).unwrap_or("all")) {
+        Some("connect") => if args.get(1).map(String::as_str) == Some("--auto-connect") {
+            let en = match args.get(2).map(String::as_str) { Some("on" | "true" | "1") => true, Some("off" | "false" | "0") => false, _ => fail("usage: hive connect --auto-connect <on|off>".into()) };
+            match connect::set_auto_connect(en) { Ok(m) => println!("{m}"), Err(e) => fail(e) }
+        } else {
+            match connect::run(args.get(1).map(|s| s.as_str()).unwrap_or("all")) {
+                Ok(m) => println!("{m}"),
+                Err(e) => fail(e),
+            }
+        },
+        Some("disconnect") => match connect::disconnect(args.get(1).map(|s| s.as_str()).unwrap_or("all")) {
             Ok(m) => println!("{m}"),
             Err(e) => fail(e),
         },
@@ -103,7 +112,7 @@ pub fn dispatch(args: &[String]) {
         }
         Some("--version") => println!("{}", hive_protocol::VERSION),
         None | Some("daemon") => daemon::run_daemon(args),
-        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive checkpoint <snap|list|diff|restore> | hive detect | hive connect [claude|codex|antigravity|cursor|all]".into()),
+        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive checkpoint <snap|list|diff|restore> | hive detect [--status] | hive connect [claude|codex|gemini|antigravity|cursor|t3|all|--auto-connect <on|off>] | hive disconnect [claude|codex|gemini|antigravity|cursor|t3|all]".into()),
     }
 }
 
