@@ -30,7 +30,8 @@ final class HiveWebBridge: NSObject, WKScriptMessageHandler {
             "voice.toggle", "voice.cancel", "voice.installLocal", "voice.openMicSettings", "voice.openInputSettings", "voice.setWakeWord",
             "tts.speak", "tts.stop", "tts.installLocal", "tts.status",
             "fs.pickFolder", "fs.revealInFileManager", "fs.openInEditor", "fs.openExternal", "fs.localGitDiff", "fs.localFileRead", "fs.downloadAutopilotProfile", "fs.exportSetup", "fs.importSetup",
-            "app.setDockBadge", "app.notify", "app.deliverExternalPrompt", "app.captureScreenshot", "clipboard.writeText",
+            "app.setDockBadge", "app.notify", "app.deliverExternalPrompt", "app.captureScreenshot",
+            "harnesses.status", "harnesses.connect", "harnesses.disconnect", "harnesses.setAutoConnect", "clipboard.writeText",
         ]
     }
     nonisolated static func encodeJSLiteral(_ value: Any?) -> String {
@@ -153,6 +154,10 @@ final class HiveWebBridge: NSObject, WKScriptMessageHandler {
         case "app.notify": postNotification(params); done()
         case "app.deliverExternalPrompt": handleDeliverExternalPrompt(id: id, params: params)
         case "app.captureScreenshot": handleCaptureScreenshot(id: id)
+        case "harnesses.status": handleHarnesses(id: id, actionArgs: nil)
+        case "harnesses.connect": handleHarnesses(id: id, actionArgs: ["connect", (params["target"] as? String) ?? "all"])
+        case "harnesses.disconnect": handleHarnesses(id: id, actionArgs: ["disconnect", (params["target"] as? String) ?? "all"])
+        case "harnesses.setAutoConnect": handleHarnesses(id: id, actionArgs: ["connect", "--auto-connect", ((params["enabled"] as? Bool) ?? true) ? "on" : "off"])
         case "clipboard.writeText": NSPasteboard.general.clearContents(); NSPasteboard.general.setString((params["text"] as? String) ?? "", forType: .string); done()
         default: resolve(id: id, ok: false, value: "Unknown native method: \(method)")
         }
@@ -223,6 +228,14 @@ final class HiveWebBridge: NSObject, WKScriptMessageHandler {
                 let sent = AntigravityBridge.deliverPrompt(agentName: agent, text: AntigravityBridge.appendLocalAttachmentHints(text: rawText, localFiles: files), fallbackTitles: fallbacks, agentRole: role)
                 if !sent && !agent.isEmpty { AntigravityBridge.markInboxDirty(agentName: agent) }; return sent
             }.value; self?.resolve(id: id, ok: true, value: ["ok": ok, "detail": ok ? "Delivered to external desktop app" : "Queued for external inbox"])
+        }
+    }
+    private func handleHarnesses(id: Int, actionArgs: [String]?) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if let args = actionArgs { let _ = IdeStore.runSync(IdeStore.hiveBin, args, cwd: NSHomeDirectory(), pathEnv: "") }
+            let (ok, out) = IdeStore.runSync(IdeStore.hiveBin, ["detect", "--status"], cwd: NSHomeDirectory(), pathEnv: "")
+            let parsed = (ok ? out.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil) ?? ["supported": true, "autoConnect": true, "harnesses": []]
+            DispatchQueue.main.async { self?.resolve(id: id, ok: true, value: parsed) }
         }
     }
     private func handleCaptureScreenshot(id: Int) {

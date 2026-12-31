@@ -275,4 +275,25 @@ describe('AddonsView interactive hub parity', () => {
     await vi.waitFor(() => { expect(host.querySelector('[data-addon-row="clip-kit"]')).toBeNull(); });
     unmount(app);
   });
+
+  it('toggles external harnesses and auto-connect opt-out in AI Settings', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/api/accounts') return jsonRes({ accounts: [] });
+      if (url.startsWith('/api/quota')) return jsonRes({ providers: {} });
+      return jsonRes({ ok: true });
+    });
+    let st = { supported: true, autoConnect: true, harnesses: [{ id: 'claude', name: 'Claude Code', installed: true, mcp: true, hooks: true }] };
+    const statusSpy = vi.spyOn(hiveNative.harnesses, 'status').mockImplementation(async () => st);
+    const discSpy = vi.spyOn(hiveNative.harnesses, 'disconnect').mockImplementation(async () => (st = { supported: true, autoConnect: false, harnesses: [{ id: 'claude', name: 'Claude Code', installed: true, mcp: false, hooks: false }] }));
+    const autoSpy = vi.spyOn(hiveNative.harnesses, 'setAutoConnect').mockImplementation(async (enabled) => (st = { ...st, autoConnect: enabled }));
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(SettingsView, { target: host, props: { tab: 'ai', devMode: false, ontab: () => {}, ondevmode: () => {} } });
+    await vi.waitFor(() => { expect(statusSpy).toHaveBeenCalled(); expect(host.querySelector('[data-harnesses-toggle="1"]')?.textContent).toBe('Disconnect all'); });
+    host.querySelector<HTMLButtonElement>('[data-harnesses-toggle="1"]')!.click();
+    await vi.waitFor(() => { expect(discSpy).toHaveBeenCalledWith('all'); expect(host.querySelector('[data-harnesses-toggle="1"]')?.textContent).toBe('Connect all'); });
+    host.querySelector<HTMLButtonElement>('[data-harnesses-autoconnect="1"]')!.click();
+    await vi.waitFor(() => { expect(autoSpy).toHaveBeenCalledWith(true); });
+    unmount(app);
+  });
 });

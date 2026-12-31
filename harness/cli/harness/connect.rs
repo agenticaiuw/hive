@@ -40,52 +40,30 @@ pub fn detect_json() -> String { home().map(|h| serde_json::to_string(&detect_in
 pub fn status_json() -> String { home().map(|h| serde_json::to_string(&status_in(&h)).unwrap_or_else(|_| r#"{"supported":true,"autoConnect":true,"harnesses":[]}"#.into())).unwrap_or_else(|_| r#"{"supported":false,"autoConnect":true,"harnesses":[]}"#.into()) }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ConnectPrefs {
-    auto_connect: bool,
-    disabled: Vec<String>,
-}
-
-impl Default for ConnectPrefs {
-    fn default() -> Self { Self { auto_connect: true, disabled: Vec::new() } }
-}
-
+struct ConnectPrefs { auto_connect: bool, disabled: Vec<String> }
+impl Default for ConnectPrefs { fn default() -> Self { Self { auto_connect: true, disabled: Vec::new() } } }
 fn prefs_path(home: &Path) -> PathBuf { home.join(".config/hive/harness-connect.json") }
-
 fn load_prefs(home: &Path) -> ConnectPrefs {
     let v = read_json(&prefs_path(home));
     if !v.is_object() { return ConnectPrefs::default(); }
-    let auto_connect = v["auto_connect"].as_bool().unwrap_or(true);
-    let disabled = v["disabled"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase())).collect();
-    ConnectPrefs { auto_connect, disabled }
+    ConnectPrefs { auto_connect: v["auto_connect"].as_bool().unwrap_or(true), disabled: v["disabled"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_ascii_lowercase)).collect() }
 }
-
 fn save_prefs(home: &Path, prefs: &ConnectPrefs) -> Result<(), String> {
     let p = prefs_path(home);
     if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-    let doc = json!({ "auto_connect": prefs.auto_connect, "disabled": prefs.disabled });
-    std::fs::write(&p, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n").map_err(|e| format!("write {}: {e}", p.display()))
+    std::fs::write(&p, serde_json::to_string_pretty(&json!({"auto_connect": prefs.auto_connect, "disabled": prefs.disabled})).map_err(|e| e.to_string())? + "\n").map_err(|e| format!("write {}: {e}", p.display()))
 }
-
 fn set_auto_connect_in(home: &Path, enabled: bool) -> Result<String, String> {
-    let mut prefs = load_prefs(home);
-    prefs.auto_connect = enabled;
-    save_prefs(home, &prefs)?;
+    let mut prefs = load_prefs(home); prefs.auto_connect = enabled; save_prefs(home, &prefs)?;
     Ok(if enabled { "Auto-connect on startup enabled.".into() } else { "Auto-connect on startup disabled.".into() })
 }
-
-fn status_in(home: &Path) -> Value {
-    let prefs = load_prefs(home);
-    json!({ "supported": true, "autoConnect": prefs.auto_connect, "harnesses": detect_in(home) })
-}
-
+fn status_in(home: &Path) -> Value { json!({ "supported": true, "autoConnect": load_prefs(home).auto_connect, "harnesses": detect_in(home) }) }
 fn auto_in(home: &Path, bin: &str) {
     let prefs = load_prefs(home);
     if !prefs.auto_connect { return; }
     for h in detect_in(home) {
         if h["installed"].as_bool() == Some(true) && (!h["mcp"].as_bool().unwrap_or(false) || !h["hooks"].as_bool().unwrap_or(false)) {
-            if let Some(id) = h["id"].as_str() {
-                if !prefs.disabled.iter().any(|d| d == id) { let _ = connect_in_raw(home, bin, id); }
-            }
+            if let Some(id) = h["id"].as_str() { if !prefs.disabled.iter().any(|d| d == id) { let _ = connect_in_raw(home, bin, id); } }
         }
     }
 }
@@ -96,6 +74,9 @@ fn has_nested_hook(doc: &Value, ev: &str) -> bool {
     doc["hooks"][ev].as_array().into_iter().flatten().any(|e| {
         e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")))
     })
+}
+fn has_cursor_hook(doc: &Value, ev: &str) -> bool {
+    doc["hooks"][ev].as_array().into_iter().flatten().any(|e| e["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")))
 }
 
 fn wire_nested_hooks(doc: &mut Value, events: &[HookEventSpec], bin: &str, harness: &str) {
@@ -137,7 +118,7 @@ pub fn detect_in(home: &Path) -> Vec<Value> {
         item("antigravity", "Antigravity", home.join(".gemini/antigravity").exists()||home.join(".gemini/config").exists()||has_cli("agy"), agy_plugin_ok, agy_hooks_ok),
         item("claude", "Claude Code", home.join(".claude").exists()||home.join(".claude.json").exists()||has_cli("claude"), has_mcp(&home.join(".claude/settings.json"))||has_mcp(&home.join(".claude.json")), has_nested_hook(&claude,"UserPromptSubmit")&&has_nested_hook(&claude,"Stop")),
         item("codex", "Codex CLI", home.join(".codex").exists()||has_cli("codex"), codex.contains("[mcp_servers.hive]"), has_nested_hook(&codex_h,"UserPromptSubmit")&&has_nested_hook(&codex_h,"Stop")),
-        item("cursor", "Cursor", home.join(".cursor").exists()||has_cli("cursor"), has_mcp(&home.join(".cursor/mcp.json")), cursor["hooks"]["beforeSubmitPrompt"].is_array()&&cursor["hooks"]["stop"].is_array()),
+        item("cursor", "Cursor", home.join(".cursor").exists()||has_cli("cursor"), has_mcp(&home.join(".cursor/mcp.json")), has_cursor_hook(&cursor,"beforeSubmitPrompt")&&has_cursor_hook(&cursor,"stop")),
         item("gemini", "Gemini CLI", home.join(".gemini/settings.json").exists()||has_cli("gemini"), has_mcp(&home.join(".gemini/settings.json")), has_nested_hook(&gemini,"BeforeAgent")&&has_nested_hook(&gemini,"AfterAgent")),
     ]
 }
@@ -225,31 +206,14 @@ fn connect_in_raw(home: &Path, bin: &str, target: &str) -> Result<String, String
 fn disconnect_in(home: &Path, target: &str) -> Result<String, String> {
     let (is_all, targets) = parse_targets(target)?;
     let mut prefs = load_prefs(home);
-    if is_all {
-        prefs.auto_connect = false;
-    } else {
-        for name in &targets {
-            if !prefs.disabled.iter().any(|d| d == name) { prefs.disabled.push((*name).to_string()); }
-        }
-    }
+    if is_all { prefs.auto_connect = false; } else { for n in &targets { if !prefs.disabled.iter().any(|d| d == n) { prefs.disabled.push((*n).into()); } } }
     save_prefs(home, &prefs)?;
     let mut lines = Vec::new();
     for name in targets {
         match name {
-            "claude" => {
-                unwire_mcp(&home.join(".claude/settings.json"), Some(CLAUDE_EVENTS))?;
-                unwire_mcp(&home.join(".claude.json"), None)?;
-                lines.push("Claude Code: disconnected MCP + hooks".into());
-            }
-            "codex" => {
-                unwire_codex(&home.join(".codex/config.toml"))?;
-                unwire_nested_hooks_file(&home.join(".codex/hooks.json"), CLAUDE_EVENTS)?;
-                lines.push("Codex: disconnected MCP + hooks".into());
-            }
-            "gemini" => {
-                unwire_mcp(&home.join(".gemini/settings.json"), Some(GEMINI_EVENTS))?;
-                lines.push("Gemini CLI: disconnected MCP + hooks".into());
-            }
+            "claude" => { unwire_mcp(&home.join(".claude/settings.json"), Some(CLAUDE_EVENTS))?; unwire_mcp(&home.join(".claude.json"), None)?; lines.push("Claude Code: disconnected MCP + hooks".into()); }
+            "codex" => { unwire_codex(&home.join(".codex/config.toml"))?; unwire_nested_hooks_file(&home.join(".codex/hooks.json"), CLAUDE_EVENTS)?; lines.push("Codex: disconnected MCP + hooks".into()); }
+            "gemini" => { unwire_mcp(&home.join(".gemini/settings.json"), Some(GEMINI_EVENTS))?; lines.push("Gemini CLI: disconnected MCP + hooks".into()); }
             "antigravity" => {
                 let pdir = home.join(".gemini/config/plugins/hive");
                 if pdir.exists() { std::fs::remove_dir_all(&pdir).map_err(|e| format!("remove {}: {e}", pdir.display()))?; }
@@ -259,23 +223,16 @@ fn disconnect_in(home: &Path, target: &str) -> Result<String, String> {
                 }
                 let lh = home.join(".gemini/config/hooks.json");
                 if lh.exists() { let _ = edit_json(&lh, json!({}), |doc| { if let Some(m) = doc.as_object_mut() { m.remove("hive"); } }); }
-                #[cfg(not(test))]
-                if let (Ok(addr), Ok(tok)) = (std::env::var("ANTIGRAVITY_LS_ADDRESS"), std::env::var("ANTIGRAVITY_CSRF_TOKEN")) {
-                    if !addr.is_empty() && !tok.is_empty() { let _ = ureq::post(&format!("http://{addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers")).timeout(std::time::Duration::from_secs(3)).set("content-type", "application/json").set("x-codeium-csrf-token", &tok).send_string(r#"{"serverName":"hive_hive"}"#); }
-                }
+                refresh_agy_mcp();
                 lines.push("Antigravity: removed Hive plugin (MCP + hooks)".into());
             }
             "cursor" => {
                 unwire_mcp(&home.join(".cursor/mcp.json"), None)?;
                 let ch = home.join(".cursor/hooks.json");
                 if ch.exists() {
-                    edit_json(&ch, json!({"version":1}), |doc| {
-                        if let Some(hooks) = doc.get_mut("hooks").and_then(Value::as_object_mut) {
-                            for ev in ["beforeSubmitPrompt", "preToolUse", "stop"] {
-                                if let Some(arr) = hooks.get_mut(ev).and_then(Value::as_array_mut) {
-                                    arr.retain(|x| !x["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")));
-                                }
-                            }
+                    edit_json(&ch, json!({"version":1}), |doc| if let Some(hooks) = doc.get_mut("hooks").and_then(Value::as_object_mut) {
+                        for ev in ["beforeSubmitPrompt", "preToolUse", "stop"] {
+                            if let Some(arr) = hooks.get_mut(ev).and_then(Value::as_array_mut) { arr.retain(|x| !x["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook"))); }
                         }
                     })?;
                 }
@@ -284,10 +241,8 @@ fn disconnect_in(home: &Path, target: &str) -> Result<String, String> {
             "t3" => {
                 let mut n = 0;
                 for e in std::fs::read_dir(home.join(".t3/userdata/providers/antigravity")).into_iter().flatten().flatten() {
-                    if e.path().is_dir() {
-                        let p = e.path().join("config/mcp_config.json");
-                        if p.exists() { unwire_mcp(&p, None)?; n += 1; }
-                    }
+                    let p = e.path().join("config/mcp_config.json");
+                    if e.path().is_dir() && p.exists() { unwire_mcp(&p, None)?; n += 1; }
                 }
                 lines.push(format!("T3 Code: disconnected {n} provider(s)"));
             }
@@ -296,7 +251,12 @@ fn disconnect_in(home: &Path, target: &str) -> Result<String, String> {
     }
     Ok(lines.join("\n"))
 }
-
+fn refresh_agy_mcp() {
+    #[cfg(not(test))]
+    if let (Ok(addr), Ok(tok)) = (std::env::var("ANTIGRAVITY_LS_ADDRESS"), std::env::var("ANTIGRAVITY_CSRF_TOKEN")) {
+        if !addr.is_empty() && !tok.is_empty() { let _ = ureq::post(&format!("http://{addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers")).timeout(std::time::Duration::from_secs(3)).set("content-type", "application/json").set("x-codeium-csrf-token", &tok).send_string(r#"{"serverName":"hive_hive"}"#); }
+    }
+}
 fn unwire_nested_hooks_doc(doc: &mut Value, events: &[HookEventSpec]) {
     let Some(hooks) = doc.get_mut("hooks").and_then(Value::as_object_mut) else { return; };
     for (ev, _, _) in events {
@@ -306,12 +266,7 @@ fn unwire_nested_hooks_doc(doc: &mut Value, events: &[HookEventSpec]) {
         }
     }
 }
-
-fn unwire_nested_hooks_file(p: &Path, events: &[HookEventSpec]) -> Result<(), String> {
-    if !p.exists() { return Ok(()); }
-    edit_json(p, json!({}), |doc| unwire_nested_hooks_doc(doc, events))
-}
-
+fn unwire_nested_hooks_file(p: &Path, events: &[HookEventSpec]) -> Result<(), String> { if p.exists() { edit_json(p, json!({}), |doc| unwire_nested_hooks_doc(doc, events)) } else { Ok(()) } }
 fn unwire_mcp(p: &Path, hooks: Option<&[HookEventSpec]>) -> Result<(), String> {
     if !p.exists() { return Ok(()); }
     edit_json(p, json!({}), |doc| {
@@ -319,15 +274,13 @@ fn unwire_mcp(p: &Path, hooks: Option<&[HookEventSpec]>) -> Result<(), String> {
         if let Some(events) = hooks { unwire_nested_hooks_doc(doc, events); }
     })
 }
-
 fn unwire_codex(p: &Path) -> Result<(), String> {
     if !p.exists() { return Ok(()); }
     let src = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
     let (lines, mut out, mut i) = (src.lines().collect::<Vec<_>>(), Vec::new(), 0);
     while i < lines.len() {
         if lines[i].trim() == "[mcp_servers.hive]" {
-            i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with('[') { i += 1; }
+            i += 1; while i < lines.len() && !lines[i].trim_start().starts_with('[') { i += 1; }
             if out.last().is_some_and(|l: &&str| l.trim().is_empty()) { out.pop(); }
         } else { out.push(lines[i]); i += 1; }
     }
@@ -421,7 +374,7 @@ mod tests {
 
         // Reconnect single harness -> clears disabled
         connect_in(&dir, bin, "claude").unwrap();
-        let claude2 = detect_in(&dir).iter().find(|x| x["id"] == "claude").unwrap();
+        let claude2 = detect_in(&dir).into_iter().find(|x| x["id"] == "claude").unwrap();
         assert_eq!((&claude2["mcp"], &claude2["hooks"], &claude2["disabled"]), (&json!(true), &json!(true), &json!(false)));
 
         // Disconnect all -> unwires everything, preserves other configs, sets autoConnect=false

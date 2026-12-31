@@ -34,6 +34,7 @@ public sealed class WebBridge {
         "fs.pickFolder", "fs.revealInFileManager", "fs.openInEditor", "fs.openExternal",
         "fs.localGitDiff", "fs.localFileRead", "fs.downloadAutopilotProfile", "fs.exportSetup", "fs.importSetup",
         "app.setDockBadge", "app.notify", "app.deliverExternalPrompt", "app.captureScreenshot",
+        "harnesses.status", "harnesses.connect", "harnesses.disconnect", "harnesses.setAutoConnect",
         "clipboard.writeText",
     };
 
@@ -183,6 +184,12 @@ public sealed class WebBridge {
                     break;
                 case "app.captureScreenshot":
                     Resolve(id, true, await NativeFs.CaptureScreenshotAsync());
+                    break;
+                case "harnesses.status":
+                case "harnesses.connect":
+                case "harnesses.disconnect":
+                case "harnesses.setAutoConnect":
+                    Resolve(id, true, new { supported = false, autoConnect = method == "harnesses.setAutoConnect" ? Flag(p, "enabled") : true, harnesses = Array.Empty<object>() });
                     break;
                 case "clipboard.writeText":
                     var txt = Str(p, "text");

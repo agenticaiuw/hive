@@ -8,6 +8,8 @@ export interface NativeHostStatus {
   connected: boolean; mode?: 'cloud' | 'local' | 'offline'; baseUrl?: string; appVersion?: string;
   gitSha?: string; updateAvailable?: boolean; updateVersion?: string; updateInstalling?: boolean; updateDetail?: string; tccMissing?: string[]; notice?: string;
 }
+export interface ExternalHarnessItem { id: string; name: string; installed: boolean; mcp: boolean; hooks: boolean; disabled?: boolean; }
+export interface ExternalHarnessStatus { supported: boolean; autoConnect: boolean; harnesses: ExternalHarnessItem[]; }
 export interface NativeTtsStatus { speaking: boolean; label: string; localInstalled: boolean; installing: boolean; }
 export interface NativeEventMap {
   'voice:state': { target: string; phase: 'idle' | 'listening' | 'transcribing' | 'error'; micLevel: number; startedAt?: number; escArmed?: boolean; notice?: string; localReady: boolean };
@@ -45,6 +47,12 @@ export interface HiveNativeBridge {
     notify(opts: { key: string; title: string; body: string; taskId?: number; subagentId?: number }): Promise<void>;
     deliverExternalPrompt(opts: { agentName: string; text: string; fallbackTitles?: string[]; agentRole?: string; localFiles?: string[] }): Promise<{ ok: boolean; detail?: string }>;
     captureScreenshot(): Promise<{ fileId?: string; dataUrl?: string; name?: string } | null>;
+  };
+  harnesses: {
+    status(): Promise<ExternalHarnessStatus>;
+    connect(target?: string): Promise<ExternalHarnessStatus>;
+    disconnect(target?: string): Promise<ExternalHarnessStatus>;
+    setAutoConnect(enabled: boolean): Promise<ExternalHarnessStatus>;
   };
   clipboard: { writeText(text: string): Promise<void>; };
   on<K extends keyof NativeEventMap>(event: K, fn: (payload: NativeEventMap[K]) => void): () => void;
@@ -126,6 +134,12 @@ export function createHiveNativeBridge(hostWin?: BridgeHostWindow): HiveNativeBr
       downloadAutopilotProfile: (kind, filename, openAfter) => rpc('fs.downloadAutopilotProfile', { kind, filename, openAfter }), exportSetup: () => rpc('fs.exportSetup'), importSetup: () => rpc('fs.importSetup'),
     },
     app: { setDockBadge: (count) => rpc('app.setDockBadge', { count }), notify: (opts) => rpc('app.notify', opts), deliverExternalPrompt: (opts) => rpc('app.deliverExternalPrompt', opts, () => ({ ok: false, detail: 'Native bridge unavailable' })), captureScreenshot: () => rpc('app.captureScreenshot', undefined, () => null) },
+    harnesses: {
+      status: () => rpc('harnesses.status', undefined, () => ({ supported: false, autoConnect: true, harnesses: [] })),
+      connect: (target = 'all') => rpc('harnesses.connect', { target }, () => ({ supported: false, autoConnect: true, harnesses: [] })),
+      disconnect: (target = 'all') => rpc('harnesses.disconnect', { target }, () => ({ supported: false, autoConnect: true, harnesses: [] })),
+      setAutoConnect: (enabled) => rpc('harnesses.setAutoConnect', { enabled }, () => ({ supported: false, autoConnect: enabled, harnesses: [] })),
+    },
     clipboard: { writeText: (text) => rpc('clipboard.writeText', { text }, () => win.navigator?.clipboard?.writeText(text)) },
     on(ev, fn) { let s = listeners.get(ev); if (!s) { s = new Set(); listeners.set(ev, s); } s.add(fn as (p: never) => void); return () => { s?.delete(fn as (p: never) => void); }; },
   };

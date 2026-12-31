@@ -1,14 +1,14 @@
 <script lang="ts">
   import { fetchAiAccounts, fetchAiQuotas, fetchMdmStatus, fetchTtsStatus, fetchVoiceStatus, fetchVoiceTranscripts, installServerTts, runAccountAction, saveVoiceSettings, type AiAccountItem, type AiQuotaBucket, type MdmStatusData, type TtsStatusData, type VoiceStatusData, type VoiceTranscriptItem } from '../../lib/api/settings-api.js';
-  import { hiveNative } from '../../lib/bridge.js';
+  import { hiveNative, type ExternalHarnessStatus } from '../../lib/bridge.js';
   import KnowledgeTab from './KnowledgeTab.svelte';
   const VMODES = [['local', 'Local'], ['vm', 'Server'], ['auto', 'Auto']] as const;
   let { tab, focus = '', devMode = false }: { tab: 'ai' | 'voice' | 'knowledge' | 'advanced'; focus?: string; devMode?: boolean } = $props();
   let accounts = $state<AiAccountItem[]>([]), quotas = $state<Record<string, { buckets?: AiQuotaBucket[] }>>({});
   let voice = $state<VoiceStatusData | null>(null), tts = $state<TtsStatusData | null>(null), wakeWord = $state(false), transcripts = $state<VoiceTranscriptItem[]>([]), ttsBusy = $state(false);
-  let mdm = $state<MdmStatusData | null>(null);
+  let mdm = $state<MdmStatusData | null>(null), harnessStatus = $state<ExternalHarnessStatus>({ supported: false, autoConnect: true, harnesses: [] }), harnessBusy = $state(false);
   $effect(() => {
-    if (tab === 'ai') { void fetchAiAccounts().then((a) => { accounts = a; }).catch(() => {}); void fetchAiQuotas(false).then((q) => { quotas = q; }).catch(() => {}); }
+    if (tab === 'ai') { void fetchAiAccounts().then((a) => { accounts = a; }).catch(() => {}); void fetchAiQuotas(false).then((q) => { quotas = q; }).catch(() => {}); void hiveNative.harnesses.status().then((s) => { harnessStatus = s; }).catch(() => {}); }
     else if (tab === 'voice') { void fetchVoiceStatus().then((v) => { voice = v; wakeWord = Boolean(v?.settings?.wake_word); }).catch(() => {}); void fetchTtsStatus().then((t) => { tts = t; }).catch(() => {}); void fetchVoiceTranscripts().then((tr) => { transcripts = tr; }).catch(() => {}); }
     else if (tab === 'advanced') void fetchMdmStatus().then((m) => { mdm = m; }).catch(() => {});
   });
@@ -17,6 +17,8 @@
   const bucketsFor = (a: AiAccountItem): AiQuotaBucket[] => a.buckets?.length ? a.buckets : (quotas[a.id]?.buckets ?? []);
   const actAcct = async (action: 'login' | 'default', id: string): Promise<void> => { try { const r = await runAccountAction(action, id); if (r?.accounts) accounts = r.accounts; } catch {} };
   const installTts = async (): Promise<void> => { ttsBusy = true; try { await installServerTts(); await hiveNative.tts.installLocal(); tts = await fetchTtsStatus(); } catch {} finally { ttsBusy = false; } };
+  const anyHarnessConnected = $derived(harnessStatus.harnesses.some((h) => h.mcp || h.hooks));
+  const actHarnesses = async (fn: () => Promise<ExternalHarnessStatus>): Promise<void> => { harnessBusy = true; try { harnessStatus = await fn(); } catch {} finally { harnessBusy = false; } };
 </script>
 {#if tab === 'ai'}
   <section class="flat-list" data-settings-section="ai">
@@ -27,7 +29,31 @@
         {#each bucketsFor(a) as b (b.label)}<div class="q-item"><div class="bar-row muted"><span>{b.label}</span><span class="tabular">{pctOf(b)}% left</span></div><div class="q-track"><div class="q-fill" style={`width:${Math.max(2, pctOf(b))}%;background:${pctOf(b) <= 15 ? 'var(--alert)' : 'var(--good)'}`}></div></div></div>{/each}
       </div>
     {:else}<div class="muted pad">No AI subscriptions connected yet.</div>{/each}
-    <div class="flat-row"><span>Connect AI Subscriptions</span><span class="row-end"><span class="muted">Claude, Codex, Gemini, Antigravity</span><button type="button" class="btn" onclick={() => void hiveNative.clipboard.writeText('/Applications/Hive.app/Contents/MacOS/hive connect')}>Copy connect</button></span></div>
+    <div class="flat-row">
+      <span>External Harnesses</span>
+      <div class="seg">
+        {#if harnessStatus.supported}
+          <span class={['pill', anyHarnessConnected && 'good']}>{anyHarnessConnected ? 'Connected' : 'Disconnected'}</span>
+          <button type="button" role="switch" aria-checked={anyHarnessConnected} class={['btn', anyHarnessConnected && 'active-ctl']} disabled={harnessBusy} data-harnesses-toggle="1" onclick={() => void actHarnesses(() => anyHarnessConnected ? hiveNative.harnesses.disconnect('all') : hiveNative.harnesses.connect('all'))}>{anyHarnessConnected ? 'Disconnect all' : 'Connect all'}</button>
+          <button type="button" role="switch" aria-checked={harnessStatus.autoConnect} class={['btn', harnessStatus.autoConnect && 'active-ctl']} disabled={harnessBusy} data-harnesses-autoconnect="1" onclick={() => void actHarnesses(() => hiveNative.harnesses.setAutoConnect(!harnessStatus.autoConnect))}>Auto-connect</button>
+        {:else}
+          <span class="muted">Claude, Codex, Gemini, Antigravity</span>
+          <button type="button" class="btn" onclick={() => void hiveNative.clipboard.writeText('/Applications/Hive.app/Contents/MacOS/hive connect')}>Copy connect</button>
+          <button type="button" class="btn" onclick={() => void hiveNative.clipboard.writeText('/Applications/Hive.app/Contents/MacOS/hive disconnect')}>Copy disconnect</button>
+        {/if}
+      </div>
+    </div>
+    {#each harnessStatus.harnesses as h (h.id)}
+      <div class="flat-row" data-harness-row={h.id}>
+        <span>{h.name}</span>
+        <div class="seg">
+          <span class="muted">{!h.installed ? 'Not installed' : h.mcp && h.hooks ? 'MCP + Hooks' : (h.mcp || h.hooks) ? 'Partial' : 'Disconnected'}</span>
+          {#if h.installed || h.mcp || h.hooks}
+            <button type="button" role="switch" aria-checked={h.mcp || h.hooks} class={['btn', (h.mcp || h.hooks) && 'active-ctl']} disabled={harnessBusy} data-harness-toggle={h.id} onclick={() => void actHarnesses(() => (h.mcp || h.hooks) ? hiveNative.harnesses.disconnect(h.id) : hiveNative.harnesses.connect(h.id))}>{(h.mcp || h.hooks) ? 'On' : 'Off'}</button>
+          {/if}
+        </div>
+      </div>
+    {/each}
   </section>
 {:else if tab === 'voice'}
   <section class="flat-list" data-settings-section="voice">
