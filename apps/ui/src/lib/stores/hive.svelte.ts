@@ -6,10 +6,10 @@ import { EMPTY_RUNTIME_CATALOG, loadSavedRuntimeSelection, normalizeProviderId, 
 import { formatLocalPathRef } from '../utils/inline-quotes.js';
 import { readActiveDrafts, sameActiveDrafts, type ActiveDrafts } from '../utils/drafts.js';
 import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel, taskDisplayTime } from '../utils/format.js';
-import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, OUTBOX_KEY, readOutbox, sessionKeyOf, STANDALONE_SLUGS, type TaskStepperSnapshot } from './hive-helpers.js';
+import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, readOutbox, sessionKeyOf, STANDALONE_SLUGS, type TaskStepperSnapshot } from './hive-helpers.js';
 
+const OUTBOX_KEY = 'hive.outbox.v1';
 export { canonicalProjectSlug, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, type TaskStepperSnapshot };
-
 export function createHiveStore(storage: Storage | null = typeof localStorage !== 'undefined' ? localStorage : null) {
   let state = $state<HiveState>({ projects: [], tasks: [], subagents: [], approvals: [], nodes: [] }), authStatus = $state<AuthStatus>('authenticated'), authError = $state('');
   let route = $state<MainRoute>('home'), projectSlug = $state(''), projectTab = $state<ProjectTab>('prompts');
