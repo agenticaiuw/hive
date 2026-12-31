@@ -58,3 +58,21 @@ export function buildTaskStepper(taskId: number | null, cur: HiveTask | null, pr
   const index = ids.indexOf(taskId), hasPrev = index > 0, hasNext = index >= 0 && index < ids.length - 1;
   return { taskId, projectSlug: curCanon, index, total: ids.length, hasPrev, hasNext, prevId: hasPrev ? (ids[index - 1] ?? null) : null, nextId: hasNext ? (ids[index + 1] ?? null) : null, ids };
 }
+
+export function buildProjectWaitingMap(projects: HiveProject[], visibleTasks: HiveTask[], allTasks: HiveTask[], approvals: HiveApproval[]): Record<string, number> {
+  const map: Record<string, number> = {};
+  for (const p of projects) {
+    const low = p.slug.toLowerCase(), pts = visibleTasks.filter((t) => canonicalProjectSlug(t.project, projects).toLowerCase() === low), waitIds = new Set(pts.filter(isOwnerWaiting).map((t) => t.id));
+    map[low] = waitIds.size + approvals.filter((a) => { const linked = a.task_id ? allTasks.find((x) => x.id === a.task_id) : null; return canonicalProjectSlug(a.project ?? linked?.project, projects).toLowerCase() === low && (!a.task_id || !waitIds.has(a.task_id)); }).length;
+  }
+  return map;
+}
+
+export function findSubagentRecord(subId: string, subagents: import('../types/hive.js').HiveSubagent[], tasks: HiveTask[], projects: HiveProject[]): { id: string; name: string; task_id?: number; project?: string } | null {
+  const raw = String(subId || '').trim(); if (!raw) return null;
+  const low = raw.toLowerCase(), stripped = low.replace(/^task[:-]/i, ''), numId = /^\d+$/.test(stripped) ? Number(stripped) : 0;
+  const sub = subagents.find((s) => s && (String(s.id || '').toLowerCase() === low || (numId > 0 && (Number(s.task_id) === numId || String(s.id || '').toLowerCase() === stripped || String(s.id || '').toLowerCase() === `task-${numId}`))));
+  if (sub) { const lk = (sub.task_id ? tasks.find((t) => t.id === sub.task_id) : null) ?? (sub.parent_task_id ? tasks.find((t) => t.id === sub.parent_task_id) : null), pr = sub.project || lk?.project; return { id: sub.id, name: cleanLabel(sub.name || sub.title || lk?.title || 'Subagent') || 'Subagent', task_id: sub.task_id || (numId > 0 ? numId : undefined), project: pr ? canonicalProjectSlug(pr, projects) : undefined }; }
+  const hit = numId > 0 ? (tasks.find((t) => t && t.is_subagent && (t.id === numId || Number(t.agent_id) === numId)) ?? tasks.find((t) => t && (t.id === numId || Number(t.agent_id) === numId))) : tasks.find((t) => t && t.is_subagent && String(t.agent_name || '').toLowerCase() === low);
+  return hit ? { id: raw, name: cleanLabel(hit.agent_name || hit.title || 'Subagent') || 'Subagent', task_id: hit.id, project: hit.project ? canonicalProjectSlug(hit.project, projects) : undefined } : null;
+}

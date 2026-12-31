@@ -6,34 +6,14 @@ import { EMPTY_RUNTIME_CATALOG, loadSavedRuntimeSelection, normalizeProviderId, 
 import { formatLocalPathRef } from '../utils/inline-quotes.js';
 import { readActiveDrafts, sameActiveDrafts, type ActiveDrafts } from '../utils/drafts.js';
 import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel, taskDisplayTime } from '../utils/format.js';
+import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, OUTBOX_KEY, readOutbox, sessionKeyOf, STANDALONE_SLUGS, type TaskStepperSnapshot } from './hive-helpers.js';
 
-const OUTBOX_KEY = 'hive.outbox.v1', STANDALONE_SLUGS = new Set(['', 'general', '_general', 'scratch']);
-const TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|timeout|timed out|abort|econn|socket|unreachable|connection|refused|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
-export interface TaskStepperSnapshot { taskId: number; projectSlug: string; index: number; total: number; hasPrev: boolean; hasNext: boolean; prevId: number | null; nextId: number | null; ids: number[]; }
-export const isOwnerWaiting = (t: Pick<HiveTask, 'status' | 'needs_kind'>): boolean => t.status === 'needs' && t.needs_kind !== 'parent' && t.needs_kind !== 'harness';
-export const isTransientOutboxError = (err: unknown): boolean => !err ? false : err instanceof HttpError ? (err.status >= 500 || err.status === 408 || err.status === 429) : (!/too large|cancelled|canceled|validation|invalid|required/i.test(err instanceof Error ? err.message : String(err)) && ((typeof navigator !== 'undefined' && navigator.onLine === false) || TRANSIENT_RE.test(err instanceof Error ? err.message : String(err))));
-export function canonicalProjectSlug(raw: string | undefined, projects: HiveProject[] = []): string {
-  const trimmed = String(raw ?? '').trim(), low = trimmed.toLowerCase(); if (STANDALONE_SLUGS.has(low)) return '';
-  const normPath = trimmed.replace(/^folder:/i, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  for (const p of projects) { if (!p?.slug) continue; const pl = p.slug.toLowerCase(), nm = String(p.name ?? p.title ?? '').trim().toLowerCase(), paths = [p.path, p.vm_path].map((x) => String(x ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()).filter(Boolean); if (low === pl || (nm && low === nm) || paths.some((pp) => normPath === pp || normPath.startsWith(`${pp}/`))) return p.slug; }
-  return trimmed;
-}
-export function isRowCloud(proj: HiveProject | null, tasks: HiveTask[], vmConnected: boolean): boolean {
-  const norm = (v?: string): string => String(v ?? '').trim().toLowerCase(), parseNodes = (raw: string[] | string | undefined): string[] => Array.isArray(raw) ? raw.map((x) => norm(x)).filter(Boolean) : typeof raw === 'string' ? raw.split(/[\s,]+/).map((x) => norm(x)).filter(Boolean) : [];
-  for (const t of tasks) { const et = norm(t.execution_target); if (et === 'mac' || et === 'windows') return false; if (et === 'vm' || et === 'cloud') return true; }
-  const dev = norm(tasks.find((t) => t.device)?.device); if (dev.includes('cloud') || dev === 'vm' || dev.startsWith('vm ')) return true; if (dev.includes('mac') || dev.includes('windows') || dev.includes('local')) return false;
-  const nodes = [...tasks.flatMap((t) => parseNodes(t.nodes)), ...parseNodes(proj?.default_nodes)]; if (nodes.includes('vm')) return true; if (nodes.includes('mac') || nodes.includes('windows')) return false;
-  return vmConnected && Boolean(proj?.vm_path && !proj?.path);
-}
-export const hasOpenClarifyCard = (task: HiveTask | null, outcome: TaskOutcome | null): boolean => { const c = !task || task.status === 'idle' || task.status === 'dropped' ? null : task.status === 'done' ? (outcome?.follow_up ?? task.follow_up) : (outcome?.clarify ?? task.clarify ?? outcome?.follow_up ?? task.follow_up); return Boolean(c && (c.options?.length || c.fields?.length || c.question?.trim())); };
-const makeMsgId = (): string => typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `c-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-const normTxt = (s: string): string => s.replace(/\s+/g, ' ').trim().toLowerCase(), sessionKeyOf = (t: HiveTask): string => t.agent_role === 'external' && t.agent_name ? `x:${t.agent_name}` : Number(t.agent_id) > 0 ? `a:${t.agent_id}` : `t:${t.id}`;
-const readOutbox = (s: Storage | null): OutboxEntry[] => { try { const p = JSON.parse(s?.getItem(OUTBOX_KEY) ?? '[]'); return Array.isArray(p) ? (p as OutboxEntry[]).filter((e) => e?.client_msg_id).slice(-50) : []; } catch { return []; } };
+export { canonicalProjectSlug, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, type TaskStepperSnapshot };
 
 export function createHiveStore(storage: Storage | null = typeof localStorage !== 'undefined' ? localStorage : null) {
   let state = $state<HiveState>({ projects: [], tasks: [], subagents: [], approvals: [], nodes: [] }), authStatus = $state<AuthStatus>('authenticated'), authError = $state('');
   let route = $state<MainRoute>('home'), projectSlug = $state(''), projectTab = $state<ProjectTab>('prompts');
-  let selectedTaskId = $state<number | null>(null), fallbackTask = $state<HiveTask | null>(null), settingsTab = $state<SettingsTab>('general'), settingsFocus = $state(''), settingsFocusSeq = $state(0);
+  let selectedTaskId = $state<number | null>(null), selectedSessionKey = $state(''), fallbackTask = $state<HiveTask | null>(null), settingsTab = $state<SettingsTab>('general'), settingsFocus = $state(''), settingsFocusSeq = $state(0);
   let devMode = $state(false), loading = $state(true), error = $state(''), now = $state(Date.now());
   let contextMenu = $state<TaskContextMenuState | null>(null), lightbox = $state<{ src: string; alt: string } | null>(null);
   let focusedSubagent = $state<{ id: string; name: string } | null>(null);
@@ -48,6 +28,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   let runtimeCatalog = $state<ComposerRuntimeCatalog>(EMPTY_RUNTIME_CATALOG), runtimeSelection = $state<ComposerRuntimeSelection>(loadSavedRuntimeSelection(storage)), pollingProviders = false;
   let draftSnapshot = $state<ActiveDrafts>(readActiveDrafts(storage));
   const lastViewByProject: Record<string, { tab: ProjectTab; taskId: number | null }> = {};
+  const lastViewBySession: Record<string, { tab: ProjectTab; taskId: number | null }> = {};
   const viewKey = (slug: string): string => (canonicalProjectSlug(slug, state.projects) || slug).trim().toLowerCase();
   const rememberProjectView = (slug = projectSlug, tab = projectTab, taskId = selectedTaskId): void => { const k = viewKey(slug); if (k) lastViewByProject[k] = { tab, taskId }; };
   const refreshDrafts = (): void => { const next = readActiveDrafts(storage); if (!sameActiveDrafts(draftSnapshot, next)) draftSnapshot = next; };
@@ -58,7 +39,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   const projects = $derived<HiveProject[]>(state.projects.filter((p) => p && String(p.status ?? '').toLowerCase() !== 'archived' && p.slug && !STANDALONE_SLUGS.has(p.slug.toLowerCase()) && p.has_folder !== false));
   const projectSlugSet = $derived(new Set(projects.map((p) => p.slug.toLowerCase())));
   const activeProject = $derived(projects.find((p) => p.slug.toLowerCase() === projectSlug.toLowerCase()) ?? null);
-  const projectTasks = $derived(projectSlug ? visibleTasks.filter((t) => canonicalProjectSlug(t.project, state.projects).toLowerCase() === canonicalProjectSlug(projectSlug, state.projects).toLowerCase()) : []);
+  const projectTasks = $derived(projectSlug ? visibleTasks.filter((t) => canonicalProjectSlug(t.project, state.projects).toLowerCase() === canonicalProjectSlug(projectSlug, state.projects).toLowerCase()) : selectedSessionKey ? visibleTasks.filter((t) => { const low = canonicalProjectSlug(t.project, state.projects).toLowerCase(); return !(low && projectSlugSet.has(low)) && sessionKeyOf(t) === selectedSessionKey; }) : []);
   const selectedTask = $derived.by<HiveTask | null>(() => {
     if (!selectedTaskId) return null;
     const hit = state.tasks.find((t) => t.id === selectedTaskId);
@@ -72,18 +53,9 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     }
     return candidate;
   });
-  const standaloneSessions = $derived.by<SidebarSessionSummary[]>(() => {
-    const groups = new Map<string, HiveTask[]>();
-    for (const t of visibleTasks) { const low = canonicalProjectSlug(t.project, state.projects).toLowerCase(); if (low && projectSlugSet.has(low)) continue; const k = sessionKeyOf(t); groups.set(k, [...(groups.get(k) ?? []), t]); }
-    const out: SidebarSessionSummary[] = [];
-    for (const [key, list] of groups) { const sorted = [...list].sort((a, b) => Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0)), rep = sorted.find(isOwnerWaiting) ?? sorted.find((x) => x.status === 'working') ?? sorted[0]; if (!rep) continue; const waitIds = new Set(sorted.filter(isOwnerWaiting).map((x) => x.id)), ids = new Set(sorted.map((x) => x.id)); out.push({ key, title: cleanLabel(rep.session_title || rep.title || 'Session'), taskId: rep.id, projectSlug: rep.project ?? '', rep, tasks: sorted, waiting: waitIds.size + state.approvals.filter((a) => a.task_id && ids.has(a.task_id) && !waitIds.has(a.task_id)).length, unreadDone: sorted.filter((x) => isTaskDone(x) && isTaskUnread(x)).length, working: sorted.filter((x) => x.status === 'working').length, hasError: sorted.some((x) => isOwnerWaiting(x) && x.needs_is_error), isCloud: isRowCloud(null, sorted, vmConnected), latest: Math.max(...sorted.map((x) => Number(x.updated ?? x.at ?? 0))) }); }
-    return out.sort((a, b) => b.latest - a.latest || a.title.localeCompare(b.title));
-  });
-  const projectWaitingBySlug = $derived.by<Record<string, number>>(() => {
-    const map: Record<string, number> = {};
-    for (const p of projects) { const low = p.slug.toLowerCase(), pts = visibleTasks.filter((t) => canonicalProjectSlug(t.project, state.projects).toLowerCase() === low), waitIds = new Set(pts.filter(isOwnerWaiting).map((t) => t.id)); map[low] = waitIds.size + state.approvals.filter((a) => { const linked = a.task_id ? state.tasks.find((x) => x.id === a.task_id) : null; return canonicalProjectSlug(a.project ?? linked?.project, state.projects).toLowerCase() === low && (!a.task_id || !waitIds.has(a.task_id)); }).length; }
-    return map;
-  });
+  const standaloneSessions = $derived<SidebarSessionSummary[]>(buildStandaloneSessions(visibleTasks, state.projects, projectSlugSet, state.approvals, vmConnected));
+  const activeSession = $derived<SidebarSessionSummary | null>(selectedSessionKey ? (standaloneSessions.find((s) => s.key === selectedSessionKey) ?? null) : null);
+  const projectWaitingBySlug = $derived(buildProjectWaitingMap(projects, visibleTasks, state.tasks, state.approvals));
   const homeWaitingCount = $derived(Object.values(projectWaitingBySlug).reduce((a, b) => a + b, 0) + standaloneSessions.reduce((a, s) => a + s.waiting, 0));
   const projectDraftSlugs = $derived.by<ReadonlySet<string>>(() => {
     const out = new Set<string>();
@@ -99,25 +71,18 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     return out;
   });
   const activeTabDrafts = $derived.by<Partial<Record<ProjectTab, boolean>>>(() => {
-    if (!projectSlug) return {};
-    const curLow = viewKey(projectSlug);
+    if (!projectSlug && !selectedSessionKey) return {};
+    const curLow = projectSlug ? viewKey(projectSlug) : '';
     return {
-      prompts: projectDraftSlugs.has(curLow) && [...draftSnapshot.projectSlugs].some((s) => (canonicalProjectSlug(s, state.projects).toLowerCase() || s.toLowerCase()) === curLow),
+      prompts: Boolean(curLow && projectDraftSlugs.has(curLow) && [...draftSnapshot.projectSlugs].some((s) => (canonicalProjectSlug(s, state.projects).toLowerCase() || s.toLowerCase()) === curLow)),
       not_started: projectTasks.some((t) => (isTaskNotStarted(t) || t.status === 'needs') && draftSnapshot.taskIds.has(t.id)),
       in_progress: projectTasks.some((t) => isTaskInProgress(t) && draftSnapshot.taskIds.has(t.id)),
       done: projectTasks.some((t) => isTaskDone(t) && draftSnapshot.taskIds.has(t.id)),
     };
   });
   function getTaskStepper(taskId: number | null = selectedTaskId): TaskStepperSnapshot | null {
-    if (!taskId) return null;
-    const cur = state.tasks.find((t) => t.id === taskId) ?? (fallbackTask?.id === taskId ? fallbackTask : null), curCanon = canonicalProjectSlug(cur?.project ?? projectSlug, state.projects).toLowerCase(), curSess = !curCanon && cur ? sessionKeyOf(cur) : '';
-    const matchesTab = (t: HiveTask, tab: ProjectTab): boolean => tab === 'not_started' ? (isTaskNotStarted(t) || t.status === 'needs') : tab === 'in_progress' ? isTaskInProgress(t) : tab === 'done' ? isTaskDone(t) : true;
-    const sameProj = visibleTasks.filter((t) => { const tc = canonicalProjectSlug(t.project, state.projects).toLowerCase(); return curCanon ? tc === curCanon : (!tc && (!curSess || sessionKeyOf(t) === curSess)); });
-    const tabScoped = curCanon && projectTab !== 'prompts' && cur && matchesTab(cur, projectTab) ? sameProj.filter((t) => matchesTab(t, projectTab)) : sameProj;
-    const sorted = [...tabScoped].sort((a, b) => (projectTab === 'done' ? taskDisplayTime(b) - taskDisplayTime(a) : Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0)) || b.id - a.id);
-    const ids = sorted.map((t) => t.id); if (!ids.includes(taskId)) ids.unshift(taskId);
-    const index = ids.indexOf(taskId), hasPrev = index > 0, hasNext = index >= 0 && index < ids.length - 1;
-    return { taskId, projectSlug: curCanon, index, total: ids.length, hasPrev, hasNext, prevId: hasPrev ? (ids[index - 1] ?? null) : null, nextId: hasNext ? (ids[index + 1] ?? null) : null, ids };
+    const cur = taskId ? (state.tasks.find((t) => t.id === taskId) ?? (fallbackTask?.id === taskId ? fallbackTask : null)) : null;
+    return buildTaskStepper(taskId, cur, projectSlug, projectTab, visibleTasks, state.projects);
   }
   const taskStepper = $derived(getTaskStepper(selectedTaskId));
   const stepTask = (delta: -1 | 1): number | null => { const s = getTaskStepper(selectedTaskId), tid = delta < 0 ? s?.prevId : s?.nextId; if (!tid) return null; openTask(tid); return tid; };
@@ -126,6 +91,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     if (route === 'project') {
       if (selectedTask) return `#task=${selectedTask.id}`;
       if (projectSlug) return `#project=${encodeURIComponent(projectSlug)}`;
+      if (selectedSessionKey) return `#session=${encodeURIComponent(selectedSessionKey)}`;
     }
     return '';
   };
@@ -151,6 +117,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
       return { kind: 'task', taskId: selectedTask.id, title: selectedTask.title, ...(proj ? { project: proj } : {}) };
     }
     if (route === 'project' && projectSlug) return { kind: 'project', slug: projectSlug, folder: activeProject?.path };
+    if (route === 'project' && activeSession) return { kind: 'task', taskId: activeSession.rep.id, title: activeSession.title };
     return { kind: 'home' };
   });
 
@@ -183,10 +150,11 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     } catch (e) { if (e instanceof HttpError && (e.status === 401 || e.status === 403) && hiveNative.platform === 'web') { authStatus = 'unauthenticated'; authError = e.message; } else error = e instanceof Error ? e.message : 'Unable to reach Hive server.'; } finally { loading = false; }
   }
   const applyUrlDeepLink = (loc: Pick<Location, 'hash' | 'search' | 'pathname'> = window.location): void => {
-    const h = loc.hash ?? '', tm = h.match(/(?:^#|&)task=(\d+)/), pm = h.match(/(?:^#|&)project=([^&]+)/);
+    const h = loc.hash ?? '', tm = h.match(/(?:^#|&)task=(\d+)/), pm = h.match(/(?:^#|&)project=([^&]+)/), sm = h.match(/(?:^#|&)session=([^&]+)/);
     if (tm) openTask(Number(tm[1]), undefined, false);
     else if (pm?.[1]) { const sl = decodeURIComponent(pm[1]); openProject(sl, lastViewByProject[viewKey(sl)]?.tab ?? 'prompts', false); }
-    else if (!h && route === 'project') { if (projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId); route = 'home'; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; refreshDrafts(); }
+    else if (sm?.[1]) openSession(decodeURIComponent(sm[1]), undefined, false);
+    else if (!h && route === 'project') { if (projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId); route = 'home'; selectedSessionKey = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; refreshDrafts(); }
   };
   async function bootAuth(loc: Pick<Location, 'hash' | 'search' | 'pathname'> = window.location): Promise<boolean> {
     const hash = loc.hash ?? '', search = loc.search ?? '', km = hash.match(/(?:^#|&)key=([^&]+)/), urlKey = km?.[1] ? decodeURIComponent(km[1]) : (new URLSearchParams(search).get('key') ?? '');
@@ -269,7 +237,27 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
       }
     } catch { state = { ...state, tasks: prev }; }
   }
-  async function markAllReadAction(slug?: string): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks, low = slug?.toLowerCase() ?? '', ts = Date.now(); state = { ...state, tasks: state.tasks.map((t) => (isTaskDone(t) && (!low || canonicalProjectSlug(t.project, state.projects).toLowerCase() === low) ? { ...t, reviewed_at: Math.max(ts, taskDisplayTime(t) + 1, Number(t.updated ?? 0) + 1) } : t)) }; try { await markAllDoneRead(slug); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
+  async function markAllReadAction(slug?: string, sessionKey?: string): Promise<void> {
+    stateMutationEpoch += 1;
+    const prev = state.tasks, ts = Date.now();
+    if (sessionKey) {
+      const sess = standaloneSessions.find((s) => s.key === sessionKey);
+      if (!sess) return;
+      const unreadIds = sess.tasks.filter((t) => isTaskDone(t) && isTaskUnread(t)).map((t) => t.id);
+      if (!unreadIds.length) return;
+      const idSet = new Set(unreadIds);
+      state = { ...state, tasks: state.tasks.map((t) => (idSet.has(t.id) ? { ...t, reviewed_at: Math.max(ts, taskDisplayTime(t) + 1, Number(t.updated ?? 0) + 1) } : t)) };
+      try {
+        if (sess.rep.agent_id && sess.rep.agent_id > 0) await markAllDoneRead(undefined, sess.rep.agent_id);
+        else await Promise.all(unreadIds.map((id) => markTaskReviewed(id, true)));
+        resetStateEtag(); void refreshState(true);
+      } catch { state = { ...state, tasks: prev }; }
+      return;
+    }
+    const low = slug?.toLowerCase() ?? '';
+    state = { ...state, tasks: state.tasks.map((t) => (isTaskDone(t) && (!low || canonicalProjectSlug(t.project, state.projects).toLowerCase() === low) ? { ...t, reviewed_at: Math.max(ts, taskDisplayTime(t) + 1, Number(t.updated ?? 0) + 1) } : t)) };
+    try { await markAllDoneRead(slug); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; }
+  }
   async function parkTaskAction(tid: number): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks; state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, status: 'idle', need: '', why: '' } : t)) }; try { await parkTask(tid); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
   async function parkProjectAction(slug: string): Promise<void> {
     const low = canonicalProjectSlug(slug, state.projects).toLowerCase() || slug.toLowerCase();
@@ -341,54 +329,73 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
         if (valid) nextTaskId = valid.id;
       }
     }
-    route = 'project'; projectSlug = slug; projectTab = nextTab; selectedTaskId = nextTaskId; fallbackTask = null; focusedSubagent = null; settingsFocus = '';
+    route = 'project'; projectSlug = slug; selectedSessionKey = ''; projectTab = nextTab; selectedTaskId = nextTaskId; fallbackTask = null; focusedSubagent = null; settingsFocus = '';
     rememberProjectView(slug, nextTab, nextTaskId);
     if (syncUrl) syncBrowserHash('push');
     refreshDrafts();
     if (nextTaskId != null) void loadOutcome(nextTaskId);
     else if (nextTab === 'prompts') void loadTimeline(slug);
   }
+  function openSession(key: string, tab?: ProjectTab, syncUrl = true): void {
+    if (route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId);
+    const sess = standaloneSessions.find((s) => s.key === key);
+    if (!sess) { selectedSessionKey = key; route = 'project'; projectSlug = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; settingsFocus = ''; projectTab = tab && tab !== 'prompts' ? tab : 'done'; if (syncUrl) syncBrowserHash('push'); return; }
+    const defTab = defaultSessionTab(sess), saved = lastViewBySession[key];
+    const picked: ProjectTab = tab ?? saved?.tab ?? defTab;
+    const nextTab: ProjectTab = picked === 'prompts' ? defTab : picked;
+    route = 'project'; projectSlug = ''; selectedSessionKey = key; projectTab = nextTab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; settingsFocus = '';
+    lastViewBySession[key] = { tab: nextTab, taskId: null };
+    if (syncUrl) syncBrowserHash('push');
+    refreshDrafts();
+  }
   function closeTaskDetail(): void {
     const curTask = selectedTask ?? (selectedTaskId ? (state.tasks.find((t) => t.id === selectedTaskId) ?? outcomeCache[selectedTaskId] ?? fallbackTask) : null);
     const resolved = canonicalProjectSlug(projectSlug || curTask?.project, state.projects);
     if (resolved) {
       const k = viewKey(resolved), savedTab = lastViewByProject[k]?.tab ?? projectTab ?? 'prompts';
-      route = 'project'; projectSlug = resolved; projectTab = savedTab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
+      route = 'project'; projectSlug = resolved; selectedSessionKey = ''; projectTab = savedTab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
       rememberProjectView(resolved, savedTab, null);
       syncBrowserHash('replace'); refreshDrafts();
       if (savedTab === 'prompts') void loadTimeline(resolved, undefined, { dedupe: true });
       return;
     }
-    selectedTaskId = null; fallbackTask = null; focusedSubagent = null; route = 'home'; syncBrowserHash('replace'); refreshDrafts();
+    const sessKey = selectedSessionKey || (curTask ? sessionKeyOf(curTask) : '');
+    const sess = sessKey ? standaloneSessions.find((s) => s.key === sessKey) : undefined;
+    if (sess) {
+      const savedTab = lastViewBySession[sess.key]?.tab ?? projectTab;
+      const nextTab: ProjectTab = savedTab && savedTab !== 'prompts' ? savedTab : defaultSessionTab(sess);
+      route = 'project'; projectSlug = ''; selectedSessionKey = sess.key; projectTab = nextTab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
+      lastViewBySession[sess.key] = { tab: nextTab, taskId: null };
+      syncBrowserHash('replace'); refreshDrafts();
+      return;
+    }
+    selectedTaskId = null; selectedSessionKey = ''; fallbackTask = null; focusedSubagent = null; route = 'home'; syncBrowserHash('replace'); refreshDrafts();
   }
   function openTask(tid: number, hint?: Partial<HiveTask>, syncUrl = true): void {
     const t = state.tasks.find((x) => x.id === tid), cached = outcomeCache[tid], rawProj = t?.project ?? cached?.project ?? hint?.project ?? '', proj = canonicalProjectSlug(rawProj, state.projects);
     const prevKey = viewKey(projectSlug), nextKey = viewKey(proj), sameProj = Boolean(prevKey && nextKey && prevKey === nextKey);
+    const nextSess = !proj && t ? sessionKeyOf(t) : (!proj ? selectedSessionKey : '');
+    const sameSess = Boolean(!proj && nextSess && selectedSessionKey === nextSess);
     if (route === 'project' && projectSlug && !sameProj) rememberProjectView(projectSlug, projectTab, selectedTaskId);
-    const nextTab: ProjectTab = sameProj ? projectTab : (nextKey ? (lastViewByProject[nextKey]?.tab ?? 'prompts') : 'prompts');
-    route = 'project'; projectSlug = proj; projectTab = nextTab;
+    const taskFallbackTab: ProjectTab = t ? (isTaskDone(t) ? 'done' : (isTaskNotStarted(t) || t.status === 'needs') ? 'not_started' : 'in_progress') : 'done';
+    const nextTab: ProjectTab = proj ? (sameProj ? projectTab : (nextKey ? (lastViewByProject[nextKey]?.tab ?? 'prompts') : 'prompts')) : (sameSess && projectTab !== 'prompts' ? projectTab : (nextSess && lastViewBySession[nextSess]?.tab && lastViewBySession[nextSess]!.tab !== 'prompts' ? lastViewBySession[nextSess]!.tab : taskFallbackTab));
+    route = 'project'; projectSlug = proj; selectedSessionKey = proj ? '' : nextSess; projectTab = nextTab;
     fallbackTask = t ? null : { id: tid, title: hint?.title ?? `Task #${tid}`, project: proj, status: hint?.status ?? 'done', updated: hint?.updated ?? hint?.at };
     selectedTaskId = tid; focusedSubagent = null; settingsFocus = '';
     if (proj) rememberProjectView(proj, nextTab, tid);
+    else if (nextSess) lastViewBySession[nextSess] = { tab: nextTab, taskId: tid };
     if (syncUrl) syncBrowserHash('push'); refreshDrafts(); void loadOutcome(tid, true);
     if (t && isTaskDone(t) && isTaskUnread(t)) void toggleTaskRead(tid, true);
   }
   function openSettings(tab: SettingsTab | 'design' = 'general', focus = ''): void {
     if (route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId);
-    route = 'settings'; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
+    route = 'settings'; selectedSessionKey = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
     const norm = String(tab || 'general').trim().toLowerCase();
     if (norm === 'design') { settingsTab = 'rules'; settingsFocus = focus || 'design'; settingsFocusSeq += 1; }
     else { settingsTab = norm as SettingsTab; settingsFocus = focus; if (focus) settingsFocusSeq += 1; }
     syncBrowserHash(); refreshDrafts();
   }
-  function findSubagentById(subId: string): { id: string; name: string; task_id?: number; project?: string } | null {
-    const raw = String(subId || '').trim(); if (!raw) return null;
-    const low = raw.toLowerCase(), stripped = low.replace(/^task[:-]/i, ''), numId = /^\d+$/.test(stripped) ? Number(stripped) : 0;
-    const sub = state.subagents.find((s) => s && (String(s.id || '').toLowerCase() === low || (numId > 0 && (Number(s.task_id) === numId || String(s.id || '').toLowerCase() === stripped || String(s.id || '').toLowerCase() === `task-${numId}`))));
-    if (sub) { const lk = (sub.task_id ? state.tasks.find((t) => t.id === sub.task_id) : null) ?? (sub.parent_task_id ? state.tasks.find((t) => t.id === sub.parent_task_id) : null); const pr = sub.project || lk?.project; return { id: sub.id, name: cleanLabel(sub.name || sub.title || lk?.title || 'Subagent') || 'Subagent', task_id: sub.task_id || (numId > 0 ? numId : undefined), project: pr ? canonicalProjectSlug(pr, state.projects) : undefined }; }
-    const hit = numId > 0 ? (state.tasks.find((t) => t && t.is_subagent && (t.id === numId || Number(t.agent_id) === numId)) ?? state.tasks.find((t) => t && (t.id === numId || Number(t.agent_id) === numId))) : state.tasks.find((t) => t && t.is_subagent && String(t.agent_name || '').toLowerCase() === low);
-    return hit ? { id: raw, name: cleanLabel(hit.agent_name || hit.title || 'Subagent') || 'Subagent', task_id: hit.id, project: hit.project ? canonicalProjectSlug(hit.project, state.projects) : undefined } : null;
-  }
+  const findSubagentById = (subId: string) => findSubagentRecord(subId, state.subagents, state.tasks, state.projects);
   function queueQuote(quote: InlineQuotePayload): void { pendingQuote = { seq: ++qSeq, quote }; }
   async function flushOutbox(): Promise<number> {
     if (flushingOutbox || !outboxEntries.length) return flushingOutbox ?? 0;
@@ -454,8 +461,8 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   return {
     get state() { return state; }, setStateForTest(next: HiveState) { state = next; loading = false; authStatus = 'authenticated'; const d = next.developer_mode ?? next.dev_mode; if (typeof d === 'boolean') devMode = d; refreshDrafts(); },
     get authStatus() { return authStatus; }, set authStatus(v: AuthStatus) { authStatus = v; }, get authError() { return authError; },
-    get route() { return route; }, set route(v: MainRoute) { if (v !== 'project' && route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId); route = v; if (v !== 'project') { selectedTaskId = null; fallbackTask = null; focusedSubagent = null; } if (v !== 'settings') settingsFocus = ''; syncBrowserHash(); refreshDrafts(); },
-    get projectSlug() { return projectSlug; }, get projectTab() { return projectTab; }, set projectTab(v: ProjectTab) { projectTab = v; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; if (projectSlug) rememberProjectView(projectSlug, v, null); syncBrowserHash(); if (v === 'prompts' && route === 'project' && projectSlug) void loadTimeline(projectSlug, undefined, { dedupe: true }); },
+    get route() { return route; }, set route(v: MainRoute) { if (v !== 'project' && route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId); route = v; if (v !== 'project') { selectedSessionKey = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; } if (v !== 'settings') settingsFocus = ''; syncBrowserHash(); refreshDrafts(); },
+    get projectSlug() { return projectSlug; }, get selectedSessionKey() { return selectedSessionKey; }, get activeSession() { return activeSession; }, get projectTab() { return projectTab; }, set projectTab(v: ProjectTab) { projectTab = v; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; if (projectSlug) rememberProjectView(projectSlug, v, null); else if (selectedSessionKey) lastViewBySession[selectedSessionKey] = { tab: v, taskId: null }; syncBrowserHash(); if (v === 'prompts' && route === 'project' && projectSlug) void loadTimeline(projectSlug, undefined, { dedupe: true }); },
     get selectedTaskId() { return selectedTaskId; }, set selectedTaskId(v: number | null) { selectedTaskId = v; if (v == null) { fallbackTask = null; focusedSubagent = null; } if (route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, v); syncBrowserHash(); if (v == null && route === 'project' && projectSlug && projectTab === 'prompts') void loadTimeline(projectSlug, undefined, { dedupe: true }); },
     get settingsTab() { return settingsTab; }, set settingsTab(v: SettingsTab) { settingsTab = v; }, get settingsFocus() { return settingsFocus; }, get settingsFocusSeq() { return settingsFocusSeq; },
     get devMode() { return devMode; }, set devMode(v: boolean) { devMode = v; }, get loading() { return loading; }, get error() { return error; },
@@ -485,7 +492,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
         return Boolean((subCanon && subCanon === canonSlug) || (s.task_id && pIds.has(s.task_id)) || (s.parent_task_id && pIds.has(s.parent_task_id)));
       });
     },
-    getTaskStepper, stepTask, bootAuth, applyUrlDeepLink, login, refreshState, refreshProviders, selectComposerProvider, selectComposerModel, selectComposerEffort, updateTaskRuntimeConfig, syncDevMode, toggleDevMode, loadOutcome, loadTimeline, loadOlderDone, toggleTaskRead, markAllReadAction, parkTaskAction, parkProjectAction, resumeProjectAction, clearTaskNeedsOptimistic, rollbackTaskNeedsOptimistic, commitTaskNeedsOptimistic, resumeTaskAction, endTaskAction, transferSessionAction, assignFolderAction, archiveProjectAction, retireSessionAction, pinTaskAction, respondApprovalAction, openProject, closeTaskDetail, openTask, openSettings, findSubagentById, queueQuote, handleComposerSubmit, flushOutbox, discardOutboxEntry, projectLabelFor,
+    getTaskStepper, stepTask, bootAuth, applyUrlDeepLink, login, refreshState, refreshProviders, selectComposerProvider, selectComposerModel, selectComposerEffort, updateTaskRuntimeConfig, syncDevMode, toggleDevMode, loadOutcome, loadTimeline, loadOlderDone, toggleTaskRead, markAllReadAction, parkTaskAction, parkProjectAction, resumeProjectAction, clearTaskNeedsOptimistic, rollbackTaskNeedsOptimistic, commitTaskNeedsOptimistic, resumeTaskAction, endTaskAction, transferSessionAction, assignFolderAction, archiveProjectAction, retireSessionAction, pinTaskAction, respondApprovalAction, openProject, openSession, closeTaskDetail, openTask, openSettings, findSubagentById, queueQuote, handleComposerSubmit, flushOutbox, discardOutboxEntry, projectLabelFor,
   };
 }
 export const hiveStore = createHiveStore();
