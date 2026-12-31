@@ -1,150 +1,60 @@
 import { HttpError } from '../api/client.js';
 import type { HiveApproval, HiveProject, HiveTask, OutboxEntry, ProjectTab, SidebarSessionSummary, TaskOutcome } from '../types/hive.js';
-import { cleanLabel, isTaskDone, isTaskUnread } from '../utils/format.js';
+import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, taskDisplayTime } from '../utils/format.js';
 
 export const OUTBOX_KEY = 'hive.outbox.v1';
 export const STANDALONE_SLUGS = new Set(['', 'general', '_general', 'scratch']);
-export const TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|timeout|timed out|abort|econn|socket|unreachable|connection|refused|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
+const TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|timeout|timed out|abort|econn|socket|unreachable|connection|refused|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
 
-export interface TaskStepperSnapshot {
-  taskId: number;
-  projectSlug: string;
-  index: number;
-  total: number;
-  hasPrev: boolean;
-  hasNext: boolean;
-  prevId: number | null;
-  nextId: number | null;
-  ids: number[];
-}
+export interface TaskStepperSnapshot { taskId: number; projectSlug: string; index: number; total: number; hasPrev: boolean; hasNext: boolean; prevId: number | null; nextId: number | null; ids: number[]; }
 
-export const isOwnerWaiting = (t: Pick<HiveTask, 'status' | 'needs_kind'>): boolean =>
-  t.status === 'needs' && t.needs_kind !== 'parent' && t.needs_kind !== 'harness';
+export const isOwnerWaiting = (t: Pick<HiveTask, 'status' | 'needs_kind'>): boolean => t.status === 'needs' && t.needs_kind !== 'parent' && t.needs_kind !== 'harness';
 
-export const isTransientOutboxError = (err: unknown): boolean =>
-  !err
-    ? false
-    : err instanceof HttpError
-      ? (err.status >= 500 || err.status === 408 || err.status === 429)
-      : (!/too large|cancelled|canceled|validation|invalid|required/i.test(err instanceof Error ? err.message : String(err)) &&
-          ((typeof navigator !== 'undefined' && navigator.onLine === false) || TRANSIENT_RE.test(err instanceof Error ? err.message : String(err))));
+export const isTransientOutboxError = (err: unknown): boolean => !err ? false : err instanceof HttpError ? (err.status >= 500 || err.status === 408 || err.status === 429) : (!/too large|cancelled|canceled|validation|invalid|required/i.test(err instanceof Error ? err.message : String(err)) && ((typeof navigator !== 'undefined' && navigator.onLine === false) || TRANSIENT_RE.test(err instanceof Error ? err.message : String(err))));
 
 export function canonicalProjectSlug(raw: string | undefined, projects: HiveProject[] = []): string {
-  const trimmed = String(raw ?? '').trim(), low = trimmed.toLowerCase();
-  if (STANDALONE_SLUGS.has(low)) return '';
+  const trimmed = String(raw ?? '').trim(), low = trimmed.toLowerCase(); if (STANDALONE_SLUGS.has(low)) return '';
   const normPath = trimmed.replace(/^folder:/i, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  for (const p of projects) {
-    if (!p?.slug) continue;
-    const pl = p.slug.toLowerCase(), nm = String(p.name ?? p.title ?? '').trim().toLowerCase();
-    const paths = [p.path, p.vm_path].map((x) => String(x ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()).filter(Boolean);
-    if (low === pl || (nm && low === nm) || paths.some((pp) => normPath === pp || normPath.startsWith(`${pp}/`))) return p.slug;
-  }
+  for (const p of projects) { if (!p?.slug) continue; const pl = p.slug.toLowerCase(), nm = String(p.name ?? p.title ?? '').trim().toLowerCase(), paths = [p.path, p.vm_path].map((x) => String(x ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()).filter(Boolean); if (low === pl || (nm && low === nm) || paths.some((pp) => normPath === pp || normPath.startsWith(`${pp}/`))) return p.slug; }
   return trimmed;
 }
 
 export function isRowCloud(proj: HiveProject | null, tasks: HiveTask[], vmConnected: boolean): boolean {
-  const norm = (v?: string): string => String(v ?? '').trim().toLowerCase();
-  const parseNodes = (raw: string[] | string | undefined): string[] =>
-    Array.isArray(raw) ? raw.map((x) => norm(x)).filter(Boolean) : typeof raw === 'string' ? raw.split(/[\s,]+/).map((x) => norm(x)).filter(Boolean) : [];
-  for (const t of tasks) {
-    const et = norm(t.execution_target);
-    if (et === 'mac' || et === 'windows') return false;
-    if (et === 'vm' || et === 'cloud') return true;
-  }
-  const dev = norm(tasks.find((t) => t.device)?.device);
-  if (dev.includes('cloud') || dev === 'vm' || dev.startsWith('vm ')) return true;
-  if (dev.includes('mac') || dev.includes('windows') || dev.includes('local')) return false;
-  const nodes = [...tasks.flatMap((t) => parseNodes(t.nodes)), ...parseNodes(proj?.default_nodes)];
-  if (nodes.includes('vm')) return true;
-  if (nodes.includes('mac') || nodes.includes('windows')) return false;
+  const norm = (v?: string): string => String(v ?? '').trim().toLowerCase(), parseNodes = (raw: string[] | string | undefined): string[] => Array.isArray(raw) ? raw.map((x) => norm(x)).filter(Boolean) : typeof raw === 'string' ? raw.split(/[\s,]+/).map((x) => norm(x)).filter(Boolean) : [];
+  for (const t of tasks) { const et = norm(t.execution_target); if (et === 'mac' || et === 'windows') return false; if (et === 'vm' || et === 'cloud') return true; }
+  const dev = norm(tasks.find((t) => t.device)?.device); if (dev.includes('cloud') || dev === 'vm' || dev.startsWith('vm ')) return true; if (dev.includes('mac') || dev.includes('windows') || dev.includes('local')) return false;
+  const nodes = [...tasks.flatMap((t) => parseNodes(t.nodes)), ...parseNodes(proj?.default_nodes)]; if (nodes.includes('vm')) return true; if (nodes.includes('mac') || nodes.includes('windows')) return false;
   return vmConnected && Boolean(proj?.vm_path && !proj?.path);
 }
 
-export const hasOpenClarifyCard = (task: HiveTask | null, outcome: TaskOutcome | null): boolean => {
-  const c = !task || task.status === 'idle' || task.status === 'dropped'
-    ? null
-    : task.status === 'done'
-      ? (outcome?.follow_up ?? task.follow_up)
-      : (outcome?.clarify ?? task.clarify ?? outcome?.follow_up ?? task.follow_up);
-  return Boolean(c && (c.options?.length || c.fields?.length || c.question?.trim()));
-};
-
-export const makeMsgId = (): string =>
-  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : `c-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-
+export const hasOpenClarifyCard = (task: HiveTask | null, outcome: TaskOutcome | null): boolean => { const c = !task || task.status === 'idle' || task.status === 'dropped' ? null : task.status === 'done' ? (outcome?.follow_up ?? task.follow_up) : (outcome?.clarify ?? task.clarify ?? outcome?.follow_up ?? task.follow_up); return Boolean(c && (c.options?.length || c.fields?.length || c.question?.trim())); };
+export const makeMsgId = (): string => typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `c-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 export const normTxt = (s: string): string => s.replace(/\s+/g, ' ').trim().toLowerCase();
+export const sessionKeyOf = (t: HiveTask): string => t.agent_role === 'external' && t.agent_name ? `x:${t.agent_name}` : Number(t.agent_id) > 0 ? `a:${t.agent_id}` : `t:${t.id}`;
+export const readOutbox = (s: Storage | null): OutboxEntry[] => { try { const p = JSON.parse(s?.getItem(OUTBOX_KEY) ?? '[]'); return Array.isArray(p) ? (p as OutboxEntry[]).filter((e) => e?.client_msg_id).slice(-50) : []; } catch { return []; } };
+export const defaultSessionTab = (sess: SidebarSessionSummary): ProjectTab => sess.waiting > 0 ? 'not_started' : sess.unreadDone > 0 ? 'done' : sess.working > 0 ? 'in_progress' : (sess.tasks.some(isTaskDone) ? 'done' : 'not_started');
 
-export const sessionKeyOf = (t: HiveTask): string =>
-  t.agent_role === 'external' && t.agent_name ? `x:${t.agent_name}` : Number(t.agent_id) > 0 ? `a:${t.agent_id}` : `t:${t.id}`;
-
-export const defaultSessionTab = (sess: SidebarSessionSummary): ProjectTab =>
-  sess.waiting > 0 ? 'not_started' : sess.unreadDone > 0 ? 'done' : sess.working > 0 ? 'in_progress' : (sess.tasks.some(isTaskDone) ? 'done' : 'not_started');
-
-export const readOutbox = (s: Storage | null): OutboxEntry[] => {
-  try {
-    const p = JSON.parse(s?.getItem(OUTBOX_KEY) ?? '[]');
-    return Array.isArray(p) ? (p as OutboxEntry[]).filter((e) => e?.client_msg_id).slice(-50) : [];
-  } catch {
-    return [];
-  }
-};
-
-export function buildStandaloneSessions(
-  visibleTasks: HiveTask[],
-  allProjects: HiveProject[],
-  projectSlugSet: Set<string>,
-  approvals: HiveApproval[],
-  vmConnected: boolean,
-): SidebarSessionSummary[] {
+export function buildStandaloneSessions(visibleTasks: HiveTask[], projects: HiveProject[], projectSlugSet: Set<string>, approvals: HiveApproval[], vmConnected: boolean): SidebarSessionSummary[] {
   const groups = new Map<string, HiveTask[]>();
-  for (const t of visibleTasks) {
-    const low = canonicalProjectSlug(t.project, allProjects).toLowerCase();
-    if (low && projectSlugSet.has(low)) continue;
-    const k = sessionKeyOf(t);
-    groups.set(k, [...(groups.get(k) ?? []), t]);
-  }
+  for (const t of visibleTasks) { const low = canonicalProjectSlug(t.project, projects).toLowerCase(); if (low && projectSlugSet.has(low)) continue; const k = sessionKeyOf(t); groups.set(k, [...(groups.get(k) ?? []), t]); }
   const out: SidebarSessionSummary[] = [];
   for (const [key, list] of groups) {
-    const sorted = [...list].sort((a, b) => Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0));
-    const rep = sorted.find(isOwnerWaiting) ?? sorted.find((x) => x.status === 'working') ?? sorted[0];
+    const sorted = [...list].sort((a, b) => Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0)), rep = sorted.find(isOwnerWaiting) ?? sorted.find((x) => x.status === 'working') ?? sorted[0];
     if (!rep) continue;
-    const waitIds = new Set(sorted.filter(isOwnerWaiting).map((x) => x.id));
-    const ids = new Set(sorted.map((x) => x.id));
-    out.push({
-      key,
-      title: cleanLabel(rep.session_title || rep.title || 'Session'),
-      taskId: rep.id,
-      projectSlug: rep.project ?? '',
-      rep,
-      tasks: sorted,
-      waiting: waitIds.size + approvals.filter((a) => a.task_id && ids.has(a.task_id) && !waitIds.has(a.task_id)).length,
-      unreadDone: sorted.filter((x) => isTaskDone(x) && isTaskUnread(x)).length,
-      working: sorted.filter((x) => x.status === 'working').length,
-      hasError: sorted.some((x) => isOwnerWaiting(x) && x.needs_is_error),
-      isCloud: isRowCloud(null, sorted, vmConnected),
-      latest: Math.max(...sorted.map((x) => Number(x.updated ?? x.at ?? 0))),
-    });
+    const waitIds = new Set(sorted.filter(isOwnerWaiting).map((x) => x.id)), ids = new Set(sorted.map((x) => x.id));
+    out.push({ key, title: cleanLabel(rep.session_title || rep.title || 'Session'), taskId: rep.id, projectSlug: rep.project ?? '', rep, tasks: sorted, waiting: waitIds.size + approvals.filter((a) => a.task_id && ids.has(a.task_id) && !waitIds.has(a.task_id)).length, unreadDone: sorted.filter((x) => isTaskDone(x) && isTaskUnread(x)).length, working: sorted.filter((x) => x.status === 'working').length, hasError: sorted.some((x) => isOwnerWaiting(x) && x.needs_is_error), isCloud: isRowCloud(null, sorted, vmConnected), latest: Math.max(...sorted.map((x) => Number(x.updated ?? x.at ?? 0))) });
   }
   return out.sort((a, b) => b.latest - a.latest || a.title.localeCompare(b.title));
 }
 
-export function buildProjectWaitingMap(
-  projects: HiveProject[],
-  visibleTasks: HiveTask[],
-  allTasks: HiveTask[],
-  approvals: HiveApproval[],
-): Record<string, number> {
-  const map: Record<string, number> = {};
-  for (const p of projects) {
-    const low = p.slug.toLowerCase();
-    const pts = visibleTasks.filter((t) => canonicalProjectSlug(t.project, projects).toLowerCase() === low);
-    const waitIds = new Set(pts.filter(isOwnerWaiting).map((t) => t.id));
-    map[low] = waitIds.size + approvals.filter((a) => {
-      const linked = a.task_id ? allTasks.find((x) => x.id === a.task_id) : null;
-      return canonicalProjectSlug(a.project ?? linked?.project, projects).toLowerCase() === low && (!a.task_id || !waitIds.has(a.task_id));
-    }).length;
-  }
-  return map;
+export function buildTaskStepper(taskId: number | null, cur: HiveTask | null, projectSlug: string, projectTab: ProjectTab, visibleTasks: HiveTask[], projects: HiveProject[]): TaskStepperSnapshot | null {
+  if (!taskId) return null;
+  const curCanon = canonicalProjectSlug(cur?.project ?? projectSlug, projects).toLowerCase(), curSess = !curCanon && cur ? sessionKeyOf(cur) : '';
+  const matchesTab = (t: HiveTask, tab: ProjectTab): boolean => tab === 'not_started' ? (isTaskNotStarted(t) || t.status === 'needs') : tab === 'in_progress' ? isTaskInProgress(t) : tab === 'done' ? isTaskDone(t) : true;
+  const sameProj = visibleTasks.filter((t) => { const tc = canonicalProjectSlug(t.project, projects).toLowerCase(); return curCanon ? tc === curCanon : (!tc && (!curSess || sessionKeyOf(t) === curSess)); });
+  const tabScoped = (curCanon || Boolean(curSess)) && projectTab !== 'prompts' && cur && matchesTab(cur, projectTab) ? sameProj.filter((t) => matchesTab(t, projectTab)) : sameProj;
+  const sorted = [...tabScoped].sort((a, b) => (projectTab === 'done' ? taskDisplayTime(b) - taskDisplayTime(a) : Number(b.updated ?? b.at ?? 0) - Number(a.updated ?? a.at ?? 0)) || b.id - a.id);
+  const ids = sorted.map((t) => t.id); if (!ids.includes(taskId)) ids.unshift(taskId);
+  const index = ids.indexOf(taskId), hasPrev = index > 0, hasNext = index >= 0 && index < ids.length - 1;
+  return { taskId, projectSlug: curCanon, index, total: ids.length, hasPrev, hasNext, prevId: hasPrev ? (ids[index - 1] ?? null) : null, nextId: hasNext ? (ids[index + 1] ?? null) : null, ids };
 }
