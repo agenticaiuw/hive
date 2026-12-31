@@ -4,9 +4,9 @@
   import { linkifyPlainText } from '../../lib/utils/format.js';
   import { handleHiveLinkClick } from '../../lib/utils/hive-links.js';
 
-  let { task, clarify = null, why = '', need = '', isError = false, provider = '', hideWhy = false, onchoose, onsubmitted, onpark, onresume, onopenhivelink }: {
+  let { task, clarify = null, why = '', need = '', isError = false, provider = '', hideWhy = false, onchoose, onsubmitting, onrollback, onsubmitted, onpark, onresume, onopenhivelink }: {
     task: HiveTask; clarify?: ExtendedTaskClarify | TaskClarify | null; why?: string; need?: string; isError?: boolean; provider?: string; hideWhy?: boolean;
-    onchoose?: (opt: ClarifyOption, index: number) => void; onsubmitted?: (taskId: number) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void; onopenhivelink?: (href: string) => void;
+    onchoose?: (opt: ClarifyOption, index: number) => void; onsubmitting?: (taskId: number) => void; onrollback?: (taskId: number) => void; onsubmitted?: (taskId: number) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void; onopenhivelink?: (href: string) => void;
   } = $props();
 
   const isTrue = (v: unknown): boolean => ['true', 'yes', '1', 'on', 'confirmed'].includes(String(v ?? '').trim().toLowerCase());
@@ -63,19 +63,24 @@
     if (busy) return; busy = true; err = '';
     try { await fn(); } catch (e) { err = e instanceof Error ? e.message : fallbackErr; } finally { busy = false; }
   }
+  const sendClarifyOptimistic = (payload: Parameters<typeof submitStructuredClarify>[1], okMsg: string, fallbackErr: string, after?: () => void): Promise<void> => runBusy(async () => {
+    onsubmitting?.(task.id);
+    try { await submitStructuredClarify(task.id, payload); doneMsg = okMsg; after?.(); onsubmitted?.(task.id); }
+    catch (e) { onrollback?.(task.id); throw e; }
+  }, fallbackErr);
   const submitMap = (src: Record<string, string>): Promise<void> => {
     const answers = Object.fromEntries(fields.map((f) => [f.id, (src[f.id] ?? '').trim()]));
     const answer = fields.map((f) => `- ${f.label}: ${f.kind === 'toggle' ? (answers[f.id] ? (isTrue(answers[f.id]) ? 'Yes' : 'No') : '(blank)') : f.kind === 'confirm' ? (isTrue(answers[f.id]) ? 'Confirmed' : 'Not confirmed') : (answers[f.id] || '(blank)')}`).join('\n');
-    return runBusy(async () => { await submitStructuredClarify(task.id, { answers, answer }); doneMsg = 'Response submitted'; onsubmitted?.(task.id); }, 'Unable to submit response.');
+    return sendClarifyOptimistic({ answers, answer }, 'Response submitted', 'Unable to submit response.');
   };
   const submitFields = (): Promise<void> => { attempted = true; err = ''; if (missingIds.size > 0) return Promise.resolve(); if (!hasAnyInput) { err = 'Select an option or enter a response.'; return Promise.resolve(); } return submitMap(vals); };
   const approveRecommended = (): Promise<void> => { if (!canApproveRecommended) return Promise.resolve(); vals = { ...recVals }; attempted = true; err = ''; return submitMap(recVals); };
-  const pickOption = (opt: ClarifyOption, idx: number): Promise<void> => onchoose ? (onchoose(opt, idx), Promise.resolve()) : runBusy(async () => { await submitStructuredClarify(task.id, { choice: opt.value ?? opt.label, answer: opt.value ?? opt.label, detail: opt.detail, option_index: idx }); doneMsg = 'Choice submitted'; onsubmitted?.(task.id); }, 'Unable to send choice.');
+  const pickOption = (opt: ClarifyOption, idx: number): Promise<void> => onchoose ? (onchoose(opt, idx), Promise.resolve()) : sendClarifyOptimistic({ choice: opt.value ?? opt.label, answer: opt.value ?? opt.label, detail: opt.detail, option_index: idx }, 'Choice submitted', 'Unable to send choice.');
   const toggleCustom = (): void => { customOpen = !customOpen; err = ''; if (customOpen) queueMicrotask(() => customInputEl?.focus()); };
   const submitCustom = (): Promise<void> => {
     const txt = customText.trim();
     if (!txt) { err = 'Describe what to do instead.'; customInputEl?.focus(); return Promise.resolve(); }
-    return runBusy(async () => { await submitStructuredClarify(task.id, { choice: txt, answer: txt, custom: true, option_index: null }); doneMsg = 'Alternative sent'; customText = ''; customOpen = false; onsubmitted?.(task.id); }, 'Unable to send response.');
+    return sendClarifyOptimistic({ choice: txt, answer: txt, custom: true, option_index: null }, 'Alternative sent', 'Unable to send response.', () => { customText = ''; customOpen = false; });
   };
   const handlePark = (): Promise<void> => runBusy(async () => { await parkTask(task.id); localStatus = 'idle'; onpark?.(task.id); }, 'Unable to park task.');
   const handleResume = (): Promise<void> => runBusy(async () => { await resumeTask(task.id); localStatus = 'resumed'; doneMsg = 'Task resumed'; onresume?.(task.id); }, 'Unable to resume task.');

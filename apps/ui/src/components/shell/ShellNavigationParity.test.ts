@@ -501,11 +501,95 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
     expect(host.querySelector('[data-sb-ctx="handoff-vm"]')).not.toBeNull();
     expect(host.querySelector('[data-sb-ctx="transfer-hive"]')).not.toBeNull();
     expect(host.querySelector('[data-sb-ctx="transfer-external"]')).not.toBeNull();
-    expect(host.querySelector('[data-sb-ctx="park"]')?.textContent).toContain('Pause task');
-    // Pause task immediately updates Sidebar row to show Paused and swaps menu button to Resume task
+    expect(host.querySelector('[data-sb-ctx="park"]')?.textContent).toContain('Pause project');
+    // Pause project immediately updates Sidebar row to show Paused and swaps menu button to Resume project
     host.querySelector<HTMLButtonElement>('[data-sb-ctx="park"]')!.click();
     flushSync();
     expect(host.querySelector('[data-project-slug="alpha"] [data-row-paused-lbl="1"]')?.textContent).toBe('Paused');
+    unmount(app);
+  });
+
+  it('Pause project parks all open tasks in the project and Resume project restores them', async () => {
+    const calls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      calls.push(url);
+      return okJson({ ok: true, prompts: [] });
+    });
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [
+        { id: 101, title: 'Working task', project: 'alpha', status: 'working', updated: 3000 },
+        { id: 102, title: 'Needs task', project: 'alpha', status: 'needs', need: 'Approve?', updated: 2900 },
+        { id: 103, title: 'Done task', project: 'alpha', status: 'done', updated: 2800 },
+      ],
+      subagents: [], approvals: [],
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+
+    host.querySelector<HTMLElement>('[data-project-slug="alpha"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+    flushSync();
+    expect(host.querySelector('[data-sb-ctx="park"]')?.textContent).toContain('Pause project');
+    host.querySelector<HTMLButtonElement>('[data-sb-ctx="park"]')!.click();
+    flushSync();
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-paused-lbl="1"]')?.textContent).toBe('Paused');
+    expect(store.state.tasks.find((t) => t.id === 101)?.status).toBe('idle');
+    expect(store.state.tasks.find((t) => t.id === 102)?.status).toBe('idle');
+    expect(store.state.tasks.find((t) => t.id === 103)?.status).toBe('done');
+    await vi.waitFor(() => {
+      expect(calls).toContain('/api/tasks/101/park');
+      expect(calls).toContain('/api/tasks/102/park');
+    });
+    expect(calls).not.toContain('/api/tasks/103/park');
+
+    host.querySelector<HTMLElement>('[data-project-slug="alpha"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+    flushSync();
+    expect(host.querySelector('[data-sb-ctx-status="1"]')?.textContent).toContain('(Paused)');
+    expect(host.querySelector('[data-sb-ctx="resume"]')?.textContent).toContain('Resume project');
+    host.querySelector<HTMLButtonElement>('[data-sb-ctx="resume"]')!.click();
+    flushSync();
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-paused-lbl="1"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(calls).toContain('/api/tasks/101/resume');
+      expect(calls).toContain('/api/tasks/102/resume');
+    });
+    unmount(app);
+  });
+
+  it('clears Needs input badges immediately on clarification submit before refresh completes', async () => {
+    let resolveClarify!: (res: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input);
+      if (url === '/api/tasks/201/clarify') {
+        return new Promise<Response>((res) => { resolveClarify = res; });
+      }
+      if (url === '/api/tasks/201/outcome') return Promise.resolve(okJson({ id: 201, title: 'Clarify task', project: 'alpha', status: 'needs', outcome: '', need: 'What next?' }));
+      return Promise.resolve(okJson({ ok: true, prompts: [] }));
+    });
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [{ id: 201, title: 'Clarify task', project: 'alpha', status: 'needs', need: 'What next?', updated: 3000 }],
+      subagents: [], approvals: [],
+    });
+    store.openTask(201);
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+    expect(store.projectWaitingBySlug.alpha).toBe(1);
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-wait]')?.textContent).toBe('1');
+    const inp = host.querySelector<HTMLInputElement>('[data-clarify-custom-input="1"]')!;
+    inp.value = 'Proceed carefully'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+    host.querySelector<HTMLButtonElement>('[data-clarify-custom-submit="1"]')!.click();
+    flushSync();
+    expect(store.projectWaitingBySlug.alpha).toBe(0);
+    expect(store.homeWaitingCount).toBe(0);
+    expect(host.querySelector('[data-project-slug="alpha"] [data-row-wait]')).toBeNull();
+    resolveClarify(okJson({ ok: true }));
+    await Promise.resolve();
     unmount(app);
   });
 });

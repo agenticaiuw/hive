@@ -17,13 +17,13 @@
   type OutcomeFile = { path: string; added?: number; removed?: number; diff?: string };
   type DetailOutcome = (TaskOutcome | ExtendedTaskOutcome) & { files?: OutcomeFile[]; setting_controls?: TaskSettingControl[]; controls?: TaskSettingControl[]; quote?: string; depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[]; needs_is_error?: boolean; provider?: string };
   export interface SameProjectStepper { index: number; total: number; canPrev: boolean; canNext: boolean; }
-  let { task, outcome, subagent = null, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onsubmitted, onend, ontoggleread }: {
+  let { task, outcome, subagent = null, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onsubmitting, onrollback, onsubmitted, onend, ontoggleread }: {
     task: HiveTask; outcome: DetailOutcome | null; subagent?: HiveSubagent | null; loading?: boolean; devMode: boolean; now: number; showInlineNav?: boolean; stepper?: SameProjectStepper | null;
     onback: () => void; onopenfile: (opts: { path: string; taskId?: number; commit?: string; diff?: string; line?: number }) => void;
     onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void; onopenhivelink?: (href: string) => void;
     onlightbox: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; onquote: (q: InlineQuotePayload) => void;
     onopentask?: (taskId: number) => void; onstep?: (delta: -1 | 1) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void;
-    onsubmitted?: (taskId: number) => void; onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
+    onsubmitting?: (taskId: number) => void; onrollback?: (taskId: number) => void; onsubmitted?: (taskId: number) => void; onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
   } = $props();
 
   let detailEl = $state<HTMLDivElement | null>(null), lastTid = 0, baseSig = '';
@@ -237,7 +237,7 @@
       {#if legacyHtmlFallback}<div class="muted" data-legacy-html-fallback="1">Legacy HTML widget (not rendered).</div>{:else if !taskProgress && (!origQuote || isDupQuote)}<div class="muted">{effStatus === 'working' ? 'Working on your request…' : 'No summary recorded yet.'}</div>{/if}
     {/if}
   </section>
-  {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} hideWhy={hasOutcomeBody} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} onchoose={(opt) => onquote({ id: `opt-${task.id}-${Date.now()}`, kind: 'decision', label: opt.label, text: opt.detail ? `${opt.label}: ${opt.detail}` : opt.label, taskId: task.id })} {onpark} {onresume} {onsubmitted} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
+  {#if effStatus === 'needs' || effStatus === 'idle' || activeClarify}<StructuredReviewCard {task} clarify={activeClarify} why={outcome?.why ?? task.why ?? ''} need={outcome?.need ?? task.need ?? ''} hideWhy={hasOutcomeBody} isError={Boolean(outcome?.needs_is_error ?? task.needs_is_error)} provider={outcome?.provider ?? ''} onchoose={(opt) => onquote({ id: `opt-${task.id}-${Date.now()}`, kind: 'decision', label: opt.label, text: opt.detail ? `${opt.label}: ${opt.detail}` : opt.label, taskId: task.id })} {onpark} {onresume} {onsubmitting} {onrollback} {onsubmitted} onopenhivelink={(h) => openHiveTarget(h)} />{/if}
   {#if codeFiles.length > 0}
     <section class="drawer" data-code-changes="1">
       <button type="button" class="drawer-toggle td-changes-toggle" data-code-changes-toggle="1" aria-expanded={showFiles} onclick={() => { showFiles = !showFiles; }}><span class="td-changes-l"><span>Code Changes</span><span class="faint tabular">{codeFiles.length}</span><ChevronIcon rotated={showFiles} /></span>{#if codeTotals.added > 0 || codeTotals.removed > 0}<span class="row-end tabular" data-code-changes-totals="1"><span class="diff-add">+{codeTotals.added}</span><span class="diff-del">-{codeTotals.removed}</span></span>{/if}</button>

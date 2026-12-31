@@ -115,6 +115,7 @@ pub fn answer_clarification_with_delivery(hive: &Arc<Hive>, task_id: i64, b: &Va
     } else {
         hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(ts, task_id));
     }
+    hive.bump();
     hive.message_task_with_delivery(task_id, 0, &reply, "owner", 0, desktop_delivered)?;
     hive.bump();
     let mut resp = json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "answer": answer_text.trim(), "custom": is_custom, "saved_preference": saved_pref});
