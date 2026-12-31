@@ -331,7 +331,8 @@ export function checkProductInvariants(readFn = readRel) {
   };
   // 1. Offline durable outbox (Mac + Web)
   must('apps/mac/DurableOutbox.swift', /class DurableOutboxStore[\s\S]*mac-outbox\.json[\s\S]*options:\s*\.atomic/, 'missing atomic DurableOutboxStore persistence');
-  must('apps/ui/src/lib/stores/hive.svelte.ts', /OUTBOX_KEY\s*=\s*'hive\.outbox\.v1'[\s\S]*async function flushOutbox\b/, 'missing Web durable outbox in hive.svelte.ts');
+  const hiveStoreSrc = `${readOne('apps/ui/src/lib/stores/hive-helpers.ts')}\n${readOne('apps/ui/src/lib/stores/hive.svelte.ts')}`;
+  must('apps/ui/src/lib/stores/hive.svelte.ts', /OUTBOX_KEY\s*=\s*'hive\.outbox\.v1'[\s\S]*async function flushOutbox\b/, 'missing Web durable outbox in hive.svelte.ts', hiveStoreSrc);
   must('apps/ui/src/App.svelte', /flushOutbox\(\)/, 'missing reconnect outbox flush in App.svelte');
   // 2. Voice WAV preservation across crash/shutdown/chunking
   must('apps/mac/VoiceEngine.swift', [/recoverPendingRecordingIfAny/, /recoveryMarkerURL/, /activeMarkerURL/], 'missing VoiceEngine WAV recovery/preservation markers', macPrefix('VoiceEngine'));
@@ -341,7 +342,7 @@ export function checkProductInvariants(readFn = readRel) {
   mustNot('apps/ui/src/components/views/PromptTimeline.svelte', /\b(?:v5-tl-subject|OwnerSubjectHeader|promptSubjectHeader|fabricatedSubject)\b/, 'forbidden fabricated subject header above owner prompt');
   // 4. Single sticky project nav tabs (shared Svelte 5 UI) + Mac thin-WKWebView cutover
   must('apps/ui/src/styles/app.css', /\.topbar\s*\{[^}]*position\s*:\s*sticky[^}]*top\s*:\s*0/, 'missing sticky .topbar project header');
-  must('apps/ui/src/components/shell/TopBar.svelte', /role="tablist"[\s\S]*?\{#each TABS as t/, 'project view must pin filter tabs directly in sticky header');
+  must('apps/ui/src/components/shell/TopBar.svelte', /role="tablist"[\s\S]*?\{#each (?:TABS|visibleTabs) as t/, 'project view must pin filter tabs directly in sticky header');
   const hiveIde = macPrefix('HiveIDE');
   must('apps/mac/HiveIDE.swift', /HiveWebShellView\s*\(/, 'Mac main window must host shared Svelte 5 UI via HiveWebShellView()', hiveIde);
   must('apps/mac/package.sh', /Contents\/Resources\/web/, 'package.sh must bundle shared Svelte 5 web assets into Contents/Resources/web');
