@@ -269,5 +269,9 @@ pub fn extract_substantive_inbox_prompt(raw: &str) -> Option<String> {
     Some(cap_chars(&clean, 800))
 }
 pub fn track_inbox_owner_prompts<S: AsRef<str>>(p: &Path, session: &str, msgs: &[S]) {
-    for raw in msgs { if let Some(prompt) = extract_substantive_inbox_prompt(raw.as_ref()) { set_pending_prompt(p, session, &prompt); } }
+    for raw in msgs {
+        let s = raw.as_ref().trim();
+        if s.starts_with("From owner") { super::store::set_flag_val(p, session, "hive_app_channel", true); }
+        if let Some(prompt) = extract_substantive_inbox_prompt(s) { set_pending_prompt(p, session, &prompt); }
+    }
 }

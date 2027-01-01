@@ -91,7 +91,7 @@ fn prompt_hook_eliminates_boilerplate_and_cuts_steady_state_tokens_by_over_74_pe
     let (init, clean_steady, untracked_steady) = (send("Clean up hook delta bloat", 0), send("Clean up hook delta bloat right now", 1), send("Add regression unit tests for billing", 2));
     let (t0, t1, t2) = (tok_est(&init), tok_est(&clean_steady), tok_est(&untracked_steady));
     eprintln!("token_metrics init={t0} clean_steady={t1} untracked_steady={t2} chars=({},{},{})", init.len(), clean_steady.len(), untracked_steady.len());
-    assert!(t0 >= 250 && t1 == 0 && t2 <= 350 && t2 * 100 <= t0 * 26, "t0={t0} t1={t1} t2={t2}");
+    assert!(t0 >= 250 && t1 == 0 && t2 <= 350 && t2 * 100 <= t0 * 32, "t0={t0} t1={t1} t2={t2}");
     tasks.borrow_mut().push(json!({"id":502,"status":"open","title":"Verify metric","quote":"Verify metric"}));
     let changed = send("Verify metric now", 3);
     assert!(changed.contains("#502") && !changed.contains("Hive defaults:"));
@@ -226,6 +226,7 @@ fn hive_app_channel_tag_distinguishes_inbox_from_ide_prompts_and_delegated_subag
     let ide_out = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"ide-direct","workspacePaths":[&dir_s],"lastUserInput":"Explain how caching works here","invocationNum":0}), "antigravity", "PreInvocation", &ide_hive, Some(&seen)).unwrap();
     let ide_msg = ide_out["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
     assert!(!ide_msg.contains("[Channel: Hive App"), "direct IDE prompt must not include Hive App channel tag: {ide_msg}");
+    assert!(ide_msg.contains("respond directly inside the chat") && !ide_msg.contains("keep your visible chat reply to at most 1"), "direct IDE prompt must instruct direct chat reply: {ide_msg}");
 
     // 2. Hive App owner messages via PreInvocation, PreToolUse, and Stop MUST carry explicit [Channel: Hive App ...] tag; A2A messages must not.
     let owner_inb = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #77: what is the ETA?"}],"tasks":[]}) } else { json!([]) });

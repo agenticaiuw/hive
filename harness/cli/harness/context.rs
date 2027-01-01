@@ -6,7 +6,7 @@ pub(super) use super::context_helpers::{
 use super::context_helpers::{append_bullets, append_open_tasks, fetch_scope, inject_brief, inject_rules, ws_defaults};
 use super::dispatch::{first_str, HookCtx};
 use super::hook_state::{self, conflict_notice, fnv1a, sync_transfer_flag};
-use super::{detect_agy_latest_reply, live_sync, mcp::Hive, post_edit, read_set, subagent_owner, DONE_INVARIANT};
+use super::{detect_agy_latest_reply, live_sync, mcp::Hive, post_edit, read_set, subagent_owner, DONE_INVARIANT, EXTERNAL_CHAT_DONE_INVARIANT};
 use serde_json::{json, Value};
 
 pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache) -> Option<Value> {
@@ -36,7 +36,7 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
             let _ = seen.key_repeated(&format!("opentasks:{session}="), &hook_state::tasks_list_sig(&tasks));
         }
         if reachable { inject_brief(&mut out, hive, folder, project, session); }
-        out += &format!("{}\n", ws_defaults(agy, in_ws, ""));
+        out += &format!("{}\n", ws_defaults(agy, in_ws, "", hook_state::has_flag(state_path, session, "hive_app_channel")));
         append_open_tasks(&mut out, &tasks);
         let is_compact = e["source"].as_str() == Some("compact");
         let (prompts, constraints) = hook_state::session_state(state_path, session);
@@ -57,10 +57,13 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
         let _ = inject_rules(&mut out, &raw_rs, ("after_compact", folder, "", true), (reachable, hive, session), seen, &[]);
         if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
         if reachable { inject_brief(&mut out, hive, folder, project, session); }
+        let mut is_hive_app = false;
         for m in &msgs {
             let raw = m["text"].as_str().unwrap_or("").trim();
+            if raw.starts_with("From owner") { is_hive_app = true; }
             if !raw.is_empty() && !prompt.contains(raw) { out += &format!("{}Message: {}\n", if raw.starts_with("From owner") { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() }, hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
         }
+        hook_state::set_flag_val(state_path, session, "hive_app_channel", is_hive_app);
         if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; }
         if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
         let tl = if reachable { hook_state::open_task_lines(&tasks) } else { hook_state::offline_open(state_path, session) };
@@ -69,7 +72,10 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
         append_bullets(&mut out, "Unfinished owner prompts for this session", &prompts);
         append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints);
         if !session.is_empty() { let _ = seen.mark_once(&format!("boilerplate:{session}")); let _ = seen.key_repeated(&format!("opentasks:{session}="), &hook_state::tasks_list_sig(&tasks)); }
-        if in_ws || !tl.is_empty() { out += &format!("Post-compaction recovery: finish all open tasks via `end_tasks`. {DONE_INVARIANT}\n"); }
+        if in_ws || !tl.is_empty() {
+            let inv = if hook_state::has_flag(state_path, session, "hive_app_channel") { DONE_INVARIANT } else { EXTERNAL_CHAT_DONE_INVARIANT };
+            out += &format!("Post-compaction recovery: finish all open tasks via `end_tasks`. {inv}\n");
+        }
         return emit(agy, out_event, &out);
     }
     if matches!(ctx.event, "UserPromptSubmit" | "PreInvocation") {
@@ -105,10 +111,13 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
             else if seen.list.iter().any(|k| k.starts_with(&ap)) { let _ = seen.key_repeated(&ap, ""); }
         }
         if need_full && !already_init { let c = read_set::format_contracts(rs_path, folder, 900); if !c.is_empty() { out += &format!("{c}\n"); } }
+        let mut is_hive_app = false;
         for m in &msgs {
             let raw = m["text"].as_str().unwrap_or("").trim();
+            if raw.starts_with("From owner") { is_hive_app = true; }
             if !raw.is_empty() && !prompt.contains(raw) { out += &format!("{}Message: {}\n", if raw.starts_with("From owner") { format!("{}\n", hook_state::HIVE_APP_CHANNEL_TAG) } else { String::new() }, hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
         }
+        hook_state::set_flag_val(state_path, session, "hive_app_channel", is_hive_app);
         if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; }
         if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
         if let Some(pf) = hive_rules::preflight_alignment_guidance(prompt, in_ws) { out += &format!("{pf}\n"); }
@@ -130,11 +139,11 @@ pub(super) fn handle_context_events(ctx: &HookCtx<'_>, hive: Hive, seen: &mut Se
                 let untracked = !prompt.trim().is_empty() && !prompt_tracked_in_session(hive, session, &tasks, prompt);
                 if untracked { hook_state::set_pending_prompt(state_path, prompt_sid, prompt); } else { hook_state::mark_prompt_cleared(state_path, prompt_sid, prompt); }
                 let still_untracked = untracked && hook_state::pending_prompt_full(state_path, prompt_sid).is_some();
-                if need_full && !already_init && need_bp { out += &format!("{}\n", ws_defaults(agy, true, &scope_arg)); }
+                if need_full && !already_init && need_bp { out += &format!("{}\n", ws_defaults(agy, true, &scope_arg, is_hive_app)); }
                 else if still_untracked { out += &format!("Hive: log new ask via `add_tasks{scope_arg}` before mutating or finishing (clarify genuine ambiguity via `ask_owner`).\n"); }
             } else {
                 hook_state::mark_task_recorded(state_path, prompt_sid, false);
-                if need_full && !already_init && need_bp { out += &format!("{}\n", ws_defaults(agy, false, "")); }
+                if need_full && !already_init && need_bp { out += &format!("{}\n", ws_defaults(agy, false, "", is_hive_app)); }
             }
         } else {
             hook_state::record_offline(state_path, session, prompt); hook_state::mark_task_recorded(state_path, prompt_sid, false);

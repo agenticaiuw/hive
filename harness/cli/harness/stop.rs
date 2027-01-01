@@ -2,7 +2,7 @@
 use super::context::{inbox_texts, inbox_url, prompt_tracked_in_session, send_telemetry, SeenCache};
 use super::dispatch::{first_str, HookCtx};
 use super::hook_state::{self, fnv1a, sync_transfer_flag};
-use super::{detect_agy_latest_reply, detect_agy_model_effort, detect_agy_subagent_origin, mcp::Hive, post_edit, preferences, subagent_owner, urlencode, DONE_INVARIANT};
+use super::{detect_agy_latest_reply, detect_agy_model_effort, detect_agy_subagent_origin, mcp::Hive, post_edit, preferences, subagent_owner, urlencode, DONE_INVARIANT, EXTERNAL_CHAT_DONE_INVARIANT};
 use hive_rules::{bloat_report_scoped, run_check_cmd, when_matches};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -83,7 +83,8 @@ pub(super) fn handle_stop(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache) -
     };
     if agy { if let Ok(v) = &open_res { sync_agy_reply_with(session, seen, hive, v, latest_reply.clone()); } }
     let open_slice = open_res.as_ref().ok().and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    if open_res.is_ok() && hook_state::actionable_open_tasks(open_slice).is_empty() {
+    let is_hive_app = hook_state::has_flag(state_path, session, "hive_app_channel");
+    if is_hive_app && open_res.is_ok() && hook_state::actionable_open_tasks(open_slice).is_empty() {
         if let Some((step, ref rep)) = latest_reply {
             if rep.chars().count() > 500 && !seen.mark_once(&format!("long_echo:{session}:{step}:{:016x}", fnv1a(rep))) {
                 hook_state::set_flag_val(state_path, session, "long_echo_remind", true);
@@ -91,7 +92,7 @@ pub(super) fn handle_stop(ctx: &HookCtx<'_>, hive: Hive, seen: &mut SeenCache) -
         }
     }
     let pending_untracked = open_res.is_ok().then(|| hook_state::pending_prompt_full(state_path, prompt_sid)).flatten().and_then(|(preview, full)| if prompt_tracked_in_session(hive, session, open_slice, &full) { hook_state::mark_prompt_cleared(state_path, prompt_sid, &full); None } else { Some(preview) });
-    let stop_mark_idle = match hook_state::evaluate_stop_gate_for(state_path, raw_sid, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
+    let stop_mark_idle = match hook_state::evaluate_stop_gate_for(state_path, raw_sid, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), if is_hive_app { DONE_INVARIANT } else { EXTERNAL_CHAT_DONE_INVARIANT }) {
         hook_state::StopDecision::Block(reason) => return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})),
         hook_state::StopDecision::Allow { mark_idle, skip_checks } => {
             if agy && ctx.primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } }
