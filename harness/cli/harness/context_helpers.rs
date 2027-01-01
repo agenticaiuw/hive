@@ -1,6 +1,7 @@
 //! Shared context helpers: SeenCache, rule/brief/vitals formatting, inbox URLs, and workspace defaults.
 use super::hook_state::{self, conflict_notice, sync_transfer_flag};
 use super::{detect_agy_model_effort, mcp::Hive, urlencode, write_atomic, DONE_INVARIANT, EXTERNAL_CHAT_DONE_INVARIANT, MEMORY_INVARIANT, RULE_CAPTURE};
+// @synthesis: branch ws_defaults on hive_app_channel so external-harness prompts reply directly in chat (supersedes 8dc851df).
 use hive_rules::select_context_rules;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};

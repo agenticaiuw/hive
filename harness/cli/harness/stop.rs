@@ -1,4 +1,5 @@
 //! Stop hook handler: delegated subagent completion, reply sync, stop-gate evaluation, rule/diff/bloat checks, and inbox wake.
+// @synthesis: gate long_echo_remind and DONE_INVARIANT on hive_app_channel so external-harness chat replies are not flagged (supersedes 8dc851df).
 use super::context::{inbox_texts, inbox_url, prompt_tracked_in_session, send_telemetry, SeenCache};
 use super::dispatch::{first_str, HookCtx};
 use super::hook_state::{self, fnv1a, sync_transfer_flag};

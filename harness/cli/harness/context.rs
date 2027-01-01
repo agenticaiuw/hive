@@ -1,4 +1,5 @@
 //! SessionStart, PreCompact, post-compaction recovery, UserPromptSubmit/PreInvocation, and steady-state inbox hooks.
+// @synthesis: track hive_app_channel per session so direct external-harness prompts reply in chat instead of end_tasks (supersedes 8dc851df).
 pub(super) use super::context_helpers::{
     emit, inbox_texts, inbox_url, is_heavy_tool_or_cmd, prompt_tracked_in_session,
     read_cached_vitals, send_telemetry, vitals_alert_lines, SeenCache,
