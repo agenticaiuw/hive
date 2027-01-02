@@ -75,6 +75,10 @@ pub fn save_policy(db: &Db, patch: &Value) -> Result<Value, String> {
         if !matches!(m.as_str(), "disabled" | "optional" | "strict") { return Err(format!("Invalid auth_mode '{r}'. Use disabled, optional, or strict.")); }
         p["auth_mode"] = json!(m);
     }
+    if let Some(s) = patch["pkg_path"].as_str() {
+        let t = s.trim();
+        if !t.is_empty() { super::enrollment::validate_pkg_path(t)?; }
+    }
     for &k in STR_KEYS { if let Some(s) = patch[k].as_str() { p[k] = json!(s.trim()); } }
     for k in ["enrollment_server_url", "enrollment_scep_url"] { if let Some(s) = patch[k].as_str() { p[k] = json!(validate_worker_url(s)?); } }
     for k in ["apns_sandbox", "apns_dry_run", "require_mtls_on_santa", "require_mtls_on_ext"] { if let Some(b) = patch[k].as_bool() { p[k] = json!(b); } }

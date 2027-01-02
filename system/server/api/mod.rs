@@ -87,6 +87,14 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
 
 fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     let parts: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    // Strictly scoped public download for the signed Hive.pkg installer (Apple MDM InstallEnterpriseApplication).
+    // Never exempts sibling /api/autopilot/* or /api/* routes, trailing slashes, or traversal variants.
+    if req.path == crate::mdm::PUBLIC_HIVE_PKG_PATH && matches!(req.method.as_str(), "GET" | "HEAD") {
+        if req.headers.get("host").is_some_and(|h| h.chars().any(|c| c.is_whitespace() || c.is_control() || c == ';')) {
+            return Res::err(400, "Malformed host header.");
+        }
+        return crate::mdm::handle_public_pkg(&hive.db, &req);
+    }
     // Device-facing Apple MDM/DDM, North Pole Santa Sync, and CRX3 extension endpoints accept
     // requests addressed to the owner's self-hosted hostname while blocking malformed Host headers.
     if matches!(parts.first().copied(), Some("mdm" | "santa" | "ext")) {

@@ -1,14 +1,18 @@
 //! `com.apple.mdm` enrollment `.mobileconfig` builder and `Hive.pkg` handler (zero hardcoded secrets/URLs).
 
 use super::profiles::{det_uuid, plist_wrap, xml_escape};
-use crate::{db::config::{validate_worker_url, AutopilotConfig}, http::Res};
+use crate::{db::{config::{validate_worker_url, AutopilotConfig}, Db}, http::{Req, Res}};
 use hive_protocol::b64;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 pub const ENROLLMENT_PROFILE_ID: &str = "app.hive.autopilot.enrollment";
+pub const PUBLIC_HIVE_PKG_PATH: &str = "/api/autopilot/Hive.pkg";
+const PKG_CACHE_CONTROL: &str = "public, max-age=300";
 const MAX_PKG_BYTES: u64 = 512 * 1024 * 1024;
+const PKG_NOT_AVAILABLE: &str = "Hive.pkg is not available.";
 
 fn pstr<'a>(policy: &'a Value, k: &str) -> &'a str { policy[k].as_str().unwrap_or("").trim() }
 
@@ -52,22 +56,98 @@ pub fn build_enrollment_profile(cfg: &AutopilotConfig, policy: &Value, fallback_
     Ok(plist_wrap(&format!("<dict><key>PayloadType</key><string>Configuration</string><key>PayloadVersion</key><integer>1</integer><key>PayloadIdentifier</key><string>{ENROLLMENT_PROFILE_ID}</string><key>PayloadUUID</key><string>{}</string><key>PayloadDisplayName</key><string>Hive MDM Enrollment</string><key>PayloadOrganization</key><string>Hive Self-Hosted</string><key>PayloadRemovalDisallowed</key><false/><key>PayloadContent</key><array>{}</array></dict>", det_uuid(&format!("hive.mdm.enroll.root:{base}")), payloads.join("\n"))))
 }
 
-pub fn read_pkg(policy: &Value) -> Result<Vec<u8>, Res> {
+pub(super) fn validate_pkg_path(raw: &str) -> Result<PathBuf, String> {
+    let p = raw.trim();
+    if p.is_empty() || p.contains('\0') {
+        return Err("Invalid pkg_path.".into());
+    }
+    let path = Path::new(p);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("pkg_path must not contain parent-directory traversal.".into());
+    }
+    let is_pkg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pkg"));
+    if !is_pkg || path.file_name().is_none() {
+        return Err("pkg_path must point to a .pkg file.".into());
+    }
+    Ok(path.to_path_buf())
+}
+
+fn resolve_regular_pkg(policy: &Value) -> Result<(PathBuf, std::fs::Metadata), Res> {
     let p = pstr(policy, "pkg_path");
-    if p.is_empty() { return Err(Res::err(404, "Hive.pkg is not configured. Set pkg_path via POST /api/autopilot/policy.")); }
-    let m = std::fs::metadata(p).map_err(|_| Res::err(404, &format!("Configured Hive.pkg not found at {p}.")))?;
-    if !m.is_file() { return Err(Res::err(404, &format!("Configured pkg_path is not a regular file: {p}."))); }
-    if m.len() > MAX_PKG_BYTES { return Err(Res::err(413, "Configured Hive.pkg exceeds the 512 MB limit.")); }
-    std::fs::read(p).map_err(|e| Res::err(500, &format!("Failed reading Hive.pkg: {e}")))
+    if p.is_empty() { return Err(Res::err(404, PKG_NOT_AVAILABLE)); }
+    let path = validate_pkg_path(p).map_err(|_| Res::err(404, PKG_NOT_AVAILABLE))?;
+    let sym_meta = std::fs::symlink_metadata(&path).map_err(|_| Res::err(404, PKG_NOT_AVAILABLE))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(Res::err(404, PKG_NOT_AVAILABLE));
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Res::err(404, PKG_NOT_AVAILABLE));
+    };
+    let canon_parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let (Ok(canon_dir), Ok(canon_file)) = (std::fs::canonicalize(canon_parent), std::fs::canonicalize(&path)) else {
+        return Err(Res::err(404, PKG_NOT_AVAILABLE));
+    };
+    if canon_dir.join(name) != canon_file {
+        return Err(Res::err(404, PKG_NOT_AVAILABLE));
+    }
+    if sym_meta.len() > MAX_PKG_BYTES {
+        return Err(Res::err(413, "Hive.pkg exceeds the 512 MB limit."));
+    }
+    Ok((path, sym_meta))
+}
+
+pub fn read_pkg(policy: &Value) -> Result<Vec<u8>, Res> {
+    let (path, sym_meta) = resolve_regular_pkg(policy)?;
+    let file = std::fs::File::open(&path).map_err(|_| Res::err(404, PKG_NOT_AVAILABLE))?;
+    let fmeta = file.metadata().map_err(|_| Res::err(404, PKG_NOT_AVAILABLE))?;
+    if !fmeta.is_file() { return Err(Res::err(404, PKG_NOT_AVAILABLE)); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != sym_meta.dev() || fmeta.ino() != sym_meta.ino() {
+            return Err(Res::err(404, PKG_NOT_AVAILABLE));
+        }
+    }
+    if fmeta.len() > MAX_PKG_BYTES { return Err(Res::err(413, "Hive.pkg exceeds the 512 MB limit.")); }
+    let mut buf = Vec::with_capacity(fmeta.len() as usize);
+    file.take(MAX_PKG_BYTES + 1).read_to_end(&mut buf).map_err(|_| Res::err(500, "Failed reading Hive.pkg."))?;
+    if buf.len() as u64 > MAX_PKG_BYTES { return Err(Res::err(413, "Hive.pkg exceeds the 512 MB limit.")); }
+    Ok(buf)
 }
 
 pub fn pkg_metadata(policy: &Value) -> (String, u64) {
     read_pkg(policy).ok().map(|b| (Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect(), b.len() as u64)).unwrap_or_default()
 }
 
-pub fn serve_hive_pkg(policy: &Value) -> Res {
+fn pkg_response(len: u64, body: Vec<u8>) -> Res {
+    Res::new(200, "application/octet-stream", body)
+        .header("Content-Disposition", "attachment; filename=\"Hive.pkg\"")
+        .header("Content-Length", &len.to_string())
+        .header("Cache-Control", PKG_CACHE_CONTROL)
+        .header("X-Content-Type-Options", "nosniff")
+}
+
+pub fn serve_hive_pkg_req(policy: &Value, is_head: bool) -> Res {
+    if is_head {
+        return match resolve_regular_pkg(policy) {
+            Ok((_, meta)) => pkg_response(meta.len(), Vec::new()),
+            Err(res) => res,
+        };
+    }
     match read_pkg(policy) {
-        Ok(b) => Res::new(200, "application/octet-stream", b).header("Content-Disposition", "attachment; filename=\"Hive.pkg\"").header("X-Content-Type-Options", "nosniff"),
+        Ok(b) => pkg_response(b.len() as u64, b),
         Err(res) => res,
     }
+}
+
+pub fn serve_hive_pkg(policy: &Value) -> Res {
+    serve_hive_pkg_req(policy, false)
+}
+
+/// Public download handler for the signed `Hive.pkg` installer (strictly scoped to `GET`/`HEAD` exact path).
+pub fn handle_public_pkg(db: &Db, req: &Req) -> Res {
+    if req.path != PUBLIC_HIVE_PKG_PATH || !matches!(req.method.as_str(), "GET" | "HEAD") {
+        return Res::err(404, "not found");
+    }
+    serve_hive_pkg_req(&super::santa_policy::load_policy(db), req.method == "HEAD")
 }

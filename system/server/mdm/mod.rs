@@ -20,6 +20,7 @@ pub use crate::db::config::{
     autopilot_config_json as config_json, load_autopilot_config as load_config,
     save_autopilot_config as save_config,
 };
+pub use enrollment::{handle_public_pkg, PUBLIC_HIVE_PKG_PATH};
 pub use public_routes::handle_public;
 pub use santa_policy::{load_policy, save_policy};
 
@@ -43,12 +44,16 @@ pub struct MdmCtx<'a> {
 }
 
 pub(super) fn browser_ext_dir(state: &Path, repo: Option<&Path>) -> Option<PathBuf> {
+    browser_ext_dir_with_fallback(state, repo, repo.is_none().then(|| Path::new("/opt/hive/harness/browser")))
+}
+
+pub(super) fn browser_ext_dir_with_fallback(state: &Path, repo: Option<&Path>, system_fallback: Option<&Path>) -> Option<PathBuf> {
     if let Some(repo) = repo {
         let p = repo.join("harness/browser");
         if p.join("manifest.json").exists() { return Some(p); }
+    } else if let Some(fallback) = system_fallback {
+        if fallback.join("manifest.json").exists() { return Some(fallback.to_path_buf()); }
     }
-    let fallback = PathBuf::from("/opt/hive/harness/browser");
-    if fallback.join("manifest.json").exists() { return Some(fallback); }
     let state_ext = state.join("mdm/browser-ext");
     if state_ext.join("manifest.json").exists() { return Some(state_ext); }
     None

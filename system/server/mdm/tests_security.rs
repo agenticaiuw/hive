@@ -4,7 +4,7 @@ use super::profiles::build_macos_autopilot_profile_with_mode;
 use super::santa_policy::{build_preflight_response, load_policy, public_policy_json, save_policy, SantaMode};
 use super::*;
 use crate::db::config::{save_edge_config_db, AutopilotConfig};
-use crate::http::Req;
+use crate::http::{Req, Res};
 use hive_protocol::b64;
 use std::collections::HashMap;
 use std::process::Command;
@@ -43,6 +43,11 @@ fn browser_ext_dir_uses_harness_browser_not_retired_automation() {
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("manifest.json"), "{}").unwrap();
     assert!(browser_ext_dir(&tmp.join("state"), Some(&tmp)).is_none(), "retired automation/browser must be ignored");
+    let sys_fb = tmp.join("sys-fallback");
+    std::fs::create_dir_all(&sys_fb).unwrap();
+    std::fs::write(sys_fb.join("manifest.json"), "{}").unwrap();
+    assert!(browser_ext_dir_with_fallback(&tmp.join("state"), Some(&tmp), Some(&sys_fb)).is_none(), "explicit repo must not fall through to system fallback");
+    assert_eq!(browser_ext_dir_with_fallback(&tmp.join("state"), None, Some(&sys_fb)), Some(sys_fb));
     std::fs::create_dir_all(&new).unwrap();
     std::fs::write(new.join("manifest.json"), "{}").unwrap();
     assert_eq!(browser_ext_dir(&tmp.join("state"), Some(&tmp)), Some(new));
@@ -206,4 +211,126 @@ fn apns_wake_request_parse_dry_run_and_mock_transport_audit_event() {
     assert_eq!((res.status, res.apns_id.as_str()), (200, "apns-test-123"));
     assert_eq!(mock.0.lock().unwrap().as_ref().unwrap().topic, "com.apple.mgmt.External.override");
     assert_eq!(db.all("select kind from santa_events where machine_id='u1' and kind='apns_wake'", &[]).len(), 1);
+}
+
+#[test]
+fn public_hive_pkg_route_auth_scope_headers_and_traversal_guards() {
+    use std::sync::Arc;
+    let tmp = std::env::temp_dir().join(format!("hive-mdm-pubpkg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let state = tmp.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let db = Db::open(":memory:");
+    let hive = Arc::new(crate::hive::Hive::new(
+        db,
+        state,
+        None,
+        crate::hive::Engine::Codex { cmd: String::new(), env: vec![] },
+        "0.1.0".into(),
+        "http://127.0.0.1:8790".into(),
+    ));
+    let token = crate::util::random(16);
+    hive.db.run("insert into tokens(hash, node, at) values(?, 'test', 0)", args!(crate::util::hash(&token)));
+    let auth = format!("Bearer {token}");
+    fn hdr<'a>(res: &'a Res, k: &str) -> Option<&'a str> {
+        res.headers.iter().find(|(hk, _)| hk.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+    }
+    let call = |m: &str, path: &str, headers: Vec<(&str, &str)>, query: Vec<(&str, &str)>| {
+        let mut req = mk_req(m, path, headers, b"");
+        req.query = query.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        crate::api::handle(&hive, req)
+    };
+
+    // Unset pkg_path -> clean 404 without path/internal detail leaks
+    let r_unset = call("GET", "/api/autopilot/Hive.pkg", vec![("Host", "mdm.example.com")], vec![]);
+    assert_eq!(r_unset.status, 404);
+    let unset_body = String::from_utf8_lossy(&r_unset.body);
+    assert!(!unset_body.contains("pkg_path") && !unset_body.contains("POST /api/"), "unexpected leak: {unset_body}");
+
+    // save_policy rejects traversal, NUL, and non-.pkg paths, allows empty string to clear
+    let secret_file = tmp.join("secret.key");
+    std::fs::write(&secret_file, b"not-a-pkg").unwrap();
+    let trav = format!("{}/sub/../Hive.pkg", tmp.display());
+    assert!(save_policy(&hive.db, &json!({ "pkg_path": trav })).is_err());
+    assert!(save_policy(&hive.db, &json!({ "pkg_path": format!("{}/bad\0.pkg", tmp.display()) })).is_err());
+    assert!(save_policy(&hive.db, &json!({ "pkg_path": secret_file.to_str().unwrap() })).is_err());
+    assert!(save_policy(&hive.db, &json!({ "pkg_path": "" })).is_ok());
+
+    // Direct policy guards reject missing file, directory, symlink, traversal, and non-.pkg without leaking paths
+    let missing_pkg = tmp.join("missing.pkg");
+    let pkg_dir = tmp.join("dir.pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let real_pkg = tmp.join("Hive.pkg");
+    let payload = b"xar!signed-hive-pkg-fixture";
+    std::fs::write(&real_pkg, payload).unwrap();
+    #[cfg(unix)]
+    let link_pkg = {
+        let lp = tmp.join("link.pkg");
+        std::os::unix::fs::symlink(&real_pkg, &lp).unwrap();
+        lp
+    };
+    let mut bad_paths = vec![
+        missing_pkg.to_string_lossy().to_string(),
+        pkg_dir.to_string_lossy().to_string(),
+        secret_file.to_string_lossy().to_string(),
+        trav,
+    ];
+    #[cfg(unix)]
+    bad_paths.push(link_pkg.to_string_lossy().to_string());
+    for bad in bad_paths {
+        let res = super::enrollment::serve_hive_pkg_req(&json!({ "pkg_path": bad }), false);
+        assert_eq!(res.status, 404, "expected 404 for {bad}");
+        let body = String::from_utf8_lossy(&res.body);
+        assert!(!body.contains(&tmp.to_string_lossy().to_string()), "leaked tmp path in: {body}");
+        assert!(!body.contains("missing.pkg") && !body.contains("secret.key") && !body.contains("link.pkg"), "leaked filename in: {body}");
+    }
+
+    // Valid configured pkg -> GET & HEAD return 200 without auth even on external Host and with strict MDM auth
+    save_policy(&hive.db, &json!({ "pkg_path": real_pkg.to_str().unwrap(), "auth_mode": "strict" })).unwrap();
+    let r_get = call("GET", "/api/autopilot/Hive.pkg", vec![("Host", "mdm.example.com")], vec![("path", "/etc/passwd")]);
+    assert_eq!((r_get.status, r_get.ctype.as_str(), r_get.body.as_slice()), (200, "application/octet-stream", payload.as_slice()));
+    assert_eq!(hdr(&r_get, "Content-Disposition"), Some("attachment; filename=\"Hive.pkg\""));
+    assert_eq!(hdr(&r_get, "Content-Length"), Some(payload.len().to_string().as_str()));
+    assert_eq!(hdr(&r_get, "Cache-Control"), Some("public, max-age=300"));
+    assert_eq!(hdr(&r_get, "X-Content-Type-Options"), Some("nosniff"));
+
+    let r_head = call("HEAD", "/api/autopilot/Hive.pkg", vec![("Host", "mdm.example.com")], vec![]);
+    assert_eq!((r_head.status, r_head.ctype.as_str(), r_head.body.len()), (200, "application/octet-stream", 0));
+    assert_eq!(hdr(&r_head, "Content-Disposition"), Some("attachment; filename=\"Hive.pkg\""));
+    assert_eq!(hdr(&r_head, "Content-Length"), Some(payload.len().to_string().as_str()));
+    assert_eq!(hdr(&r_head, "Cache-Control"), Some("public, max-age=300"));
+    assert_eq!(hdr(&r_head, "X-Content-Type-Options"), Some("nosniff"));
+
+    // Malformed Host header blocked with 400
+    assert_eq!(call("GET", "/api/autopilot/Hive.pkg", vec![("Host", "mdm.example.com;evil")], vec![]).status, 400);
+
+    // Strict MDM check-in auth remains enforced
+    assert_eq!(call("POST", "/mdm/checkin", vec![("Host", "mdm.example.com")], vec![]).status, 401);
+
+    // Auth exemption stays strictly scoped to exact GET/HEAD /api/autopilot/Hive.pkg
+    for (m, p) in [
+        ("GET", "/api/autopilot/status"),
+        ("GET", "/api/autopilot/policy"),
+        ("GET", "/api/autopilot/pkg-manifest.plist"),
+        ("GET", "/api/autopilot/profile/macos.mobileconfig"),
+        ("GET", "/api/autopilot/profile/enrollment.mobileconfig"),
+        ("GET", "/api/autopilot/Hive.pkg/"),
+        ("GET", "/api/autopilot/Hive.pkg/extra"),
+        ("GET", "/api/autopilot/../autopilot/Hive.pkg"),
+        ("GET", "/api/autopilot/Hive.pkg/../../state"),
+        ("GET", "//api/autopilot/Hive.pkg"),
+        ("GET", "/api/autopilot/hive.pkg"),
+        ("POST", "/api/autopilot/Hive.pkg"),
+    ] {
+        assert_eq!(call(m, p, vec![("Host", "127.0.0.1:8790")], vec![]).status, 401, "expected 401 without auth for {m} {p}");
+        assert_eq!(call(m, p, vec![("Host", "mdm.example.com")], vec![]).status, 403, "expected 403 on external host for {m} {p}");
+    }
+    // Traversal variants also never resolve to Hive.pkg even when authenticated
+    assert_eq!(call("GET", "/api/autopilot/../autopilot/Hive.pkg", vec![("Host", "127.0.0.1:8790"), ("Authorization", &auth)], vec![]).status, 404);
+    assert_eq!(call("GET", "/api/autopilot/Hive.pkg/../../state", vec![("Host", "127.0.0.1:8790"), ("Authorization", &auth)], vec![]).status, 404);
+    // Defense-in-depth inside handle_public_pkg itself
+    assert_eq!(handle_public_pkg(&hive.db, &mk_req("GET", "/api/autopilot/Hive.pkg/", vec![], b"")).status, 404);
+    assert_eq!(handle_public_pkg(&hive.db, &mk_req("POST", "/api/autopilot/Hive.pkg", vec![], b"")).status, 404);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
