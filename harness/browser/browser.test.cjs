@@ -684,6 +684,8 @@ test('Chrome/Chromium native tabGroups groups agent tabs into one blue Hive grou
   // Auto-close via closeAllAgentTabs closes remaining agent tab 200, keeps taken-over 201, and clears group tracking.
   const closed = await h.ctx.closeAllAgentTabs();
   assert.deepEqual(plain(closed), [200]);
+  assert.equal(await h.ctx.RUN.browser_close({ tab: 200 }), 'Tab 200 is already closed.');
+  assert.equal(await h.ctx.RUN.browser_close({ tab: 999999 }), 'Tab 999999 is already closed.');
   assert.equal(h.ctx.hiveGroupIds.size, 0);
   assert.ok(h.tabs.has(201) && h.tabs.has(102) && h.tabs.has(101));
   assert.deepEqual([h.winCreated.length, h.winUpdated.length], [0, 0]);

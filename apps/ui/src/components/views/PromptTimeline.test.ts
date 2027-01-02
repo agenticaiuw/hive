@@ -260,4 +260,14 @@ describe('PromptTimeline scroll anchoring & stability (Svelte 5)', () => {
     expect(data.get('text/plain')).toContain('Image 1 (/api/files/1-shot.png)');
     unmount(comp);
   });
+
+  it('reconciles optimistic prompts with Attachment lines against server prompts without duplicating bubbles', async () => {
+    const { promptMatchesOptimistic } = await import('../../lib/stores/hive-helpers.js');
+    const op = { id: 'opt:1', at: 2000, text: 'Attachment: /api/files/1-a.png\nAttachment: /api/files/2-b.png\n\ncheck why duplicate', who: 'owner', tasks: [], _optimistic: true };
+    const sp = { id: 'req:10', at: 2050, text: 'check why duplicate', who: 'owner', attachments: [{ url: '/api/files/1-a.png' }, { url: '/api/files/2-b.png' }], tasks: [] };
+    expect(promptMatchesOptimistic(sp, op)).toBe(true);
+    const spImgOnly = { id: 'req:11', at: 2100, text: '', who: 'owner', attachments: [{ url: '/api/files/1-a.png' }], tasks: [] };
+    const opImgOnly = { id: 'opt:2', at: 2090, text: 'Attachment: /api/files/1-a.png', who: 'owner', tasks: [], _optimistic: true };
+    expect(promptMatchesOptimistic(spImgOnly, opImgOnly)).toBe(true);
+  });
 });

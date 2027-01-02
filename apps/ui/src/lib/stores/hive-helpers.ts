@@ -76,3 +76,13 @@ export function findSubagentRecord(subId: string, subagents: import('../types/hi
   const hit = numId > 0 ? (tasks.find((t) => t && t.is_subagent && (t.id === numId || Number(t.agent_id) === numId)) ?? tasks.find((t) => t && (t.id === numId || Number(t.agent_id) === numId))) : tasks.find((t) => t && t.is_subagent && String(t.agent_name || '').toLowerCase() === low);
   return hit ? { id: raw, name: cleanLabel(hit.agent_name || hit.title || 'Subagent') || 'Subagent', task_id: hit.id, project: hit.project ? canonicalProjectSlug(hit.project, projects) : undefined } : null;
 }
+
+const stripAttsForReconcile = (raw: string): string => String(raw || '').replace(/^\s*Attachment:\s*.*$/gim, '').replace(/^\s*\[Image\s+\d+(?::[^\]]*)?\]\s*$/gim, '').replace(/!\[[^\]]*\]\([^)\s]+\)/g, '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+export function promptMatchesOptimistic(sp: import('../types/hive.js').TimelinePrompt, op: import('../types/hive.js').TimelinePrompt): boolean {
+  if (op.client_msg_id && sp.client_msg_id === op.client_msg_id) return true;
+  if (Math.abs(Number(sp.at || 0) - Number(op.at || 0)) >= 300_000) return false;
+  const sn = stripAttsForReconcile(sp.text), on = stripAttsForReconcile(op.text);
+  const spAtts = (sp as { attachments?: unknown[] }).attachments;
+  return sn ? sn === on : (!String(op.text || '').trim() || (Array.isArray(spAtts) && spAtts.length > 0 && !on));
+}

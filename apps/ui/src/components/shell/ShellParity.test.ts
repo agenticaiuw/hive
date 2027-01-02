@@ -277,9 +277,9 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     const host = document.createElement('div'); document.body.appendChild(host);
     const app = mount(App, { target: host, props: { store, rp, disablePolling: true } }); flushSync();
 
-    // TopBar hides raw Not started / In progress counts, shows unread Done count, and shows alert waiting count on Not started when > 0
+    // TopBar hides raw Not started count, shows In progress count when > 0, unread Done count, and alert waiting count on Not started when > 0
     expect(host.querySelector('[data-tab-count="not_started"]')).toBeNull();
-    expect(host.querySelector('[data-tab-count="in_progress"]')).toBeNull();
+    expect(host.querySelector('[data-tab-count="in_progress"]')?.textContent).toBe('1');
     expect(host.querySelector('[data-tab-count="done"]')?.textContent).toBe('1');
     store.setStateForTest({
       projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
@@ -295,7 +295,7 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     });
     flushSync();
     expect(host.querySelector('[data-tab-count="not_started"]')?.textContent).toBe('1');
-    expect(host.querySelector('[data-tab-count="in_progress"]')).toBeNull();
+    expect(host.querySelector('[data-tab-count="in_progress"]')?.textContent).toBe('1');
     // Restore original alpha tasks so stepper checks below stay exact
     store.setStateForTest({
       projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }, { slug: 'beta', name: 'Beta', path: '/tmp/beta' }],
@@ -388,6 +388,12 @@ describe('Wave 1 Shell, API Contracts, Outbox, Auth, Approvals, and Same-Project
     expect(toggleBtn()?.getAttribute('title')).toBe('Toggle right panel (⌘⌥B / ⌘\\)');
     expect(toggleBtn()?.querySelector('kbd')).toBeNull();
     expect(toggleBtn()?.textContent?.trim()).toBe('');
+    expect(host.querySelector('[data-right-panel="alpha"]')).toBeNull();
+
+    // Clicking TopBar toggle button opens and closes right panel
+    toggleBtn()!.click(); flushSync();
+    expect(host.querySelector('[data-right-panel="alpha"]')).not.toBeNull();
+    toggleBtn()!.click(); flushSync();
     expect(host.querySelector('[data-right-panel="alpha"]')).toBeNull();
 
     // ⌘⌥B (including macOS Option-B glyph '∫') opens right panel even when dispatched from composer editor

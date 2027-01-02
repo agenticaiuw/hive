@@ -191,7 +191,7 @@ impl Hive {
         }
         for t in self.db.all("select id, coalesce(provider,'') as provider, coalesce(model,'') as model, coalesce(effort,'') as effort from tasks where agent_id=? and status in ('working','open','idle','needs','queued','waiting_on')", args!(aid)) {
             let (tid, tp, tm, te) = (t["id"].as_i64().unwrap_or(0), s(&t["provider"]), s(&t["model"]), s(&t["effort"]));
-            let (np, nm, ne) = (if prov.is_empty() { tp.clone() } else { prov.clone() }, if mdl.is_empty() { tm.clone() } else { mdl.clone() }, if eff.is_empty() { te.clone() } else { eff.clone() });
+            let (np, nm, ne) = (if tp.trim().is_empty() && !prov.is_empty() { prov.clone() } else { tp.clone() }, if tm.trim().is_empty() && !mdl.is_empty() { mdl.clone() } else { tm.clone() }, if te.trim().is_empty() && !eff.is_empty() { eff.clone() } else { te.clone() });
             if np != tp || nm != tm || ne != te {
                 self.db.run("update tasks set provider=?, model=?, effort=? where id=?", args!(np, nm, ne, tid));
                 changed = true;

@@ -6,7 +6,7 @@ import { EMPTY_RUNTIME_CATALOG, loadSavedRuntimeSelection, normalizeProviderId, 
 import { formatLocalPathRef } from '../utils/inline-quotes.js';
 import { readActiveDrafts, sameActiveDrafts, type ActiveDrafts } from '../utils/drafts.js';
 import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel, taskDisplayTime } from '../utils/format.js';
-import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, readOutbox, sessionKeyOf, STANDALONE_SLUGS, type TaskStepperSnapshot } from './hive-helpers.js';
+import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, promptMatchesOptimistic, readOutbox, sessionKeyOf, STANDALONE_SLUGS, type TaskStepperSnapshot } from './hive-helpers.js';
 
 const OUTBOX_KEY = 'hive.outbox.v1';
 export { canonicalProjectSlug, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, type TaskStepperSnapshot };
@@ -125,7 +125,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     const low = slug.toLowerCase(), opts = optimisticByScope[low]; if (!opts?.length) return;
     const nowTs = Date.now(), refreshedAt = timelineRefreshedAt[low] ?? 0;
     const kept = opts.filter((op) => {
-      const m = serverPrompts.some((sp) => (op.client_msg_id && sp.client_msg_id === op.client_msg_id) || (normTxt(sp.text) === normTxt(op.text) && Math.abs(Number(sp.at || 0) - Number(op.at || 0)) < 300_000));
+      const m = serverPrompts.some((sp) => promptMatchesOptimistic(sp, op));
       if (m && op.client_msg_id) persistOutbox(outboxEntries.filter((e) => e.client_msg_id !== op.client_msg_id));
       return !m && (op._offlineQueued || refreshedAt < op.at || nowTs - op.at < 180_000);
     });

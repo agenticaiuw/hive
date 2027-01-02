@@ -266,6 +266,34 @@ fn evidence_isolation_policy_gate_non_poisoning_stale_prompt_and_add_tasks_dedup
     let cancel_err = cancel_jh.join().unwrap().unwrap_err();
     assert!(cancel_err.contains("cancelled"), "cancel_device_call must unblock call_node immediately: {cancel_err}");
 
+    // 2c. A failed browser_close followed by a succeeding browser_close clears last_failed so end_task(done=true) passes.
+    let bc_sess = "claude:browser-close-recover";
+    let bc_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac',?,'close tab','{}','direct','')", args!(ts, bc_sess));
+    let bc_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(bc_sess, ts, ts));
+    let bc_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive','Close tab','close tab','[\"browser\"]','normal','working',?,'external',?,?)", args!(bc_req, bc_aid, ts, ts));
+    hive.db.run("insert or replace into nodes(id,kind,name,tools,seen) values('browser-close-test','browser','Safari',?,?)", args!(json!([{"name":"browser_close"}]).to_string(), ts));
+    let h_bc = Arc::clone(&hive);
+    let bc_worker = std::thread::spawn(move || {
+        for outcome in [
+            json!({"error": "Refused to run browser_close on tab 585917: that tab was opened by the owner"}),
+            json!({"text": "Closed."}),
+        ] {
+            let row = h_bc.wait_until(3000, || h_bc.db.get("select id from calls where node='browser-close-test' and tool='browser_close' and status='queued' order by id asc limit 1", &[])).unwrap();
+            h_bc.db.run("update calls set status='done', result=? where id=?", args!(outcome.to_string(), row["id"].as_i64().unwrap()));
+            h_bc.bump();
+        }
+    });
+    let err_bc = hive.call_device_tool("browser_close", &json!({"tab": 585917, "browser": "browser-close-test"}), bc_sess).unwrap_err();
+    assert!(err_bc.contains("Refused to run browser_close"), "got: {err_bc}");
+    assert!(hive.current_evidence(bc_aid).last_failed.as_deref().is_some_and(|e| e.starts_with("browser_close:")));
+    let end_err = hive.end_task(bc_tid, &json!({"done": true, "outcome": "Closed tab cleanly."})).unwrap_err();
+    assert!(end_err.contains("Last action failed (browser_close:"), "got: {end_err}");
+    let (ok_bc, _) = hive.call_device_tool("browser_close", &json!({"tab": 585918, "browser": "browser-close-test"}), bc_sess).unwrap();
+    assert_eq!(ok_bc, "Closed.");
+    bc_worker.join().unwrap();
+    assert!(hive.current_evidence(bc_aid).last_failed.is_none(), "succeeding browser_close must clear prior browser_close failure");
+    hive.end_task(bc_tid, &json!({"done": true, "outcome": "Closed agent tab cleanly."})).unwrap();
+
     // 3. runner.rs resolve_needs_add_task_prompt: NEVER resurrects ancient task["quote"] after transfer_to_hive or thread rollover!
     let fresh_rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Build glyph preview tool','{}','direct','')", args!(ts));
     let fresh_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Fresh','working',?,?)", args!(ts, ts));

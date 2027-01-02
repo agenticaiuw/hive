@@ -244,6 +244,13 @@ export const RUN = {
         return { closed: true, tab: tid, text: `Closed tab ${tid}.` };
       }
     }
+    if (id > 0 && typeof chrome.tabs?.get === 'function') {
+      const cur = await chrome.tabs.get(id).catch(() => null);
+      if (!cur) {
+        if (dropAgentTab(id)) syncAgentTabs();
+        return `Tab ${id} is already closed.`;
+      }
+    }
     throw new Error(`Refused to run browser_close on tab ${Number.isFinite(id) && id ? id : tab}: that tab was opened by the owner, not by an agent. Call browser_open(url, tab=0) to open a new background tab, or reuse a [Hive agent] tab you already opened.`);
   },
 };

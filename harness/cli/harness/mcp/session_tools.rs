@@ -165,9 +165,15 @@ fn run_add_tasks(ctx: &ToolCtx<'_>) -> ToolResult {
         let q = ctx.text("quote");
         if q.trim().is_empty() { title.clone() } else { q }
     };
+    let req_text = [sess_id.as_str(), agent_name.as_str()]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .find_map(|sid| hook_state::pending_prompt_full(&hook_state::default_path(), sid).map(|(_, full)| full))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| quote.clone());
     let req = match a["request"].as_i64() {
         Some(r) => r,
-        None => hive("POST", "/api/requests", Some(&json!({"text":quote,"node":crate::os::KIND,"agent":agent_name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
+        None => hive("POST", "/api/requests", Some(&json!({"text":req_text,"node":crate::os::KIND,"agent":agent_name,"context":{"folder":folder,"project":project}})))?["id"].as_i64().ok_or("Hive didn't save the request")?,
     };
     let mut body = json!({"request":req,"agent":agent_name,"project":project,"mode":"external","nodes":[crate::os::KIND]});
     let (exp_m, exp_e) = (ctx.text("model").trim().to_string(), ctx.text("effort").trim().to_string());
