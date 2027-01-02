@@ -82,11 +82,18 @@ mod tests {
         assert!(first_diff_summary(&first, &first).is_none());
         assert!(first_diff_summary("a\nb\n", "a\nc\n").unwrap().contains("line 2"));
 
-        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root")
-            .join("apps/ui/src/lib/contracts/generated.ts");
+        let target = {
+            let rel = Path::new("../../apps/ui/src/lib/contracts/generated.ts");
+            if rel.exists() {
+                rel.to_path_buf()
+            } else {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(Path::parent)
+                    .expect("workspace root")
+                    .join("apps/ui/src/lib/contracts/generated.ts")
+            }
+        };
         let committed = std::fs::read_to_string(&target)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", target.display()));
         assert_eq!(committed, first, "generated.ts drifted: {:?}", first_diff_summary(&first, &committed));
