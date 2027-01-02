@@ -47,7 +47,7 @@ run_cargo() {
 }
 
 echo "==> [1/8] Shared Svelte 5 app check, contracts TS codegen, tests & build"
-run_cargo run -p hive-contracts --bin gen-ts -- --check
+run_cargo run -p hive-contracts --bin gen-ts -- --check --out "$ROOT/apps/ui/src/lib/contracts/generated.ts"
 [ -d apps/ui/node_modules ] || npm --prefix apps/ui ci
 npm --prefix apps/ui run check
 npm --prefix apps/ui run test

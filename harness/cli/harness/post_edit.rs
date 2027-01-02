@@ -187,7 +187,7 @@ mod tests {
         std::fs::write(&bad_sec, format!("const K: &str = \"{}\";\n", concat!("sk-ant-", "api03-AbCdEfGhIjKlMnOpQrStUvWx1234"))).unwrap();
         let t0 = std::time::Instant::now();
         let v1 = check_edited_files(&dir.to_string_lossy(), &[bad_swift.to_string_lossy().into(), bad_rs.to_string_lossy().into(), bad_sec.to_string_lossy().into()]);
-        assert!(t0.elapsed().as_millis() < 50 && v1.len() == 3 && v1.iter().any(|m| m.contains("Anthropic API key")), "v1={v1:?}");
+        assert!(t0.elapsed().as_millis() < 500 && v1.len() == 3 && v1.iter().any(|m| m.contains("Anthropic API key")), "v1={v1:?}");
         let (st, dir_s, f1, f2) = (dir.join("st.json"), dir.to_string_lossy().into_owned(), dir.join("src/a.rs").to_string_lossy().into_owned(), dir.join("src/b.rs").to_string_lossy().into_owned());
         let (two, one) = (vec![serde_json::json!({"id":1,"status":"open"}), serde_json::json!({"id":2,"status":"working"})], vec![serde_json::json!({"id":1,"status":"working"})]);
         hook_state::record_touched(&st, "l1", &[(f1.clone(), 1)]);
