@@ -277,11 +277,9 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     const targets = resolveProjectResumeTargets(visibleTasks, state.projects, low, rec);
     if (!targets.length) { if (rec.length) writePausedProjectIds(storage, low, [], state.tasks, state.projects); return; }
     const ids = new Set(targets.map((t) => t.id)), prevById = new Map(targets.map((t) => [t.id, t]));
-    stateMutationEpoch += 1;
-    state = { ...state, tasks: state.tasks.map((t) => (ids.has(t.id) ? { ...t, status: 'open' } : t)) };
+    stateMutationEpoch += 1; state = { ...state, tasks: state.tasks.map((t) => (ids.has(t.id) ? { ...t, status: 'open' } : t)) };
     writePausedProjectIds(storage, low, [], state.tasks, state.projects);
-    const results = await Promise.allSettled(targets.map((t) => resumeTask(t.id)));
-    const failed = new Set(targets.filter((_, i) => results[i]?.status === 'rejected').map((t) => t.id));
+    const results = await Promise.allSettled(targets.map((t) => resumeTask(t.id))), failed = new Set(targets.filter((_, i) => results[i]?.status === 'rejected').map((t) => t.id));
     if (failed.size > 0) { state = { ...state, tasks: state.tasks.map((t) => (failed.has(t.id) ? (prevById.get(t.id) ?? t) : t)) }; writePausedProjectIds(storage, low, [...failed], state.tasks, state.projects); }
     resetStateEtag(); void refreshState(true);
   }
@@ -361,15 +359,11 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
       if (savedTab === 'prompts') void loadTimeline(resolved, undefined, { dedupe: true });
       return;
     }
-    const sessKey = selectedSessionKey || (curTask ? sessionKeyOf(curTask) : '');
-    const sess = sessKey ? standaloneSessions.find((s) => s.key === sessKey) : undefined;
+    const sessKey = selectedSessionKey || (curTask ? sessionKeyOf(curTask) : ''), sess = sessKey ? standaloneSessions.find((s) => s.key === sessKey) : undefined;
     if (sess) {
-      const savedTab = lastViewBySession[sess.key]?.tab ?? projectTab;
-      const nextTab: ProjectTab = savedTab && savedTab !== 'prompts' ? savedTab : defaultSessionTab(sess);
+      const savedTab = lastViewBySession[sess.key]?.tab ?? projectTab, nextTab: ProjectTab = savedTab && savedTab !== 'prompts' ? savedTab : defaultSessionTab(sess);
       route = 'project'; projectSlug = ''; selectedSessionKey = sess.key; projectTab = nextTab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
-      lastViewBySession[sess.key] = { tab: nextTab, taskId: null };
-      syncBrowserHash('replace'); refreshDrafts();
-      return;
+      lastViewBySession[sess.key] = { tab: nextTab, taskId: null }; syncBrowserHash('replace'); refreshDrafts(); return;
     }
     selectedTaskId = null; selectedSessionKey = ''; fallbackTask = null; focusedSubagent = null; route = 'home'; syncBrowserHash('replace'); refreshDrafts();
   }
@@ -485,14 +479,9 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     getTimeline: (slug: string): TimelinePrompt[] => { const low = slug.toLowerCase(), srv = timelineCache[low] ?? [], opts = optimisticByScope[low] ?? []; return opts.length ? [...srv, ...opts] : srv; },
     subagentsForProject: (slug: string): HiveSubagent[] => {
       if (!slug) return state.subagents;
-      const canonSlug = canonicalProjectSlug(slug, state.projects).toLowerCase();
-      if (!canonSlug) return [];
+      const canonSlug = canonicalProjectSlug(slug, state.projects).toLowerCase(); if (!canonSlug) return [];
       const pIds = new Set(state.tasks.filter((t) => canonicalProjectSlug(t.project, state.projects).toLowerCase() === canonSlug).map((t) => t.id));
-      return state.subagents.filter((s) => {
-        if (!s) return false;
-        const subCanon = canonicalProjectSlug(s.project, state.projects).toLowerCase();
-        return Boolean((subCanon && subCanon === canonSlug) || (s.task_id && pIds.has(s.task_id)) || (s.parent_task_id && pIds.has(s.parent_task_id)));
-      });
+      return state.subagents.filter((s) => Boolean(s && ((canonicalProjectSlug(s.project, state.projects).toLowerCase() === canonSlug) || (s.task_id && pIds.has(s.task_id)) || (s.parent_task_id && pIds.has(s.parent_task_id)))));
     },
     getTaskStepper, stepTask, bootAuth, applyUrlDeepLink, login, refreshState, refreshProviders, selectComposerProvider, selectComposerModel, selectComposerEffort, updateTaskRuntimeConfig, syncDevMode, toggleDevMode, loadOutcome, loadTimeline, loadOlderDone, toggleTaskRead, markAllReadAction, parkTaskAction, parkProjectAction, resumeProjectAction, clearTaskNeedsOptimistic, rollbackTaskNeedsOptimistic, commitTaskNeedsOptimistic, resumeTaskAction, endTaskAction, transferSessionAction, assignFolderAction, archiveProjectAction, retireSessionAction, pinTaskAction, respondApprovalAction, openProject, openSession, closeTaskDetail, openTask, openSettings, findSubagentById, queueQuote, handleComposerSubmit, flushOutbox, discardOutboxEntry, projectLabelFor,
   };
