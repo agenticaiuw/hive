@@ -1,5 +1,6 @@
 //! Authenticated Autopilot, LAN status, generated Mac apps, profile download, and Santa admin routes.
 
+use super::apns::{wake_device, CurlHttp2Transport};
 use super::enrollment::{build_enrollment_profile, pkg_metadata, serve_hive_pkg};
 use super::profiles::{build_ios_applock_wake_profile, build_ios_autopilot_profile, build_macos_autopilot_profile_with_mode, build_pkg_manifest_plist, build_windows_extension_policy_ps1, IOS_APPLOCK_ID};
 use super::santa_policy::{load_policy, policy_santa_mode, public_policy_json, save_policy};
@@ -104,6 +105,13 @@ pub fn handle_admin(ctx: &MdmCtx<'_>, req: &Req, parts: &[&str], b: &Value) -> O
             let host = if cfg.server_host.is_empty() { "127.0.0.1:8790" } else { &cfg.server_host };
             let (sha256, size) = pkg_metadata(&policy);
             Some(Res::new(200, "application/xml; charset=utf-8", build_pkg_manifest_plist(&format!("https://{host}/api/autopilot/Hive.pkg"), ctx.version, &sha256, size)))
+        }
+        ("POST", ["api", "autopilot", "devices", udid, "wake"]) => {
+            let dry_run = b["dry_run"].as_bool();
+            Some(match wake_device(ctx.db, &load_policy(ctx.db), udid, dry_run, &CurlHttp2Transport) {
+                Ok(res) => Res::json(&json!({"ok": res.status < 300, "status": res.status, "apns_id": res.apns_id, "reason": res.reason, "dry_run": res.dry_run})),
+                Err(e) => Res::err(400, &e),
+            })
         }
         ("POST", ["api", "autopilot", "devices", udid, "command"]) => {
             let ctype = s(&b["command_type"]);

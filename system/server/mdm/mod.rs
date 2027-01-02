@@ -2,6 +2,7 @@
 //! North Pole Security Santa Sync (FAA + CEL + netd telemetry), and pure-Rust CRX3 hosting.
 //! Runs directly inside `hive-server` when a device is not already managed by an external MDM add-on.
 
+pub mod apns;
 pub mod auth;
 pub mod enrollment;
 pub mod profiles;

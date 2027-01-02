@@ -175,3 +175,35 @@ fn enrollment_profile_and_hive_pkg_route_reuse_config_and_return_404_when_absent
     assert!(String::from_utf8_lossy(&enroll_res.body).contains("https://edge.example.workers.dev/mdm/connect"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn apns_wake_request_parse_dry_run_and_mock_transport_audit_event() {
+    use super::apns::{build_wake_request, parse_http_response, send_mdm_wake, token_to_hex, wake_device, ApnsConfig, ApnsResponse, ApnsTransport, ApnsWakeRequest};
+    use hive_protocol::b64;
+    use std::path::PathBuf;
+    struct MockTransport(std::sync::Mutex<Option<ApnsWakeRequest>>);
+    impl ApnsTransport for MockTransport {
+        fn send(&self, _cfg: &ApnsConfig, req: &ApnsWakeRequest) -> Result<ApnsResponse, String> {
+            *self.0.lock().unwrap() = Some(req.clone());
+            Ok(ApnsResponse { status: 200, apns_id: "apns-test-123".into(), reason: String::new(), dry_run: false })
+        }
+    }
+    assert_eq!(token_to_hex(&b64::encode(&[0xde, 0xad, 0xbe, 0xef])).unwrap(), "deadbeef");
+    let full_hex = "AB".repeat(32);
+    assert_eq!(token_to_hex(&full_hex).unwrap(), full_hex.to_ascii_lowercase());
+    let cfg = ApnsConfig { cert_path: PathBuf::from("/nonexistent/cert.pem"), key_path: PathBuf::from("/nonexistent/key.pem"), topic: "com.apple.mgmt.External.test".into(), sandbox: true, dry_run: false };
+    let req = build_wake_request(&cfg, &full_hex, "magic-uuid-1").unwrap();
+    assert_eq!(req.endpoint, format!("https://api.sandbox.push.apple.com/3/device/{}", full_hex.to_ascii_lowercase()));
+    assert_eq!(req.payload_json, r#"{"mdm":"magic-uuid-1"}"#);
+    let parsed = parse_http_response("HTTP/2 410\r\napns-id: abc-99\r\n\r\n{\"reason\":\"Unregistered\"}").unwrap();
+    assert_eq!((parsed.status, parsed.apns_id.as_str(), parsed.reason.as_str()), (410, "abc-99", "Unregistered"));
+    let dry = send_mdm_wake(&ApnsConfig { dry_run: true, ..cfg.clone() }, &full_hex, "magic-uuid-1", &MockTransport(std::sync::Mutex::new(None))).unwrap();
+    assert!(dry.dry_run && dry.status == 200);
+    let db = Db::open(":memory:");
+    db.run("insert into mdm_devices(udid, name, platform, os_version, push_magic, topic, token_b64, enrolled, last_seen) values('u1','Mac','macOS','15','magic-99','com.apple.mgmt.External.test',?,1,?)", args!(full_hex, now()));
+    let mock = MockTransport(std::sync::Mutex::new(None));
+    let res = wake_device(&db, &json!({"apns_topic": "com.apple.mgmt.External.override"}), "u1", Some(false), &mock).unwrap();
+    assert_eq!((res.status, res.apns_id.as_str()), (200, "apns-test-123"));
+    assert_eq!(mock.0.lock().unwrap().as_ref().unwrap().topic, "com.apple.mgmt.External.override");
+    assert_eq!(db.all("select kind from santa_events where machine_id='u1' and kind='apns_wake'", &[]).len(), 1);
+}
