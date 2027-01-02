@@ -216,3 +216,29 @@ fn duplicate_request_ids_with_distinct_prompts_emit_unique_timeline_ids() {
     assert!(ids.len() >= 2, "distinct owner prompts must both remain visible: {ids:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn concurrent_external_sessions_emit_session_labels_and_isolate_traces() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-ext2-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = crate::db::now();
+    let aid_a = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','external','antigravity:aaaa1111-0000','working',?,?)", args!(ts, ts));
+    let aid_b = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','external','antigravity:bbbb2222-0000','working',?,?)", args!(ts, ts));
+    let req_a = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','antigravity:aaaa1111-0000','First session prompt',?,'direct','ext2-proj')", args!(ts - 10_000, json!({"project":"ext2-proj"}).to_string()));
+    let req_b = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','antigravity:bbbb2222-0000','Second session prompt',?,'direct','ext2-proj')", args!(ts - 8_000, json!({"project":"ext2-proj"}).to_string()));
+    let t_a = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'ext2-proj','Task A','First session prompt','[\"mac\"]','normal','working',?,'external',?,?)", args!(req_a, aid_a, ts - 10_000, ts));
+    let t_b = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'ext2-proj','Task B','Second session prompt','[\"mac\"]','normal','working',?,'external',?,?)", args!(req_b, aid_b, ts - 8_000, ts));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'command','echo from-session-A')", args!(ts - 5_000, aid_a, t_a));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'command','echo from-session-B')", args!(ts - 4_000, aid_b, t_b));
+    let res = handle_project_timeline(&hive, "ext2-proj", &Req { method: "GET".into(), path: "/api/projects/ext2-proj/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: HashMap::new(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res.status, 200);
+    let body: Value = serde_json::from_slice(&res.body).unwrap();
+    let ps = body["prompts"].as_array().unwrap();
+    assert_eq!(ps.len(), 2);
+    assert_eq!((s(&ps[0]["session_key"]).as_str(), s(&ps[0]["session_label"]).as_str()), ("antigravity:aaaa1111-0000", "Antigravity · aaaa1111"));
+    assert_eq!((s(&ps[1]["session_key"]).as_str(), s(&ps[1]["session_label"]).as_str()), ("antigravity:bbbb2222-0000", "Antigravity · bbbb2222"));
+    assert_eq!((ps[0]["trace_summary"]["steps"].as_i64(), ps[1]["trace_summary"]["steps"].as_i64()), (Some(1), Some(1)), "each session's log must attach to its own prompt even without request_id on the log");
+    std::fs::remove_dir_all(&dir).ok();
+}

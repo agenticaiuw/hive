@@ -24,6 +24,16 @@ impl<'a> ToolCtx<'a> {
         let me_f = canonical_folder(&self.me.folder);
         let mut f = if !explicit_f.is_empty() { explicit_f } else { me_f };
         let raw = self.text("session");
+        let h_kind = harness_kind(&self.me.name);
+        let env_sid = match h_kind {
+            "antigravity" => std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok(),
+            "claude" => std::env::var("CLAUDE_SESSION_ID").ok(),
+            "codex" => std::env::var("CODEX_THREAD_ID").ok(),
+            _ => None,
+        }
+        .or_else(|| (!cfg!(test)).then(|| std::env::var("HIVE_SESSION_ID").ok()).flatten())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
         let (bare, agent) = if !raw.trim().is_empty() {
             let s = raw.trim().to_string();
             let h = harness_kind(&self.me.name);
@@ -31,7 +41,12 @@ impl<'a> ToolCtx<'a> {
             let b = s.split_once(':').map(|(_, r)| r.to_string()).unwrap_or(s);
             (b, ag)
         } else if !self.me.pinned {
-            if let Some((b, ag, lf)) = sessions_file().and_then(|p| lookup_session_at(&p, &self.me.name, &f)) {
+            if let Some(es) = env_sid {
+                let h = harness_kind(&self.me.name);
+                let ag = if es.contains(':') || h.is_empty() { es.clone() } else { format!("{h}:{es}") };
+                let b = es.split_once(':').map(|(_, r)| r.to_string()).unwrap_or(es);
+                (b, ag)
+            } else if let Some((b, ag, lf)) = sessions_file().and_then(|p| lookup_session_at(&p, &self.me.name, &f)) {
                 if !lf.is_empty() && canonical_folder(&self.text("folder")).is_empty() { f = lf; }
                 (b, ag)
             } else {

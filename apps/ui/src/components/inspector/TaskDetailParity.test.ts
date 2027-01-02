@@ -67,17 +67,25 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(onquote).toHaveBeenCalledWith(items[0]);
     expect(onclose).toHaveBeenCalledTimes(1);
     const lbImg = host.querySelector<HTMLImageElement>('.lb-img')!;
+    const foot = host.querySelector<HTMLElement>('[data-lb-foot="1"]')!;
+    expect(foot.closest('.lb-frame')).toBeNull();
+    expect(foot.closest('.lb-stage')).not.toBeNull();
     expect(lbImg.getAttribute('draggable')).toBe('false');
+    expect(lbImg.style.cursor).toBe('default');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: '+' })); flushSync();
     expect(Number(lbImg.getAttribute('data-lb-zoom'))).toBeGreaterThan(1.2);
+    expect(lbImg.style.cursor).toBe('default');
     const frame = host.querySelector<HTMLElement>('.lb-frame')!;
     frame.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 100, clientY: 100 })); flushSync();
     expect(lbImg.getAttribute('data-lb-dragging')).toBe('1');
+    expect(lbImg.style.cursor).toBe('grabbing');
     window.dispatchEvent(new Event('pointerup')); flushSync();
     expect(lbImg.getAttribute('data-lb-dragging')).toBe('0');
+    expect(lbImg.style.cursor).toBe('default');
     frame.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 100, clientY: 100 })); flushSync();
     window.dispatchEvent(new Event('blur')); flushSync();
     expect(lbImg.getAttribute('data-lb-dragging')).toBe('0');
+    expect(lbImg.style.cursor).toBe('default');
     host.querySelector<HTMLButtonElement>('.lb-scrim')!.click(); flushSync();
     expect(onclose).toHaveBeenCalledTimes(2);
     unmount(lb);
@@ -537,6 +545,60 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(onopenfile).toHaveBeenNthCalledWith(2, { path: 'harness/cli/app_gen/ui.rs', taskId: 81, line: 15 });
     host.querySelector<HTMLElement>('a[data-hive-file="apps/ui/verify/deslop-dom.mjs"] code')!.click();
     expect(onopenfile).toHaveBeenNthCalledWith(3, { path: 'apps/ui/verify/deslop-dom.mjs', taskId: 81, line: 278 });
+    unmount(view);
+  });
+
+  it('zooms ImageLightbox toward cursor position on wheel and double-click, and supports hover-to-quote on outcome thumbnails', () => {
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const onclose = vi.fn(), onquote = vi.fn();
+    const lb = mount(ImageLightbox, { target: host, props: { image: { src: '/api/files/zoom.png', alt: 'Zoom target' }, onclose, onquote } });
+    flushSync();
+    const lbImg = host.querySelector<HTMLImageElement>('.lb-img')!;
+    const frame = host.querySelector<HTMLElement>('.lb-frame')!;
+    const backdrop = host.querySelector<HTMLElement>('.lb-backdrop')!;
+    // Image unscaled center at (300, 250)
+    vi.spyOn(lbImg, 'getBoundingClientRect').mockReturnValue({ left: 100, top: 100, width: 400, height: 300, right: 500, bottom: 400, x: 100, y: 100, toJSON: () => ({}) });
+
+    // Wheel zoom in at cursor (400, 300) -> offset (+100, +50) from center => panX < 0, panY < 0
+    backdrop.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -200, clientX: 400, clientY: 300 }));
+    flushSync();
+    expect(Number(lbImg.getAttribute('data-lb-zoom'))).toBeGreaterThan(1.5);
+    expect(lbImg.style.transform).toMatch(/translate3d\(-\d+(?:\.\d+)?px,\s*-\d+(?:\.\d+)?px,\s*0(?:px)?\)/);
+
+    // Double-click resets back to 1x and (0, 0)
+    frame.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 400, clientY: 300 }));
+    flushSync();
+    expect(lbImg.getAttribute('data-lb-zoom')).toBe('1.00');
+    expect(lbImg.style.transform).toContain('translate3d(0px,0px,0)');
+
+    // Double-click at (200, 200) -> offset (-100, -50) from center => zooms to 2x with positive panX, panY
+    frame.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+    flushSync();
+    expect(lbImg.getAttribute('data-lb-zoom')).toBe('2.00');
+    expect(lbImg.style.transform).toContain('translate3d(100px,50px,0) scale(2)');
+    unmount(lb);
+
+    // Hover-to-quote on outcome image thumbnails in TaskDetailView
+    const onlightbox = vi.fn(), onthumbQuote = vi.fn();
+    const view = mount(TaskDetailView, {
+      target: host,
+      props: {
+        task: { id: 82, title: 'Visuals', status: 'done' },
+        outcome: { id: 82, title: 'Visuals', status: 'done', outcome: 'Done.\n\n![Preview](/api/files/preview.png)' },
+        devMode: false, now: 1_700_000_000_000,
+        onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox, onquote: onthumbQuote,
+      },
+    });
+    flushSync();
+    const quoteBtn = host.querySelector<HTMLButtonElement>('[data-visual-quote="/api/files/preview.png"]')!;
+    expect(quoteBtn.textContent?.trim()).toBe('Quote');
+    quoteBtn.click(); flushSync();
+    expect(onthumbQuote).toHaveBeenCalledTimes(1);
+    expect(onthumbQuote.mock.calls[0]?.[0]).toMatchObject({ kind: 'image', label: 'Preview', src: '/api/files/preview.png' });
+    expect(onlightbox).not.toHaveBeenCalled();
+
+    host.querySelector<HTMLButtonElement>('.visual-thumb-btn')!.click(); flushSync();
+    expect(onlightbox).toHaveBeenCalledTimes(1);
     unmount(view);
   });
 });

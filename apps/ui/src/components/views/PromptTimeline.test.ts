@@ -270,4 +270,37 @@ describe('PromptTimeline scroll anchoring & stability (Svelte 5)', () => {
     const opImgOnly = { id: 'opt:2', at: 2090, text: 'Attachment: /api/files/1-a.png', who: 'owner', tasks: [], _optimistic: true };
     expect(promptMatchesOptimistic(spImgOnly, opImgOnly)).toBe(true);
   });
+
+  it('shows session badges and filters prompts by session when multiple sessions exist', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const comp = mount(PromptTimeline, {
+      target: host,
+      props: {
+        projectSlug: 'demo-app',
+        now: 10_000,
+        prompts: [
+          { id: 'req:1', at: 5000, text: 'Session A prompt', who: 'owner', session_key: 'antigravity:aaaa1111', session_label: 'Antigravity · aaaa1111', tasks: [] },
+          { id: 'req:2', at: 6000, text: 'Session B prompt', who: 'owner', session_key: 'antigravity:bbbb2222', session_label: 'Antigravity · bbbb2222', tasks: [] },
+        ],
+        tasks: [],
+        onopentask: vi.fn(),
+        onopenfile: vi.fn(),
+        onopenhivelink: vi.fn(),
+        oncontextmenu: vi.fn(),
+        onlightbox: vi.fn(),
+        onopensubagent: vi.fn(),
+        onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    expect(host.querySelectorAll('[data-prompt-session-badge]').length).toBe(2);
+    expect(host.querySelectorAll('[data-prompt-id]').length).toBe(2);
+    host.querySelector<HTMLButtonElement>('[data-prompt-session-filter="antigravity:aaaa1111"]')!.click();
+    flushSync();
+    expect(host.querySelectorAll('[data-prompt-id]').length).toBe(1);
+    expect(host.textContent).toContain('Session A prompt');
+    expect(host.textContent).not.toContain('Session B prompt');
+    unmount(comp);
+  });
 });

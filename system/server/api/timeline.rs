@@ -69,6 +69,9 @@ struct Prompt {
     request_id: i64,
     anchor_log_id: i64,
     anchor_task_id: i64,
+    agent_id: i64,
+    session_key: String,
+    session_label: String,
     derived: Vec<usize>,
 }
 
@@ -176,6 +179,17 @@ fn build_slice_traces(hive: &Hive, sc: &Scope, ps: &[Prompt], slice: &[usize], e
     for (pi, p) in ps.iter().enumerate() { if p.anchor_task_id > 0 && p.followup_task_id != p.anchor_task_id { tid_map.entry(p.anchor_task_id).or_insert(pi); } }
     let child_by_id: HashMap<i64, &Value> = sc.child_subs.iter().filter_map(|c| c["id"].as_i64().filter(|&n| n > 0).map(|id| (id, c))).collect();
     let slot = |at: i64, rid: i64| rid_prompt_slot(ps, &shared_rids, rid, at).or_else(|| ts_slot(ps, at, 2_000)).and_then(|pi| idx_to_pos.get(&pi).copied());
+    let slot_for_agent = |at: i64, rid: i64, aid: i64| -> Option<usize> {
+        if aid > 0 && ps.iter().any(|p| p.agent_id == aid) {
+            if let Some(pi) = rid_prompt_slot(ps, &shared_rids, rid, at).filter(|&i| ps[i].agent_id == aid)
+                .or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.agent_id == aid && p.at <= at).map(|(i, _)| i))
+                .or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.agent_id == aid && p.at <= at + 2_000).map(|(i, _)| i))
+            {
+                if let Some(&pos) = idx_to_pos.get(&pi) { return Some(pos); }
+            }
+        }
+        slot(at, rid)
+    };
     for r in &query_trace_logs(hive, sc, min_at.saturating_sub(5_000), end_at, &page_rids, enrich_git) {
         if s(&r["who"]) == "subagent" {
             let Ok(o) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
@@ -185,9 +199,15 @@ fn build_slice_traces(hive: &Hive, sc: &Scope, ps: &[Prompt], slice: &[usize], e
             let mut txts: Vec<String> = ["prompt", "name", "title", "summary", "activity"].into_iter().map(|k| s(&o[k])).collect();
             if let Some(c) = ch { txts.extend(["quote", "title", "progress", "outcome"].into_iter().map(|k| s(&c[k]))); }
             if let Some(pos) = sub_prompt_slot(ps, &tid_map, &shared_rids, &dtids, &txts, r["task_id"].as_i64().unwrap_or(0), r["request_id"].as_i64().unwrap_or(0), norm_ts(r["at"].as_i64().unwrap_or(0))).and_then(|pi| idx_to_pos.get(&pi).copied()) { push_trace_row(hive, sc, &mut trs[pos], r, enrich_git); }
-        } else if let Some(pos) = slot(norm_ts(r["at"].as_i64().unwrap_or(0)), r["request_id"].as_i64().unwrap_or(0)) { push_trace_row(hive, sc, &mut trs[pos], r, enrich_git); }
+        } else if let Some(pos) = slot_for_agent(norm_ts(r["at"].as_i64().unwrap_or(0)), r["request_id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0)) { push_trace_row(hive, sc, &mut trs[pos], r, enrich_git); }
     }
-    for (_, at, txt, dur) in collect_agy_transcript(hive, sc, (min_at > 0).then_some((min_at.saturating_sub(600_000), end_at))).0 { if let Some(pos) = slot(at, 0) { add_thinking(&mut trs[pos], at, txt, dur); } }
+    for (conv_id, at, txt, dur) in collect_agy_transcript(hive, sc, (min_at > 0).then_some((min_at.saturating_sub(600_000), end_at))).0 {
+        let pos = (!conv_id.is_empty())
+            .then(|| ps.iter().enumerate().rev().find(|(_, p)| p.session_key.ends_with(&conv_id) && p.at <= at).or_else(|| ps.iter().enumerate().rev().find(|(_, p)| p.session_key.ends_with(&conv_id) && p.at <= at + 2_000)).and_then(|(pi, _)| idx_to_pos.get(&pi).copied()))
+            .flatten()
+            .or_else(|| slot(at, 0));
+        if let Some(pos) = pos { add_thinking(&mut trs[pos], at, txt, dur); }
+    }
     for ch in &sc.child_subs {
         let mut dtids = vec![ch["backing_task_id"].as_i64().unwrap_or(0), ch["parent_task_id"].as_i64().unwrap_or(0), ch["id"].as_i64().unwrap_or(0)]; dtids.extend(parse_i64_list(&ch["target_tasks"]));
         let txts: Vec<String> = ["quote", "title", "progress", "outcome"].into_iter().map(|k| s(&ch[k])).collect();
@@ -244,7 +264,7 @@ fn render_timeline(hive: &Hive, sc: &Scope, limit: usize, before_at: i64) -> Val
         }).collect();
         let active_ucnt = tr.sub_map.values().filter(|v| norm_sub_st(&s(&v["status"])) == "working").count();
         let (scnt, ucnt, tcnt, tdur) = (tr.steps.len(), tr.sub_ord.len(), tr.thinking.len(), tr.thinking.iter().map(|(_, _, d)| *d).sum::<i64>());
-        json!({"id": p.id, "at": p.at, "text": p.text, "who": p.who, "sender_name": p.sender_name, "sender_project": p.sender_project, "sender_task_id": p.sender_task_id, "followup_task_id": p.followup_task_id, "followup_task_title": p.followup_task_title, "attachments": p.attachments, "tasks": tasks, "replies": [], "trace_summary": {"steps": scnt, "subagents": ucnt, "active_subagents": active_ucnt, "thinking": tcnt, "thinking_duration_ms": tdur, "has_trace": scnt + ucnt + tcnt > 0}})
+        json!({"id": p.id, "at": p.at, "text": p.text, "who": p.who, "sender_name": p.sender_name, "sender_project": p.sender_project, "sender_task_id": p.sender_task_id, "followup_task_id": p.followup_task_id, "followup_task_title": p.followup_task_title, "session_key": p.session_key, "session_label": p.session_label, "attachments": p.attachments, "tasks": tasks, "replies": [], "trace_summary": {"steps": scnt, "subagents": ucnt, "active_subagents": active_ucnt, "thinking": tcnt, "thinking_duration_ms": tdur, "has_trace": scnt + ucnt + tcnt > 0}})
     }).collect();
     json!({"project": sc.project, "task_id": sc.task_id, "lead_agent_id": sc.lead_agent_id, "total_prompts": total_prompts, "has_more": has_more, "next_before_at": next_before_at, "prompts": prompts})
 }

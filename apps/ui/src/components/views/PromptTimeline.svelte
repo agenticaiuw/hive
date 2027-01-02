@@ -113,6 +113,17 @@
     });
   });
 
+  let selectedSession = $state('');
+  const sessionOptions = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      const k = String(r.p.session_key || '').trim(), l = String(r.p.session_label || '').trim();
+      if (k && l && !map.has(k)) map.set(k, l);
+    }
+    return [...map.entries()].map(([key, label]) => ({ key, label }));
+  });
+  const visibleRows = $derived(selectedSession && sessionOptions.some((s) => s.key === selectedSession) ? rows.filter((r) => r.p.session_key === selectedSession) : rows);
+
   let activeScope = '', initialScrolledScope = '', initialScrolledServerScope = '', prevFirstId = '', prevLastId = '', prevCount = 0;
   let pendingAction: 'none' | 'initial' | 'bottom' | 'prepend' = 'none', prependPrevHeight = 0, prependPrevTop = 0, pinnedToBottom = true;
   $effect(() => {
@@ -234,7 +245,13 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="timeline-list" data-prompt-timeline="1" bind:this={listEl} onmouseup={() => { selPill = inspectSelection(); }} onkeyup={() => { selPill = inspectSelection(); }}>
   {#if showLoadEarlier}<div class="tl-more-wrap"><button type="button" class="btn ghost" data-load-earlier-prompts="1" disabled={loadingEarlier} onclick={() => void loadEarlier()}>{loadingEarlier ? 'Loading earlier prompts…' : 'Load earlier prompts'}</button></div>{/if}
-  {#each rows as item (item.key)}
+  {#if sessionOptions.length > 1}
+    <div class="tl-sess-bar" data-prompt-session-filters="1" role="group" aria-label="Filter prompts by session">
+      <button type="button" class={['tl-sess-chip', !selectedSession && 'active']} data-prompt-session-filter="" onclick={() => { selectedSession = ''; }}>All</button>
+      {#each sessionOptions as opt (opt.key)}<button type="button" class={['tl-sess-chip', selectedSession === opt.key && 'active']} data-prompt-session-filter={opt.key} onclick={() => { selectedSession = selectedSession === opt.key ? '' : opt.key; }}>{opt.label}</button>{/each}
+    </div>
+  {/if}
+  {#each visibleRows as item (item.key)}
     <div class="prompt-group" data-prompt-id={item.p.id}>
       {#if item.parsed.handoff}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -250,7 +267,7 @@
           {#each item.parsed.parts as pt, pi (pi)}{#if pi > 0}{' '}{/if}{#if pt.kind === 'fu'}{#if pt.taskId > 0}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="task" data-followup-chip={pt.taskId} onclick={() => onopentask(pt.taskId)}>Follow up on {pt.title}</button>{:else}<span class="iq-chip" data-quote-kind="task" data-followup-chip="0">Follow up on {pt.title}</span>{/if}{:else if pt.kind === 'quote'}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="iq-chip" data-quote-kind="text" data-prompt-quote="1" onclick={onBubbleClick}>{@html linkifyPlainText(pt.text)}</span>{:else if pt.kind === 'img'}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="image" data-prompt-image={pt.url} title={pt.name} onclick={() => openImg({ src: pt.url, alt: pt.name })}><span>{pt.label}</span></button>{:else if pt.kind === 'file'}<button type="button" class="iq-chip iq-chip-btn" data-quote-kind="file-line" data-prompt-file={pt.path} title={pt.path} onclick={() => onopenfile({ path: pt.path })}><FileTypeIcon path={pt.path} size={12} /><span>{pt.name}</span></button>{:else}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions --><span class="tl-text" onclick={onBubbleClick}>{@html linkifyPlainText(pt.text)}</span>{/if}{/each}
         </div>
       {/if}
-      {#if !item.parsed.handoff && item.p.at > 0}<span class="owner-meta tabular">{formatRelativeTime(item.p.at, now)}</span>{/if}
+      {#if !item.parsed.handoff && (item.p.at > 0 || (sessionOptions.length > 1 && item.p.session_label))}<span class="owner-meta tabular">{#if sessionOptions.length > 1 && item.p.session_label}<span class="pill tl-sess-badge" data-prompt-session-badge={item.p.session_key}>{item.p.session_label}</span>{/if}{#if item.p.at > 0}{formatRelativeTime(item.p.at, now)}{/if}</span>{/if}
       {#if item.tasks.length}
         <div class="flat-list">{#each item.tasks as t (t.live.id)}<button type="button" class={['flat-row', t.done && !t.unread && 'is-read']} data-task-row={t.live.id} onclick={() => onopentask(t.live.id)} oncontextmenu={(e) => { e.preventDefault(); oncontextmenu({ taskId: t.live.id, title: cleanLabel(t.live.title), isUnread: t.unread, x: e.clientX, y: e.clientY }); }}><span class="row-title">{cleanLabel(t.live.title)}</span><span class="row-end">{#if t.live.status === 'needs'}<span class="pill alert">Needs input</span>{:else if t.live.status === 'working'}<span class="pill accent tabular">{formatWallClockElapsed(t.live, now) || 'Working'}</span>{:else if t.unread}<span class="dot"></span>{/if}{#if t.done}<span class="tabular">{formatRelativeTime(taskDisplayTime(t.live), now)}</span>{/if}</span></button>{/each}</div>
       {/if}
@@ -272,6 +289,11 @@
 {#if !onlightbox}<ImageLightbox image={previewImg} onclose={() => { previewImg = null; }} />{/if}
 <style>
   .tl-more-wrap { display: flex; justify-content: center; padding-bottom: 10px; }
+  .tl-sess-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding-bottom: 10px; }
+  .tl-sess-chip { padding: 3px 9px; border-radius: var(--r-pill); font-size: var(--t-meta); color: var(--muted); background: var(--surface); border: 1px solid var(--line); }
+  .tl-sess-chip:hover { color: var(--text); border-color: var(--strong); }
+  .tl-sess-chip.active { background: var(--surface-2); color: var(--text); border-color: var(--strong); font-weight: 500; }
+  .tl-sess-badge { margin-right: 6px; font-size: 11px; padding: 1px 6px; }
   .tl-handoff-bar { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 6px 10px; border-radius: var(--r-control); background: var(--surface); border: 1px solid var(--line); font-size: var(--t-meta); cursor: pointer; }
   .tl-handoff-bar:hover { background: var(--surface-2); border-color: var(--strong); }
   .tl-handoff-lead { display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; }

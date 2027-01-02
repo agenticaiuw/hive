@@ -92,7 +92,8 @@ pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
     };
     let mk = |id: String, num_id: i64, at: i64, text: String, who: &'static str, sn: String, sp: String, stid: i64, fuid: i64, fut: String, atts: Vec<Value>, rid: i64, lid: i64, tid: i64| Prompt {
         id, num_id, at: norm_ts(at), clean_key: norm(&text), text, who, sender_name: sn, sender_project: sp, sender_task_id: stid,
-        followup_task_id: fuid, followup_task_title: fut, attachments: atts, request_id: rid, anchor_log_id: lid, anchor_task_id: tid, derived: vec![],
+        followup_task_id: fuid, followup_task_title: fut, attachments: atts, request_id: rid, anchor_log_id: lid, anchor_task_id: tid,
+        agent_id: 0, session_key: String::new(), session_label: String::new(), derived: vec![],
     };
 
     let derived_titles: HashSet<String> = sc.derived.iter().map(|d| norm(&s(&d["title"]))).filter(|x| !x.is_empty()).collect();
@@ -207,6 +208,43 @@ pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         }
     }
     ps.sort_by(|a, b| (a.at, a.num_id, &a.id).cmp(&(b.at, b.num_id, &b.id)));
+    let req_agents: HashMap<i64, String> = sc.requests.iter().filter_map(|r| {
+        let (rid, ag) = (r["id"].as_i64().unwrap_or(0), s(&r["agent"]).trim().to_string());
+        (rid > 0 && !ag.is_empty()).then_some((rid, ag))
+    }).collect();
+    let log_agents: HashMap<i64, i64> = sc.prompt_logs.iter().filter_map(|r| {
+        let (lid, aid) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0));
+        (lid > 0 && aid > 0).then_some((lid, aid))
+    }).collect();
+    let fmt_session = |raw: &str| -> (String, String) {
+        let t = raw.trim();
+        for (pfx, lbl) in [("antigravity:", "Antigravity"), ("agy:", "Antigravity"), ("claude:", "Claude"), ("codex:", "Codex"), ("cursor:", "Cursor"), ("gemini:", "Gemini")] {
+            if let Some(rest) = t.strip_prefix(pfx) {
+                let short_id = rest.chars().take(8).collect::<String>();
+                let key = if pfx == "agy:" { format!("antigravity:{rest}") } else { t.to_string() };
+                return (key, if short_id.is_empty() { lbl.into() } else { format!("{lbl} · {short_id}") });
+            }
+        }
+        ("hive".into(), "Hive".into())
+    };
+    for p in &mut ps {
+        let mut aid = if p.anchor_log_id > 0 { log_agents.get(&p.anchor_log_id).copied().unwrap_or(0) } else { 0 };
+        let mut raw_sess = if p.request_id > 0 { req_agents.get(&p.request_id).cloned().unwrap_or_default() } else { String::new() };
+        for &ti in &p.derived {
+            if let Some(t) = sc.derived.get(ti) {
+                if aid == 0 { aid = t["agent_id"].as_i64().unwrap_or(0); }
+                if raw_sess.is_empty() && (s(&t["agent_role"]) == "external" || s(&t["mode"]) == "external") {
+                    raw_sess = s(&t["agent_name"]).trim().to_string();
+                }
+            }
+        }
+        p.agent_id = aid;
+        if !raw_sess.is_empty() || !p.derived.is_empty() {
+            let (sk, sl) = fmt_session(&raw_sess);
+            p.session_key = sk;
+            p.session_label = sl;
+        }
+    }
     let mut seen_ids = HashSet::new();
     for p in &mut ps {
         if !seen_ids.insert(p.id.clone()) {

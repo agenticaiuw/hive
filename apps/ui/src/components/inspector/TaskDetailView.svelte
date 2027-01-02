@@ -228,7 +228,7 @@
     {:else if hasOutcomeBody}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       {#if deliverable.summaryHtml}<div class="rich-md" onclick={handleRichClick}>{@html deliverable.summaryHtml}</div>{/if}
-      {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v (v.src)}<button type="button" onclick={() => onlightbox({ ...v, items: deliverable.visuals })}><img src={v.src} alt={v.alt} class="visual-thumb" /></button>{/each}</div>{/if}
+      {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v (v.src)}<div class="visual-thumb-wrap"><button type="button" class="visual-thumb-btn" onclick={() => onlightbox({ ...v, items: deliverable.visuals })}><img src={v.src} alt={v.alt} class="visual-thumb" /></button><button type="button" class="visual-quote-btn" data-visual-quote={v.src} aria-label={`Quote ${v.alt}`} onclick={(e) => { e.stopPropagation(); onquote({ id: `img-${Date.now()}`, kind: 'image', label: v.alt, src: v.src }); }}>Quote</button></div>{/each}</div>{/if}
     {:else}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       {#if taskProgress}<div class="td-progress" data-task-progress="1" onclick={handleRichClick}>{@html linkifyPlainText(taskProgress)}</div>{/if}
