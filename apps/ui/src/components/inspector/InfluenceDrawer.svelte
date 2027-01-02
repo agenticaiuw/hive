@@ -5,7 +5,10 @@
   import { handleHiveLinkClick } from '../../lib/utils/hive-links.js';
   let { influences, oneditsettings, onopenhivelink, onoverride }: { influences: TaskInfluence[]; oneditsettings: (focus: string) => void; onopenhivelink?: (href: string) => void; onoverride?: (inf: TaskInfluence, verdict: 'keep' | 'not_useful') => void } = $props();
   let verdicts = $state<Record<string, 'keep' | 'not_useful'>>({});
-  const rows = $derived(influences.map((inf) => { const k = `${inf.kind}:${inf.id}`; return { inf, k, v: verdicts[k] }; }));
+  const rows = $derived.by(() => {
+    const seen = new Set<string>();
+    return influences.filter((inf) => { const k = `${String(inf.kind || 'rule').toLowerCase()}:${inf.id}`; if (seen.has(k)) return false; seen.add(k); return true; }).map((inf) => { const k = `${String(inf.kind || 'rule').toLowerCase()}:${inf.id}`; return { inf, k, v: verdicts[k] }; });
+  });
   async function decide(inf: TaskInfluence, verdict: 'keep' | 'not_useful'): Promise<void> {
     verdicts = { ...verdicts, [`${inf.kind}:${inf.id}`]: verdict }; onoverride?.(inf, verdict);
     if (verdict === 'not_useful') try { if (inf.kind === 'rule') await overrideRule(inf.id); else await archiveMemory(inf.id); } catch {}

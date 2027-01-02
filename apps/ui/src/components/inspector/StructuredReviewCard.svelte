@@ -99,7 +99,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     {#if promptText && promptText !== whyText}<div class="muted" onclick={onLinkClick}>{@html linkifyPlainText(promptText)}</div>{/if}
     <div class="sr-acts">
-      {#if signedInAccounts.length > 0}{#each signedInAccounts as acc, i (acc.id)}<button type="button" class={['btn', (provider ? acc.id === provider : i === 0) && 'primary']} data-retry-provider={acc.id} disabled={busy} onclick={() => void handleRetry(acc.id)}>{provider && acc.id !== provider ? `Switch to ${acc.label || acc.id}` : `Retry with ${acc.label || acc.id}`}</button>{/each}
+      {#if signedInAccounts.length > 0}{#each signedInAccounts as acc, i (`${acc.id}:${i}`)}<button type="button" class={['btn', (provider ? acc.id === provider : i === 0) && 'primary']} data-retry-provider={acc.id} disabled={busy} onclick={() => void handleRetry(acc.id)}>{provider && acc.id !== provider ? `Switch to ${acc.label || acc.id}` : `Retry with ${acc.label || acc.id}`}</button>{/each}
       {:else}<button type="button" class="btn primary" data-retry-task={task.id} disabled={busy} onclick={() => void handleRetry(provider)}>Retry task</button>{/if}
       <button type="button" class="btn ghost sr-opt" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>
     </div>{#if err}<div class="sr-err-txt">{err}</div>{/if}
@@ -112,11 +112,11 @@
     {#if showWhy}<div class="muted" onclick={onLinkClick}>{@html linkifyPlainText(whyText)}</div>{/if}
     {#if fields.length > 0}
       <div class="sr-fields">
-        {#each fields as f (f.id)}
+        {#each fields as f, fi (`${f.id}:${fi}`)}
           <div class="sr-field" data-field-id={f.id}>
             {#if f.kind === 'choice' || f.kind === 'multi'}
               <div class="sr-lbl">{f.label}{#if f.required}<span class="sr-alert-lbl">Required</span>{/if}</div>
-              <div class="sr-acts">{#each normOpts(f.options) as o (o.value)}<button type="button" class={['btn sr-opt', isPicked(f, o.value) && 'sr-picked']} aria-pressed={isPicked(f, o.value)} data-field-opt={`${f.id}:${o.value}`} title={o.detail || undefined} onclick={() => { if (f.kind === 'multi') toggleMulti(f.id, o.value); else vals = { ...vals, [f.id]: vals[f.id] === o.value ? '' : o.value }; }}><span>{o.label}</span>{#if isRecommendedOpt(f, o)}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}</div>
+              <div class="sr-acts">{#each normOpts(f.options) as o, oi (`${o.value}:${oi}`)}<button type="button" class={['btn sr-opt', isPicked(f, o.value) && 'sr-picked']} aria-pressed={isPicked(f, o.value)} data-field-opt={`${f.id}:${o.value}`} title={o.detail || undefined} onclick={() => { if (f.kind === 'multi') toggleMulti(f.id, o.value); else vals = { ...vals, [f.id]: vals[f.id] === o.value ? '' : o.value }; }}><span>{o.label}</span>{#if isRecommendedOpt(f, o)}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}</div>
             {:else if f.kind === 'toggle' || f.kind === 'confirm'}
               <div class="sr-head"><span class="sr-lbl">{f.label}{#if f.kind === 'toggle' && recVals[f.id]}<span class="sr-rec-badge" data-recommended-badge="1">Recommended: {isTrue(recVals[f.id]) ? 'On' : 'Off'}</span>{/if}</span><button type="button" class={['btn sr-opt', isTrue(vals[f.id]) && 'sr-picked']} role={f.kind === 'toggle' ? 'switch' : 'checkbox'} aria-checked={isTrue(vals[f.id])} data-field-toggle={f.id} onclick={() => { vals = { ...vals, [f.id]: isTrue(vals[f.id]) ? 'false' : 'true' }; }}>{f.kind === 'confirm' ? (isTrue(vals[f.id]) ? 'Confirmed' : 'Mark confirmed') : (vals[f.id] === '' ? 'Not set' : isTrue(vals[f.id]) ? 'On' : 'Off')}</button></div>
             {:else if f.kind === 'textarea'}
@@ -130,7 +130,7 @@
       </div>
       <div class="sr-acts"><button type="button" class="btn primary" data-submit-review="1" disabled={busy} onclick={() => void submitFields()}>{busy ? 'Submitting…' : 'Submit response'}</button>{#if canApproveRecommended}<button type="button" class="btn" data-approve-recommended="1" disabled={busy} onclick={() => void approveRecommended()}>Approve recommended</button>{/if}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button>{#if effStatus === 'needs'}<button type="button" class="btn ghost sr-opt" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div>
     {:else if options.length > 0}
-      <div class="sr-acts">{#each options as opt, i (opt.label)}<button type="button" class="btn sr-opt" data-clarify-option={opt.value ?? opt.label} title={opt.detail || undefined} disabled={busy} onclick={() => void pickOption(opt, i)}><span>{opt.label}</span>{#if opt.recommended}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button>{#if effStatus === 'needs'}<button type="button" class="btn ghost sr-opt" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div>
+      <div class="sr-acts">{#each options as opt, i (`${opt.label}:${i}`)}<button type="button" class="btn sr-opt" data-clarify-option={opt.value ?? opt.label} title={opt.detail || undefined} disabled={busy} onclick={() => void pickOption(opt, i)}><span>{opt.label}</span>{#if opt.recommended}<span class="sr-rec-badge" data-recommended-badge="1">Recommended</span>{/if}</button>{/each}<button type="button" class="btn ghost sr-opt" data-clarify-custom-toggle="1" aria-expanded={customOpen} disabled={busy} onclick={toggleCustom}>What to do instead</button>{#if effStatus === 'needs'}<button type="button" class="btn ghost sr-opt" data-park-task={task.id} disabled={busy} onclick={() => void handlePark()}>Park for later</button>{/if}</div>
     {/if}
     {#if customOpen || (fields.length === 0 && options.length === 0 && effStatus === 'needs')}
       <div class="sr-custom" data-clarify-custom-form="1">

@@ -23,7 +23,11 @@
   $effect(() => { const slug = projectSlug; if (slug !== lastSlug) { lastSlug = slug; olderDone = []; loadingOlder = false; moreDone = true; threadToggles = {}; resuming = {}; resumed = {}; } });
   $effect(() => { const curTab = tab, slug = projectSlug; if (curTab !== 'prompts' && slug !== undefined && viewEl) { const host = (viewEl.closest('.workspace-scroll') as HTMLElement | null) ?? viewEl.parentElement; if (host && host !== document.body && host !== document.documentElement) host.scrollTop = 0; } });
 
-  const mergedTasks = $derived.by<ThreadTask[]>(() => { if (!olderDone.length) return tasks as ThreadTask[]; const seen = new Set(tasks.map((t) => t.id)); return [...tasks, ...olderDone.filter((t) => !seen.has(t.id))] as ThreadTask[]; });
+  const mergedTasks = $derived.by<ThreadTask[]>(() => {
+    const seen = new Set<number>(), out: ThreadTask[] = [];
+    for (const t of [...tasks, ...olderDone]) { if (!t || seen.has(t.id)) continue; seen.add(t.id); out.push(t as ThreadTask); }
+    return out;
+  });
   const doneTasks = $derived(mergedTasks.filter(isTaskDone).sort((a, b) => taskDisplayTime(b) - taskDisplayTime(a) || b.id - a.id));
   const toRow = (t: ThreadTask): RowItem => { const done = isTaskDone(t), unread = done && isTaskUnread(t); return { t, done, unread, elapsed: formatWallClockElapsed(t, now), parked: tab === 'not_started' && t.status === 'idle' && !resumed[t.id] }; };
   const threadGroups = $derived.by(() => {
@@ -89,7 +93,7 @@
       {#each threadGroups as g (g.rootKey)}
         <div class="pv-thread" data-thread-group={g.children.length ? g.rootKey : undefined}>
           {@render taskRow(g.parent, g.children.length, g.rootKey, g.expanded)}
-          {#if g.children.length > 0 && g.expanded}<div class="pv-children" data-thread-children={g.rootKey}>{#each g.children as c (c.t.id)}{@render taskRow(c, 0, g.rootKey, false)}{/each}</div>{/if}
+          {#if g.children.length > 0 && g.expanded}<div class="pv-children" data-thread-children={g.rootKey}>{#each g.children as c, ci (`${c.t.id}:${ci}`)}{@render taskRow(c, 0, g.rootKey, false)}{/each}</div>{/if}
         </div>
       {/each}
     </div>

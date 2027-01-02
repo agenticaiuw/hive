@@ -17,7 +17,7 @@
     <button type="button" class="drawer-toggle" aria-expanded={open} data-activity-toggle="1" onclick={() => { open = !open; }}><span>Activity</span><ChevronIcon rotated={open} /></button>
     {#if open}
       <div class="flat-list" data-activity-list="1">
-        {#each steps as st, i (st.id)}
+        {#each steps as st, i (`${st.id}:${i}`)}
           <button type="button" class="step-row" data-step-id={st.id} data-step-status={st.status} aria-expanded={st.output ? Boolean(expanded[st.id]) : undefined} onclick={(e) => { if (onLinkClick(e)) return; if (st.path) onopenfile({ path: st.path, diff: st.diff }); else if (st.output) expanded = { ...expanded, [st.id]: !expanded[st.id] }; }}>
             <span class="step-main"><span class="step-verb">{st.verb}</span>{#if st.path}<FileTypeIcon path={st.path} /><code class="step-path">{st.path}</code>{:else}<code class="step-path">{@html linkifyPlainText(st.target)}</code>{/if}</span>
             <span class="row-end tabular">{#if subLabel(i)}<span class="faint" data-step-subagent={subLabel(i)}>{subLabel(i)}</span>{/if}{#if st.added > 0}<span class="diff-add">+{st.added}</span>{/if}{#if st.removed > 0}<span class="diff-del">-{st.removed}</span>{/if}{#if st.status === 'running'}<span style="color:var(--accent)">Running</span>{:else if st.status === 'error'}<span class="diff-del">Failed</span>{:else if st.duration_ms}<span>{fmtMs(st.duration_ms)}</span>{/if}{#if fmtAge(st.at)}<span class="faint" data-step-time="1">{fmtAge(st.at)}</span>{/if}</span>

@@ -228,7 +228,7 @@
     {:else if hasOutcomeBody}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       {#if deliverable.summaryHtml}<div class="rich-md" onclick={handleRichClick}>{@html deliverable.summaryHtml}</div>{/if}
-      {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v (v.src)}<div class="visual-thumb-wrap"><button type="button" class="visual-thumb-btn" onclick={() => onlightbox({ ...v, items: deliverable.visuals })}><img src={v.src} alt={v.alt} class="visual-thumb" /></button><button type="button" class="visual-quote-btn" data-visual-quote={v.src} aria-label={`Quote ${v.alt}`} onclick={(e) => { e.stopPropagation(); onquote({ id: `img-${Date.now()}`, kind: 'image', label: v.alt, src: v.src }); }}>Quote</button></div>{/each}</div>{/if}
+      {#if deliverable.visuals.length > 0}<div class="outcome-visuals">{#each deliverable.visuals as v, vi (`${v.src}:${vi}`)}<div class="visual-thumb-wrap"><button type="button" class="visual-thumb-btn" onclick={() => onlightbox({ ...v, items: deliverable.visuals })}><img src={v.src} alt={v.alt} class="visual-thumb" /></button><button type="button" class="visual-quote-btn" data-visual-quote={v.src} aria-label={`Quote ${v.alt}`} onclick={(e) => { e.stopPropagation(); onquote({ id: `img-${Date.now()}`, kind: 'image', label: v.alt, src: v.src }); }}>Quote</button></div>{/each}</div>{/if}
     {:else}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       {#if taskProgress}<div class="td-progress" data-task-progress="1" onclick={handleRichClick}>{@html linkifyPlainText(taskProgress)}</div>{/if}
@@ -241,7 +241,7 @@
   {#if codeFiles.length > 0}
     <section class="drawer" data-code-changes="1">
       <button type="button" class="drawer-toggle td-changes-toggle" data-code-changes-toggle="1" aria-expanded={showFiles} onclick={() => { showFiles = !showFiles; }}><span class="td-changes-l"><span>Code Changes</span><span class="faint tabular">{codeFiles.length}</span><ChevronIcon rotated={showFiles} /></span>{#if codeTotals.added > 0 || codeTotals.removed > 0}<span class="row-end tabular" data-code-changes-totals="1"><span class="diff-add">+{codeTotals.added}</span><span class="diff-del">-{codeTotals.removed}</span></span>{/if}</button>
-      <div class="coll-body" data-code-changes-body="1" hidden={!showFiles}><div class="flat-list" data-edited-files="1">{#each codeFiles as f (f.path)}<button type="button" class="flat-row" data-open-edited-file={f.path} onclick={() => onopenfile({ path: f.path, taskId: task.id, diff: f.diff })}><span class="step-main"><FileTypeIcon path={f.path} /><code class="step-path">{f.path}</code></span><span class="row-end tabular"><span class="diff-add">+{f.added}</span><span class="diff-del">-{f.removed}</span></span></button>{/each}</div></div>
+      <div class="coll-body" data-code-changes-body="1" hidden={!showFiles}><div class="flat-list" data-edited-files="1">{#each codeFiles as f, fi (`${f.path}:${fi}`)}<button type="button" class="flat-row" data-open-edited-file={f.path} onclick={() => onopenfile({ path: f.path, taskId: task.id, diff: f.diff })}><span class="step-main"><FileTypeIcon path={f.path} /><code class="step-path">{f.path}</code></span><span class="row-end tabular"><span class="diff-add">+{f.added}</span><span class="diff-del">-{f.removed}</span></span></button>{/each}</div></div>
     </section>
   {/if}
   {#if controls.length > 0}
@@ -253,14 +253,14 @@
   {#if prereqs.length > 0}
     <section class="drawer" data-prereqs="1">
       <button type="button" class="drawer-toggle" data-prereqs-toggle="1" aria-expanded={showPrereqs} onclick={() => { showPrereqs = !showPrereqs; }}><span>Waiting on prerequisites</span><span class="faint tabular">{prereqs.length}</span><ChevronIcon rotated={showPrereqs} /></button>
-      {#if showPrereqs}<div class="td-acts">{#each prereqs as dep (dep.id)}<button type="button" class="btn" data-prereq-task={dep.id} onclick={() => openTaskTarget(dep.id)}>{dep.title}</button>{/each}</div>{/if}
+      {#if showPrereqs}<div class="td-acts">{#each prereqs as dep, di (`${dep.id}:${di}`)}<button type="button" class="btn" data-prereq-task={dep.id} onclick={() => openTaskTarget(dep.id)}>{dep.title}</button>{/each}</div>{/if}
     </section>
   {/if}
   {#if earlierRevs.length > 0}
     <section class="drawer" data-earlier-updates="1">
       <button type="button" class="drawer-toggle" data-earlier-updates-toggle="1" aria-expanded={isUpdatesOpen} onclick={() => { showEarlier = !isUpdatesOpen; }}><span>Updates</span><span class="faint tabular">{earlierRevs.length}</span><ChevronIcon rotated={isUpdatesOpen} /></button>
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      {#if isUpdatesOpen}<div class="td-updates-list">{#each earlierRevs as rev (rev.id || rev.rev)}<div class="td-upd-row" data-earlier-rev={rev.rev}><div class="td-upd-body">{#if rev.outcome}<div class="rich-md muted" onclick={handleRichClick}>{@html renderRichMarkdown(rev.outcome, { stripDiffs: true })}</div>{/if}</div><button type="button" class="td-upd-age faint tabular" onclick={() => { pinnedRev = rev.rev; }}>{fmtRevAge(rev.at) || 'now'}</button></div>{/each}</div>{/if}
+      {#if isUpdatesOpen}<div class="td-updates-list">{#each earlierRevs as rev, ri (`${rev.id || rev.rev}:${ri}`)}<div class="td-upd-row" data-earlier-rev={rev.rev}><div class="td-upd-body">{#if rev.outcome}<div class="rich-md muted" onclick={handleRichClick}>{@html renderRichMarkdown(rev.outcome, { stripDiffs: true })}</div>{/if}</div><button type="button" class="td-upd-age faint tabular" onclick={() => { pinnedRev = rev.rev; }}>{fmtRevAge(rev.at) || 'now'}</button></div>{/each}</div>{/if}
     </section>
   {/if}
   {#if origQuote && !isDupQuote && !inlineQuoteFallback}
