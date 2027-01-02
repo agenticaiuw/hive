@@ -45,6 +45,10 @@ impl Hive {
     }
 
     pub fn call_device_tool(self: &Arc<Self>, tool: &str, args: &Value, session: &str) -> Result<(String, Vec<String>), String> {
+        self.call_device_tool_with_key(tool, args, session, "")
+    }
+
+    pub fn call_device_tool_with_key(self: &Arc<Self>, tool: &str, args: &Value, session: &str, call_key: &str) -> Result<(String, Vec<String>), String> {
         let name = tool.trim();
         let allowed = Self::is_device_tool_name(name) && !matches!(name, "browser_type_password" | "mac_type_password" | "windows_type_password" | "mac_restore_phone_passcode");
         if !allowed {
@@ -57,7 +61,14 @@ impl Hive {
             .unwrap_or_else(|| (self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(sname, now(), now())), 0));
         self.fence_external_agent(aid)?;
         let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
-        let (ok, text, images) = self.run_tool_opts(name, args, aid, tid, false);
+        let call_args = if !call_key.trim().is_empty() && args.is_object() {
+            let mut m = args.clone();
+            m["_call_key"] = json!(call_key.trim());
+            m
+        } else {
+            args.clone()
+        };
+        let (ok, text, images) = self.run_tool_opts(name, &call_args, aid, tid, false);
         let hand_back = args["action"].as_str() == Some("hand_back") || matches!(name, "mac_hand_back" | "windows_hand_back");
         if hand_back { ops::expire_takeover_approvals(self, aid); }
         if hand_back || (!had_dev_lock && !matches!(name, "mac_take_over" | "windows_take_over")) {
@@ -70,8 +81,31 @@ impl Hive {
         if ok { Ok((text, images)) } else { Err(text) }
     }
 
+    pub fn cancel_device_call(&self, call_key: &str) -> bool {
+        let key = call_key.trim();
+        if key.is_empty() {
+            return false;
+        }
+        self.cancelled_device_calls.lock().unwrap().insert(key.to_string());
+        let call_id = self.active_device_calls.lock().unwrap().get(key).copied();
+        if let Some(id) = call_id {
+            self.db.run("update calls set status='cancelled', args='{}' where id=? and status in ('queued','sent','running')", args!(id));
+            self.bump();
+            return true;
+        }
+        false
+    }
+
     pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
         let (id, kind) = (s(&node["id"]), s(&node["kind"]));
+        let call_key = args.get("_call_key").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let mut clean_args = args.clone();
+        if let Some(obj) = clean_args.as_object_mut() {
+            obj.remove("_call_key");
+        }
+        if !call_key.is_empty() && self.cancelled_device_calls.lock().unwrap().remove(&call_key) {
+            return Err(format!("{tool} was cancelled after client timeout."));
+        }
         if id == PHONE_ID && !hive_protocol::phone::connected() && self.wait_until(3_000, || hive_protocol::phone::connected().then_some(())).is_none() {
             return Err("The iPhone is offline. Open Hive Phone first.".into());
         }
@@ -83,12 +117,27 @@ impl Hive {
                 return Err(format!("The owner's {kind} ({}) is offline, so {tool} can't run right now.", s(&node["name"])));
             }
         }
-        let call = self.db.run("insert into calls(node,tool,args,agent_id,at) values(?,?,?,?,?)", args!(id, tool, args.clone(), agent, now()));
+        if !call_key.is_empty() && self.cancelled_device_calls.lock().unwrap().remove(&call_key) {
+            return Err(format!("{tool} was cancelled after client timeout."));
+        }
+        let call = self.db.run("insert into calls(node,tool,args,agent_id,at) values(?,?,?,?,?)", args!(id, tool, clean_args, agent, now()));
+        if !call_key.is_empty() {
+            self.active_device_calls.lock().unwrap().insert(call_key.clone(), call);
+        }
         self.bump();
-        let done = self.wait_until(secs * 1000, || self.db.get("select result from calls where id=? and status='done'", args!(call)).map(|r| s(&r["result"])));
+        let done = self.wait_until(secs * 1000, || {
+            self.db
+                .get("select status, result from calls where id=? and status in ('done','cancelled')", args!(call))
+                .map(|r| (s(&r["status"]), s(&r["result"])))
+        });
+        if !call_key.is_empty() {
+            self.active_device_calls.lock().unwrap().remove(&call_key);
+            self.cancelled_device_calls.lock().unwrap().remove(&call_key);
+        }
         self.db.run("update calls set args='{}' where id=?", args!(call));
         match done {
-            Some(r) => Ok(serde_json::from_str(&r).unwrap_or(json!({ "text": r }))),
+            Some((st, _)) if st == "cancelled" => Err(format!("{tool} was cancelled after client timeout.")),
+            Some((_, r)) => Ok(serde_json::from_str(&r).unwrap_or(json!({ "text": r }))),
             None => {
                 self.db.run("update calls set status='timeout' where id=?", args!(call));
                 Err(if here().is_none() { format!("The {kind} went offline during {tool}: check, then try again.") } else { format!("The {kind} didn't answer {tool} within {secs}s.") })
@@ -102,6 +151,7 @@ impl Hive {
 
     fn run_tool_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> (bool, String, Vec<String>) {
         let call_epoch = self.runner_epoch(agent);
+        let call_start_seq = self.last_success_seq(agent);
         let (id, arguments) = (crate::util::random(12), if name.contains("password") { json!({}) } else { a.clone() });
         let edit_meta = hive_protocol::edit_diff::is_edit_tool(name).then(|| {
             let (p, low) = (hive_protocol::edit_diff::extract_edit_path(&arguments), name.to_ascii_lowercase());
@@ -152,7 +202,7 @@ impl Hive {
             }
             Err(e) => {
                 if !Self::is_policy_gate_error(&e) {
-                    self.record_evidence_for_epoch(agent, call_epoch, false, &ev_cmd, Some(format!("{name}: {}", short(&e, 200))));
+                    self.record_evidence_for_call(agent, call_epoch, call_start_seq, false, &ev_cmd, Some(format!("{name}: {}", short(&e, 200))));
                 }
                 rec("failed", &e);
                 (false, e, vec![])

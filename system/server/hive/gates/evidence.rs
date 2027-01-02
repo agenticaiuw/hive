@@ -5,7 +5,15 @@ use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 
 impl Hive {
+    pub(crate) fn last_success_seq(&self, agent: i64) -> u64 {
+        if agent <= 0 { 0 } else { self.current_evidence(agent).last_success_seq }
+    }
+
     pub(crate) fn record_evidence(&self, agent: i64, edited: bool, cmd: &str, failed: Option<String>) {
+        self.record_evidence_inner(agent, None, edited, cmd, failed);
+    }
+
+    fn record_evidence_inner(&self, agent: i64, expected_success_seq: Option<u64>, edited: bool, cmd: &str, failed: Option<String>) {
         if agent <= 0 {
             return;
         }
@@ -15,6 +23,7 @@ impl Hive {
         let ok = failed.is_none();
         self.with_evidence_mut(agent, |ev| {
             if edited {
+                ev.last_success_seq = ev.last_success_seq.saturating_add(1);
                 ev.edited = true;
                 ev.ever_edited = true;
                 ev.acceptance_verified = false;
@@ -23,8 +32,12 @@ impl Hive {
                     ev.edited_files.insert(p);
                 }
             } else if let Some(e) = failed {
+                if expected_success_seq.is_some_and(|seq| ev.last_success_seq > seq) {
+                    return;
+                }
                 ev.last_failed = Some(e);
             } else {
+                ev.last_success_seq = ev.last_success_seq.saturating_add(1);
                 if is_git_mutating_command(cmd) {
                     ev.ever_edited = true;
                 }
@@ -108,6 +121,13 @@ impl Hive {
             return;
         }
         self.record_evidence(agent, edited, cmd, failed);
+    }
+
+    pub(crate) fn record_evidence_for_call(&self, agent: i64, expected_epoch: u64, expected_success_seq: u64, edited: bool, cmd: &str, failed: Option<String>) {
+        if agent <= 0 || self.runner_epoch(agent) != expected_epoch {
+            return;
+        }
+        self.record_evidence_inner(agent, Some(expected_success_seq), edited, cmd, failed);
     }
 
     pub(crate) fn extract_edited_paths(raw: &str) -> Vec<String> {

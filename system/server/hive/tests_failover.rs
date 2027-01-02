@@ -235,6 +235,37 @@ fn evidence_isolation_policy_gate_non_poisoning_stale_prompt_and_add_tasks_dedup
     hive.record_evidence_for_epoch(aid, old_ep, false, "mac_shell", Some("mac_shell: stale epoch failure".into()));
     assert!(hive.current_evidence(aid).last_failed.is_none(), "stale epoch record_evidence_for_epoch must be ignored");
 
+    // 2b. Late failure from an earlier superseded call (same epoch, older last_success_seq) must NOT poison last_failed,
+    //     and cancel_device_call must immediately unblock a pending call_node wait while stripping _call_key from args.
+    let seq_before_abandoned = hive.last_success_seq(aid);
+    hive.record_evidence(aid, false, "browser_js", None);
+    hive.record_evidence_for_call(
+        aid,
+        new_ep,
+        seq_before_abandoned,
+        false,
+        "browser_js",
+        Some("browser_js: The browser didn't answer browser_js within 120s.".into()),
+    );
+    assert!(hive.current_evidence(aid).last_failed.is_none(), "superseded call timeout must not poison last_failed");
+    // A failure from the current sequence (no newer success) still records normally.
+    let seq_current = hive.last_success_seq(aid);
+    hive.record_evidence_for_call(aid, new_ep, seq_current, false, "browser_js", Some("browser_js: genuine failure".into()));
+    assert_eq!(hive.current_evidence(aid).last_failed.as_deref(), Some("browser_js: genuine failure"));
+    hive.record_evidence(aid, false, "browser_js", None);
+
+    hive.db.run("insert or replace into nodes(id,kind,name,seen) values('browser-cancel','browser','Safari',?)", args!(ts));
+    let cancel_hive = Arc::clone(&hive);
+    let cancel_jh = std::thread::spawn(move || {
+        let node = cancel_hive.db.get("select * from nodes where id='browser-cancel'", &[]).unwrap();
+        cancel_hive.call_node(&node, "browser_js", &json!({"tab": 1, "_call_key": "dev-cancel-1"}), aid, 30)
+    });
+    let queued_row = hive.wait_until(3000, || hive.db.get("select id, args from calls where node='browser-cancel' and status='queued' order by id desc limit 1", &[])).unwrap();
+    assert!(!s(&queued_row["args"]).contains("_call_key"), "_call_key must be stripped before dispatching to node");
+    assert!(hive.cancel_device_call("dev-cancel-1"));
+    let cancel_err = cancel_jh.join().unwrap().unwrap_err();
+    assert!(cancel_err.contains("cancelled"), "cancel_device_call must unblock call_node immediately: {cancel_err}");
+
     // 3. runner.rs resolve_needs_add_task_prompt: NEVER resurrects ancient task["quote"] after transfer_to_hive or thread rollover!
     let fresh_rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Build glyph preview tool','{}','direct','')", args!(ts));
     let fresh_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Fresh','working',?,?)", args!(ts, ts));

@@ -97,9 +97,20 @@ pub(crate) fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> ToolResult
                 if tname.trim().is_empty() { return Err("Give tool name (call device(action=\"list\") to see available tools).".into()); }
                 let (_, _, _, agent_name) = ctx.resolve_ctx();
                 let args = if a["args"].is_object() { a["args"].clone() } else { json!({}) };
-                let mut body = json!({"tool": tname.trim(), "args": args, "session": agent_name});
+                let call_key = format!(
+                    "dev-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+                );
+                let mut body = json!({"tool": tname.trim(), "args": args, "session": agent_name, "_call_key": call_key});
                 if let Some(tid) = a["task"].as_i64().filter(|&n| n > 0) { body["task"] = json!(tid); }
-                let r = hive("POST", "/api/device/call", Some(&body))?;
+                let r = match hive("POST", "/api/device/call", Some(&body)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = hive("POST", "/api/device/cancel", Some(&json!({"call_key": call_key, "session": agent_name})));
+                        return Err(e);
+                    }
+                };
                 let imgs: Vec<String> = r["images"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
                 Ok((r["text"].as_str().unwrap_or("OK").into(), imgs, None))
             }

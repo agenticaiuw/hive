@@ -131,6 +131,8 @@ pub struct Hive {
     pub(crate) external_wake_inflight: Mutex<HashSet<i64>>,
     pub(crate) last_cli_wake_msgs: Mutex<HashMap<i64, (i64, Vec<i64>)>>,
     pub(super) tool_task_affinity: Mutex<HashMap<String, (i64, i64)>>,
+    pub(crate) active_device_calls: Mutex<HashMap<String, i64>>,
+    pub(crate) cancelled_device_calls: Mutex<HashSet<String>>,
     pub(crate) vitals: Mutex<crate::vitals::VitalsCache>,
     pub(crate) warm_pool: warm_pool::WarmWorkerPool,
 }

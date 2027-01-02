@@ -197,4 +197,14 @@ fn a_claude_code_session_keeps_the_id_its_hooks_report() {
     assert!(crate::harness::lookup_session_at(&sf, "antigravity-client:99", "/tmp/unrelated").is_none());
     assert_eq!(crate::harness::lookup_session_at(&sf, "antigravity-client:99", "/"), Some(("conv-demo".into(), "antigravity:conv-demo".into(), "/tmp/demo_project".into())));
     std::fs::remove_file(&sf).ok();
+
+    let cancel_calls = RefCell::new(Vec::new());
+    let cancel_hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+        cancel_calls.borrow_mut().push((format!("{m} {p}"), b.cloned().unwrap_or(Value::Null)));
+        if p == "/api/device/call" { Err("timeout".into()) } else { Ok(json!({"ok": true, "cancelled": true})) }
+    };
+    assert!(run("device", &json!({"action":"call","tool":"browser_js","args":{"tab":1}}), &me, &cancel_hive).is_err());
+    let cc = cancel_calls.into_inner();
+    let call_key = cc[0].1["_call_key"].as_str().unwrap();
+    assert_eq!((cc[0].0.as_str(), cc[1].0.as_str(), cc[1].1["call_key"].as_str()), ("POST /api/device/call", "POST /api/device/cancel", Some(call_key)));
 }

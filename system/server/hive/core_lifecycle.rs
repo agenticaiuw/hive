@@ -55,6 +55,8 @@ impl Hive {
             external_wake_inflight: Mutex::new(HashSet::new()),
             last_cli_wake_msgs: Mutex::new(HashMap::new()),
             tool_task_affinity: Mutex::new(HashMap::new()),
+            active_device_calls: Mutex::new(HashMap::new()),
+            cancelled_device_calls: Mutex::new(HashSet::new()),
             vitals: Mutex::new(crate::vitals::VitalsCache::default()),
             warm_pool,
         });

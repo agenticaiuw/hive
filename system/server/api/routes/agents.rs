@@ -166,10 +166,15 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         ("POST", ["api", "device", "call"]) => {
             let hint = b["task"].as_i64().or_else(|| b["task_id"].as_i64()).unwrap_or(0);
             if hint > 0 { hive.note_device_task_hint(&s(&b["session"]), &s(&b["tool"]), hint); }
-            match hive.call_device_tool(&s(&b["tool"]), &b["args"], &s(&b["session"])) {
+            let call_key = b["_call_key"].as_str().or_else(|| b["call_key"].as_str()).unwrap_or("");
+            match hive.call_device_tool_with_key(&s(&b["tool"]), &b["args"], &s(&b["session"]), call_key) {
                 Ok((text, images)) => Res::json(&json!({"ok": true, "text": text, "images": images})),
                 Err(e) => Res::err(if e.starts_with("Fenced ") { 409 } else { 400 }, &e),
             }
+        }
+        ("POST", ["api", "device", "cancel"]) => {
+            let cancelled = hive.cancel_device_call(&s(&b["call_key"]));
+            Res::json(&json!({"ok": true, "cancelled": cancelled}))
         }
         _ => return None,
     };

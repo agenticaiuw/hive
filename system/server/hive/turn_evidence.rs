@@ -18,6 +18,7 @@ pub(crate) struct TurnEvidence {
     pub(crate) runner_epoch: u64,
     pub(crate) runner_owner: RunnerOwner,
     pub(crate) last_failed: Option<String>,
+    pub(crate) last_success_seq: u64,
     pub(crate) edited: bool,
     pub(crate) ever_edited: bool,
     pub(crate) edited_files: HashSet<String>,
