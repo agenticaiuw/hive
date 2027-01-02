@@ -176,8 +176,9 @@ fn durable_rule_cue_and_dirty_commit_reminder_helpers() {
     assert_eq!(detect_durable_rule_cue("Never mind, keep the existing layout"), None);
     assert_eq!(detect_durable_rule_cue("<system_message>always check</system_message>"), None);
     assert_eq!(detect_durable_rule_cue("Check ```\nalways = true\n``` in config"), None);
-    assert!(format_commit_reminder(5, 6).is_none());
-    assert!(format_commit_reminder(6, 6).unwrap().contains("6 uncommitted files in workspace"));
+    let thresh = crate::bloat::DIRTY_FILE_COMMIT_THRESHOLD;
+    assert!(format_commit_reminder(thresh - 1, thresh).is_none());
+    assert!(format_commit_reminder(thresh, thresh).unwrap().contains(&format!("{thresh} uncommitted files in workspace")));
     assert_eq!(git_dirty_file_count(Path::new("/nonexistent-hive-dir-xyz")), 0);
 }
 

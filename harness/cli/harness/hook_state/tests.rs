@@ -207,10 +207,11 @@ fn agy_desktop_title_cache_fetches_and_respects_ttl() {
 #[test]
 fn commit_reminders_prompt_tracking_and_rule_cues() {
     let p = std::env::temp_dir().join(format!("hive-hs-new-{}.json", std::process::id())); let _ = std::fs::remove_file(&p);
-    let (soft, hard) = (atomic_commit_reminder("/repo", 6, false).unwrap(), atomic_commit_reminder("/repo", 10, true).unwrap());
-    assert!(atomic_commit_reminder("/repo", 5, false).is_none() && atomic_commit_reminder("/repo", 9, true).is_none());
-    assert!(soft.contains("6 uncommitted files") && soft.contains("local `git commit`") && soft.contains("NO owner approval") && soft.contains("do NOT `git push`") && !soft.contains("commit & push") && !soft.contains("commit/push"));
-    assert!(hard.contains("10 uncommitted files") && hard.contains("atomic local `git commit`s") && hard.contains("do NOT `git push`"));
+    let t = hive_rules::DIRTY_FILE_COMMIT_THRESHOLD;
+    let (soft, hard) = (atomic_commit_reminder("/repo", t, false).unwrap(), atomic_commit_reminder("/repo", t, true).unwrap());
+    assert!(atomic_commit_reminder("/repo", t - 1, false).is_none() && atomic_commit_reminder("/repo", t - 1, true).is_none());
+    assert!(soft.contains(&format!("{t} uncommitted files")) && soft.contains("local `git commit`") && soft.contains("NO owner approval") && soft.contains("do NOT `git push`") && !soft.contains("commit & push") && !soft.contains("commit/push"));
+    assert!(hard.contains(&format!("{t} uncommitted files")) && hard.contains("atomic local `git commit`s") && hard.contains("do NOT `git push`"));
     let old = [json!({"id":1,"status":"done","quote":"Please fix the bug in the app and check the sidebar"}), json!({"id":2,"status":"done","quote":"Can you update the homepage layout and add unit tests"}), json!({"id":3,"status":"done","quote":"run tests"}), json!({"id":4,"status":"done","quote":"Ship the sidebar animation polish and verify tests"})];
     for np in ["Please check the logs", "Can you fix the header color", "Fix the sidebar padding and also add dark mode tests", "run tests", "[Image 1: login.png] fix the login button alignment", "> Follow up on \"Old Task\"\n\nexplain the auth flow"] { assert!(!prompt_tracked_in_tasks(np, &old), "fp: {np}"); }
     assert!(prompt_tracked_in_tasks("Ship the sidebar animation polish and verify tests", &old) && prompt_tracked_in_tasks("[Image 1: shot.png] Ship the sidebar animation polish and verify tests", &old));

@@ -804,23 +804,23 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
     let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,provider,model,effort,at,updated) values(?,'demo-app','Guards root','check clean slice, check dirty slice, and check rule save','[\"vm\",\"mac\"]','working',?,'direct','antigravity','gemini-4-neon','xhigh',?,?)", args!(req, aid, ts, ts));
     hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
 
-    // end_tasks(done=true) omits commit_reminder below 6 dirty files and attaches it at >=6 dirty files.
+    // end_tasks(done=true) omits commit_reminder below DIRTY_FILE_COMMIT_THRESHOLD (8) and attaches it at >=8 dirty files.
     let add_clean: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Check clean slice","quote":"check clean slice","estimated_mins":5}), aid, root).unwrap())).unwrap();
     let t_clean = add_clean["tasks"][0]["id"].as_i64().unwrap();
     let end_clean: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_clean,"done":true,"outcome":"Verified clean slice."}), aid, root).unwrap())).unwrap();
     assert!(end_clean["updated"][0].get("commit_reminder").is_none());
-    for i in 0..7 { std::fs::write(repo.join(format!("dirty_{i}.txt")), format!("v{i}\n")).unwrap(); }
+    for i in 0..8 { std::fs::write(repo.join(format!("dirty_{i}.txt")), format!("v{i}\n")).unwrap(); }
     let add_dirty: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Check dirty slice","quote":"check dirty slice","estimated_mins":5}), aid, root).unwrap())).unwrap();
     let t_dirty = add_dirty["tasks"][0]["id"].as_i64().unwrap();
     let end_dirty: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_dirty,"done":true,"outcome":"Verified dirty slice."}), aid, root).unwrap())).unwrap();
-    assert!(s(&end_dirty["updated"][0]["commit_reminder"]).contains("7 uncommitted files in workspace"));
+    assert!(s(&end_dirty["updated"][0]["commit_reminder"]).contains("8 uncommitted files in workspace"));
 
-    // check_completion_gates warns ONCE on edited+dirty>=6 for lead workers, passes 2nd time, warns ONCE on dirty>=15 even without edited flag, and NEVER blocks subagents.
+    // check_completion_gates warns ONCE on edited+dirty>=8 for lead workers, passes 2nd time, warns ONCE on dirty>=15 even without edited flag, and NEVER blocks subagents.
     hive.with_evidence_mut(aid, |ev| { ev.ever_edited = true; ev.edited = false; });
     let g1 = hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."}));
     assert_eq!(g1.unwrap_err().0, "dirty workspace commit");
     assert!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."})).is_ok());
-    for i in 7..16 { std::fs::write(repo.join(format!("dirty_{i}.txt")), format!("v{i}\n")).unwrap(); }
+    for i in 8..16 { std::fs::write(repo.join(format!("dirty_{i}.txt")), format!("v{i}\n")).unwrap(); }
     hive.db.run("delete from log where who='hint' and text='dirty workspace commit'", &[]);
     hive.with_evidence_mut(aid, |ev| { ev.ever_edited = false; ev.edited = false; });
     assert_eq!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."})).unwrap_err().0, "dirty workspace commit");

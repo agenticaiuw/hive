@@ -74,7 +74,7 @@ impl Hive {
         };
         if let Some(dir) = ws {
             let dirty = hive_rules::verifiers::git_dirty_file_count(&dir);
-            if let Some(rem) = hive_rules::verifiers::format_commit_reminder(dirty, 6) {
+            if let Some(rem) = hive_rules::verifiers::format_commit_reminder(dirty, hive_rules::DIRTY_FILE_COMMIT_THRESHOLD) {
                 entry["commit_reminder"] = json!(rem);
             }
         }
@@ -83,7 +83,7 @@ impl Hive {
     pub(crate) fn check_dirty_commit_guard(&self, agent: i64, task: i64, cwd: &std::path::Path, edited_in_turn: bool, is_subagent: bool, is_external: bool) -> Option<(&'static str, String)> {
         if is_subagent || is_external { return None; }
         let dirty = hive_rules::verifiers::git_dirty_file_count(cwd);
-        let thresh = if edited_in_turn { 6 } else { 15 };
+        let thresh = if edited_in_turn { hive_rules::DIRTY_FILE_COMMIT_THRESHOLD } else { hive_rules::DIRTY_FILE_PASSIVE_THRESHOLD };
         let msg = hive_rules::verifiers::format_commit_reminder(dirty, thresh)?;
         let since = crate::db::now().saturating_sub(600_000);
         if self.db.get("select 1 from log where ((?1>0 and agent_id=?1) or (?2>0 and task_id=?2)) and who='hint' and text='dirty workspace commit' and at>=?3 limit 1", args!(agent, task, since)).is_some() {

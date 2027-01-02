@@ -1,4 +1,4 @@
-//! Harness detection and MCP/hook configuration wiring for Antigravity, Claude Code, Codex, Cursor, Gemini, and T3.
+//! Harness detection and MCP/hook configuration wiring for Antigravity, Claude Code, Codex, Cursor, and Gemini.
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -126,14 +126,13 @@ pub fn detect_in(home: &Path) -> Vec<Value> {
 fn parse_targets(target: &str) -> Result<(bool, Vec<&'static str>), String> {
     let t = target.trim().to_ascii_lowercase();
     match t.as_str() {
-        "" | "all" => Ok((true, vec!["claude", "codex", "gemini", "antigravity", "cursor", "t3"])),
+        "" | "all" => Ok((true, vec!["claude", "codex", "gemini", "antigravity", "cursor"])),
         "claude" => Ok((false, vec!["claude"])),
         "codex" => Ok((false, vec!["codex"])),
         "gemini" => Ok((false, vec!["gemini"])),
         "antigravity" => Ok((false, vec!["antigravity"])),
         "cursor" => Ok((false, vec!["cursor"])),
-        "t3" => Ok((false, vec!["t3"])),
-        other => Err(format!("Unknown harness '{other}'. Use: claude|codex|gemini|antigravity|cursor|t3|all")),
+        other => Err(format!("Unknown harness '{other}'. Use: claude|codex|gemini|antigravity|cursor|all")),
     }
 }
 
@@ -152,12 +151,12 @@ fn connect_in(home: &Path, bin: &str, target: &str) -> Result<String, String> {
 
 fn connect_in_raw(home: &Path, bin: &str, target: &str) -> Result<String, String> {
     let (_, targets) = parse_targets(target)?;
-    let mut lines = Vec::new();
+    let mut lines: Vec<&'static str> = Vec::new();
     for name in targets {
         match name {
-            "claude" => { wire_mcp(&home.join(".claude/settings.json"), bin, Some(("claude", CLAUDE_EVENTS)))?; wire_mcp(&home.join(".claude.json"), bin, None)?; lines.push("Claude Code: wired MCP + hooks".into()); }
-            "codex" => { wire_codex(&home.join(".codex/config.toml"), bin)?; edit_json(&home.join(".codex/hooks.json"), json!({}), |doc| wire_nested_hooks(doc, CLAUDE_EVENTS, bin, "codex"))?; lines.push("Codex: wired MCP + hooks".into()); }
-            "gemini" => { wire_mcp(&home.join(".gemini/settings.json"), bin, Some(("gemini", GEMINI_EVENTS)))?; lines.push("Gemini CLI: wired MCP + hooks".into()); }
+            "claude" => { wire_mcp(&home.join(".claude/settings.json"), bin, Some(("claude", CLAUDE_EVENTS)))?; wire_mcp(&home.join(".claude.json"), bin, None)?; lines.push("Claude Code: wired MCP + hooks"); }
+            "codex" => { wire_codex(&home.join(".codex/config.toml"), bin)?; edit_json(&home.join(".codex/hooks.json"), json!({}), |doc| wire_nested_hooks(doc, CLAUDE_EVENTS, bin, "codex"))?; lines.push("Codex: wired MCP + hooks"); }
+            "gemini" => { wire_mcp(&home.join(".gemini/settings.json"), bin, Some(("gemini", GEMINI_EVENTS)))?; lines.push("Gemini CLI: wired MCP + hooks"); }
             "antigravity" => {
                 let pdir = home.join(".gemini/config/plugins/hive");
                 std::fs::create_dir_all(pdir.join("assets")).map_err(|e| e.to_string())?;
@@ -177,7 +176,7 @@ fn connect_in_raw(home: &Path, bin: &str, target: &str) -> Result<String, String
                 if let (Ok(addr), Ok(tok)) = (std::env::var("ANTIGRAVITY_LS_ADDRESS"), std::env::var("ANTIGRAVITY_CSRF_TOKEN")) {
                     if !addr.is_empty() && !tok.is_empty() { let _ = ureq::post(&format!("http://{addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers")).timeout(std::time::Duration::from_secs(3)).set("content-type", "application/json").set("x-codeium-csrf-token", &tok).send_string(r#"{"serverName":"hive_hive"}"#); }
                 }
-                lines.push("Antigravity: installed Hive plugin (logo + MCP + SessionStart/PreInvocation/PreToolUse/PostToolUse/Stop hooks)".into());
+                lines.push("Antigravity: installed Hive plugin (logo + MCP + SessionStart/PreInvocation/PreToolUse/PostToolUse/Stop hooks)");
             }
             "cursor" => {
                 wire_mcp(&home.join(".cursor/mcp.json"), bin, None)?;
@@ -189,12 +188,7 @@ fn connect_in_raw(home: &Path, bin: &str, target: &str) -> Result<String, String
                         if !arr.iter().any(|x| x["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook"))) { arr.push(json!({"command": format!("\"{bin}\" hook cursor {name}")})); }
                     }
                 })?;
-                lines.push("Cursor: wired MCP + hooks".into());
-            }
-            "t3" => {
-                let mut n = 0;
-                for e in std::fs::read_dir(home.join(".t3/userdata/providers/antigravity")).into_iter().flatten().flatten() { if e.path().is_dir() { wire_mcp(&e.path().join("config/mcp_config.json"), bin, None)?; n += 1; } }
-                lines.push(format!("T3 Code: wired {n} provider(s)"));
+                lines.push("Cursor: wired MCP + hooks");
             }
             _ => {}
         }
@@ -208,12 +202,12 @@ fn disconnect_in(home: &Path, target: &str) -> Result<String, String> {
     let mut prefs = load_prefs(home);
     if is_all { prefs.auto_connect = false; } else { for n in &targets { if !prefs.disabled.iter().any(|d| d == n) { prefs.disabled.push((*n).into()); } } }
     save_prefs(home, &prefs)?;
-    let mut lines = Vec::new();
+    let mut lines: Vec<&'static str> = Vec::new();
     for name in targets {
         match name {
-            "claude" => { unwire_mcp(&home.join(".claude/settings.json"), Some(CLAUDE_EVENTS))?; unwire_mcp(&home.join(".claude.json"), None)?; lines.push("Claude Code: disconnected MCP + hooks".into()); }
-            "codex" => { unwire_codex(&home.join(".codex/config.toml"))?; unwire_nested_hooks_file(&home.join(".codex/hooks.json"), CLAUDE_EVENTS)?; lines.push("Codex: disconnected MCP + hooks".into()); }
-            "gemini" => { unwire_mcp(&home.join(".gemini/settings.json"), Some(GEMINI_EVENTS))?; lines.push("Gemini CLI: disconnected MCP + hooks".into()); }
+            "claude" => { unwire_mcp(&home.join(".claude/settings.json"), Some(CLAUDE_EVENTS))?; unwire_mcp(&home.join(".claude.json"), None)?; lines.push("Claude Code: disconnected MCP + hooks"); }
+            "codex" => { unwire_codex(&home.join(".codex/config.toml"))?; unwire_nested_hooks_file(&home.join(".codex/hooks.json"), CLAUDE_EVENTS)?; lines.push("Codex: disconnected MCP + hooks"); }
+            "gemini" => { unwire_mcp(&home.join(".gemini/settings.json"), Some(GEMINI_EVENTS))?; lines.push("Gemini CLI: disconnected MCP + hooks"); }
             "antigravity" => {
                 let pdir = home.join(".gemini/config/plugins/hive");
                 if pdir.exists() { std::fs::remove_dir_all(&pdir).map_err(|e| format!("remove {}: {e}", pdir.display()))?; }
@@ -224,7 +218,7 @@ fn disconnect_in(home: &Path, target: &str) -> Result<String, String> {
                 let lh = home.join(".gemini/config/hooks.json");
                 if lh.exists() { let _ = edit_json(&lh, json!({}), |doc| { if let Some(m) = doc.as_object_mut() { m.remove("hive"); } }); }
                 refresh_agy_mcp();
-                lines.push("Antigravity: removed Hive plugin (MCP + hooks)".into());
+                lines.push("Antigravity: removed Hive plugin (MCP + hooks)");
             }
             "cursor" => {
                 unwire_mcp(&home.join(".cursor/mcp.json"), None)?;
@@ -236,15 +230,7 @@ fn disconnect_in(home: &Path, target: &str) -> Result<String, String> {
                         }
                     })?;
                 }
-                lines.push("Cursor: disconnected MCP + hooks".into());
-            }
-            "t3" => {
-                let mut n = 0;
-                for e in std::fs::read_dir(home.join(".t3/userdata/providers/antigravity")).into_iter().flatten().flatten() {
-                    let p = e.path().join("config/mcp_config.json");
-                    if e.path().is_dir() && p.exists() { unwire_mcp(&p, None)?; n += 1; }
-                }
-                lines.push(format!("T3 Code: disconnected {n} provider(s)"));
+                lines.push("Cursor: disconnected MCP + hooks");
             }
             _ => {}
         }
@@ -322,13 +308,12 @@ mod tests {
     #[test]
     fn connects_and_detects_antigravity_claude_codex_cursor_idempotently() {
         let dir = std::env::temp_dir().join(format!("hive-connect-{}", std::process::id())); std::fs::remove_dir_all(&dir).ok();
-        for sub in [".codex", ".claude", ".gemini/config", ".cursor", ".t3/userdata/providers/antigravity/example/config"] { std::fs::create_dir_all(dir.join(sub)).unwrap(); }
+        for sub in [".codex", ".claude", ".gemini/config", ".cursor"] { std::fs::create_dir_all(dir.join(sub)).unwrap(); }
         std::fs::write(dir.join(".codex/config.toml"), "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n").unwrap();
         std::fs::write(dir.join(".codex/hooks.json"), r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"other.py"}]}]}}"#).unwrap();
         std::fs::write(dir.join(".claude/settings.json"), r#"{"theme":"dark"}"#).unwrap();
         std::fs::write(dir.join(".gemini/config/hooks.json"), r#"{"other":{"Stop":[]},"hive":{"Stop":[]}}"#).unwrap();
         std::fs::write(dir.join(".gemini/config/mcp_config.json"), r#"{"mcpServers":{"other":{"url":"https://x"},"hive":{"command":"old"}}}"#).unwrap();
-        std::fs::write(dir.join(".t3/userdata/providers/antigravity/example/config/mcp_config.json"), r#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
         let bin = "/Applications/Hive.app/Contents/MacOS/hive";
         connect_in(&dir, bin, "all").unwrap(); connect_in(&dir, bin, "all").unwrap();
         let (claude, codex_h, gemini) = (read_json(&dir.join(".claude/settings.json")), read_json(&dir.join(".codex/hooks.json")), read_json(&dir.join(".gemini/settings.json")));
@@ -343,7 +328,7 @@ mod tests {
         for id in ["antigravity", "claude", "codex", "cursor", "gemini"] { let d = det.iter().find(|x| x["id"] == id).unwrap(); assert_eq!((&d["installed"], &d["mcp"], &d["hooks"]), (&json!(true), &json!(true), &json!(true)), "harness {id} not fully wired: {d}"); }
         let codex = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
         assert!(codex.contains("model = \"gpt-5\"") && codex.matches("[mcp_servers.hive]").count() == 1 && read_json(&agy_p.join("mcp_config.json"))["mcpServers"]["hive"]["url"] == json!(crate::mcp::HTTP_MCP_URL));
-        for p in [".claude.json", ".cursor/mcp.json", ".gemini/settings.json", ".t3/userdata/providers/antigravity/example/config/mcp_config.json"] { assert_eq!(read_json(&dir.join(p))["mcpServers"]["hive"]["args"], json!(["mcp"])); }
+        for p in [".claude.json", ".cursor/mcp.json", ".gemini/settings.json"] { assert_eq!(read_json(&dir.join(p))["mcpServers"]["hive"]["args"], json!(["mcp"])); }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -351,14 +336,13 @@ mod tests {
     fn disconnects_preserving_other_configs_and_respects_auto_connect_opt_out() {
         let dir = std::env::temp_dir().join(format!("hive-disconnect-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        for sub in [".codex", ".claude", ".gemini/config", ".cursor", ".t3/userdata/providers/antigravity/example/config"] { std::fs::create_dir_all(dir.join(sub)).unwrap(); }
+        for sub in [".codex", ".claude", ".gemini/config", ".cursor"] { std::fs::create_dir_all(dir.join(sub)).unwrap(); }
         std::fs::write(dir.join(".codex/config.toml"), "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n").unwrap();
         std::fs::write(dir.join(".codex/hooks.json"), r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"other.py"}]}]}}"#).unwrap();
         std::fs::write(dir.join(".claude/settings.json"), r#"{"theme":"dark","mcpServers":{"other":{"command":"other"}}}"#).unwrap();
         std::fs::write(dir.join(".cursor/mcp.json"), r#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
         std::fs::write(dir.join(".cursor/hooks.json"), r#"{"version":1,"hooks":{"stop":[{"command":"other.sh"}]}}"#).unwrap();
         std::fs::write(dir.join(".gemini/settings.json"), r#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
-        std::fs::write(dir.join(".t3/userdata/providers/antigravity/example/config/mcp_config.json"), r#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
 
         let bin = "/Applications/Hive.app/Contents/MacOS/hive";
         connect_in(&dir, bin, "all").unwrap();

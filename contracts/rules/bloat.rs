@@ -11,7 +11,8 @@ pub use budget::{git_commit_target, git_merge_in_progress};
 pub use checkpoint::{
     filter_checkpoint_health_for_agent, format_dirty_file_list, format_remote_checkpoint_fallback,
     format_repo_checkpoint_notice, inspect_repo_checkpoint_health, parse_git_status_porcelain,
-    repo_relative_path, DirtyStatusEntry, RepoCheckpointHealth,
+    repo_relative_path, DirtyStatusEntry, RepoCheckpointHealth, DIRTY_FILE_COMMIT_THRESHOLD,
+    DIRTY_FILE_PASSIVE_THRESHOLD, DIRTY_LINE_COMMIT_THRESHOLD,
 };
 pub use files::{
     is_schema_or_migration_file, is_source_file, is_test_source_file, read_text_file,

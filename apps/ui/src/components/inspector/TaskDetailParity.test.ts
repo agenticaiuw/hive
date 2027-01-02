@@ -619,4 +619,71 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(onarchive).toHaveBeenCalledWith(83);
     unmount(v1);
   });
+
+  it('enables Mark unread on answered waiting cards while preserving Mark done/Answer, and deduplicates influence chip counts', async () => {
+    const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push({ url: String(input), body: typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined });
+      return okJson({ ok: true, reviewed_at: calls.at(-1)?.body?.reviewed ? 1_700_000_000_500 : 0 });
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+
+    // Answered waiting card (`status: 'needs'` with outcome body + clarify options) exposes Mark unread AND keeps Mark done + StructuredReviewCard.
+    const vWaitAns = mount(TaskDetailView, {
+      target: host,
+      props: {
+        task: { id: 84, title: 'Review plan', status: 'needs', clarify: { question: 'Ship this?', options: [{ label: 'Approve', recommended: true }, { label: 'Revise' }] } },
+        outcome: {
+          id: 84, title: 'Review plan', status: 'needs', outcome: 'Full proposed plan ready for review.',
+          clarify: { question: 'Ship this?', options: [{ label: 'Approve', recommended: true }, { label: 'Revise' }] },
+          influences: [
+            { kind: 'rule', id: 42, title: 'Rule A', default_action: 'Default', changed_to: 'Changed' },
+            { kind: 'Rule' as 'rule', id: 42, title: 'Rule A duplicate', default_action: 'Default', changed_to: 'Changed' },
+            { kind: 'memory', id: 7, title: 'Mem B', default_action: 'Default', changed_to: 'Changed' },
+          ],
+        },
+        devMode: false, now: 1_700_000_000_000,
+        onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-mark-done="1"]')).not.toBeNull();
+    expect(host.querySelector('[data-structured-review="84"]')).not.toBeNull();
+    const unreadBtn = host.querySelector<HTMLButtonElement>('[data-mark-unread="1"]')!;
+    expect(unreadBtn.textContent?.trim()).toBe('Mark unread');
+    unreadBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(calls.some((c) => c.url === '/api/tasks/84/review' && c.body?.reviewed === false)).toBe(true);
+      expect(unreadBtn.textContent?.trim()).toBe('Mark read');
+    });
+    unreadBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(calls.some((c) => c.url === '/api/tasks/84/review' && c.body?.reviewed === true)).toBe(true);
+      expect(unreadBtn.textContent?.trim()).toBe('Mark unread');
+    });
+
+    // Influence chip count matches deduplicated InfluenceDrawer rows.
+    const chip = host.querySelector<HTMLButtonElement>('[data-influence-chip="1"]')!;
+    expect(chip.textContent?.trim()).toBe('Adjusted by 2 rules & memories');
+    chip.click(); flushSync();
+    expect(host.querySelectorAll('[data-influence-item]').length).toBe(2);
+    unmount(vWaitAns);
+
+    // Unanswered waiting card with empty outcome body hides Mark unread while preserving Mark done.
+    const vWaitBare = mount(TaskDetailView, {
+      target: host,
+      props: {
+        task: { id: 85, title: 'Need input', status: 'needs', need: 'Pick a target' },
+        outcome: { id: 85, title: 'Need input', status: 'needs', outcome: '', need: 'Pick a target' },
+        devMode: false, now: 1_700_000_000_000,
+        onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    expect(host.querySelector('[data-mark-done="1"]')).not.toBeNull();
+    expect(host.querySelector('[data-mark-unread="1"]')).toBeNull();
+    unmount(vWaitBare);
+  });
 });

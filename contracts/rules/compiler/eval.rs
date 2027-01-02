@@ -50,7 +50,7 @@ fn manifest_adds(line: &str, pkg: &str) -> bool {
 }
 fn is_test_or_verifier_path(file: &str) -> bool {
     let low = file.to_ascii_lowercase();
-    low.contains(".test.") || low.contains("_test.") || low.contains(".spec.") || low.contains("-verify.") || low.ends_with("style-pack-checks.mjs")
+    low.contains(".test.") || low.contains("_test.") || low.contains(".spec.") || low.contains("-verify.")
 }
 fn check_line_match(chk: &CompiledCheck, file: &str, ln: usize, line: &str) -> Option<VerifierViolation> {
     let (rid, low) = (format!("R{}", chk.rule_id), line.to_ascii_lowercase());

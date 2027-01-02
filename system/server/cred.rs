@@ -196,7 +196,7 @@ mod tests {
             json!({"url":"login.example.com","username":"b","password":"test2"}),
             json!({"url":"google.com","username":"alice@example.com","password":"gpw"}),
             json!({"url":"co.uk","username":"bad","password":"nope"}),
-            json!({"kind":"card","label":"personal","brand":"visa","last4":"4242","number":"4242424242424242","exp":"12/29","cvv":"123","zip":"53703","cardholder":"Owner"}),
+            json!({"kind":"card","label":"personal","brand":"visa","last4":"4242","number":"4242424242424242","exp":"12/29","cvv":"123","zip":"00000","cardholder":"Owner"}),
         ];
         assert!(select(&logins, "example.com", "a").is_err());
         assert!(select(&logins, "evil.login.example.com", "a").is_err());

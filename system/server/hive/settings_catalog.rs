@@ -57,7 +57,6 @@ pub fn catalog(hive: &Hive) -> Value {
     let autonomy = ops::autonomy_mode(hive);
     let mdm = crate::mdm::load_config(&hive.db);
     let edge = crate::edge::load_config(&hive.db);
-    let iml = crate::hive::manager::index_life_config(hive);
     let dev = dev_mode_enabled(hive);
     let anti_slop = anti_slop_ui_verification_enabled(hive);
     let local_tz = local_timezone_timestamps_enabled(hive);
@@ -158,15 +157,6 @@ pub fn catalog(hive: &Hive) -> Value {
                 "consequence": "Enables single-path Cloudflare Edge connectivity and 1-click app publishing."
             },
             {
-                "key": "index_my_life_enabled",
-                "title": "Index My Life Background Sync",
-                "summary": "Periodically indexes your explicit notes and calendars into Knowledge Base (default 12h cooldown, medium effort).",
-                "section": "general",
-                "kind": "toggle",
-                "current": iml["enabled"].as_bool().unwrap_or(true),
-                "consequence": "Turns periodic background knowledge indexing on or off."
-            },
-            {
                 "key": "anti_slop_ui_verification",
                 "title": "Built-in UI design craft checks",
                 "label": "Built-in UI design craft checks",
@@ -253,11 +243,6 @@ pub fn apply_setting(hive: &Hive, body: &Value) -> Result<Value, String> {
             crate::edge::save_config(&hive.db, &patch)?;
             hive.bump();
             format!("Cloudflare Edge {}", if on { "enabled" } else { "disabled" })
-        }
-        "index_my_life_enabled" => {
-            let on = as_bool(val).ok_or("Provide boolean value.")?;
-            crate::hive::manager::save_index_life_config(hive, &json!({"enabled": on}))?;
-            format!("Index My Life sync {}", if on { "enabled" } else { "paused" })
         }
         "anti_slop_ui_verification" => {
             let on = as_bool(val).ok_or("Provide boolean value.")?;

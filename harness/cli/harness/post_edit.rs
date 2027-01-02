@@ -113,7 +113,7 @@ pub(super) fn scoped_dirty_stats(folder: &str, touched: &[String]) -> Option<(us
 }
 
 fn gate_msg(kind: &str, folder: &str, dirty: usize, net: usize) -> Option<String> {
-    (dirty >= 8 || net >= 250).then(|| format!("Scoped commit gate ({kind}): {dirty} session-touched files ({net} net changed lines) uncommitted in `{folder}`. Make a focused local commit of your verified slice NOW (`git -C \"{folder}\" add <files> && git -C \"{folder}\" commit -m \"...\"`; tests/`git diff`/`git status`/`end_tasks` stay allowed; never force-push)."))
+    (dirty >= hive_rules::DIRTY_FILE_COMMIT_THRESHOLD || net >= hive_rules::DIRTY_LINE_COMMIT_THRESHOLD).then(|| format!("Scoped commit gate ({kind}): {dirty} session-touched files ({net} net changed lines) uncommitted in `{folder}`. Make a focused local commit of your verified slice NOW (`git -C \"{folder}\" add <files> && git -C \"{folder}\" commit -m \"...\"`; tests/`git diff`/`git status`/`end_tasks` stay allowed; never force-push)."))
 }
 pub(super) fn is_scoped_commit_gate_exempt(target_path: &str) -> bool {
     let norm = norm_slashes(target_path.trim()).to_ascii_lowercase();

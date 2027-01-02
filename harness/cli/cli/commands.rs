@@ -112,7 +112,7 @@ pub fn dispatch(args: &[String]) {
         }
         Some("--version") => println!("{}", hive_protocol::VERSION),
         None | Some("daemon") => daemon::run_daemon(args),
-        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive checkpoint <snap|list|diff|restore> | hive detect [--status] | hive connect [claude|codex|gemini|antigravity|cursor|t3|all|--auto-connect <on|off>] | hive disconnect [claude|codex|gemini|antigravity|cursor|t3|all]".into()),
+        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive checkpoint <snap|list|diff|restore> | hive detect [--status] | hive connect [claude|codex|gemini|antigravity|cursor|all|--auto-connect <on|off>] | hive disconnect [claude|codex|gemini|antigravity|cursor|all]".into()),
     }
 }
 

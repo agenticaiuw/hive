@@ -4,6 +4,13 @@ use super::files::{is_skipped_rel, numstat_target_path, read_text_file};
 use std::path::Path;
 use std::process::Command;
 
+/// Default uncommitted-file threshold for atomic commit reminders and scoped commit gates.
+pub const DIRTY_FILE_COMMIT_THRESHOLD: usize = 8;
+/// Higher uncommitted-file threshold when a turn did not directly edit files in the repo.
+pub const DIRTY_FILE_PASSIVE_THRESHOLD: usize = 15;
+/// Default net changed-line threshold for atomic commit reminders and scoped commit gates.
+pub const DIRTY_LINE_COMMIT_THRESHOLD: usize = 250;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyStatusEntry {
     pub code: String,
@@ -138,8 +145,8 @@ pub fn format_repo_checkpoint_notice(folder: &str, h: &RepoCheckpointHealth, rem
     if f.is_empty() { return None; }
     let (mut cr, mut pr) = (Vec::new(), Vec::new());
     if h.dirty_files > 0 {
-        if h.dirty_files >= 8 || require_on_any_dirty { cr.push(format!("{} dirty file(s)", h.dirty_files)); }
-        if h.dirty_lines >= 250 { cr.push(format!("{} uncommitted lines", h.dirty_lines)); }
+        if h.dirty_files >= DIRTY_FILE_COMMIT_THRESHOLD || require_on_any_dirty { cr.push(format!("{} dirty file(s)", h.dirty_files)); }
+        if h.dirty_lines >= DIRTY_LINE_COMMIT_THRESHOLD { cr.push(format!("{} uncommitted lines", h.dirty_lines)); }
         if let Some(age) = h.secs_since_last_commit.filter(|&s| s > 12 * 3600) { cr.push(format!("last commit {} ago", fmt_age_hours(age))); }
     }
     if h.commits_ahead >= 10 { pr.push(format!("{} commits ahead of upstream", h.commits_ahead)); }

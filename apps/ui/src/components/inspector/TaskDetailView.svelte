@@ -59,7 +59,10 @@
     return [...byPath.values()];
   });
   const codeTotals = $derived.by(() => codeFiles.reduce((acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }), { added: 0, removed: 0 }));
-  const influences = $derived(outcome?.influences ?? outcome?.recalled ?? []);
+  const influences = $derived.by(() => {
+    const raw = outcome?.influences ?? outcome?.recalled ?? [], seen = new Set<string>();
+    return raw.filter((inf) => { const k = `${String(inf.kind || 'rule').toLowerCase()}:${inf.id}`; if (seen.has(k)) return false; seen.add(k); return true; });
+  });
   const mergedRawSteps = $derived.by(() => {
     const base = outcome?.steps ?? [];
     if (!liveSubLog.length) return base;
@@ -73,6 +76,7 @@
   const steps = $derived(normalizeActivitySteps(outcome?.normalized_steps, mergedRawSteps, { isWorking: isSubLive }));
   const origQuote = $derived((outcome?.quote || task.quote || '').trim()), taskProgress = $derived((outcome?.progress || task.progress || '').trim()), controls = $derived<TaskSettingControl[]>(outcome?.setting_controls ?? outcome?.controls ?? []);
   const hasOutcomeBody = $derived(Boolean(deliverable.summaryHtml || deliverable.visuals.length > 0));
+  const canToggleUnread = $derived(effStatus === 'done' || (effStatus === 'needs' && hasOutcomeBody));
   const cleanTitle = $derived(cleanLabel(outcome?.title || task.title));
   const isDupQuote = $derived(Boolean(origQuote) && cleanLabel(origQuote).toLowerCase() === cleanTitle.toLowerCase());
   const inlineQuoteFallback = $derived(!(loading && !outcome) && !hasOutcomeBody && Boolean(origQuote) && !isDupQuote);
@@ -217,7 +221,8 @@
       </div>
       <div class="td-acts">
         <button type="button" class={['btn ghost td-act', speaking && 'accent-on']} data-listen-toggle="1" aria-pressed={speaking} title="Listen (⌘L)" onclick={toggleListen}><span>{speaking ? 'Stop' : 'Listen'}</span><span class="kbd-hint">⌘L</span></button>
-        {#if effStatus !== 'done'}<button type="button" class="btn ghost td-act" data-mark-done="1" disabled={busyAct} onclick={() => void handleMarkDone()}>Mark done</button>{:else}<button type="button" class="btn ghost td-act" data-mark-unread="1" disabled={busyAct} onclick={() => void handleToggleUnread()}>{markedUnread ? 'Mark read' : 'Mark unread'}</button>{/if}
+        {#if effStatus !== 'done'}<button type="button" class="btn ghost td-act" data-mark-done="1" disabled={busyAct} onclick={() => void handleMarkDone()}>Mark done</button>{/if}
+        {#if canToggleUnread}<button type="button" class="btn ghost td-act" data-mark-unread="1" disabled={busyAct} onclick={() => void handleToggleUnread()}>{markedUnread ? 'Mark read' : 'Mark unread'}</button>{/if}
         <button type="button" class="btn ghost td-act" data-archive-task="1" disabled={busyAct} onclick={() => void handleArchive()}>Archive</button>
         {#if devMode}<button type="button" class="btn ghost td-act" data-open-dev-inspector="1" onclick={() => onopeninspector(task.id)}>Inspect</button>{/if}
       </div>

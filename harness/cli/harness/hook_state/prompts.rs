@@ -55,7 +55,7 @@ pub(super) fn quote_matches(q: &str, p: &str) -> bool {
     min_l >= 2 && (hit >= 3 || (hit == 2 && min_l == 2 && max_l <= 4)) && hit * 10 >= min_l * 7 && hit * 10 >= max_l * 5
 }
 pub fn atomic_commit_reminder(folder: &str, dirty: usize, hard_gate: bool) -> Option<String> {
-    if folder.trim().is_empty() || dirty < if hard_gate { 10 } else { 6 } { return None; }
+    if folder.trim().is_empty() || dirty < hive_rules::DIRTY_FILE_COMMIT_THRESHOLD { return None; }
     let act = if hard_gate { "run tests and make focused atomic local `git commit`s before stopping or accumulating more edits" } else { "stage and make a focused local `git commit` for this verified slice now before starting new work" };
     Some(format!("Checkpoint reminder: {dirty} uncommitted files in `{folder}` — {act}. Local `git commit` is safe, reversible, and needs NO owner approval; do NOT `git push` without approval."))
 }
