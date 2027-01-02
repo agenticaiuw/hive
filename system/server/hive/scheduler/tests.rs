@@ -100,3 +100,80 @@ mod stuck_task_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+mod stale_waiting_subagent_tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_prune_deadlocked_deps_unblocks_mixed_bad_and_done_deps() {
+        let dir = std::env::temp_dir().join(format!("hive-prune-mixed-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = now();
+        let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+        let done_dep = hive.db.run("insert into tasks(request_id,project,title,quote,status,mode,outcome,completed_at,at,updated) values(0,'p','Done dep','q','done','direct','ok',?,?,?)", args!(ts, ts, ts));
+        let dropped_dep = hive.db.run("insert into tasks(request_id,project,title,quote,status,mode,at,updated) values(0,'p','Dropped dep','q','dropped','direct',?,?)", args!(ts, ts));
+        let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','vm',?,'direct',?)", args!(json!({"handoff_from":"Lead"}).to_string(), ts));
+        let sub_wait = hive.db.run("insert into tasks(request_id,project,title,quote,status,mode,depends_on,depends_on_json,progress,at,updated) values(?,'p','Sub','q','waiting_on','direct',?,?, 'Waiting on prereq',?,?)", args!(sub_req, dropped_dep, json!([dropped_dep, done_dep]).to_string(), ts, ts));
+        let plain_wait = hive.db.run("insert into tasks(request_id,project,title,quote,status,mode,depends_on,depends_on_json,progress,at,updated) values(0,'p','Plain','q','waiting_on','direct',?,?, 'Waiting on missing',?,?)", args!(999_999, json!([999_999, done_dep]).to_string(), ts, ts));
+        hive.reconcile_statuses();
+        assert_eq!(st_of(sub_wait), "queued");
+        assert_eq!(hive.db.get("select depends_on_json from tasks where id=?", args!(sub_wait)).map(|r| s(&r["depends_on_json"])).unwrap(), json!([done_dep]).to_string());
+        assert_eq!(st_of(plain_wait), "open");
+        assert_eq!(hive.db.get("select depends_on_json from tasks where id=?", args!(plain_wait)).map(|r| s(&r["depends_on_json"])).unwrap(), json!([done_dep]).to_string());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn parking_check_resume_excludes_parent_targets_and_handoff_tick_resume_subagents() {
+        let dir = std::env::temp_dir().join(format!("hive-parking-resume-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = now();
+        let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+        let lead_aid = hive.db.run("insert into agents(kind,name,role,status,task_id,at,updated) values('codex','Lead','worker','working',0,?,?)", args!(ts, ts));
+        let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'p','Lead','q','working',?,'direct',?,?)", args!(lead_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+        let ck_tgt = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'p','Target CK','q','working',?,'checklist',?,?)", args!(lead_aid, ts, ts));
+        let ck_sib = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'p','Sibling CK','q','open',?,'checklist',?,?)", args!(lead_aid, ts, ts));
+        let done_dep = hive.db.run("insert into tasks(request_id,project,title,quote,status,mode,outcome,completed_at,at,updated) values(0,'p','Done','q','done','direct','ok',?,?,?)", args!(ts, ts, ts));
+        let stale_wait_aid = hive.db.run("insert into agents(kind,name,role,status,task_id,at,updated) values('codex','StaleSub','subagent','idle',0,?,?)", args!(ts, ts));
+        let stale_wait_req = hive.db.run("insert into requests(text,node,context,status,at) values('Stale','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "folder": dir.to_string_lossy()}).to_string(), ts));
+        let stale_wait_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,at,updated) values(?,'p','Stale wait','q','waiting_on',?,'direct',?,?,?)", args!(stale_wait_req, stale_wait_aid, done_dep, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(stale_wait_tid, stale_wait_aid));
+        // Save overlapping footprints on parent, target, sibling checklist, and stale non-running waiting_on sibling.
+        for (tid, aid) in [(lead_root, lead_aid), (ck_tgt, lead_aid), (ck_sib, lead_aid), (stale_wait_tid, stale_wait_aid)] {
+            hive.save_task_footprint((tid, aid, ts), ("p", &dir.to_string_lossy()), (&["src/shared.rs".into()], &[]));
+        }
+        let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "target_tasks": [ck_tgt], "backing_task_id": ck_tgt, "folder": dir.to_string_lossy()}).to_string(), ts));
+        let sub_aid = hive.db.run("insert into agents(kind,name,role,status,task_id,at,updated) values('codex','Sub','subagent','idle',0,?,?)", args!(ts, ts));
+        let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'p','Sub','q','waiting_on',?,'direct',?,?,?,?)", args!(sub_req, sub_aid, done_dep, json!([done_dep]).to_string(), ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+        hive.save_task_footprint((sub_tid, sub_aid, ts), ("p", &dir.to_string_lossy()), (&["src/shared.rs".into()], &[]));
+        let sub_row = hive.db.get("select status, agent_id, coalesce(mode,'worker') as mode, coalesce(request_id,0) as request_id, coalesce(project,'') as project, coalesce(title,'') as title, coalesce(quote,'') as quote, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(sub_tid)).unwrap();
+        assert!(hive.check_resume_deps_and_locks(sub_tid, sub_aid, &sub_row, ts, ("codex", "", "", false)).is_none(), "must exclude parent/targets/checklists and ignore stale non-running waiting_on edges");
+
+        // handoff_resume_subagent propagates waiting_on/progress when blocked; update_task_config resumes cleared waiting_on task with empty text.
+        let active_blocker = hive.db.run("insert into tasks(request_id,project,title,quote,status,mode,at,updated) values(0,'p','Blocker','q','working','direct',?,?)", args!(ts, ts));
+        hive.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(active_blocker, json!([active_blocker]).to_string(), sub_tid));
+        let actor = crate::ops::Actor::worker(lead_aid, lead_root);
+        let res_blocked = hive.handoff_resume_subagent(actor, sub_tid, &json!({})).unwrap();
+        assert_eq!(res_blocked["status"], "waiting_on");
+        assert_eq!(res_blocked["waiting_on"], json!([active_blocker]));
+        assert!(s(&res_blocked["progress"]).contains("Blocker"));
+
+        hive.db.run("update tasks set status='done' where id=?", args!(active_blocker));
+        let cfg_res = hive.update_task_config(sub_tid, &json!({"effort":"high"})).unwrap();
+        assert_eq!(cfg_res["resumed"], true);
+        assert_eq!(st_of(sub_tid), "working");
+
+        // tick() wakes a waiting_on subagent with aid>0, parent_tid==0, mode='direct' recognized via handoff_from.
+        let hf_req = hive.db.run("insert into requests(text,node,context,status,at) values('HF','vm',?,'direct',?)", args!(json!({"handoff_from":"Lead"}).to_string(), ts));
+        let hf_aid = hive.db.run("insert into agents(kind,name,role,status,task_id,at,updated) values('codex','HF','worker','idle',0,?,?)", args!(ts, ts));
+        let hf_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,at,updated) values(?,'p','HF','q','waiting_on',?,'direct',?,?,?)", args!(hf_req, hf_aid, done_dep, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(hf_tid, hf_aid));
+        hive.tick();
+        assert_eq!(st_of(hf_tid), "working");
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

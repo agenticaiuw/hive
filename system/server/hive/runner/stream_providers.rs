@@ -75,6 +75,53 @@ impl StreamParser {
                 let name = self.subagents.get(&tid).cloned().unwrap_or_else(|| { let t = s(&it["task_name"]); if !t.is_empty() { short(&t, 72) } else { format!("Subagent {}", short(&tid, 12)) } });
                 out.push(Ev::Log("subagent", json!({"id":tid,"tool":"activity","name":name,"status":subagent_status(&s(&it["status"])),"summary":short(summary.trim(), 360)}).to_string()));
             }
+            "function_call" | "custom_tool_call" | "mcp_tool_call" if is_done => {
+                let raw_name = ["name", "tool"].iter().map(|k| s(&it[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                let low = raw_name.trim().to_ascii_lowercase();
+                let leaf_a = low.rsplit([':', '/', '.']).next().unwrap_or(&low);
+                let tool = leaf_a.rsplit("__").next().unwrap_or(leaf_a);
+                let raw_args = if !it["arguments"].is_null() { &it["arguments"] } else if !it["args"].is_null() { &it["args"] } else { &it["input"] };
+                let args = hive_protocol::edit_diff::decode_json_args(raw_args);
+                let failed = it["exit_code"].as_i64().or(it["exitCode"].as_i64()).is_some_and(|c| c != 0)
+                    || s(&it["status"]) == "failed"
+                    || it["result"]["isError"] == true
+                    || it["error"].is_object()
+                    || (!it["error"].is_null() && !s(&it["error"]).trim().is_empty());
+                let out_txt = [
+                    text_of(&it["output"]), text_of(&it["result"]["content"]), text_of(&it["result"]["output"]),
+                    text_of(&it["result"]["text"]), it["result"].as_str().map(String::from).unwrap_or_default(),
+                    s(&it["aggregated_output"]), s(&it["aggregatedOutput"]), s(&it["error"]["message"]),
+                ].into_iter().find(|v| !v.trim().is_empty()).unwrap_or_default();
+                if matches!(tool, "exec_command" | "shell" | "vm_shell" | "mac_shell" | "windows_shell") {
+                    let cmd = ["cmd", "command", "CommandLine", "script"].iter().find_map(|k| match &args[*k] {
+                        Value::String(x) if !x.trim().is_empty() => Some(x.clone()),
+                        Value::Array(a) => {
+                            let parts: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                            (!parts.is_empty()).then(|| parts.join(" "))
+                        }
+                        _ => None,
+                    }).or_else(|| it["command"].as_str().filter(|x| !x.trim().is_empty()).map(String::from))
+                        .or_else(|| it["input"].as_str().filter(|x| !x.trim().is_empty()).map(String::from))
+                        .unwrap_or_default();
+                    if !cmd.trim().is_empty() {
+                        let text = if out_txt.trim().is_empty() { format!("$ {cmd}") } else { format!("$ {cmd}\n{}", short(&out_txt, 3000)) };
+                        out.push(Ev::Command { text, failed });
+                    }
+                } else if hive_protocol::edit_diff::is_edit_tool(tool) {
+                    let mut p = hive_protocol::edit_diff::extract_edit_path(&args);
+                    if p.is_empty() { p = hive_protocol::edit_diff::extract_edit_path(it); }
+                    let kind = if tool.starts_with("write") || tool.ends_with("_put_file") || tool == "create_file" { "create" } else { "edit" };
+                    let (mut d, mut a, mut r) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&p, &args, kind == "create", &out_txt);
+                    if d.is_empty() || (a == 0 && r == 0) {
+                        let (fd, fa, fr) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&p, it, kind == "create", &out_txt);
+                        if d.is_empty() && !fd.is_empty() { d = fd; }
+                        if a == 0 && r == 0 && (fa > 0 || fr > 0) { a = fa; r = fr; }
+                    }
+                    if !p.is_empty() || !d.is_empty() || a > 0 || r > 0 {
+                        out.push(Ev::Log("files", json!({"path": p, "file_path": p, "kind": kind, "added": a, "removed": r, "diff": d, "tool": raw_name}).to_string()));
+                    }
+                }
+            }
             _ => {}
         }
     }

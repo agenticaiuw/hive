@@ -120,7 +120,7 @@ impl Hive {
         let need_acceptance = !acceptance_criteria.is_empty() && !self.current_evidence(agent).acceptance_verified;
         if need_acceptance {
             let vreq = AcceptanceVerifyReq {
-                agent, task, cwd: &cwd, base_ref,
+                agent, task, target_tid: 0, cwd: &cwd, base_ref,
                 title: &s(&task_row["title"]), quote: &s(&task_row["quote"]),
                 criteria: &acceptance_criteria,
                 outcome: &s(&end["outcome"]), outcome_diff: &s(&end["outcome_diff"]), outcome_html: &s(&end["outcome_html"]),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 impl Hive {
     pub fn tick(self: &Arc<Self>) {
-        self.reconcile_statuses();
+        self.reconcile_statuses_inner(false);
         self.demote_stale_working_tasks();
         let _ = self.reconcile_subagent_task_parity();
         self.sweep_terminal_agent_tabs();
@@ -95,6 +95,27 @@ impl Hive {
                     }
                 }
                 self.bump();
+                continue;
+            }
+            if st_now == "waiting_on" && aid > 0 && parent_tid == 0 && !matches!(s(&t["mode"]).as_str(), "checklist" | "external") && self.is_subagent_task(aid, id) && !crate::hive::parking::is_parked_or_paused_progress(&s(&t["progress"])) {
+                if self.is_retired_project_agent(aid, &s(&t["project"]), true) { continue; }
+                let ts = now();
+                if run_at > ts {
+                    self.db.run("update tasks set status='queued', updated=? where id=? and status='waiting_on'", args!(ts, id));
+                    self.bump();
+                    continue;
+                }
+                if resume_at > ts { continue; }
+                if bp_defer && !is_remediation && self.backpressure_deferred_for_project(&s(&t["project"])) { continue; }
+                if crate::hive::catchup_view::backing_target_has_unmet_deps(self, id) { continue; }
+                let eff_pid = self.owning_lead_task_for(id, aid).unwrap_or(0);
+                let ro = self.is_readonly_subagent_task(id);
+                if eff_pid <= 0 || self.session_subagent_pool_counts(eff_pid).running_for(ro) < SubagentPoolCounts::cap_for(ro) {
+                    let _ = self.resume_task(id);
+                } else {
+                    self.db.run("update tasks set status='queued', progress='', updated=? where id=? and status='waiting_on'", args!(ts, id));
+                    self.bump();
+                }
                 continue;
             }
             if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && aid <= 0 && s(&t["mode"]) != "checklist" && !crate::hive::parking::is_parked_or_paused_progress(&s(&t["progress"])) {

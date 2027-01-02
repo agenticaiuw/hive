@@ -13,7 +13,7 @@ impl Hive {
         }
         let (aid, canon_prov, stored_m, effort, resume_mode) = {
             let _lock = self.assignments.lock().unwrap();
-            let Some(t) = self.db.get("select id,agent_id,status,provider,model,effort from tasks where id=?", args!(tid)) else { return Err("No such task.".into()); };
+            let Some(t) = self.db.get("select id,agent_id,status,provider,model,effort,depends_on,coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else { return Err("No such task.".into()); };
             let old_prov = s(&t["provider"]);
             let req_prov = { let p = s(&b["provider"]); if !p.trim().is_empty() { p.trim().into() } else { old_prov.clone() } };
             let eng = self.resolve_engine(&req_prov)?;
@@ -41,7 +41,7 @@ impl Hive {
             let st = s(&t["status"]);
             let cfg_changed = prov_changed || requested != s(&t["model"]) || effort != s(&t["effort"]);
             let want_resume = b["resume"].as_bool().unwrap_or(cfg_changed);
-            let mode = if want_resume && !is_external && (matches!(st.as_str(), "needs" | "queued" | "idle" | "error" | "failed") || (st == "working" && cfg_changed)) {
+            let mode = if want_resume && !is_external && (matches!(st.as_str(), "needs" | "queued" | "idle" | "error" | "failed") || (st == "waiting_on" && self.unresolved_deps(&self.task_deps(&t)).is_empty()) || (st == "working" && cfg_changed)) {
                 self.db.run("update tasks set needs_is_error=0, needs_kind='', resume_at=0, why=NULL, need=NULL, progress='', status=?, updated=? where id=?", args!(if aid > 0 { "working" } else { "open" }, now(), tid));
                 if aid > 0 { self.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); 1u8 } else { 2u8 }
             } else { 0u8 };

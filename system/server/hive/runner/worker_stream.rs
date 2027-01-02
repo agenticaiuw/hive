@@ -60,11 +60,11 @@ impl Hive {
                         if who == "files" {
                             self.record_evidence_for_epoch(agent, epoch, true, &t, None);
                             t = enrich_live_files_log(cwd, t);
-                        } else if who == "tool-item" && t.contains("\"run_command\"") {
+                        } else if who == "tool-item" && ["\"run_command\"", "\"exec_command\"", "\"mac_shell\"", "\"vm_shell\"", "\"windows_shell\""].iter().any(|k| t.contains(k)) {
                             if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                                let st = s(&v["status"]);
-                                if s(&v["tool"]) == "run_command" && st != "inProgress" {
-                                    let cmd_line = s(&v["arguments"]["command"]);
+                                let (tool, st) = (s(&v["tool"]), s(&v["status"]));
+                                if matches!(tool.as_str(), "run_command" | "exec_command" | "mac_shell" | "vm_shell" | "windows_shell") && st != "inProgress" {
+                                    let cmd_line = ["command", "cmd", "CommandLine"].iter().map(|k| s(&v["arguments"][*k])).find(|x| !x.is_empty()).unwrap_or_default();
                                     if !cmd_line.is_empty() {
                                         let err = (st == "failed").then(|| short(&format!("$ {cmd_line}\n{}", s(&v["output"])), 200));
                                         self.record_evidence_for_epoch(agent, epoch, false, cmd_line.lines().next().unwrap_or(&cmd_line), err);

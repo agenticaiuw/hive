@@ -69,23 +69,32 @@ impl Hive {
             }
             if cfg_a.is_object() { cfg_a["reconfigured"] = json!(true); }
         }
+        let mut resume_res: Option<Value> = None;
         if !agent_exists && s(&row["mode"]) != "checklist" {
             if !text.is_empty() {
                 let from_lbl = if actor.is_control_plane() { "orchestrator".into() } else { format!("worker #{}", actor.task_id) };
                 self.log(0, to_tid, 0, &from_lbl, &text);
             }
-            self.resume_task(to_tid)?;
+            resume_res = Some(self.resume_task_with_retry(to_tid, false)?);
         } else if !text.is_empty() {
             let from_lbl = if actor.is_control_plane() { "orchestrator".into() } else { format!("worker #{}", actor.task_id) };
             self.message_task(to_tid, 0, &text, &from_lbl)?;
         } else if !has_cfg {
-            self.resume_task(to_tid)?;
+            resume_res = Some(self.resume_task_with_retry(to_tid, false)?);
         }
         if let Some(em) = a["estimated_mins"].as_i64().filter(|&n| n > 0) {
             self.db.run("update tasks set estimated_mins=? where id=?", args!(em.clamp(1, 10_080), to_tid));
         }
         let st = self.db.get("select status from tasks where id=?", args!(to_tid)).map(|r| s(&r["status"])).unwrap_or_default();
-        Ok(json!({"ok": true, "resumed": to_tid, "status": st, "reconfigured": has_cfg}))
+        let mut out = json!({"ok": true, "resumed": to_tid, "status": st, "reconfigured": has_cfg});
+        if let Some(rr) = resume_res {
+            for k in ["waiting_on", "progress", "switched"] {
+                if let Some(v) = rr.get(k).filter(|v| !v.is_null()) {
+                    out[k] = v.clone();
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn handoff_drop_subagent(self: &Arc<Self>, actor: ops::Actor, to_tid: i64) -> Result<Value, String> {

@@ -681,6 +681,16 @@ fn unified_stream_and_planner_parsers_handle_codex_and_claude() {
             && events.contains(&runner::Ev::Log("thinking", "Inspecting the plist next".into()))
     );
     assert!(events.contains(&runner::Ev::Command { text: "$ ls\nok".into(), failed: false }));
+    let codex_call_evs: Vec<_> = [
+        json!({"type":"item.completed","item":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test --lib\"}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"wc -l a.rs\"}","output":"42 a.rs"}}),
+        json!({"type":"item.completed","item":{"type":"mcp_tool_call","tool":"mac_shell","arguments":{"command":"echo hi"},"result":{"content":[{"text":"hi"}]}}}),
+        json!({"type":"item.completed","item":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: src/app.rs\n@@\n-old\n+new\n*** End Patch"}}),
+    ].iter().flat_map(|v| p.parse(v)).collect();
+    assert!(codex_call_evs.contains(&runner::Ev::Command { text: "$ cargo test --lib".into(), failed: false }));
+    assert!(codex_call_evs.contains(&runner::Ev::Command { text: "$ wc -l a.rs\n42 a.rs".into(), failed: false }));
+    assert!(codex_call_evs.contains(&runner::Ev::Command { text: "$ echo hi\nhi".into(), failed: false }));
+    assert!(codex_call_evs.iter().any(|e| matches!(e, runner::Ev::Log("files", raw) if serde_json::from_str::<Value>(raw).is_ok_and(|v| v["path"] == "src/app.rs" && v["added"] == 1 && v["removed"] == 1))));
     let (plan, usage) = runner::parse_claude_plan(r#"[{"type":"result","subtype":"success","is_error":false,"structured_output":{"reply":"hi"},"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}]"#).unwrap();
     assert_eq!((plan, usage.unwrap()["totalTokens"].as_i64()), (json!({"reply":"hi"}), Some(115)));
     let agy_evs: Vec<_> = [

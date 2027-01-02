@@ -115,6 +115,11 @@ impl StreamParser {
             "item.started" | "item.updated" | "item.completed" => {
                 self.parse_codex_item(&m["item"], m["type"] == "item.completed", &mut out);
             }
+            "response_item" => {
+                if m["payload"].is_object() {
+                    self.parse_codex_item(&m["payload"], true, &mut out);
+                }
+            }
             "turn.completed" => {
                 if !self.session.is_empty() {
                     if let Some(u) = usage_obj(&m["usage"]) {

@@ -74,9 +74,39 @@ impl Hive {
     pub(crate) fn check_resume_deps_and_locks(&self, task_id: i64, aid: i64, task: &Value, ts: i64, (cur_p, cur_m, cur_e, switched): (&str, &str, &str, bool)) -> Option<Value> {
         let (proj, folder_norm) = (s(&task["project"]), crate::db::canonical_folder(&self.task_folder(task_id)));
         let (writes, reads) = self.task_footprint_for(task_id).unwrap_or_default();
-        let (mut dep_ids, mut auto_deps, mut overlap_paths) = (self.task_deps(task), Vec::new(), Vec::new());
+        let req_id = task["request_id"].as_i64().unwrap_or(0);
+        let req_ctx: Value = (req_id > 0)
+            .then(|| self.db.get("select coalesce(context,'') as ctx from requests where id=?", args!(req_id)))
+            .flatten()
+            .and_then(|r| serde_json::from_str(&s(&r["ctx"])).ok())
+            .unwrap_or(Value::Null);
+        let mut exclude_ids = vec![task_id];
+        for ttid in Self::parse_depends_on(&req_ctx["target_tasks"]) { if ttid > 0 && !exclude_ids.contains(&ttid) { exclude_ids.push(ttid); } }
+        if let Some(bt) = req_ctx["backing_task_id"].as_i64().filter(|&id| id > 0 && !exclude_ids.contains(&id)) { exclude_ids.push(bt); }
+        let mut dep_ids = self.task_deps(task);
+        if exclude_ids.len() > 1 { dep_ids.retain(|d| *d == task_id || !exclude_ids.contains(d)); }
+        let parent_tid = req_ctx["parent_task_id"].as_i64().unwrap_or(0).max(req_ctx["monitor_task"].as_i64().unwrap_or(0));
+        if parent_tid > 0 {
+            if !exclude_ids.contains(&parent_tid) { exclude_ids.push(parent_tid); }
+            if let Some(paid) = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_tid)).and_then(|r| r["aid"].as_i64()).filter(|&a| a > 0) {
+                for r in self.db.all("select id from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status not in ('done','dropped')", args!(paid)) {
+                    if let Some(cid) = r["id"].as_i64().filter(|&id| id > 0 && !exclude_ids.contains(&id)) { exclude_ids.push(cid); }
+                }
+            }
+        }
+        let existing_unmet = self.unresolved_deps(&dep_ids);
+        let (mut auto_deps, mut overlap_paths) = (Vec::new(), Vec::new());
         if !writes.is_empty() || !reads.is_empty() {
-            let fp = self.resolve_footprint_auto_deps(task_id, &[task_id], &dep_ids, &writes, &reads, &self.active_footprints_detailed(aid, &proj, &folder_norm));
+            let mut active_fps = self.active_footprints_detailed(aid, &proj, &folder_norm);
+            if s(&task["status"]) == "waiting_on" && self.is_subagent_task(aid, task_id) && existing_unmet.is_empty() {
+                active_fps.retain(|fp| {
+                    if fp.status != "waiting_on" { return true; }
+                    self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(fp.tid))
+                        .and_then(|r| r["aid"].as_i64())
+                        .is_some_and(|fa| fa > 0 && self.is_agent_running(fa))
+                });
+            }
+            let fp = self.resolve_footprint_auto_deps(task_id, &exclude_ids, &dep_ids, &writes, &reads, &active_fps);
             (auto_deps, overlap_paths) = (fp.auto_deps, fp.overlap_paths);
             for &ad in &auto_deps { if ad > 0 && ad != task_id && !dep_ids.contains(&ad) && !self.has_dep_cycle(task_id, &[ad]) { dep_ids.push(ad); } }
         }
