@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
+import App from '../../App.svelte';
+import { resetStateEtag } from '../../lib/api/client.js';
+import { createHiveNativeBridge, type BridgeHostWindow } from '../../lib/bridge.js';
+import { createHiveStore } from '../../lib/stores/hive.svelte.js';
+import { createRightPanelStore } from '../../lib/stores/rightPanel.svelte.js';
 import type { ComposerSubmitPayload } from '../../lib/types/composer.js';
 import BottomDockComposer from './BottomDockComposer.svelte';
 
@@ -14,6 +19,8 @@ describe('BottomDockComposer Antigravity hover Send/Queue selector', () => {
 
   afterEach(() => {
     if (origPlatform) Object.defineProperty(window.navigator, 'platform', origPlatform);
+    vi.restoreAllMocks();
+    resetStateEtag();
   });
 
   it('omits hover selector and ignores Alt+Enter when canQueue is false', () => {
@@ -344,5 +351,201 @@ describe('BottomDockComposer Antigravity hover Send/Queue selector', () => {
     expect(host.querySelector('[data-draft-saved="0"]')).not.toBeNull();
     errSpy.mockRestore();
     unmount(compB);
+  });
+
+  it('appends dragged/dropped and file-picker images at the end of typed text even when caret or selection is earlier', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/attachments') || String(input).includes('/api/files')) {
+        return new Response(JSON.stringify({ id: 'att-1', path: '/api/files/drop-shot.png', url: '/api/files/drop-shot.png' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const sent: ComposerSubmitPayload[] = [];
+    const comp = mount(BottomDockComposer, {
+      target: host,
+      props: {
+        target: { kind: 'project', slug: 'hive' },
+        onsubmit: (p: ComposerSubmitPayload) => sent.push(p),
+      },
+    }) as { insertInlineQuote: (q: { id: string; kind: 'text'; label: string; text: string }) => void };
+    flushSync();
+
+    const ed = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    const form = host.querySelector<HTMLFormElement>('form.dock-box')!;
+    const fileInput = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const textNode = document.createTextNode('Please fix the lightbox spacing');
+    ed.appendChild(textNode);
+    // Place caret at offset 0 (and capture via blur) to simulate dragging in while caret is at start
+    const r0 = document.createRange();
+    r0.setStart(textNode, 0);
+    r0.collapse(true);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(r0);
+    ed.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // Drag-and-drop two images while caret/savedRange is still at offset 0
+    const dropped1 = new File(['png-1'], 'drop1.png', { type: 'image/png' });
+    const dropped2 = new File(['png-2'], 'drop2.png', { type: 'image/png' });
+    const dropEv = Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
+      dataTransfer: { files: [dropped1, dropped2] },
+    });
+    form.dispatchEvent(dropEv);
+    flushSync();
+
+    // Visually in DOM: typed text appears strictly before both dropped image chips
+    const childrenAfterDrop = [...ed.childNodes];
+    const firstImgIdx = childrenAfterDrop.findIndex((n) => n.nodeType === 1 && (n as HTMLElement).classList.contains('iq-chip'));
+    const textBeforeFirstImg = childrenAfterDrop.slice(0, firstImgIdx).map((n) => n.textContent ?? '').join('');
+    expect(textBeforeFirstImg.trim()).toBe('Please fix the lightbox spacing');
+    expect([...ed.querySelectorAll<HTMLElement>('.iq-chip')].map((c) => c.dataset.quoteKind)).toEqual(['image', 'image']);
+
+    // Select a slice of the existing text and attach via file picker — must NOT delete text and must append at the end
+    const midSel = document.createRange();
+    midSel.setStart(textNode, 7);
+    midSel.setEnd(textNode, 10);
+    sel.removeAllRanges();
+    sel.addRange(midSel);
+    ed.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    const picked = new File(['png-3'], 'picked.png', { type: 'image/png' });
+    Object.defineProperty(fileInput, 'files', { value: [picked], configurable: true });
+    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    const chips = [...ed.querySelectorAll<HTMLElement>('.iq-chip')];
+    expect(chips.map((c) => c.dataset.quoteKind)).toEqual(['image', 'image', 'image']);
+    const textIdx = ed.textContent!.indexOf('Please fix the lightbox spacing');
+    expect(textIdx).toBe(0);
+    expect(ed.textContent!.indexOf('Image 1')).toBeGreaterThan(textIdx);
+    expect(ed.textContent!.indexOf('Image 2')).toBeGreaterThan(ed.textContent!.indexOf('Image 1'));
+    expect(ed.textContent!.indexOf('Image 3')).toBeGreaterThan(ed.textContent!.indexOf('Image 2'));
+
+    // Submitting BEFORE upload resolves emits text before all Attachment markers
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    expect(sent[0]?.composedText).toBe('Please fix the lightbox spacing\nAttachment: __hive_att_0__\nAttachment: __hive_att_1__\nAttachment: __hive_att_2__');
+    expect(sent[0]?.attachments).toEqual([dropped1, dropped2, picked]);
+
+    // Also verify after uploadRawFile resolves with a server URL
+    let resolveUpload!: (v: Response) => void;
+    fetchSpy.mockImplementationOnce(() => new Promise<Response>((res) => { resolveUpload = res; }));
+    const t2 = document.createTextNode('After upload text');
+    ed.appendChild(t2);
+    const rStart = document.createRange(); rStart.setStart(t2, 0); rStart.collapse(true);
+    sel.removeAllRanges(); sel.addRange(rStart);
+    ed.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+    form.dispatchEvent(Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
+      dataTransfer: { files: [new File(['png-4'], 'uploaded.png', { type: 'image/png' })] },
+    }));
+    resolveUpload(new Response(JSON.stringify({ id: 'att-4', path: '/api/files/uploaded-4.png', url: '/api/files/uploaded-4.png' }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await vi.waitFor(() => {
+      expect(localStorage.getItem('hive:composer:draft:project:hive')).toContain('/api/files/uploaded-4.png');
+    });
+    flushSync();
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    expect(sent[1]?.composedText).toBe('After upload text\nAttachment: /api/files/uploaded-4.png');
+    unmount(comp);
+  });
+
+  it('strictly isolates drafts when switching projects even on pre-effect input, flushDrafts, voice transcript, and stale upload completion', async () => {
+    let resolveHiveUpload!: (v: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      if (String(input).includes('/api/attachments') || String(input).includes('/api/files')) {
+        return new Promise<Response>((res) => { resolveHiveUpload = res; });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, prompts: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    const mockWin: BridgeHostWindow = { __hiveNativePlatform: 'mac' };
+    const bridge = createHiveNativeBridge(mockWin);
+    const store = createHiveStore();
+    const rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [
+        { slug: 'hive', name: 'Hive', path: '/tmp/hive' },
+        { slug: 'demo-app', name: 'Demo App', path: '/tmp/demo-app' },
+      ],
+      tasks: [],
+      subagents: [],
+      approvals: [],
+    });
+    store.openProject('hive');
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, nativeBridge: bridge, disablePolling: true } });
+    flushSync();
+
+    const ed = host.querySelector<HTMLDivElement>('.dock-editor')!;
+    const form = host.querySelector<HTMLFormElement>('form.dock-box')!;
+    ed.textContent = 'ImageLightbox draft strictly in hive';
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    // Start an in-flight upload in hive (assigns quote id q-1)
+    form.dispatchEvent(Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
+      dataTransfer: { files: [new File(['hive-img'], 'hive.png', { type: 'image/png' })] },
+    }));
+    // Also place savedRange on editorEl itself to ensure target switch clears it
+    const rootRange = document.createRange();
+    rootRange.setStart(ed, 0);
+    rootRange.collapse(true);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(rootRange);
+    ed.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+    flushSync();
+
+    expect(localStorage.getItem('hive:composer:draft:project:hive')).toContain('ImageLightbox draft strictly in hive');
+    expect(host.querySelector('[data-draft-saved="1"]')).not.toBeNull();
+    expect(localStorage.getItem('hive:composer:draft:project:demo-app')).toBeNull();
+
+    // 1. Switch to demo-app WITHOUT flushSync, then immediately dispatch input & app:flushDrafts
+    store.openProject('demo-app');
+    ed.dispatchEvent(new Event('input', { bubbles: true }));
+    mockWin.__hiveNativeEvent?.('app:flushDrafts', { reason: 'hide' });
+
+    // demo-app MUST start empty, NEVER receive hive's text, and hive's draft stays untouched
+    expect(ed.innerHTML).toBe('');
+    expect(localStorage.getItem('hive:composer:draft:project:hive')).toContain('ImageLightbox draft strictly in hive');
+    expect(localStorage.getItem('hive:composer:draft:project:demo-app')).toBeNull();
+    flushSync();
+    expect(host.querySelector('[data-draft-saved="0"]')).not.toBeNull();
+    expect(ed.querySelectorAll('.iq-chip')).toHaveLength(0);
+
+    // 2. Seed a conflicting quote id 'q-1' in demo-app and resolve hive's stale upload -> must NOT overwrite demo-app
+    const demoSaved = { html: 'demo own <span class="iq-chip" contenteditable="false" data-quote-id="q-1" data-quote-kind="image"><span class="iq-lbl">Demo Img</span></span>', quotes: [{ id: 'q-1', kind: 'image', label: 'Demo Img', src: 'blob:demo-own' }] };
+    localStorage.setItem('hive:composer:draft:project:demo-app', JSON.stringify(demoSaved));
+    store.openProject('hive');
+    flushSync();
+    store.openProject('demo-app');
+    flushSync();
+    resolveHiveUpload?.(new Response(JSON.stringify({ id: 'hive-att', path: '/api/files/hive-leak.png', url: '/api/files/hive-leak.png' }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    flushSync();
+    expect(localStorage.getItem('hive:composer:draft:project:demo-app')).toContain('blob:demo-own');
+    expect(localStorage.getItem('hive:composer:draft:project:demo-app')).not.toContain('hive-leak.png');
+
+    // 3. Switch back to hive, clear demo-app's draft, then switch to demo-app WITHOUT flushSync and immediately fire voice:transcript
+    store.openProject('hive');
+    flushSync();
+    localStorage.removeItem('hive:composer:draft:project:demo-app');
+    store.openProject('demo-app');
+    mockWin.__hiveNativeEvent?.('voice:transcript', { target: 'composer', text: 'Dictated in demo-app' });
+    flushSync();
+    expect(localStorage.getItem('hive:composer:draft:project:hive')).toContain('ImageLightbox draft strictly in hive');
+    expect(localStorage.getItem('hive:composer:draft:project:hive')).not.toContain('Dictated in demo-app');
+    expect(localStorage.getItem('hive:composer:draft:project:demo-app')).toContain('Dictated in demo-app');
+    expect(localStorage.getItem('hive:composer:draft:project:demo-app')).not.toContain('ImageLightbox draft strictly in hive');
+    expect(ed.textContent?.trim()).toBe('Dictated in demo-app');
+
+    unmount(app);
   });
 });

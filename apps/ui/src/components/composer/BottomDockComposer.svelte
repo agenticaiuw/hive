@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { fetchRuntimeCatalog } from '../../lib/api/client.js';
   import { fetchProjectFileList, uploadRawFile } from '../../lib/api/task-api.js';
   import { hiveNative, type NativeEventMap } from '../../lib/bridge.js';
@@ -16,7 +17,7 @@
   let hasContent = $state(false), draftSaved = $state(false), dragging = $state(false), voiceState = $state<NativeEventMap['voice:state'] | null>(null);
   let mentionMatch = $state<AtMentionMatch | null>(null), mentionFiles = $state<ProjectFileEntry[]>([]), mentionIdx = $state(0);
   let localCatalog = $state<ComposerRuntimeCatalog>(EMPTY_RUNTIME_CATALOG), localSelection = $state<ComposerRuntimeSelection>({ ...EMPTY_RUNTIME_SELECTION });
-  let savedRange: Range | null = null, lastKey = '', lastTarget: ComposerTarget | null = null, fetchedProj = '', fetchedCat = false, seq = 0, imgSeq = 0;
+  let savedRange: Range | null = null, lastKey = '', lastTarget: ComposerTarget | null = null, switchEpoch = 0, fetchedProj = '', fetchedCat = false, seq = 0, imgSeq = 0;
   const quoteMap = new Map<string, InlineQuotePayload>(), filesByQuote = new Map<string, File>(), history = createEditorHistory();
   const targetKey = $derived(draftStorageKey(target)), mentionProject = $derived(projectSlug.trim() || (target.kind === 'project' ? target.slug : ''));
   const isMobile = $derived(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 768px), (hover: none) and (pointer: coarse)').matches);
@@ -32,20 +33,23 @@
   const voiceActive = $derived(Boolean(voiceState && voiceState.phase !== 'idle'));
   const runtimeView = $derived(resolveComposerRuntime(runtimeCatalog ?? localCatalog, runtimeSelection ?? localSelection, activeTask, target.kind === 'project' && Boolean(target.folder)));
 
-  $effect(() => hiveNative.on('voice:state', (ev) => { if (!ev.target || ev.target === 'composer') voiceState = ev; }));
-  $effect(() => {
-    const key = targetKey; if (!editorEl || key === lastKey) return;
+  function syncTarget(nextTarget: ComposerTarget = target, nextKey: string = targetKey): boolean {
+    if (!editorEl || nextKey === lastKey) return false;
     if (lastTarget && lastKey) {
       const prev = serializeEditor(editorEl, quoteMap);
       if (prev.text || prev.inlineQuotes.length) saveDraft(lastTarget, { html: editorEl.innerHTML, quotes: prev.inlineQuotes });
     }
-    lastKey = key; lastTarget = target; quoteMap.clear(); filesByQuote.clear(); mentionMatch = null;
-    const draft = loadDraft(target); editorEl.innerHTML = draft?.html ?? '';
+    switchEpoch += 1; lastKey = nextKey; lastTarget = { ...nextTarget }; quoteMap.clear(); filesByQuote.clear(); mentionMatch = null; savedRange = null;
+    const draft = loadDraft(lastTarget); editorEl.innerHTML = draft?.html ?? '';
     for (const q of draft?.quotes ?? []) quoteMap.set(q.id, q);
     hasContent = Boolean(editorEl.textContent?.trim() || editorEl.querySelector('.iq-chip'));
     draftSaved = Boolean(draft && hasContent);
     history.reset({ html: hasContent ? editorEl.innerHTML : '', quotes: [...quoteMap.values()] });
-  });
+    return true;
+  }
+  $effect(() => hiveNative.on('voice:state', (ev) => { if (!ev.target || ev.target === 'composer') voiceState = ev; }));
+  $effect.pre(() => { const key = targetKey; if (editorEl && key !== lastKey) untrack(() => { syncTarget(target, key); }); });
+  $effect(() => { const key = targetKey; if (editorEl && key !== lastKey) untrack(() => { syncTarget(target, key); }); });
   const handleOpenRuntime = (): void => { if (onopenruntime) { onopenruntime(); return; } if (!runtimeCatalog && !fetchedCat) { fetchedCat = true; void fetchRuntimeCatalog().then((c) => { localCatalog = c; }).catch(() => { fetchedCat = false; }); } };
   const handlePickProvider = (id: string): void => { if (onselectprovider) { onselectprovider(id); return; } localSelection = { provider: id, model: '', effort: id !== 'codex' && localSelection.effort === 'ultra' ? 'max' : localSelection.effort }; };
   const handlePickModel = (m: string): void => { if (onselectmodel) { onselectmodel(m); return; } localSelection = { ...localSelection, model: m === runtimeView.shownDefaultModel ? '' : m }; };
@@ -59,38 +63,48 @@
     if (fetchedProj !== mentionProject) { const slug = mentionProject; fetchedProj = slug; mentionFiles = []; void fetchProjectFileList(slug).then((list) => { if (fetchedProj === slug) mentionFiles = list; }).catch(() => { if (fetchedProj === slug) fetchedProj = ''; }); }
   }
   function syncDraft(record = true): void {
-    if (!editorEl) return;
+    if (!editorEl || syncTarget() || !lastTarget || !lastKey) return;
     const { text, inlineQuotes } = serializeEditor(editorEl, quoteMap);
     hasContent = Boolean(text || inlineQuotes.length);
     const snap: ComposerDraft = { html: hasContent ? editorEl.innerHTML : '', quotes: inlineQuotes };
-    draftSaved = saveDraft(target, snap) && hasContent; if (record) history.push(snap); refreshMention();
+    draftSaved = saveDraft(lastTarget, snap) && hasContent; if (record) history.push(snap); refreshMention();
   }
   function applySnapshot(snap: ComposerDraft): void {
-    if (!editorEl) return;
+    if (!editorEl || syncTarget() || !lastTarget || !lastKey) return;
     editorEl.innerHTML = snap.html; quoteMap.clear(); for (const q of snap.quotes) quoteMap.set(q.id, q);
     hasContent = Boolean(editorEl.textContent?.trim() || editorEl.querySelector('.iq-chip'));
-    draftSaved = saveDraft(target, snap) && hasContent; mentionMatch = null;
+    draftSaved = saveDraft(lastTarget, snap) && hasContent; mentionMatch = null;
     const sel = editorEl.ownerDocument.defaultView?.getSelection?.();
     if (sel) { const r = editorEl.ownerDocument.createRange(); r.selectNodeContents(editorEl); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); savedRange = r.cloneRange(); }
   }
-  export function insertInlineQuote(q: InlineQuotePayload): void { if (!editorEl) return; quoteMap.set(q.id, q); insertQuoteAtCaret(editorEl, q, savedRange); captureCaret(); syncDraft(true); }
-  export function insertPlainText(text: string): void { if (!editorEl || !text) return; insertPlainTextAtCaret(editorEl, text, savedRange); captureCaret(); syncDraft(true); }
-  function attachFiles(list: Iterable<File>, uploadNow = false): void {
+  export function insertInlineQuote(q: InlineQuotePayload, opts?: { atEnd?: boolean }): void { if (!editorEl) return; syncTarget(); quoteMap.set(q.id, q); insertQuoteAtCaret(editorEl, q, opts?.atEnd ? null : savedRange, Boolean(opts?.atEnd)); captureCaret(); syncDraft(true); }
+  export function insertPlainText(text: string): void { if (!editorEl || !text) return; syncTarget(); insertPlainTextAtCaret(editorEl, text, savedRange); captureCaret(); syncDraft(true); }
+  function attachFiles(list: Iterable<File>, uploadNow = false, atEnd = false): void {
+    syncTarget();
     for (const entry of classifyDroppedFiles(list, () => `q-${++seq}`, () => ++imgSeq)) {
-      if (entry.kind === 'local-ref') { insertInlineQuote(entry.quote); continue; }
-      filesByQuote.set(entry.quote.id, entry.file); insertInlineQuote(entry.quote);
+      if (entry.kind === 'local-ref') { insertInlineQuote(entry.quote, { atEnd }); continue; }
+      filesByQuote.set(entry.quote.id, entry.file); insertInlineQuote(entry.quote, { atEnd });
       if (uploadNow) {
-        const id = entry.quote.id;
-        void uploadRawFile(entry.file).then((up) => { const cur = quoteMap.get(id); if (!cur) return; quoteMap.set(id, { ...cur, path: up.url || up.path || cur.path, ...(cur.kind === 'image' && up.url ? { src: up.url } : {}) }); filesByQuote.delete(id); syncDraft(false); }).catch(() => {});
+        const id = entry.quote.id, uploadEpoch = switchEpoch, uploadKey = lastKey;
+        void uploadRawFile(entry.file).then((up) => {
+          if (switchEpoch !== uploadEpoch || lastKey !== uploadKey) return;
+          const cur = quoteMap.get(id); if (!cur) return;
+          const nextPath = up.url || up.path || cur.path;
+          quoteMap.set(id, { ...cur, path: nextPath, ...(cur.kind === 'image' && up.url ? { src: up.url } : {}) });
+          if (up.url || (nextPath && /^(?:\/api\/files\/|https?:\/\/)/i.test(nextPath))) filesByQuote.delete(id);
+          syncDraft(false);
+        }).catch(() => {});
       }
     }
   }
   function dropChip(chip: HTMLElement): void {
+    if (syncTarget()) return;
     const q = quoteMap.get(chip.dataset.quoteId ?? ''); removeQuoteChip(chip, quoteMap);
+    if (q?.id) filesByQuote.delete(q.id);
     if (q?.src && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(q.src);
     syncDraft(true);
   }
-  function pickMention(path: string): void { if (!editorEl || !mentionMatch) return; replaceAtMention(editorEl, mentionMatch, path); mentionMatch = null; captureCaret(); syncDraft(true); }
+  function pickMention(path: string): void { if (!editorEl || !mentionMatch || syncTarget()) return; replaceAtMention(editorEl, mentionMatch, path); mentionMatch = null; captureCaret(); syncDraft(true); }
   function onWinKey(e: KeyboardEvent): void {
     if (e.key === 'Escape' && !isMobile && voiceState && (voiceState.phase === 'listening' || voiceState.phase === 'transcribing')) { e.preventDefault(); void hiveNative.voice.cancel(); return; }
     if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== 'e') return;
@@ -106,8 +120,8 @@
       const sel = editorEl.ownerDocument.defaultView?.getSelection?.();
       if (sel) { e.preventDefault(); const r = editorEl.ownerDocument.createRange(); r.selectNodeContents(editorEl); sel.removeAllRanges(); sel.addRange(r); savedRange = r.cloneRange(); return; }
     }
-    if (mod && !e.shiftKey && k === 'z') { e.preventDefault(); const s = history.undo(); if (s) applySnapshot(s); return; }
-    if (mod && ((e.shiftKey && k === 'z') || (!e.shiftKey && k === 'y'))) { e.preventDefault(); const s = history.redo(); if (s) applySnapshot(s); return; }
+    if (mod && !e.shiftKey && k === 'z') { e.preventDefault(); if (syncTarget()) return; const s = history.undo(); if (s) applySnapshot(s); return; }
+    if (mod && ((e.shiftKey && k === 'z') || (!e.shiftKey && k === 'y'))) { e.preventDefault(); if (syncTarget()) return; const s = history.redo(); if (s) applySnapshot(s); return; }
     if (mentionMatch && mentionResults.length > 0) {
       if (e.key === 'ArrowDown') { e.preventDefault(); mentionIdx = (mentionIdx + 1) % mentionResults.length; return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); mentionIdx = (mentionIdx - 1 + mentionResults.length) % mentionResults.length; return; }
@@ -116,10 +130,10 @@
     } else if (mentionMatch && e.key === 'Escape') { e.preventDefault(); mentionMatch = null; return; }
     if (e.key === 'Enter' && e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey && !isMobile && canQueue) { e.preventDefault(); submit(true); return; }
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && !isMobile) { e.preventDefault(); submit(false); return; }
-    if ((e.key === 'Backspace' || e.key === 'Delete') && editorEl) { const chip = findAdjacentQuoteChip(editorEl, e.key === 'Backspace' ? -1 : 1); if (chip) { e.preventDefault(); dropChip(chip); } }
+    if ((e.key === 'Backspace' || e.key === 'Delete') && editorEl) { if (syncTarget()) return; const chip = findAdjacentQuoteChip(editorEl, e.key === 'Backspace' ? -1 : 1); if (chip) { e.preventDefault(); dropChip(chip); } }
   }
   function onBeforeInput(e: InputEvent): void {
-    if (!editorEl || e.isComposing || e.inputType !== 'insertReplacementText') return;
+    if (!editorEl || e.isComposing || e.inputType !== 'insertReplacementText' || syncTarget()) return;
     const rep = e.data ?? e.dataTransfer?.getData('text/plain'), tr = e.getTargetRanges?.()[0];
     if (rep == null || !tr || !replaceTargetRangeText(editorEl, tr, rep)) return;
     e.preventDefault(); captureCaret(); syncDraft(true);
@@ -131,7 +145,7 @@
     e.preventDefault(); e.clipboardData.setData('text/plain', data.text); e.clipboardData.setData('text/html', data.html); e.clipboardData.setData(HIVE_CLIPBOARD_MIME, data.json);
   }
   function onCut(e: ClipboardEvent): void {
-    if (!editorEl || disabled || !e.clipboardData) return;
+    if (!editorEl || disabled || !e.clipboardData || syncTarget()) return;
     const data = serializeSelectionForClipboard(editorEl, quoteMap, filesByQuote);
     if (!data) { queueMicrotask(() => syncDraft(true)); return; }
     e.preventDefault(); e.clipboardData.setData('text/plain', data.text); e.clipboardData.setData('text/html', data.html); e.clipboardData.setData(HIVE_CLIPBOARD_MIME, data.json);
@@ -139,6 +153,7 @@
   }
   function onPaste(e: ClipboardEvent): void {
     if (!editorEl) return;
+    syncTarget();
     const hiveSegments = parseClipboardPayload(e.clipboardData?.getData(HIVE_CLIPBOARD_MIME) ?? '') ?? parseClipboardHtml(e.clipboardData?.getData('text/html') ?? '');
     if (hiveSegments?.some((s) => s.type === 'chip')) {
       e.preventDefault(); insertClipboardSegmentsAtCaret(editorEl, hiveSegments, () => `q-${++seq}`, savedRange, quoteMap, filesByQuote); captureCaret(); syncDraft(true); return;
@@ -149,7 +164,7 @@
     const plain = e.clipboardData?.getData('text/plain');
     if (plain != null) { e.preventDefault(); if (!editorEl.ownerDocument.execCommand?.('insertText', false, plain)) insertPlainTextAtCaret(editorEl, plain, savedRange); syncDraft(true); }
   }
-  function onDrop(e: DragEvent): void { dragging = false; const files = [...(e.dataTransfer?.files ?? [])]; if (!files.length) return; e.preventDefault(); attachFiles(files, true); }
+  function onDrop(e: DragEvent): void { dragging = false; const files = [...(e.dataTransfer?.files ?? [])]; if (!files.length) return; e.preventDefault(); attachFiles(files, true, true); }
   const onClick = (e: MouseEvent): void => {
     const targetEl = e.target as Element | null;
     const rmChip = targetEl?.closest('[data-quote-remove]')?.closest<HTMLElement>('.iq-chip');
@@ -171,13 +186,14 @@
   };
   function submit(queue = false): void {
     if (!editorEl || disabled) return;
+    const activeTarget = lastTarget ?? target;
     const { text, inlineQuotes, attachments, composedText } = serializeEditorComposed(editorEl, quoteMap, filesByQuote);
     if (!text && !inlineQuotes.length && !attachments.length) return;
     const rt = devMode ? { ...(runtimeView.shownProviderId ? { provider: runtimeView.shownProviderId } : {}), ...(runtimeView.shownModel ? { model: runtimeView.shownModel } : {}), ...(runtimeView.shownEffort ? { effort: runtimeView.shownEffort } : {}) } : {};
-    const payload: ComposerSubmitPayload = { target, text, inlineQuotes, attachments, composedText, ...rt };
+    const payload: ComposerSubmitPayload = { target: activeTarget, text, inlineQuotes, attachments, composedText, ...rt };
     if (queue && canQueue) { if (onqueue) onqueue(payload); else onsubmit?.(payload); } else onsubmit?.(payload);
-    editorEl.innerHTML = ''; quoteMap.clear(); mentionMatch = null; hasContent = false; draftSaved = false;
-    saveDraft(target, { html: '', quotes: [] }); history.push({ html: '', quotes: [] });
+    editorEl.innerHTML = ''; quoteMap.clear(); filesByQuote.clear(); mentionMatch = null; savedRange = null; hasContent = false; draftSaved = false;
+    saveDraft(activeTarget, { html: '', quotes: [] }); history.push({ html: '', quotes: [] });
   }
 </script>
 <svelte:window onkeydown={onWinKey} />
@@ -201,7 +217,7 @@
     </div>
     <div class="dock-foot">
       <div class="dock-tools">
-        <input bind:this={fileInput} type="file" multiple hidden onchange={() => { if (fileInput?.files) { attachFiles(fileInput.files, false); fileInput.value = ''; } }} />
+        <input bind:this={fileInput} type="file" multiple hidden onchange={() => { if (fileInput?.files) { attachFiles(fileInput.files, false, true); fileInput.value = ''; } }} />
         <button type="button" class="dock-btn dock-icon-btn" {disabled} aria-label="Attach files" title="Attach images or files inline" onclick={() => fileInput?.click()}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
         <button type="button" class={['dock-btn dock-icon-btn', voiceActive && 'is-active']} {disabled} aria-label="Dictate message" aria-pressed={voiceActive} title="Dictate message" onclick={() => ondictate?.()}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/></svg></button>
         {#if voiceActive && voiceState}<span class={['dock-voice-pill', voiceState.phase === 'error' && 'is-error']} role="status" data-voice-state={voiceState.phase}><span>{voiceState.phase === 'listening' ? 'Listening…' : voiceState.phase === 'transcribing' ? 'Transcribing…' : (voiceState.notice || 'Voice error')}</span>{#if !isMobile && (voiceState.phase === 'listening' || voiceState.phase === 'transcribing')}<span class="dock-voice-esc" data-voice-esc-hint="1"><kbd class="kbd-hint">Esc</kbd> cancel</span>{/if}</span>{/if}

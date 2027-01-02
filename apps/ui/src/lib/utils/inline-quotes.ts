@@ -126,9 +126,9 @@ function serializeSegs(segs: HiveClipboardSegment[]): SerializedClipboard {
   }).join('');
   return { text: formatStream(segs, formatQuotePlainText, false), html, json: JSON.stringify({ version: 1, segments: segs } satisfies HiveClipboardPayload), segments: segs };
 }
-export function insertQuoteAtCaret(editorEl: HTMLElement, q: InlineQuotePayload, savedRange?: Range | null): HTMLSpanElement {
+export function insertQuoteAtCaret(editorEl: HTMLElement, q: InlineQuotePayload, savedRange?: Range | null, atEnd = false): HTMLSpanElement {
   const doc = editorEl.ownerDocument, sel = doc.defaultView?.getSelection?.() ?? null, chip = createInlineQuoteChip(q, doc);
-  let r = savedRange && editorEl.contains(savedRange.startContainer) ? savedRange : sel?.rangeCount ? sel.getRangeAt(0) : null;
+  let r = atEnd ? null : (savedRange && editorEl.contains(savedRange.startContainer) ? savedRange : sel?.rangeCount ? sel.getRangeAt(0) : null);
   if (r && !editorEl.contains(r.startContainer)) r = null;
   let after: ChildNode | null;
   if (r) {

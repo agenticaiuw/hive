@@ -432,7 +432,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     } else {
       for (const q of p.inlineQuotes) { if (q.kind === 'local-file' || q.localPathRef) refs.push(formatLocalPathRef(q)); else if (q.kind === 'image' && q.src && !q.src.startsWith('blob:')) refs.push(`Attachment: ${q.src}`); else if (q.kind === 'file-line' && q.path) refs.push(q.path.startsWith('/api/files/') ? `Attachment: ${q.path}` : `> ${q.path}${q.line ? `:${q.line}` : ''}${q.text ? ` — ${q.text}` : ''}`); else if (q.kind === 'text' && q.text) refs.push(q.text.split(/\r?\n/).map((l) => `> ${l}`).join('\n')); else if (q.kind === 'element' && q.selector) refs.push(`> Element: \`${q.selector}\``); }
       for (const f of p.attachments) try { const u = await uploadAttachment(f); if (u.id) attachmentIds.push(u.id); if (u.url || u.path) refs.push(`Attachment: ${u.url || u.path}`); } catch {}
-      composed = [...refs, p.text].filter(Boolean).join('\n\n').trim();
+      composed = [p.text, ...refs].filter(Boolean).join('\n\n').trim();
     }
     const dec = p.inlineQuotes.find((q) => q.kind === 'decision');
     if (!composed && !dec) return;
