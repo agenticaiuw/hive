@@ -35,7 +35,12 @@ fn is_backend_gate_meta_task(title_low: &str, raw_quote_low: &str, has_fe_path: 
 fn is_non_visual_qa_or_rule_task(title_low: &str) -> bool {
     let t = title_low.trim();
     let is_meta = ["save rule", "add rule", "record rule", "update rule", "save preference", "record preference", "answer ", "explain ", "clarify ", "confirm whether", "check whether", "advise on ", "deep audit ", "audit "].iter().any(|p| t.starts_with(p));
-    let mutates_ui = ["implement ", "fix ", "redesign ", "build ", "polish ", "capture ", "mockup ", "render ", "visual", "screenshot"].iter().any(|k| t.contains(k));
+    let prose_words: Vec<String> = t
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty() && !tok.contains('_'))
+        .map(str::to_string)
+        .collect();
+    let mutates_ui = prose_words.iter().any(|w| matches!(w.as_str(), "implement" | "fix" | "redesign" | "build" | "polish" | "capture" | "mockup" | "render" | "visual" | "screenshot" | "screenshots"));
     is_meta && !mutates_ui
 }
 
@@ -139,7 +144,8 @@ pub fn is_ui_visual_task_with_touched(title: &str, quote: &str, outcome_diff: &s
     for p in touched_paths { let t = p.trim(); if !t.is_empty() { diff_files.push(t); } }
     let spec = clean_spec(title, quote);
     let has_fe_path = has_positive_fe_path(&spec);
-    if is_backend_gate_meta_task(&spec.title_low, &spec.raw_quote_low, has_fe_path) || (diff_files.is_empty() && is_non_visual_qa_or_rule_task(&spec.title_low)) || spec_explicitly_excludes_ui(&spec) { return false; }
+    let has_own_diff = !outcome_diff.trim().is_empty();
+    if is_backend_gate_meta_task(&spec.title_low, &spec.raw_quote_low, has_fe_path) || (!has_own_diff && is_non_visual_qa_or_rule_task(&spec.title_low)) || spec_explicitly_excludes_ui(&spec) { return false; }
     let pos_title: Vec<(String, Vec<String>)> = spec.title_clauses.iter().filter(|(_, t)| !clause_excludes_ui(t)).cloned().collect();
     let pos_quote: Vec<(String, Vec<String>)> = spec.quote_clauses.iter().filter(|(_, t)| !clause_excludes_ui(t)).cloned().collect();
     let title_backend = pos_title.iter().any(|(c, t)| has_backend_only_clause(c, t));

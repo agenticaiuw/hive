@@ -246,4 +246,11 @@ fn before_after_visual_gate_stays_strict_for_genuine_ui_and_visual_proof_tasks()
     assert!(check_task_outcome_alignment_with_policy_and_paths(deliv_t, deliv_q, "All 5 owner messages arrived in 2.1-5.3s; fixed premature ack in harness/cli/harness/. PromptTimeline.svelte renders timestamps below bubbles.", "", deliv_diff, &["apps/ui/src/components/views/PromptTimeline.svelte".into()], true).is_none());
     // Backend-worded title that explicitly targets a UI surface still requires Before/After screenshots.
     assert!(is_ui_visual_task_with_touched("Fix queued task row badge in sidebar", "sidebar badge stays stale", deliv_diff, &[]));
+
+    // Explain/audit rule tasks must NOT falsely trigger Before/After screenshots from snake_case identifiers or sibling session touched_paths.
+    let audit_t = "Audit hardcoded personal/heuristic rules in Core Hive (starting with is_ui_visual_task_with_touched and siblings), explain clearly, and offer 1-click cleanup options";
+    let explain_t = "Explain why Layer-1 row-button rule was violated and propose deterministic prevention follow-up";
+    assert!(!is_ui_visual_task_with_touched(audit_t, audit_t, "", &["apps/ui/src/App.svelte".into()]));
+    assert!(!is_ui_visual_task_with_touched(explain_t, explain_t, "", &["apps/ui/src/App.svelte".into()]));
+    assert!(is_ui_visual_task_with_touched(explain_t, explain_t, deliv_diff, &[]));
 }
