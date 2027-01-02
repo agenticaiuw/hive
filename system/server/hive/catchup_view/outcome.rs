@@ -1,6 +1,6 @@
 //! Cached task outcome payload assembly, subagent step merging, and outcome revision history.
 
-use super::diffs::enrich_step_edit_fields;
+use super::diffs::enrich_step_edit_fields_opt;
 use crate::{args, db::now, hive::Hive, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
@@ -9,8 +9,21 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 const MAX_OUTCOME_CACHE: usize = 256;
+const MAX_DIFF_CHECKED_CACHE: usize = 2048;
+const LIVE_OUTCOME_BUCKET_MS: i64 = 5_000;
 type OutcomeCacheKey = (usize, PathBuf, i64, String, i64, i64, i64, usize, i64, i64, usize, i64);
+type DiffCheckedKey = (usize, PathBuf, i64);
+type DiffCheckedStamp = (i64, i64, usize);
 static OUTCOME_CACHE: OnceLock<Mutex<HashMap<i64, (OutcomeCacheKey, Value)>>> = OnceLock::new();
+static DIFF_CHECKED_CACHE: OnceLock<Mutex<HashMap<DiffCheckedKey, DiffCheckedStamp>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn diff_checked_stamp_for_test(hive: &Hive, tid: i64) -> Option<DiffCheckedStamp> {
+    let key: DiffCheckedKey = (hive as *const Hive as usize, hive.state.clone(), tid);
+    DIFF_CHECKED_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().ok().and_then(|g| g.get(&key).copied())
+}
+#[cfg(test)]
+pub(super) const LIVE_OUTCOME_BUCKET_MS_FOR_TEST: i64 = LIVE_OUTCOME_BUCKET_MS;
 
 pub fn task_outcome_view_row(hive: &Hive, tid: i64, rev: i64) -> Option<Value> {
     if rev > 0 {
@@ -58,13 +71,18 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
             (stid, sub["updated"].as_i64().unwrap_or(0).saturating_add(sub_log_max))
         } else { (0, 0) }
     } else { (0, 0) };
-    let live_bucket = if st_meta == "working" || active_sub_tid > 0 { ts_now / 1_000 } else { 0 };
+    let live_bucket = if st_meta == "working" || active_sub_tid > 0 { ts_now / LIVE_OUTCOME_BUCKET_MS } else { 0 };
+    let (meta_updated, meta_max_log_id, meta_out_len) = (
+        meta["updated"].as_i64().unwrap_or(0),
+        meta["max_log_id"].as_i64().unwrap_or(0),
+        meta["out_len"].as_i64().unwrap_or(0).max(0) as usize,
+    );
     let mut cache_key: OutcomeCacheKey = (
         hive as *const Hive as usize, hive.state.clone(), tid, st_meta,
-        meta["updated"].as_i64().unwrap_or(0), meta["rev_count"].as_i64().unwrap_or(0),
+        meta_updated, meta["rev_count"].as_i64().unwrap_or(0),
         active_sub_updated, meta["diff_len"].as_i64().unwrap_or(0).max(0) as usize,
-        meta["max_log_id"].as_i64().unwrap_or(0), meta["clarify_id"].as_i64().unwrap_or(0),
-        meta["out_len"].as_i64().unwrap_or(0).max(0) as usize, live_bucket,
+        meta_max_log_id, meta["clarify_id"].as_i64().unwrap_or(0),
+        meta_out_len, live_bucket,
     );
     if let Ok(g) = OUTCOME_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
         if let Some((k, cached)) = g.get(&tid) { if *k == cache_key { return Some(cached.clone()); } }
@@ -192,11 +210,21 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     }
     let controls = crate::hive::settings_catalog::hydrate_controls(hive, &s(&row["controls_json"]));
     row["controls"] = json!(controls);
-    let folder_pb = { let f = hive.task_folder(tid); (!f.trim().is_empty()).then(|| PathBuf::from(f)) };
-    let mut git_cache: HashMap<String, Option<(String, usize, usize)>> = HashMap::new();
-    for st_row in &mut steps { enrich_step_edit_fields(folder_pb.as_deref(), st_row, &mut git_cache); }
+    let diff_key: DiffCheckedKey = (hive as *const Hive as usize, hive.state.clone(), tid);
+    let diff_stamp: DiffCheckedStamp = (meta_updated, meta_max_log_id, meta_out_len);
     let mut cur_diff = s(&row["outcome_diff"]);
-    if cur_diff.trim().is_empty() {
+    let diff_already_checked = DIFF_CHECKED_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&diff_key).copied())
+        == Some(diff_stamp);
+    let allow_step_git = cur_diff.trim().is_empty() && !diff_already_checked;
+    let allow_synth_diff = allow_step_git && st != "working";
+    let folder_pb = allow_step_git.then(|| hive.task_folder(tid)).filter(|f| !f.trim().is_empty()).map(PathBuf::from);
+    let mut git_cache: HashMap<String, Option<(String, usize, usize)>> = HashMap::new();
+    for st_row in &mut steps { enrich_step_edit_fields_opt(folder_pb.as_deref(), st_row, &mut git_cache, allow_step_git); }
+    if allow_synth_diff {
         let repo_dir = folder_pb.as_deref().filter(|p| p.join(".git").exists()).or_else(|| hive.repo.as_deref().filter(|p| p.join(".git").exists()));
         let synth = crate::db::outcome_diff::synthesize_task_outcome_diff(repo_dir, &s(&row["outcome"]), &steps, &[], None);
         if !synth.is_empty() {
@@ -204,6 +232,14 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
             row["outcome_diff"] = json!(synth.clone());
             cur_diff = synth;
             cache_key.7 = cur_diff.len();
+        }
+    }
+    if allow_step_git {
+        if let Ok(mut g) = DIFF_CHECKED_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if g.len() >= MAX_DIFF_CHECKED_CACHE && !g.contains_key(&diff_key) {
+                if let Some(k) = g.keys().next().cloned() { g.remove(&k); }
+            }
+            g.insert(diff_key, diff_stamp);
         }
     }
     let mut outcome_history: Vec<Value> = hive.db

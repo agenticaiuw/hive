@@ -147,6 +147,10 @@ fn extract_edit_path(obj: &Value, raw_txt: &str) -> String {
 }
 
 pub(crate) fn enrich_step_edit_fields(project_dir: Option<&Path>, step: &mut Value, git_cache: &mut HashMap<String, Option<(String, usize, usize)>>) {
+    enrich_step_edit_fields_opt(project_dir, step, git_cache, true);
+}
+
+pub(crate) fn enrich_step_edit_fields_opt(project_dir: Option<&Path>, step: &mut Value, git_cache: &mut HashMap<String, Option<(String, usize, usize)>>, allow_git: bool) {
     let (who, raw_txt) = (s(&step["who"]), s(&step["text"]));
     let pv: Option<Value> = raw_txt.trim_start().starts_with('{').then(|| serde_json::from_str(&raw_txt).ok()).flatten();
     let (tool, lbl) = ({ let t = s(&step["tool"]); if !t.is_empty() { t } else { pv.as_ref().map(|v| s(&v["tool"])).unwrap_or_default() } }, { let l = s(&step["label"]); if !l.is_empty() { l } else { pv.as_ref().map(|v| s(&v["label"])).unwrap_or_default() } });
@@ -186,7 +190,7 @@ pub(crate) fn enrich_step_edit_fields(project_dir: Option<&Path>, step: &mut Val
             if removed == 0 { removed = cr; }
         }
     }
-    if diff.trim().is_empty() && !fp.is_empty() {
+    if allow_git && diff.trim().is_empty() && !fp.is_empty() {
         if let Some((gd, ga, gr)) = git_diff_for_file(project_dir, &fp, Some(git_cache)) {
             diff = cap_diff(gd, MAX_INLINE_DIFF_BYTES);
             if added == 0 && removed == 0 { added = ga; removed = gr; }

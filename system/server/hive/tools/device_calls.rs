@@ -6,6 +6,21 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+const MAX_LOG_ARG_STR_BYTES: usize = 4096;
+
+fn redact_large_log_args(v: &Value) -> Value {
+    match v {
+        Value::String(st) if st.len() > MAX_LOG_ARG_STR_BYTES => {
+            json!(format!("[omitted {} bytes]", st.len()))
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_large_log_args).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter().map(|(k, val)| (k.clone(), redact_large_log_args(val))).collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
 impl Hive {
     pub(crate) fn kinds(&self) -> Vec<String> {
         let mut k = vec!["vm".to_string()];
@@ -158,12 +173,15 @@ impl Hive {
             let (d, add, rem) = hive_protocol::edit_diff::extract_edit_diff_and_counts(&p, &arguments, low.starts_with("write") || low.ends_with("_put_file") || low == "create_file", "");
             (p, d, add, rem)
         });
+        let log_arguments = redact_large_log_args(&arguments);
         let rec = |st: &str, out: &str| {
-            let mut row = json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out});
+            let mut row = json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":log_arguments,"status":st,"output":out});
             if let Some((ref p, ref d, add, rem)) = edit_meta {
                 if !p.is_empty() { row["path"] = json!(p); }
                 if add > 0 || rem > 0 { row["added"] = json!(add); row["removed"] = json!(rem); }
-                if !d.is_empty() { row["diff"] = json!(d); }
+                if !d.is_empty() {
+                    row["diff"] = if d.len() > 4096 { json!(format!("[omitted {} bytes]", d.len())) } else { json!(d) };
+                }
             }
             self.log(agent, task, 0, "tool-item", &row.to_string());
         };
@@ -214,5 +232,63 @@ impl Hive {
             }
         }
         (ok, text, images)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::hive::Engine;
+
+    #[test]
+    fn large_mac_put_file_args_are_redacted_in_tool_item_logs_and_cleared_in_calls() {
+        let dir = std::env::temp_dir().join(format!("hive-devcall-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hive = Arc::new(Hive::new(
+            Db::open(":memory:"), dir.clone(), None,
+            Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), String::new(),
+        ));
+        let ts = now();
+        hive.db.run(
+            "insert into nodes(id,kind,name,tools,seen) values('mac-redact','mac','Mac',?,?)",
+            args!(json!([{"name":"mac_put_file"}]).to_string(), ts),
+        );
+        let h_bg = Arc::clone(&hive);
+        let worker = std::thread::spawn(move || {
+            let row = h_bg.wait_until(3000, || {
+                h_bg.db.get("select id, length(args) as alen from calls where node='mac-redact' and status='queued' order by id desc limit 1", &[])
+            }).unwrap();
+            assert!(row["alen"].as_i64().unwrap_or(0) > 300_000);
+            h_bg.db.run("update calls set status='done', result=? where id=?", args!(json!({"text":"wrote file"}).to_string(), row["id"].clone()));
+            h_bg.bump();
+            row["id"].as_i64().unwrap()
+        });
+        let big_b64 = "A".repeat(300_000);
+        let aid = hive.db.run(
+            "insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','ext:redact','idle',?,?)",
+            args!(ts, ts),
+        );
+        let (ok, text, _) = hive.run_tool_opts(
+            "mac_put_file",
+            &json!({"path": "/tmp/blob.bin", "content": big_b64, "nested": [{"data": "B".repeat(5_000)}]}),
+            aid, 0, false,
+        );
+        let call_id = worker.join().unwrap();
+        assert!(ok && text == "wrote file", "ok={ok} text={text}");
+        let args_after = s(&hive.db.get("select args from calls where id=?", args!(call_id)).unwrap()["args"]);
+        assert_eq!(args_after, "{}");
+        let rows = hive.db.all("select text from log where who='tool-item' order by id asc", &[]);
+        assert_eq!(rows.len(), 2);
+        for r in rows {
+            let raw = s(&r["text"]);
+            assert!(raw.len() < 32_000, "tool-item log must not embed raw multi-MB payload: len={}", raw.len());
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(s(&v["arguments"]["path"]), "/tmp/blob.bin");
+            assert_eq!(s(&v["arguments"]["content"]), "[omitted 300000 bytes]");
+            assert_eq!(s(&v["arguments"]["nested"][0]["data"]), "[omitted 5000 bytes]");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

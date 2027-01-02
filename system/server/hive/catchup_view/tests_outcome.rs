@@ -161,3 +161,22 @@ fn start_tasks_batch_rejects_unbound_task_when_subagent_occupies_slot_and_never_
     assert!(werr.contains(&format!("spawn_subagent(..., target_tasks=[{w2}])")), "got: {werr}");
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(w2)).unwrap()["status"]), "open");
 }
+
+#[test]
+fn outcome_working_bucket_is_5s_and_empty_diff_is_checked_once_per_revision() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "p".into(), String::new());
+    let ts = now();
+    let tid = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,status,mode,outcome,at,updated) values(0,'demo','Non-code task','q','done','direct','No commits here.',?,?)",
+        args!(ts, ts),
+    );
+    let _ = task_outcome_payload(&hive, tid).unwrap();
+    assert_eq!(super::outcome::diff_checked_stamp_for_test(&hive, tid), Some((ts, 0, "No commits here.".len())));
+    let work_tid = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,status,mode,outcome,at,updated) values(0,'demo','Working task','q','working','direct','In flight.',?,?)",
+        args!(ts, ts),
+    );
+    let _ = task_outcome_payload(&hive, work_tid).unwrap();
+    assert_eq!(super::outcome::diff_checked_stamp_for_test(&hive, work_tid), Some((ts, 0, "In flight.".len())));
+    assert_eq!(super::outcome::LIVE_OUTCOME_BUCKET_MS_FOR_TEST, 5_000);
+}

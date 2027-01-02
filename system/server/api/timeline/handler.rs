@@ -22,10 +22,17 @@ const MAX_TERM: usize = 32 * 1024;
 type TimelineCacheKey = (usize, PathBuf, String, usize, i64);
 struct TimelineCacheEntry { ver: u64, at: i64, etag: String, body: Arc<[u8]> }
 static TIMELINE_CACHE: OnceLock<Mutex<HashMap<TimelineCacheKey, TimelineCacheEntry>>> = OnceLock::new();
-static TIMELINE_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TIMELINE_BUILD_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 static TIMELINE_BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static TIMELINE_BUILD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn project_timeline_lock(hive: &Hive, slug_key: &str) -> Arc<Mutex<()>> {
+    let lock_key = format!("{}|{}|{slug_key}", hive as *const Hive as usize, hive.state.display());
+    let mut map = TIMELINE_BUILD_LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 { map.retain(|_, v| Arc::strong_count(v) > 1); }
+    Arc::clone(map.entry(lock_key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 pub(in crate::api) fn handle_project_timeline(hive: &Hive, raw_slug: &str, req: &Req) -> Res {
     let slug = raw_slug.trim();
@@ -41,7 +48,8 @@ pub(in crate::api) fn handle_project_timeline(hive: &Hive, raw_slug: &str, req: 
     };
     if let Some(res) = serve(hive.state_ver(), None) { return res; }
     let (req_at, seq_before) = (crate::db::now(), TIMELINE_BUILD_SEQ.load(std::sync::atomic::Ordering::Acquire));
-    let _g = TIMELINE_BUILD_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let slug_lock = project_timeline_lock(hive, &slug_key);
+    let _g = slug_lock.lock().unwrap_or_else(|e| e.into_inner());
     let ver = hive.state_ver();
     if let Some(res) = serve(ver, (TIMELINE_BUILD_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq_before).then_some(req_at)) { return res; }
     let etag = format!("\"tl-{ver}-{slug_key}-{limit}-{before_at}\"");

@@ -242,3 +242,22 @@ fn concurrent_external_sessions_emit_session_labels_and_isolate_traces() {
     assert_eq!((ps[0]["trace_summary"]["steps"].as_i64(), ps[1]["trace_summary"]["steps"].as_i64()), (Some(1), Some(1)), "each session's log must attach to its own prompt even without request_id on the log");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn project_timeline_build_lock_is_scoped_per_project_slug() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-per-slug-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = crate::db::now();
+    hive.db.run("insert into projects(slug,title,status,updated) values('slug-a','A','active',?)", args!(ts));
+    hive.db.run("insert into projects(slug,title,status,updated) values('slug-b','B','active',?)", args!(ts));
+    let lock_a = super::handler::project_timeline_lock(&hive, "slug-a");
+    let _held_a = lock_a.lock().unwrap();
+    let start = std::time::Instant::now();
+    let res_b = handle_project_timeline(&hive, "slug-b", &Req { method: "GET".into(), path: "/api/projects/slug-b/timeline".into(), query: HashMap::new(), headers: HashMap::new(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res_b.status, 200);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert!(super::handler::project_timeline_lock(&hive, "slug-a").try_lock().is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -252,25 +252,40 @@ mod tests {
     use super::*;
     #[test]
     fn prune_ephemeral_drops_old_calls_and_raw_dumps_while_preserving_active_and_semantic_history() {
-        let (db, ts, big) = (Db::open(":memory:"), now(), "x".repeat(80_000));
-        let (h25, h2, m10, d15, d2, d30) = (ts - 25 * 3_600_000, ts - 2 * 3_600_000, ts - 600_000, ts - 15 * 86_400_000, ts - 2 * 86_400_000, ts - 30 * 86_400_000);
-        let c_done = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done','ok',1,?)", args!(h25));
-        let c_err = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','error','e',1,?)", args!(h25));
-        let c_q = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','queued','',1,?)", args!(d2));
-        let c_big = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done',?,1,?)", args!(big.clone(), h2));
+        let (db, ts, big, big_args, big_log) = (Db::open(":memory:"), now(), "x".repeat(20_000), "a".repeat(70_000), "l".repeat(3_000));
+        let (h7, h2, m20, m10, m1, d3, d1, d30) = (ts - 7 * 3_600_000, ts - 2 * 3_600_000, ts - 20 * 60_000, ts - 600_000, ts - 60_000, ts - 3 * 86_400_000, ts - 86_400_000, ts - 30 * 86_400_000);
+        let c_done = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done','ok',1,?)", args!(h7));
+        let c_err = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','error','e',1,?)", args!(h7));
+        let c_q = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t',?,'queued','',1,?)", args!(big_args.clone(), d3));
+        let c_sent_old = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t',?,'sent','',1,?)", args!(big_args.clone(), m10));
+        let c_sent_fresh = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t',?,'sent','',1,?)", args!(big_args.clone(), m1));
+        let c_done_args = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t',?,'done','ok',1,?)", args!(big_args, m1));
+        let c_big = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done',?,1,?)", args!(big.clone(), m20));
         let c_fresh = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done',?,1,?)", args!(big, m10));
-        for (who, at) in [("tool-item", d15), ("orchestrator input", d15), ("tool-item", d2), ("owner", d30), ("done", d30)] {
-            db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,1,?,'msg')", args!(at, who));
+        let c_recent = db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done','ok',1,?)", args!(h2));
+        for (who, at, txt) in [
+            ("tool-item", d3, "msg"), ("orchestrator input", d3, "msg"),
+            ("tool-item", d1, "msg"), ("tool-item", h7, big_log.as_str()), ("command", h7, big_log.as_str()),
+            ("owner", d30, big_log.as_str()), ("agent", d30, "msg"), ("done", d30, "msg"),
+            ("needs you", d30, "msg"), ("handoff", d30, "msg"), ("progress", d30, "msg"),
+        ] {
+            db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,1,?,?)", args!(at, who, txt));
         }
         assert_eq!(db.prune_ephemeral(), (2, 2));
-        assert!(db.get("select 1 from calls where id in (?,?)", args!(c_done, c_err)).is_none() && db.get("select 1 from calls where id=?", args!(c_q)).is_some());
+        assert!(db.get("select 1 from calls where id in (?,?)", args!(c_done, c_err)).is_none());
+        assert!(db.get("select 1 from calls where id=?", args!(c_q)).is_some() && db.get("select 1 from calls where id=?", args!(c_recent)).is_some());
+        assert_eq!(db.get("select args from calls where id=?", args!(c_done_args)).unwrap()["args"].as_str(), Some("{}"));
+        assert_eq!(db.get("select args from calls where id=?", args!(c_sent_old)).unwrap()["args"].as_str(), Some("{}"));
+        assert_eq!(db.get("select length(args) as n from calls where id=?", args!(c_sent_fresh)).unwrap()["n"].as_i64(), Some(70_000));
+        assert_eq!(db.get("select length(args) as n from calls where id=?", args!(c_q)).unwrap()["n"].as_i64(), Some(70_000));
         assert!(db.get("select length(result) as n from calls where id=?", args!(c_big)).unwrap()["n"].as_i64().unwrap() < 2048);
-        assert_eq!(db.get("select length(result) as n from calls where id=?", args!(c_fresh)).unwrap()["n"].as_i64(), Some(80_000));
-        let kept: Vec<String> = db.all("select who from log order by id", &[]).into_iter().map(|r| r["who"].as_str().unwrap().into()).collect();
-        assert_eq!(kept, vec!["tool-item", "owner", "done"]);
+        assert_eq!(db.get("select length(result) as n from calls where id=?", args!(c_fresh)).unwrap()["n"].as_i64(), Some(20_000));
+        let kept: Vec<(String, i64)> = db.all("select who, length(text) as n from log order by id", &[]).into_iter().map(|r| (r["who"].as_str().unwrap().into(), r["n"].as_i64().unwrap())).collect();
+        assert_eq!(kept.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), vec!["tool-item", "tool-item", "command", "owner", "agent", "done", "needs you", "handoff", "progress"]);
+        assert!(kept[1].1 < 2048 && kept[2].1 < 2048 && kept[3].1 == 3_000);
         assert!(db.get("select 1 from sqlite_master where type='index' and name='calls_at'", &[]).is_some());
-        for _ in 0..620 { db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,1,'tool-item','old')", args!(d15)); }
-        for _ in 0..310 { db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done','ok',1,?)", args!(d15)); }
+        for _ in 0..620 { db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,1,'tool-item','old')", args!(d3)); }
+        for _ in 0..310 { db.run("insert into calls(node,tool,args,status,result,agent_id,at) values('m','t','{}','done','ok',1,?)", args!(d3)); }
         assert_eq!(db.prune_ephemeral(), (310, 620));
     }
 

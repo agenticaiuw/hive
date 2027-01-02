@@ -41,7 +41,7 @@ use enrich::{
     is_system_service_task, resolve_task_session_title, strip_empty_task_fields, sum_agent_tokens,
 };
 use project_counts::{
-    aggregate_project_counts, batch_project_done_counts, batch_project_timestamps,
+    aggregate_project_counts, batch_project_summary_cached,
     enforce_state_subagent_parity, roll_up_live_subagent_timing,
 };
 
@@ -119,8 +119,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         });
     }
     let task_aids: Vec<i64> = tasks.iter().filter_map(|t| t["agent_id"].as_i64().filter(|&id| id > 0)).collect();
-    let ((agent_counts, agents_with_checklists), session_titles, call_stats, proj_done_counts, agent_runtime) = (batch_agent_task_counts(hive, &task_aids), batch_agent_session_titles(hive, &task_aids), batch_agent_call_stats(hive, &task_aids), batch_project_done_counts(hive, &projects_list, &lead_map), batch_agent_runtime(hive, &task_aids));
-    let (db_proj_last_outcome, db_proj_created) = batch_project_timestamps(hive, &projects_list);
+    let ((agent_counts, agents_with_checklists), session_titles, call_stats, (proj_done_counts, db_proj_last_outcome, db_proj_created), agent_runtime) = (batch_agent_task_counts(hive, &task_aids), batch_agent_session_titles(hive, &task_aids), batch_agent_call_stats(hive, &task_aids), batch_project_summary_cached(hive, &projects_list, &lead_map, cacheable), batch_agent_runtime(hive, &task_aids));
     let mut nodes = hydrated_nodes(hive);
     for n in &mut nodes { flatten_node_meta(n); }
     let pending_approvals = ops::list_approvals(hive, "pending");

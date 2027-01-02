@@ -131,7 +131,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             let call = hive.wait_until(25_000, || {
                 if hive.moved_to.lock().unwrap().is_some() { return Some(json!({"_moved":true})); }
                 let c = hive.db.get("select c.id,c.tool,c.args,t.id as task,t.title from calls c left join agents a on a.id=c.agent_id left join tasks t on t.id=coalesce((select at.id from tasks at where at.agent_id=c.agent_id and at.status in ('working','open','needs') order by case at.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, at.id desc limit 1), (select at.id from tasks at where at.id=a.task_id and at.status not in ('done','dropped'))) where c.node=? and c.status='queued' order by c.id limit 1", args!(nid))?;
-                hive.db.run("update calls set status='sent' where id=?", args!(c["id"].clone()));
+                hive.db.run("update calls set status='sent', args='{}' where id=?", args!(c["id"].clone()));
                 Some(c)
             });
             if call.as_ref().is_some_and(|c| c["_moved"] == true) {
@@ -157,7 +157,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             }
         }
         ("POST", ["api", "node", "result"]) => {
-            hive.db.run("update calls set status='done', result=? where id=?", args!(b["result"].to_string(), b["id"].as_i64().unwrap_or(0)));
+            hive.db.run("update calls set status='done', args='{}', result=? where id=?", args!(b["result"].to_string(), b["id"].as_i64().unwrap_or(0)));
             hive.bump();
             Res::json(&json!({"ok":true}))
         }
@@ -179,4 +179,26 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
         _ => return None,
     };
     Some(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Db, hive::Engine};
+
+    #[test]
+    fn node_next_returns_call_args_and_clears_calls_args_immediately_on_sent() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = now();
+        let big = "Z".repeat(20_000);
+        hive.db.run("insert into nodes(id,kind,name,seen) values('mac-next','mac','Mac',?)", args!(ts));
+        let cid = hive.db.run("insert into calls(node,tool,args,status,agent_id,at) values('mac-next','mac_put_file',?,'queued',0,?)", args!(json!({"path":"/tmp/f","content":big}).to_string(), ts));
+        let req = Req { method: "GET".into(), path: "/api/node/next".into(), query: [("id".into(), "mac-next".into())].into(), headers: Default::default(), body: vec![], peer: "127.0.0.1".into() };
+        let res = handle(&hive, &req, "GET", &["api", "node", "next"], &Value::Null).unwrap();
+        assert_eq!(res.status, 200);
+        let body: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(s(&body["args"]["content"]), big);
+        let row = hive.db.get("select status, args from calls where id=?", args!(cid)).unwrap();
+        assert_eq!((s(&row["status"]).as_str(), s(&row["args"]).as_str()), ("sent", "{}"));
+    }
 }

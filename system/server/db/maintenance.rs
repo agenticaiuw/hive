@@ -10,15 +10,18 @@ impl Db {
             let mut n = 0;
             for ch in ids.chunks(chunk_sz) {
                 let in_list = ch.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-                { n += self.write.lock().unwrap().execute(&sql.replace("{}", &in_list), []).unwrap_or(0); }
+                { n += self.write.lock().unwrap().execute(&sql.replace("in ({})", &format!("in ({in_list})")), []).unwrap_or(0); }
                 pause();
             }
             n
         };
-        let calls_del = batch("select id from calls where at<? and status not in ('queued','running') order by id asc limit 10000", ts - 86_400_000, 250, "delete from calls where id in ({}) and status not in ('queued','running')");
-        batch("select id from calls where at<? and status not in ('queued','sent','running') and length(coalesce(result,''))>65536 order by id asc limit 500", ts - 3_600_000, 100, "update calls set result=substr(result,1,1024)||'...[pruned]' where id in ({})");
-        batch("select id from log where who in ('tool-item','command','session input','model input','orchestrator input','tool result','jit','context') and at<? and length(text)>16384 order by id asc limit 2000", ts - 6 * 3_600_000, 100, "update log set text=substr(text,1,4096)||'...[pruned]' where id in ({})");
-        let logs_del = batch("select id from log where who in ('tool-item','orchestrator input','command','tool result','session input','model input','context','jit','influence') and at<? order by id asc limit 25000", ts - 7 * 86_400_000, 500, "delete from log where id in ({})");
+        batch("select id from calls where at<=? and status not in ('queued','sent','running') and length(coalesce(args,''))>65536 order by id asc limit 500", ts, 100, "update calls set args='{}' where id in ({}) and status not in ('queued','sent','running')");
+        batch("select id from calls where at<? and status='sent' and length(coalesce(args,''))>65536 order by id asc limit 500", ts - 300_000, 100, "update calls set args='{}' where id in ({}) and status='sent'");
+        let calls_del = batch("select id from calls where at<? and status not in ('queued','running') order by id asc limit 10000", ts - 21_600_000, 250, "delete from calls where id in ({}) and status not in ('queued','running')");
+        batch("select id from calls where at<? and status not in ('queued','sent','running') and length(coalesce(result,''))>16384 order by id asc limit 500", ts - 900_000, 100, "update calls set result=substr(result,1,1024)||'...[pruned]' where id in ({})");
+        batch("select id from log where who in ('tool-item','command') and at<? and length(text)>2048 order by id asc limit 2000", ts - 6 * 3_600_000, 100, "update log set text=substr(text,1,1024)||'...[pruned]' where id in ({})");
+        batch("select id from log where who in ('session input','model input','orchestrator input','tool result','jit','context') and at<? and length(text)>16384 order by id asc limit 2000", ts - 6 * 3_600_000, 100, "update log set text=substr(text,1,4096)||'...[pruned]' where id in ({})");
+        let logs_del = batch("select id from log where who in ('tool-item','orchestrator input','command','tool result','session input','model input','context','jit','influence') and at<? order by id asc limit 25000", ts - 2 * 86_400_000, 500, "delete from log where id in ({})");
         let mut rem = {
             let c = self.write.lock().unwrap();
             let _ = c.execute_batch("pragma wal_checkpoint(PASSIVE); pragma busy_timeout=50;");

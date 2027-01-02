@@ -3,8 +3,58 @@ use crate::api::s;
 use crate::{args, db::now, hive::Hive};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
-pub(super) fn batch_project_done_counts(hive: &Hive, projects: &[Value], lead_map: &HashMap<String, (i64, i64)>) -> HashMap<String, i64> {
+const PROJECT_SUMMARY_CACHE_TTL_MS: i64 = 15_000;
+type ProjectSummaryKey = (usize, PathBuf);
+type ProjectFingerprint = Vec<(String, String, String, i64, i64)>;
+type ProjectSummaryVal = (HashMap<String, i64>, HashMap<String, i64>, HashMap<String, i64>);
+struct ProjectSummaryCacheEntry { at: i64, fingerprint: ProjectFingerprint, val: ProjectSummaryVal }
+static PROJECT_SUMMARY_CACHE: OnceLock<Mutex<HashMap<ProjectSummaryKey, ProjectSummaryCacheEntry>>> = OnceLock::new();
+#[cfg(test)]
+pub(super) static PROJECT_SUMMARY_BUILD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn project_fingerprint(projects: &[Value], lead_map: &HashMap<String, (i64, i64)>) -> ProjectFingerprint {
+    let mut fp: ProjectFingerprint = projects.iter().map(|p| {
+        let slug = s(&p["slug"]).trim().to_ascii_lowercase();
+        let (la, lt) = lead_map.get(&slug).copied().unwrap_or((0, 0));
+        (slug, s(&p["title"]), s(&p["path"]), la, lt)
+    }).collect();
+    fp.sort();
+    fp
+}
+
+pub(super) fn batch_project_summary_cached(hive: &Hive, projects: &[Value], lead_map: &HashMap<String, (i64, i64)>, cacheable: bool) -> ProjectSummaryVal {
+    if !cacheable {
+        #[cfg(test)] PROJECT_SUMMARY_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (last_out, created) = batch_project_timestamps(hive, projects);
+        return (batch_project_done_counts(hive, projects, lead_map), last_out, created);
+    }
+    let key: ProjectSummaryKey = (hive as *const Hive as usize, hive.state.clone());
+    let fp = project_fingerprint(projects, lead_map);
+    let cur = now();
+    if let Ok(g) = PROJECT_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some(e) = g.get(&key) {
+            if cur.saturating_sub(e.at) < PROJECT_SUMMARY_CACHE_TTL_MS && e.fingerprint == fp {
+                return e.val.clone();
+            }
+        }
+    }
+    #[cfg(test)] PROJECT_SUMMARY_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (last_out, created) = batch_project_timestamps(hive, projects);
+    let val = (batch_project_done_counts(hive, projects, lead_map), last_out, created);
+    if let Ok(mut g) = PROJECT_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if g.len() >= 16 && !g.contains_key(&key) {
+            g.retain(|_, e| cur.saturating_sub(e.at) < PROJECT_SUMMARY_CACHE_TTL_MS);
+            if g.len() >= 16 { g.clear(); }
+        }
+        g.insert(key, ProjectSummaryCacheEntry { at: now(), fingerprint: fp, val: val.clone() });
+    }
+    val
+}
+
+fn batch_project_done_counts(hive: &Hive, projects: &[Value], lead_map: &HashMap<String, (i64, i64)>) -> HashMap<String, i64> {
     let rows = hive.db.all(
         "SELECT t.id, t.agent_id, trim(coalesce(t.project,'')) as project, coalesce(t.mode,'worker') as mode
          FROM tasks t LEFT JOIN agents a ON a.id=t.agent_id LEFT JOIN requests r ON r.id=t.request_id
@@ -34,7 +84,7 @@ pub(super) fn batch_project_done_counts(hive: &Hive, projects: &[Value], lead_ma
     counts
 }
 
-pub(super) fn batch_project_timestamps(hive: &Hive, projects: &[Value]) -> (HashMap<String, i64>, HashMap<String, i64>) {
+fn batch_project_timestamps(hive: &Hive, projects: &[Value]) -> (HashMap<String, i64>, HashMap<String, i64>) {
     let rows = hive.db.all(
         "SELECT trim(coalesce(t.project,'')) as project, max(coalesce(t.outcome_at,0)) as max_outcome_at, min(case when coalesce(t.at,0)>0 then t.at end) as min_at
          FROM tasks t LEFT JOIN agents a ON a.id=t.agent_id LEFT JOIN requests r ON r.id=t.request_id
@@ -213,5 +263,34 @@ pub(super) fn roll_up_live_subagent_timing(tasks: &mut [Value]) {
                 if sa > 0 { let total_act = task["active_ms"].as_i64().unwrap_or(0).max(0) + sa; task["active_ms"] = json!(total_act); task["active_mins"] = json!(((total_act as f64 / 60_000.0) * 100.0).round() / 100.0); }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Db, hive::Engine};
+
+    #[test]
+    fn project_summary_cache_survives_state_ver_bump_and_invalidates_on_project_list_change() {
+        let dir = std::env::temp_dir().join(format!("hive-proj-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+        let ts = now();
+        hive.db.run("insert into tasks(request_id,project,title,quote,status,mode,at,updated,outcome_at) values(0,'alpha','T1','q','done','direct',?,?,?)", args!(ts - 10_000, ts, ts));
+        let leads = HashMap::new();
+        let projs1 = vec![json!({"slug":"alpha","title":"Alpha","path":""})];
+        let b0 = PROJECT_SUMMARY_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let (d1, o1, c1) = batch_project_summary_cached(&hive, &projs1, &leads, true);
+        let b1 = PROJECT_SUMMARY_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((b1, d1.get("alpha").copied(), o1.get("alpha").copied(), c1.get("alpha").copied()), (b0 + 1, Some(1), Some(ts), Some(ts - 10_000)));
+        hive.bump();
+        let (d2, _, _) = batch_project_summary_cached(&hive, &projs1, &leads, true);
+        assert_eq!((PROJECT_SUMMARY_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst), d2.get("alpha").copied()), (b1, Some(1)));
+        let projs2 = vec![json!({"slug":"alpha","title":"Alpha","path":""}), json!({"slug":"beta","title":"Beta","path":""})];
+        let _ = batch_project_summary_cached(&hive, &projs2, &leads, true);
+        assert_eq!(PROJECT_SUMMARY_BUILD_COUNT.load(std::sync::atomic::Ordering::SeqCst), b1 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
