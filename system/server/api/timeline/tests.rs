@@ -261,3 +261,63 @@ fn project_timeline_build_lock_is_scoped_per_project_slug() {
     assert!(super::handler::project_timeline_lock(&hive, "slug-a").try_lock().is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn extract_followup_links_plain_task_replies_and_rejects_ambiguous_or_root_links() {
+    use super::parse::{extract_followup, extract_followup_explicit, find_ascii_ci};
+    let tasks = vec![
+        json!({"id": 10, "title": "Session Root", "mode": "external", "assignee": "agent", "quote": "Initial root prompt"}),
+        json!({"id": 11, "title": "Build JSON parser", "mode": "checklist", "assignee": "agent", "quote": "Build JSON parser for logs"}),
+        json!({"id": 12, "title": "Fix header layout", "mode": "checklist", "assignee": "agent", "quote": "Fix header layout"}),
+        json!({"id": 13, "title": "Direct standalone task", "mode": "direct", "assignee": "agent", "quote": "Direct work"}),
+        json!({"id": 14, "title": "Subagent worker", "mode": "subagent", "parent_task_id": 10, "assignee": "agent", "quote": "Child work"}),
+    ];
+    // Plain reply anchored to checklist log.task_id links cleanly.
+    assert_eq!(extract_followup("Please also support streaming NDJSON", &tasks, 11), (11, "Build JSON parser".into(), "Please also support streaming NDJSON".into()));
+    // Verbatim quote echo on checklist task must NOT self-link as follow-up.
+    assert_eq!(extract_followup("Build JSON parser for logs", &tasks, 11), (0, String::new(), "Build JSON parser for logs".into()));
+    // Plain prompt anchored to session root task must NOT link as follow-up.
+    assert_eq!(extract_followup("New unrelated request in session", &tasks, 10), (0, String::new(), "New unrelated request in session".into()));
+    // Explicit anchor (requests.follows_up_task_id) links even on a direct task.
+    assert_eq!(extract_followup_explicit("Ship v2 next", &tasks, 13), (13, "Direct standalone task".into(), "Ship v2 next".into()));
+    // `Message from owner about task #N:` and `From owner about task #N:` (with optional urgent steer header).
+    assert_eq!(extract_followup("Message from owner about task #11: Retry on EOF", &tasks, 10), (11, "Build JSON parser".into(), "Retry on EOF".into()));
+    assert_eq!(extract_followup("[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]\nMessage from owner about task #12: Tighten padding too", &tasks, 10), (12, "Fix header layout".into(), "Tighten padding too".into()));
+    assert_eq!(extract_followup("From owner about task #11: Compare against #12 please", &tasks, 0), (11, "Build JSON parser".into(), "Compare against #12 please".into()));
+    // Multi-task messages stay unlinked rather than guessing a single task.
+    assert_eq!(extract_followup("Message from owner about task #11: First tweak\n\nMessage from owner about task #12: Second tweak", &tasks, 0).0, 0);
+    assert_eq!(extract_followup("Compare #11 and #12 before shipping", &tasks, 10).0, 0);
+    // Negative cases: unknown or subagent task IDs never produce dangling/subagent links.
+    assert_eq!(extract_followup("Message from owner about task #1234: Ghost reply", &tasks, 0), (0, String::new(), "Ghost reply".into()));
+    assert_eq!(extract_followup("Message from owner about task #14: Should not link subagent", &tasks, 0), (0, String::new(), "Should not link subagent".into()));
+    // Inline quoted Follow up on + UTF-8 non-ASCII safety.
+    assert_eq!(extract_followup("> Follow up on “Fix header layout” Make it sticky", &tasks, 0), (12, "Fix header layout".into(), "Make it sticky".into()));
+    assert_eq!(extract_followup("Message from owner about task #12: > Follow up on \"Fix header layout\"\nUse 8px gap", &tasks, 0), (12, "Fix header layout".into(), "Use 8px gap".into()));
+    assert_eq!(find_ascii_ci("café İ FROM subagent #1", " from "), Some("café İ".len()));
+}
+
+#[test]
+fn timeline_links_plain_checklist_replies_without_duplicating_task_rows() {
+    let _guard = TIMELINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("hive-tl-plain-reply-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), dir.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = crate::db::now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','ReplyLead','working',?,?)", args!(ts, ts));
+    let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Build parser and fix layout',?,'direct','reply-proj')", args!(ts - 60_000, json!({"project":"reply-proj"}).to_string()));
+    let root_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'reply-proj','Lead root','Build parser and fix layout','[\"mac\"]','normal','working',?,'direct',?,?)", args!(req1, aid, ts - 60_000, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root_t, aid));
+    hive.db.run("insert into projects(slug,title,status,lead_agent_id,lead_task_id,updated) values('reply-proj','Reply Proj','active',?,?,?)", args!(aid, root_t, ts));
+    let t_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'reply-proj','Build parser','Build parser','[\"mac\"]','normal','working',?,'checklist',?,?)", args!(req1, aid, ts - 55_000, ts - 55_000));
+    let log_plain = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Also handle escaped quotes in parser')", args!(ts - 30_000, aid, t_ck));
+    let req_about = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','',?,?,'direct','reply-proj')", args!(ts - 20_000, format!("Message from owner about task #{t_ck}: Add fuzz test too"), json!({"project":"reply-proj"}).to_string()));
+    let req_explicit = hive.db.run("insert into requests(at,node,agent,text,context,status,project) values(?,'mac','','Document edge cases',?,'direct','reply-proj')", args!(ts - 10_000, json!({"project":"reply-proj","follows_up_task_id":t_ck}).to_string()));
+    let res = handle_project_timeline(&hive, "reply-proj", &Req { method: "GET".into(), path: "/api/projects/reply-proj/timeline".into(), query: [("limit".into(), "20".into())].into(), headers: HashMap::new(), body: vec![], peer: "127.0.0.1".into() });
+    assert_eq!(res.status, 200);
+    let prompts = serde_json::from_slice::<Value>(&res.body).unwrap()["prompts"].as_array().unwrap().clone();
+    for (id, expected_text) in [(format!("log:{log_plain}"), "Also handle escaped quotes in parser"), (format!("req:{req_about}"), "Add fuzz test too"), (format!("req:{req_explicit}"), "Document edge cases")] {
+        let p = prompts.iter().find(|p| s(&p["id"]) == id).unwrap_or_else(|| panic!("missing {id}: {prompts:?}"));
+        assert_eq!((p["followup_task_id"].as_i64(), s(&p["followup_task_title"]).as_str(), s(&p["text"]).as_str(), p["tasks"].as_array().unwrap().is_empty()), (Some(t_ck), "Build parser", expected_text, true));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

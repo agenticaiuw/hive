@@ -83,8 +83,52 @@ export function stepLabelsMatch(rawA: string, rawB: string): boolean {
   const body = sh.replace(/^(?:read|edited|wrote|created|patched|searched|web search:|browsed)\s+/i, '').trim();
   return ((shEll && body.length >= 24) || body.length >= 80) && lg.startsWith(sh);
 }
+const EMPTY_PLACEHOLDER_RE = /^\{\s*\}$/;
+const LEADING_EMPTY_OBJ_RE = /^(?:(?:read|read_file|view_file|view|list_dir|list|glob|find|edited?|wrote|created?|patched?|ran|exec|search(?:ed)?|grep|delegated?)\s+)?\{\s*\}(?:\s+|$)/i;
+const GENERIC_FALLBACK_LABELS = new Set(['file', 'query', 'command', 'subagent', 'check', 'step']);
+const isJsonBlob = (v: string): boolean => { const t = v.trim(); return (t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']')); };
+const stripEmptyPlaceholder = (raw: string): string => {
+  const t = raw.trim();
+  if (!t || EMPTY_PLACEHOLDER_RE.test(t) || isJsonBlob(t)) return '';
+  return LEADING_EMPTY_OBJ_RE.test(t) ? t.replace(LEADING_EMPTY_OBJ_RE, '').trim() : t;
+};
+const extractEmbeddedPath = (raw: string): string => {
+  const cleaned = stripEmptyPlaceholder(raw);
+  if (!cleaned || /\s/.test(cleaned)) {
+    const m = cleaned.match(/((?:\/|[A-Za-z]:\\|\.{1,2}\/)\S+)$/);
+    return m?.[1] ?? '';
+  }
+  return /[\\/]/.test(cleaned) ? cleaned : '';
+};
+function formatMcpReadTarget(path: string, output: string): { label: string; clearPath: boolean } | null {
+  const normP = path.replace(/\\/g, '/').split(/[?#]/)[0] ?? '';
+  const mcpTool = normP.match(/(?:^|\/)mcp\/([^/]+)\/([^/]+)\.json$/i);
+  if (mcpTool?.[1] && mcpTool[2]) return { label: `MCP schema: ${mcpTool[1]}/${mcpTool[2]}`, clearPath: true };
+  const mcpInstr = normP.match(/(?:^|\/)mcp\/([^/]+)\/instructions\.md$/i);
+  if (mcpInstr?.[1]) return { label: `MCP instructions: ${mcpInstr[1]}`, clearPath: true };
+  if (/(?:^|\/)\.gemini\/.*\/instructions\.md$/i.test(normP)) return { label: 'instructions.md', clearPath: true };
+  if (!path && output.trim().startsWith('{')) {
+    try {
+      const o = JSON.parse(output) as Record<string, unknown>;
+      const nm = str(o?.name);
+      if (nm && (o?.parameters || o?.inputSchema)) return { label: `MCP schema: ${nm}`, clearPath: true };
+    } catch {}
+  }
+  return null;
+}
+function fallbackLabelForKind(kind: NormalizedStep['kind'], tool: string): string {
+  if (kind === 'read' || kind === 'edit') return 'file';
+  if (kind === 'search') return 'query';
+  if (kind === 'command') return 'command';
+  if (kind === 'subagent') return 'subagent';
+  if (kind === 'gate') return 'check';
+  const cleanTool = stripEmptyPlaceholder(tool);
+  return cleanTool || 'step';
+}
 const preferFullerLabel = (prev: string, next: string): string => {
-  const p = prev.trim(), n = next.trim(); if (!n) return p; if (!p) return n;
+  const p = stripEmptyPlaceholder(prev), n = stripEmptyPlaceholder(next); if (!n) return p || prev.trim(); if (!p) return n;
+  const pg = GENERIC_FALLBACK_LABELS.has(p), ng = GENERIC_FALLBACK_LABELS.has(n);
+  if (pg && !ng) return n; if (!pg && ng) return p;
   const pe = p.endsWith('...') || p.endsWith('…'), ne = n.endsWith('...') || n.endsWith('…');
   return (pe && !ne) || (pe === ne && n.length >= p.length) ? n : p;
 };
@@ -97,16 +141,19 @@ export function normalizeActivitySteps(normalizedSteps?: Array<Record<string, un
     const who = str(it.who), rawText = str(it.text);
     let p: Record<string, unknown> = {};
     if (rawText.startsWith('{')) try { const o = JSON.parse(rawText) as Record<string, unknown>; if (o && typeof o === 'object') p = o; } catch {}
-    const rawArgs = p.arguments ?? p.args ?? p.parameters ?? it.arguments ?? it.args;
+    const rawArgs = p.arguments ?? p.args ?? p.parameters ?? it.arguments ?? it.args ?? it.parameters;
     let args: Record<string, unknown> | undefined = rawArgs && typeof rawArgs === 'object' ? (rawArgs as Record<string, unknown>) : undefined;
     if (!args && typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) try { const j = JSON.parse(rawArgs); if (j && typeof j === 'object') args = j as Record<string, unknown>; } catch {}
     const cmdLine = who === 'command' && !rawText.startsWith('{') ? (rawText.split('\n')[0] ?? '').trim() : '';
     const cmdOut = who === 'command' && !rawText.startsWith('{') ? rawText.split('\n').slice(1).join('\n').trim() : '';
     const tool = str(it.tool) || str(p.tool) || str(p.name);
-    const rawLabel = str(it.label) || str(it.target) || str(p.label) || str(p.command) || str(args?.command) || str(args?.CommandLine) || str(args?.toolSummary) || cmdLine;
-    if (isBookkeepingStep(who, tool, rawLabel, rawText)) continue;
+    const rawLabelCand = str(it.label) || str(it.target) || str(p.label) || str(it.command) || str(p.command) || str(args?.command) || str(args?.CommandLine) || str(args?.cmd) || str(args?.toolSummary) || str(args?.query) || str(args?.Query) || str(args?.Pattern) || str(args?.pattern) || cmdLine;
+    const rawLabel = stripEmptyPlaceholder(rawLabelCand);
+    if (isBookkeepingStep(who, tool, rawLabel || rawLabelCand, rawText)) continue;
     const firstCh = Array.isArray(p.changes) ? (p.changes[0] as Record<string, unknown> | undefined) : undefined;
-    let path = str(it.path) || str(it.file_path) || str(p.path) || str(p.file_path) || str(p.Path) || str(firstCh?.path) || str(args?.path) || str(args?.Path) || str(args?.file_path) || str(args?.TargetFile) || str(args?.AbsolutePath);
+    let path = stripEmptyPlaceholder(str(it.path) || str(it.file_path) || str(it.file) || str(p.path) || str(p.file_path) || str(p.file) || str(p.Path) || str(firstCh?.path) || str(args?.path) || str(args?.Path) || str(args?.file_path) || str(args?.file) || str(args?.FilePath) || str(args?.target_file) || str(args?.TargetFile) || str(args?.AbsolutePath) || str(args?.DirectoryPath) || str(args?.SearchPath));
+    if (!path && LEADING_EMPTY_OBJ_RE.test(rawLabelCand)) path = extractEmbeddedPath(rawLabelCand);
+    if (!path && !rawText.startsWith('{') && LEADING_EMPTY_OBJ_RE.test(rawText)) path = extractEmbeddedPath(rawText);
     let kind = parseKind(str(it.kind)), verb = str(it.verb);
     const leaf = tool.toLowerCase().split(/[:/.]/).pop() ?? '';
     if (!verb) {
@@ -121,19 +168,24 @@ export function normalizeActivitySteps(normalizedSteps?: Array<Record<string, un
     let output = str(it.output) || str(it.output_preview) || str(p.output) || str(p.result) || cmdOut;
     const isEdit = kind === 'edit' || who === 'files' || who === 'edit' || isEditTool(tool);
     const ex = isEdit ? extractEditDiff(path, [args, p, it], output, verb === 'Created' || leaf.startsWith('write') || leaf.endsWith('_put_file')) : { path, diff: str(it.diff) || str(p.diff), added: num(it.added) || num(p.added), removed: num(it.removed) || num(p.removed) };
-    if (!path && ex.path) path = ex.path;
-    const target = path || rawLabel || tool || rawText.slice(0, 120); if (!target) continue;
+    if (!path && ex.path) path = stripEmptyPlaceholder(ex.path);
+    const mcpRead = kind === 'read' ? formatMcpReadTarget(path, output) : null;
+    if (mcpRead?.clearPath) path = '';
+    const subName = str(it.subagent_name) || undefined;
+    const textFallback = !rawText.startsWith('{') ? stripEmptyPlaceholder(rawText.slice(0, 120)) : '';
+    const target = mcpRead?.label || path || rawLabel || (kind === 'subagent' ? subName : '') || textFallback || fallbackLabelForKind(kind, tool);
+    if (!target) continue;
     if (!output && PROSE_WHO.has(who.toLowerCase()) && rawText && !rawText.startsWith('{') && (rawText.length > target.length || rawText.includes('\n') || /hive:\/\//i.test(rawText))) output = rawText;
     const stLow = (str(it.status) || str(p.status)).toLowerCase();
     const status: NormalizedStep['status'] = /^(running|working|in_?progress|pending|started)$/.test(stLow) ? 'running' : who === 'error' || /^(error|failed|blocked)$/.test(stLow) ? 'error' : 'ok';
     const callKey = str(it.call_id) || str(p.call_id) || str(p.step_id) || str(p.id);
-    const step: NormalizedStep = { id: String(it.id ?? `step-${i}`), at: num(it.at), kind, verb, label: rawLabel || target, target, path, status, added: ex.added, removed: ex.removed, diff: ex.diff || undefined, duration_ms: num(it.duration_ms) || num(p.duration_ms) || undefined, output: output || undefined, subagent_id: str(it.subagent_id) || undefined, subagent_name: str(it.subagent_name) || undefined };
+    const step: NormalizedStep = { id: String(it.id ?? `step-${i}`), at: num(it.at), kind, verb, label: mcpRead?.label || rawLabel || target, target, path, status, added: ex.added, removed: ex.removed, diff: ex.diff || undefined, duration_ms: num(it.duration_ms) || num(p.duration_ms) || undefined, output: output || undefined, subagent_id: str(it.subagent_id) || undefined, subagent_name: subName };
     let hit = callKey && calls.has(callKey) ? calls.get(callKey)! : -1;
     if (hit < 0 && step.id !== `step-${i}`) hit = out.findIndex((x) => x.id === step.id);
-    if (hit < 0) {
+    if (hit < 0 && !GENERIC_FALLBACK_LABELS.has(step.label)) {
       for (let j = out.length - 1; j >= 0; j--) {
         const pr = out[j];
-        if (pr && pr.status === 'running' && (pr.kind === step.kind || pr.verb === step.verb) && (stepLabelsMatch(pr.label, step.label) || stepLabelsMatch(pr.target, step.target))) { hit = j; break; }
+        if (pr && pr.status === 'running' && (pr.kind === step.kind || pr.verb === step.verb) && !GENERIC_FALLBACK_LABELS.has(pr.label) && (stepLabelsMatch(pr.label, step.label) || stepLabelsMatch(pr.target, step.target))) { hit = j; break; }
       }
     }
     const prev = hit >= 0 ? out[hit] : undefined;

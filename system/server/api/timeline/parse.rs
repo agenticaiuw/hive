@@ -16,6 +16,14 @@ pub(super) fn norm(raw: &str) -> String { raw.split_whitespace().collect::<Vec<_
 pub(super) fn fold_key(raw: &str) -> String { raw.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect() }
 pub(super) fn hash_id(txt: &str) -> Option<i64> { txt.trim_start().strip_prefix('#')?.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<i64>().ok().filter(|&n| n > 0) }
 pub(super) fn sql_quote(val: &str) -> String { format!("'{}'", val.replace('\'', "''")) }
+pub(super) fn strip_ascii_prefix<'a>(raw: &'a str, pfx: &str) -> Option<&'a str> {
+    raw.get(..pfx.len()).is_some_and(|p| p.eq_ignore_ascii_case(pfx)).then(|| &raw[pfx.len()..])
+}
+pub(super) fn find_ascii_ci(hay: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() { return Some(0); }
+    hay.as_bytes().windows(n.len()).position(|w| w.eq_ignore_ascii_case(n)).filter(|&pos| hay.is_char_boundary(pos))
+}
 pub(super) fn join_i64(set: &HashSet<i64>) -> String { set.iter().filter(|&&n| n > 0).map(i64::to_string).collect::<Vec<_>>().join(",") }
 pub(super) fn extract_hash_task_ids(raw: &str) -> Vec<i64> { raw.match_indices('#').filter(|&(i, _)| i == 0 || (!raw.as_bytes()[i - 1].is_ascii_alphanumeric() && !matches!(raw.as_bytes()[i - 1], b'/' | b'&'))).filter_map(|(i, _)| hash_id(&raw[i..])).collect() }
 pub(super) fn parse_i64_list(val: &Value) -> Vec<i64> {
@@ -120,7 +128,7 @@ pub(super) fn clean_owner_text(raw: &str) -> String {
     }
     if t.to_ascii_lowercase().contains("</pasted_content>") {
         let (mut out, mut rest) = (String::with_capacity(t.len()), t.as_str());
-        while let Some(idx) = rest.to_ascii_lowercase().find("</pasted_content>") { out.push_str(&rest[..idx]); rest = &rest[idx + "</pasted_content>".len()..]; }
+        while let Some(idx) = find_ascii_ci(rest, "</pasted_content>") { out.push_str(&rest[..idx]); rest = &rest[idx + "</pasted_content>".len()..]; }
         out.push_str(rest);
         t = out.trim().to_string();
     }
@@ -148,32 +156,123 @@ pub(super) fn is_subagent_dispatch_text(raw: &str) -> bool {
         || (low.starts_with("you are the ") && (low.contains(" specialist for ") || low.contains(" engineer owning task #")))
 }
 
+fn parse_owner_about_task_prefix(line: &str) -> Option<(i64, &str)> {
+    let t = line.trim_start();
+    let rest = strip_ascii_prefix(t, "message from owner about task #")
+        .or_else(|| strip_ascii_prefix(t, "from owner about task #"))?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 { return None; }
+    let tid = rest[..digits].parse::<i64>().ok().filter(|&n| n > 0)?;
+    let after = rest[digits..].trim_start().strip_prefix(':')?;
+    Some((tid, after.trim_start()))
+}
+
+fn parse_inline_followup(raw: &str) -> Option<(String, String)> {
+    let rest = strip_ascii_prefix(raw, "> follow up on ").or_else(|| strip_ascii_prefix(raw, "follow up on "))?.trim_start();
+    let (open, close) = match rest.chars().next()? {
+        '“' => ('“', '”'),
+        '"' => ('"', '"'),
+        _ => {
+            let title = rest.trim().trim_matches(|c| matches!(c, '"' | '“' | '”' | '\'' | ' '));
+            return (!title.is_empty()).then(|| (title.to_string(), String::new()));
+        }
+    };
+    let inner = &rest[open.len_utf8()..];
+    let Some((title, tail)) = inner.split_once(close) else {
+        let title = inner.trim().trim_matches(|c| matches!(c, '"' | '“' | '”' | '\'' | ' '));
+        return (!title.is_empty()).then(|| (title.to_string(), String::new()));
+    };
+    let title = title.trim();
+    (!title.is_empty()).then(|| (title.to_string(), tail.trim().to_string()))
+}
+
+fn task_followup_title(all_tasks: &[Value], tid: i64) -> Option<String> {
+    (tid > 0).then(|| all_tasks.iter().find(|t| t["id"].as_i64() == Some(tid) && !is_sub(t)).map(|t| strip_ids(&s(&t["title"]))).filter(|x| !x.is_empty())).flatten()
+}
+
 pub(super) fn extract_followup(raw: &str, all_tasks: &[Value], anchor_tid: i64) -> (i64, String, String) {
-    let (mut fu, mut kept) = (String::new(), Vec::new());
-    for l in raw.lines() {
-        let (t, low) = (l.trim(), l.trim().to_ascii_lowercase());
-        if fu.is_empty() {
-            if let Some(r) = low.strip_prefix("> follow up on ").or_else(|| low.strip_prefix("follow up on ")) {
-                let o = t[t.len() - r.len()..].trim().trim_matches(|c| matches!(c, '"' | '“' | '”' | '\'' | ' '));
-                if !o.is_empty() { fu = o.into(); continue; }
-            }
-        }
-        kept.push(l);
+    extract_followup_inner(raw, all_tasks, anchor_tid, false)
+}
+
+pub(super) fn extract_followup_explicit(raw: &str, all_tasks: &[Value], anchor_tid: i64) -> (i64, String, String) {
+    extract_followup_inner(raw, all_tasks, anchor_tid, true)
+}
+
+fn extract_followup_inner(raw: &str, all_tasks: &[Value], anchor_tid: i64, explicit_anchor: bool) -> (i64, String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return (0, String::new(), String::new()); }
+    let work = if trimmed.starts_with("[URGENT LIVE OWNER MESSAGE") {
+        trimmed.split_once('\n').map_or(trimmed, |(_, r)| r.trim_start())
+    } else {
+        trimmed
+    };
+    let about_tids: HashSet<i64> = work.lines().filter_map(|l| parse_owner_about_task_prefix(l).map(|(id, _)| id)).collect();
+    if about_tids.len() >= 2 {
+        return (0, String::new(), trimmed.into());
     }
-    if fu.is_empty() {
-        if anchor_tid > 0 && raw.trim().to_ascii_lowercase().starts_with("clarification selected:") {
-            if let Some(ttl) = all_tasks.iter().find(|t| t["id"].as_i64() == Some(anchor_tid) && !is_sub(t)).map(|t| strip_ids(&s(&t["title"]))).filter(|x| !x.is_empty()) {
-                return (anchor_tid, ttl, raw.trim().into());
+    let (mut msg_tid, mut fu, mut kept) = (0i64, String::new(), Vec::new());
+    for l in work.lines() {
+        let mut t = l.trim();
+        if let Some((id, after)) = parse_owner_about_task_prefix(t) {
+            if msg_tid == 0 { msg_tid = id; }
+            t = after;
+            if t.is_empty() { continue; }
+            if fu.is_empty() {
+                if let Some((ft, tail)) = parse_inline_followup(t) {
+                    fu = ft;
+                    if !tail.is_empty() { kept.push(tail); }
+                    continue;
+                }
+            }
+            kept.push(t.to_string());
+            continue;
+        }
+        if fu.is_empty() {
+            if let Some((ft, tail)) = parse_inline_followup(t) {
+                fu = ft;
+                if !tail.is_empty() { kept.push(tail); }
+                continue;
             }
         }
-        return (0, String::new(), raw.trim().into());
+        kept.push(l.to_string());
+    }
+    let body = kept.join("\n").trim().to_string();
+    if fu.is_empty() {
+        if msg_tid > 0 {
+            let eff_body = if body.is_empty() { trimmed.into() } else { body };
+            if let Some(ttl) = task_followup_title(all_tasks, msg_tid) {
+                return (msg_tid, ttl.clone(), if body_is_empty(&eff_body, trimmed) { format!("Follow up on {ttl}") } else { eff_body });
+            }
+            return (0, String::new(), eff_body);
+        }
+        if anchor_tid > 0 {
+            if let Some(t) = all_tasks.iter().find(|t| t["id"].as_i64() == Some(anchor_tid) && !is_sub(t)) {
+                let ttl = strip_ids(&s(&t["title"]));
+                if !ttl.is_empty() {
+                    let is_clar = body.to_ascii_lowercase().starts_with("clarification selected:");
+                    let is_plain_ck_reply = s(&t["mode"]) == "checklist" && s(&t["assignee"]) != "owner" && norm(&body) != norm(&s(&t["quote"]));
+                    if is_clar || explicit_anchor || is_plain_ck_reply {
+                        return (anchor_tid, ttl, body);
+                    }
+                }
+            }
+        }
+        return (0, String::new(), body);
     }
     let nf = norm(&strip_ids(&fu));
-    let mut tid = all_tasks.iter().rev().find(|t| { let tt = norm(&strip_ids(&s(&t["title"]))); !tt.is_empty() && (tt == nf || (nf.len() >= 14 && (tt.contains(&nf) || nf.contains(&tt)))) }).and_then(|t| t["id"].as_i64()).unwrap_or(0);
-    if tid == 0 && anchor_tid > 0 { tid = anchor_tid; }
-    let ttl = all_tasks.iter().find(|t| t["id"].as_i64() == Some(tid)).map(|t| strip_ids(&s(&t["title"]))).filter(|x| !x.is_empty()).unwrap_or_else(|| strip_ids(&fu));
-    let body = kept.join("\n").trim().to_string();
+    let match_title = |skip_sub: bool| all_tasks.iter().rev().find(|t| (!skip_sub || !is_sub(t)) && { let tt = norm(&strip_ids(&s(&t["title"]))); !tt.is_empty() && (tt == nf || (nf.len() >= 14 && (tt.contains(&nf) || nf.contains(&tt)))) }).and_then(|t| t["id"].as_i64());
+    let mut tid = match_title(true).or_else(|| match_title(false)).unwrap_or(0);
+    if tid == 0 {
+        tid = if msg_tid > 0 && task_followup_title(all_tasks, msg_tid).is_some() { msg_tid } else if anchor_tid > 0 { anchor_tid } else { 0 };
+    }
+    let ttl = task_followup_title(all_tasks, tid)
+        .or_else(|| all_tasks.iter().find(|t| t["id"].as_i64() == Some(tid)).map(|t| strip_ids(&s(&t["title"]))).filter(|x| !x.is_empty()))
+        .unwrap_or_else(|| strip_ids(&fu));
     (tid, ttl.clone(), if body.is_empty() { format!("Follow up on {ttl}") } else { body })
+}
+
+fn body_is_empty(eff: &str, trimmed: &str) -> bool {
+    eff.is_empty() || (eff == trimmed && parse_owner_about_task_prefix(trimmed).is_some_and(|(_, r)| r.is_empty()))
 }
 
 pub(super) fn clean_body_atts(raw: &str, existing: Vec<Value>) -> (String, Vec<Value>) {

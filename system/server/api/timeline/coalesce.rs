@@ -133,7 +133,7 @@ pub(super) fn push_trace_row(hive: &Hive, sc: &Scope, tr: &mut Trace, row: &Valu
                 if !["path", "file", "file_path"].iter().any(|k| !s(&obj[*k]).trim().is_empty()) {
                     if let Some(raw) = ["arguments", "args"].iter().filter_map(|ak| m.get(*ak)?.as_object()).find_map(|am| ["Path", "path", "file_path", "TargetFile", "AbsolutePath", "target_file"].iter().filter_map(|k| am.get(*k)?.as_str()).find(|v| !v.trim().is_empty())) {
                         let np = normalize_trace_path(raw, sc.project_dir.as_deref());
-                        if np != raw.trim() { obj["path"] = json!(np); }
+                        if !np.is_empty() { obj["path"] = json!(np); }
                     }
                 }
             }

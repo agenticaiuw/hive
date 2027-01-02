@@ -1,4 +1,4 @@
-use super::parse::{hash_id, is_chatter, is_internal_who, strip_ids};
+use super::parse::{find_ascii_ci, hash_id, is_chatter, is_internal_who, strip_ascii_prefix, strip_ids};
 use super::Scope;
 use crate::api::s;
 use crate::{args, hive::{project_lead, Hive}};
@@ -29,8 +29,8 @@ pub(super) fn parse_handoff_tag(hive: &Hive, sc: &Scope, tm: &mut HashMap<i64, O
     let inner = trimmed.to_ascii_lowercase().strip_prefix("[handoff:").map(|_| trimmed["[handoff:".len()..end].trim())?;
     let kind = inner.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     if kind.is_empty() || (kind == "fact" && !allow_fact) { return None; }
-    let after_from = inner[inner.to_ascii_lowercase().find(" from ")? + 6..].trim();
-    let role_s = ["subagent ", "worker ", "agent "].iter().find_map(|p| after_from.to_ascii_lowercase().strip_prefix(p).map(|r| after_from[after_from.len() - r.len()..].trim())).unwrap_or(after_from);
+    let after_from = inner[find_ascii_ci(inner, " from ")? + 6..].trim();
+    let role_s = ["subagent ", "worker ", "agent "].iter().find_map(|p| strip_ascii_prefix(after_from, p).map(str::trim)).unwrap_or(after_from);
     let pn = role_s.find('(').and_then(|l| role_s[l + 1..].rfind(')').map(|r| role_s[l + 1..l + 1 + r].trim())).unwrap_or("");
     let body = trimmed[end + 1..].trim_start_matches(|c| matches!(c, ':' | '-' | ' ')).trim().to_string();
     if body.is_empty() || (!allow_fact && is_chatter(&body.to_ascii_lowercase())) { return None; }

@@ -1,7 +1,8 @@
 use super::handoff::{parse_from_prefix, parse_handoff, parse_handoff_tag};
 use super::parse::{
-    clean_body_atts, clean_owner_text, extract_followup, extract_hash_task_ids, is_internal_req,
-    is_internal_who, is_subagent_dispatch_text, norm, norm_ts, strip_ids, task_ts,
+    clean_body_atts, clean_owner_text, extract_followup, extract_followup_explicit,
+    extract_hash_task_ids, is_internal_req, is_internal_who, is_subagent_dispatch_text, norm,
+    norm_ts, strip_ids, task_ts,
 };
 use super::{collect_agy_transcript, Prompt, Scope};
 use crate::api::s;
@@ -121,7 +122,7 @@ pub(super) fn build_prompts(hive: &Hive, sc: &Scope) -> Vec<Prompt> {
         }
         let cleaned = clean_owner_text(&raw);
         if cleaned.is_empty() && ca.is_empty() { continue; }
-        let (fuid, fut, nf) = extract_followup(&cleaned, &sc.all_tasks, r["follows_up_task_id"].as_i64().unwrap_or(0));
+        let (fuid, fut, nf) = extract_followup_explicit(&cleaned, &sc.all_tasks, r["follows_up_task_id"].as_i64().unwrap_or(0));
         let (cb, atts) = clean_body_atts(&nf, ca);
         if atts.is_empty() && is_concatenated_multi_prompt(at, &cb, &owner_atoms) { continue; }
         if !cb.is_empty() || !atts.is_empty() { merge(mk(format!("req:{rid}"), rid, at, cb, "owner", String::new(), String::new(), 0, fuid, fut, atts, rid, 0, 0)); }

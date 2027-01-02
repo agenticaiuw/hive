@@ -31,14 +31,43 @@ impl Hive {
                 && self.db.get("select coalesce(role,'') as r from agents where id=?", args!(aid_for_tasks)).is_some_and(|r| s(&r["r"]) == "subagent"));
         let mut prompt_tags = nodes.clone();
         prompt_tags.push(if is_subagent { "subagent".into() } else { "lead".into() });
+        let mut fups: Vec<(String, String)> = self
+            .db
+            .all("select who,text from log where task_id=? and who in ('owner','orchestrator') order by id desc limit 24", args!(task["id"].clone()))
+            .into_iter()
+            .map(|e| (if e["who"] == "owner" { "Owner" } else { "Orchestrator" }.to_string(), s(&e["text"])))
+            .collect();
+        if !fups.iter().any(|(w, _)| w == "Owner") {
+            if let Some(o) = self.db.get("select text from log where task_id=? and who='owner' order by id desc limit 1", args!(task["id"].clone())) {
+                fups.push(("Owner".into(), s(&o["text"])));
+            }
+        }
+        let mut latest_fups: Vec<(String, String)> = Vec::new();
+        let mut older_fups: Vec<(String, String)> = Vec::new();
+        let (mut primary_owner_idx, mut older_chars) = (None::<usize>, 0usize);
+        if let Some(oi) = fups.iter().position(|(w, _)| w == "Owner") {
+            primary_owner_idx = Some(oi);
+            // Keep the newest owner ask completely intact and ahead of all stale history.
+            latest_fups.push(fups[oi].clone());
+        }
+        for (idx, item) in fups.into_iter().enumerate() {
+            if Some(idx) == primary_owner_idx {
+                continue;
+            }
+            if idx == 0 {
+                latest_fups.push(item);
+            } else if older_fups.len() < 6 && older_chars < 3_000 {
+                let s_txt = short(&item.1, 400);
+                older_chars += s_txt.chars().count();
+                older_fups.push((item.0, s_txt));
+            }
+        }
+        let has_fups = !latest_fups.is_empty();
         let mut t = format!(
-            "{}\n\nTask #{} {}\nOwner words: \"{}\"\nRequest (from {}): {}\n",
+            "{}\n\nTask #{} {}\n",
             self.prompt_for("worker", &prompt_tags),
             task["id"],
             s(&task["title"]),
-            s(&task["quote"]),
-            s(&req["node"]),
-            s(&req["text"])
         );
         if !proj.is_empty() {
             t += &format!("Project: {proj}\n");
@@ -46,28 +75,14 @@ impl Hive {
         if let Some(clk) = self.owner_device_clock_line() {
             t += &format!("{clk}\n");
         }
-        let mut fups: Vec<(String, String)> = self
-            .db
-            .all("select who,text from log where task_id=? and who in ('owner','orchestrator') order by id", args!(task["id"].clone()))
-            .into_iter()
-            .map(|e| (if e["who"] == "owner" { "Owner" } else { "Orchestrator" }.to_string(), s(&e["text"])))
-            .collect();
-        // Keep newest follow-ups completely intact (never silently drop the tail of the latest owner turn when history is long).
-        let (mut kept, mut fup_chars) = (Vec::new(), 0usize);
-        for (idx, item) in fups.drain(..).rev().enumerate() {
-            let len = item.1.chars().count();
-            if idx == 0 || fup_chars + len <= 40_000 {
-                fup_chars += len;
-                kept.push(item);
-            } else if idx < 12 && fup_chars < 44_000 {
-                let s_txt = short(&item.1, 600);
-                fup_chars += s_txt.chars().count();
-                kept.push((item.0, s_txt));
+        if has_fups {
+            for (who_lbl, txt) in latest_fups {
+                t += &format!("\n{who_lbl} follow-up: {txt}\n");
             }
-        }
-        kept.reverse();
-        for (who_lbl, txt) in kept {
-            t += &format!("\n{who_lbl} follow-up: {txt}\n");
+        } else {
+            let req_txt = s(&req["text"]);
+            let req_fit = if req_txt.chars().count() > 40_000 { short(&req_txt, 40_000) } else { req_txt };
+            t += &format!("Owner words: \"{}\"\nRequest (from {}): {}\n", s(&task["quote"]), s(&req["node"]), req_fit);
         }
         if aid_for_tasks > 0 {
             let open_items = self.db.all("select id, title, status from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'') not in ('Paused by owner.','Parked for later') and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id", args!(aid_for_tasks));
@@ -117,10 +132,23 @@ impl Hive {
         );
         seen_hfs.reverse();
         for m in seen_hfs {
-            t += &format!("\nHandoff [{}] from #{}: {}\n", s(&m["kind"]), m["from_task"], s(&m["text"]));
+            t += &format!("\nHandoff [{}] from #{}: {}\n", s(&m["kind"]), m["from_task"], short(&s(&m["text"]), 400));
+        }
+        if has_fups {
+            let orig_q = short(&s(&task["quote"]), 400);
+            let orig_r = short(&s(&req["text"]), 800);
+            if !older_fups.is_empty() || !orig_q.is_empty() || !orig_r.is_empty() {
+                t += "\nEarlier request history (trimmed):\n";
+                for (who_lbl, txt) in older_fups {
+                    t += &format!("\n{who_lbl} follow-up: {txt}\n");
+                }
+                if !orig_q.is_empty() || !orig_r.is_empty() {
+                    t += &format!("Owner words: \"{orig_q}\"\nRequest (from {}): {orig_r}\n", s(&req["node"]));
+                }
+            }
         }
         if !ctx.as_object().is_none_or(|o| o.is_empty()) {
-            t += &format!("Context: {ctx}\n");
+            t += &format!("Context: {}\n", short(&ctx.to_string(), 2_000));
         }
         let dev_edit = s(&ctx["edit_on_device"]);
         if !dev_edit.is_empty() && !folder.is_empty() {
@@ -174,5 +202,60 @@ impl Hive {
         }
         self.append_instructions_context(&mut t, task, &req, &nodes, &site, &raw_app, &folder, &proj, is_subagent);
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hive::{Engine, Hive};
+    use crate::{args, db::Db};
+    use serde_json::json;
+
+    #[test]
+    fn instructions_places_latest_owner_ask_first_and_bounds_stale_history() {
+        let state = std::env::temp_dir().join(format!("hive-inst-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let ancient_req = format!("ANCIENT_REQ_START {}", "x".repeat(12_000));
+        let req_id = hive.db.run(
+            "insert into requests(text,node,context,status,at) values(?,'mac',?,'done',1)",
+            args!(ancient_req, json!({"project": "alpha", "big_blob": "z".repeat(8_000)}).to_string()),
+        );
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',1,1)", &[]);
+        let tid = hive.db.run(
+            "insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'alpha','Rollover session','ANCIENT_QUOTE','[\"vm\"]','working',?,'direct',1,1)",
+            args!(req_id, aid),
+        );
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        // Initial single-request prompt keeps Request right at the top.
+        let task = hive.db.get("select * from tasks where id=?", args!(tid)).unwrap();
+        let init_inst = hive.instructions(&task);
+        assert!(init_inst.contains("ANCIENT_REQ_START") && !init_inst.contains("Earlier request history (trimmed):"));
+
+        // Add 30 stale 1.5KB follow-ups plus a latest owner ask and a trailing orchestrator note.
+        for i in 0..30 {
+            hive.log(aid, tid, req_id, "owner", &format!("STALE_FUP_{i} {}", "y".repeat(1_500)));
+        }
+        let latest = "LATEST_OWNER_ASK_FIX_ROLLOVER_ORDERING_NOW";
+        hive.log(aid, tid, req_id, "owner", latest);
+        hive.log(aid, tid, req_id, "orchestrator", "ORCH_CHECKIN_NOTE");
+
+        let inst = hive.instructions(&task);
+        let latest_pos = inst.find(latest).expect("latest owner ask must be present");
+        let stale_pos = inst.find("Earlier request history (trimmed):").expect("trimmed history header must be present");
+        let ancient_pos = inst.find("ANCIENT_REQ_START").expect("trimmed ancient request remains as history");
+        let orch_pos = inst.find("ORCH_CHECKIN_NOTE").expect("latest orchestrator note preserved");
+        assert!(latest_pos < orch_pos && orch_pos < stale_pos && stale_pos < ancient_pos, "order mismatch: latest={latest_pos} orch={orch_pos} stale={stale_pos} ancient={ancient_pos}");
+        assert!(latest_pos < 8_000, "latest ask should appear near top, got byte {latest_pos}");
+        assert!(inst.len() < 20_000, "rollover prompt must stay tightly bounded (got {} bytes)", inst.len());
+        assert!(!inst.contains("STALE_FUP_0 "), "oldest stale follow-up must be dropped");
+
+        // Latest owner follow-up >20k chars still stays completely intact (matches tests_extra contract).
+        let long_tail = "LONG_OWNER_TAIL_SENTINEL";
+        hive.log(aid, tid, req_id, "owner", &format!("{}{long_tail}", "a".repeat(24_500)));
+        let long_inst = hive.instructions(&task);
+        assert!(long_inst.contains(long_tail) && long_inst.find(long_tail).unwrap() < long_inst.find("Earlier request history (trimmed):").unwrap());
+        let _ = std::fs::remove_dir_all(&state);
     }
 }
