@@ -559,6 +559,75 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
     unmount(app);
   });
 
+  it('scopes Resume project to tasks paused by Pause project and leaves older historical idle tasks untouched', async () => {
+    const calls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      calls.push(String(input));
+      return okJson({ ok: true, prompts: [] });
+    });
+    localStorage.setItem('hive.paused_by_project.v1', JSON.stringify({ alpha: [103, 999] }));
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [
+        { id: 100, title: 'Historical idle task', project: 'alpha', status: 'idle', progress: 'Parked for later.', updated: 1000 },
+        { id: 101, title: 'Working task', project: 'alpha', status: 'working', updated: 3000 },
+        { id: 102, title: 'Needs task', project: 'alpha', status: 'needs', need: 'Approve?', updated: 2900 },
+        { id: 103, title: 'Done task', project: 'alpha', status: 'done', updated: 2800 },
+      ],
+      subagents: [], approvals: [],
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, disablePolling: true } });
+    flushSync();
+
+    // Pause project pauses only the 2 active tasks and prunes stale/done IDs (103, 999) without recording historical idle #100
+    host.querySelector<HTMLElement>('[data-project-slug="alpha"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-sb-ctx="park"]')!.click();
+    flushSync();
+    expect(JSON.parse(localStorage.getItem('hive.paused_by_project.v1') ?? '{}')).toEqual({ alpha: [101, 102] });
+    await vi.waitFor(() => {
+      expect(calls).toContain('/api/tasks/101/park');
+      expect(calls).toContain('/api/tasks/102/park');
+    });
+    expect(calls).not.toContain('/api/tasks/100/park');
+
+    // Resume project restores ONLY #101 and #102, leaves historical idle #100 untouched, and clears the stored record
+    host.querySelector<HTMLElement>('[data-project-slug="alpha"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-sb-ctx="resume"]')!.click();
+    flushSync();
+    expect(store.state.tasks.find((t) => t.id === 100)?.status).toBe('idle');
+    expect(store.state.tasks.find((t) => t.id === 101)?.status).toBe('open');
+    expect(store.state.tasks.find((t) => t.id === 102)?.status).toBe('open');
+    expect(store.state.tasks.find((t) => t.id === 103)?.status).toBe('done');
+    expect(localStorage.getItem('hive.paused_by_project.v1')).toBeNull();
+    await vi.waitFor(() => {
+      expect(calls).toContain('/api/tasks/101/resume');
+      expect(calls).toContain('/api/tasks/102/resume');
+    });
+    expect(calls).not.toContain('/api/tasks/100/resume');
+
+    // With no recorded Pause project IDs, Resume project never resurrects historical idle tasks; only status === 'paused' falls back
+    calls.length = 0;
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [
+        { id: 100, title: 'Historical idle task', project: 'alpha', status: 'idle', progress: 'Parked for later.', updated: 1000 },
+        { id: 104, title: 'Explicitly paused task', project: 'alpha', status: 'paused', updated: 3500 },
+      ],
+      subagents: [], approvals: [],
+    });
+    await store.resumeProjectAction('alpha');
+    expect(store.state.tasks.find((t) => t.id === 100)?.status).toBe('idle');
+    expect(store.state.tasks.find((t) => t.id === 104)?.status).toBe('open');
+    expect(calls).toContain('/api/tasks/104/resume');
+    expect(calls).not.toContain('/api/tasks/100/resume');
+
+    unmount(app);
+  });
+
   it('clears Needs input badges immediately on clarification submit before refresh completes', async () => {
     let resolveClarify!: (res: Response) => void;
     vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {

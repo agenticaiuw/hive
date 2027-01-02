@@ -6,7 +6,7 @@ import { EMPTY_RUNTIME_CATALOG, loadSavedRuntimeSelection, normalizeProviderId, 
 import { formatLocalPathRef } from '../utils/inline-quotes.js';
 import { readActiveDrafts, sameActiveDrafts, type ActiveDrafts } from '../utils/drafts.js';
 import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel, taskDisplayTime } from '../utils/format.js';
-import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, promptMatchesOptimistic, readOutbox, sessionKeyOf, STANDALONE_SLUGS, type TaskStepperSnapshot } from './hive-helpers.js';
+import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, promptMatchesOptimistic, readOutbox, readPausedByProject, resolveProjectResumeTargets, sessionKeyOf, STANDALONE_SLUGS, writePausedProjectIds, type TaskStepperSnapshot } from './hive-helpers.js';
 
 const OUTBOX_KEY = 'hive.outbox.v1';
 export { canonicalProjectSlug, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, type TaskStepperSnapshot };
@@ -266,21 +266,23 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     const ids = new Set(targets.map((t) => t.id)), prevById = new Map(targets.map((t) => [t.id, t]));
     stateMutationEpoch += 1;
     state = { ...state, tasks: state.tasks.map((t) => (ids.has(t.id) ? { ...t, status: 'idle', need: '', why: '' } : t)) };
+    const saved = writePausedProjectIds(storage, low, [...(readPausedByProject(storage)[low] ?? []), ...ids], state.tasks, state.projects);
     const results = await Promise.allSettled(targets.map((t) => parkTask(t.id)));
     const failed = new Set(targets.filter((_, i) => results[i]?.status === 'rejected').map((t) => t.id));
-    if (failed.size > 0) state = { ...state, tasks: state.tasks.map((t) => (failed.has(t.id) ? (prevById.get(t.id) ?? t) : t)) };
+    if (failed.size > 0) { state = { ...state, tasks: state.tasks.map((t) => (failed.has(t.id) ? (prevById.get(t.id) ?? t) : t)) }; writePausedProjectIds(storage, low, saved.filter((id) => !failed.has(id)), state.tasks, state.projects); }
     resetStateEtag(); void refreshState(true);
   }
   async function resumeProjectAction(slug: string): Promise<void> {
-    const low = canonicalProjectSlug(slug, state.projects).toLowerCase() || slug.toLowerCase();
-    const targets = visibleTasks.filter((t) => canonicalProjectSlug(t.project, state.projects).toLowerCase() === low && (t.status === 'idle' || t.status === 'paused'));
-    if (!targets.length) return;
+    const low = canonicalProjectSlug(slug, state.projects).toLowerCase() || slug.toLowerCase(), rec = readPausedByProject(storage)[low] ?? [];
+    const targets = resolveProjectResumeTargets(visibleTasks, state.projects, low, rec);
+    if (!targets.length) { if (rec.length) writePausedProjectIds(storage, low, [], state.tasks, state.projects); return; }
     const ids = new Set(targets.map((t) => t.id)), prevById = new Map(targets.map((t) => [t.id, t]));
     stateMutationEpoch += 1;
     state = { ...state, tasks: state.tasks.map((t) => (ids.has(t.id) ? { ...t, status: 'open' } : t)) };
+    writePausedProjectIds(storage, low, [], state.tasks, state.projects);
     const results = await Promise.allSettled(targets.map((t) => resumeTask(t.id)));
     const failed = new Set(targets.filter((_, i) => results[i]?.status === 'rejected').map((t) => t.id));
-    if (failed.size > 0) state = { ...state, tasks: state.tasks.map((t) => (failed.has(t.id) ? (prevById.get(t.id) ?? t) : t)) };
+    if (failed.size > 0) { state = { ...state, tasks: state.tasks.map((t) => (failed.has(t.id) ? (prevById.get(t.id) ?? t) : t)) }; writePausedProjectIds(storage, low, [...failed], state.tasks, state.projects); }
     resetStateEtag(); void refreshState(true);
   }
   const pendingNeedsRollback = new Map<number, { prevTask?: HiveTask; prevOutcome?: TaskOutcome }>();

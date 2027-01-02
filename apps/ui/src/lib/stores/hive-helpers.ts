@@ -3,6 +3,7 @@ import type { HiveApproval, HiveProject, HiveTask, OutboxEntry, ProjectTab, Side
 import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, taskDisplayTime } from '../utils/format.js';
 
 export const OUTBOX_KEY = 'hive.outbox.v1';
+export const PAUSED_BY_PROJECT_KEY = 'hive.paused_by_project.v1';
 export const STANDALONE_SLUGS = new Set(['', 'general', '_general', 'scratch']);
 const TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|timeout|timed out|abort|econn|socket|unreachable|connection|refused|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
 
@@ -85,4 +86,32 @@ export function promptMatchesOptimistic(sp: import('../types/hive.js').TimelineP
   const sn = stripAttsForReconcile(sp.text), on = stripAttsForReconcile(op.text);
   const spAtts = (sp as { attachments?: unknown[] }).attachments;
   return sn ? sn === on : (!String(op.text || '').trim() || (Array.isArray(spAtts) && spAtts.length > 0 && !on));
+}
+
+export function readPausedByProject(s: Storage | null): Record<string, number[]> {
+  try {
+    const parsed = JSON.parse(s?.getItem(PAUSED_BY_PROJECT_KEY) ?? '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number[]> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!Array.isArray(v)) continue;
+      const ids = [...new Set(v.map(Number).filter((id) => Number.isFinite(id) && id > 0))];
+      if (ids.length) out[k.toLowerCase()] = ids;
+    }
+    return out;
+  } catch { return {}; }
+}
+
+export function writePausedProjectIds(s: Storage | null, slug: string, ids: number[], tasks: HiveTask[], projects: HiveProject[]): number[] {
+  const low = slug.trim().toLowerCase(), map = readPausedByProject(s);
+  const pausedInProject = new Set(tasks.filter((t) => t && canonicalProjectSlug(t.project, projects).toLowerCase() === low && t.assignee !== 'owner' && !isTaskDone(t) && t.status !== 'dropped' && (t.status === 'idle' || t.status === 'paused')).map((t) => t.id));
+  const clean = [...new Set(ids.map(Number).filter((id) => Number.isFinite(id) && id > 0 && pausedInProject.has(id)))];
+  if (low) { if (clean.length) map[low] = clean; else delete map[low]; }
+  try { if (Object.keys(map).length) s?.setItem(PAUSED_BY_PROJECT_KEY, JSON.stringify(map)); else s?.removeItem(PAUSED_BY_PROJECT_KEY); } catch {}
+  return clean;
+}
+
+export function resolveProjectResumeTargets(tasks: HiveTask[], projects: HiveProject[], low: string, recorded: number[]): HiveTask[] {
+  const recSet = recorded.length ? new Set(recorded) : null;
+  return tasks.filter((t) => canonicalProjectSlug(t.project, projects).toLowerCase() === low && (recSet ? (recSet.has(t.id) && (t.status === 'idle' || t.status === 'paused')) : t.status === 'paused'));
 }
