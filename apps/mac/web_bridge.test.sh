@@ -101,6 +101,27 @@ struct WebBridgeTests {
         while results[5] == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         precondition(results[5]?.0 == true && (results[5]?.1 as? [String: Any])?["content"] as? String == "hello mac bridge")
         precondition(HiveWebBridge.encodeJSLiteral("a\"b\u{2028}c") == "\"a\\\"b\\u2028c\"")
+
+        // 5. Error logging sanitization, size cap, and WebContent auto-reload rate limit
+        let red = HiveErrorLog.sanitize("GET https://x.test/api?key=secret123&token=abc Authorization: Bearer tok_xyz_999")
+        precondition(!red.contains("secret123") && !red.contains("tok_xyz_999") && !red.contains("=abc"), "Must redact secrets: \(red)")
+        let errLog = fm.temporaryDirectory.appendingPathComponent("hive-errlog-\(UUID().uuidString).log")
+        defer { try? fm.removeItem(at: errLog) }
+        HiveErrorLog.append(kind: "error", message: "Boom Bearer tok_123", stack: "at f", source: "https://x.test/?key=k1", to: errLog)
+        let logged = try! String(contentsOf: errLog, encoding: .utf8)
+        precondition(logged.contains("\"kind\":\"error\"") && !logged.contains("tok_123") && !logged.contains("k1"))
+        try! Data(repeating: 0x61, count: HiveErrorLog.maxFileBytes + 1024).write(to: errLog)
+        HiveErrorLog.append(kind: "error", message: "tail-check", to: errLog)
+        let cappedAttrs = try! fm.attributesOfItem(atPath: errLog.path)
+        let cappedSize = (cappedAttrs[.size] as? NSNumber)?.intValue ?? 0
+        precondition(cappedSize < HiveErrorLog.maxFileBytes && cappedSize > HiveErrorLog.retainBytes, "Unexpected capped size \(cappedSize)")
+        let t0 = Date(timeIntervalSince1970: 1000)
+        let r1 = HiveWebShellView.Coordinator.shouldAutoReload(timestamps: [], now: t0)
+        let r2 = HiveWebShellView.Coordinator.shouldAutoReload(timestamps: r1.updated, now: t0.addingTimeInterval(2))
+        let r3 = HiveWebShellView.Coordinator.shouldAutoReload(timestamps: r2.updated, now: t0.addingTimeInterval(4))
+        let r4 = HiveWebShellView.Coordinator.shouldAutoReload(timestamps: r3.updated, now: t0.addingTimeInterval(6))
+        let r5 = HiveWebShellView.Coordinator.shouldAutoReload(timestamps: r4.updated, now: t0.addingTimeInterval(20))
+        precondition(r1.allow && r2.allow && r3.allow && !r4.allow && r5.allow)
         print("PASS: HiveWebShell + HiveWebBridge (\(tsMethods.count) RPC methods verified)")
     }
 }

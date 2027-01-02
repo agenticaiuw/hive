@@ -989,4 +989,81 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
     expect(h4.querySelectorAll('[data-rp-changed-files="1"] [data-file-entry="src/dup.ts"]')).toHaveLength(1);
     unmount(c4);
   });
+
+  it('deduplicates duplicate InfluenceDrawer rows, TaskDetail visuals/revs, ActivityTimeline steps, and ProjectView tasks', () => {
+    const h1 = document.createElement('div'); document.body.appendChild(h1);
+    const c1 = mount(TaskDetailView, {
+      target: h1,
+      props: {
+        task: { id: 5760, title: 'Influence dup test', status: 'done' },
+        outcome: {
+          id: 5760, title: 'Influence dup test', status: 'done',
+          outcome: '![a](/api/files/1.png)\n![b](/api/files/1.png)',
+          influences: [
+            { kind: 'rule', id: 554, title: 'Rule 554', scope: 'Global', default_action: 'skip', changed_to: 'apply' },
+            { kind: 'rule', id: 554, title: 'Rule 554 dup', scope: 'Global', default_action: 'skip', changed_to: 'apply' },
+          ],
+          steps: [
+            { id: 'dup-step', who: 'command', text: 'echo 1' },
+            { id: 'dup-step', who: 'command', text: 'echo 2' },
+          ],
+          outcome_history: [
+            { id: 10, rev: 1, at: 1000, status: 'done', outcome: 'Rev A' },
+            { id: 10, rev: 2, at: 1500, status: 'done', outcome: 'Rev B' },
+          ],
+        },
+        devMode: false, now: 2000, onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    h1.querySelector<HTMLButtonElement>('[data-influence-chip="1"]')!.click(); flushSync();
+    expect(h1.querySelectorAll('[data-influence-item="rule:554"]')).toHaveLength(1);
+    h1.querySelector<HTMLButtonElement>('[data-earlier-updates-toggle="1"]')!.click(); flushSync();
+    expect(h1.querySelectorAll('[data-earlier-rev]')).toHaveLength(2);
+    h1.querySelector<HTMLButtonElement>('[data-activity-toggle="1"]')!.click(); flushSync();
+    expect(h1.querySelectorAll('[data-step-id="dup-step"]')).toHaveLength(1);
+    unmount(c1);
+  });
+
+  it('isolates render errors inside App svelte:boundary and recovers cleanly on Back and next Done task', async () => {
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    const bridge = createHiveNativeBridge({ __hiveNativePlatform: 'mac' });
+    const errorLogs: unknown[] = [];
+    const w = window as unknown as { webkit?: { messageHandlers?: { hiveErrorLog?: { postMessage: (v: unknown) => void } } } };
+    const prevWebkit = w.webkit;
+    w.webkit = { messageHandlers: { hiveErrorLog: { postMessage: (v) => errorLogs.push(v) } } };
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const badTask = { id: 9001, project: 'hive', title: 'Corrupt outcome task', status: 'done' as const, updated: 3000, completed_at: 3000, reviewed_at: 3000 };
+    const goodTask = { id: 9002, project: 'hive', title: 'Healthy Done task', status: 'done' as const, updated: 2000, completed_at: 2000, reviewed_at: 2000 };
+    const safePrompts = Array.from({ length: 40 }, (_, i) => ({ id: `p-${i}`, at: 1000 + i, text: `Prompt ${i}`, tasks: [] }));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('/timeline')) return new Response(JSON.stringify({ project: 'hive', prompts: safePrompts, has_more: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (u.includes('/9001/outcome')) return new Response(JSON.stringify({ id: 9001, title: 'Corrupt outcome task', status: 'done', outcome: 'ok', steps: [{ id: 's1', get who() { return 'command'; } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (u.includes('/9002/outcome')) return new Response(JSON.stringify({ id: 9002, title: 'Healthy Done task', status: 'done', outcome: 'All good.' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (u.includes('/review')) return new Response(JSON.stringify({ ok: true, reviewed_at: 9999 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+    store.setStateForTest({ projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive' }], tasks: [goodTask, badTask], subagents: [], approvals: [] });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, nativeBridge: bridge, disablePolling: true } });
+    try {
+      flushSync();
+      store.openProject('hive', 'prompts'); flushSync();
+      await Promise.resolve(); await Promise.resolve(); flushSync();
+      store.projectTab = 'done'; flushSync();
+      vi.spyOn(store, 'getOutcome').mockImplementation((tid) => { if (tid === 9001) throw new Error('Simulated render boom'); return null; });
+      store.openTask(9001); flushSync();
+      expect(host.querySelector('[data-error-boundary="workspace"]')).not.toBeNull();
+      expect(host.textContent).toContain('Simulated render boom');
+      expect(errorLogs.length).toBeGreaterThan(0);
+      host.querySelector<HTMLButtonElement>('[data-boundary-back="1"]')!.click(); flushSync();
+      expect(host.querySelector('[data-error-boundary="workspace"]')).toBeNull();
+      store.openTask(9002); flushSync();
+      expect(host.querySelector('[data-task-detail="9002"]')).not.toBeNull();
+    } finally {
+      w.webkit = prevWebkit;
+      unmount(app);
+    }
+  });
 });

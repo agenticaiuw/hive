@@ -180,6 +180,95 @@ private final class HiveShellWebView: WKWebView {
     }
 }
 
+enum HiveErrorLog {
+    static let handlerName = "hiveErrorLog"
+    static let maxFileBytes = 256 * 1024
+    static let retainBytes = 128 * 1024
+    static var logURL: URL {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".config/hive/web-errors.log")
+    }
+    private static let queue = DispatchQueue(label: "app.hive.web-error-log", qos: .utility)
+
+    static func sanitize(_ raw: String, limit: Int = 1800) -> String {
+        var s = raw.replacingOccurrences(of: #"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"#, with: "Bearer [redacted]", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)([?&](?:key|token|owner[_-]?key)=)[^&\s#]+"#, with: "$1[redacted]", options: .regularExpression)
+        return s.count > limit ? String(s.prefix(limit)) + "…" : s
+    }
+
+    static func append(kind: String, message: String, stack: String = "", source: String = "", to url: URL = logURL) {
+        let entry: [String: String] = [
+            "at": ISO8601DateFormatter().string(from: Date()),
+            "kind": sanitize(kind, limit: 80),
+            "msg": sanitize(message, limit: 900),
+            "stack": sanitize(stack, limit: 900),
+            "src": sanitize(source, limit: 240),
+        ]
+        guard let line = safeJSONString(entry, options: [.sortedKeys]) else { return }
+        let bytes = Data((line + "\n").utf8)
+        queue.sync {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: url.path),
+               let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = (attrs[.size] as? NSNumber)?.intValue,
+               size >= maxFileBytes,
+               let old = try? Data(contentsOf: url) {
+                let tail = old.suffix(retainBytes)
+                var out = Data(tail)
+                out.append(bytes)
+                try? out.write(to: url, options: .atomic)
+                return
+            }
+            if !fm.fileExists(atPath: url.path) {
+                try? bytes.write(to: url, options: .atomic)
+                return
+            }
+            if let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: bytes)
+            }
+        }
+    }
+
+    static func errorTrapScript() -> String {
+        """
+        (() => {
+          if (window.__hiveErrorTrapInstalled) return;
+          window.__hiveErrorTrapInstalled = true;
+          const post = (kind, msg, stack, src) => {
+            try { window.webkit?.messageHandlers?.\(handlerName)?.postMessage({ kind, message: String(msg || ''), stack: String(stack || ''), source: String(src || location.hash || '') }); } catch {}
+          };
+          window.addEventListener('error', (ev) => {
+            const err = ev && ev.error;
+            post('error', (ev && ev.message) || (err && err.message) || 'Uncaught error', err && err.stack, (ev && ev.filename) ? `${ev.filename}:${ev.lineno || 0}:${ev.colno || 0}` : '');
+          });
+          window.addEventListener('unhandledrejection', (ev) => {
+            const r = ev && ev.reason;
+            post('unhandledrejection', (r && r.message) || String(r || 'Unhandled rejection'), r && r.stack, location.hash || '');
+          });
+          const origErr = console.error;
+          console.error = (...args) => {
+            try { post('console.error', args.map((a) => (a && a.message) ? a.message : (typeof a === 'string' ? a : JSON.stringify(a))).join(' ').slice(0, 900), args.find((a) => a && a.stack)?.stack || '', location.hash || ''); } catch {}
+            return origErr.apply(console, args);
+          };
+        })();
+        """
+    }
+}
+
+private final class HiveErrorLogHandler: NSObject, WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == HiveErrorLog.handlerName, let body = message.body as? [String: Any] else { return }
+        HiveErrorLog.append(
+            kind: (body["kind"] as? String) ?? "js",
+            message: (body["message"] as? String) ?? "",
+            stack: (body["stack"] as? String) ?? "",
+            source: (body["source"] as? String) ?? ""
+        )
+    }
+}
+
 struct HiveWebShellView: NSViewRepresentable {
     var bridge: HiveWebBridge = .shared
     var webRoot: URL? = nil
@@ -190,11 +279,14 @@ struct HiveWebShellView: NSViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: HiveAppSchemeHandler.scheme)
         cfg.userContentController.add(bridge, name: HiveWebBridge.handlerName)
+        cfg.userContentController.add(context.coordinator.errorLogHandler, name: HiveErrorLog.handlerName)
+        cfg.userContentController.addUserScript(WKUserScript(source: HiveErrorLog.errorTrapScript(), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(source: HiveWebBridge.bootstrapScript(), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController.addUserScript(WKUserScript(source: MediaSupport.mediaScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         cfg.mediaTypesRequiringUserActionForPlayback = []
         if #available(macOS 12.3, *) { cfg.preferences.isElementFullscreenEnabled = true }
         let view = HiveShellWebView(frame: .zero, configuration: cfg)
+        if #available(macOS 13.3, *) { view.isInspectable = true }
         view.navigationDelegate = context.coordinator; view.uiDelegate = context.coordinator
         view.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12, *) { view.underPageBackgroundColor = NSColor(srgbRed: 14.0 / 255.0, green: 15.0 / 255.0, blue: 18.0 / 255.0, alpha: 1) }
@@ -208,6 +300,7 @@ struct HiveWebShellView: NSViewRepresentable {
     static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
         nsView.stopLoading(); nsView.navigationDelegate = nil; nsView.uiDelegate = nil
         nsView.configuration.userContentController.removeScriptMessageHandler(forName: HiveWebBridge.handlerName)
+        nsView.configuration.userContentController.removeScriptMessageHandler(forName: HiveErrorLog.handlerName)
         nsView.configuration.userContentController.removeAllUserScripts()
         coordinator.bridge.detach(webView: nsView)
     }
@@ -216,7 +309,32 @@ struct HiveWebShellView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let bridge: HiveWebBridge
         let schemeHandler: HiveAppSchemeHandler
+        fileprivate let errorLogHandler = HiveErrorLogHandler()
+        private var reloadTimestamps: [Date] = []
         init(bridge: HiveWebBridge, webRoot: URL?) { self.bridge = bridge; self.schemeHandler = HiveAppSchemeHandler(webRoot: webRoot) }
+
+        nonisolated static func shouldAutoReload(timestamps: [Date], now: Date = Date(), maxReloads: Int = 3, window: TimeInterval = 15) -> (allow: Bool, updated: [Date]) {
+            let recent = timestamps.filter { now.timeIntervalSince($0) < window }
+            guard recent.count < maxReloads else { return (false, recent) }
+            return (true, recent + [now])
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            let decision = Self.shouldAutoReload(timestamps: reloadTimestamps)
+            reloadTimestamps = decision.updated
+            HiveErrorLog.append(kind: "webcontent_terminated", message: "WKWebView WebContent terminated; autoReload=\(decision.allow)", source: webView.url?.absoluteString ?? "")
+            if decision.allow { webView.load(URLRequest(url: HiveAppSchemeHandler.homeURL)) }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            let ns = error as NSError
+            if ns.code != NSURLErrorCancelled { HiveErrorLog.append(kind: "nav_fail", message: ns.localizedDescription, source: webView.url?.absoluteString ?? "") }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let ns = error as NSError
+            if ns.code != NSURLErrorCancelled { HiveErrorLog.append(kind: "provisional_nav_fail", message: ns.localizedDescription, source: webView.url?.absoluteString ?? "") }
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = navigationAction.request.url else { return .cancel }

@@ -134,6 +134,12 @@
     if ((e.metaKey || e.ctrlKey) && e.altKey && (e.code === 'KeyB' || k === 'b' || e.key === '∫' || e.code === 'KeyS' || k === 's' || e.key === 'ß')) return true;
     return false;
   };
+  const formatBoundaryError = (err: unknown): string => (err instanceof Error ? err.message : String(err || 'Unexpected rendering error.')).slice(0, 260);
+  function reportClientError(scope: string, err: unknown): void {
+    const message = formatBoundaryError(err), stack = err instanceof Error ? String(err.stack ?? '').slice(0, 1200) : '';
+    console.error(`[hive:${scope}]`, err);
+    try { (window as unknown as { webkit?: { messageHandlers?: { hiveErrorLog?: { postMessage: (v: unknown) => void } } } }).webkit?.messageHandlers?.hiveErrorLog?.postMessage({ kind: `boundary:${scope}`, message, stack, source: window.location?.hash || '' }); } catch {}
+  }
 </script>
 <svelte:window onkeydown={(e) => { if (e.key === 'Escape') { if (ttsSpeaking) { e.preventDefault(); void nativeBridge.tts.stop(); ttsSpeaking = false; return; } if (folderPrompt) { folderPrompt = null; return; } if (mobileDrawerOpen) { mobileDrawerOpen = false; return; } } if (store.authStatus !== 'authenticated' || e.isComposing) return; if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchOpen = !searchOpen; } else if (canShowRight && !searchOpen && !folderPrompt && !store.lightbox && isToggleRightPanelKey(e)) { e.preventDefault(); rp.toggleOpen(panelScope); } }} />
 {#if store.authStatus !== 'authenticated'}
@@ -176,27 +182,59 @@
     {/if}
     <main class="workspace-scroll">
       {#if (store.route === 'home' || store.route === 'project') && store.approvals.length > 0}<div class="col-wrap"><ApprovalsBanner approvals={store.approvals} tasks={store.visibleTasks} projects={store.projects} onopentask={(id) => store.openTask(id)} onrespond={(id, dec, cmt) => store.respondApprovalAction(id, dec, cmt)} /></div>{/if}
-      {#if store.route === 'home'}
-        <HomeView projects={store.projects} tasks={store.visibleTasks} now={store.now} homeWaitingCount={store.homeWaitingCount} onopenproject={(s) => store.openProject(s)} onopentask={(id) => store.openTask(id)} onpark={(id) => void store.parkTaskAction(id)} onmarkallread={() => void store.markAllReadAction()} oncontextmenu={(m) => { store.contextMenu = m; }} />
-      {:else if store.route === 'project' && store.selectedTask}
-        <TaskDetailView task={store.selectedTask} outcome={store.getOutcome(store.selectedTask.id)} subagent={store.subagentsForProject(store.projectSlug).find((s) => s.task_id === store.selectedTask!.id) ?? null} loading={store.isOutcomeLoading(store.selectedTask.id)} devMode={store.devMode} now={store.now} showInlineNav={false} stepper={store.taskStepper ? { index: store.taskStepper.index, total: store.taskStepper.total, canPrev: store.taskStepper.hasPrev, canNext: store.taskStepper.hasNext } : null} onback={closeTaskDetail} onopentask={(id) => store.openTask(id)} onstep={(d) => store.stepTask(d)} onpark={() => void store.refreshState(true)} onresume={() => void store.refreshState(true)} onsubmitting={(tid) => store.clearTaskNeedsOptimistic(tid)} onrollback={(tid) => store.rollbackTaskNeedsOptimistic(tid)} onsubmitted={(tid) => { store.commitTaskNeedsOptimistic(tid); void store.refreshState(true); void store.loadOutcome(tid, true); }} onopenfile={(o) => { rp.openFile(panelScope, { path: o.path, taskId: o.taskId, commit: o.commit, inlineDiff: o.diff, line: o.line }); }} onopeninspector={(tid) => { if (store.devMode) rp.openInspector(panelScope, tid); }} oneditsettings={openSettingsByFocus} onopenhivelink={openHiveLink} onlightbox={(img) => { store.lightbox = img; }} onquote={(q) => store.queueQuote(q)} />
-      {:else if store.route === 'project'}
-        <ProjectView projectSlug={store.projectSlug || store.selectedSessionKey} tab={store.projectTab} tasks={store.projectTasks} prompts={store.projectSlug ? store.getTimeline(store.projectSlug) : []} now={store.now} {unreadDoneCount} draftTaskIds={store.draftTaskIds} canLoadOlder={Boolean(store.projectSlug)} onopentask={(id) => store.openTask(id)} onopenfile={(o) => { rp.openFile(panelScope, { path: o.path, commit: o.commit, inlineDiff: o.diff, line: o.line }); }} onopenhivelink={openHiveLink} oncontextmenu={(m) => { store.contextMenu = m; }} onmarkallread={() => void store.markAllReadAction(store.projectSlug || undefined, inStandaloneSession ? store.selectedSessionKey : undefined)} onresume={() => void store.refreshState(true)} onlightbox={(img) => { store.lightbox = img; }} onopensubagent={(sub) => { const tid = Number(sub.task_id) || Number(store.findSubagentById(sub.id)?.task_id) || 0; if (tid > 0) store.openTask(tid); else rp.openSubagentTab(panelScope, sub, false); }} onquote={(q) => store.queueQuote(q)} />
-      {:else if store.route === 'addons'}
-        <AddonsView />
-      {:else if store.route === 'settings'}
-        {#key store.settingsFocusSeq}<SettingsView tab={store.settingsTab} focus={store.settingsFocus} devMode={store.devMode} ontab={(t) => { store.settingsTab = t; }} ondevmode={(n) => void store.toggleDevMode(n)} />{/key}
-      {/if}
+      {#key `${store.route}:${store.projectSlug}:${store.projectTab}:${store.selectedTaskId ?? ''}:${store.selectedSessionKey}`}
+        <svelte:boundary onerror={(e) => reportClientError('workspace', e)}>
+          {#if store.route === 'home'}
+            <HomeView projects={store.projects} tasks={store.visibleTasks} now={store.now} homeWaitingCount={store.homeWaitingCount} onopenproject={(s) => store.openProject(s)} onopentask={(id) => store.openTask(id)} onpark={(id) => void store.parkTaskAction(id)} onmarkallread={() => void store.markAllReadAction()} oncontextmenu={(m) => { store.contextMenu = m; }} />
+          {:else if store.route === 'project' && store.selectedTask}
+            <TaskDetailView task={store.selectedTask} outcome={store.getOutcome(store.selectedTask.id)} subagent={store.subagentsForProject(store.projectSlug).find((s) => s.task_id === store.selectedTask!.id) ?? null} loading={store.isOutcomeLoading(store.selectedTask.id)} devMode={store.devMode} now={store.now} showInlineNav={false} stepper={store.taskStepper ? { index: store.taskStepper.index, total: store.taskStepper.total, canPrev: store.taskStepper.hasPrev, canNext: store.taskStepper.hasNext } : null} onback={closeTaskDetail} onopentask={(id) => store.openTask(id)} onstep={(d) => store.stepTask(d)} onpark={() => void store.refreshState(true)} onresume={() => void store.refreshState(true)} onsubmitting={(tid) => store.clearTaskNeedsOptimistic(tid)} onrollback={(tid) => store.rollbackTaskNeedsOptimistic(tid)} onsubmitted={(tid) => { store.commitTaskNeedsOptimistic(tid); void store.refreshState(true); void store.loadOutcome(tid, true); }} onopenfile={(o) => { rp.openFile(panelScope, { path: o.path, taskId: o.taskId, commit: o.commit, inlineDiff: o.diff, line: o.line }); }} onopeninspector={(tid) => { if (store.devMode) rp.openInspector(panelScope, tid); }} oneditsettings={openSettingsByFocus} onopenhivelink={openHiveLink} onlightbox={(img) => { store.lightbox = img; }} onquote={(q) => store.queueQuote(q)} />
+          {:else if store.route === 'project'}
+            <ProjectView projectSlug={store.projectSlug || store.selectedSessionKey} tab={store.projectTab} tasks={store.projectTasks} prompts={store.projectSlug ? store.getTimeline(store.projectSlug) : []} now={store.now} {unreadDoneCount} draftTaskIds={store.draftTaskIds} canLoadOlder={Boolean(store.projectSlug)} onopentask={(id) => store.openTask(id)} onopenfile={(o) => { rp.openFile(panelScope, { path: o.path, commit: o.commit, inlineDiff: o.diff, line: o.line }); }} onopenhivelink={openHiveLink} oncontextmenu={(m) => { store.contextMenu = m; }} onmarkallread={() => void store.markAllReadAction(store.projectSlug || undefined, inStandaloneSession ? store.selectedSessionKey : undefined)} onresume={() => void store.refreshState(true)} onlightbox={(img) => { store.lightbox = img; }} onopensubagent={(sub) => { const tid = Number(sub.task_id) || Number(store.findSubagentById(sub.id)?.task_id) || 0; if (tid > 0) store.openTask(tid); else rp.openSubagentTab(panelScope, sub, false); }} onquote={(q) => store.queueQuote(q)} />
+          {:else if store.route === 'addons'}
+            <AddonsView />
+          {:else if store.route === 'settings'}
+            {#key store.settingsFocusSeq}<SettingsView tab={store.settingsTab} focus={store.settingsFocus} devMode={store.devMode} ontab={(t) => { store.settingsTab = t; }} ondevmode={(n) => void store.toggleDevMode(n)} />{/key}
+          {/if}
+          {#snippet failed(err, reset)}
+            <div class="col-wrap" data-error-boundary="workspace" role="alert">
+              <div class="outcome-card">
+                <h2 class="sec-h">Couldn't load this view</h2>
+                <p class="muted">{formatBoundaryError(err)}</p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button type="button" class="btn primary" data-boundary-retry="1" onclick={reset}>Retry</button>
+                  <button type="button" class="btn" data-boundary-back="1" onclick={() => { if (store.selectedTaskId != null) closeTaskDetail(); else store.route = 'home'; }}>Back</button>
+                </div>
+              </div>
+            </div>
+          {/snippet}
+        </svelte:boundary>
+      {/key}
     </main>
     {#if store.route === 'home' || store.route === 'project'}
       <div class="dock-wrap"><div class="dock-inner" bind:this={dockInnerEl}>
-        {#if store.outboxEntries.length > 0}<div class="outbox-bar" data-outbox-bar="1" role="status">{#each store.outboxEntries as e (e.id)}<div class="outbox-item" data-outbox-entry={e.id}><div class="outbox-info"><span class="outbox-status">Queued offline</span><span class="trunc">{e.text}</span></div><div class="outbox-acts"><button type="button" class="btn" data-outbox-retry={e.id} onclick={() => void store.flushOutbox()}>Retry</button><button type="button" class="btn ghost" data-outbox-discard={e.id} onclick={() => store.discardOutboxEntry(e.id)}>Discard</button></div></div>{/each}</div>{/if}
+        {#if store.outboxEntries.length > 0}<div class="outbox-bar" data-outbox-bar="1" role="status">{#each store.outboxEntries as e, ei (`${e.id}:${ei}`)}<div class="outbox-item" data-outbox-entry={e.id}><div class="outbox-info"><span class="outbox-status">Queued offline</span><span class="trunc">{e.text}</span></div><div class="outbox-acts"><button type="button" class="btn" data-outbox-retry={e.id} onclick={() => void store.flushOutbox()}>Retry</button><button type="button" class="btn ghost" data-outbox-discard={e.id} onclick={() => store.discardOutboxEntry(e.id)}>Discard</button></div></div>{/each}</div>{/if}
         <BottomDockComposer bind:this={composerRef} target={store.composerTarget} projectSlug={store.projectSlug} devMode={store.devMode} canQueue={store.canQueueComposer} activeTask={composerActiveTask} folderLabel={composerFolderLabel} runtimeCatalog={store.runtimeCatalog} runtimeSelection={store.runtimeSelection} oncleartarget={canClearComposerTarget ? clearComposerTarget : undefined} onpickfolder={composerActiveTask ? () => void handleAssignFolder(composerActiveTask.id, composerActiveTask.title) : undefined} onopenruntime={() => void store.refreshProviders(true)} onselectprovider={(id) => store.selectComposerProvider(id, composerActiveTask?.id)} onselectmodel={(m) => store.selectComposerModel(m, composerActiveTask?.id)} onselecteffort={(e) => store.selectComposerEffort(e, composerActiveTask?.id)} onpreviewimage={(img) => { store.lightbox = img; }} onsubmit={(p) => void store.handleComposerSubmit(p)} onqueue={(p) => void store.handleComposerSubmit(p, { queue: true })} ondictate={() => void nativeBridge.voice.toggle('composer')} />
       </div></div>
     {/if}
   </div>
   {#if rightOpen && currentPanel}
-    <RightPanel projectSlug={store.projectSlug} panel={currentPanel} subagents={store.subagentsForProject(store.projectSlug)} tasks={store.projectTasks} devMode={store.devMode} fullscreen={currentPanel.fullscreen} onnewtab={() => rp.openNewTab(panelScope)} onactivate={(id) => rp.activateTab(panelScope, id)} onclose={(id) => rp.closeTab(panelScope, id)} onresize={(w) => rp.setWidth(panelScope, w)} onlaunch={(k) => k === 'files' ? rp.openFiles(panelScope, true) : k === 'terminal' ? rp.openTerminal(panelScope, true) : rp.openBrowser(panelScope, '', true)} onback={(id) => rp.returnToNewTab(panelScope, id)} onopenfile={(o) => rp.openFile(panelScope, { path: o.path, commit: o.commit, inlineDiff: o.diff, line: o.line })} onopenhivelink={openHiveLink} onopensubagent={(sub, fromNewTab) => rp.openSubagentTab(panelScope, sub, Boolean(fromNewTab))} ontogglefullscreen={() => rp.toggleFullscreen(panelScope)} onopentask={(id) => store.openTask(id)} onupdatebrowser={(tabId, patch) => rp.updateBrowserTab(panelScope, tabId, patch)} onrefreshstate={() => void store.refreshState(true)} onfocussubagent={(sub) => { store.focusedSubagent = sub; }} onquote={(q) => store.queueQuote(q)} />
+    {#key `${panelScope}:${currentPanel.activeTabId}`}
+      <svelte:boundary onerror={(e) => reportClientError('right-panel', e)}>
+        <RightPanel projectSlug={store.projectSlug} panel={currentPanel} subagents={store.subagentsForProject(store.projectSlug)} tasks={store.projectTasks} devMode={store.devMode} fullscreen={currentPanel.fullscreen} onnewtab={() => rp.openNewTab(panelScope)} onactivate={(id) => rp.activateTab(panelScope, id)} onclose={(id) => rp.closeTab(panelScope, id)} onresize={(w) => rp.setWidth(panelScope, w)} onlaunch={(k) => k === 'files' ? rp.openFiles(panelScope, true) : k === 'terminal' ? rp.openTerminal(panelScope, true) : rp.openBrowser(panelScope, '', true)} onback={(id) => rp.returnToNewTab(panelScope, id)} onopenfile={(o) => rp.openFile(panelScope, { path: o.path, commit: o.commit, inlineDiff: o.diff, line: o.line })} onopenhivelink={openHiveLink} onopensubagent={(sub, fromNewTab) => rp.openSubagentTab(panelScope, sub, Boolean(fromNewTab))} ontogglefullscreen={() => rp.toggleFullscreen(panelScope)} onopentask={(id) => store.openTask(id)} onupdatebrowser={(tabId, patch) => rp.updateBrowserTab(panelScope, tabId, patch)} onrefreshstate={() => void store.refreshState(true)} onfocussubagent={(sub) => { store.focusedSubagent = sub; }} onquote={(q) => store.queueQuote(q)} />
+        {#snippet failed(err, reset)}
+          <aside class="rp-aside" style={`width:${currentPanel.width}px`} data-error-boundary="right-panel" role="alert">
+            <div class="rp-scroll" style="display:flex;flex-direction:column;gap:10px">
+              <h2 class="sec-h">Panel couldn't load</h2>
+              <p class="muted">{formatBoundaryError(err)}</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn primary" data-rp-boundary-retry="1" onclick={reset}>Retry</button>
+                <button type="button" class="btn" data-rp-boundary-close="1" onclick={() => rp.setOpen(panelScope, false)}>Close panel</button>
+              </div>
+            </div>
+          </aside>
+        {/snippet}
+      </svelte:boundary>
+    {/key}
   {/if}
 </div>
 <TaskContextMenu menu={store.contextMenu} onopen={(id) => store.openTask(id)} ontoggleread={(id, markRead) => void store.toggleTaskRead(id, markRead)} onclose={() => { store.contextMenu = null; }} />

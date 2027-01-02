@@ -23,10 +23,10 @@
 {#if tab === 'ai'}
   <section class="flat-list" data-settings-section="ai">
     <div class="flat-row"><span class="sec-h">AI Subscriptions &amp; Quota</span><button type="button" class="btn" data-refresh-quota="1" onclick={() => void fetchAiQuotas(true).then((q) => { quotas = q; }).catch(() => {})}>Refresh quota</button></div>
-    {#each accounts as a (a.id)}
+    {#each accounts as a, ai (`${a.id}:${ai}`)}
       <div class="flat-row stack" data-ai-account={a.id}>
         <div class="bar-row"><span class="row-title">{a.label}</span><div class="seg">{#if a.default}<span class="pill accent">Default</span>{:else if a.signed_in}<button type="button" class="btn" onclick={() => void actAcct('default', a.id)}>Set default</button>{:else if a.installed !== false}<button type="button" class="btn" onclick={() => void actAcct('login', a.id)}>Sign in</button>{:else}<span class="muted">Not installed</span>{/if}</div></div>
-        {#each bucketsFor(a) as b (b.label)}<div class="q-item"><div class="bar-row muted"><span>{b.label}</span><span class="tabular">{pctOf(b)}% left</span></div><div class="q-track"><div class="q-fill" style={`width:${Math.max(2, pctOf(b))}%;background:${pctOf(b) <= 15 ? 'var(--alert)' : 'var(--good)'}`}></div></div></div>{/each}
+        {#each bucketsFor(a) as b, bi (`${b.label}:${bi}`)}<div class="q-item"><div class="bar-row muted"><span>{b.label}</span><span class="tabular">{pctOf(b)}% left</span></div><div class="q-track"><div class="q-fill" style={`width:${Math.max(2, pctOf(b))}%;background:${pctOf(b) <= 15 ? 'var(--alert)' : 'var(--good)'}`}></div></div></div>{/each}
       </div>
     {:else}<div class="muted pad">No AI subscriptions connected yet.</div>{/each}
     <div class="flat-row">
@@ -43,7 +43,7 @@
         {/if}
       </div>
     </div>
-    {#each harnessStatus.harnesses as h (h.id)}
+    {#each harnessStatus.harnesses as h, hi (`${h.id}:${hi}`)}
       <div class="flat-row" data-harness-row={h.id}>
         <span>{h.name}</span>
         <div class="seg">
