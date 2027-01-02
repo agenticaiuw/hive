@@ -103,12 +103,12 @@
     const seen = new Map<string, number>();
     return merged.map((p) => {
       const n = seen.get(p.id) ?? 0; seen.set(p.id, n + 1);
-      const ts = p.trace_summary;
+      const ts = p.trace_summary, seenT = new Set<number>();
       return {
         key: n === 0 ? p.id : `${p.id}#${n}`,
         p, parsed: parsePrompt(p), isOpen: Boolean(openTraces[p.id]), isHandoffOpen: Boolean(openHandoffs[p.id]), trace: traces[p.id],
         hasTrace: Boolean(ts?.has_trace || (ts?.steps ?? 0) > 0 || (ts?.subagents ?? 0) > 0 || (ts?.thinking ?? 0) > 0 || (ts?.thinking_duration_ms ?? 0) > 0),
-        tasks: (p.tasks ?? []).map((pt) => { const live = tasks.find((x) => x.id === pt.id) ?? pt; const done = isTaskDone(live), unread = done && isTaskUnread(live); return { live, done, unread }; }),
+        tasks: (p.tasks ?? []).filter((pt) => pt && !seenT.has(pt.id) && Boolean(seenT.add(pt.id))).map((pt) => { const live = tasks.find((x) => x.id === pt.id) ?? pt; const done = isTaskDone(live), unread = done && isTaskUnread(live); return { live, done, unread }; }),
       };
     });
   });
@@ -269,7 +269,7 @@
       {/if}
       {#if !item.parsed.handoff && (item.p.at > 0 || (sessionOptions.length > 1 && item.p.session_label))}<span class="owner-meta tabular">{#if sessionOptions.length > 1 && item.p.session_label}<span class="pill tl-sess-badge" data-prompt-session-badge={item.p.session_key}>{item.p.session_label}</span>{/if}{#if item.p.at > 0}{formatRelativeTime(item.p.at, now)}{/if}</span>{/if}
       {#if item.tasks.length}
-        <div class="flat-list">{#each item.tasks as t (t.live.id)}<button type="button" class={['flat-row', t.done && !t.unread && 'is-read']} data-task-row={t.live.id} onclick={() => onopentask(t.live.id)} oncontextmenu={(e) => { e.preventDefault(); oncontextmenu({ taskId: t.live.id, title: cleanLabel(t.live.title), isUnread: t.unread, x: e.clientX, y: e.clientY }); }}><span class="row-title">{cleanLabel(t.live.title)}</span><span class="row-end">{#if t.live.status === 'needs'}<span class="pill alert">Needs input</span>{:else if t.live.status === 'working'}<span class="pill accent tabular">{formatWallClockElapsed(t.live, now) || 'Working'}</span>{:else if t.unread}<span class="dot"></span>{/if}{#if t.done}<span class="tabular">{formatRelativeTime(taskDisplayTime(t.live), now)}</span>{/if}</span></button>{/each}</div>
+        <div class="flat-list">{#each item.tasks as t, ti (`${t.live.id}:${ti}`)}<button type="button" class={['flat-row', t.done && !t.unread && 'is-read']} data-task-row={t.live.id} onclick={() => onopentask(t.live.id)} oncontextmenu={(e) => { e.preventDefault(); oncontextmenu({ taskId: t.live.id, title: cleanLabel(t.live.title), isUnread: t.unread, x: e.clientX, y: e.clientY }); }}><span class="row-title">{cleanLabel(t.live.title)}</span><span class="row-end">{#if t.live.status === 'needs'}<span class="pill alert">Needs input</span>{:else if t.live.status === 'working'}<span class="pill accent tabular">{formatWallClockElapsed(t.live, now) || 'Working'}</span>{:else if t.unread}<span class="dot"></span>{/if}{#if t.done}<span class="tabular">{formatRelativeTime(taskDisplayTime(t.live), now)}</span>{/if}</span></button>{/each}</div>
       {/if}
       {#if item.hasTrace}
         <button type="button" class="drawer-toggle" data-trace-toggle={item.p.id} aria-expanded={item.isOpen} onclick={() => void toggleTrace(item.p.id)}><span>Trace</span><ChevronIcon rotated={item.isOpen} /></button>

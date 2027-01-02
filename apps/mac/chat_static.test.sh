@@ -172,7 +172,7 @@ grep -q 'parseDashboardState' apps/mac/IdeStore.swift \
     && grep -qF 'data-lb-quote="1"' apps/ui/src/components/shared/ImageLightbox.svelte \
     && grep -qF 'client_msg_id' apps/ui/src/lib/stores/hive.svelte.ts \
     && grep -qF 'flushOutbox' apps/ui/src/lib/stores/hive.svelte.ts \
-    && grep -qF 'loadOutcome(tid, true)' apps/ui/src/lib/stores/hive.svelte.ts \
+    && grep -qF 'loadOutcome(tid,' apps/ui/src/lib/stores/hive.svelte.ts \
     && grep -qF 'loadTimeline(' apps/ui/src/lib/stores/hive.svelte.ts \
     && grep -qF "PFX = 'hive.rp.v2.'" apps/ui/src/lib/stores/rightPanel.svelte.ts \
     && grep -qF 'supportsRightSidebar' apps/ui/src/lib/stores/rightPanel.svelte.ts \

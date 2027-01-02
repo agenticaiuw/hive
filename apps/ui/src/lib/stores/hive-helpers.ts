@@ -4,6 +4,7 @@ import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnrea
 
 export const OUTBOX_KEY = 'hive.outbox.v1';
 export const PAUSED_BY_PROJECT_KEY = 'hive.paused_by_project.v1';
+export const TIMELINE_RETRY_BACKOFF_MS = 12_000;
 export const STANDALONE_SLUGS = new Set(['', 'general', '_general', 'scratch']);
 const TRANSIENT_RE = /dropped|offline|network|failed to fetch|load failed|timeout|timed out|abort|econn|socket|unreachable|connection|refused|unavailable|gateway|\b(?:5\d\d|408|429)\b/i;
 

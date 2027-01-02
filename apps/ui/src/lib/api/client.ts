@@ -3,12 +3,17 @@ import type { ActiveRuleItem, CommitDiffResponse, DevInspectorData, DirectSubage
 
 export class HttpError extends Error { readonly status: number; constructor(message: string, status: number) { super(message); this.name = 'HttpError'; this.status = status; } }
 let stateEtag = '';
-const timelineEtags = new Map<string, string>();
+const timelineEtags = new Map<string, string>(), outcomeEtags = new Map<number, string>();
 export const resetTimelineEtags = (project?: string): void => {
   if (project) timelineEtags.delete(project.trim().toLowerCase());
   else timelineEtags.clear();
 };
-export const resetStateEtag = (): void => { stateEtag = ''; resetTimelineEtags(); };
+export const resetOutcomeEtags = (taskId?: number): void => {
+  if (taskId) outcomeEtags.delete(taskId);
+  else outcomeEtags.clear();
+};
+export const resetDashboardEtag = (): void => { stateEtag = ''; };
+export const resetStateEtag = (): void => { stateEtag = ''; resetTimelineEtags(); resetOutcomeEtags(); };
 const isBinary = (b: BodyInit | null | undefined): boolean => Boolean(b && ((typeof Blob !== 'undefined' && b instanceof Blob) || (typeof FormData !== 'undefined' && b instanceof FormData) || b instanceof ArrayBuffer || ArrayBuffer.isView(b)));
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -77,7 +82,26 @@ export async function fetchDashboardState(force = false): Promise<{ changed: boo
   const devFlag = raw.developer_mode ?? raw.dev_mode, tasks = raw.tasks ?? [];
   return { changed: true, state: { projects: raw.projects ?? [], tasks, subagents: normalizeSubagents(raw.subagents, tasks), approvals: raw.approvals ?? [], nodes: raw.nodes ?? [], developer_mode: devFlag, dev_mode: devFlag, now: raw.now, home_waiting_count: raw.home_waiting_count, waiting_counts: raw.waiting_counts } };
 }
-export const fetchTaskOutcome = (taskId: number): Promise<TaskOutcome> => reqJson(`/api/tasks/${taskId}/outcome`);
+export type TaskOutcomeFetchResult = { notModified: true } | (TaskOutcome & { notModified?: false });
+export async function fetchTaskOutcome(taskId: number, opts?: { etag?: string; force?: boolean; signal?: AbortSignal }): Promise<TaskOutcomeFetchResult> {
+  const headers: Record<string, string> = {};
+  const etag = opts?.force ? '' : (opts?.etag ?? outcomeEtags.get(taskId) ?? '');
+  if (etag) headers['If-None-Match'] = etag;
+  const res = await fetch(`/api/tasks/${taskId}/outcome`, {
+    credentials: 'same-origin',
+    ...(Object.keys(headers).length ? { headers } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  if (res.status === 304) return { notModified: true };
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try { const e = (await res.json()) as { error?: string; message?: string }; msg = e.error ?? e.message ?? msg; } catch {}
+    throw new HttpError(msg, res.status);
+  }
+  const nextEtag = res.headers?.get?.('etag');
+  if (nextEtag) outcomeEtags.set(taskId, nextEtag);
+  return (await res.json()) as TaskOutcome;
+}
 export const fetchTaskInspector = (taskId: number): Promise<DevInspectorData> => reqJson(`/api/tasks/${taskId}/inspector`);
 export async function fetchTimeline(project: string, beforeAt?: number, limit = 40, force = false): Promise<{ changed?: boolean; project?: string; prompts: TimelinePrompt[]; has_more?: boolean; next_before_at?: number }> {
   const q = new URLSearchParams();

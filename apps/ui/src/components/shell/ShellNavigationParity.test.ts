@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import App from '../../App.svelte';
-import { resetStateEtag } from '../../lib/api/client.js';
+import { fetchTaskOutcome, resetStateEtag } from '../../lib/api/client.js';
 import { createHiveNativeBridge, type BridgeHostWindow } from '../../lib/bridge.js';
 import { createHiveStore } from '../../lib/stores/hive.svelte.js';
-import { createRightPanelStore } from '../../lib/stores/rightPanel.svelte.js';
+import { createRightPanelStore, supportsRightSidebar } from '../../lib/stores/rightPanel.svelte.js';
+import TaskDetailView from '../inspector/TaskDetailView.svelte';
+import RightPanel from '../right-panel/RightPanel.svelte';
+import Sidebar from './Sidebar.svelte';
+import PromptTimeline from '../views/PromptTimeline.svelte';
 
 const okJson = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 
@@ -714,5 +718,275 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
       expect(calls.some((c) => c.url === '/api/tasks/mark-all-read' && c.body === JSON.stringify({ agent_id: 77 }))).toBe(true);
     });
     unmount(app);
+  });
+
+  it('supports instant cached task open with ETag 304 revalidation and aborts superseded outcome fetches', async () => {
+    const reqs: Array<{ url: string; inm: string | null; signal?: AbortSignal | null }> = [];
+    let abortCount = 0;
+    let resolveSlow!: (r: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const signal = init?.signal ?? null;
+      reqs.push({ url, inm: headers.get('If-None-Match'), signal });
+      if (url === '/api/tasks/10/outcome') {
+        if (headers.get('If-None-Match') === '"etag-10"') return Promise.resolve(new Response(null, { status: 304 }));
+        return Promise.resolve(new Response(JSON.stringify({ id: 10, title: 'Cached task', project: 'alpha', status: 'done', outcome: 'Instant cached body' }), { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"etag-10"' } }));
+      }
+      if (url === '/api/tasks/11/outcome') {
+        return new Promise<Response>((resolve, reject) => {
+          resolveSlow = resolve;
+          signal?.addEventListener('abort', () => { abortCount += 1; reject(new DOMException('Aborted', 'AbortError')); });
+        });
+      }
+      if (url === '/api/tasks/12/outcome') return Promise.resolve(okJson({ id: 12, title: 'Next task', project: 'alpha', status: 'done', outcome: 'Fresh 12' }));
+      return Promise.resolve(okJson({ ok: true, prompts: [] }));
+    });
+
+    const direct1 = await fetchTaskOutcome(10);
+    expect('notModified' in direct1 && direct1.notModified).toBe(false);
+    const direct304 = await fetchTaskOutcome(10);
+    expect(direct304).toEqual({ notModified: true });
+    expect(reqs[1]?.inm).toBe('"etag-10"');
+
+    resetStateEtag();
+    reqs.length = 0;
+    const store = createHiveStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha' }, { slug: 'beta', name: 'Beta' }],
+      tasks: [
+        { id: 10, title: 'Cached task', project: 'alpha', status: 'done', updated: 3000 },
+        { id: 11, title: 'Slow task', project: 'alpha', status: 'done', updated: 2900 },
+        { id: 12, title: 'Next task', project: 'alpha', status: 'done', updated: 2800 },
+      ],
+      subagents: [], approvals: [],
+    });
+
+    store.openTask(10);
+    await vi.waitFor(() => { expect(store.getOutcome(10)?.outcome).toBe('Instant cached body'); });
+    expect(reqs.find((r) => r.url === '/api/tasks/10/outcome')?.inm).toBeNull();
+
+    // Re-opening task 10 renders cached outcome immediately (loading=false) and revalidates via If-None-Match -> 304
+    store.closeTaskDetail();
+    store.openTask(10);
+    expect(store.getOutcome(10)?.outcome).toBe('Instant cached body');
+    expect(store.isOutcomeLoading(10)).toBe(false);
+    await vi.waitFor(() => { expect(reqs.filter((r) => r.url === '/api/tasks/10/outcome')).toHaveLength(2); });
+    expect(reqs.filter((r) => r.url === '/api/tasks/10/outcome')[1]?.inm).toBe('"etag-10"');
+    expect(store.getOutcome(10)?.outcome).toBe('Instant cached body');
+
+    // Switching from slow task 11 to task 12 aborts task 11 immediately and clears loading[11]
+    store.openTask(11);
+    expect(store.isOutcomeLoading(11)).toBe(true);
+    store.openTask(12);
+    expect(abortCount).toBe(1);
+    expect(store.isOutcomeLoading(11)).toBe(false);
+    await vi.waitFor(() => { expect(store.getOutcome(12)?.outcome).toBe('Fresh 12'); });
+    resolveSlow(okJson({ id: 11, title: 'Late', outcome: 'Should be ignored' }));
+    await Promise.resolve();
+    expect(store.getOutcome(11)).toBeNull();
+  });
+
+  it('backs off timeline retries on failure for 12s during polling while allowing explicit navigation immediately', async () => {
+    vi.useFakeTimers();
+    try {
+      let tlCalls = 0, shouldFail = true;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.startsWith('/api/state')) return new Response(null, { status: 304 });
+        if (url.includes('/api/projects/alpha/timeline')) {
+          tlCalls += 1;
+          if (shouldFail) return okJson({ error: 'boom' }, 500);
+          return okJson({ prompts: [{ id: 'p1', at: 1000, text: 'Recovered', tasks: [] }] });
+        }
+        return okJson({ ok: true });
+      });
+      const store = createHiveStore(localStorage);
+      store.setStateForTest({ projects: [{ slug: 'alpha', name: 'Alpha' }], tasks: [], subagents: [], approvals: [] });
+      store.openProject('alpha', 'prompts');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(tlCalls).toBe(1);
+
+      // 4s and 8s poll ticks do NOT hammer failing timeline
+      await vi.advanceTimersByTimeAsync(4000);
+      await store.refreshState(false);
+      await vi.advanceTimersByTimeAsync(4000);
+      await store.refreshState(false);
+      expect(tlCalls).toBe(1);
+
+      // After 12s backoff window passes, poll retries automatically and clears backoff on success
+      shouldFail = false;
+      await vi.advanceTimersByTimeAsync(4500);
+      await store.refreshState(false);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(tlCalls).toBe(2);
+      expect(store.getTimeline('alpha')[0]?.text).toBe('Recovered');
+
+      // Explicit navigation still loads immediately even right after failure
+      shouldFail = true;
+      store.openProject('alpha', 'prompts');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(tlCalls).toBe(3);
+      await vi.advanceTimersByTimeAsync(1000);
+      store.openProject('alpha', 'prompts');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(tlCalls).toBe(4);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('lands on project view when switching projects or from Home (preserving tab) and pushes history on openSettings/route changes', () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => okJson({ ok: true, id: 1, title: 'Alpha Task', project: 'alpha', status: 'done', outcome: 'Done', prompts: [] }));
+    const pushSpy = vi.spyOn(window.history, 'pushState');
+    const store = createHiveStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha' }, { slug: 'beta', name: 'Beta' }],
+      tasks: [
+        { id: 1, title: 'Alpha Task', project: 'alpha', status: 'done', updated: 3000 },
+        { id: 2, title: 'Beta Task', project: 'beta', status: 'open', updated: 2000 },
+      ],
+      subagents: [], approvals: [],
+    });
+
+    store.openProject('alpha', 'done');
+    store.openTask(1);
+    expect(window.location.hash).toBe('#task=1');
+
+    // Switching to beta then clicking alpha again lands on alpha's Done tab (NOT trapped on old Task #1)
+    store.openProject('beta');
+    expect(store.projectSlug).toBe('beta');
+    expect(store.selectedTaskId).toBeNull();
+    store.openProject('alpha');
+    expect(store.projectSlug).toBe('alpha');
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBeNull();
+    expect(window.location.hash).toBe('#project=alpha');
+
+    // Going to Home then clicking alpha lands on alpha's Done tab (not trapped on Task #1)
+    store.openTask(1);
+    pushSpy.mockClear();
+    store.route = 'home';
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+    expect(window.location.hash).toBe('');
+    store.openProject('alpha');
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBeNull();
+
+    // openSettings pushes history entry so Back returns to #task=1, and clicking alpha from Settings still restores Task #1
+    store.openTask(1);
+    pushSpy.mockClear();
+    store.openSettings('general');
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+    expect(window.location.hash).toBe('');
+    store.openProject('alpha');
+    expect(store.projectTab).toBe('done');
+    expect(store.selectedTaskId).toBe(1);
+  });
+
+  it('allows opening Right Panel on standalone sessions and loading tasks without firing bogus /api/projects// requests', async () => {
+    const calls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input); calls.push(url);
+      return okJson({ ok: true, id: 700, title: 'Loading task', status: 'done', outcome: 'Done', prompts: [] });
+    });
+    expect(supportsRightSidebar('project', '')).toBe(true);
+    expect(supportsRightSidebar('home', '')).toBe(false);
+
+    const mockWin: BridgeHostWindow = { __hiveNativePlatform: 'web' };
+    const bridge = createHiveNativeBridge(mockWin);
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    store.setStateForTest({
+      projects: [{ slug: 'alpha', name: 'Alpha', path: '/tmp/alpha' }],
+      tasks: [{ id: 5818, agent_id: 77, session_title: 'Standalone chat', title: 'Chat item', status: 'done', updated: 5000 }],
+      subagents: [], approvals: [],
+    });
+    store.openSession('a:77');
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, nativeBridge: bridge, disablePolling: true } });
+    flushSync();
+
+    const toggle = host.querySelector<HTMLButtonElement>('[data-toggle-right-panel="1"]');
+    expect(toggle).not.toBeNull();
+    toggle!.click(); flushSync();
+    expect(host.querySelector('[data-right-panel]')).not.toBeNull();
+
+    // Launch Files & Terminal in standalone session -> zero bogus /api/projects// requests
+    host.querySelector<HTMLButtonElement>('[data-launcher-item="files"]')!.click(); flushSync();
+    expect(host.textContent).toContain('Assign a project folder to browse files.');
+    host.querySelector<HTMLButtonElement>('[data-rp-new-tab="1"]')!.click(); flushSync();
+    host.querySelector<HTMLButtonElement>('[data-launcher-item="terminal"]')!.click(); flushSync();
+    const form = host.querySelector<HTMLFormElement>('[data-rp-terminal="1"] form')!;
+    const inp = form.querySelector<HTMLInputElement>('input')!;
+    inp.value = 'ls'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    flushSync();
+    expect(host.textContent).toContain('Assign a project folder to run terminal commands.');
+    expect(calls.some((u) => u.includes('/api/projects//'))).toBe(false);
+
+    // Keyboard shortcut and nav:open toggleRightPanel both work on a loading task with empty projectSlug
+    mockWin.__hiveNativeEvent?.('nav:open', { route: 'toggleRightPanel' }); flushSync();
+    expect(host.querySelector('[data-right-panel]')).toBeNull();
+    store.openTask(700, { title: 'Loading task' }); flushSync();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '\\', code: 'Backslash', metaKey: true, bubbles: true, cancelable: true }));
+    flushSync();
+    expect(host.querySelector('[data-right-panel]')).not.toBeNull();
+    unmount(app);
+  });
+
+  it('guards all 4 {#each} lists against duplicate server keys without throwing each_key_duplicate', () => {
+    const h1 = document.createElement('div'); document.body.appendChild(h1);
+    const c1 = mount(Sidebar, {
+      target: h1,
+      props: {
+        route: 'home', projectSlug: '', projects: [{ slug: 'Alpha', name: 'Alpha 1' }, { slug: 'alpha', name: 'Alpha dup' }],
+        tasks: [], devMode: false, onhome: vi.fn(), onproject: vi.fn(), onaddons: vi.fn(), onsettings: vi.fn(),
+      },
+    });
+    flushSync();
+    expect(h1.querySelectorAll('[data-project-slug]')).toHaveLength(1);
+    unmount(c1);
+
+    const h2 = document.createElement('div'); document.body.appendChild(h2);
+    const c2 = mount(PromptTimeline, {
+      target: h2,
+      props: {
+        projectSlug: 'alpha', prompts: [{ id: 'p1', at: 1000, text: 'Hello', tasks: [{ id: 5, title: 'Dup A', status: 'done' }, { id: 5, title: 'Dup B', status: 'done' }] }],
+        tasks: [{ id: 5, title: 'Dup A', status: 'done' }], now: 2000, onopentask: vi.fn(), onopenfile: vi.fn(), oncontextmenu: vi.fn(),
+      },
+    });
+    flushSync();
+    expect(h2.querySelectorAll('[data-task-row="5"]')).toHaveLength(1);
+    unmount(c2);
+
+    const h3 = document.createElement('div'); document.body.appendChild(h3);
+    const c3 = mount(TaskDetailView, {
+      target: h3,
+      props: {
+        task: { id: 9, title: 'Controls test', status: 'done' },
+        outcome: { id: 9, title: 'Controls test', status: 'done', outcome: 'Ok', setting_controls: [{ key: 'theme', title: 'One', target_value: 'dark' }, { key: 'theme', title: 'Two', target_value: 'dark' }] },
+        devMode: false, now: 2000, onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    h3.querySelector<HTMLButtonElement>('[data-setting-controls-toggle="1"]')!.click(); flushSync();
+    expect(h3.querySelectorAll('[data-setting-control="theme"]')).toHaveLength(2);
+    unmount(c3);
+
+    const h4 = document.createElement('div'); document.body.appendChild(h4);
+    const c4 = mount(RightPanel, {
+      target: h4,
+      props: {
+        projectSlug: 'alpha',
+        panel: { open: true, tabs: [{ id: 'files-1', kind: 'files', title: 'Files' }], activeTabId: 'files-1', width: 420, fullscreen: false },
+        subagents: [], devMode: false,
+        initialFiles: [
+          { path: 'src/dup.ts', name: 'dup.ts', git_status: 'M', added: 1, removed: 0 },
+          { path: 'src/dup.ts', name: 'dup.ts', git_status: 'M', added: 2, removed: 0 },
+        ],
+        onnewtab: vi.fn(), onactivate: vi.fn(), onclose: vi.fn(), onresize: vi.fn(), onlaunch: vi.fn(), onopenfile: vi.fn(), onfocussubagent: vi.fn(), onquote: vi.fn(),
+      },
+    });
+    flushSync();
+    expect(h4.querySelectorAll('[data-rp-changed-files="1"] [data-file-entry="src/dup.ts"]')).toHaveLength(1);
+    unmount(c4);
   });
 });

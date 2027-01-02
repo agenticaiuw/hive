@@ -247,7 +247,7 @@
   {#if controls.length > 0}
     <section class="drawer" data-setting-controls="1">
       <button type="button" class="drawer-toggle" data-setting-controls-toggle="1" aria-expanded={showControls} onclick={() => { showControls = !showControls; }}><span>Quick Settings</span><span class="faint tabular">{controls.length}</span><ChevronIcon rotated={showControls} /></button>
-      {#if showControls}<div class="flat-list">{#each controls as c (`${c.key}:${c.target_value ?? ''}`)}<div class="flat-row" data-setting-control={c.key}><div class="td-ctrl"><span class="row-title">{c.title}</span>{#if c.detail || c.current_text}<span class="muted">{c.detail || c.current_text}</span>{/if}</div><button type="button" class={['btn', isCtrlOn(c) && 'accent-on']} data-apply-setting={c.key} onclick={() => void toggleControl(c)}>{isCtrlOn(c) ? 'Undo' : (c.button_label || 'Apply setting')}</button></div>{/each}</div>{/if}
+      {#if showControls}<div class="flat-list">{#each controls as c, ci (`${c.key}:${c.target_value ?? ''}:${ci}`)}<div class="flat-row" data-setting-control={c.key}><div class="td-ctrl"><span class="row-title">{c.title}</span>{#if c.detail || c.current_text}<span class="muted">{c.detail || c.current_text}</span>{/if}</div><button type="button" class={['btn', isCtrlOn(c) && 'accent-on']} data-apply-setting={c.key} onclick={() => void toggleControl(c)}>{isCtrlOn(c) ? 'Undo' : (c.button_label || 'Apply setting')}</button></div>{/each}</div>{/if}
     </section>
   {/if}
   {#if prereqs.length > 0}

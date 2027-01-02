@@ -73,16 +73,21 @@
         const sub = walk(c); if (!sub.cnt) continue; cnt += sub.cnt; chg += sub.chg;
         nodes.push({ id: `dir:${c.path.toLowerCase()}`, name: nm, folderPath: c.path, isFolder: true, fileCount: sub.cnt, changedCount: sub.chg, children: sub.nodes });
       }
+      const seenFiles = new Set<string>();
       for (const f of [...m.files].sort((a, b) => (a.name || a.path).localeCompare(b.name || b.path))) {
+        const fk = f.path.toLowerCase(); if (seenFiles.has(fk)) continue; seenFiles.add(fk);
         const c = hasGitChange(f) ? 1 : 0; cnt += 1; chg += c;
-        nodes.push({ id: `file:${f.path.toLowerCase()}`, name: f.name || f.path.split('/').pop() || f.path, folderPath: '', isFolder: false, file: f, fileCount: 1, changedCount: c, children: [] });
+        nodes.push({ id: `file:${fk}`, name: f.name || f.path.split('/').pop() || f.path, folderPath: '', isFolder: false, file: f, fileCount: 1, changedCount: c, children: [] });
       }
       return { nodes, cnt, chg };
     };
     return walk(root).nodes;
   }
   const filteredFiles = $derived.by(() => { const q = fileFilter.trim().toLowerCase(); return q ? files.filter((f) => f.path.toLowerCase().includes(q) || (f.name || '').toLowerCase().includes(q)) : files; });
-  const changedFileRows = $derived(filteredFiles.filter(hasGitChange).map((f) => ({ f, gb: gitBadgeForStatus(f.git_status) })));
+  const changedFileRows = $derived.by(() => {
+    const seen = new Set<string>();
+    return filteredFiles.filter((f) => { const k = f.path.toLowerCase(); return hasGitChange(f) && !seen.has(k) && Boolean(seen.add(k)); }).map((f) => ({ f, gb: gitBadgeForStatus(f.git_status) }));
+  });
   const treeNodes = $derived(buildTree(filteredFiles));
   const effExpanded = $derived(treeSlugInit === projectSlug ? expandedFolders : (treeNodes.length === 1 && treeNodes[0]?.isFolder ? [treeNodes[0].folderPath] : []));
   const treeRows = $derived.by<TreeRow[]>(() => {
@@ -126,7 +131,7 @@
   function toggleFolder(fp: string): void { const base = treeSlugInit === projectSlug ? expandedFolders : effExpanded; treeSlugInit = projectSlug; expandedFolders = base.includes(fp) ? base.filter((x) => x !== fp) : [...base, fp]; }
   function navigateBrowser(raw: string): void { const u = normUrl(raw); if (!u || !activeTab) return; browserDraft = u; browserCur = u; consoleErrors = []; navHist = [...navHist.slice(0, navIdx + 1), u]; navIdx = navHist.length - 1; onupdatebrowser?.(activeTab.id, { url: u, title: chipLabel(u) }); }
   function stepBrowser(delta: -1 | 1): void { const next = navIdx + delta; if (next < 0 || next >= navHist.length || !activeTab) return; navIdx = next; browserCur = navHist[next]!; browserDraft = browserCur; consoleErrors = []; onupdatebrowser?.(activeTab.id, { url: browserCur, title: chipLabel(browserCur) }); }
-  async function runCmd(): Promise<void> { const cmd = termCmd.trim(); if (!cmd) return; try { const r = await runProjectTerminal(projectSlug, cmd); termOut = `${termOut ? `${termOut}\n` : ''}$ ${cmd}\n${r.output ?? r.stdout ?? ''}${r.stderr ? `\n${r.stderr}` : ''}`; termCmd = ''; } catch (e) { termOut = `${termOut ? `${termOut}\n` : ''}${e instanceof Error ? e.message : 'Command failed.'}`; } }
+  async function runCmd(): Promise<void> { const cmd = termCmd.trim(); if (!cmd) return; if (!projectSlug) { termOut = 'Assign a project folder to run terminal commands.'; return; } try { const r = await runProjectTerminal(projectSlug, cmd); termOut = `${termOut ? `${termOut}\n` : ''}$ ${cmd}\n${r.output ?? r.stdout ?? ''}${r.stderr ? `\n${r.stderr}` : ''}`; termCmd = ''; } catch (e) { termOut = `${termOut ? `${termOut}\n` : ''}${e instanceof Error ? e.message : 'Command failed.'}`; } }
   function startResize(e: PointerEvent): void { const sx = e.clientX, sw = panel.width, mv = (ev: PointerEvent): void => onresize(sw + (sx - ev.clientX)), up = (): void => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); }; window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); }
   function handleWindowKey(e: KeyboardEvent): void {
     if (e.key === 'Escape' && isFullscreen) { e.preventDefault(); ontogglefullscreen?.(); return; }
@@ -193,7 +198,7 @@
           {#if changedFileRows.length > 0}
             <div class="rp-sec" data-rp-changed-files="1">
               <div class="rp-sec-hd"><span class="muted">Changed since last commit</span><span class="faint tabular">{changedFileRows.length}</span></div>
-              <div class="flat-list">{#each changedFileRows as c (c.f.path)}<button type="button" class="flat-row" data-file-entry={c.f.path} onclick={() => onopenfile({ path: c.f.path })}><span class="step-main"><FileTypeIcon path={c.f.path} /><code class="step-path">{c.f.path}</code></span><span class="row-end tabular">{#if c.f.added}<span class="diff-add">+{c.f.added}</span>{/if}{#if c.f.removed}<span class="diff-del">-{c.f.removed}</span>{/if}{#if c.gb}<span class="pill accent" data-git-badge={c.gb}>{c.gb}</span>{/if}</span></button>{/each}</div>
+              <div class="flat-list">{#each changedFileRows as c, ci (`${c.f.path}:${ci}`)}<button type="button" class="flat-row" data-file-entry={c.f.path} onclick={() => onopenfile({ path: c.f.path })}><span class="step-main"><FileTypeIcon path={c.f.path} /><code class="step-path">{c.f.path}</code></span><span class="row-end tabular">{#if c.f.added}<span class="diff-add">+{c.f.added}</span>{/if}{#if c.f.removed}<span class="diff-del">-{c.f.removed}</span>{/if}{#if c.gb}<span class="pill accent" data-git-badge={c.gb}>{c.gb}</span>{/if}</span></button>{/each}</div>
             </div>
           {/if}
           <div class="rp-sec" data-rp-file-tree="1">
@@ -202,7 +207,7 @@
               {#each treeRows as r (r.id)}
                 {#if r.node.isFolder}<button type="button" class="flat-row rp-tree-row" style={`padding-left:${4 + r.depth * 14}px`} data-tree-folder={r.node.folderPath} aria-expanded={r.expanded} onclick={() => toggleFolder(r.node.folderPath)}><span class="step-main"><ChevronIcon rotated={r.expanded} size={11} /><span class="row-title">{r.node.name}</span></span><span class="faint tabular">{r.node.changedCount > 0 ? `${r.node.changedCount} changed` : r.node.fileCount}</span></button>
                 {:else if r.node.file}<button type="button" class="flat-row rp-tree-row" style={`padding-left:${16 + r.depth * 14}px`} data-tree-file={r.node.file.path} data-file-entry={r.node.file.path} onclick={() => onopenfile({ path: r.node.file!.path })}><span class="step-main"><FileTypeIcon path={r.node.file.path} /><code class="step-path">{r.node.name}</code></span><span class="row-end tabular">{#if r.node.file.added}<span class="diff-add">+{r.node.file.added}</span>{/if}{#if r.node.file.removed}<span class="diff-del">-{r.node.file.removed}</span>{/if}{#if r.gb}<span class="pill accent" data-git-badge={r.gb}>{r.gb}</span>{/if}</span></button>{/if}
-              {:else}<div class="muted rp-pad">No project files found.</div>{/each}
+              {:else}<div class="muted rp-pad">{projectSlug ? 'No project files found.' : 'Assign a project folder to browse files.'}</div>{/each}
             </div>
           </div>
         </div>

@@ -20,14 +20,15 @@ export const LAUNCHER_ITEMS = [
   { kind: 'browser', label: 'Browser' },
 ] as const;
 
-const DEFAULT_W = 420, MIN_W = 320, MAX_W = 860, PFX = 'hive.rp.v2.';
+const DEFAULT_W = 420, MIN_W = 320, MAX_W = 860, PFX = 'hive.rp.v2.', STANDALONE_KEY = '__standalone__';
 const ALLOWED = new Set<string>(['empty', 'files', 'file', 'commit', 'terminal', 'browser', 'subagents', 'subagent', 'inspector']);
 let tabSeq = 0;
 const nextId = (k: string): string => `${k}-${++tabSeq}`;
 const norm = (s: string): string => String(s || '').trim().toLowerCase();
-const skey = (s: string): string => `${PFX}${norm(s).replace(/[^a-z0-9._:-]+/g, '_')}`;
+const panelKey = (s: string): string => norm(s) || STANDALONE_KEY;
+const skey = (s: string): string => `${PFX}${panelKey(s).replace(/[^a-z0-9._:-]+/g, '_')}`;
 const clampW = (w: number): number => Math.min(MAX_W, Math.max(MIN_W, Math.round(w || DEFAULT_W)));
-export const supportsRightSidebar = (route: MainRoute, projectSlug: string): boolean => route === 'project' && Boolean(norm(projectSlug));
+export const supportsRightSidebar = (route: MainRoute, _projectSlug?: string): boolean => route === 'project';
 const EMPTY_PANEL: ProjectRightPanelState = { open: false, tabs: [{ id: 'empty-0', kind: 'empty', title: 'New Tab' }], activeTabId: 'empty-0', width: DEFAULT_W, fullscreen: false };
 const makeInit = (): ProjectRightPanelState => {
   const t: ExtendedRightPanelTab = { id: nextId('empty'), kind: 'empty', title: 'New Tab' };
@@ -35,7 +36,7 @@ const makeInit = (): ProjectRightPanelState => {
 };
 
 function load(slug: string, storage: Storage | null): ProjectRightPanelState | null {
-  if (!storage || !norm(slug)) return null;
+  if (!storage) return null;
   try {
     const p = JSON.parse(storage.getItem(skey(slug)) ?? 'null') as Partial<ProjectRightPanelState> | null;
     if (!p || typeof p !== 'object') return null;
@@ -56,14 +57,14 @@ function load(slug: string, storage: Storage | null): ProjectRightPanelState | n
 export function createRightPanelStore(storage: Storage | null = typeof localStorage !== 'undefined' ? localStorage : null) {
   let byProject = $state<Record<string, ProjectRightPanelState>>({});
   const ensure = (slug: string): ProjectRightPanelState => {
-    const k = norm(slug); if (!k) return makeInit();
+    const k = panelKey(slug);
     if (byProject[k]) return byProject[k]!;
     const loaded = load(k, storage) ?? makeInit();
     byProject = { ...byProject, [k]: loaded };
     return loaded;
   };
   const commit = (slug: string, next: ProjectRightPanelState): void => {
-    const k = norm(slug); if (!k) return;
+    const k = panelKey(slug);
     byProject = { ...byProject, [k]: next };
     if (storage) {
       try {
@@ -86,8 +87,8 @@ export function createRightPanelStore(storage: Storage | null = typeof localStor
     return created;
   };
   const read = (slug: string): ProjectRightPanelState => {
-    const k = norm(slug);
-    return (k && (byProject[k] ?? load(k, storage))) || EMPTY_PANEL;
+    const k = panelKey(slug);
+    return byProject[k] ?? load(k, storage) ?? EMPTY_PANEL;
   };
   return {
     getState: read,

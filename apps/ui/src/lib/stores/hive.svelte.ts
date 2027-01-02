@@ -1,4 +1,4 @@
-import { archiveProject, assignFolder, checkAuthMe, createSession, endTask, fetchDashboardState, fetchDevMode, fetchOlderDone, fetchRuntimeCatalog, fetchTaskOutcome, fetchTimeline, HttpError, loginWithKey, markAllDoneRead, markTaskReviewed, parkTask, pinTask, resetStateEtag, resetTimelineEtags, respondApproval, resumeTask, retireSession, sendTaskMessage, setDevMode as apiSetDevMode, submitTaskClarify, transferSession, transferSessionRunner, updateTaskConfig, uploadAttachment } from '../api/client.js';
+import { archiveProject, assignFolder, checkAuthMe, createSession, endTask, fetchDashboardState, fetchDevMode, fetchOlderDone, fetchRuntimeCatalog, fetchTaskOutcome, fetchTimeline, HttpError, loginWithKey, markAllDoneRead, markTaskReviewed, parkTask, pinTask, resetDashboardEtag, resetStateEtag, resetTimelineEtags, respondApproval, resumeTask, retireSession, sendTaskMessage, setDevMode as apiSetDevMode, submitTaskClarify, transferSession, transferSessionRunner, updateTaskConfig, uploadAttachment } from '../api/client.js';
 import { hiveNative } from '../bridge.js';
 import type { ComposerRuntimeCatalog, ComposerRuntimeSelection, ComposerSubmitPayload, ComposerTarget, InlineQuotePayload } from '../types/composer.js';
 import type { AuthStatus, HiveApproval, HiveProject, HiveState, HiveSubagent, HiveTask, MainRoute, OutboxEntry, ProjectTab, SettingsTab, SidebarSessionSummary, TaskContextMenuState, TaskOutcome, TimelinePrompt } from '../types/hive.js';
@@ -6,7 +6,7 @@ import { EMPTY_RUNTIME_CATALOG, loadSavedRuntimeSelection, normalizeProviderId, 
 import { formatLocalPathRef } from '../utils/inline-quotes.js';
 import { readActiveDrafts, sameActiveDrafts, type ActiveDrafts } from '../utils/drafts.js';
 import { cleanLabel, isTaskDone, isTaskInProgress, isTaskNotStarted, isTaskUnread, projectLabel, taskDisplayTime } from '../utils/format.js';
-import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, normTxt, promptMatchesOptimistic, readOutbox, readPausedByProject, resolveProjectResumeTargets, sessionKeyOf, STANDALONE_SLUGS, writePausedProjectIds, type TaskStepperSnapshot } from './hive-helpers.js';
+import { buildProjectWaitingMap, buildStandaloneSessions, buildTaskStepper, canonicalProjectSlug, defaultSessionTab, findSubagentRecord, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, makeMsgId, promptMatchesOptimistic, readOutbox, readPausedByProject, resolveProjectResumeTargets, sessionKeyOf, STANDALONE_SLUGS, TIMELINE_RETRY_BACKOFF_MS, writePausedProjectIds, type TaskStepperSnapshot } from './hive-helpers.js';
 
 const OUTBOX_KEY = 'hive.outbox.v1';
 export { canonicalProjectSlug, hasOpenClarifyCard, isOwnerWaiting, isRowCloud, isTransientOutboxError, type TaskStepperSnapshot };
@@ -18,10 +18,12 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   let contextMenu = $state<TaskContextMenuState | null>(null), lightbox = $state<{ src: string; alt: string } | null>(null);
   let focusedSubagent = $state<{ id: string; name: string } | null>(null);
   let outcomeCache = $state<Record<number, TaskOutcome>>({}), outcomeLoading = $state<Record<number, boolean>>({});
+  let outcomeAbort: AbortController | null = null, outcomeAbortTid = 0;
+  const cancelOutcome = (): void => { if (outcomeAbort) { outcomeAbort.abort(); outcomeAbort = null; } if (outcomeAbortTid) { if (outcomeLoading[outcomeAbortTid]) outcomeLoading = { ...outcomeLoading, [outcomeAbortTid]: false }; outcomeAbortTid = 0; } };
   const initialOutbox = readOutbox(storage), initialOpt: Record<string, TimelinePrompt[]> = {};
   for (const e of initialOutbox) { if (!e.scopeKey) continue; const cur = initialOpt[e.scopeKey] ?? []; if (!cur.some((p) => p.client_msg_id === e.client_msg_id)) initialOpt[e.scopeKey] = [...cur, { id: `opt:${e.client_msg_id}`, client_msg_id: e.client_msg_id, at: e.at, text: e.text, who: 'owner', tasks: [], _optimistic: true, _offlineQueued: true, _outboxId: e.id, _outboxError: e.lastError }]; }
   let timelineCache = $state<Record<string, TimelinePrompt[]>>({}), optimisticByScope = $state<Record<string, TimelinePrompt[]>>(initialOpt);
-  let timelineRefreshedAt: Record<string, number> = {};
+  let timelineRefreshedAt: Record<string, number> = {}, lastTimelineAttemptAt: Record<string, number> = {};
   const timelineInFlight = new Map<string, Promise<void>>(), timelinePending = new Map<string, { force: boolean; promise: Promise<void> }>();
   let stateMutationEpoch = 0; const pendingArchivedSlugs = new Set<string>();
   let outboxEntries = $state<OutboxEntry[]>(initialOutbox), qSeq = 0, pendingQuote = $state<{ seq: number; quote: InlineQuotePayload } | null>(null), flushingOutbox: Promise<number> | null = null;
@@ -143,8 +145,8 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
         if (route === 'project' && selectedTaskId && !projectSlug) { const cur = state.tasks.find((x) => x.id === selectedTaskId); const cp = canonicalProjectSlug(cur?.project, state.projects); if (cp) projectSlug = cp; }
       }
       if (route === 'project' && projectSlug && !selectedTaskId && projectTab === 'prompts') {
-        const low = projectSlug.toLowerCase();
-        if (res.changed || (optimisticByScope[low]?.length ?? 0) > 0 || !timelineCache[low]) void loadTimeline(projectSlug, undefined, { dedupe: true });
+        const low = projectSlug.toLowerCase(), inBackoff = Date.now() - (lastTimelineAttemptAt[low] ?? 0) < TIMELINE_RETRY_BACKOFF_MS;
+        if ((optimisticByScope[low]?.length ?? 0) > 0 || (!inBackoff && (res.changed || !timelineCache[low]))) void loadTimeline(projectSlug, undefined, { dedupe: true });
       }
       error = ''; if (outboxEntries.length > 0) void flushOutbox();
     } catch (e) { if (e instanceof HttpError && (e.status === 401 || e.status === 403) && hiveNative.platform === 'web') { authStatus = 'unauthenticated'; authError = e.message; } else error = e instanceof Error ? e.message : 'Unable to reach Hive server.'; } finally { loading = false; }
@@ -181,21 +183,31 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   async function syncDevMode(): Promise<void> { try { devMode = Boolean((await fetchDevMode()).developer_mode); if (devMode) void refreshProviders(); } catch {} }
   async function toggleDevMode(next: boolean): Promise<void> { devMode = next; try { devMode = Boolean((await apiSetDevMode(next)).developer_mode); if (devMode) void refreshProviders(); } catch { devMode = !next; } }
   async function loadOutcome(tid: number, force = false): Promise<TaskOutcome | null> {
-    if (!force && outcomeCache[tid]) return outcomeCache[tid] ?? null;
-    outcomeLoading = { ...outcomeLoading, [tid]: true };
-    try { const d = await fetchTaskOutcome(tid); outcomeCache = { ...outcomeCache, [tid]: d }; if (route === 'project' && selectedTaskId === tid && !projectSlug && d.project) { const cp = canonicalProjectSlug(d.project, state.projects); if (cp) projectSlug = cp; } return d; } catch { return null; } finally { outcomeLoading = { ...outcomeLoading, [tid]: false }; }
+    cancelOutcome();
+    const cached = outcomeCache[tid], ctrl = new AbortController();
+    outcomeAbort = ctrl; outcomeAbortTid = tid;
+    if (!cached) outcomeLoading = { ...outcomeLoading, [tid]: true };
+    try {
+      const d = await fetchTaskOutcome(tid, { force: force || !cached, signal: ctrl.signal });
+      if (ctrl.signal.aborted) return null;
+      if ('notModified' in d && d.notModified) return cached ?? null;
+      outcomeCache = { ...outcomeCache, [tid]: d };
+      if (route === 'project' && selectedTaskId === tid && !projectSlug && d.project) { const cp = canonicalProjectSlug(d.project, state.projects); if (cp) projectSlug = cp; }
+      return d;
+    } catch { return null; } finally { if (outcomeAbort === ctrl) { outcomeAbort = null; outcomeAbortTid = 0; if (outcomeLoading[tid]) outcomeLoading = { ...outcomeLoading, [tid]: false }; } }
   }
   async function runLatestTimelineFetch(slug: string, force: boolean): Promise<void> {
     const low = slug.toLowerCase(), startedAt = Date.now();
     if (force) resetTimelineEtags(slug);
     try {
       const r = await fetchTimeline(slug, undefined, 40, force);
+      delete lastTimelineAttemptAt[low];
       timelineRefreshedAt[low] = Math.max(timelineRefreshedAt[low] ?? 0, startedAt);
       if (r.changed === false) { reconcileScope(low, timelineCache[low] ?? []); return; }
       const inc = Array.isArray(r.prompts) ? r.prompts : [];
       timelineCache = { ...timelineCache, [low]: inc };
       reconcileScope(low, inc);
-    } catch {}
+    } catch { lastTimelineAttemptAt[low] = Date.now(); }
   }
   async function loadTimeline(slug: string, beforeAt?: number, opts?: { force?: boolean; dedupe?: boolean }): Promise<void> {
     if (!slug) return;
@@ -231,7 +243,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
     state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, reviewed_at: reviewed ? Math.max(ts, taskDisplayTime(t) + 1, Number(t.updated ?? 0) + 1) : 0 } : t)) };
     try {
       const res = await markTaskReviewed(tid, reviewed);
-      resetStateEtag();
+      resetDashboardEtag();
       if (reviewed && typeof res?.reviewed_at === 'number' && res.reviewed_at > 0) {
         state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, reviewed_at: Math.max(res.reviewed_at!, taskDisplayTime(t)) } : t)) };
       }
@@ -313,49 +325,38 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   }
   async function retireSessionAction(tid: number): Promise<void> { stateMutationEpoch += 1; const prev = state.tasks; for (const k of Object.keys(lastViewByProject)) { if (lastViewByProject[k]?.taskId === tid) lastViewByProject[k] = { tab: lastViewByProject[k]!.tab, taskId: null }; } state = { ...state, tasks: state.tasks.map((t) => (t.id === tid ? { ...t, status: 'dropped' } : t)) }; if (selectedTaskId === tid) { selectedTaskId = null; fallbackTask = null; focusedSubagent = null; route = 'home'; syncBrowserHash(); } try { await retireSession(tid); resetStateEtag(); void refreshState(true); } catch { state = { ...state, tasks: prev }; } }
   async function respondApprovalAction(id: string, decision: 'approve' | 'comment' | 'ignore', comment = ''): Promise<void> { stateMutationEpoch += 1; const prevAps = state.approvals, prevTasks = state.tasks, ap = prevAps.find((a) => a.id === id); state = { ...state, approvals: prevAps.filter((a) => a.id !== id), tasks: ap?.task_id ? prevTasks.map((t) => (t.id === ap.task_id ? { ...t, has_pending_approval: false, status: t.status === 'needs' ? 'working' : t.status } : t)) : prevTasks }; try { await respondApproval(id, decision, comment); resetStateEtag(); void refreshState(true); } catch (e) { state = { ...state, approvals: prevAps, tasks: prevTasks }; throw e; } }
-  function openProject(slug: string, tab?: ProjectTab, syncUrl = true): void {
+  function openProject(slug: string, tab?: ProjectTab, syncUrl = true, restoreTask = route === 'settings'): void {
     const k = viewKey(slug);
     if (route === 'project' && projectSlug && viewKey(projectSlug) !== k) rememberProjectView(projectSlug, projectTab, selectedTaskId);
-    const saved = k ? lastViewByProject[k] : undefined;
-    let nextTab: ProjectTab = tab ?? saved?.tab ?? 'prompts';
-    let nextTaskId: number | null = null;
-    if (tab === undefined) {
-      const clickingActiveTaskProject = route === 'project' && viewKey(projectSlug) === k && selectedTaskId !== null;
-      if (clickingActiveTaskProject) {
-        nextTab = saved?.tab ?? projectTab;
-        nextTaskId = null;
-      } else if (saved?.taskId != null) {
-        const valid = state.tasks.find((x) => x.id === saved.taskId && x.status !== 'dropped' && canonicalProjectSlug(x.project, state.projects).toLowerCase() === k);
-        if (valid) nextTaskId = valid.id;
-      }
-    }
+    const saved = k ? lastViewByProject[k] : undefined, nextTab: ProjectTab = tab ?? saved?.tab ?? 'prompts';
+    const valid = tab === undefined && restoreTask && saved?.taskId != null ? state.tasks.find((x) => x.id === saved.taskId && x.status !== 'dropped' && canonicalProjectSlug(x.project, state.projects).toLowerCase() === k) : undefined;
+    const nextTaskId = valid ? valid.id : null;
     route = 'project'; projectSlug = slug; selectedSessionKey = ''; projectTab = nextTab; selectedTaskId = nextTaskId; fallbackTask = null; focusedSubagent = null; settingsFocus = '';
     rememberProjectView(slug, nextTab, nextTaskId);
     if (syncUrl) syncBrowserHash('push');
     refreshDrafts();
-    if (nextTaskId != null) void loadOutcome(nextTaskId);
-    else if (nextTab === 'prompts') void loadTimeline(slug);
+    if (nextTaskId != null) void loadOutcome(nextTaskId, false);
+    else { cancelOutcome(); if (nextTab === 'prompts') void loadTimeline(slug); }
   }
   function openSession(key: string, tab?: ProjectTab, syncUrl = true): void {
     if (route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId);
+    cancelOutcome();
     const sess = standaloneSessions.find((s) => s.key === key);
     if (!sess) { selectedSessionKey = key; route = 'project'; projectSlug = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; settingsFocus = ''; projectTab = tab && tab !== 'prompts' ? tab : 'done'; if (syncUrl) syncBrowserHash('push'); return; }
     const defTab = defaultSessionTab(sess), saved = lastViewBySession[key];
-    const picked: ProjectTab = tab ?? saved?.tab ?? defTab;
-    const nextTab: ProjectTab = picked === 'prompts' ? defTab : picked;
+    const picked: ProjectTab = tab ?? saved?.tab ?? defTab, nextTab: ProjectTab = picked === 'prompts' ? defTab : picked;
     route = 'project'; projectSlug = ''; selectedSessionKey = key; projectTab = nextTab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; settingsFocus = '';
     lastViewBySession[key] = { tab: nextTab, taskId: null };
-    if (syncUrl) syncBrowserHash('push');
-    refreshDrafts();
+    if (syncUrl) syncBrowserHash('push'); refreshDrafts();
   }
   function closeTaskDetail(): void {
+    cancelOutcome();
     const curTask = selectedTask ?? (selectedTaskId ? (state.tasks.find((t) => t.id === selectedTaskId) ?? outcomeCache[selectedTaskId] ?? fallbackTask) : null);
     const resolved = canonicalProjectSlug(projectSlug || curTask?.project, state.projects);
     if (resolved) {
       const k = viewKey(resolved), savedTab = lastViewByProject[k]?.tab ?? projectTab ?? 'prompts';
       route = 'project'; projectSlug = resolved; selectedSessionKey = ''; projectTab = savedTab; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
-      rememberProjectView(resolved, savedTab, null);
-      syncBrowserHash('replace'); refreshDrafts();
+      rememberProjectView(resolved, savedTab, null); syncBrowserHash('replace'); refreshDrafts();
       if (savedTab === 'prompts') void loadTimeline(resolved, undefined, { dedupe: true });
       return;
     }
@@ -370,26 +371,25 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   function openTask(tid: number, hint?: Partial<HiveTask>, syncUrl = true): void {
     const t = state.tasks.find((x) => x.id === tid), cached = outcomeCache[tid], rawProj = t?.project ?? cached?.project ?? hint?.project ?? '', proj = canonicalProjectSlug(rawProj, state.projects);
     const prevKey = viewKey(projectSlug), nextKey = viewKey(proj), sameProj = Boolean(prevKey && nextKey && prevKey === nextKey);
-    const nextSess = !proj && t ? sessionKeyOf(t) : (!proj ? selectedSessionKey : '');
-    const sameSess = Boolean(!proj && nextSess && selectedSessionKey === nextSess);
+    const nextSess = !proj && t ? sessionKeyOf(t) : (!proj ? selectedSessionKey : ''), sameSess = Boolean(!proj && nextSess && selectedSessionKey === nextSess);
     if (route === 'project' && projectSlug && !sameProj) rememberProjectView(projectSlug, projectTab, selectedTaskId);
     const taskFallbackTab: ProjectTab = t ? (isTaskDone(t) ? 'done' : (isTaskNotStarted(t) || t.status === 'needs') ? 'not_started' : 'in_progress') : 'done';
     const nextTab: ProjectTab = proj ? (sameProj ? projectTab : (nextKey ? (lastViewByProject[nextKey]?.tab ?? 'prompts') : 'prompts')) : (sameSess && projectTab !== 'prompts' ? projectTab : (nextSess && lastViewBySession[nextSess]?.tab && lastViewBySession[nextSess]!.tab !== 'prompts' ? lastViewBySession[nextSess]!.tab : taskFallbackTab));
     route = 'project'; projectSlug = proj; selectedSessionKey = proj ? '' : nextSess; projectTab = nextTab;
     fallbackTask = t ? null : { id: tid, title: hint?.title ?? `Task #${tid}`, project: proj, status: hint?.status ?? 'done', updated: hint?.updated ?? hint?.at };
     selectedTaskId = tid; focusedSubagent = null; settingsFocus = '';
-    if (proj) rememberProjectView(proj, nextTab, tid);
-    else if (nextSess) lastViewBySession[nextSess] = { tab: nextTab, taskId: tid };
-    if (syncUrl) syncBrowserHash('push'); refreshDrafts(); void loadOutcome(tid, true);
+    if (proj) rememberProjectView(proj, nextTab, tid); else if (nextSess) lastViewBySession[nextSess] = { tab: nextTab, taskId: tid };
+    if (syncUrl) syncBrowserHash('push'); refreshDrafts(); void loadOutcome(tid, false);
     if (t && isTaskDone(t) && isTaskUnread(t)) void toggleTaskRead(tid, true);
   }
   function openSettings(tab: SettingsTab | 'design' = 'general', focus = ''): void {
     if (route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId);
+    cancelOutcome();
     route = 'settings'; selectedSessionKey = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null;
     const norm = String(tab || 'general').trim().toLowerCase();
     if (norm === 'design') { settingsTab = 'rules'; settingsFocus = focus || 'design'; settingsFocusSeq += 1; }
     else { settingsTab = norm as SettingsTab; settingsFocus = focus; if (focus) settingsFocusSeq += 1; }
-    syncBrowserHash(); refreshDrafts();
+    syncBrowserHash('push'); refreshDrafts();
   }
   const findSubagentById = (subId: string) => findSubagentRecord(subId, state.subagents, state.tasks, state.projects);
   function queueQuote(quote: InlineQuotePayload): void { pendingQuote = { seq: ++qSeq, quote }; }
@@ -457,7 +457,7 @@ export function createHiveStore(storage: Storage | null = typeof localStorage !=
   return {
     get state() { return state; }, setStateForTest(next: HiveState) { state = next; loading = false; authStatus = 'authenticated'; const d = next.developer_mode ?? next.dev_mode; if (typeof d === 'boolean') devMode = d; refreshDrafts(); },
     get authStatus() { return authStatus; }, set authStatus(v: AuthStatus) { authStatus = v; }, get authError() { return authError; },
-    get route() { return route; }, set route(v: MainRoute) { if (v !== 'project' && route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId); route = v; if (v !== 'project') { selectedSessionKey = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; } if (v !== 'settings') settingsFocus = ''; syncBrowserHash(); refreshDrafts(); },
+    get route() { return route; }, set route(v: MainRoute) { if (v !== 'project' && route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, selectedTaskId); route = v; if (v !== 'project') { cancelOutcome(); selectedSessionKey = ''; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; } if (v !== 'settings') settingsFocus = ''; syncBrowserHash('push'); refreshDrafts(); },
     get projectSlug() { return projectSlug; }, get selectedSessionKey() { return selectedSessionKey; }, get activeSession() { return activeSession; }, get projectTab() { return projectTab; }, set projectTab(v: ProjectTab) { projectTab = v; selectedTaskId = null; fallbackTask = null; focusedSubagent = null; if (projectSlug) rememberProjectView(projectSlug, v, null); else if (selectedSessionKey) lastViewBySession[selectedSessionKey] = { tab: v, taskId: null }; syncBrowserHash(); if (v === 'prompts' && route === 'project' && projectSlug) void loadTimeline(projectSlug, undefined, { dedupe: true }); },
     get selectedTaskId() { return selectedTaskId; }, set selectedTaskId(v: number | null) { selectedTaskId = v; if (v == null) { fallbackTask = null; focusedSubagent = null; } if (route === 'project' && projectSlug) rememberProjectView(projectSlug, projectTab, v); syncBrowserHash(); if (v == null && route === 'project' && projectSlug && projectTab === 'prompts') void loadTimeline(projectSlug, undefined, { dedupe: true }); },
     get settingsTab() { return settingsTab; }, set settingsTab(v: SettingsTab) { settingsTab = v; }, get settingsFocus() { return settingsFocus; }, get settingsFocusSeq() { return settingsFocusSeq; },
