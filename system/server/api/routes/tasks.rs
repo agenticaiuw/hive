@@ -185,6 +185,7 @@ pub(super) fn handle(hive: &Arc<Hive>, req: &Req, m: &str, parts: &[&str], b: &V
             }), 400)
         }
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
+        ("POST", ["api", "tasks", _, "archive"]) => ok_or(hive.archive_task(id(2)).map(|()| json!({"ok":true,"archived":true,"task_id":id(2)})), 404),
         ("POST", ["api", "tasks", _, "park"]) => ok_or(hive.park_task(id(2)), 409),
         ("POST", ["api", "tasks", _, "pause"]) => ok_or(hive.pause_task(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task_with_retry(id(2), b["retry"] == true), 409),

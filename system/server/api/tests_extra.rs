@@ -1154,3 +1154,31 @@ fn retired_immune_endpoints_return_200_tombstones() {
     assert_eq!((r_post.status, v_post["ok"].as_bool(), v_post["retired"].as_bool()), (200, Some(true), Some(true)));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn archive_task_only_drops_target_and_preserves_siblings() {
+    let (hive, state) = test_hive("archive-single-task", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Lead','working',?,?)", args!(ts, ts));
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','Lead','Multi task','{}','planned')", args!(ts));
+    let t_keep = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','Keep sibling','q','done',?,'checklist',?,?)", args!(rid, aid, ts, ts));
+    let t_arch = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','Archive me','q','working',?,'checklist',?,?)", args!(rid, aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_arch, aid));
+    hive.db.run("insert into approvals(id,task_id,agent_id,tool,action,summary,payload_hash,status,at) values('ap-arch',?,?,'mac','act','s','h1','pending',?),('ap-keep',?,?,'mac','act','s','h2','pending',?)", args!(t_arch, aid, ts, t_keep, aid, ts));
+
+    let r_miss = handle(&hive, req("POST", "/api/tasks/999999/archive", &[], &[("authorization", &auth)], b"{}", "127.0.0.1"));
+    assert_eq!(r_miss.status, 404);
+
+    let r_ok = handle(&hive, req("POST", &format!("/api/tasks/{t_arch}/archive"), &[], &[("authorization", &auth)], b"{}", "127.0.0.1"));
+    assert_eq!(r_ok.status, 200);
+    let v_ok: Value = serde_json::from_slice(&r_ok.body).unwrap();
+    assert_eq!((v_ok["ok"].as_bool(), v_ok["archived"].as_bool()), (Some(true), Some(true)));
+
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_arch)).unwrap()["status"]), "dropped");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_keep)).unwrap()["status"]), "done");
+    assert_eq!(s(&hive.db.get("select status from approvals where id='ap-arch'", &[]).unwrap()["status"]), "expired");
+    assert_eq!(s(&hive.db.get("select status from approvals where id='ap-keep'", &[]).unwrap()["status"]), "pending");
+    assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]), "idle");
+    std::fs::remove_dir_all(state).ok();
+}

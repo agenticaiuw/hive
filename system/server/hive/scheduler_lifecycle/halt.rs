@@ -99,6 +99,41 @@ impl Hive {
         if pid > 0 && pid != task_id { self.drain_ready_subagent_slots(pid); }
     }
 
+    /// Archive a single task without dropping sibling tasks that share the same agent session or request.
+    pub fn archive_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
+        let pid = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id)).and_then(|r| r["pid"].as_i64()).unwrap_or(0);
+        let (aid_row, should_reconcile) = {
+            let _lock = self.assignments.lock().unwrap();
+            let Some(task) = self.db.get("select status, coalesce(agent_id,0) as agent_id from tasks where id=?", args!(task_id)) else {
+                return Err("there's no such task".into());
+            };
+            let prev_st = s(&task["status"]);
+            let aid_row = task["agent_id"].as_i64().unwrap_or(0);
+            let ts = now();
+            self.db.run(
+                "update tasks set status='dropped', needs_kind='', needs_is_error=0, resume_at=0, reviewed_at=case when coalesce(reviewed_at,0)<?1 then ?1 else reviewed_at end, updated=?1 where id=?2",
+                args!(ts, task_id),
+            );
+            self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task_id));
+            self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{task_id}")));
+            ops::resolve_open_clarifications(self, task_id, aid_row, "task_archived");
+            self.close_agent_tabs(task_id, "archive_task");
+            if aid_row > 0 && self.db.get("select 1 from agents where id=? and task_id=?", args!(aid_row, task_id)).is_some() {
+                self.kill_running(aid_row);
+                self.bump_runner_epoch(aid_row);
+                self.release_all(aid_row);
+                self.advance_or_set_agent_status(aid_row, "idle");
+            }
+            self.log(aid_row, task_id, 0, "hive", "Archived by owner.");
+            self.bump();
+            (aid_row, prev_st != "dropped")
+        };
+        let _ = aid_row;
+        if should_reconcile { self.reconcile_dependents_of_dropped(&[task_id]); }
+        if pid > 0 && pid != task_id { self.drain_ready_subagent_slots(pid); }
+        Ok(())
+    }
+
     pub fn unblock_dependents(self: &Arc<Self>, completed_tid: i64) -> Vec<i64> {
         crate::hive::catchup_view::unblock_dependents(self, completed_tid)
     }
