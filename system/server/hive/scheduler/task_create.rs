@@ -65,9 +65,7 @@ impl Hive {
         ops::touch_project(self, &proj, &nodes);
         let (assignee, raw_est, ts) = (Self::normalize_assignee(&t["assignee"]), t["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080), now());
         let est_mins = if raw_est > 0 { crate::hive::timing_analytics::calibrate_estimate_mins(self, &proj, raw_est) } else if s(&t["quote"]) != "Imported session" { crate::hive::timing_analytics::default_estimate_mins(self, &proj) } else { 0 };
-        let (folder_norm, mut writes, reads) = (crate::db::canonical_folder(&s(&req_ctx["folder"])), Self::parse_footprints(&t["writes"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))), Self::parse_footprints(&t["reads"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))));
-        let is_ro_sub = s(&t["subagent_mode"]).trim().eq_ignore_ascii_case("readonly") || Self::is_readonly_subagent_ctx(&req_ctx, writes.is_empty());
-        if assignee != "owner" && s(&t["quote"]) != "Imported session" { Self::merge_inferred_shared_compute_writes(&mut writes, &reads, &s(&t["title"]), &s(&t["quote"]), is_ro_sub); }
+        let (folder_norm, writes, reads) = (crate::db::canonical_folder(&s(&req_ctx["folder"])), Self::parse_footprints(&t["writes"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))), Self::parse_footprints(&t["reads"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))));
         let parent_tid_ctx = req_ctx["parent_task_id"].as_i64().unwrap_or(0).max(req_ctx["monitor_task"].as_i64().unwrap_or(0));
         let mut exclude_fp = Self::parse_depends_on(&req_ctx["target_tasks"]);
         if let Some(bt) = req_ctx["backing_task_id"].as_i64().filter(|&n| n > 0 && !exclude_fp.contains(&n)) { exclude_fp.push(bt); }

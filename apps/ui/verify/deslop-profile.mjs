@@ -20,7 +20,7 @@ export const DEFAULT_PROFILE = Object.freeze({
   max_decision_option_words: null, max_card_words: null, max_static_card_words: null,
   max_section_words: null, max_card_elements: null, max_card_pills: null,
   max_viewport_controls: null, max_card_bordered_boxes: null, max_row_lines: null,
-  routine_badge_ratio_threshold: null, row_selectors: [], list_selectors: [], modal_selectors: [],
+  routine_badge_ratio_threshold: null,
 });
 export const STYLE_PACKS = Object.freeze({
   none: Object.freeze({ ...DEFAULT_PROFILE }),
@@ -50,29 +50,13 @@ export function isAntiSlopDisabled(opts = {}, env = process.env) {
   if (opts.disableAntiSlop === true || opts.profile?.anti_slop === false) return true;
   return /^(?:0|false|off|no)$/i.test(String(env?.HIVE_ANTI_SLOP ?? '').trim());
 }
-function flattenDesignPack(raw) {
-  if (!raw || typeof raw !== 'object') return {};
-  const b = raw.borders_and_layout || {}, c = raw.controls_and_interaction || {}, t = raw.typography || {}, o = raw.ornamentation_and_copy || {}, d = raw.density || {};
-  const mapped = {
-    ban_left_accent_bars: b.ban_left_accent_bars, max_card_bordered_boxes: b.max_card_bordered_boxes,
-    ban_native_select: c.ban_native_select, max_primary_buttons: c.max_primary_buttons_per_view, ban_row_inline_delete_x: c.ban_row_inline_delete_x,
-    max_font_sizes: t.max_font_sizes, ban_uppercase_eyebrows: t.ban_uppercase_eyebrows, ban_mono_nav: t.ban_mono_nav_controls,
-    ban_middle_dot: o.ban_middle_dot_separators, ban_button_arrows: o.ban_button_arrows, ban_zero_padded_markers: o.ban_decorative_step_numbers,
-    ban_bare_confirm_buttons: o.ban_bare_confirm_buttons, ban_redundant_filler_subtitles: o.ban_redundant_filler_subtitles, ban_ai_buzzwords: o.ban_ai_buzzwords,
-    max_card_words: d.max_card_words, max_static_card_words: d.max_static_card_words, max_section_words: d.max_section_words,
-    max_card_elements: d.max_card_elements, max_card_pills: d.max_card_pills, max_viewport_controls: d.max_viewport_controls,
-    max_row_lines: d.max_row_lines, routine_badge_ratio_threshold: d.routine_badge_ratio_threshold, max_decision_option_words: d.max_decision_option_words,
-  };
-  return Object.fromEntries(Object.entries(mapped).filter(([, v]) => v !== undefined));
-}
 export function resolveProfile(opts = {}, env = process.env) {
   let raw = opts.profile;
   if (typeof raw === 'string' && raw.trim()) raw = raw.trim().startsWith('{') ? JSON.parse(raw) : JSON.parse(fs.readFileSync(path.resolve(raw), 'utf8'));
   const pack = opts.stylePack || raw?.style_pack || raw?.base || 'none';
   if (!STYLE_PACKS[pack]) throw new Error(`Unknown style pack "${pack}". Expected: ${Object.keys(STYLE_PACKS).join(', ')}`);
-  const merged = { ...STYLE_PACKS[pack], ...flattenDesignPack(raw), ...(raw && typeof raw === 'object' ? raw : {}), ...(opts.profileOverrides || {}) };
+  const merged = { ...STYLE_PACKS[pack], ...(raw && typeof raw === 'object' ? raw : {}), ...(opts.profileOverrides || {}) };
   merged.banned_hue_bands = Array.isArray(merged.banned_hue_bands) ? [...merged.banned_hue_bands] : [];
-  for (const k of ['row_selectors', 'list_selectors', 'modal_selectors']) merged[k] = Array.isArray(merged[k]) ? merged[k].filter(s => typeof s === 'string' && s.trim()).map(s => s.trim()) : [];
   merged.anti_slop = !isAntiSlopDisabled({ disableAntiSlop: opts.disableAntiSlop, profile: merged }, env);
   return merged;
 }

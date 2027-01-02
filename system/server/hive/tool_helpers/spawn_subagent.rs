@@ -27,7 +27,7 @@ impl Hive {
         }
         let folder_norm = crate::db::canonical_folder(&self.task_folder(task));
         let parent_proj = self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(task)).map(|r| s(&r["p"])).unwrap_or_default();
-        let (mut writes, reads) = (Self::parse_footprints(&a["writes"], &folder_norm), Self::parse_footprints(&a["reads"], &folder_norm));
+        let (writes, reads) = (Self::parse_footprints(&a["writes"], &folder_norm), Self::parse_footprints(&a["reads"], &folder_norm));
         let raw_mode = s(&a["mode"]).trim().to_ascii_lowercase();
         let sub_mode = match raw_mode.as_str() {
             "" => if writes.is_empty() && (a["readonly"] == true || a["read_only"] == true || super::super::model_routing::classify_routing_tier(a, true) == super::super::model_routing::RoutingTier::FastReadOnlyScan) { "readonly" } else { "write" },
@@ -38,7 +38,6 @@ impl Hive {
             }
             other => return Err(format!("Invalid spawn_subagent `mode` ({other}): expected 'write' or 'readonly'.")),
         };
-        Self::merge_inferred_shared_compute_writes(&mut writes, &reads, &title, &prompt, sub_mode == "readonly");
         let mut dep_ids = Self::parse_depends_on(&a["depends_on"]);
         let mut exclude_fp = vec![task];
         exclude_fp.extend_from_slice(target_tasks);

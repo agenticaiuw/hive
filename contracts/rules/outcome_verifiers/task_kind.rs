@@ -164,12 +164,6 @@ fn has_any(hay: &str, needles: &[&str]) -> bool { needles.iter().any(|n| hay.con
 /// interactive multi-choice/input `fields`) that park work, wait on shared compute/another project/time window,
 /// or tell the owner to "click when ready" instead of asking for an active owner decision right now.
 pub fn check_passive_waiting_placeholder(why: &str, need: &str, options: &[serde_json::Value], fields: &[serde_json::Value]) -> Option<String> {
-    let personal = std::env::var("HIVE_PERSONAL_GATES").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let extra_kws = std::env::var("HIVE_EXTRA_COMPUTE_KEYWORDS").unwrap_or_default();
-    check_passive_waiting_placeholder_with_config(why, need, options, fields, personal, &extra_kws)
-}
-
-pub(super) fn check_passive_waiting_placeholder_with_config(why: &str, need: &str, options: &[serde_json::Value], fields: &[serde_json::Value], personal: bool, extra_compute_keywords: &str) -> Option<String> {
     if options.len() >= 2
         || fields.len() >= 2
         || fields.iter().any(|f| {
@@ -188,17 +182,10 @@ pub(super) fn check_passive_waiting_placeholder_with_config(why: &str, need: &st
         || has_any(&all_l, &["parking lot", "park this", "park for later", "on hold", "hold until", "holding until", "holding this", "defer until", "deferred until", "deferred for later", "saved for later", "paused for later", "no action needed", "nothing needed right now", "no action required right now", "just a reminder", "reminder card"]);
     let passive_wait = has_any(&all_l, &["waiting for", "waiting on", "wait for", "wait until", "pending completion", "whenever "])
         || (has_any(&all_l, &["when ", "once ", "until ", "after "]) && has_any(&all_l, &["finish", "complete", "free", "ready", "availab", "clear", "reset", "replenish", "collected", "done"]));
-    let extra_kw_hit = extra_compute_keywords.split(',').map(str::trim).filter(|k| !k.is_empty()).any(|k| {
-        let kl = k.to_ascii_lowercase();
-        if kl.contains(' ') { all_l.contains(&kl) } else { has_ascii_word_ci(&all_l, &kl) }
-    });
-    let personal_ml_hit = personal && ["colab", "h100", "a100", "l4", "t4", "g4", "epoch", "epochs", "checkpoint", "notebook"].iter().any(|w| has_ascii_word_ci(&all_l, w));
-    let compute_or_window = personal_ml_hit || extra_kw_hit
-        || ["gpu", "cluster", "tomorrow", "tonight"].iter().any(|w| has_ascii_word_ci(&all_l, w))
+    let compute_or_window = ["gpu", "cluster", "tomorrow", "tonight"].iter().any(|w| has_ascii_word_ci(&all_l, w))
         || has_any(&all_l, &["compute unit", "training", "fine-tun", "finetun", "another project", "other project", "other run", "upstream", "background job", "run finish", "job finish", "quota reset", "credits reset", "replenish", "days of", "hours of", "weeks of", "next week", "for later", "capacity"]);
     let passive_cta = has_any(&need_l, &["click below", "click when", "click whenever", "click once", "click to resume", "click to start", "click to unpark", "resume when", "resume whenever", "resume once", "resume later", "start when", "start whenever", "start once", "kick off when", "kick off once", "let me know when", "ping me when", "tell me when", "reply when", "reply once", "confirm once ", "when ready to", "whenever you're ready", "whenever you are ready", "whenever ready"])
         || has_any(&opt_l, &["when ready", "whenever ready", "is free", "is ready", "are ready", "ready to resume", "ready to run", "ready to start", "snapshots ready", "gpu free", "resume later", "unpark", "start when", "resume once"])
-        || (personal && opt_l.contains("colab free"))
         || (matches!(opt_l.trim(), "resume" | "resume now" | "ready") && passive_wait);
     if explicit_park || (!human_blocker && (passive_cta || (passive_wait && compute_or_window))) {
         return Some("Rejected passive Waiting-on-you placeholder: `Waiting on you` is strictly for active owner decisions or genuine human-only actions right now (never a parking lot or 'click when ready' reminder). Either park this task silently with `end_tasks(status=\"parked\", ...)` (sets `idle` with zero `Waiting on you` badge and zero owner notification), or declare a shared resource dependency (`writes: [\"gpu:<name>\"]` / `device:<name>`) / `depends_on` so Hive defers it in `waiting_on` and auto-wakes silently when the upstream task finishes.".into());

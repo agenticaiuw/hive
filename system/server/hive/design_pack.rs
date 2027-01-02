@@ -81,25 +81,19 @@ fn discover_pack(dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn is_design_rule(row: &Value, match_middle_dot: bool) -> bool {
+fn is_design_rule(row: &Value) -> bool {
     if let Ok(w) = serde_json::from_str::<Value>(&s(&row["when_json"])) {
         if w["category"].as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("ui")) { return true; }
         if w["categories"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("ui")))) { return true; }
     }
     let low = s(&row["text"]).to_ascii_lowercase();
     DESIGN_KEYWORDS.iter().any(|kw| low.contains(kw))
-        || (match_middle_dot && (low.contains("middle dot") || low.contains("middle-dot")))
-}
-
-fn active_design_rules_for(hive: &Hive, pack: &Value) -> Vec<Value> {
-    let match_middle_dot = pack["ornamentation_and_copy"]["ban_middle_dot_separators"].as_bool().unwrap_or(false);
-    hive.db
-        .all("select * from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id desc", &[])
-        .into_iter().filter(|r| is_design_rule(r, match_middle_dot)).map(rules_ops::hydrate_rule).collect()
 }
 
 pub fn active_design_rules(hive: &Hive) -> Vec<Value> {
-    active_design_rules_for(hive, &default_pack())
+    hive.db
+        .all("select * from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id desc", &[])
+        .into_iter().filter(is_design_rule).map(rules_ops::hydrate_rule).collect()
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -133,7 +127,7 @@ fn get_design_pack_in(hive: &Hive, dirs: &[PathBuf]) -> Value {
     json!({
         "found": found, "path": path, "name": name, "description": description,
         "anti_slop_enabled": crate::hive::settings_catalog::anti_slop_ui_verification_enabled(hive),
-        "pack": pack, "design_rules": active_design_rules_for(hive, &pack),
+        "pack": pack, "design_rules": active_design_rules(hive),
     })
 }
 
@@ -219,7 +213,6 @@ mod tests {
         let rules = active_design_rules(&hive);
         assert_eq!(rules.len(), 3);
         assert!(rules.iter().all(|r| !s(&r["text"]).contains("network") && !s(&r["text"]).contains("Archived") && !s(&r["text"]).contains("middle dot")));
-        assert_eq!(active_design_rules_for(&hive, &json!({"ornamentation_and_copy":{"ban_middle_dot_separators":true}})).len(), 4);
         hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash("tok"), "t", now()));
         let call = |m: &str, body: Option<Value>| crate::api::handle(&hive, crate::http::Req { method: m.into(), path: "/api/settings/design-pack".into(), query: Default::default(), headers: [("authorization".into(), "Bearer tok".into()), ("host".into(), "127.0.0.1:8790".into())].into(), body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(), peer: "127.0.0.1:1".into() });
         let g = call("GET", None);

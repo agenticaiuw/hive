@@ -169,13 +169,7 @@ const DEFAULT_APP_JS: &str = r##"(() => {
 "##;
 
 pub fn render_ui_bundle(spec: &AppSpec) -> UiBundle {
-    let mut tokens_css = render_tokens_css(&design_tokens());
-    if spec.bundle_inter {
-        tokens_css = format!(
-            "@font-face {{ font-family: \"Inter\"; src: local(\"Inter\"), url(\"inter.woff2\") format(\"woff2\"); font-weight: 100 900; font-display: swap; }}\n\
-             {tokens_css}:root {{ --sans: \"Inter\", system-ui, -apple-system, BlinkMacSystemFont, sans-serif; }}\n"
-        );
-    }
+    let tokens_css = render_tokens_css(&design_tokens());
     let slug = slugify(&spec.name);
     let (h_title, h_slug, h_tmpl) = (html_escape(&spec.name), html_escape(&slug), html_escape(&spec.template));
     let summary_html = if spec.summary.is_empty() { String::new() } else { format!("\n        <p class=\"summary\">{}</p>", html_escape(&spec.summary)) };

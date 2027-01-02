@@ -80,8 +80,9 @@ function isStaticScrollFadeTrap(tag, attrs, sourceLines, lineNo) {
   return true;
 }
 
-const extraClassSet = sels => new Set((Array.isArray(sels) ? sels : []).map(s => String(s || '').trim()).filter(Boolean).map(s => s.replace(/^\./, '')).filter(s => /^[A-Za-z_][A-Za-z0-9_-]*$/.test(s)));
-const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const MODAL_CSS_RE = /(?:^|[\s>+~])(?:dialog|\.(?:modal|confirm-card|confirm-modal|confirm-dialog)|\[role\s*=\s*["']?(?:alert)?dialog["']?\])(?![a-z0-9_-])/i;
+const MODAL_CLS_EXACT_RE = /^(?:modal|confirm-card|confirm-modal|confirm-dialog)$/;
+const ROW_RE = /<(div|li)\b[^>]*class\s*=\s*["'][^"']*\b(?:row|app-row|list-row)\b[^"']*["'][^>]*>([\s\S]*?)<\/\1>/gi;
 
 function auditSwiftStatic(source, filename, opts, p) {
   const gSel = normGrp(opts.check || 'all'), violations = [], srcLines = source.split('\n');
@@ -182,11 +183,6 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
   const gSel = normGrp(opts.check || 'all'), violations = [], lineAt = idx => source.slice(0, idx).split('\n').length, sourceLines = source.split('\n');
   const add = (srcKind, grp, code, line, msg) => { if ((gSel === 'all' || gSel === grp) && !hasRuleExemptComment(sourceLines, line)) violations.push({ source: srcKind, group: grp, code, file: filename, line, message: msg }); };
 
-  const extraRows = extraClassSet(p.row_selectors), extraLists = extraClassSet(p.list_selectors), extraModals = extraClassSet(p.modal_selectors);
-  const modalClsNames = ['modal', 'confirm-card', 'confirm-modal', 'confirm-dialog', ...extraModals];
-  const modalClsAlt = modalClsNames.map(escRe).join('|');
-  const modalCssRe = new RegExp(`(?:^|[\\s>+~])(?:dialog|\\.(?:${modalClsAlt})|\\[role\\s*=\\s*["']?(?:alert)?dialog["']?\\])(?![a-z0-9_-])`, 'i');
-  const modalClsExactRe = new RegExp(`^(?:${modalClsAlt})$`);
   const cssSegs = /\.css$/i.test(filename) ? [{ text: source, baseOffset: 0 }] : [...source.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(m => ({ text: m[1], baseOffset: m.index + m[0].indexOf('>') + 1 }));
   const borderedClasses = extractBorderedCssClasses(cssSegs.map(s => s.text).join('\n'));
   for (const seg of cssSegs) {
@@ -199,7 +195,7 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
         const sel = rm[1], body = rm[2], ruleLine = lineAt(seg.baseOffset + rm.index + (sel.match(/^\s*/)?.[0].length || 0)), selParts = sel.split(',').map(s => s.trim()).filter(Boolean), bgAlpha = parseCssBgAlpha(body);
         if (/(?:^|;)\s*cursor\s*:\s*pointer\b/i.test(body) && selParts.some(sp => /(?::disabled|\[disabled\b|\[aria-disabled\s*=\s*["']?true["']?\])/i.test(sp.replace(/:not\([^)]*\)/gi, '')))) add('anti-slop', 'interaction', 'disabled-pointer-cursor', ruleLine, `disabled selector sets cursor:pointer (${sel.trim().slice(0, 60)})`);
         if (bgAlpha !== null) {
-          if (selParts.some(sp => !/lightbox|\blb\b|::backdrop|ctx|menu/i.test(sp) && modalCssRe.test(sp)) && bgAlpha < 0.85) add('anti-slop', 'interaction', 'transparent-modal-backdrop', ruleLine, `modal surface low-alpha background (alpha=${bgAlpha.toFixed(2)})`);
+          if (selParts.some(sp => !/lightbox|\blb\b|::backdrop|ctx|menu/i.test(sp) && MODAL_CSS_RE.test(sp)) && bgAlpha < 0.85) add('anti-slop', 'interaction', 'transparent-modal-backdrop', ruleLine, `modal surface low-alpha background (alpha=${bgAlpha.toFixed(2)})`);
           else if (selParts.some(sp => !/ctx|menu/i.test(sp) && /(?:::backdrop|\.(?:modal-backdrop|confirm-scrim|dialog-backdrop))(?![a-z0-9_-])/i.test(sp)) && bgAlpha < 0.15 && !/backdrop-filter\s*:\s*blur/i.test(body)) add('anti-slop', 'interaction', 'transparent-modal-backdrop', ruleLine, `modal scrim transparent (alpha=${bgAlpha.toFixed(2)})`);
         }
       }
@@ -259,14 +255,14 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
       if (p.anti_slop && isStaticScrollFadeTrap(tag, attrs, sourceLines, tagLine)) add('anti-slop', 'layout-geometry', 'scroll-fade-trap', tagLine, `inline opacity:0 content (<${tag}>)`);
       for (const anc of stack) { if (anc.isCard && !CONTAINER_TAGS.has(tag)) anc.leafCount++; if (anc.isCard && PILL_CLASS_RE.test(cls)) anc.pillCount++; }
       const isBordered = (CONTAINER_TAGS.has(tag) || tag === 'span' || tag === 'p') && elementHasInlineFullBorder(attrs, borderedClasses), clsList = cls ? cls.trim().split(/\s+/) : [];
-      const isModal = tag === 'dialog' || /\brole\s*=\s*["'](?:alert)?dialog["']/i.test(attrs) || clsList.some(c => modalClsExactRe.test(c));
+      const isModal = tag === 'dialog' || /\brole\s*=\s*["'](?:alert)?dialog["']/i.test(attrs) || clsList.some(c => MODAL_CLS_EXACT_RE.test(c));
       const inConfirmSurface = isModal || /\b(?:confirm-acts|modal-actions)\b/i.test(cls) || /\b(?:aria-modal\s*=\s*["']true["']|data-confirm-modal)\b/i.test(attrs), isConfirmBtn = /\b(?:data-confirm|data-act\s*=\s*["']go["'])\b/i.test(attrs) || clsList.includes('confirm-btn');
       if (p.ban_bare_confirm_buttons && tag === 'input' && /\btype\s*=\s*["']?(?:submit|button)["']?/i.test(attrs) && (isConfirmBtn || stack.some(x => x.inConfirmSurface))) { const val = getAttr(attrs, 'value').trim(); if (val && !/\$\{/.test(val) && BARE_CONFIRM_RE.test(val)) add('style-pack', 'style-pack', 'bare-confirm-label', tagLine, `bare modal/confirm input "${val}" without Verb+Target`); }
       if (p.anti_slop && (tag === 'button' || tag === 'input') && /(?:^|\s)disabled(?:\s*=|\s|$)|\baria-disabled\s*=\s*["']?true["']?/i.test(attrs) && /(?:^|;)\s*cursor\s*:\s*pointer\b/i.test(styleAttr)) add('anti-slop', 'interaction', 'disabled-pointer-cursor', tagLine, `disabled <${tag}> sets inline cursor:pointer`);
       if (p.anti_slop && isModal && !/lightbox|\blb\b/i.test(`${getAttr(attrs, 'id')} ${cls}`)) { const a = parseCssBgAlpha(styleAttr); if (a !== null && a < 0.85) add('anti-slop', 'interaction', 'transparent-modal-backdrop', tagLine, `<${label}> transparent/low-alpha inline background (alpha=${a.toFixed(2)})`); }
       if (p.anti_slop && isBordered) { const bAnc = stack.filter(x => x.isBordered); if (bAnc.length) add('anti-slop', 'nested-borders', 'nested-border-depth', tagLine, `nested bordered container depth=${bAnc.length + 1}: ${[...bAnc.map(x => x.label), label].join(' > ')}`); }
       if (p.anti_slop && isModal && stack.some(x => x.isModal)) add('anti-slop', 'interaction', 'nested-modals', tagLine, `nested modal <${label}> inside open modal`);
-      if (!selfClose) stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, inConfirmSurface, isConfirmBtn, isHidden, aria: getAttr(attrs, 'aria-label') || getAttr(attrs, 'title'), isMenu: /\brole\s*=\s*["']menu["']/i.test(attrs) || clsList.includes('ov-pop'), isListContainer: !isCodeFile && (tag === 'ul' || tag === 'ol' || tag === 'tbody' || clsList.some(c => c === 'list' || c === 'rows' || extraLists.has(c))), isListRow: !isCodeFile && (tag === 'li' || tag === 'tr' || clsList.some(c => c === 'row' || c === 'list-row' || extraRows.has(c))), hasDelBtn: false, delRows: 0, isCard: (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard), leafCount: 0, pillCount: 0 });
+      if (!selfClose) stack.push({ tag, label, line: tagLine, startIdx: m.index + m[0].length, isBordered, isModal, inConfirmSurface, isConfirmBtn, isHidden, aria: getAttr(attrs, 'aria-label') || getAttr(attrs, 'title'), isMenu: /\brole\s*=\s*["']menu["']/i.test(attrs) || clsList.includes('ov-pop'), isListContainer: !isCodeFile && (tag === 'ul' || tag === 'ol' || tag === 'tbody' || clsList.some(c => c === 'list' || c === 'rows')), isListRow: !isCodeFile && (tag === 'li' || tag === 'tr' || clsList.some(c => c === 'row' || c === 'list-row')), hasDelBtn: false, delRows: 0, isCard: (tag === 'article' || CARD_CLASS_RE.test(cls)) && !stack.some(x => x.isCard), leafCount: 0, pillCount: 0 });
     }
     const stripTags = s => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     if ((p.anti_slop || p.ban_ai_buzzwords) && !isCodeFile) for (const tm of markup.replace(/<(pre|code)\b[^>]*>[\s\S]*?<\/\1>/gi, m => m.replace(/[^\n]/g, ' ')).matchAll(/>([^<]+)</g)) {
@@ -285,9 +281,7 @@ export function auditStaticSource(source, filename = 'input.html', opts = {}) {
     }
     if (p.ban_redundant_filler_subtitles) {
       const staticToks = s => stripTags(s).toLowerCase().replace(/[^a-z0-9\s]+/g, ' ').split(/\s+/).filter(w => w.length >= 3);
-      const rowClsAlt = ['row', 'app-row', 'list-row', ...extraRows].map(escRe).join('|');
-      const rowRe = new RegExp(`<(div|li)\\b[^>]*class\\s*=\\s*["'][^"']*\\b(?:${rowClsAlt})\\b[^"']*["'][^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi');
-      for (const m of markup.matchAll(rowRe)) {
+      for (const m of markup.matchAll(ROW_RE)) {
         const inner = m[2];
         if (/\$\{/.test(inner)) continue;
         const smallM = inner.match(/<small\b[^>]*>([\s\S]*?)<\/small>/i);

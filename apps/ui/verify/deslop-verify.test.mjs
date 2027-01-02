@@ -11,7 +11,6 @@ import {
   auditStaticSource,
   CHECK_GROUPS,
   parseGitDiffAddedLines,
-  resolveProfile,
   STYLE_PACKS,
 } from './deslop-verify.mjs';
 import { findChrome } from './headless-browser.mjs';
@@ -506,7 +505,7 @@ test('diff mode flags only newly added (+) lines across HTML and Swift and exits
   }
 });
 
-test('nested modals stay universal; redundant row subtitles, sprawling decision options, and profile row_selectors are opt-in', async t => {
+test('nested modals stay universal; redundant row subtitles and sprawling decision options are opt-in', async t => {
   const clutteredHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
     body { margin:0; background:#0e0f12; color:#f3f4f6; font:14px system-ui,sans-serif; }
     .row { display:flex; align-items:center; justify-content:space-between; padding:10px; }
@@ -526,14 +525,11 @@ test('nested modals stay universal; redundant row subtitles, sprawling decision 
     </div>
     <div class="modal" role="dialog"><dialog open>Nested floating modal</dialog></div>
   </body></html>`;
-  const customRowHtml = `<!doctype html><html><body><div class="v5-srow"><strong>Alpha title</strong><small>Alpha title</small></div></body></html>`;
 
   const defaultCodes = new Set(auditStaticSource(clutteredHtml, 'cluttered.html').violations.map(v => v.code));
   assert.ok(defaultCodes.has('nested-modals'), `expected nested-modals, got: ${[...defaultCodes].join(', ')}`);
   assert.ok(!defaultCodes.has('redundant-row-subtitle'), 'redundant-row-subtitle must be OFF by default');
   assert.ok(!defaultCodes.has('sprawling-decision-options'), 'sprawling-decision-options must be OFF by default');
-  assert.deepEqual(auditStaticSource(customRowHtml, 'custom-row.html', { profile: { ban_redundant_filler_subtitles: true } }).violations, [], 'hardcoded .v5-srow must not match unless supplied via row_selectors');
-  assert.deepEqual(auditStaticSource(customRowHtml, 'custom-row.html', { profile: { ban_redundant_filler_subtitles: true, row_selectors: ['.v5-srow'] } }).violations.map(v => v.code), ['redundant-row-subtitle']);
 
   const staticCodes = new Set(auditStaticSource(clutteredHtml, 'cluttered.html', { profile: CUSTOM_PROFILE }).violations.map(v => v.code));
   assert.ok(staticCodes.has('redundant-row-subtitle'), `expected redundant-row-subtitle, got: ${[...staticCodes].join(', ')}`);
@@ -557,10 +553,9 @@ test('nested modals stay universal; redundant row subtitles, sprawling decision 
   if (!chrome) return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deslop-clutter-dom-'));
   try {
-    const badPath = path.join(tmp, 'bad.html'), okPath = path.join(tmp, 'ok.html'), rowPath = path.join(tmp, 'row.html');
+    const badPath = path.join(tmp, 'bad.html'), okPath = path.join(tmp, 'ok.html');
     fs.writeFileSync(badPath, clutteredHtml);
     fs.writeFileSync(okPath, cleanHtml);
-    fs.writeFileSync(rowPath, customRowHtml);
     const defDomCodes = new Set((await auditDeslopUrl(badPath, { chromePath: chrome })).violations.map(v => v.code));
     assert.ok(defDomCodes.has('nested-modals'));
     assert.ok(!defDomCodes.has('redundant-row-subtitle') && !defDomCodes.has('sprawling-decision-options'));
@@ -568,8 +563,6 @@ test('nested modals stay universal; redundant row subtitles, sprawling decision 
     assert.ok(domCodes.has('redundant-row-subtitle'), `expected DOM redundant-row-subtitle, got: ${[...domCodes].join(', ')}`);
     assert.ok(domCodes.has('sprawling-decision-options'), `expected DOM sprawling-decision-options, got: ${[...domCodes].join(', ')}`);
     assert.ok(domCodes.has('nested-modals'), `expected DOM nested-modals, got: ${[...domCodes].join(', ')}`);
-    assert.deepEqual((await auditDeslopUrl(rowPath, { chromePath: chrome, profile: { ban_redundant_filler_subtitles: true } })).violations, []);
-    assert.deepEqual((await auditDeslopUrl(rowPath, { chromePath: chrome, profile: { ban_redundant_filler_subtitles: true, row_selectors: ['.v5-srow'] } })).violations.map(v => v.code), ['redundant-row-subtitle']);
     assert.deepEqual((await auditDeslopUrl(okPath, { chromePath: chrome, profile: CUSTOM_PROFILE })).violations, []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -628,17 +621,6 @@ test('universal UX checks stay ON while bare-confirm, repeated-row-delete, and A
   const swBadCodes = new Set(auditStaticSource(badSwift, 'ConfirmDialogView.swift', { profile: CUSTOM_PROFILE }).violations.map(v => v.code));
   for (const code of ['bare-confirm-label', 'raw-json-in-ui', 'ai-buzzword-copy']) assert.ok(swBadCodes.has(code), `missing profiled Swift ${code}: ${[...swBadCodes]}`);
   assert.deepEqual(auditStaticSource(cleanSwift, 'InlineAuthRow.swift', { profile: CUSTOM_PROFILE }).violations, []);
-
-  // Nested DesignPackData schema (matching evan-style-pack.json) flattens into active verifier knobs
-  const resolved = resolveProfile({ profile: { borders_and_layout: { ban_left_accent_bars: true, max_card_bordered_boxes: 5 }, controls_and_interaction: { ban_row_inline_delete_x: true }, ornamentation_and_copy: { ban_bare_confirm_buttons: true, ban_redundant_filler_subtitles: true, ban_ai_buzzwords: true }, density: { max_card_words: 90, max_section_words: 140, max_card_elements: 18, max_viewport_controls: 45, max_row_lines: 3 } } });
-  assert.equal(resolved.ban_left_accent_bars, true);
-  assert.equal(resolved.ban_bare_confirm_buttons, true);
-  assert.equal(resolved.ban_row_inline_delete_x, true);
-  assert.equal(resolved.ban_ai_buzzwords, true);
-  assert.equal(resolved.ban_redundant_filler_subtitles, true);
-  assert.equal(resolved.max_card_words, 90);
-  assert.equal(resolved.max_card_bordered_boxes, 5);
-  assert.equal(resolved.max_row_lines, 3);
 
   const chrome = findChrome();
   if (!chrome) return t.skip('headless Chromium not installed');

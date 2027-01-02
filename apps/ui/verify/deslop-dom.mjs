@@ -17,20 +17,15 @@ export function buildDeslopDomExpression(opts = {}) {
     maxRowLines: opts.maxRowLines ?? profile.max_row_lines ?? null,
     badgeRatioThreshold: opts.badgeRatioThreshold ?? profile.routine_badge_ratio_threshold ?? null,
     maxDecisionOptionWords: opts.maxDecisionOptionWords ?? profile.max_decision_option_words ?? (profile.ban_sprawling_decision_options ? 24 : null),
-    rowSelectors: Array.isArray(profile.row_selectors) ? profile.row_selectors : [],
-    listSelectors: Array.isArray(profile.list_selectors) ? profile.list_selectors : [],
-    modalSelectors: Array.isArray(profile.modal_selectors) ? profile.modal_selectors : [],
     viewportWidth: opts.width ?? null,
     profile,
   };
   return `(() => {
     const CFG = ${JSON.stringify(cfg)}, PROF = CFG.profile || {};
-    const ROW_SEL = ['.row', '.app-row', '.list-row', 'li', ...(CFG.rowSelectors || [])].join(',');
-    const DEL_ROW_SEL = ['li', 'tr', '.row', '.list-row', '.item', '[role=listitem]', '[role=row]', 'div', ...(CFG.rowSelectors || [])].join(',');
-    const LIST_SEL = ['ul', 'ol', 'tbody', '.list', '.rows', '[role=list]', 'table', ...(CFG.listSelectors || [])].join(',');
-    const MODAL_BASE = ['dialog[open]', '[role=dialog]', '[role=alertdialog]', '[aria-modal="true"]', '.modal', '.confirm-card', '.confirm-modal', '.confirm-dialog', ...(CFG.modalSelectors || [])].join(',');
-    const VIS_MODAL_SEL = ['dialog[open]', '[role=dialog]', '.modal', ...(CFG.modalSelectors || [])].join(',');
-    const CONF_SCOPE = [MODAL_BASE, '.confirm-acts', '.modal-actions', '[data-confirm-modal]'].join(',');
+    const ROW_SEL = '.row,.app-row,.list-row,li', DEL_ROW_SEL = 'li,tr,.row,.list-row,.item,[role=listitem],[role=row],div';
+    const LIST_SEL = 'ul,ol,tbody,.list,.rows,[role=list],table';
+    const MODAL_BASE = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal="true"],.modal,.confirm-card,.confirm-modal,.confirm-dialog';
+    const VIS_MODAL_SEL = 'dialog[open],[role=dialog],.modal', CONF_SCOPE = MODAL_BASE + ',.confirm-acts,.modal-actions,[data-confirm-modal]';
     const parseRgb = c => { const m = String(c || '').match(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
     const relLum = ([r, g, b]) => { const f = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
     const isChromatic = c => !!c && c[3] >= 0.05 && (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2])) >= 25;

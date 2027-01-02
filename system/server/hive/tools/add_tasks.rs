@@ -59,8 +59,7 @@ impl Hive {
             if let Some(idx) = spec["after"].as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } }
             else if let Some(arr) = spec["after"].as_array() { for v in arr { if let Some(idx) = v.as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } } } }
             let explicit_deps = dep_ids.clone();
-            let (mut writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
-            Self::merge_inferred_shared_compute_writes(&mut writes, &reads, &title, &quote, false);
+            let (writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
             self.collect_disjoint_dep_warnings(&title, &explicit_deps, (&writes, &reads), &batch_fps, &active_fps, &mut warnings);
             for w in &writes { if !all_writes.contains(w) { all_writes.push(w.clone()); } }
             let replaces_id = spec["replaces"].as_i64().unwrap_or(0);

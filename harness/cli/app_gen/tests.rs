@@ -80,9 +80,5 @@ fn supports_templates_overrides_and_build_result_schema() {
     assert_eq!(std::fs::read_to_string(ui_dir.join("index.html")).unwrap(), "<!doctype html><html><body>custom</body></html>");
     assert!(std::fs::read_to_string(ui_dir.join("style.css")).unwrap().contains("--accent: #5b9bf8"));
     assert_eq!(std::fs::read_to_string(ui_dir.join("app.js")).unwrap(), "console.log('ok');");
-    let with_inter = AppSpec::from_json(&json!({ "name": "Inter App", "font": "Inter", "launch": false })).expect("inter spec");
-    let inter_paths = write_app_scaffold(&tmp, &with_inter).expect("inter scaffold");
-    assert!(inter_paths.ui_dir.join("inter.woff2").exists());
-    assert!(std::fs::read_to_string(inter_paths.ui_dir.join("style.css")).unwrap().contains("url(\"inter.woff2\")"));
     let _ = std::fs::remove_dir_all(&tmp);
 }

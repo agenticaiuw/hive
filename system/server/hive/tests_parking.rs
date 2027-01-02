@@ -1,4 +1,4 @@
-use super::parking::{infer_shared_compute_writes_with_config, PARKED_PROGRESS};
+use super::parking::PARKED_PROGRESS;
 use super::{Engine, Hive};
 use crate::{api, args, db::{now, Db}, http, ops};
 use hive_protocol::str_val as s;
@@ -125,40 +125,8 @@ fn park_and_resume_api_clears_waiting_badges_preserves_history_and_respects_deps
 }
 
 #[test]
-fn auto_cross_project_colab_gpu_inference_serialization_and_unblock_on_park_or_done() {
-    // 1. Core default is strictly OFF; opt-in HIVE_PERSONAL_GATES=1 and generic HIVE_SHARED_RESOURCE_RULES work cleanly.
-    for (title, quote) in [
-        ("Train classifier v2 on Colab A100", "train classifier v2 on colab a100"),
-        ("Fine-tune voice model in Colab notebook (10 epochs)", "fine-tune in colab"),
-        ("Resume checkpoint training on Google Colab H100", "resume checkpoint on colab h100"),
-        ("Run Colab L4 GPU benchmark and budget 5 CU", "colab l4 gpu 5 cu"),
-        ("Kick off Colab G4 training run", "colab g4 training"),
-        ("Execute eval.ipynb on Colab T4", "run eval.ipynb on colab t4"),
-    ] {
-        assert!(infer_shared_compute_writes_with_config(&[], &[], title, quote, false, false, "").is_empty(), "core default must not auto-inject gpu:colab for {title}");
-        assert!(infer_shared_compute_writes_with_config(&[], &[], title, quote, false, true, "").contains(&"gpu:colab".to_string()), "expected gpu:colab when HIVE_PERSONAL_GATES=1 for {title}");
-    }
-    assert_eq!(infer_shared_compute_writes_with_config(&["gpu:h100".into()], &[], "Any title", "", false, false, ""), vec!["gpu:h100".to_string()]);
-    assert!(infer_shared_compute_writes_with_config(&["colab:a100".into()], &[], "Any title", "", false, true, "").contains(&"gpu:colab".to_string()));
-    assert!(infer_shared_compute_writes_with_config(&["gpu:h100".into()], &[], "Any title", "", false, true, "").contains(&"gpu:colab".to_string()));
-    assert!(infer_shared_compute_writes_with_config(&[], &[], "Run job on lab rig", "", false, false, "gpu:cluster-a=h100|a100,device:lab=lab rig").contains(&"device:lab".to_string()));
-    assert!(infer_shared_compute_writes_with_config(&[], &[], "Eval on H100", "", false, false, "gpu:cluster-a=h100|a100").contains(&"gpu:cluster-a".to_string()));
-    for (title, quote, ro) in [
-        ("Check Colab training status", "check colab training status", false),
-        ("Audit Colab notebook cells for leaks", "audit colab notebook", false),
-        ("Inspect Colab GPU compute units remaining", "inspect colab compute units", false),
-        ("Monitor Colab checkpoint logs", "monitor colab logs", false),
-        ("Download checkpoint from Colab Drive", "download checkpoint from colab", false),
-        ("Run local CPU unit tests on Mac", "run local cpu tests on mac", false),
-        ("Train tiny model locally on Mac MPS without Colab", "train locally without colab", false),
-        ("Edit src/trainer.py", "edit trainer", false),
-        ("Inspect Colab H100 training run", "inspect colab h100 training", true),
-    ] {
-        assert!(!infer_shared_compute_writes_with_config(&[], &[], title, quote, ro, true, "").contains(&"gpu:colab".to_string()), "must NOT infer gpu:colab for {title}");
-    }
-    assert!(infer_shared_compute_writes_with_config(&[], &["gpu:colab".into()], "Train on Colab A100", "", false, true, "").is_empty());
-
-    // 2. Cross-project automatic deferral using user-supplied dynamic `gpu:<name>` tags (zero hardcoded ML inference).
+fn cross_project_shared_gpu_serialization_and_unblock_on_park_or_done() {
+    // Cross-project automatic deferral using user-supplied dynamic `gpu:<name>` tags (zero hardcoded ML inference).
     let (hive, auth) = make_hive();
     let (_, aid_a, root_a) = seed_session(&hive, "proj-a", "Worker A", "Train classifier v1 on shared GPU and write report");
     let (_, aid_b, root_b) = seed_session(&hive, "proj-b", "Worker B", "Fine-tune encoder v2 on shared GPU, check GPU status, and run local Mac CPU tests");

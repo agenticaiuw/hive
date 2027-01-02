@@ -134,7 +134,7 @@ fn core_vs_personal_rule_separation_gates_personal_worktree_and_utc_rules_by_act
 
 #[test]
 fn cross_project_wildcard_footprints_never_auto_wire_unrelated_projects_while_same_project_and_global_tags_serialize() {
-    for tag in ["gpu:colab", "compute:a100", "deploy:prod", "lock:db", "device:mac", "phone:iphone", "mac:studio", "vm:builder", "browser:safari"] {
+    for tag in ["gpu:rig", "compute:a100", "deploy:prod", "lock:db", "device:mac", "phone:iphone", "mac:studio", "vm:builder", "browser:safari"] {
         assert!(Hive::is_global_resource_footprint(tag), "expected global resource tag: {tag}");
         assert!(!Hive::footprints_overlap("**", tag) && !Hive::footprints_overlap("*", tag) && !Hive::footprints_overlap(".", tag), "wildcard must never overlap global tag {tag}");
     }
@@ -149,15 +149,15 @@ fn cross_project_wildcard_footprints_never_auto_wire_unrelated_projects_while_sa
         hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
         (aid, root)
     };
-    let (aid_b, root_b) = mk_sess("proj-b", "/tmp/proj-b", "Worker B", "Deploy prod and edit src/app.rs and run gpu colab");
-    let (aid_a, root_a) = mk_sess("proj-a", "/tmp/proj-a", "Worker A", "Audit proj-a repo, edit local files, and run colab eval");
+    let (aid_b, root_b) = mk_sess("proj-b", "/tmp/proj-b", "Worker B", "Deploy prod and edit src/app.rs and run gpu rig");
+    let (aid_a, root_a) = mk_sess("proj-a", "/tmp/proj-a", "Worker A", "Audit proj-a repo, edit local files, and run gpu eval");
     let (aid_a2, root_a2) = mk_sess("proj-a", "/tmp/proj-a", "Worker A2", "Refactor proj-a core module");
     let (aid_empty, root_empty) = mk_sess("", "/tmp", "Worker Empty", "Scratch audit");
 
-    // Project B has active tasks holding BOTH local file writes AND explicit global tags (`deploy:proj-b`, `device:mac`, `gpu:colab`).
+    // Project B has active tasks holding BOTH local file writes AND explicit global tags (`deploy:proj-b`, `device:mac`, `gpu:rig`).
     let b_add: serde_json::Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [
         {"title": "Deploy proj-b", "quote": "Deploy prod", "writes": ["src/app.rs", "deploy:proj-b", "device:mac"]},
-        {"title": "Train on colab", "quote": "run gpu colab", "writes": ["gpu:colab"]}
+        {"title": "Train on rig", "quote": "run gpu rig", "writes": ["gpu:rig"]}
     ]}), aid_b, root_b).unwrap())).unwrap();
     let b_gpu_tid = b_add["tasks"][1]["id"].as_i64().unwrap();
 
@@ -182,9 +182,9 @@ fn cross_project_wildcard_footprints_never_auto_wire_unrelated_projects_while_sa
     }), aid_a2, root_a2).unwrap())).unwrap();
     assert_eq!((s(&a2_write["tasks"][0]["status"]).as_str(), &a2_write["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([a_scan_tid])));
 
-    // Explicit cross-project global resource tag `gpu:colab` STILL serializes onto `b_gpu_tid`!
+    // Explicit cross-project global resource tag `gpu:rig` STILL serializes onto `b_gpu_tid`!
     let a_gpu: serde_json::Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({
-        "title": "Run colab eval", "quote": "run colab eval", "writes": ["gpu:colab"]
+        "title": "Run gpu eval", "quote": "run gpu eval", "writes": ["gpu:rig"]
     }), aid_a, root_a).unwrap())).unwrap();
     assert_eq!((s(&a_gpu["tasks"][0]["status"]).as_str(), &a_gpu["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([b_gpu_tid])));
 }
