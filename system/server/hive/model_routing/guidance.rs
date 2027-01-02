@@ -8,6 +8,35 @@ use super::super::{model_family, router, Hive};
 use hive_protocol::str_val as s;
 use serde_json::Value;
 
+/// Subagent routing cost bias (`fast` default, `balanced`, or `quality`).
+// @synthesis: Parameterize subagent routing guidance via CostBias (fast | balanced | quality), defaulting to fast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostBias { Fast, Balanced, Quality }
+
+impl CostBias {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Self::Balanced,
+            "quality" => Self::Quality,
+            _ => Self::Fast,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Fast => "fast", Self::Balanced => "balanced", Self::Quality => "quality" }
+    }
+}
+
+/// Resolves active `cost_bias` from `hive_config` (`model_cost_bias`) or `HIVE_MODEL_COST_BIAS`, defaulting to `Fast`.
+pub fn resolve_cost_bias(hive: &Hive) -> CostBias {
+    if let Some(v) = hive.db.get(
+        "select coalesce(json_extract(data_json,'$.cost_bias'), json_extract(data_json,'$.value')) as b from objects where kind='hive_config' and scope='model_cost_bias' order by id desc limit 1",
+        &[],
+    ).map(|r| s(&r["b"])).filter(|x| !x.trim().is_empty()) {
+        return CostBias::parse(&v);
+    }
+    std::env::var("HIVE_MODEL_COST_BIAS").ok().map(|v| CostBias::parse(&v)).unwrap_or(CostBias::Fast)
+}
+
 /// Builds a concise live quota + 14-day empirical model scorecard block for Orchestrator,
 /// Consolidation Manager, and Lead Agents so all control-plane agents route around exhausted buckets.
 pub fn build_quota_and_scorecard_summary(hive: &Hive) -> String {
@@ -137,13 +166,40 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
         catalog_lines.push_str(&format!("- Other configured providers: {}.\n", other_parts.join("; ")));
     }
 
+    let cost_bias = resolve_cost_bias(hive);
+    let bias_rule = match cost_bias {
+        CostBias::Fast => "Default MOST subagents to a healthy fast-tier model from the live catalog above with `low` or `medium` effort (or `\"auto\"`): Phone-control (`phone_*`, iPhone/screen recording/tapping loops), interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`), bulk web scraping/crawling/batch extraction, read-only lookups/audits/mockups/research/triage, AND simple/bounded UI, CSS, layout, spacing, alignment, copy, button/badge, icon/SVG, or 1–2 file tweaks. Reserve flagship models (`medium` or `high`) strictly for complex multi-file architecture, concurrency/distributed state, subtle debugging, ML/math/compilers, security, or high-risk migrations — avoid `xhigh`/`max` on routine subagents.",
+        CostBias::Balanced => "Use healthy fast-tier models (`low`/`medium` effort) for Phone-control (`phone_*`), GUI/browser automation, bulk web scraping, and read-only lookups/triage; use balanced mid-tier models for standard implementation and debugging; reserve flagship models (`medium`/`high`) for complex architecture, concurrency, ML/math/compilers, security, or high-risk migrations.",
+        CostBias::Quality => "Prioritize quality (`medium`/`high` effort on healthy mid-tier or flagship models) for implementation, debugging, reviews, and architecture; reserve fast-tier models strictly for purely mechanical Phone-control (`phone_*`), GUI/browser click loops, or bulk web scraping unless rigor is required.",
+    };
+
     format!(
-        "\nRuntime & subagent model routing:\n\
+        "\nRuntime & subagent model routing (cost_bias=`{}`):\n\
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
          - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted third-party buckets to healthy native models).\n\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and conserve weekly quota instead of inheriting a flagship model blindly. Default MOST subagents to a healthy fast-tier model from the live catalog above with `low` or `medium` effort (or `\"auto\"`): Phone-control (`phone_*`, iPhone/screen recording/tapping loops), interactive GUI/browser automation (`mac_input`, `browser_click`, `browser_type`), bulk web scraping/crawling/batch extraction, read-only lookups/audits/mockups/research/triage, AND simple/bounded UI, CSS, layout, spacing, alignment, copy, button/badge, icon/SVG, or 1–2 file tweaks. Reserve flagship models (`medium` or `high`) strictly for complex multi-file architecture, concurrency/distributed state, subtle debugging, ML/math/compilers, security, or high-risk migrations — avoid `xhigh`/`max` on routine subagents.\n\
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort (or `\"auto\"` for adaptive routing) to match task complexity and conserve weekly quota instead of inheriting a flagship model blindly. {bias_rule}\n\
          - Split unrelated deliverables (e.g. website/UI edits vs long video renders or ML training) into separate disjoint subagents with minimal `writes[]` so fast tracks run in parallel instead of queueing behind slow jobs.\n\
-         - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
+         - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n",
+        cost_bias.as_str()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Db, hive::Engine};
+    use serde_json::json;
+
+    #[test]
+    fn cost_bias_defaults_fast_and_respects_hive_config_override() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        assert_eq!(resolve_cost_bias(&hive), CostBias::Fast);
+        let parent = json!({"provider": "antigravity", "model": "gemini-4-neon", "effort": "high"});
+        assert!(build_runtime_model_guidance(&hive, &parent, false).contains("cost_bias=`fast`"));
+        let _ = crate::ops::put_object(&hive, &json!({"kind": "hive_config", "scope": "model_cost_bias", "status": "open", "title": "Model cost bias", "data": {"cost_bias": "quality"}}));
+        assert_eq!(resolve_cost_bias(&hive), CostBias::Quality);
+        let qg = build_runtime_model_guidance(&hive, &parent, false);
+        assert!(qg.contains("cost_bias=`quality`") && qg.contains("Prioritize quality"));
+    }
 }

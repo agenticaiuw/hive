@@ -40,10 +40,12 @@ pub use intent_alignment::{
     check_task_outcome_alignment_with_policy, check_task_outcome_alignment_with_policy_and_paths,
     detect_single_instance_defect,
 };
+// @synthesis: Re-export configurable OutcomeHygieneLimits and check_outcome_hygiene_with_limits.
 pub use outcome_hygiene::{
     check_outcome_hygiene, check_outcome_hygiene_for_task, check_outcome_hygiene_for_task_db,
-    check_research_outcome_actionability, check_unmet_owner_prereq, is_hollow_meta_stub,
-    is_research_or_audit_task, strip_markdown_code,
+    check_outcome_hygiene_with_limits, check_research_outcome_actionability,
+    check_unmet_owner_prereq, is_hollow_meta_stub, is_research_or_audit_task, strip_markdown_code,
+    OutcomeHygieneLimits,
 };
 pub use preference_cues::{
     detect_durable_rule_cue, detect_implicit_workflow_preference, extract_workflow_directive_stem,

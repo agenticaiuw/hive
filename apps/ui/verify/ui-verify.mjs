@@ -90,7 +90,8 @@ const FIXTURE_PROJECTS = [{ slug: 'demo-app', name: 'Demo App', path: '/tmp/demo
 const FIXTURE_APPS = [{ slug: 'code-atlas', title: 'Code Atlas', kind: 'addon', description: 'Visual dependency map for repositories.' }, { slug: 'notes-board', title: 'Notes Board', kind: 'app', description: 'Structured workspace notes and checklists.' }];
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.woff2': 'font/woff2', '.png': 'image/png', '.json': 'application/json' };
 const server = http.createServer((req, res) => {
-  const p = new URL(req.url, 'http://127.0.0.1').pathname;
+  const reqUrl = new URL(req.url, 'http://127.0.0.1');
+  const p = reqUrl.pathname;
   const sendFile = fp => { res.writeHead(200, { 'Content-Type': MIME[path.extname(fp)] || 'application/octet-stream' }); res.end(fs.readFileSync(fp)); };
   if (p === '/' || p === '/index.html') return sendFile(path.join(DIST, 'index.html'));
   if (p === '/api/knowledge/view') {
@@ -105,7 +106,26 @@ const server = http.createServer((req, res) => {
   const API = {
     '/manifest.json': { name: 'Hive' }, '/api/me': { ok: true }, '/api/dev-mode': { enabled: false, developer_mode: false },
     '/api/drafts': { drafts: {} }, '/api/models': {}, '/api/autonomy': { autonomy_mode: 'standard', approval_policies: [] },
-    '/api/rules': [{ id: 1, scope: '', text: 'Keep summaries crisp' }, { id: 2, scope: 'project:demo-app', text: 'Keep row density compact' }], '/api/rules/triage': { clusters: [], total: 0 },
+    // @synthesis: Enrich Tier 2 /api/rules fixture to cover active, proposed, and triage rule states.
+    '/api/rules': reqUrl.searchParams.get('status') === 'proposed'
+      ? [
+          { id: 11, scope: '', text: 'Prefer plain local dates over raw UTC timestamps', source_kind: 'owner_prompt', status: 'proposed', dry_run: { clean: true, false_positive_count: 0, summary: 'No conflicts found.' } },
+          { id: 12, scope: 'project:demo-app', text: 'Collapse secondary diff details by default', source_kind: 'owner_prompt', status: 'proposed', dry_run: { clean: false, false_positive_count: 1, summary: '1 match in recent commits.' } },
+        ]
+      : [
+          { id: 1, scope: '', text: 'Keep summaries crisp' },
+          { id: 2, scope: 'project:demo-app', text: 'Keep row density compact' },
+        ],
+    '/api/rules/triage': {
+      clusters: [{
+        id: 'dup-demo-1', cluster_id: 'dup-demo-1', entity_kind: 'rule', kind: 'duplicate_rules',
+        title: 'Keep row density compact', reason: 'Near-duplicate active rules',
+        recommended_action: 'merge_keep_primary', merged_text: 'Keep row density compact',
+        proposed_scope: 'project:demo-app',
+        items: [{ id: 2, text: 'Keep row density compact', scope: 'project:demo-app' }, { id: 3, text: 'Keep demo-app rows compact', scope: 'project:demo-app' }],
+      }],
+      total: 1,
+    },
     '/api/settings/design-pack': { ok: true, found: true, anti_slop_enabled: true, pack: { palette: { dark_mode_default: false, enforce_dark_canvas: false, primary_accent: '#5B9BF8' }, typography: { primary_font: 'Inter', max_font_sizes: 4 }, density: { max_card_words: 90, max_section_words: 140, max_card_elements: 18, max_viewport_controls: 45, max_row_lines: 3 } }, design_rules: [] },
     '/api/accounts': { accounts: [], health: {} }, '/api/voice/status': { vm_installed: true }, '/api/tts/status': { vm_installed: true },
     '/api/settings/catalog': { settings: [{ key: 'auto_verify', title: 'Auto verify', summary: 'Run deterministic checks before finishing', kind: 'toggle', section: 'general', current: true }] },
@@ -409,6 +429,20 @@ try {
     return { promptsActive, traceOpen, launcher, subOk };
   })()` })).result?.value;
   if (!projRes?.promptsActive || !projRes?.traceOpen || !projRes?.launcher || !projRes?.subOk) failures.push(`interactive: project prompt timeline + right-panel flow failed (${JSON.stringify(projRes)})`);
+
+  await cdp('Page.navigate', { url: `${base}/` });
+  await waitReady('[data-view="home"]');
+  await cdp('Runtime.evaluate', { expression: `Array.from(document.querySelectorAll('.sb-foot button')).find(b => /Settings/i.test(b.textContent || ''))?.click(); setTimeout(() => document.querySelector('[data-settings-tab="rules"]')?.click(), 60);` });
+  await waitReady('[data-triage-cluster="dup-demo-1"]');
+  const rulesRes = (await cdp('Runtime.evaluate', { returnByValue: true, expression: `(() => ({
+    activeCount: document.querySelectorAll('[data-active-rule]').length,
+    proposedCount: document.querySelectorAll('[data-proposed-rule]').length,
+    triageCount: document.querySelectorAll('[data-triage-cluster]').length,
+    expandedIdle: document.querySelectorAll('[data-proposed-actions],[data-triage-actions]').length,
+  }))()` })).result?.value;
+  if (rulesRes?.activeCount < 2 || rulesRes?.proposedCount < 2 || rulesRes?.triageCount < 1 || rulesRes?.expandedIdle !== 0) {
+    failures.push(`interactive: /api/rules active+proposed+triage fixture check failed (${JSON.stringify(rulesRes)})`);
+  }
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);

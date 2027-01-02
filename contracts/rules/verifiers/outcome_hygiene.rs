@@ -135,9 +135,25 @@ pub fn check_research_outcome_actionability(title: &str, quote: &str, outcome: &
     Some("Research/audit/recommendation outcome cannot end in an unlinked prose dead-end: when cleanup or implementation choices exist, ask the owner via `end_tasks(..., status=\"waiting_for_owner\", why=..., need=..., options=[...])` (`done=false, options=[...]`) or attach a non-blocking `follow_up={question, options}` decision card on `end_tasks(done=true)`; otherwise register follow-up task(s) via `add_tasks` and link `[Task title](hive://task/<id>)`, or explicitly confirm `fixed in ...` / `removed in ...` / `no action required` / `no follow-up needed`.".into())
 }
 
+/// Configurable word-cap thresholds for `<details>` outcome hygiene checks (`0` disables a cap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutcomeHygieneLimits {
+    pub inverted_min_words: usize,
+    pub max_above_details_words: usize,
+}
+
+impl Default for OutcomeHygieneLimits {
+    fn default() -> Self { Self { inverted_min_words: 75, max_above_details_words: 120 } }
+}
+
 /// Rejects outcomes that hide screenshots/images/videos or primary answers/root causes inside `<details>`,
 /// or invert `<details>` by putting a wall of prose above a shorter collapsed block.
 pub fn check_outcome_hygiene(text: &str) -> Option<String> {
+    check_outcome_hygiene_with_limits(text, OutcomeHygieneLimits::default())
+}
+
+/// Same as `check_outcome_hygiene` with configurable/opt-out word-cap thresholds (`0` disables a cap).
+pub fn check_outcome_hygiene_with_limits(text: &str, limits: OutcomeHygieneLimits) -> Option<String> {
     if is_hollow_meta_stub(text) { return Some("Hollow meta-stub outcome rejected: write the verified findings, root cause, or concrete changes directly instead of a pointer like 'submitted via end_turn'.".into()); }
     let clean = strip_markdown_code(text); let low = clean.to_ascii_lowercase();
     let (first_open, _) = find_tag_ci(&clean, &low, 0, "<details")?;
@@ -175,7 +191,9 @@ pub fn check_outcome_hygiene(text: &str) -> Option<String> {
     if details_has_primary && !above_has_visual && (above_words < 20 || !has_causal_explanation(&above_low)) {
         return Some("Do not hide primary answers, root causes, or key takeaways inside `<details>`: put the direct answer, root cause, and fix visibly at the top, and reserve `<details>` strictly for secondary logs or raw reference dumps.".into());
     }
-    ((above_words >= 75 && above_words > details_words) || above_words > 120).then(|| "Outcome is inverted: keep the top visible takeaway to 1-3 short scannable lines (no wall of prose above `<details>`), keep screenshots/visuals visible above `<details>`, and only use `<details>` for genuinely longer secondary technical reference (omit `<details>` when already brief).".into())
+    let too_inverted = limits.inverted_min_words > 0 && above_words >= limits.inverted_min_words && above_words > details_words;
+    let too_long = limits.max_above_details_words > 0 && above_words > limits.max_above_details_words;
+    (too_inverted || too_long).then(|| "Outcome is inverted: keep the top visible takeaway to 1-3 short scannable lines (no wall of prose above `<details>`), keep screenshots/visuals visible above `<details>`, and only use `<details>` for genuinely longer secondary technical reference (omit `<details>` when already brief).".into())
 }
 
 /// Checks outcome hygiene plus task-specific substance & research actionability guards.
@@ -233,4 +251,17 @@ pub fn check_unmet_owner_prereq(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn outcome_hygiene_limits_support_custom_and_opt_out_thresholds() {
+        let inverted = format!("{}<details><summary>Log</summary>ok</details>", "word ".repeat(85));
+        assert!(check_outcome_hygiene(&inverted).is_some());
+        assert!(check_outcome_hygiene_with_limits(&inverted, OutcomeHygieneLimits { inverted_min_words: 0, max_above_details_words: 0 }).is_none());
+        assert!(check_outcome_hygiene_with_limits(&inverted, OutcomeHygieneLimits { inverted_min_words: 100, max_above_details_words: 120 }).is_none());
+    }
 }

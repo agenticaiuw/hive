@@ -4,6 +4,39 @@
 
 const MAX_WORDS: usize = 140;
 const MAX_BLOCK_WORDS: usize = 24;
+const MIN_DENSITY_CHECK_WORDS: usize = 70;
+const MAX_WORDS_PER_PRIMITIVE: usize = 40;
+
+// @synthesis: Make Workspace prose/block/density numeric caps configurable via ViewDensityLimits and optional env overrides.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewDensityLimits {
+    pub max_words: usize,
+    pub max_block_words: usize,
+    pub min_density_check_words: usize,
+    pub max_words_per_primitive: usize,
+}
+
+impl Default for ViewDensityLimits {
+    fn default() -> Self {
+        Self {
+            max_words: MAX_WORDS,
+            max_block_words: MAX_BLOCK_WORDS,
+            min_density_check_words: MIN_DENSITY_CHECK_WORDS,
+            max_words_per_primitive: MAX_WORDS_PER_PRIMITIVE,
+        }
+    }
+}
+
+impl ViewDensityLimits {
+    /// Reads optional numeric overrides from environment (`0` disables a cap).
+    pub fn from_env() -> Self {
+        let mut l = Self::default();
+        if let Some(v) = std::env::var("HIVE_VIEW_MAX_WORDS").ok().and_then(|x| x.trim().parse().ok()) { l.max_words = v; }
+        if let Some(v) = std::env::var("HIVE_VIEW_MAX_BLOCK_WORDS").ok().and_then(|x| x.trim().parse().ok()) { l.max_block_words = v; }
+        if let Some(v) = std::env::var("HIVE_VIEW_MAX_WORDS_PER_PRIMITIVE").ok().and_then(|x| x.trim().parse().ok()) { l.max_words_per_primitive = v; }
+        l
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ViewMetrics { pub prose_words: usize, pub max_block_words: usize, pub primitives: usize, pub editable_textareas: usize, pub has_state_sync: bool }
@@ -106,6 +139,10 @@ pub fn validate_task_view_with_rules(html: &str, rules: &[Value]) -> Result<(), 
 }
 
 pub fn validate_task_view_with_policy(html: &str, policy: HtmlSurfacePolicy) -> Result<(), String> {
+    validate_task_view_with_limits(html, policy, ViewDensityLimits::from_env())
+}
+
+pub fn validate_task_view_with_limits(html: &str, policy: HtmlSurfacePolicy, limits: ViewDensityLimits) -> Result<(), String> {
     if html.trim().is_empty() { return Ok(()); }
     let low = html.to_ascii_lowercase();
     if low.contains("<script") && (low.contains("src=\"http") || low.contains("src='http")) || (low.contains("<link") && (low.contains("href=\"http") || low.contains("href='http"))) {
@@ -123,13 +160,13 @@ pub fn validate_task_view_with_policy(html: &str, policy: HtmlSurfacePolicy) -> 
     if m.primitives == 0 {
         return Err("Workspace rejected: 0 visual, media, or direct-manipulation primitives (looks like a static text report). Workspaces are for visual artifacts (images/audio/video, interactive SVG/Canvas/hive.viz diagrams, manipulation controls, or a localhost embed) — put task status in `end_tasks`, or omit `task_view` when this task has no visual artifact.".into());
     }
-    if m.prose_words > MAX_WORDS {
-        return Err(format!("Workspace rejected: too text-heavy ({} uncollapsed words, limit {MAX_WORDS}). Keep the canvas visual and move explanations/specs into `<details>` or Tasks `outcome`.", m.prose_words));
+    if limits.max_words > 0 && m.prose_words > limits.max_words {
+        return Err(format!("Workspace rejected: too text-heavy ({} uncollapsed words, limit {}). Keep the canvas visual and move explanations/specs into `<details>` or Tasks `outcome`.", m.prose_words, limits.max_words));
     }
-    if m.max_block_words > MAX_BLOCK_WORDS {
-        return Err(format!("Workspace rejected: uncollapsed paragraph/bullet has {} words (limit {MAX_BLOCK_WORDS}). Keep visible labels crisp (1–2 lines) and tuck details into `<details>`.", m.max_block_words));
+    if limits.max_block_words > 0 && m.max_block_words > limits.max_block_words {
+        return Err(format!("Workspace rejected: uncollapsed paragraph/bullet has {} words (limit {}). Keep visible labels crisp (1–2 lines) and tuck details into `<details>`.", m.max_block_words, limits.max_block_words));
     }
-    if m.prose_words > 70 && m.prose_words > m.primitives * 40 {
+    if limits.max_words_per_primitive > 0 && m.prose_words > limits.min_density_check_words && m.prose_words > m.primitives * limits.max_words_per_primitive {
         return Err(format!("Workspace rejected: low visual-to-text density ({} uncollapsed words across {} visual/control primitive(s)). Show the artifact visually or defer prose to `<details>` / Tasks.", m.prose_words, m.primitives));
     }
     if m.editable_textareas > 0 && !m.has_state_sync {
@@ -174,5 +211,13 @@ mod tests {
         let dropdown_rule = vec![serde_json::json!({"id": 2, "active": 1, "text": "Never use default OS dropdowns or <select>"})];
         assert!(validate_outcome_html_with_rules(light_select, &dropdown_rule).unwrap_err().contains("<select>"));
         assert!(validate_task_view_with_rules(light_select, &dropdown_rule).unwrap_err().contains("<select>"));
+    }
+
+    #[test]
+    fn view_density_limits_support_opt_out_and_custom_caps() {
+        let long_li = format!(r#"<svg><rect width="10" height="10"/></svg><ul><li>{}</li></ul>"#, "verbose bullet explanation text ".repeat(15));
+        assert!(validate_task_view_with_limits(&long_li, HtmlSurfacePolicy::default(), ViewDensityLimits::default()).is_err());
+        let relaxed = ViewDensityLimits { max_words: 0, max_block_words: 0, min_density_check_words: 70, max_words_per_primitive: 0 };
+        assert!(validate_task_view_with_limits(&long_li, HtmlSurfacePolicy::default(), relaxed).is_ok());
     }
 }

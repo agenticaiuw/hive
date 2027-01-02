@@ -5,6 +5,13 @@ use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+pub const DEFAULT_MAX_TASKS_PER_QUOTE: usize = 3;
+
+/// Optional env override (`HIVE_MAX_TASKS_PER_QUOTE`; `0` disables the duplicate-quote cap).
+fn max_tasks_per_quote() -> usize {
+    std::env::var("HIVE_MAX_TASKS_PER_QUOTE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MAX_TASKS_PER_QUOTE)
+}
+
 fn is_synthetic_approval_owner_log(trimmed: &str) -> bool {
     [
         "Approved & running ",
@@ -140,9 +147,10 @@ impl Hive {
                 if st == "done" && (turn_started_at <= 0 || row_at < turn_started_at) { continue; }
                 *existing_counts.entry(nq).or_insert(0) += 1;
             }
+            let max_per_quote = max_tasks_per_quote();
             for (nq, add_cnt) in &batch_quote_counts {
                 let total_cnt = existing_counts.get(nq).copied().unwrap_or(0) + *add_cnt;
-                if total_cnt >= 3 {
+                if max_per_quote > 0 && total_cnt >= max_per_quote {
                     return Err(format!(
                         "Cannot explode one owner prompt into {total_cnt} checklist tasks cloning the exact same quote (\"{}\"). Record 1 task per distinct owner ask, and use `spawn_subagent` for parallel implementation workstreams instead of creating multiple checklist tasks from the same owner quote.",
                         short(nq, 80)

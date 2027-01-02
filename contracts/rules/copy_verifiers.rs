@@ -189,22 +189,30 @@ pub fn check_raw_utc_timestamps(text: &str, owner_tz_label: Option<&str>, owner_
     let tz = owner_tz_label.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("the owner's active device timezone");
     (!hits.is_empty()).then(|| format!("Raw UTC/GMT timestamp(s) ({}) found in owner-facing text: convert all timestamps, timelines, and ETAs into {tz} before replying or completing.", hits.join(", ")))
 }
+// @synthesis: Parameterize option detail length/line caps via check_option_detail_concise_with_limits (0 disables caps).
 pub const MAX_OPTION_DETAIL_CHARS: usize = 180;
+pub const MAX_OPTION_DETAIL_LINES: usize = 2;
 
-/// Enforces crisp scannable `options[].detail` lengths on decision cards (<= 180 chars and <= 2 lines)
-/// so agents keep full rationale in `outcome` instead of stuffing essay walls inside option buttons.
-pub fn check_option_detail_concise(label: &str, detail: &str) -> Option<String> {
+/// Enforces crisp scannable `options[].detail` lengths on decision cards with configurable limits
+/// (`0` disables the respective cap so callers or user settings can opt out).
+pub fn check_option_detail_concise_with_limits(label: &str, detail: &str, max_chars: usize, max_lines: usize) -> Option<String> {
     let trimmed = detail.trim();
-    if trimmed.is_empty() { return None; }
+    if trimmed.is_empty() || (max_chars == 0 && max_lines == 0) { return None; }
     let chars = trimmed.chars().count();
     let lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
-    if chars > MAX_OPTION_DETAIL_CHARS || lines > 2 {
+    if (max_chars > 0 && chars > max_chars) || (max_lines > 0 && lines > max_lines) {
         return Some(format!(
-            "Option \"{}\" `detail` is too long ({chars} chars, {lines} line(s); max {MAX_OPTION_DETAIL_CHARS} chars and <= 2 lines). Keep option card details to 1 crisp line and put full rationale in `outcome`.",
+            "Option \"{}\" `detail` is too long ({chars} chars, {lines} line(s); max {max_chars} chars and <= {max_lines} lines). Keep option card details to 1 crisp line and put full rationale in `outcome`.",
             hive_protocol::short(label.trim(), 48)
         ));
     }
     None
+}
+
+/// Enforces crisp scannable `options[].detail` lengths on decision cards (<= 180 chars and <= 2 lines)
+/// so agents keep full rationale in `outcome` instead of stuffing essay walls inside option buttons.
+pub fn check_option_detail_concise(label: &str, detail: &str) -> Option<String> {
+    check_option_detail_concise_with_limits(label, detail, MAX_OPTION_DETAIL_CHARS, MAX_OPTION_DETAIL_LINES)
 }
 
 pub fn eval_schema_check(fn_name: &str, text: &str, owner_tz_label: Option<&str>, owner_offset_mins: Option<i32>) -> Option<String> {
@@ -267,5 +275,8 @@ mod tests {
         assert!(check_option_detail_concise("Full rewrite", wall).unwrap().contains("too long"));
         let three_lines = "First point\nSecond point\nThird point";
         assert!(check_option_detail_concise("Multi", three_lines).unwrap().contains("3 line(s)"));
+        assert!(check_option_detail_concise_with_limits("Full rewrite", wall, 0, 2).is_none());
+        assert!(check_option_detail_concise_with_limits("Multi", three_lines, 180, 0).is_none());
+        assert!(check_option_detail_concise_with_limits("Full rewrite", wall, 0, 0).is_none());
     }
 }
