@@ -601,4 +601,22 @@ describe('Wave 2 Part A: Rich Markdown, Lightbox, StructuredReviewCard, and Task
     expect(onlightbox).toHaveBeenCalledTimes(1);
     unmount(view);
   });
+
+  it('exposes Archive button in TaskDetailView header for done and open tasks', async () => {
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const onarchive = vi.fn();
+    const v1 = mount(TaskDetailView, {
+      target: host,
+      props: {
+        task: { id: 83, title: 'Finished item', status: 'done' },
+        outcome: { id: 83, title: 'Finished item', status: 'done', outcome: 'Done body' },
+        devMode: false, now: 1_700_000_000_000,
+        onback: vi.fn(), onopenfile: vi.fn(), onopeninspector: vi.fn(), oneditsettings: vi.fn(), onlightbox: vi.fn(), onquote: vi.fn(), onarchive,
+      },
+    });
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-archive-task="1"]')!.click();
+    expect(onarchive).toHaveBeenCalledWith(83);
+    unmount(v1);
+  });
 });

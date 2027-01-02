@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { fetchSubagentById, fetchSubagentHistory } from '../../lib/api/client.js';
+  import { archiveTask, fetchSubagentById, fetchSubagentHistory } from '../../lib/api/client.js';
   import { applyTaskSetting, endTask, markTaskReviewStatus, type ExtendedOutcomeRevision, type ExtendedTaskOutcome, type TaskSettingControl } from '../../lib/api/task-api.js';
   import { hiveNative } from '../../lib/bridge.js';
   import type { InlineQuotePayload } from '../../lib/types/composer.js';
@@ -17,13 +17,13 @@
   type OutcomeFile = { path: string; added?: number; removed?: number; diff?: string };
   type DetailOutcome = (TaskOutcome | ExtendedTaskOutcome) & { files?: OutcomeFile[]; setting_controls?: TaskSettingControl[]; controls?: TaskSettingControl[]; quote?: string; depends_on?: number | number[]; depends_on_ids?: number[]; depends_on_titles?: string[]; blocked_by?: number[]; needs_is_error?: boolean; provider?: string };
   export interface SameProjectStepper { index: number; total: number; canPrev: boolean; canNext: boolean; }
-  let { task, outcome, subagent = null, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onsubmitting, onrollback, onsubmitted, onend, ontoggleread }: {
+  let { task, outcome, subagent = null, loading = false, devMode, now, showInlineNav = true, stepper = null, onback, onopenfile, onopeninspector, oneditsettings, onopenhivelink, onlightbox, onquote, onopentask, onstep, onpark, onresume, onsubmitting, onrollback, onsubmitted, onend, ontoggleread, onarchive }: {
     task: HiveTask; outcome: DetailOutcome | null; subagent?: HiveSubagent | null; loading?: boolean; devMode: boolean; now: number; showInlineNav?: boolean; stepper?: SameProjectStepper | null;
     onback: () => void; onopenfile: (opts: { path: string; taskId?: number; commit?: string; diff?: string; line?: number }) => void;
     onopeninspector: (tid: number) => void; oneditsettings: (focus: string) => void; onopenhivelink?: (href: string) => void;
     onlightbox: (img: { src: string; alt: string; items?: Array<{ src: string; alt: string }> }) => void; onquote: (q: InlineQuotePayload) => void;
     onopentask?: (taskId: number) => void; onstep?: (delta: -1 | 1) => void; onpark?: (taskId: number) => void; onresume?: (taskId: number) => void;
-    onsubmitting?: (taskId: number) => void; onrollback?: (taskId: number) => void; onsubmitted?: (taskId: number) => void; onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void;
+    onsubmitting?: (taskId: number) => void; onrollback?: (taskId: number) => void; onsubmitted?: (taskId: number) => void; onend?: (taskId: number) => void; ontoggleread?: (taskId: number, reviewed: boolean) => void; onarchive?: (taskId: number) => void;
   } = $props();
 
   let detailEl = $state<HTMLDivElement | null>(null), lastTid = 0, baseSig = '';
@@ -183,6 +183,7 @@
   }
   const handleMarkDone = async (): Promise<void> => { if (busyAct) return; busyAct = true; try { if (onend) onend(task.id); else await endTask(task.id); markedDone = true; } finally { busyAct = false; } };
   const handleToggleUnread = async (): Promise<void> => { if (busyAct) return; busyAct = true; const nxt = !markedUnread; try { if (ontoggleread) ontoggleread(task.id, !nxt); else await markTaskReviewStatus(task.id, !nxt); markedUnread = nxt; } finally { busyAct = false; } };
+  const handleArchive = async (): Promise<void> => { if (busyAct) return; busyAct = true; try { if (onarchive) onarchive(task.id); else { await archiveTask(task.id); onback(); } } finally { busyAct = false; } };
   const isCtrlOn = (c: TaskSettingControl): boolean => appliedCtrl[`${c.key}:${c.target_value ?? ''}`] ?? Boolean(c.active);
   async function toggleControl(c: TaskSettingControl): Promise<void> { const k = `${c.key}:${c.target_value ?? ''}`, nxt = !isCtrlOn(c); let extra = c.extra; if (extra == null && c.extra_json) try { extra = JSON.parse(c.extra_json); } catch {} await applyTaskSetting(c.key, nxt ? (c.target_value ?? true) : (c.undo_value ?? false), extra, task.id); appliedCtrl = { ...appliedCtrl, [k]: nxt }; }
   function handleKeydown(e: KeyboardEvent): void {
@@ -217,6 +218,7 @@
       <div class="td-acts">
         <button type="button" class={['btn ghost td-act', speaking && 'accent-on']} data-listen-toggle="1" aria-pressed={speaking} title="Listen (⌘L)" onclick={toggleListen}><span>{speaking ? 'Stop' : 'Listen'}</span><span class="kbd-hint">⌘L</span></button>
         {#if effStatus !== 'done'}<button type="button" class="btn ghost td-act" data-mark-done="1" disabled={busyAct} onclick={() => void handleMarkDone()}>Mark done</button>{:else}<button type="button" class="btn ghost td-act" data-mark-unread="1" disabled={busyAct} onclick={() => void handleToggleUnread()}>{markedUnread ? 'Mark read' : 'Mark unread'}</button>{/if}
+        <button type="button" class="btn ghost td-act" data-archive-task="1" disabled={busyAct} onclick={() => void handleArchive()}>Archive</button>
         {#if devMode}<button type="button" class="btn ghost td-act" data-open-dev-inspector="1" onclick={() => onopeninspector(task.id)}>Inspect</button>{/if}
       </div>
     </div>

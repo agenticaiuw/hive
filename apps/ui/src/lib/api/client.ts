@@ -199,5 +199,6 @@ export const transferSessionRunner = (taskId: number, target: 'hive' | 'external
 export const assignFolder = (taskId: number, folder: string, node = 'mac'): Promise<unknown> => post(`/api/tasks/${taskId}/assign-folder`, { folder, path: folder, node });
 export const archiveProject = (slug: string): Promise<unknown> => post(`/api/projects/${encodeURIComponent(slug)}/archive`, { slug });
 export const retireSession = (taskId: number): Promise<unknown> => post(`/api/tasks/${taskId}/drop`, {});
+export const archiveTask = (taskId: number): Promise<{ ok?: boolean; archived?: boolean; task_id?: number }> => post(`/api/tasks/${taskId}/archive`, {});
 export const pinTask = (taskId: number, pinned: boolean): Promise<unknown> => post(`/api/tasks/${taskId}/pin`, { pinned });
 export const respondApproval = (id: string, decision: 'approve' | 'comment' | 'ignore', comment = ''): Promise<unknown> => post(`/api/approvals/${encodeURIComponent(id)}/decide`, { action: decision, decision, approved: decision === 'approve', comment });

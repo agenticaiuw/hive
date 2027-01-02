@@ -1066,4 +1066,47 @@ describe('Shell Navigation, Mac WKWebView Bridge, and URL Hash Isolation Parity'
       unmount(app);
     }
   });
+
+  it('archives a single task from TaskContextMenu and TaskDetailView back to the project tab without dropping siblings', async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), method: init?.method || 'GET' });
+      return okJson({ ok: true, archived: true, projects: [], tasks: [], subagents: [], approvals: [], nodes: [] });
+    }));
+    const store = createHiveStore(localStorage), rp = createRightPanelStore(localStorage);
+    const bridge = createHiveNativeBridge({ __hiveNativePlatform: 'mac' });
+    store.setStateForTest({
+      projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive' }],
+      tasks: [
+        { id: 101, agent_id: 5, project: 'hive', title: 'Keep sibling', status: 'done', updated: 2000, completed_at: 2000, reviewed_at: 2000 },
+        { id: 102, agent_id: 5, project: 'hive', title: 'Archive me', status: 'done', updated: 3000, completed_at: 3000, reviewed_at: 3000 },
+      ],
+      subagents: [], approvals: [],
+    });
+    const host = document.createElement('div'); document.body.appendChild(host);
+    const app = mount(App, { target: host, props: { store, rp, nativeBridge: bridge, disablePolling: true } });
+    try {
+      store.openProject('hive', 'done'); flushSync();
+      // Open context menu on #102 and click Archive task
+      host.querySelector<HTMLElement>('[data-task-row="102"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+      flushSync();
+      host.querySelector<HTMLButtonElement>('[data-action="archive-task"]')!.click();
+      await Promise.resolve(); flushSync();
+      expect(calls.some((c) => c.url === '/api/tasks/102/archive' && c.method === 'POST')).toBe(true);
+      expect(store.projectTasks.map((t) => t.id)).toEqual([101]);
+
+      // Open #101 detail and click Archive -> returns to hive Done tab (not Home)
+      store.openTask(101); flushSync();
+      host.querySelector<HTMLButtonElement>('[data-archive-task="1"]')!.click();
+      await Promise.resolve(); flushSync();
+      expect(calls.some((c) => c.url === '/api/tasks/101/archive' && c.method === 'POST')).toBe(true);
+      expect(store.route).toBe('project');
+      expect(store.projectSlug).toBe('hive');
+      expect(store.projectTab).toBe('done');
+      expect(store.selectedTaskId).toBeNull();
+      expect(store.projectTasks).toHaveLength(0);
+    } finally {
+      unmount(app);
+    }
+  });
 });
