@@ -1,9 +1,8 @@
 //! Authenticated Autopilot, LAN status, generated Mac apps, profile download, and Santa admin routes.
 
-use super::profiles::{
-    build_ios_applock_wake_profile, build_ios_autopilot_profile, build_macos_autopilot_profile,
-    build_pkg_manifest_plist, build_windows_extension_policy_ps1, IOS_APPLOCK_ID,
-};
+use super::enrollment::{build_enrollment_profile, pkg_metadata, serve_hive_pkg};
+use super::profiles::{build_ios_applock_wake_profile, build_ios_autopilot_profile, build_macos_autopilot_profile_with_mode, build_pkg_manifest_plist, build_windows_extension_policy_ps1, IOS_APPLOCK_ID};
+use super::santa_policy::{load_policy, policy_santa_mode, public_policy_json, save_policy};
 use super::{
     allow_santa_rule, config_json, enqueue_command, ensure_crx3, load_config, s, save_config,
     supervision_benefits_summary, MdmCtx,
@@ -67,26 +66,30 @@ pub fn handle_admin(ctx: &MdmCtx<'_>, req: &Req, parts: &[&str], b: &Value) -> O
             let santa_events = ctx.db.all("select machine_id, kind, detail, at from santa_events order by id desc limit 20", &[]);
             let rootd_socket = Path::new("/var/run/hive-rootd.sock").exists();
             Some(Res::json(&json!({
-                "config": config_json(&cfg),
-                "crx": crx,
-                "rootd_installed": rootd_socket,
-                "devices": devices,
-                "commands": commands,
-                "santa_rules": santa_rules,
-                "santa_events": santa_events,
-                "supervision_guide": supervision_benefits_summary()
+                "config": config_json(&cfg), "policy": public_policy_json(&load_policy(ctx.db)), "crx": crx,
+                "rootd_installed": rootd_socket, "devices": devices, "commands": commands,
+                "santa_rules": santa_rules, "santa_events": santa_events, "supervision_guide": supervision_benefits_summary()
             })))
         }
+        ("GET", ["api", "autopilot", "policy"]) => Some(Res::json(&json!({"ok": true, "policy": public_policy_json(&load_policy(ctx.db))}))),
+        ("POST", ["api", "autopilot", "policy"]) => Some(save_policy(ctx.db, b).map(|p| Res::json(&json!({"ok": true, "policy": public_policy_json(&p)}))).unwrap_or_else(|e| Res::err(400, &e))),
         ("POST", ["api", "autopilot", "config"]) => {
             let cfg = save_config(ctx.db, b);
             Some(Res::json(&json!({"ok": true, "config": config_json(&cfg)})))
         }
         ("GET", ["api", "autopilot", "profile", "macos.mobileconfig"]) => {
-            let cfg = load_config(ctx.db);
+            let (cfg, policy) = (load_config(ctx.db), load_policy(ctx.db));
             let ext_id = ensure_crx3(ctx.db, ctx.state, ctx.repo, None).ok().map(|(_, id, _)| id);
-            let xml = build_macos_autopilot_profile(&cfg, ext_id.as_deref());
-            Some(Res::new(200, "application/x-apple-aspen-config", xml).header("Content-Disposition", "attachment; filename=\"Hive-Autopilot-macOS.mobileconfig\""))
+            Some(Res::new(200, "application/x-apple-aspen-config", build_macos_autopilot_profile_with_mode(&cfg, ext_id.as_deref(), policy_santa_mode(&policy))).header("Content-Disposition", "attachment; filename=\"Hive-Autopilot-macOS.mobileconfig\""))
         }
+        ("GET", ["api", "autopilot", "profile", "enrollment.mobileconfig"]) => {
+            let (cfg, policy, edge) = (load_config(ctx.db), load_policy(ctx.db), crate::db::config::load_edge_config(ctx.db).worker_url);
+            Some(match build_enrollment_profile(&cfg, &policy, (!edge.is_empty()).then_some(edge.as_str())) {
+                Ok(xml) => Res::new(200, "application/x-apple-aspen-config", xml).header("Content-Disposition", "attachment; filename=\"Hive-MDM-Enrollment.mobileconfig\""),
+                Err(e) => Res::err(400, &e),
+            })
+        }
+        ("GET", ["api", "autopilot", "Hive.pkg"]) => Some(serve_hive_pkg(&load_policy(ctx.db))),
         ("GET", ["api", "autopilot", "profile", "ios.mobileconfig"]) => {
             Some(Res::new(200, "application/x-apple-aspen-config", build_ios_autopilot_profile()).header("Content-Disposition", "attachment; filename=\"Hive-Autopilot-iOS.mobileconfig\""))
         }
@@ -97,10 +100,10 @@ pub fn handle_admin(ctx: &MdmCtx<'_>, req: &Req, parts: &[&str], b: &Value) -> O
             Some(Res::new(200, "text/plain; charset=utf-8", build_windows_extension_policy_ps1(host, &ext_id)).header("Content-Disposition", "attachment; filename=\"Hive-Browser-Extension-Policy.ps1\""))
         }
         ("GET", ["api", "autopilot", "pkg-manifest.plist"]) => {
-            let cfg = load_config(ctx.db);
+            let (cfg, policy) = (load_config(ctx.db), load_policy(ctx.db));
             let host = if cfg.server_host.is_empty() { "127.0.0.1:8790" } else { &cfg.server_host };
-            let url = format!("https://{host}/api/autopilot/Hive.pkg");
-            Some(Res::new(200, "application/xml; charset=utf-8", build_pkg_manifest_plist(&url, ctx.version, "", 0)))
+            let (sha256, size) = pkg_metadata(&policy);
+            Some(Res::new(200, "application/xml; charset=utf-8", build_pkg_manifest_plist(&format!("https://{host}/api/autopilot/Hive.pkg"), ctx.version, &sha256, size)))
         }
         ("POST", ["api", "autopilot", "devices", udid, "command"]) => {
             let ctype = s(&b["command_type"]);

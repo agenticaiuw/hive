@@ -1,9 +1,11 @@
 //! Public Apple MDM/DDM, North Pole Security Santa Sync, and self-hosted CRX3 routes.
 
+use super::auth::{check_device_auth, DeviceEndpoint};
 use super::profiles::{
     build_crx_updates_xml, build_ddm_activation, build_ddm_safari_declaration,
     build_mdm_command_plist, hex_short, plist_extract,
 };
+use super::santa_policy::{build_preflight_response, build_watch_items, load_policy, policy_santa_mode};
 use super::{db_upsert_device, ensure_crx3, load_config, s};
 use crate::args;
 use crate::db::{now, Db};
@@ -27,6 +29,16 @@ fn decode_maybe_compressed(headers: &std::collections::HashMap<String, String>, 
 }
 
 pub fn handle_public(db: &Db, state: &Path, repo: Option<&Path>, req: &Req, parts: &[&str]) -> Option<Res> {
+    let endpoint = match parts.first().copied() {
+        Some("mdm") => DeviceEndpoint::Mdm,
+        Some("santa") => DeviceEndpoint::Santa,
+        Some("ext") => DeviceEndpoint::Ext,
+        _ => return None,
+    };
+    let policy = load_policy(db);
+    if let Err(res) = check_device_auth(&policy, endpoint, req) {
+        return Some(res);
+    }
     let m = req.method.as_str();
     match (m, parts) {
         // --- Apple MDM Check-in & Connect ---
@@ -109,15 +121,7 @@ pub fn handle_public(db: &Db, state: &Path, repo: Option<&Path>, req: &Req, part
             let raw = decode_maybe_compressed(&req.headers, &req.body);
             let b: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
             db.run("insert into santa_events(machine_id, kind, detail, at) values(?, 'preflight', ?, ?)", args!(*machine_id, format!("{} {}", s(&b["hostname"]), s(&b["santa_version"])).trim().to_string(), now()));
-            Some(Res::json(&json!({
-                "client_mode": "MONITOR",
-                "batch_size": 100,
-                "full_sync_interval": 60,
-                "clean_sync": true,
-                "enable_bundles": true,
-                "enable_transitive_rules": true,
-                "sync_type": "CLEAN"
-            })))
+            Some(Res::json(&build_preflight_response(policy_santa_mode(&policy))))
         }
         ("POST", ["santa", "ruledownload", _machine_id]) => {
             let cfg = load_config(db);
@@ -135,17 +139,7 @@ pub fn handle_public(db: &Db, state: &Path, repo: Option<&Path>, req: &Req, part
                 if !msg.is_empty() { item["custom_msg"] = json!(msg); }
                 rules.push(item);
             }
-            let watch_items: Vec<Value> = cfg.protected_paths.iter().enumerate().map(|(i, p)| {
-                json!({
-                    "name": format!("hive_guard_{i}"),
-                    "path": p,
-                    "rule_type": "PathsWithAllowedProcesses",
-                    "allow_read_access": false,
-                    "audit_only": false,
-                    "allowed_signing_ids": if cfg.team_id.is_empty() { vec!["app.hive.mac".to_string()] } else { vec![format!("{}:app.hive.mac", cfg.team_id), format!("{}:app.hive.rootd", cfg.team_id)] }
-                })
-            }).collect();
-            Some(Res::json(&json!({ "rules": rules, "file_access_watch_items": watch_items })))
+            Some(Res::json(&json!({ "rules": rules, "file_access_watch_items": build_watch_items(&cfg) })))
         }
         ("POST", ["santa", "eventupload", machine_id]) => {
             let raw = decode_maybe_compressed(&req.headers, &req.body);

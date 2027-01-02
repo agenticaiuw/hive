@@ -2,12 +2,17 @@
 //! North Pole Security Santa Sync (FAA + CEL + netd telemetry), and pure-Rust CRX3 hosting.
 //! Runs directly inside `hive-server` when a device is not already managed by an external MDM add-on.
 
+pub mod auth;
+pub mod enrollment;
 pub mod profiles;
+pub mod santa_policy;
 
 mod admin_routes;
 mod public_routes;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_security;
 
 pub use admin_routes::handle_admin;
 pub use crate::db::config::{
@@ -15,6 +20,7 @@ pub use crate::db::config::{
     save_autopilot_config as save_config,
 };
 pub use public_routes::handle_public;
+pub use santa_policy::{load_policy, save_policy};
 
 use crate::args;
 use crate::db::{now, Db};
@@ -35,12 +41,12 @@ pub struct MdmCtx<'a> {
     pub call_node: &'a dyn Fn(&Value, &str, &Value, i64, u64) -> Result<Value, String>,
 }
 
-fn browser_ext_dir(state: &Path, repo: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn browser_ext_dir(state: &Path, repo: Option<&Path>) -> Option<PathBuf> {
     if let Some(repo) = repo {
-        let p = repo.join("automation/browser");
+        let p = repo.join("harness/browser");
         if p.join("manifest.json").exists() { return Some(p); }
     }
-    let fallback = PathBuf::from("/opt/hive/automation/browser");
+    let fallback = PathBuf::from("/opt/hive/harness/browser");
     if fallback.join("manifest.json").exists() { return Some(fallback); }
     let state_ext = state.join("mdm/browser-ext");
     if state_ext.join("manifest.json").exists() { return Some(state_ext); }

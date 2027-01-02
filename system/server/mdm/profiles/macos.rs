@@ -1,7 +1,7 @@
 //! macOS Autopilot `.mobileconfig` builder (PPPC, screen nag bypass, BTM, browser CRX forcelist, Santa).
 
 use super::{
-    det_uuid, plist_wrap, xml_escape, AutopilotConfig, MACOS_AUTOPILOT_ID, SANTA_TEAM_ID,
+    det_uuid, plist_wrap, xml_escape, AutopilotConfig, SantaMode, MACOS_AUTOPILOT_ID, SANTA_TEAM_ID,
 };
 
 fn hive_code_req(bundle_or_id: &str, team_id: &str) -> String {
@@ -22,13 +22,13 @@ fn pppc_entry(ident: &str, id_type: &str, code_req: &str, auth: &str, extra: &st
     )
 }
 
-/// Builds the zero-wipe Mac Autopilot `.mobileconfig` profile:
-/// - Full PPPC (`SystemPolicyAllFiles`, `Accessibility`, `PostEvent`, EventKit, curated `AppleEvents`, standard-user `ScreenCapture`/`ListenEvent`)
-/// - `forceBypassScreenCaptureAlert = true` (kills monthly macOS 15+ Screen Recording nags)
-/// - Managed Login Items (`app.hive.daemon` + `app.hive.rootd`) + BTM notification silencing
-/// - Self-hosted CRX3 `ExtensionInstallForcelist` + `ExtensionSettings` for Chrome, Brave & Edge
-/// - Optional North Pole Security Santa NonRemovableSystemExtensions + PPPC FDA + FAA WatchItems
+/// Builds the macOS Autopilot profile with default `SantaMode::Monitor`.
 pub fn build_macos_autopilot_profile(cfg: &AutopilotConfig, crx_ext_id: Option<&str>) -> String {
+    build_macos_autopilot_profile_with_mode(cfg, crx_ext_id, SantaMode::Monitor)
+}
+
+/// Builds the zero-wipe Mac Autopilot `.mobileconfig` profile with configurable Santa mode.
+pub fn build_macos_autopilot_profile_with_mode(cfg: &AutopilotConfig, crx_ext_id: Option<&str>, santa_mode: SantaMode) -> String {
     let host = cfg.server_host.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
     let req_app = hive_code_req("app.hive.mac", &cfg.team_id);
     let req_cli = hive_code_req("hive", &cfg.team_id);
@@ -136,8 +136,9 @@ pub fn build_macos_autopilot_profile(cfg: &AutopilotConfig, crx_ext_id: Option<&
             "<dict><key>PayloadType</key><string>com.apple.system-extension-policy</string><key>PayloadVersion</key><integer>1</integer><key>PayloadIdentifier</key><string>{MACOS_AUTOPILOT_ID}.santa.sysext</string><key>PayloadUUID</key><string>{}</string><key>PayloadDisplayName</key><string>North Pole Santa System Extensions</string><key>AllowUserOverrides</key><true/><key>AllowedSystemExtensions</key><dict><key>{SANTA_TEAM_ID}</key><array><string>com.northpolesec.santa.daemon</string><string>com.northpolesec.santa.netd</string></array></dict><key>NonRemovableSystemExtensions</key><dict><key>{SANTA_TEAM_ID}</key><array><string>com.northpolesec.santa.daemon</string><string>com.northpolesec.santa.netd</string></array></dict></dict>",
             det_uuid("hive.macos.santa.sysext")
         );
+        let client_mode = santa_mode.client_mode_int();
         let santa_cfg = format!(
-            "<dict><key>PayloadType</key><string>com.northpolesec.santa</string><key>PayloadVersion</key><integer>1</integer><key>PayloadIdentifier</key><string>{MACOS_AUTOPILOT_ID}.santa.cfg</string><key>PayloadUUID</key><string>{}</string><key>PayloadDisplayName</key><string>Hive Santa Kernel Guardrails</string><key>SyncBaseURL</key><string>{}</string><key>ClientMode</key><integer>1</integer><key>EnableBundles</key><true/><key>FileAccessPolicyUpdateIntervalSec</key><integer>60</integer><key>FileAccessGlobalLogsPerSec</key><integer>60</integer></dict>",
+            "<dict><key>PayloadType</key><string>com.northpolesec.santa</string><key>PayloadVersion</key><integer>1</integer><key>PayloadIdentifier</key><string>{MACOS_AUTOPILOT_ID}.santa.cfg</string><key>PayloadUUID</key><string>{}</string><key>PayloadDisplayName</key><string>Hive Santa Kernel Guardrails</string><key>SyncBaseURL</key><string>{}</string><key>ClientMode</key><integer>{client_mode}</integer><key>EnableBundles</key><true/><key>FileAccessPolicyUpdateIntervalSec</key><integer>60</integer><key>FileAccessGlobalLogsPerSec</key><integer>60</integer></dict>",
             det_uuid("hive.macos.santa.cfg"),
             xml_escape(&sync_url)
         );

@@ -13,6 +13,8 @@ pub const IOS_APPLOCK_ID: &str = "app.hive.autopilot.ios.wake";
 pub const SANTA_TEAM_ID: &str = "ZMCG7MLDV9";
 
 pub use crate::db::config::{default_apple_events_apps, default_protected_paths, AutopilotConfig};
+pub use super::enrollment::{build_enrollment_profile, ENROLLMENT_PROFILE_ID};
+pub use super::santa_policy::SantaMode;
 pub use apple::{
     build_ddm_activation, build_ddm_safari_declaration, build_ios_applock_wake_profile,
     build_ios_autopilot_profile, build_mdm_command_plist, build_pkg_manifest_plist,
@@ -22,7 +24,7 @@ pub use crx3::{
     build_crx_updates_xml, extension_id_from_spki, load_or_generate_crx_pkcs8, pack_crx3,
     rsa_pkcs1_to_spki_der,
 };
-pub use macos::build_macos_autopilot_profile;
+pub use macos::{build_macos_autopilot_profile, build_macos_autopilot_profile_with_mode};
 
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
