@@ -41,7 +41,7 @@ fn generates_wkwebview_shell_ui_bundle_hot_reload_and_cli_scaffold() {
     let plist = std::fs::read_to_string(&paths.plist_path).unwrap();
     assert!(plist.contains("app.hive.generated.focus-timer") && plist.contains("<string>Focus Timer</string>"));
     let swift = std::fs::read_to_string(&paths.source_path).unwrap();
-    assert!(swift.contains("import WebKit") && swift.contains("WKWebView") && swift.contains("NSAppearance(named: .darkAqua)"));
+    assert!(swift.contains("import WebKit") && swift.contains("WKWebView") && !swift.contains("NSAppearance(named: .darkAqua)") && !swift.contains("win.appearance =") && swift.contains("NSColor(name: nil)"));
     assert!(swift.contains("window.webkit.messageHandlers.hiveNative") && swift.contains("underPageBackgroundColor"));
     for method in ["readState", "writeState", "notify", "openURL", "copyClipboard"] {
         assert!(swift.contains(&format!("case \"{method}\":")), "missing IPC method {method}");

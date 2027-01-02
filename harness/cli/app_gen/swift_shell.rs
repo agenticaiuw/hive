@@ -1,4 +1,4 @@
-//! Thin native AppKit + dark WKWebView Swift shell source renderer for generated Mac apps.
+//! Thin native AppKit + adaptive light/dark WKWebView Swift shell source renderer for generated Mac apps.
 use super::{design_tokens, slugify, tok_str, AppSpec};
 
 fn swift_escape(s: &str) -> String {
@@ -110,7 +110,7 @@ final class HiveWebShellController: NSObject, NSApplicationDelegate, WKScriptMes
         wv.navigationDelegate = self; wv.setValue(false, forKey: "drawsBackground"); wv.underPageBackgroundColor = bgColor
         webView = wv
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 420), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        win.title = appTitle; win.appearance = NSAppearance(named: .darkAqua); win.backgroundColor = bgColor
+        win.title = appTitle; win.backgroundColor = bgColor
         win.titlebarAppearsTransparent = true; win.minSize = NSSize(width: 380, height: 280)
         win.contentView = wv; win.center(); win.makeKeyAndOrderFront(nil); window = win
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -215,7 +215,7 @@ enum HiveGeneratedEntry {
 }
 "##;
 
-/// Generates the thin native AppKit + dark `WKWebView` shell hosting the live hot-reloading `ui/`
+/// Generates the thin native AppKit + adaptive light/dark `WKWebView` shell hosting the live hot-reloading `ui/`
 /// bundle, `window.webkit.messageHandlers.hiveNative` IPC bridge, and `--cli` JSON interface.
 pub fn render_swift_source(spec: &AppSpec) -> String {
     if !spec.swift_source.trim().is_empty() { return spec.swift_source.clone(); }
@@ -224,7 +224,7 @@ pub fn render_swift_source(spec: &AppSpec) -> String {
         "import AppKit\nimport Foundation\nimport UserNotifications\nimport WebKit\n\n\
          private let appTitle = \"{}\"\nprivate let appSlug = \"{}\"\nprivate let appTemplate = \"{}\"\n\
          private let initialStateJSON = \"{}\"\n\
-         private let bgColor = NSColor(srgbRed: {bg_r:.6}, green: {bg_g:.6}, blue: {bg_b:.6}, alpha: 1.0)\n\n\
+         private let bgColor = NSColor(name: nil) {{ $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(srgbRed: {bg_r:.6}, green: {bg_g:.6}, blue: {bg_b:.6}, alpha: 1.0) : .white }}\n\n\
          {SWIFT_SHELL_BODY}",
         swift_escape(&spec.name), swift_escape(&slugify(&spec.name)),
         swift_escape(&spec.template), swift_escape(&spec.initial_state.to_string()),
